@@ -191,6 +191,11 @@ impl<'a> Budget<'a> {
         self
     }
 
+    /// Whether this budget refuses in-place order or lambda-conversion mutations
+    pub fn is_order_immutable(self) -> bool {
+        self.immutable_order
+    }
+
     /// No deadline and the default set bound, with the calling run's integer policy
     pub const fn outside_eval(integers: warpspec_sema::IntegerPolicy) -> Self {
         Budget {
@@ -1742,6 +1747,10 @@ impl Value {
     }
 
     fn write_as(&self, out: &mut String, mode: Writing<'_>) -> R<()> {
+        if let Writing::Strict(budget) = mode {
+            // `FcnLambdaValue.toString` calls `toFcnRcd()` before formatting its entries
+            budget.convert_lambda(self)?;
+        }
         // `ToString` writes a string as large as the value, so in strict writing the text
         // keeps room for the next leaf or delimiter, admitted as it grows; a message is
         // written unadmitted, as it must not fail
@@ -2185,40 +2194,6 @@ impl Value {
             )),
             other => Ok(other),
         }
-    }
-
-    /// Records that TLC's `toString()` (called by `ToString`, `Print`, `PrintT`) converted any
-    /// `FcnLambdaValue` inside `self` via `toFcnRcd()`
-    pub fn mark_lambdas_for_string(&self, budget: Budget<'_>) -> R<()> {
-        budget.convert_lambda(self)?;
-        match self {
-            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {}
-            Self::Set(xs) | Self::Seq(xs, _) => {
-                for x in xs.iter() {
-                    x.mark_lambdas_for_string(budget)?;
-                }
-            }
-            Self::Rec(fs, _) => {
-                for (_, x) in fs.iter() {
-                    x.mark_lambdas_for_string(budget)?;
-                }
-            }
-            Self::Fun(kv, _) => {
-                for (k, x) in kv.iter() {
-                    k.mark_lambdas_for_string(budget)?;
-                    x.mark_lambdas_for_string(budget)?;
-                }
-            }
-            Self::Lazy(l) => match &**l {
-                Lazy::Held(xs, _) | Lazy::Unreduced(xs, ..) => {
-                    for x in xs.iter() {
-                        x.mark_lambdas_for_string(budget)?;
-                    }
-                }
-                _ => {}
-            },
-        }
-        Ok(())
     }
 
     /// Whether two values are equal and built alike: the same kind, the same domain form,

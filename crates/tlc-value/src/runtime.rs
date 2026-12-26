@@ -380,6 +380,74 @@ impl Value {
         }
     }
 
+    /// Whether this value or any nested part holds an unconverted `FcnLambdaValue`
+    fn contains_unconverted_lambda(&self) -> bool {
+        if self.order().is_some_and(Order::is_unconverted_lambda) {
+            return true;
+        }
+        match self {
+            Self::Set(xs) | Self::Seq(xs, _) => xs.iter().any(Self::contains_unconverted_lambda),
+            Self::Rec(fs, _) => fs.iter().any(|(_, v)| v.contains_unconverted_lambda()),
+            Self::Fun(kv, _) => kv
+                .iter()
+                .any(|(k, v)| k.contains_unconverted_lambda() || v.contains_unconverted_lambda()),
+            Self::Lazy(l) => match &**l {
+                Lazy::Perms(base) | Lazy::Subset(base) | Lazy::Union(base) | Lazy::Seq(base) => {
+                    base.contains_unconverted_lambda()
+                }
+                Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+                    a.contains_unconverted_lambda() || b.contains_unconverted_lambda()
+                }
+                Lazy::RecSet(fs) => fs.iter().any(|(_, v)| v.contains_unconverted_lambda()),
+                Lazy::Product(xs) => xs.iter().any(Self::contains_unconverted_lambda),
+                Lazy::Held(xs, base) => {
+                    xs.iter().any(Self::contains_unconverted_lambda)
+                        || base.contains_unconverted_lambda()
+                }
+                Lazy::Unreduced(xs, _, origin) => {
+                    xs.iter().any(Self::contains_unconverted_lambda)
+                        || match origin {
+                            Origin::Filter(s, _) => s.contains_unconverted_lambda(),
+                            Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                                a.contains_unconverted_lambda() || b.contains_unconverted_lambda()
+                            }
+                            Origin::Enum => false,
+                        }
+                }
+                Lazy::FailedFilter(base, xs, _) => {
+                    base.contains_unconverted_lambda()
+                        || xs.iter().any(Self::contains_unconverted_lambda)
+                }
+                Lazy::Any
+                | Lazy::Nat
+                | Lazy::Int
+                | Lazy::Strings
+                | Lazy::Interval(..)
+                | Lazy::Filter(_) => false,
+            },
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {
+                false
+            }
+        }
+    }
+
+    /// Whether `print_copy` shares an unconverted `FcnLambdaValue` with `self`, as TLC's
+    /// `SetEnumValue.deepCopy` / lazy set `deepCopy` (shared set) and `FcnRcdValue.deepCopy`
+    /// (shared domain keys) do
+    fn has_shared_unconverted_lambda(&self) -> bool {
+        match self {
+            Self::Set(_) | Self::Lazy(_) => self.contains_unconverted_lambda(),
+            Self::Seq(xs, _) => xs.iter().any(Self::has_shared_unconverted_lambda),
+            Self::Rec(fs, _) => fs.iter().any(|(_, v)| v.has_shared_unconverted_lambda()),
+            Self::Fun(kv, _) => kv
+                .iter()
+                .any(|(k, v)| k.contains_unconverted_lambda() || v.has_shared_unconverted_lambda()),
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {
+                false
+            }
+        }
+    }
+
     /// Keep the original order at each use site if startup discards this definition
     pub fn normalize_constant(&self, b: Budget<'_>) -> R<()> {
         let local = OrderLog::default();
@@ -394,12 +462,33 @@ impl Value {
         render: impl FnOnce(&Self, Budget<'_>) -> R<T>,
     ) -> R<T> {
         let log = OrderLog::default();
-        let copy_b = if self.has_shared_mutable_order() {
+        let copy_b = if self.has_shared_mutable_order() || self.has_shared_unconverted_lambda() {
             b.with_order_log(&log)
         } else {
             b.with_mutable_order().with_order_log(&log)
         };
         log.isolated(|| {
+            let copy = self.print_copy(copy_b)?;
+            copy.deep_normalize(copy_b)?;
+            render(&copy, copy_b)
+        })
+    }
+
+    /// Render a normalized `deepCopy()` as TLC's `Print` / `PrintT` does: deep-copied tuples,
+    /// records, functions, and `FcnLambdaValue`s mutate only the copy, while shared sets and
+    /// function domain keys keep their in-place mutations if rendering succeeds
+    pub fn with_tlc_print_copy<T>(
+        &self,
+        b: Budget<'_>,
+        render: impl FnOnce(&Self, Budget<'_>) -> R<T>,
+    ) -> R<T> {
+        let log = OrderLog::default();
+        let copy_b = if self.has_shared_mutable_order() || self.has_shared_unconverted_lambda() {
+            b.with_order_log(&log)
+        } else {
+            b.with_mutable_order().with_order_log(&log)
+        };
+        log.try_order(|| {
             let copy = self.print_copy(copy_b)?;
             copy.deep_normalize(copy_b)?;
             render(&copy, copy_b)

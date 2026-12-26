@@ -1157,6 +1157,48 @@ fn converted_fcn_lambda_except_matches_tlc() {
             "let_lambda_eq_except",
             "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN f = f /\\ IsFiniteSet([f EXCEPT ![1] = 5])".to_string(),
         ),
+        // `ToString` expands non-empty lazy sets and converts shared `FcnLambdaValue` inside
+        (
+            "lambda_tostring_subset_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString(SUBSET {{f}}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_prod_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString({{f}} \\X {{1}}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_funset_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString([{{1}} -> {{f}}]) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_recset_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString([a : {{f}}]) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_union_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString(UNION {{{{f}}}}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_filter_true_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString({{y \\in {{f}} : TRUE}}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        // `PrintT` calls `deepCopy()`: sets, lazy sets, and function domain keys share `f`
+        (
+            "lambda_printt_set_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT({{f}}) /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_printt_subset_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT(SUBSET {{f}}) /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_printt_fun_key_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT([k \\in {{f}} |-> 1]) /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "unbuilt_printt_set_except",
+            format!("VARIABLE x\n{unbuilt_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT({{f}}) /\\ IsFiniteSet([f EXCEPT ![{{}}] = 5])"),
+        ),
     ] {
         Model::new(name, "Naturals, FiniteSets, TLC", &body, "INVARIANT Inv")
             .ends(End::Pass, 2, 1);
@@ -1218,8 +1260,63 @@ fn converted_fcn_lambda_except_matches_tlc() {
             "state_level_lambda_eq_except_err",
             "VARIABLE x\nf[y \\in 1..3] == IF y = 1 THEN x ELSE f[y - 1]\nInit == x = 0\nNext == x' = 0\nInv == f = f /\\ IsFiniteSet([f EXCEPT ![1] = 5])".to_string(),
         ),
+        // `Print` / `PrintT` call `deepCopy()`, which copies `FcnLambdaValue`, tuples, records,
+        // and function images without converting the original `f`
+        (
+            "unbuilt_printt_no_convert_err",
+            format!("VARIABLE x\n{unbuilt_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT(f) /\\ IsFiniteSet([f EXCEPT ![{{}}] = 5])"),
+        ),
+        (
+            "unbuilt_print_no_convert_err",
+            format!("VARIABLE x\n{unbuilt_def}\nInit == x = 0\nNext == x' = 0\nInv == Print(f, TRUE) /\\ IsFiniteSet([f EXCEPT ![{{}}] = 5])"),
+        ),
+        (
+            "lambda_printt_no_convert_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT(f) /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_print_no_convert_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == Print(f, TRUE) /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_printt_tuple_no_convert_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT(<<f>>) /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_printt_rec_no_convert_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT([a |-> f]) /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_printt_fun_val_no_convert_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT([k \\in {{1}} |-> f]) /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        // Empty lazy sets never visit `f` during `ToString`, leaving `f` unconverted
+        (
+            "lambda_tostring_empty_prod_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString({{}} \\X {{f}}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_empty_funset_dom_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString([{{}} -> {{f}}]) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_empty_funset_ran_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString([{{f}} -> {{}}]) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_empty_recset_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString([a : {{}}, b : {{f}}]) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_empty_cap_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString({{}} \\cap {{f}}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_tostring_filter_false_err",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString({{y \\in {{f}} : FALSE}}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
     ] {
-        Model::new(name, "Naturals, FiniteSets", &body, "INVARIANT Inv").ends(End::Eval, 1, 1);
+        Model::new(name, "Naturals, FiniteSets, TLC", &body, "INVARIANT Inv").ends(End::Eval, 1, 1);
     }
 }
 

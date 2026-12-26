@@ -619,8 +619,54 @@ fn converted_lambda_tlceval_set_and_unprintable_initial_match_tlc() {
             1,
             2,
         ),
+        (
+            "LambdaToStringSubsetExcept",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString(SUBSET {{f}}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"
+            ),
+            "INVARIANT Inv\n",
+            1,
+            2,
+        ),
+        (
+            "LambdaToStringProdExcept",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString({{f}} \\X {{1}}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"
+            ),
+            "INVARIANT Inv\n",
+            1,
+            2,
+        ),
+        (
+            "LambdaToStringFunSetExcept",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString([{{1}} -> {{f}}]) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"
+            ),
+            "INVARIANT Inv\n",
+            1,
+            2,
+        ),
+        (
+            "LambdaToStringRecSetExcept",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString([a : {{f}}]) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"
+            ),
+            "INVARIANT Inv\n",
+            1,
+            2,
+        ),
+        (
+            "LambdaPrintTSetExcept",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == PrintT({{f}}) /\\ IsFiniteSet([f EXCEPT ![1] = 5])"
+            ),
+            "INVARIANT Inv\n",
+            1,
+            2,
+        ),
     ] {
-        let tla = format!("---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\n{body}\n====\n");
+        let tla =
+            format!("---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets, TLC\n{body}\n====\n");
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
@@ -637,17 +683,39 @@ fn converted_lambda_tlceval_set_and_unprintable_initial_match_tlc() {
         }
     }
 
-    // Unconverted `EXCEPT`, direct `IsFiniteSet(f)` after `=`, and `<<1,1,1>> = f` still exit 75
-    for (name, inv) in [
-        ("LambdaUnconvExceptErr", "IsFiniteSet([f EXCEPT ![1] = 5])"),
-        ("LambdaConvDirectErr", "f = f /\\ IsFiniteSet(f)"),
+    // Unconverted `EXCEPT`, direct `IsFiniteSet(f)` after `=`, `<<1,1,1>> = f`, `Print`/`PrintT`
+    // on a `deepCopy()`'d function, and `ToString` on an empty lazy set still exit 75
+    let unbuilt_def = "f == [i \\in SUBSET {1} |-> 1]";
+    for (name, def, inv) in [
+        (
+            "LambdaUnconvExceptErr",
+            f_def,
+            "IsFiniteSet([f EXCEPT ![1] = 5])",
+        ),
+        ("LambdaConvDirectErr", f_def, "f = f /\\ IsFiniteSet(f)"),
         (
             "LambdaTupleEqNoConvErr",
+            f_def,
             "<<1, 1, 1>> = f /\\ IsFiniteSet([f EXCEPT ![1] = 5])",
+        ),
+        (
+            "UnbuiltPrintTNoConvErr",
+            unbuilt_def,
+            "PrintT(f) /\\ IsFiniteSet([f EXCEPT ![{}] = 2])",
+        ),
+        (
+            "UnbuiltPrintNoConvErr",
+            unbuilt_def,
+            "Print(f, TRUE) /\\ IsFiniteSet([f EXCEPT ![{}] = 2])",
+        ),
+        (
+            "LambdaToStringEmptyProdErr",
+            f_def,
+            "ToString({} \\X {f}) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])",
         ),
     ] {
         let tla = format!(
-            "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == {inv}\n====\n"
+            "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\n{def}\nInit == x = 0\nNext == x' = 0\nInv == {inv}\n====\n"
         );
         let (tla, cfg) = write_spec(
             dir.path(),
