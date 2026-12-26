@@ -632,7 +632,7 @@ Live == <>(x \in {a,b})
 /// Runs `warpspec tlc -tool` on `args` to stdout and again with `-userFile`, asserting `exit`
 /// for both, and gives the stdout of the first run, the stdout of the second and the lines of
 /// its user file
-fn printed_once(args: &[&str], exit: i32) -> (String, String, Vec<String>) {
+fn with_and_without_user_file(args: &[&str], exit: i32) -> (String, String, Vec<String>) {
     let base = [&["tlc", "-tool", "-workers", "1"][..], args].concat();
     let out = run(&base);
     let text = String::from_utf8(out.stdout).unwrap();
@@ -670,16 +670,22 @@ Next == PrintT("next") /\ x' = 1 \div x
     )
     .unwrap();
     fs::write(spec.with_extension("cfg"), "INIT Init\nNEXT Next\n").unwrap();
-    // TLC prints "next" again as its call-stack replay of the step runs Next again; that
-    // replay only places the error, so the print is published once
-    let (text, framed, logged) = printed_once(&[spec.to_str().unwrap()], 255);
-    let tail = [
-        "2179:1", "2121:1", "2217:4", "2103:1", "2200:0", "2199:0", "2194:0", "2186:0",
-    ];
-    assert_eq!(events(&text)[7], "\"next\"", "{text}");
-    assert_eq!(&events(&text)[8..], tail, "{text}");
-    assert_eq!(&events(&framed)[7..], tail, "{framed}");
-    assert_eq!(logged, ["\"next\""]);
+    // the worker prints before the error, then the call-stack replay prints after the trace
+    let (text, framed, logged) = with_and_without_user_file(&[spec.to_str().unwrap()], 255);
+    let trace = ["2179:1", "2121:1", "2217:4"];
+    let tail = ["2103:1", "2200:0", "2199:0", "2194:0", "2186:0"];
+    let print = &["\"next\""][..];
+    assert_eq!(
+        &events(&text)[7..],
+        [print, &trace, print, &tail].concat(),
+        "{text}"
+    );
+    assert_eq!(
+        &events(&framed)[7..],
+        [&trace[..], &tail].concat(),
+        "{framed}"
+    );
+    assert_eq!(logged, ["\"next\"", "\"next\""]);
     for text in [&text, &framed] {
         assert!(
             text.contains(r"The second argument of \div is 0."),
@@ -722,6 +728,529 @@ Next == PrintT("next") /\ x' = 1 \div x
     assert!(initial.contains("Invariant Inv is violated by the initial state:\nx = 5"));
     let assumed = compare(&["tests/specs/tlc/AssertAssume"], 10);
     assert_eq!(&events(&assumed)[5..], ["2105:1", "2132:0", "2186:0"]);
+}
+
+#[test]
+fn next_errors_end_at_the_expanded_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for (divisor, depth) in [("x", 1), ("(1 - x)", 2)] {
+        let spec = fixture(
+            dir.path(),
+            &format!(
+                r"VARIABLE x
+Init == x = 0
+Next == x' = 1 \div {divisor}"
+            ),
+            "INIT Init NEXT Next",
+        );
+        let file = format!("{spec}.tla");
+        for dfid in [false, true] {
+            let mut check = vec!["check", &file, "--threads", "1"];
+            let mut tlc = vec!["tlc", "-workers", "1"];
+            if dfid {
+                check.extend(["--dfid", "3"]);
+                tlc.extend(["-dfid", "3"]);
+            }
+            let generated = if dfid && depth == 2 { 3 } else { depth };
+            let out = run(&[&check[..], &["--json"]].concat());
+            assert_eq!(out.status.code(), Some(255), "{out:?}");
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["result"], "error", "{v}");
+            assert_eq!(v["exit_code"], 255, "{v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+            let totals = if dfid { &v["stats"] } else { stopped_at(&v) };
+            assert_eq!(totals["generated"], generated, "{v}");
+            assert_eq!(totals["distinct"], depth, "{v}");
+            assert_eq!(totals["depth"], depth, "{v}");
+            let trace = v["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), depth, "{v}");
+            for (i, row) in trace.iter().enumerate() {
+                assert_eq!(row["vars"]["x"], i, "{v}");
+            }
+
+            let human = run(&check);
+            let text = std::str::from_utf8(&human.stdout).unwrap();
+            assert_eq!(human.status.code(), Some(255), "{text}");
+            assert!(
+                text.contains(&format!("successor of state {depth} with action Next.")),
+                "{text}"
+            );
+            assert_eq!(text.matches("State ").count(), depth, "{text}");
+
+            tlc.extend(["-tool", &spec]);
+            let out = run(&tlc);
+            let codes = frames(&out, 255);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            let state = if dfid { (2216, 4) } else { (2217, 4) };
+            assert_eq!(
+                codes.iter().filter(|&&code| code == state).count(),
+                depth,
+                "{text}"
+            );
+            if dfid {
+                assert!(text.contains("1:\nx = 0\n\n@!@!@ENDMSG 2216"), "{text}");
+                assert!(
+                    codes.windows(2).any(|w| w == [(1000, 1), (2179, 0)]),
+                    "{text}"
+                );
+                assert_eq!(codes.contains(&(2103, 1)), depth == 1, "{text}");
+                assert!(!codes.contains(&(2194, 0)), "{text}");
+                assert!(
+                    text.contains(&format!(
+                        "{generated} states generated, {depth} distinct states found."
+                    )),
+                    "{text}"
+                );
+            } else {
+                assert!(codes.contains(&(2179, 1)), "{text}");
+                assert_totals(text, generated as u64, depth as u64, 0, depth as u64);
+            }
+        }
+    }
+}
+
+#[test]
+fn dfid_reports_the_exception_that_escaped_the_step() {
+    let dir = tempfile::tempdir().unwrap();
+    // a constant non-boolean fails during the action split, before any expansion
+    let spec = fixture(
+        dir.path(),
+        "VARIABLE x\nInit == x = 0\nNext == 1",
+        "INIT Init NEXT Next",
+    );
+    let out = run(&["tlc", "-workers", "1", "-dfid", "3", "-tool", &spec]);
+    assert!(frames(&out, 255).ends_with(&[(2185, 0), (1000, 1), (2186, 0)]));
+
+    for (next, class) in [
+        ("IF x = 0 THEN 1 ELSE 2", "java.lang.RuntimeException"),
+        (r"x' = CHOOSE z \in {} : TRUE", "java.lang.RuntimeException"),
+        (r"x' \in UNION {Nat}", "java.lang.RuntimeException"),
+        (r"x' = 1 \div x", "tlc2.tool.EvalException"),
+    ] {
+        let spec = fixture(
+            dir.path(),
+            &format!("VARIABLE x\nInit == x = 0\nNext == {next}"),
+            "INIT Init NEXT Next",
+        );
+        for flags in [&["-tool"][..], &[]] {
+            let args = [
+                &["tlc", "-workers", "1", "-dfid", "3"][..],
+                flags,
+                &[spec.as_str()],
+            ]
+            .concat();
+            let out = run(&args);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(255), "{next}: {text}");
+            let context = "The error occurred when TLC was computing the set of next states.";
+            assert!(
+                text.contains(&format!("{context}\nThe exception was a {class}\n: ")),
+                "{next}: {text}"
+            );
+            assert!(
+                text.contains("1 states generated, 1 distinct states found."),
+                "{text}"
+            );
+            if !flags.is_empty() {
+                let codes = frames(&out, 255);
+                assert!(codes.contains(&(1000, 1)), "{text}");
+                assert_eq!(
+                    codes.iter().filter(|&&code| code == (2216, 4)).count(),
+                    1,
+                    "{text}"
+                );
+                assert_eq!(
+                    codes.contains(&(2179, 0)),
+                    class == "tlc2.tool.EvalException",
+                    "{text}"
+                );
+                assert!(codes.contains(&(2103, 1)), "{text}");
+            }
+        }
+    }
+}
+
+fn assert_positions(text: &str, line: u32, spans: &[(u32, u32)]) {
+    let expected = spans
+        .iter()
+        .enumerate()
+        .map(|(i, (start, end))| {
+            format!("{i}. Line {line}, column {start} to line {line}, column {end} in Order")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains(&format!(
+        "@!@!@STARTMSG 2103:1 @!@!@\nThe error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{expected}\n\n"
+    )), "{text}");
+    assert!(
+        !text.contains("The error occurred when TLC was evaluating the nested expressions."),
+        "{text}"
+    );
+}
+
+#[test]
+fn dfid_replays_whole_actions_after_the_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Single == PrintT("next") /\ x' = 1 \div x
+A1 == PrintT("a1") /\ x' = x + 1
+A2 == PrintT("a2") /\ x' = 1 \div x
+Pair == A1 \/ A2"#;
+    for (next, prints, counts, distinct, line, spans) in [
+        (
+            "Single",
+            &["\"next\""][..],
+            [1, 1],
+            1,
+            5,
+            [(11, 41), (11, 24), (29, 41), (34, 41)],
+        ),
+        (
+            "Pair",
+            &["\"a1\"", "\"a2\""][..],
+            [2, 3],
+            2,
+            7,
+            [(7, 35), (7, 18), (23, 35), (28, 35)],
+        ),
+    ] {
+        let spec = module_fixture(dir.path(), body, &format!("INIT Init NEXT {next}"));
+        for (bound, generated) in ["2", "3"].into_iter().zip(counts) {
+            let out = run(&["tlc", "-tool", "-workers", "1", "-dfid", bound, &spec]);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(255), "{text}");
+            let mut expected = vec!["2208:0"];
+            expected.extend_from_slice(prints);
+            expected.extend(["1000:1", "2179:0", "2121:1", "2216:4"]);
+            if bound == "3" {
+                expected.extend_from_slice(prints);
+                expected.push("2103:1");
+                assert_positions(text, line, &spans);
+            }
+            expected.extend(["2206:0", "2204:0", "2186:0"]);
+            assert!(events(text).ends_with(&expected), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found."
+                )),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dfid_has_no_stack_when_the_last_iteration_revisits_a_shallow_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = module_fixture(
+        dir.path(),
+        r"EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+A0 == x = 0 /\ TLCSet(1, 0) /\ x' \in {1, 2}
+A1 == x = 1 /\ x' = 3
+A3 == x = 3 /\ TLCSet(1, 1) /\ x' = 4
+A2 == x = 2 /\ x' = 5
+Next == A0 \/ A1 \/ A3 \/ A2
+P == [][IF x = 2 /\ TLCGet(1) = 1 THEN 1 \div 0 = 1 ELSE TRUE]_x",
+        "INIT Init NEXT Next PROPERTY P CHECK_DEADLOCK FALSE",
+    );
+    // TLC can visit either branch first, while WarpSpec visits the writer first
+    let out = run(&[
+        "tlc", "-tool", "-workers", "1", "-dfid", "4", "-seed", "42", &spec,
+    ]);
+    let codes = frames(&out, 13);
+    let text = std::str::from_utf8(&out.stdout).unwrap();
+    assert!(
+        codes.contains(&(2113, 1)) && !codes.contains(&(2103, 1)),
+        "{text}"
+    );
+    assert!(
+        text.contains("12 states generated, 6 distinct states found."),
+        "{text}"
+    );
+    for (i, x) in [(1, 0), (2, 2), (3, 5)] {
+        assert!(text.contains(&format!("{i}:\nx = {x}\n")), "{text}");
+    }
+}
+
+#[test]
+fn dfid_counts_a_quiet_replay_without_reporting_a_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = module_fixture(
+        dir.path(),
+        r"EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN TLCSet(1,0) /\ x' = 1
+        ELSE IF TLCGet(1) = 0 THEN TLCSet(1,1) /\ x' = 1 \div 0 ELSE x' = 1",
+        "INIT Init NEXT Next",
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", "-dfid", "4", &spec]);
+    let codes = frames(&out, 255);
+    let text = std::str::from_utf8(&out.stdout).unwrap();
+    assert!(
+        codes.contains(&(2179, 0)) && !codes.contains(&(2103, 1)),
+        "{text}"
+    );
+    assert!(
+        text.contains("4 states generated, 2 distinct states found."),
+        "{text}"
+    );
+}
+
+#[test]
+fn dfid_replay_sets_the_exit_but_preserves_the_original_error_and_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    // the register distinguishes the worker's expansion of x = 1 from the diagnostic pass
+    let body = r"EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Step == x = 0 /\ TLCSet(1,0) /\ x' = 1
+B == x = 1 /\ TLCSet(1, TLCGet(1)+1)
+Fail == 1 \div 0
+First == Step \/ (B /\ x' = IF TLCGet(1) = 1 THEN Fail ELSE 7)
+Second == Step \/ (B /\ x' = IF TLCGet(1) = 1 THEN 7 ELSE Fail)
+Both == Step \/ (B /\ x' = 7)
+Once == B /\ TLCGet(1) = 1
+Stop == Step \/ (Once /\ x' = Fail)
+End == Step \/ (Once /\ x' = 7)
+Inv == x # 7
+BadInv == x # 7 \/ Fail = 0
+Act == [][x' # 7]_x
+BadAct == [][x' # 7 \/ Fail = 0]_x
+Guard == x # 7 \/ TLCGet(1) # 1 \/ Fail = 0";
+    let empty = Some("    The error call stack is empty.");
+    let successor = &[0, 1, 7][..];
+    let next = (1000, "next_evaluation", &[0, 1][..], 255);
+    let constraint = (1000, "next_evaluation", successor, 255);
+    let action = (2113, "action_property_evaluation", successor, 13);
+    let invariant = (2111, "evaluation", successor, 76);
+    for (selection, first, exit, counts, stack) in [
+        ("First INVARIANT Inv", next, 12, (4, 3), None),
+        ("First PROPERTY Act", next, 13, (4, 3), None),
+        (
+            "First INVARIANT BadInv",
+            next,
+            76,
+            (4, 3),
+            Some("0. Line 15, column 11 to line 15, column 27 in Order"),
+        ),
+        (
+            "Both CONSTRAINT Guard INVARIANT Inv",
+            constraint,
+            12,
+            (5, 3),
+            None,
+        ),
+        (
+            "Second PROPERTY BadAct",
+            action,
+            255,
+            (4, 3),
+            Some("0. Line 9, column 20 to line 9, column 62 in Order"),
+        ),
+        ("Stop", next, 11, (3, 2), empty),
+        ("End PROPERTY BadAct", action, 11, (4, 3), empty),
+        ("End INVARIANT BadInv", invariant, 11, (4, 3), empty),
+        ("First", next, 255, (4, 3), None),
+        ("First CONSTRAINT Inv", next, 255, (4, 2), None),
+    ] {
+        let spec = module_fixture(dir.path(), body, &format!("INIT Init NEXT {selection}"));
+        let (header, kind, expected, original) = first;
+        let (generated, distinct) = counts;
+        let file = format!("{spec}.tla");
+        let disabled = (exit == 11).then_some((false, original, None));
+        for (deadlock, code, location) in std::iter::once((true, exit, stack)).chain(disabled) {
+            let mut tlc = vec!["tlc", "-tool", "-workers", "1", "-dfid", "4"];
+            let mut check = vec!["check", "--json", "--dfid", "4"];
+            if !deadlock {
+                tlc.push("-deadlock");
+                check.push("--no-deadlock");
+            }
+            tlc.push(&spec);
+            check.push(&file);
+            let out = run(&tlc);
+            let codes = frames(&out, code);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            let at = format!("{selection} {tlc:?}: {text}");
+            assert!(codes.contains(&(header, 1)), "{at}");
+            assert!(!codes.contains(&(2114, 1)), "{at}");
+            assert_eq!(codes.contains(&(2103, 1)), location.is_some(), "{at}");
+            if let Some(line) = location {
+                assert!(
+                    text.contains(&format!(
+                        "expressions at the following positions:\n{line}\n"
+                    )),
+                    "{at}"
+                );
+            }
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found."
+                )),
+                "{at}"
+            );
+
+            let out = run(&check);
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(code), "{at}: {v}");
+            assert_eq!(v["exit_code"], code, "{v}");
+            assert_eq!(v["error"]["kind"], kind, "{v}");
+            assert_eq!(v["stats"]["generated"], generated, "{v}");
+            assert_eq!(v["stats"]["distinct"], distinct, "{v}");
+            assert_eq!(v["stats"]["dfid"]["deadlock"], deadlock, "{v}");
+            let trace = v["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), expected.len(), "{v}");
+            for (row, x) in trace.iter().zip(expected) {
+                assert_eq!(row["vars"]["x"], *x, "{v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dfid_only_diffs_a_false_invariant_and_replays_within_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r"VARIABLE x, y
+Init == x = 0 /\ y = 7
+Next == x' = x+1 /\ UNCHANGED y
+Dead == x < 1 /\ Next
+Unassigned == x = 0
+Inv == x = 0
+Bad == 1 \div (1-x) = 1
+Later == 1 \div (2-x) >= 0
+Action == [][x' = x]_x
+BadAct == [][1 \div x = 0]_x
+Guard == 1 \div (1-x') = 1
+LaterGuard == 1 \div (2-x') = 1
+Index == x=0 \/ <<x>>[2] = 1";
+    // the next iteration skips invariants on states already seen, not on pruned states
+    let invariant_error = (76, 2111, None);
+    let property_error = (13, 2113, None);
+    let division = (255, 1000, Some(2179));
+    let pruned = "Next CONSTRAINT Inv INVARIANT Bad";
+    let late_action = "Next ACTION_CONSTRAINT LaterGuard";
+    let spec = module_fixture(
+        dir.path(),
+        &format!("EXTENDS Integers, TLC\n{body}"),
+        &format!("INIT Init NEXT {pruned}"),
+    );
+    let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
+    let text = std::str::from_utf8(&out.stdout).unwrap();
+    assert!(frames(&out, 255).contains(&(2111, 1)), "{text}");
+    assert_totals(text, 2, 1, 0, 1);
+    assert_positions(text, 9, &[(8, 23), (8, 19)]);
+    let bad = Some((9, &[(8, 23), (8, 19)][..]));
+    for (selection, bound, (exit, error, nested), (depth, generated, distinct), stack) in [
+        ("Next INVARIANT Inv", 3, (12, 2110, None), (2, 2, 2), None),
+        ("Dead", 3, (11, 2114, None), (2, 3, 2), None),
+        ("Unassigned", 3, (75, 2109, None), (2, 2, 1), None),
+        ("Next PROPERTY Action", 3, (13, 2112, None), (2, 2, 2), None),
+        ("Next PROPERTY BadAct", 2, property_error, (2, 2, 2), None),
+        (
+            "Next PROPERTY BadAct",
+            3,
+            property_error,
+            (2, 3, 2),
+            Some((12, &[(13, 28), (14, 25), (14, 21)][..])),
+        ),
+        ("Next INVARIANT Bad", 2, invariant_error, (2, 2, 2), None),
+        ("Next INVARIANT Bad", 3, invariant_error, (2, 3, 2), None),
+        ("Next INVARIANT Later", 3, invariant_error, (3, 4, 3), None),
+        ("Next INVARIANT Later", 4, invariant_error, (3, 5, 3), None),
+        (pruned, 2, invariant_error, (2, 2, 1), None),
+        (pruned, 3, invariant_error, (2, 3, 1), bad),
+        ("Next CONSTRAINT Bad", 2, division, (2, 2, 1), None),
+        ("Next CONSTRAINT Bad", 3, division, (2, 3, 1), bad),
+        ("Next CONSTRAINT Later", 3, division, (3, 4, 2), None),
+        (
+            "Next CONSTRAINT Later",
+            4,
+            division,
+            (3, 5, 2),
+            Some((10, &[(10, 26), (10, 21)][..])),
+        ),
+        ("Next ACTION_CONSTRAINT Guard", 2, division, (2, 2, 1), None),
+        (
+            "Next ACTION_CONSTRAINT Guard",
+            3,
+            division,
+            (2, 3, 1),
+            Some((13, &[(10, 26), (10, 22)][..])),
+        ),
+        (late_action, 3, division, (3, 4, 2), None),
+        (
+            late_action,
+            4,
+            division,
+            (3, 5, 2),
+            Some((14, &[(15, 31), (15, 27)][..])),
+        ),
+        (
+            "Next CONSTRAINT Index",
+            3,
+            (255, 1000, None),
+            (2, 3, 1),
+            Some((15, &[(10, 28), (17, 28), (17, 24), (17, 21)][..])),
+        ),
+    ] {
+        let spec = module_fixture(
+            dir.path(),
+            &format!("EXTENDS Integers, TLC\n{body}"),
+            &format!("INIT Init NEXT {selection}"),
+        );
+        let limit = bound.to_string();
+        for diff in [false, true] {
+            let mut args = vec!["tlc", "-tool", "-workers", "1", "-dfid", &limit];
+            if diff {
+                args.push("-difftrace");
+            }
+            args.push(&spec);
+            let out = run(&args);
+            let codes = frames(&out, exit);
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            let at = format!("{selection} {args:?}: {text}");
+            let mut expected = vec![(error, 1)];
+            if let Some(code) = nested {
+                expected.push((code, 0));
+            }
+            expected.push((2121, 1));
+            let invariant = error == 2110;
+            expected.extend(std::iter::repeat_n(
+                (if invariant { 2217 } else { 2216 }, 4),
+                depth,
+            ));
+            if let Some((line, spans)) = stack {
+                assert_positions(text, line, spans);
+                expected.push((2103, 1));
+            }
+            expected.extend([(2206, 0), (2204, 0), (2186, 0)]);
+            assert!(codes.ends_with(&expected), "{at}");
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found."
+                )),
+                "{at}"
+            );
+            for i in 0..depth {
+                let gap = if invariant { " " } else { "" };
+                let vars = if i == 1 && error == 2109 {
+                    "/\\ x = null\n/\\ y = null".to_owned()
+                } else if i > 0 && diff && invariant {
+                    format!("/\\ x = {i}")
+                } else {
+                    format!("/\\ x = {i}\n/\\ y = 7")
+                };
+                assert!(
+                    text.contains(&format!("{}:{gap}\n{vars}\n\n@!@!@ENDMSG", i + 1)),
+                    "{at}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1676,7 +2205,7 @@ Post == PrintT(3)"#,
     );
     // TLC prints 1 and 2 again as its second pass over Init replays the failing check; that
     // pass only places the error, so each print is published once
-    let (text, framed, logged) = printed_once(&[&spec], 75);
+    let (text, framed, logged) = with_and_without_user_file(&[&spec], 75);
     let tail = [
         "2102:1", "2215:0", "2103:1", "2200:0", "2199:0", "2194:0", "2186:0",
     ];

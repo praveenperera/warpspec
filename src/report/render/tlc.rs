@@ -3,6 +3,7 @@
 //! This module alone knows TLC's message numbers, classes and frames
 use super::{Finished, NUMBER_TOO_BIG, Render, deepest, false_check, print, totals};
 use crate::progress::grouped;
+use crate::report::answer::Rows;
 use crate::report::stop::{ConfigFault, StopCause};
 use crate::report::transcript::{
     Behavior, Failure, InitCheck, Item, Message, OrderedTranscript, Raising, Stack, StopTranscript,
@@ -20,7 +21,7 @@ use warpspec_abi::wire::{StopDisposition, StopTag};
 use warpspec_interp::{
     CheckError, CheckMessages, CoverageReport, DiagnosticStack, EvaluationDiagnostic, InitCount,
     InitDiagnostic, InitialContext, NumeralSite, PostconditionHeld, PostconditionOutcome, SpecLoc,
-    Stats, TableauError, Verdict,
+    Stats, TableauError,
 };
 use warpspec_syntax::cfg::ErrorKind;
 use warpspec_value::{TlcError, TlcException};
@@ -90,7 +91,20 @@ impl Stream {
     }
 
     fn unexpected(self, class: &str, code: u16, error: &dyn Display) {
-        self.nested(1000, &format!("TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {class}\n: "), (code, error), "");
+        self.exception(
+            "See the User Output or TLC Console for clues to what happened.",
+            class,
+            (code, error),
+        );
+    }
+
+    fn exception(self, context: &str, class: &str, reason: (u16, &dyn Display)) {
+        let prefix = format!(
+            "TLC threw an unexpected exception.\n\
+             This was probably caused by an error in the spec or model.\n\
+             {context}\nThe exception was a {class}\n: "
+        );
+        self.nested(1000, &prefix, reason, "");
     }
 
     pub(super) fn failure(self, failure: &Failure<'_>) {
@@ -220,6 +234,38 @@ impl Stream {
         }
     }
 
+    // DFID names a failed check without nesting its cause. Exceptions that escape
+    // the step instead carry the context and class from MP.ECGeneralMsg
+    fn dfid_failure(self, failure: &Failure<'_>) {
+        match failure {
+            Failure::InvariantRaised { name, .. } => {
+                self.emit(2111, 1, format_args!("Evaluating invariant {name} failed."))
+            }
+            Failure::ActionPropertyRaised { name, .. } => self.emit(
+                2113,
+                1,
+                format_args!("Evaluating action property {name} failed."),
+            ),
+            Failure::NextRaised(error) => match error.exception() {
+                Some(exception) => self.exception(
+                    "The error occurred when TLC was computing the set of next states.",
+                    // FastTool sets no source. Only the later CallStackTool pass
+                    // wraps a value operation in a FingerprintException
+                    match (error, exception) {
+                        (CheckError::Raised(TlcError::Sourced(_)), _)
+                        | (_, TlcException::Runtime) => "java.lang.RuntimeException",
+                        (_, TlcException::Eval | TlcException::Fingerprint) => {
+                            exception.java_class()
+                        }
+                    },
+                    raised(error),
+                ),
+                None => self.emit(check_code(error), 1, error),
+            },
+            _ => self.failure(failure),
+        }
+    }
+
     /// `ModelChecker` reports an exception computing a successor as unexpected, inside a
     /// `RuntimeException` frame, unless it is a standard module's `EvalException`
     fn next(self, error: &CheckError) {
@@ -335,7 +381,16 @@ impl Stream {
         match stack {
             Stack::Unknown => self.unplaced(),
             Stack::Caught(diagnostic) => self.caught(diagnostic),
-            Stack::Frames(frames) => self.frames(frames),
+            Stack::Dfid(stack) => match stack {
+                DiagnosticStack::Nested(frames) => self.frames(frames.iter()),
+                DiagnosticStack::Fingerprint {
+                    frames,
+                    source,
+                    pushed,
+                } => self.frames(frames.iter().chain(source).chain(pushed)),
+                DiagnosticStack::State { source } => self.frames(std::iter::once(source)),
+            },
+            Stack::Frames(frames) => self.frames(frames.iter()),
         }
     }
 
@@ -356,17 +411,16 @@ impl Stream {
             } => positions(frames.iter().chain(source).chain(pushed)),
             // `FingerprintException.getTrace` with no call stack numbers its one entry itself
             DiagnosticStack::State { source } => format!("0) {}", source.location()),
-            DiagnosticStack::Nested(frames) => return self.frames(frames),
+            DiagnosticStack::Nested(frames) => return self.frames(frames.iter()),
         };
         self.emit(2147, 1, format_args!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n{at}\n\nReason:\n{fault}"));
     }
 
-    fn frames(self, frames: &[SpecLoc]) {
-        let stack = if frames.is_empty() {
-            "    The error call stack is empty.".to_string()
-        } else {
-            positions(frames.iter())
-        };
+    fn frames<'a>(self, frames: impl Iterator<Item = &'a SpecLoc>) {
+        let mut stack = positions(frames);
+        if stack.is_empty() {
+            stack.push_str("    The error call stack is empty.");
+        }
         self.emit(2103, 1, format_args!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{stack}\n"));
     }
 
@@ -551,20 +605,8 @@ impl Render for Tlc<'_> {
             self.preamble();
             self.start(&resolved.warnings, None);
         }
-        let shown = Shown {
-            // the depth-first checker closes a search its bound cut off without a word
-            bounded: self.0.dfid.is_some_and(|bound| {
-                let stats = resolved.stats.as_ref();
-                stats.is_some_and(|t| t.depth.saturating_add(1) >= u64::from(bound))
-            }),
-            bare_states: self.0.dfid.is_some()
-                && matches!(
-                    resolved.answer.verdict(),
-                    Verdict::Deadlock | Verdict::NextError { .. }
-                ),
-        };
         for item in live.rest(finished.transcript) {
-            self.item(item, shown);
+            self.item(item, resolved.rows);
         }
         self.finish(resolved.code)
     }
@@ -630,35 +672,28 @@ impl Render for Tlc<'_> {
 
 const BAD_CONFIG: u16 = 5002;
 
-/// What the depth-first checker words its own way
-#[derive(Clone, Copy)]
-struct Shown {
-    /// The search ended at its depth bound
-    bounded: bool,
-    /// States are listed without their actions
-    bare_states: bool,
-}
-
 impl Tlc<'_> {
     fn stream(&self) -> Stream {
         self.0.stream
     }
 
-    fn item(&self, item: &Item<'_>, shown: Shown) {
+    fn item(&self, item: &Item<'_>, rows: Rows) {
         let s = self.stream();
         let dfid = self.0.dfid.is_some();
         match item {
             Item::Print { values, .. } => self.print(values),
-            Item::Message(message) => self.message(message, shown),
+            Item::Message(message) => self.message(message),
             Item::Behavior(behavior) => s.behavior(*behavior),
             Item::Row(TraceRow {
                 in_header: true, ..
             }) => {}
-            Item::Row(row) if shown.bare_states => s.emit(
-                2216,
-                4,
-                format_args!("{}:\n{}\n", row.number, row.variables),
-            ),
+            Item::Row(row) if rows == Rows::Bare => {
+                s.emit(2216, 4, format_args!("{}:\n{}", row.number, row.variables))
+            }
+            // DFID's invariant printer leaves the action field blank
+            Item::Row(row) if dfid => {
+                s.emit(2217, 4, format_args!("{}: \n{}", row.number, row.variables))
+            }
             Item::Row(row) => s.row(row),
             Item::Ending(ending) => {
                 s.ending(ending);
@@ -693,7 +728,7 @@ impl Tlc<'_> {
         }
     }
 
-    fn message(&self, message: &Message<'_>, shown: Shown) {
+    fn message(&self, message: &Message<'_>) {
         let s = self.stream();
         match message {
             Message::Startup(messages) => self.warnings(messages),
@@ -707,13 +742,13 @@ impl Tlc<'_> {
             ),
             Message::CheckingLiveness(stats) => s.checking_liveness(stats),
             Message::LivenessChecked => s.liveness_checked(),
+            Message::Failed(failure) if self.0.dfid.is_some() => s.dfid_failure(failure),
             Message::Failed(failure) => s.failure(failure),
             // TLC lists every failure where it met it
             Message::Found(_) => {}
             Message::Unrecovered(error) => s.unrecovered(*error),
             Message::Unresolved(why) => s.unresolved(why),
             Message::Walked(walked) => s.walked(walked),
-            Message::Completed if shown.bounded => {}
             Message::Completed => s.emit(
                 2193,
                 0,
@@ -735,12 +770,8 @@ impl Tlc<'_> {
     pub(crate) fn head(&self, opening: &OrderedTranscript<'_>, stale: &[String], engine: &str) {
         self.preamble();
         self.start(stale, Some(engine));
-        let shown = Shown {
-            bounded: false,
-            bare_states: false,
-        };
         for item in opening.items() {
-            self.item(item, shown);
+            self.item(item, Rows::Full);
         }
     }
 

@@ -151,8 +151,7 @@ pub enum Verdict {
         action: Option<String>,
         message: CheckError,
         cause: NextCause,
-        /// Whether TLC's liveness step on the state it was expanding left its replay of the
-        /// state to run, which decides the exit
+        /// The breadth-first call-stack flag or the outcome of DFID's diagnostic pass
         keep_call_stack: KeepCallStack,
         /// The error came before Next generated any successor of the state, with deadlock
         /// checking, so TLC checked the state for a deadlock too, which without `-continue`
@@ -208,6 +207,7 @@ pub enum Verdict {
         property: String,
         message: CheckError,
         cause: NextCause,
+        /// The breadth-first call-stack flag or the outcome of DFID's diagnostic pass
         keep_call_stack: KeepCallStack,
     },
     /// TLC rejected the temporal formula before checking states (exit 255)

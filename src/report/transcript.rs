@@ -4,7 +4,7 @@
 //! finalizers' checks and the totals, as TLC does. Every renderer and the `-userFile` read that
 //! order and none computes its own, so no two can disagree. A check that stops with no answer
 //! has a [`StopTranscript`] instead, which can hold only what a stop may show
-use super::answer::{Answer, Diff, Resolved, covers_trace};
+use super::answer::{Answer, Resolved, Rows, covers_trace};
 use super::stop::{StopExtras, StopNotice};
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
@@ -195,6 +195,8 @@ pub(crate) enum Raising<'a> {
 pub(crate) enum Stack<'a> {
     Unknown,
     Caught(&'a EvaluationDiagnostic),
+    /// DFID reports the replay's locations, not its exception
+    Dfid(&'a DiagnosticStack),
     Frames(&'a [SpecLoc]),
 }
 
@@ -621,11 +623,15 @@ impl<'a> Builder<'a> {
         if matches!(verdict, Verdict::LivenessViolated { .. }) {
             self.message(Message::LivenessChecked);
         }
-        if resolved.code == 0 {
+        if resolved.code == 0
+            && resolved
+                .dfid
+                .is_none_or(|dfid| dfid.tlc_completed(&report.stats))
+        {
             self.message(Message::Completed);
         }
         self.phase(PrintPhase::Replay)?;
-        self.placed(verdict, init, messages.evaluation.as_deref());
+        self.placed(resolved, init, report);
         if !self.placed.iter().all(|placed| *placed) {
             return Err(TranscriptError::UnplacedPrint);
         }
@@ -1107,10 +1113,16 @@ impl<'a> Builder<'a> {
     /// Where TLC says the error was raised, after what evaluating Init again to place it printed
     fn placed(
         &mut self,
-        verdict: &Verdict,
+        resolved: &Resolved<'_>,
         init: Option<&'a InitDiagnostic>,
-        replay: Option<&'a EvaluationDiagnostic>,
+        report: &'a Report,
     ) {
+        let verdict = resolved.answer.verdict();
+        let replay = || match report.messages.evaluation.as_deref() {
+            Some(diagnostic) if resolved.dfid.is_some() => Stack::Dfid(&diagnostic.stack),
+            Some(diagnostic) => Stack::Caught(diagnostic),
+            None => Stack::Unknown,
+        };
         let phase = PrintPhase::Replay;
         let replayed = init_replay(verdict, init).iter();
         self.items
@@ -1121,6 +1133,22 @@ impl<'a> Builder<'a> {
             Some(InitDiagnostic::Fingerprint { .. }) | None => Stack::Unknown,
         };
         let stack = match verdict {
+            Verdict::InvariantError {
+                at: InvariantErrorAt::Successor(outcome),
+                ..
+            }
+            | Verdict::NextError {
+                keep_call_stack: KeepCallStack::Recorded(outcome),
+                ..
+            }
+            | Verdict::ActionPropertyError {
+                keep_call_stack: KeepCallStack::Recorded(outcome),
+                ..
+            } => match outcome {
+                Replay::Raised { .. } => replay(),
+                Replay::Deadlock => Stack::Frames(&[]),
+                Replay::Quiet | Replay::Skipped | Replay::Violated(_) => return,
+            },
             Verdict::NextError {
                 message,
                 keep_call_stack: KeepCallStack::Kept,
@@ -1130,7 +1158,7 @@ impl<'a> Builder<'a> {
                 message,
                 keep_call_stack: KeepCallStack::Kept,
                 ..
-            } if message.exception().is_some() => replay.map_or(Stack::Unknown, Stack::Caught),
+            } if message.exception().is_some() => replay(),
             Verdict::InitError {
                 at: InitStep::Predicate | InitStep::State(_),
                 ..
@@ -1142,7 +1170,7 @@ impl<'a> Builder<'a> {
             | Verdict::InitPropertyError { .. } => of_init(),
             Verdict::Continued(_) => match of_init() {
                 Stack::Unknown => return,
-                stack @ (Stack::Caught(_) | Stack::Frames(_)) => stack,
+                stack => stack,
             },
             Verdict::Passed
             | Verdict::NoNextAction
@@ -1153,7 +1181,6 @@ impl<'a> Builder<'a> {
             | Verdict::Assumption { .. }
             | Verdict::SpecError { .. }
             | Verdict::TemporalError { .. }
-            | Verdict::InvariantError { .. }
             | Verdict::InitError { .. }
             | Verdict::NextError { .. }
             | Verdict::ActionPropertyError { .. }
@@ -1263,8 +1290,8 @@ impl<'a> States<'a> {
             Answer::Settled(_) => None,
         };
         let mut states = Self::with_trace(resolved.answer, trace)?;
-        if let Some(diff) = resolved.diff {
-            let whole_last = diff == Diff::Between;
+        if matches!(resolved.rows, Rows::DiffBetween | Rows::DiffRest) {
+            let whole_last = resolved.rows == Rows::DiffBetween;
             let last = states.0.len().saturating_sub(1);
             let lines: Vec<_> = states.0.iter().map(|s| fields(&s.variables)).collect();
             for (i, state) in states.0.iter_mut().enumerate().skip(1) {

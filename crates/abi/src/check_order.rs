@@ -820,11 +820,10 @@ pub enum DoNextError {
 }
 
 impl DoNextError {
-    /// Exit for a step whose replay encounters the same error. ModelChecker.modelCheckImpl
-    /// at 988–1058 replays only with keepCallStack. Naturals.Plus at 58–75 throws
-    /// EvalException(2178) on integer overflow; ModelChecker.doNextFailed at 78–94
-    /// preserves its code, which EC.ExitStatus.errorConstantToExitStatus maps to 255
-    pub const fn repeated_exit(
+    /// Exit for a step that raised while computing Next or checking an action property
+    /// BFS verifies that replay raises the same error, but DFID records what replay
+    /// actually found, even if a register write changed the step
+    pub const fn step_exit(
         self,
         mode: CheckMode,
         stack: KeepCallStack,
@@ -839,11 +838,23 @@ impl DoNextError {
                 RaisedKind::Undefined => Some(75),
                 _ => replay_exit(kind),
             },
-            (ReplayRule::Off | ReplayRule::Recorded, _) => Some(match self {
-                Self::Next => 255,
-                Self::ActionProperty => 13,
-                Self::PrunedInvariant | Self::KeptInvariant => 76,
-            }),
+            (ReplayRule::Recorded, KeepCallStack::Recorded(replay)) => {
+                Some(recorded_replay_exit(replay, self.step_code()))
+            }
+            (ReplayRule::Off, KeepCallStack::Kept | KeepCallStack::Cleared) => {
+                Some(self.step_code())
+            }
+            (ReplayRule::Recorded, KeepCallStack::Kept | KeepCallStack::Cleared)
+            | (ReplayRule::Off | ReplayRule::Override { .. }, KeepCallStack::Recorded(_)) => None,
+        }
+    }
+
+    /// Exit for the original step where the exception class does not decide it
+    const fn step_code(self) -> u8 {
+        match self {
+            Self::Next => 255,
+            Self::ActionProperty => 13,
+            Self::PrunedInvariant | Self::KeptInvariant => 76,
         }
     }
 
@@ -856,18 +867,13 @@ impl DoNextError {
     /// standard module's own code (255)
     pub const fn recorded_exit(self, kind: RaisedKind) -> u8 {
         match (self, kind) {
-            (Self::KeptInvariant | Self::PrunedInvariant, _) => 76,
-            (Self::ActionProperty, _) => 13,
             (Self::Next, RaisedKind::Assert) => 14,
-            (
-                Self::Next,
-                RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined | RaisedKind::Unknown,
-            ) => 255,
+            _ => self.step_code(),
         }
     }
 
-    /// Whether the replay meets this same error again before anything else can raise. Every
-    /// successor generated before the failing one passed its checks already, and the replay
+    /// Whether a breadth-first replay must meet this error before anything else can raise
+    /// Each successor before the failing one passed its checks already, and the replay
     /// checks the same ones against a fingerprint set that only grew, so only an error the
     /// replay skips can let a later successor's raise decide the exit
     pub const fn replay_meets_it_again(self) -> bool {
@@ -942,8 +948,10 @@ impl ReplayCheck {
     }
 }
 
-/// TLC's `keepCallStack` once an error stopped its breadth-first search while it expanded a
-/// state, which decides whether TLC replays that state. `Worker.run` calls
+/// How the checker handled replay after an error while expanding a state
+///
+/// In breadth-first search, TLC's `keepCallStack` decides whether TLC replays the state
+/// where expansion failed. `Worker.run` calls
 /// `doNextCheckLiveness` on the state whatever stopped its successors (offset 182, past the
 /// handler at 128 that records an error computing them), and so runs `LiveCheck.addNextState`
 /// over the successors it put in its `SetOfStates` so far (`Worker.isSeenState`, before their
@@ -961,6 +969,8 @@ pub enum KeepCallStack {
     Kept,
     /// The liveness step on the state raised an error, so TLC replays nothing
     Cleared,
+    /// DFID clears the error latch, so its next iteration can record a different failure
+    Recorded(ReplayOutcome),
 }
 
 impl KeepCallStack {
@@ -987,6 +997,8 @@ pub enum ReplayOutcome {
     /// raised first ([`KeepCallStack::Cleared`]), or a depth-first search stopped in its last
     /// level, whose loop ends before the replay
     Skipped,
+    /// DFID found no successors with deadlock checking enabled (EC 2114)
+    Deadlock,
     /// The replay ended at this check, which was false
     Violated(ViolatedCheck),
     /// The replay threw an error at `check` first, of class `kind` where the run tells it
@@ -1014,16 +1026,19 @@ pub const fn replay_exit(kind: RaisedKind) -> Option<u8> {
 /// (12) for a false invariant and EC 2111 (76) for one that raised, on a successor it had not
 /// seen or one a constraint prunes, EC 2112 or 2113 (13) for a false or raising `[][A]_v`
 /// conjunct, and EC 1000 (255) for any `Throwable` computing a successor or its constraints,
-/// a false `Assert` too, so the class of an error never matters
+/// a false `Assert` too, so the class of an error never matters. An enabled deadlock check
+/// records EC 2114 (11) if replay generated no successors
 pub const fn recorded_replay_exit(replay: ReplayOutcome, stands: u8) -> u8 {
     match replay {
         ReplayOutcome::Quiet | ReplayOutcome::Skipped => stands,
+        ReplayOutcome::Deadlock => 11,
         ReplayOutcome::Violated(ViolatedCheck::Invariant) => 12,
         ReplayOutcome::Violated(ViolatedCheck::ActionProperty) => 13,
         ReplayOutcome::Raised { check, .. } => match check {
-            ReplayCheck::Invariant | ReplayCheck::PrunedInvariant => 76,
-            ReplayCheck::ActionProperty => 13,
-            ReplayCheck::Next => 255,
+            ReplayCheck::Invariant => DoNextError::KeptInvariant.step_code(),
+            ReplayCheck::PrunedInvariant => DoNextError::PrunedInvariant.step_code(),
+            ReplayCheck::ActionProperty => DoNextError::ActionProperty.step_code(),
+            ReplayCheck::Next => DoNextError::Next.step_code(),
         },
     }
 }
@@ -1043,7 +1058,7 @@ pub const fn later_invariant_error_exit(
     replay: ReplayOutcome,
 ) -> Option<u8> {
     let stands = match mode.error_latch() {
-        ErrorLatch::LatchFirst => Some(76),
+        ErrorLatch::LatchFirst => Some(DoNextError::KeptInvariant.step_code()),
         ErrorLatch::LastRaiseWins => match own {
             Some(RaisedKind::Assert) => Some(14),
             Some(
@@ -1059,7 +1074,10 @@ pub const fn later_invariant_error_exit(
                 kind: Some(kind), ..
             },
         ) => replay_exit(kind),
-        (ReplayRule::Override { .. }, ReplayOutcome::Raised { kind: None, .. }) => None,
+        (
+            ReplayRule::Override { .. },
+            ReplayOutcome::Raised { kind: None, .. } | ReplayOutcome::Deadlock,
+        ) => None,
         (
             ReplayRule::Override { .. },
             ReplayOutcome::Quiet | ReplayOutcome::Skipped | ReplayOutcome::Violated(_),
@@ -1265,11 +1283,7 @@ mod tests {
             Some(OtherSuccessor::Failed(1))
         );
         assert_eq!(
-            DoNextError::Next.repeated_exit(
-                CheckMode::Bfs,
-                KeepCallStack::Kept,
-                RaisedKind::Module
-            ),
+            DoNextError::Next.step_exit(CheckMode::Bfs, KeepCallStack::Kept, RaisedKind::Module),
             Some(255)
         );
     }
@@ -1657,6 +1671,7 @@ mod tests {
         assert_eq!(exit(ReplayOutcome::Quiet), Some(76));
         // `-dfid 2` stops in its last level, which runs no replay
         assert_eq!(exit(ReplayOutcome::Skipped), Some(76));
+        assert_eq!(exit(ReplayOutcome::Deadlock), Some(11));
         // a false invariant on the sibling, kept or pruned
         assert_eq!(
             exit(ReplayOutcome::Violated(ViolatedCheck::Invariant)),

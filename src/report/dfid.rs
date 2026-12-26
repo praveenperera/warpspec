@@ -3,12 +3,13 @@ use super::{Output, answer::Resolved};
 use serde_json::{Value, json};
 use std::num::NonZeroU32;
 use warpspec_abi::check_order::CheckMode;
-use warpspec_interp::Stats;
+use warpspec_interp::{LiveEffects, ReadyRun, Stats};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Dfid {
-    pub(crate) bound: NonZeroU32,
-    pub(crate) deadlock: bool,
+    bound: NonZeroU32,
+    deadlock: bool,
+    init_only: bool,
 }
 
 impl Output {
@@ -24,6 +25,20 @@ impl Output {
 }
 
 impl Dfid {
+    pub(crate) fn new(bound: NonZeroU32, ready: &ReadyRun<'_, LiveEffects>) -> Self {
+        Self {
+            bound,
+            deadlock: ready.checks_deadlock(),
+            init_only: !ready.has_actions(),
+        }
+    }
+
+    // TLC returns immediately with no actions. Otherwise even an empty initial
+    // queue enters level two, and success is announced on the following iteration
+    pub(super) fn tlc_completed(self, stats: &Stats) -> bool {
+        self.init_only || stats.depth.max(1).saturating_add(1) < u64::from(self.bound.get())
+    }
+
     // only the iteration after the last discovery proves exhaustion
     fn complete(self, stats: &Stats) -> bool {
         stats.depth < u64::from(self.bound.get())

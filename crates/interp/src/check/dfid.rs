@@ -18,28 +18,38 @@ use crate::check::recovery::RecoverFrom;
 use crate::check::report::{InitCount, Stats, Trace};
 use crate::check::search::Search;
 use crate::check::store::node_id;
-use crate::check::verdict::{CheckError, NextCause, Verdict};
+use crate::check::verdict::{CheckError, NextCause, Replay, Verdict};
 use crate::check::witness::{Evidence, RowPlan, mismatch, require};
 use warpspec_abi::search_counts::DfidCounts;
 use warpspec_abi::wire::claim::{Admission, DfidExit, SearchExit, Visit};
+
+/// Whether the search totals already include the vectors built during replay
+pub(super) enum ReplayCounts {
+    Included,
+    AddVectors,
+}
 
 /// A full vector must fit before any state in it can be checked
 #[derive(Default)]
 pub(super) struct Batch(BudgetedVec<(Vec<Option<Value>>, crate::action::Act)>);
 
 impl Batch {
+    pub(super) fn check_size(len: usize, limit: u64) -> R<()> {
+        if len as u64 >= limit {
+            return Err(Fault::eval(format!(
+                "Too many possible next states for the last state in the trace (>{limit})."
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn collect(
         &mut self,
         m: &Machine<'_>,
         vars: &[Option<Value>],
         act: &crate::action::Act,
     ) -> R<bool> {
-        if self.0.len() as u64 >= m.prog.max_set_size {
-            return Err(Fault::eval(format!(
-                "Too many possible next states for the last state in the trace (>{}).",
-                m.prog.max_set_size
-            )));
-        }
+        Self::check_size(self.0.len(), m.prog.max_set_size)?;
         let label = || "DFID action vector".to_owned();
         m.limits.memory.admit_value_growth(
             (vars.len() as u64).saturating_mul(std::mem::size_of::<Option<Value>>() as u64),
@@ -149,6 +159,18 @@ impl<E: Evidence> Search<'_, '_, E> {
         if self.prog.uses_random_search {
             m.seed_state_rng(&source);
         }
+        let fail = |search: &mut Self, f: Failure, counts, buf: &mut Vec<_>| {
+            search.claimed_totals()?;
+            let f = E::accept(search, f)?;
+            let decision = search.recover(RecoverFrom::Verified(&f))?;
+            // only a subsequent iteration can run TLC's call-stack tool
+            let result = if replay && f.keeps_call_stack() {
+                search.replay_actions(id, &source, depth, buf, &f, counts)?
+            } else {
+                (Replay::Skipped, None)
+            };
+            search.failed_after(f, result, decision).map(Some)
+        };
         for index in 0..self.recovery_actions()? {
             let mut batch = Batch::default();
             let mut collect =
@@ -169,19 +191,22 @@ impl<E: Evidence> Search<'_, '_, E> {
                 Ok(_) => return Err(Fault::unsupported("DFID action composition counts")),
                 Err(f) => {
                     self.evidence.generated(f.split)?;
-                    if replay {
-                        self.credit(emitted)?;
-                    }
+                    // a generation fault's claim already counts the earlier vectors twice
+                    let counts = match self.evidence.row_plan() {
+                        RowPlan::Claimed(_) => ReplayCounts::Included,
+                        RowPlan::Counted => ReplayCounts::AddVectors,
+                    };
                     let (message, cause) =
                         CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)?;
-                    return self.dfid_failure(Failure::Next(Broken {
+                    let failure = Failure::Next(Broken {
                         from: id,
                         action: f.action,
                         message,
                         cause,
                         successor: f.partial.map(|p| (Rc::from(p.vars), p.label)),
                         then_deadlocked: false,
-                    }));
+                    });
+                    return fail(self, failure, counts, &mut buf);
                 }
             }
             let batch = batch.states();
@@ -203,14 +228,15 @@ impl<E: Evidence> Search<'_, '_, E> {
                         "Successor state is not completely specified by the next-state action. The following {noun} {verb} not defined: {}.",
                         missing.join(", ")
                     ));
-                    return self.dfid_failure(Failure::Next(Broken {
+                    let failure = Failure::Next(Broken {
                         from: id,
                         action: Some(act.name.clone()),
                         message,
                         cause: NextCause::Incomplete,
                         successor: Some((Rc::from(values), act.label())),
                         then_deadlocked: false,
-                    }));
+                    });
+                    return fail(self, failure, ReplayCounts::Included, &mut buf);
                 };
                 let fault = self.successor(
                     id,
@@ -224,22 +250,19 @@ impl<E: Evidence> Search<'_, '_, E> {
                     &mut fresh,
                 )?;
                 if let Some(f) = fault {
-                    if replay && f.keeps_call_stack() {
-                        // the next iteration starts by diagnosing this parent, with a fresh error latch
-                        self.claimed_totals()?;
-                        let f = E::accept(self, f)?;
-                        let decision = self.recover(RecoverFrom::Verified(&f))?;
-                        let result = self.replay_actions(id, &source, depth, &mut buf, &f)?;
-                        return self.failed_after(f, result, decision).map(Some);
-                    }
-                    return self.dfid_failure(f);
+                    return fail(self, f, ReplayCounts::AddVectors, &mut buf);
                 }
                 emitted += 1;
                 self.within_limits()?;
             }
         }
         if emitted == 0 && self.prog.check_deadlock {
-            return self.dfid_failure(Failure::Deadlock(id));
+            return fail(
+                self,
+                Failure::Deadlock(id),
+                ReplayCounts::Included,
+                &mut buf,
+            );
         }
         Ok(None)
     }
@@ -251,11 +274,6 @@ impl<E: Evidence> Search<'_, '_, E> {
             .checked_add(count)
             .ok_or_else(|| Fault::unsupported("DFID count overflow"))?;
         Ok(())
-    }
-
-    fn dfid_failure(&mut self, f: Failure) -> R<Option<(Verdict, Option<Trace>)>> {
-        self.claimed_totals()?;
-        self.failed(f).map(Some)
     }
 
     /// Takes the claimed search's totals at its failure, which the witness's own path cannot

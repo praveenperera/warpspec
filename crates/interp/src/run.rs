@@ -691,6 +691,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.prog.hir.vars.is_empty()
     }
 
+    /// Whether startup split Next into at least one action
+    pub fn has_actions(&self) -> bool {
+        !self.m.actions.get().expect("startup split").is_empty()
+    }
+
     /// Whether the configured search checks deadlocks
     pub fn checks_deadlock(&self) -> bool {
         self.prog.check_deadlock
