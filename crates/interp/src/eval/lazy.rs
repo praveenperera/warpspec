@@ -213,7 +213,10 @@ impl<'p> Machine<'p> {
                         }
                         let fenv = Some(frame.clone());
                         let res = self.eval_lazy_mode(&d.body, &fenv, cx, mode)?;
-                        if keep {
+                        let may_keep = from.keeps_values()
+                            || (d.memo
+                                && matches!(&res, Callable::Val(v, _) if value::can_reuse(v)));
+                        if may_keep {
                             memo.put_callable(cx, &res, Some(frame), &self.lazy.cyclic_frames);
                         }
                         Ok(res)

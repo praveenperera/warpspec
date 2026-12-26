@@ -135,10 +135,6 @@ fn held_lazy_sets_refuse_on_conversion_dependent_repeats_and_pass_otherwise() {
             r#"x' \in UNION {{y \in ((SUBSET {1}) \cup (SUBSET {1, 2})) : TRUE}, {{1}}}"#,
         ),
         (
-            "HeldPredUnionSecond",
-            r#"x' \in UNION {{{1}}, {y \in ((SUBSET {1}) \cup (SUBSET {1, 2})) : TRUE}}"#,
-        ),
-        (
             "HeldProdUnionFirst",
             r#"x' \in UNION {(((SUBSET {1}) \cup (SUBSET {1, 2})) \X {0}), {<<{1}, 0>>}}"#,
         ),
@@ -166,6 +162,12 @@ fn held_lazy_sets_refuse_on_conversion_dependent_repeats_and_pass_otherwise() {
 
     // neighboring supported cases with exact TLC counts
     for (name, next, want_distinct, want_generated) in [
+        (
+            "HeldPredUnionSecond",
+            r#"x' \in UNION {{{1}}, {y \in ((SUBSET {1}) \cup (SUBSET {1, 2})) : TRUE}}"#,
+            4,
+            21,
+        ),
         (
             "PredOverCupDirect",
             r#"x' \in {y \in ((SUBSET {1}) \cup (SUBSET {1, 2})) : TRUE}"#,
@@ -453,6 +455,119 @@ fn state_stored_lazy_sets_and_constant_containers_match_tlc() {
             }
             let (code, v) = check(&tla, &cfg, backend, &mode);
             let at = format!("{name} {backend} {mode:?}: {v}");
+            assert_clean_refusal(code, &v, &at);
+        }
+    }
+}
+
+/// `compareTo` conversion caching, action/init `LET` non-sharing, constant factor sizing,
+/// bare constant `Unreduced` conversion, and `TLCEval` of recursive functions match TLC
+/// across `interp` and `auto-cold`
+#[test]
+fn compare_to_let_scoping_and_tlceval_recursive_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    for (name, inv, want_code) in [
+        (
+            "CmpCapSecondOk",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) T == {{{}}, S} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+            0,
+        ),
+        (
+            "CmpCapTupleOk",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) T == {<<{{}}>>, <<S>>} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+            0,
+        ),
+        (
+            "CmpCapFirstErr",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) T == {S, {{}}} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+            75,
+        ),
+        (
+            "CmpFunSetSecondOk",
+            r#"LET S == [{} -> SUBSET {x, "a"}] T == {{<<>>}, S} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+            0,
+        ),
+        (
+            "TlcEvalRecOk",
+            r#"LET f[y \in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN IsFiniteSet(TLCEval(f)) /\ IsFiniteSet(SUBSET TLCEval(f))"#,
+            0,
+        ),
+    ] {
+        check_inv_across_backends(
+            dir.path(),
+            name,
+            "Integers, FiniteSets, TLC",
+            inv,
+            want_code,
+        );
+    }
+
+    // exact-count checks on `interp` and `auto-cold`
+    for (name, body, want_distinct, want_generated) in [
+        (
+            "ConstProdSortConverted",
+            "VARIABLES x, y\nS == <<((SUBSET {1}) \\cup (SUBSET {1, 2})) \\X {0}>>\nInit == x = 0 /\\ y = 0\nNext == Cardinality({{}, S[1]}) = 2 /\\ x' = 1 /\\ y' \\in S[1]",
+            5,
+            21,
+        ),
+        (
+            "ConstProdCheckCardConverted",
+            "VARIABLES x, y\nS == <<((SUBSET {1}) \\cup (SUBSET {1, 2})) \\X {0}>>\nCheck(u) == Cardinality(u[1]) = 4\nInit == x = 0 /\\ y = 0\nNext == Check(S) /\\ x' = 1 /\\ y' \\in S[1]",
+            5,
+            21,
+        ),
+        (
+            "BareConstFilterCard",
+            "VARIABLES x, y\nS == {z \\in ((SUBSET {1}) \\cup (SUBSET {1, 2})) : TRUE}\nInit == x = 0 /\\ y = 0\nNext == Cardinality(S) > 0 /\\ x' = 1 /\\ y' \\in S",
+            5,
+            21,
+        ),
+        (
+            "ActionLetProdFresh",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == LET S == ((SUBSET {1}) \\cup (SUBSET {1, 2})) \\X {0} IN Cardinality(S) > 0 /\\ x' = 1 /\\ y' \\in S",
+            5,
+            31,
+        ),
+    ] {
+        let tla = format!("---- MODULE {name} ----\nEXTENDS Integers, FiniteSets\n{body}\n====\n");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            let (d, g, _) = counts(&v);
+            assert_eq!((d, g), (want_distinct, want_generated), "{at}");
+        }
+    }
+
+    // action/init LET tuple with unconverted lazy union refuses cleanly rather than giving 21 or 4
+    for (name, body) in [
+        (
+            "ActionLetTupleRefused",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == LET S == <<((SUBSET {1}) \\cup (SUBSET {1, 2}))>> IN Cardinality(S[1]) = 4 /\\ x' = 1 /\\ y' \\in S[1]",
+        ),
+        (
+            "InitLetTupleRefused",
+            "VARIABLE x\nInit == LET S == <<((SUBSET {1}) \\cup (SUBSET {1, 2}))>> IN Cardinality(S[1]) = 4 /\\ x \\in S[1]\nNext == x' = x",
+        ),
+    ] {
+        let tla = format!("---- MODULE {name} ----\nEXTENDS Integers, FiniteSets\n{body}\n====\n");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
             assert_clean_refusal(code, &v, &at);
         }
     }

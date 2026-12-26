@@ -429,15 +429,13 @@ fn lazy_cup_cap_diff_and_union_emptiness_match_tlc() {
 /// and are refused cleanly, while direct and duplicate-free walks match TLC
 #[test]
 fn held_lazy_sets_with_conversion_dependent_repeats_refuse_cleanly() {
-    // both orders of `UNION {{y \in ...}, {{1}}}` (TLC generates 29 vs 21 depending on sort order)
+    // `UNION {F, {{1}}}` calls `{{1}}.compareTo(F)` which leaves `F` unconverted (29 gen), so
+    // the held lazy set refuses cleanly, while `UNION {{{1}}, F}` calls `F.compareTo({{1}})`
+    // which converts `F` in place (21 gen, 4 dist) and matches TLC
     for (name, next) in [
         (
             "held_pred_first",
             r#"x' \in UNION {{y \in ((SUBSET {1}) \cup (SUBSET {1, 2})) : TRUE}, {{1}}}"#,
-        ),
-        (
-            "held_pred_second",
-            r#"x' \in UNION {{{1}}, {y \in ((SUBSET {1}) \cup (SUBSET {1, 2})) : TRUE}}"#,
         ),
         (
             "held_prod_first",
@@ -457,8 +455,19 @@ fn held_lazy_sets_with_conversion_dependent_repeats_refuse_cleanly() {
         .refuses();
     }
 
-    // neighboring supported cases: direct `SetPred` over `SetCup` (25 gen, 4 dist) and held
-    // `SetPred` whose raw walk is already sorted and duplicate-free (7 gen, 2 dist)
+    // neighboring supported cases: `UNION {{{1}}, F}` where sort converts `F` in place
+    // (21 gen, 4 dist), direct `SetPred` over `SetCup` (25 gen, 4 dist), and held `SetPred`
+    // whose raw walk is already sorted and duplicate-free (7 gen, 2 dist)
+    Model::new(
+        "held_pred_second",
+        "Integers",
+        r#"VARIABLE x
+Init == x = {1}
+Next == x' \in UNION {{{1}}, {y \in ((SUBSET {1}) \cup (SUBSET {1, 2})) : TRUE}}"#,
+        "",
+    )
+    .ends(End::Pass, 21, 4);
+
     Model::new(
         "pred_over_cup_direct",
         "Integers",
@@ -867,4 +876,224 @@ fn state_fingerprinted_lazy_sets_walk_settled_while_constant_containers_refuse()
         "",
     )
     .refuses();
+}
+
+/// TLC's `compareTo` converts and caches the left-hand lazy set (`SetCap`, `SetOfFcns`,
+/// `SetPred`, `SetOfTuples`, etc.) just as `equals` does, so sorting `{{{}}, S}` or
+/// `{<<{{}}>>, <<S>>}` marks `S` converted while the reversed order `{S, {{}}}` does not
+#[test]
+fn compare_to_conversion_cache_matches_tlc() {
+    for (name, inv, end, generated, distinct) in [
+        (
+            "cmp_cap_second_converts",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) T == {{{}}, S} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+            End::Pass,
+            2,
+            1,
+        ),
+        (
+            "cmp_cap_first_unconverted",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) T == {S, {{}}} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "cmp_cap_in_tuple",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) T == {<<{{}}>>, <<S>>} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+            End::Pass,
+            2,
+            1,
+        ),
+        (
+            "cmp_cap_in_record",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) T == {[k |-> {{}}], [k |-> S]} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+            End::Pass,
+            2,
+            1,
+        ),
+        (
+            "cmp_cap_in_function",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) T == {[i \in {1} |-> {{}}], [i \in {1} |-> S]} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+            End::Pass,
+            2,
+            1,
+        ),
+        (
+            "cmp_filter_over_cap",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) F == {z \in S : TRUE} T == {{{}}, F} IN Cardinality(T) = 1 /\ (CHOOSE y \in F : TRUE) = {}"#,
+            End::Pass,
+            2,
+            1,
+        ),
+        (
+            "cmp_funset_second_converts",
+            r#"LET S == [{} -> SUBSET {x, "a"}] T == {{<<>>}, S} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+            End::Pass,
+            2,
+            1,
+        ),
+        (
+            "cmp_funset_first_unconverted",
+            r#"LET S == [{} -> SUBSET {x, "a"}] T == {S, {<<>>}} IN Cardinality(T) = 1 /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "cmp_filter_over_funset",
+            r#"LET S == [{} -> SUBSET {x, "a"}] F == {z \in S : TRUE} T == {{<<>>}, F} IN Cardinality(T) = 1 /\ (CHOOSE y \in F : TRUE) = <<>>"#,
+            End::Pass,
+            2,
+            1,
+        ),
+    ] {
+        Model::new(
+            name,
+            "Integers, FiniteSets",
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == {inv}"),
+            "INVARIANT Inv",
+        )
+        .ends(end, generated, distinct);
+    }
+
+    // constant-level held product/cap/diff/filter converted via left-hand `compareTo` or
+    // `Cardinality` sizing inner factors matches TLC's exact 21/5 count
+    for (name, body, generated, distinct) in [
+        (
+            "const_prod_converted_by_sort",
+            "VARIABLES x, y\nS == <<((SUBSET {1}) \\cup (SUBSET {1, 2})) \\X {0}>>\nInit == x = 0 /\\ y = 0\nNext == Cardinality({{}, S[1]}) = 2 /\\ x' = 1 /\\ y' \\in S[1]",
+            21,
+            5,
+        ),
+        (
+            "const_cap_converted_by_sort",
+            "VARIABLES x, y\nS == <<((SUBSET {1}) \\cup (SUBSET {1, 2})) \\cap (SUBSET {1, 2})>>\nInit == x = 0 /\\ y = 0\nNext == Cardinality({{}, S[1]}) = 2 /\\ x' = 1 /\\ y' \\in S[1]",
+            21,
+            5,
+        ),
+        (
+            "const_diff_converted_by_sort",
+            "VARIABLES x, y\nS == <<((SUBSET {1}) \\cup (SUBSET {1, 2})) \\ {{9}}>>\nInit == x = 0 /\\ y = 0\nNext == Cardinality({{}, S[1]}) = 2 /\\ x' = 1 /\\ y' \\in S[1]",
+            21,
+            5,
+        ),
+        (
+            "const_filter_converted_by_sort",
+            "VARIABLES x, y\nS == <<{z \\in ((SUBSET {1}) \\cup (SUBSET {1, 2})) : TRUE}>>\nInit == x = 0 /\\ y = 0\nNext == Cardinality({{}, S[1]}) = 2 /\\ x' = 1 /\\ y' \\in S[1]",
+            21,
+            5,
+        ),
+        (
+            "const_prod_converted_by_check_card",
+            "VARIABLES x, y\nS == <<((SUBSET {1}) \\cup (SUBSET {1, 2})) \\X {0}>>\nCheck(u) == Cardinality(u[1]) = 4\nInit == x = 0 /\\ y = 0\nNext == Check(S) /\\ x' = 1 /\\ y' \\in S[1]",
+            21,
+            5,
+        ),
+        (
+            "bare_const_filter_after_card",
+            "VARIABLES x, y\nS == {z \\in ((SUBSET {1}) \\cup (SUBSET {1, 2})) : TRUE}\nInit == x = 0 /\\ y = 0\nNext == Cardinality(S) > 0 /\\ x' = 1 /\\ y' \\in S",
+            21,
+            5,
+        ),
+        (
+            "bare_const_cap_after_card",
+            "VARIABLES x, y\nS == ((SUBSET {1}) \\cup (SUBSET {1, 2})) \\cap (SUBSET {1, 2})\nInit == x = 0 /\\ y = 0\nNext == Cardinality(S) > 0 /\\ x' = 1 /\\ y' \\in S",
+            21,
+            5,
+        ),
+        (
+            "bare_const_diff_after_card",
+            "VARIABLES x, y\nS == ((SUBSET {1}) \\cup (SUBSET {1, 2})) \\ {{9}}\nInit == x = 0 /\\ y = 0\nNext == Cardinality(S) > 0 /\\ x' = 1 /\\ y' \\in S",
+            21,
+            5,
+        ),
+    ] {
+        Model::new(name, "Integers, FiniteSets", body, "").ends(End::Pass, generated, distinct);
+    }
+}
+
+/// TLC's `getInitStates` and `getNextStatesImpl` evaluate `LET` definitions fresh at each use
+/// without sharing `LazyValue` conversion caches across conjuncts, so action/init `LET` tuples
+/// and records never reuse a prior conjunct's conversion mark to drop duplicate states
+#[test]
+fn action_and_init_let_bindings_do_not_share_lazy_conversion_state() {
+    // action/init LET containers with unconverted lazy sets refuse cleanly rather than
+    // reporting 21 or 4 states where TLC generates 31 or 6
+    for (name, body) in [
+        (
+            "next_let_tuple_cup_card",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == LET S == <<((SUBSET {1}) \\cup (SUBSET {1, 2}))>> IN Cardinality(S[1]) = 4 /\\ x' = 1 /\\ y' \\in S[1]",
+        ),
+        (
+            "next_let_tuple_union_card",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == LET S == <<UNION {SUBSET {1}, SUBSET {1, 2}}>> IN Cardinality(S[1]) = 4 /\\ x' = 1 /\\ y' \\in S[1]",
+        ),
+        (
+            "next_let_record_cup_card",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == LET S == [a |-> ((SUBSET {1}) \\cup (SUBSET {1, 2}))] IN Cardinality(S.a) = 4 /\\ x' = 1 /\\ y' \\in S.a",
+        ),
+        (
+            "next_let_tuple_cup_neq",
+            "VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == LET S == <<((SUBSET {1}) \\cup (SUBSET {1, 2}))>> IN S[1] # {} /\\ x' = 1 /\\ y' \\in S[1]",
+        ),
+        (
+            "init_let_tuple_cup_card",
+            "VARIABLE x\nInit == LET S == <<((SUBSET {1}) \\cup (SUBSET {1, 2}))>> IN Cardinality(S[1]) = 4 /\\ x \\in S[1]\nNext == x' = x",
+        ),
+    ] {
+        Model::new(name, "Integers, FiniteSets", body, "").refuses();
+    }
+
+    // bare product inside an action LET evaluates fresh on `y' \in S`, yielding TLC's 31/5
+    Model::new(
+        "next_let_product_fresh",
+        "Integers, FiniteSets",
+        "VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == LET S == ((SUBSET {1}) \\cup (SUBSET {1, 2})) \\X {0} IN Cardinality(S) > 0 /\\ x' = 1 /\\ y' \\in S",
+        "",
+    )
+    .ends(End::Pass, 31, 5);
+
+    // action LET `S` is not shared across `Cardinality(S)` and `CHOOSE y \in S`, so TLC exits 75
+    Model::new(
+        "next_let_cap_choose_fresh_err",
+        "Integers, FiniteSets",
+        "VARIABLE x\nInit == x = 0\nNext == LET S == (SUBSET {}) \\cap (SUBSET {x, \"a\"}) IN Cardinality(S) = 1 /\\ (CHOOSE y \\in S : TRUE) = {} /\\ x' = 0",
+        "",
+    )
+    .ends(End::Eval, 1, 1);
+}
+
+/// `TLCEval` converts `FcnLambdaValue` (recursive and unbuilt functions) to `FcnRcdValue` via
+/// `toFcnRcd`, so `IsFiniteSet(TLCEval(f))` and `IsFiniteSet(SUBSET TLCEval(f))` succeed
+#[test]
+fn tlc_eval_converts_recursive_and_unbuilt_functions_to_fcn_rcd() {
+    for (name, body) in [
+        (
+            "tlceval_rec_interval",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN IsFiniteSet(TLCEval(f)) /\\ IsFiniteSet(SUBSET TLCEval(f)) /\\ ToString(TLCEval(f)) = \"<<1, 1, 1>>\"",
+        ),
+        (
+            "tlceval_rec_enum_int",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in {0, 1}] == IF y = 0 THEN 0 ELSE f[y - 1] IN IsFiniteSet(TLCEval(f)) /\\ IsFiniteSet(SUBSET TLCEval(f))",
+        ),
+        (
+            "tlceval_rec_enum_str",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in {\"a\", \"b\"}] == IF y = \"a\" THEN 0 ELSE f[\"a\"] IN IsFiniteSet(TLCEval(f)) /\\ IsFiniteSet(SUBSET TLCEval(f))",
+        ),
+        (
+            "tlceval_rec_prod",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in (1..2) \\X {0}] == IF y[1] = 1 THEN 1 ELSE f[<<y[1] - 1, 0>>] IN IsFiniteSet(TLCEval(f))",
+        ),
+        (
+            "tlceval_unbuilt",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in SUBSET {1}] == y IN IsFiniteSet(TLCEval(f)) /\\ IsFiniteSet(SUBSET TLCEval(f))",
+        ),
+        (
+            "tlceval_rec_top",
+            "VARIABLE x\nf[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1]\nInit == x = 0\nNext == x' = 0\nInv == IsFiniteSet(TLCEval(f)) /\\ IsFiniteSet(SUBSET TLCEval(f))",
+        ),
+    ] {
+        Model::new(name, "Integers, FiniteSets, TLC", body, "INVARIANT Inv").ends(End::Pass, 2, 1);
+    }
 }

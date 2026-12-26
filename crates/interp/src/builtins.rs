@@ -1946,8 +1946,11 @@ impl<'p> Machine<'p> {
 
     /// `S \cap T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
-        let lazy =
-            (!is_reducible(&a) && !is_reducible(&b)).then(|| Lazy::Cap(a.clone(), b.clone()));
+        let lazy = (!is_reducible(&a)
+            && !is_reducible(&b)
+            && (self.in_fold()
+                || (!value::contains_failed_filter(&a) && !value::contains_failed_filter(&b))))
+        .then(|| Lazy::Cap(a.clone(), b.clone()));
         listed_or_kept(self.list_intersect(a, b), lazy)
     }
 
@@ -2005,7 +2008,8 @@ impl<'p> Machine<'p> {
 
     /// `S \ T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_set_minus_vals(&self, a: Value, b: Value) -> R<Value> {
-        let lazy = (!is_reducible(&a)).then(|| Lazy::Diff(a.clone(), b.clone()));
+        let lazy = (!is_reducible(&a) && (self.in_fold() || !value::contains_failed_filter(&a)))
+            .then(|| Lazy::Diff(a.clone(), b.clone()));
         listed_or_kept(self.list_minus(a, b), lazy)
     }
 
@@ -2362,14 +2366,20 @@ fn java_enumerable(set: &Value, name: &str, budget: value::Budget<'_>) -> R<Memb
     }
 }
 
-/// `TLCEval(v)` as TLC forces it (`TLCEval.convert`): an unbuilt function is built, and a
-/// set is converted with `toSetEnum` ([`value::to_set_enum`]), normalized where TLC caches
-/// the call (`tlcEvalConst`)
+/// `TLCEval(v)` as TLC forces it (`TLCEval.convert`): a set is converted with `toSetEnum`
+/// ([`value::to_set_enum`]), normalized where TLC caches the call (`tlcEvalConst`), and a
+/// function, tuple, or record is converted with `toFcnRcd`
 fn tlc_eval(v: Value, cached: bool, budget: value::Budget<'_>) -> R<Value> {
-    if let Value::LazyFun(_) = v {
-        return Ok(crate::eval::concrete_function(&v, budget)?.into_owned());
+    if v.is_set() {
+        return value::to_set_enum(v, cached, budget);
     }
-    value::to_set_enum(v, cached, budget)
+    if let Some(fcn) = v.to_fcn_rcd(budget)? {
+        if cached {
+            fcn.deep_normalize(budget)?;
+        }
+        return Ok(fcn);
+    }
+    Ok(v)
 }
 
 impl<'p> Machine<'p> {

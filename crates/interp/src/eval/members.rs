@@ -246,6 +246,9 @@ impl Members {
                 // TLC sorts an unsorted set enumeration to walk it
                 Lazy::Unreduced(_, _, value::Origin::Enum) => {}
                 Lazy::Unreduced(xs, value::Walk::Elements, _) => {
+                    if l.is_converted() {
+                        return Ok(Self::Listed(set.members(budget)?));
+                    }
                     return Ok(Self::Walk(xs.clone()));
                 }
                 Lazy::Held(xs, Value::Lazy(hl)) => {

@@ -475,8 +475,22 @@ impl Value {
                 }
             }
             Self::Seq(xs, Dom::Tuple) => Self::Seq(xs.clone(), Dom::Interval),
-            Self::Seq(xs, Dom::Unbuilt) => Self::Seq(xs.clone(), Dom::Listed),
-            Self::Fun(kv, Dom::Unbuilt) => Self::Fun(kv.clone(), Dom::Listed),
+            Self::Seq(xs, Dom::Unbuilt) => {
+                let xs = if xs.order().is_lambda() {
+                    b.entries_of(xs, Order::Sorted)?
+                } else {
+                    xs.clone()
+                };
+                Self::Seq(xs, Dom::Listed)
+            }
+            Self::Fun(kv, Dom::Unbuilt) => {
+                let kv = if kv.order().is_lambda() {
+                    b.entries_of(kv, Order::Sorted)?
+                } else {
+                    kv.clone()
+                };
+                Self::Fun(kv, Dom::Listed)
+            }
             Self::Seq(xs, dom) if xs.order().is_lambda() => {
                 Self::Seq(b.entries_of(xs, Order::Sorted)?, *dom)
             }

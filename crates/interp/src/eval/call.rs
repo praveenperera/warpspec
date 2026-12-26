@@ -61,7 +61,8 @@ impl<'p> Machine<'p> {
                     return Err(Fault::unsupported("an operator used as a value"));
                 }
                 // an expression's LET keeps every value, as TLC keeps it, effects and all;
-                // one an action walks keeps only a value that cannot differ between uses
+                // one an action walks keeps only a value with no mutable lazy or order state
+                // that could differ between fresh TLC evaluations
                 let keep = d.memo || from.keeps_values();
                 if keep {
                     match memo.get_callable(cx, self.budget(), Some(frame)) {
@@ -75,7 +76,9 @@ impl<'p> Machine<'p> {
                         }) => {
                             let v =
                                 self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
-                            memo.put(cx, &v);
+                            if from.keeps_values() || crate::value::can_reuse(&v) {
+                                memo.put(cx, &v);
+                            }
                             return Ok(v);
                         }
                         None => {}
@@ -83,7 +86,7 @@ impl<'p> Machine<'p> {
                 }
                 let fenv = Some(frame.clone());
                 let v = self.eval(&d.body, &fenv, cx)?;
-                if keep {
+                if from.keeps_values() || (d.memo && crate::value::can_reuse(&v)) {
                     memo.put(cx, &v);
                 }
                 Ok(v)

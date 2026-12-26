@@ -25,8 +25,9 @@ enum Written<'p, 'e> {
 enum Keep<'e, 'p> {
     /// A global definition's kept value, which TLC sorts as it pre-evaluates it
     Global(&'e RefCell<Fold<Value>>),
-    /// A LET definition's kept value, which TLC keeps unsorted
-    Let(&'e Memo<'p>),
+    /// A LET or argument's kept value, which TLC keeps unsorted; when `always` is false
+    /// (action/init LET), store only values that cannot mutate in place across fresh uses
+    Let(&'e Memo<'p>, bool),
 }
 
 impl<'p> Machine<'p> {
@@ -119,7 +120,7 @@ impl<'p> Machine<'p> {
         if let Some(keep) = keeps {
             let built = match keep {
                 Keep::Global(_) => Value::set_unsized(members.clone(), budget, false),
-                Keep::Let(_) => Value::enumeration(members.clone(), budget),
+                Keep::Let(..) => Value::enumeration(members.clone(), budget),
             };
             match built {
                 Ok(v) => {
@@ -129,7 +130,11 @@ impl<'p> Machine<'p> {
                             self.clear_sources(&v)?;
                             *memo.borrow_mut() = Fold::Folded(v.clone());
                         }
-                        Keep::Let(memo) => memo.put(&xcx, &v),
+                        Keep::Let(memo, always) => {
+                            if always || value::can_reuse(&v) {
+                                memo.put(&xcx, &v);
+                            }
+                        }
                     }
                     if sorted {
                         return value::member(x, &v, budget);
@@ -213,7 +218,7 @@ impl<'p> Machine<'p> {
                         xs,
                         aenv.clone(),
                         *cx,
-                        Some(Keep::Let(memo)),
+                        Some(Keep::Let(memo, true)),
                     ))
                 }
                 (
@@ -260,7 +265,7 @@ impl<'p> Machine<'p> {
             xs,
             Some(frame.clone()),
             *cx,
-            keep.then_some(Keep::Let(memo)),
+            keep.then_some(Keep::Let(memo, from.keeps_values())),
         ))
     }
 
