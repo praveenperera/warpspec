@@ -2683,10 +2683,7 @@ impl ModuleBuilder {
             || self.meta.pruned_property != 0
             || self.meta.pruned_truncated != 0
             || any_pruned_slot
-            || self
-                .funcs
-                .iter()
-                .any(crate::rust_emit::func_has_sink_pruned))
+            || self.funcs.iter().any(func_has_sink_pruned))
             && (!self.meta.pruned_checks || !self.meta.pruned_lowered)
         {
             return Err(BuildError::InvalidMeta(
@@ -4812,6 +4809,94 @@ pub(crate) fn reachable_stmts(b: &Block) -> &[Stmt] {
         Some(last) => &b.stmts[..=last],
         None => &b.stmts,
     }
+}
+
+/// Visit expressions in reachable statements, including those in place indices
+pub(crate) fn visit_reachable<'a>(b: &'a Block, visit: &mut impl FnMut(&'a Expr)) {
+    fn in_expr<'a>(e: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
+        visit(e);
+        match &e.kind {
+            ExprKind::Block { body, .. } => visit_reachable(body, visit),
+            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| in_expr(x, visit)),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x) => in_expr(x, visit),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                in_expr(a, visit);
+                in_expr(b, visit);
+            }
+            ExprKind::Select(c, a, b) => {
+                in_expr(c, visit);
+                in_expr(a, visit);
+                in_expr(b, visit);
+            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| in_expr(x, visit)),
+            ExprKind::Call { args, .. } => args.iter().for_each(|a| match a {
+                Arg::Value(x) => in_expr(x, visit),
+                Arg::Place(p) => in_place(p, visit),
+            }),
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
+        }
+    }
+
+    fn in_place<'a>(p: &'a Place, visit: &mut impl FnMut(&'a Expr)) {
+        match p {
+            Place::Local(_) => {}
+            Place::Index(b, i) => {
+                in_place(b, visit);
+                in_expr(i, visit);
+            }
+            Place::Field(b, _) => in_place(b, visit),
+        }
+    }
+    for s in reachable_stmts(b) {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => in_expr(e, visit),
+            Stmt::Assign { place, value } => {
+                in_place(place, visit);
+                in_expr(value, visit);
+            }
+            Stmt::LetRef { place, .. } => in_place(place, visit),
+            Stmt::If { cond, then, els } => {
+                in_expr(cond, visit);
+                visit_reachable(then, visit);
+                if let Some(els) = els {
+                    visit_reachable(els, visit);
+                }
+            }
+            Stmt::While { cond, body } => {
+                in_expr(cond, visit);
+                visit_reachable(body, visit);
+            }
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                visit_reachable(body, visit);
+            }
+            Stmt::Switch { scrutinee, arms } => {
+                in_expr(scrutinee, visit);
+                for a in arms {
+                    visit_reachable(&a.body, visit);
+                }
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
+        }
+    }
+}
+
+/// Whether a reachable call reports a pruned successor
+pub(crate) fn func_has_sink_pruned(f: &Func) -> bool {
+    let mut found = false;
+    visit_reachable(&f.body, &mut |e| {
+        found |= matches!(e.kind, ExprKind::Sink(SinkCall::Pruned(_)));
+    });
+    found
 }
 
 fn block_diverges(b: &Block) -> bool {
