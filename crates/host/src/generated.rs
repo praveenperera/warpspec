@@ -145,6 +145,8 @@ pub trait Spec: 'static {
     fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out>
     where
         Self: Sized;
+    /// Whether [`Self::slot_of`] is the standard `((fp >> 32) * cap) >> 32` shift-multiply hash
+    const STANDARD_SLOT_HASH: bool = false;
     fn slot_of(fp: u64, cap: u64) -> u64;
     /// Sets the bits of the state atoms that hold in `s`, an initial state when `init` is set;
     /// nonzero names an atom that failed
@@ -300,6 +302,8 @@ impl<P: Spec> Spec for Wide<P> {
     fn narrow<V: Narrow<Self>>(_: V) -> Option<V::Out> {
         None
     }
+
+    const STANDARD_SLOT_HASH: bool = P::STANDARD_SLOT_HASH;
 
     #[inline(always)]
     fn slot_of(fp: u64, cap: u64) -> u64 {
@@ -1086,14 +1090,19 @@ pub(crate) use crate::check_order::{
 /// Why a state failed the invariants, parsed from a nonzero `invariants_hold` code
 pub type InvFailure = warpspec_abi::InvFailure<&'static str>;
 
-/// Decodes a nonzero `invariants_hold` code against `P`'s invariant names
-pub fn parse_inv_failure<P: Spec>(code: u32) -> Result<InvFailure> {
-    InvFailure::decode(code, |i| P::meta().invariant_names.get(i).copied()).ok_or_else(|| {
+/// Decodes a nonzero `invariants_hold` code against `meta`'s invariant names
+pub fn parse_inv_failure_meta(meta: &'static SpecMeta, code: u32) -> Result<InvFailure> {
+    InvFailure::decode(code, |i| meta.invariant_names.get(i).copied()).ok_or_else(|| {
         eyre!(
             "invariant code {code:#x} names none of {} invariants",
-            P::meta().invariant_names.len()
+            meta.invariant_names.len()
         )
     })
+}
+
+/// Decodes a nonzero `invariants_hold` code against `P`'s invariant names
+pub fn parse_inv_failure<P: Spec>(code: u32) -> Result<InvFailure> {
+    parse_inv_failure_meta(P::meta(), code)
 }
 
 /// What the spec stopped a run on. Expanding the states at depth `d` finds all three at once:
@@ -2733,6 +2742,16 @@ pub(crate) fn with_installed<M: Registry, F: WithModel<Out: Answer>>(args: &GenA
     }
 }
 
+/// Optional custom slot-hash callback for [`FpTable`]; `None` uses the standard shift-multiply
+/// hash `((fp >> 32) * cap) >> 32`
+pub(crate) type SlotHash = Option<fn(u64, u64) -> u64>;
+
+/// The [`SlotHash`] for `P`
+#[inline(always)]
+pub(crate) fn slot_hash<P: Spec>() -> SlotHash {
+    (!P::STANDARD_SLOT_HASH).then_some(P::slot_of)
+}
+
 /// Fingerprint keys in slots, each found by probing from the slot its low word gives: the CPU
 /// twin of the kernel's set, with one 64-bit word a slot for the 64-bit fingerprint and two
 /// (`lo`, `hi`) for a 128-bit one
@@ -2746,6 +2765,7 @@ pub(crate) fn with_installed<M: Registry, F: WithModel<Out: Answer>>(args: &GenA
 /// key whole
 pub(crate) struct FpTable<K: FpKey> {
     words: Box<[AtomicU64]>,
+    slot_hash: SlotHash,
     _key: std::marker::PhantomData<K>,
 }
 
@@ -2770,9 +2790,26 @@ pub(crate) enum Inserted {
 }
 
 impl<K: FpKey> FpTable<K> {
-    pub(crate) fn new(cap: u64) -> Result<Self> {
+    pub(crate) fn new(cap: u64, slot_hash: SlotHash) -> Result<Self> {
         const { assert!(K::WORDS == 1 || K::WORDS == 2, "a slot holds a key of one or two words") };
-        Ok(Self { words: zeroed_atomics(cap, K::WORDS as u64, "the fingerprint table")?, _key: std::marker::PhantomData })
+        Ok(Self {
+            words: zeroed_atomics(cap, K::WORDS as u64, "the fingerprint table")?,
+            slot_hash,
+            _key: std::marker::PhantomData,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_hash(&self) -> SlotHash {
+        self.slot_hash
+    }
+
+    #[inline(always)]
+    fn slot_of(&self, fp: u64, cap: u64) -> u64 {
+        match self.slot_hash {
+            None => ((fp >> 32) * cap) >> 32,
+            Some(f) => f(fp, cap),
+        }
     }
 
     /// Bytes one slot takes
@@ -2804,11 +2841,11 @@ impl<K: FpKey> FpTable<K> {
 
     /// Puts `fp` in the table, unless it is there
     #[inline(always)]
-    pub(crate) fn insert<P: Spec>(&self, fp: K) -> Inserted {
+    pub(crate) fn insert(&self, fp: K) -> Inserted {
         let words = &self.words;
         let cap = self.cap();
         let lo = fp.lo();
-        let mut i = P::slot_of(lo, cap);
+        let mut i = self.slot_of(lo, cap);
         for _ in 0..cap {
             let at = i as usize * K::WORDS;
             let slot = &words[at];
@@ -2874,17 +2911,17 @@ impl<K: FpKey> FpTable<K> {
 
     /// The word a probe for `fp` starts at
     #[inline(always)]
-    pub(crate) fn first_word<P: Spec>(&self, fp: K) -> Option<&AtomicU64> {
-        self.words.get(P::slot_of(fp.lo(), self.cap()) as usize * K::WORDS)
+    pub(crate) fn first_word(&self, fp: K) -> Option<&AtomicU64> {
+        self.words.get(self.slot_of(fp.lo(), self.cap()) as usize * K::WORDS)
     }
 
     /// The slot that holds `fp`; no insert may run concurrently
     #[inline(always)]
-    pub(crate) fn find_slot<P: Spec>(&self, fp: K) -> Option<usize> {
+    pub(crate) fn find_slot(&self, fp: K) -> Option<usize> {
         let words = &self.words;
         let cap = self.cap();
         let lo = fp.lo();
-        let mut i = P::slot_of(lo, cap);
+        let mut i = self.slot_of(lo, cap);
         for _ in 0..cap {
             let at = i as usize * K::WORDS;
             match words[at].load(Ordering::Relaxed) {
@@ -3235,20 +3272,20 @@ mod tests {
     fn a_lookup_probes_past_collisions_and_stops_at_empty_or_cap() {
         let _runtime = crate::rt::test_support::runtime_alone();
         type M = Collide<false>;
-        let table = FpTable::new(4).unwrap();
+        let table = FpTable::new(4, slot_hash::<M>()).unwrap();
         let fps = [10u64, 20, 30, 40];
         for &fp in &fps[..3] {
-            assert!(matches!(table.insert::<M>(fp), Inserted::Added(_)));
-            assert!(table.find_slot::<M>(fp).is_some());
+            assert!(matches!(table.insert(fp), Inserted::Added(_)));
+            assert!(table.find_slot(fp).is_some());
         }
-        assert_eq!(table.find_slot::<M>(fps[3]), None);
-        assert!(matches!(table.insert::<M>(fps[3]), Inserted::Added(_)));
+        assert_eq!(table.find_slot(fps[3]), None);
+        assert!(matches!(table.insert(fps[3]), Inserted::Added(_)));
         for &fp in &fps {
-            assert!(table.find_slot::<M>(fp).is_some());
+            assert!(table.find_slot(fp).is_some());
         }
         // table is completely full: absent key must still terminate and return false
-        assert_eq!(table.find_slot::<M>(99), None);
-        assert_eq!(table.insert::<M>(99), Inserted::Full);
+        assert_eq!(table.find_slot(99), None);
+        assert_eq!(table.insert(99), Inserted::Full);
     }
 
     /// Levels below the root of [`Collide`]'s binary tree
@@ -3481,7 +3518,7 @@ mod tests {
         // 4096 keys in 2048 pairs sharing a low word, inserted twice over by 8 threads in
         // different orders into a table with room for 8192
         let keys: Vec<Fp128> = (0..4096u64).map(|i| Fp128 { lo: (i >> 1) + 1, hi: i.rotate_left(17) | 1 }).collect();
-        let table = FpTable::<Fp128>::new(8192).unwrap();
+        let table = FpTable::<Fp128>::new(8192, slot_hash::<M>()).unwrap();
         let added = std::sync::atomic::AtomicU64::new(0);
         std::thread::scope(|sc| {
             for t in 0..8u64 {
@@ -3489,7 +3526,7 @@ mod tests {
                 sc.spawn(move || {
                     for j in 0..keys.len() as u64 {
                         let k = keys[((j * 2_654_435_761 + t * 977) % keys.len() as u64) as usize];
-                        match table.insert::<M>(k) {
+                        match table.insert(k) {
                             Inserted::Added(_) => {
                                 added.fetch_add(1, Ordering::Relaxed);
                             }
@@ -3507,9 +3544,9 @@ mod tests {
         want.sort_unstable();
         assert_eq!(held, want);
         for &k in &keys {
-            assert!(table.find_slot::<M>(k).is_some());
+            assert!(table.find_slot(k).is_some());
         }
         // a key that shares a held key's low word but not its high one is absent
-        assert_eq!(table.find_slot::<M>(Fp128 { lo: 1, hi: 7 }), None);
+        assert_eq!(table.find_slot(Fp128 { lo: 1, hi: 7 }), None);
     }
 }

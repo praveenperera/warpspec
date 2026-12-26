@@ -62,8 +62,9 @@ pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH, java_m
 pub use order::{Atom, Interner, MadeAt, NameRanks, TlcNameOrder, model_type};
 pub use scopes::{DeclId, Node, Scopes, Sym, SymKind};
 pub use shadow::{
-    JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS, is_te_spec_file,
-    same_module_text, shadowed_tlc_trace, user_module_override,
+    JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, ProbedPaths, STANDARD, STANDARD_OPS,
+    check_tlc_trace_shadows, check_user_module_overrides, is_te_spec_file, same_module_text,
+    shadowed_tlc_trace, user_module_override,
 };
 pub use startup::{
     CanonStartup, CheckerOptions, CompilerInput, IntegerPolicy, StartupOutput, StartupRegister,

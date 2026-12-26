@@ -139,16 +139,22 @@ unsafe impl Sync for Shared {}
 // SAFETY: as for Sync: the pointer is only followed between those two points
 unsafe impl Send for Shared {}
 
-/// Workers that live for one search; the caller is worker 0
-pub(crate) struct Pool<'s> {
+/// Workers that live for one search; the caller is worker 0. Additional worker threads are
+/// spawned lazily on the first batch that requests more than one worker, so serial runs avoid
+/// thread stack and allocator arena overhead
+pub(crate) struct Pool<'s, 'e> {
+    scope: &'s Scope<'s, 'e>,
+    max_workers: usize,
     shared: Arc<Shared>,
     threads: Vec<(ScopedJoinHandle<'s, ()>, Arc<Sleeper>)>,
+    /// Set once a thread spawn fails so later batches stop retrying
+    capped: bool,
 }
 
-impl<'s> Pool<'s> {
-    /// Starts `workers - 1` threads in `scope`, or as many as the system allows: the answer of
-    /// a search does not depend on how many it has
-    pub(crate) fn start<'e>(scope: &'s Scope<'s, 'e>, workers: NonZeroUsize) -> Self {
+impl<'s, 'e> Pool<'s, 'e> {
+    /// Creates a pool scoped to `scope` that may spawn up to `workers - 1` helper threads on
+    /// demand: the answer of a search does not depend on how many threads it starts
+    pub(crate) fn start(scope: &'s Scope<'s, 'e>, workers: NonZeroUsize) -> Self {
         let caller = Sleeper { asleep: AtomicBool::new(false), thread: std::thread::current() };
         let shared = Arc::new(Shared {
             gate: Apart(AtomicU64::new(0)),
@@ -157,42 +163,64 @@ impl<'s> Pool<'s> {
             panic: Mutex::new(None),
             caller,
         });
-        let mut pool = Self { shared, threads: Vec::new() };
-        for id in 1..workers.get().min(MOST) {
-            let shared = Arc::clone(&pool.shared);
+        Self { scope, max_workers: workers.get().min(MOST), shared, threads: Vec::new(), capped: false }
+    }
+
+    /// Ensures at least `want` helper threads are running, bounded by `max_workers - 1`
+    fn ensure_threads(&mut self, want: usize) {
+        let want = want.min(self.max_workers.saturating_sub(1));
+        if self.capped || self.threads.len() >= want {
+            return;
+        }
+        self.threads.reserve(want - self.threads.len());
+        let initial_done = self.shared.gate().batch();
+        for id in (self.threads.len() + 1)..=want {
+            let shared = Arc::clone(&self.shared);
             let (tell, told) = std::sync::mpsc::sync_channel::<Arc<Sleeper>>(1);
             let started = std::thread::Builder::new()
                 .name(format!("search-{id}"))
-                .spawn_scoped(scope, move || {
+                .spawn_scoped(self.scope, move || {
                     if let Ok(own) = told.recv() {
-                        work(&shared, &own, WorkerId(id));
+                        work(&shared, &own, WorkerId(id), initial_done);
                     }
                 });
-            let Ok(handle) = started else { break };
+            let Ok(handle) = started else {
+                self.capped = true;
+                break;
+            };
             let own = Arc::new(Sleeper { asleep: AtomicBool::new(false), thread: handle.thread().clone() });
             // the thread is at its `recv`, and takes nothing else
             let _ = tell.send(Arc::clone(&own));
-            pool.threads.push((handle, own));
+            self.threads.push((handle, own));
         }
-        pool
     }
 
-    /// Threads the pool started, which never grows
+    /// Threads the pool has started so far
     #[cfg(test)]
     pub(crate) fn started(&self) -> usize {
         self.threads.len()
     }
 
-    /// Workers that run a piece of work, the caller included
+    /// Workers available to run a piece of work, the caller included
     pub(crate) fn workers(&self) -> NonZeroUsize {
-        NonZeroUsize::MIN.saturating_add(self.threads.len())
+        if self.capped {
+            NonZeroUsize::MIN.saturating_add(self.threads.len())
+        } else {
+            NonZeroUsize::new(self.max_workers).unwrap_or(NonZeroUsize::MIN)
+        }
     }
 
     /// Runs `f` on the caller and on up to `most - 1` other workers, those that begin before the
     /// caller is done. So `f` has to take its work in parts until none is left, and may count on
     /// no worker but the caller. Returns once each that began is done, resuming a panic of any
     pub(crate) fn run(&mut self, most: usize, f: &(dyn Fn(WorkerId) + Sync)) {
-        let most = most.min(self.threads.len() + 1);
+        let target = most.min(self.max_workers);
+        if target <= 1 {
+            f(WorkerId::CALLER);
+            return;
+        }
+        self.ensure_threads(target - 1);
+        let most = target.min(self.threads.len() + 1);
         if most <= 1 {
             f(WorkerId::CALLER);
             return;
@@ -233,7 +261,7 @@ impl<'s> Pool<'s> {
     }
 }
 
-impl Drop for Pool<'_> {
+impl Drop for Pool<'_, '_> {
     fn drop(&mut self) {
         self.shared.ending.store(true, Ordering::SeqCst);
         for (_, own) in &self.threads {
@@ -246,8 +274,7 @@ impl Drop for Pool<'_> {
     }
 }
 
-fn work(shared: &Shared, own: &Sleeper, id: WorkerId) {
-    let mut done = shared.gate().batch().wrapping_sub(1);
+fn work(shared: &Shared, own: &Sleeper, id: WorkerId, mut done: u32) {
     loop {
         let open = |gate: Gate| gate.batch() != done && gate.admits(id);
         own.wait(|| open(shared.gate()) || shared.ending.load(Ordering::SeqCst));
@@ -274,14 +301,17 @@ fn work(shared: &Shared, own: &Sleeper, id: WorkerId) {
 mod tests {
     use super::*;
 
-    fn with_pool<T>(workers: usize, f: impl FnOnce(&mut Pool<'_>) -> T) -> T {
+    fn with_pool<T>(workers: usize, f: impl FnOnce(&mut Pool<'_, '_>) -> T) -> T {
         std::thread::scope(|scope| f(&mut Pool::start(scope, workers.try_into().unwrap())))
     }
 
     #[test]
     fn a_batch_is_done_once_and_on_the_threads_the_pool_started() {
         with_pool(4, |pool| {
-            assert_eq!(pool.started(), 3);
+            // serial batches spawn no helper threads until a parallel batch asks for them
+            assert_eq!(pool.started(), 0);
+            pool.run(1, &|id| assert_eq!(id, WorkerId::CALLER));
+            assert_eq!(pool.started(), 0);
             let threads: Vec<Mutex<Option<std::thread::ThreadId>>> = (0..4).map(|_| Mutex::new(None)).collect();
             for round in 0..500 {
                 let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -303,7 +333,7 @@ mod tests {
     }
 
     /// Runs `f` with each worker of `most` inside at once
-    fn together(pool: &mut Pool<'_>, most: usize, f: impl Fn(WorkerId) + Sync) {
+    fn together(pool: &mut Pool<'_, '_>, most: usize, f: impl Fn(WorkerId) + Sync) {
         let met = std::sync::Barrier::new(most);
         pool.run(most, &|id| {
             met.wait();

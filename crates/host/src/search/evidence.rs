@@ -70,7 +70,7 @@ pub(crate) fn later_successors<P: Spec>(
             .map(|(state, kept)| {
                 let standing = if !kept {
                     Standing::Pruned {}
-                } else if table.contains::<P>(table.key::<P>(state))? {
+                } else if table.contains(table.key::<P>(state))? {
                     Standing::Visited {}
                 } else {
                     Standing::New {}

@@ -250,7 +250,7 @@ impl<P: Spec> Parents<'_, P> {
 
 /// What the workers of one span share
 struct Shared<'a, P: Spec> {
-    parents: Parents<'a, P>,
+    parents: &'a Parents<'a, P>,
     visited: &'a Visited,
     claims: &'a SpanClaims,
     checks: Checks,
@@ -262,13 +262,15 @@ struct Shared<'a, P: Spec> {
 
 /// Expands rows of a level on every worker
 pub(crate) struct Spans<P: Spec> {
+    max_workers: usize,
     workers: Vec<Mutex<Worker<P>>>,
-    claims: SpanClaims,
+    claims: Option<SpanClaims>,
     sizes: Sizes,
     /// Successors a span aims for, fewer after one row found the claims full
     target: usize,
     /// Whether the sizes are those the caller set, or for a store in files
     fixed: bool,
+    wide: bool,
     direct: Direct<P>,
 }
 
@@ -278,45 +280,74 @@ fn held<T>(slot: &mut Mutex<T>) -> &mut T {
 
 impl<P: Spec> Spans<P> {
     /// Rows past a stop may be expanded, and rows before it out of order, which only a `Quiet`
-    /// model allows
+    /// model allows. Worker buffers and the claims table are allocated lazily on the first
+    /// parallel span so bitmap and serial-direct searches pay nothing for them
     pub(crate) fn new(workers: usize, visited: &Visited, sizes: Option<Sizes>, _: Quiet) -> Result<Self> {
         let fixed = sizes.is_some();
         let sizes = sizes.unwrap_or_else(|| Sizes::new(workers, size_of::<Candidate<P::St>>(), visited.budget()));
+        Ok(Self {
+            max_workers: workers,
+            workers: Vec::new(),
+            claims: None,
+            sizes,
+            target: sizes.successors,
+            fixed,
+            wide: visited.wide(),
+            direct: Direct::new(),
+        })
+    }
+
+    fn new_worker() -> Mutex<Worker<P>> {
         let words = P::meta().live.step_atoms.div_ceil(64).max(1);
-        let workers = (0..workers)
-            .map(|_| {
-                Mutex::new(Worker {
-                    parents: Vec::new(),
-                    found: Vec::new(),
-                    rows: Vec::new(),
-                    pieces: Vec::new(),
-                    batch: Batch { keys: Vec::with_capacity(BATCH), states: Vec::with_capacity(BATCH) },
-                    fresh: Vec::with_capacity(BATCH),
-                    recent: vec![Fp128 { lo: 0, hi: 0 }; RECENT].into(),
-                    sources: Vec::new(),
-                    edges: Vec::new(),
-                    steps: Steps::default(),
-                    packer: Packer::new(P::W),
-                    bits: vec![0; words],
-                    scratch: FindScratch::default(),
-                    wanted: Vec::new(),
-                    keys: Vec::new(),
-                    known: Vec::new(),
-                    suspect: NONE,
-                    full: false,
-                    failed: None,
-                })
-            })
-            .collect();
-        let claims = SpanClaims::new(sizes.claims, visited.wide())?;
-        Ok(Self { workers, claims, sizes, target: sizes.successors, fixed, direct: Direct::new() })
+        Mutex::new(Worker {
+            parents: Vec::new(),
+            found: Vec::new(),
+            rows: Vec::new(),
+            pieces: Vec::new(),
+            batch: Batch { keys: Vec::with_capacity(BATCH), states: Vec::with_capacity(BATCH) },
+            fresh: Vec::with_capacity(BATCH),
+            // allocated on first non-liveness expand so liveness and unused workers pay nothing
+            recent: Box::default(),
+            sources: Vec::new(),
+            edges: Vec::new(),
+            steps: Steps::default(),
+            packer: Packer::new(P::W),
+            bits: vec![0; words],
+            scratch: FindScratch::default(),
+            wanted: Vec::new(),
+            keys: Vec::new(),
+            known: Vec::new(),
+            suspect: NONE,
+            full: false,
+            failed: None,
+        })
+    }
+
+    /// Ensures the claims table and at least `active` worker slots exist for a span of `work`
+    /// estimated successors, growing the claims table on demand up to `sizes.claims`
+    fn prepare_span(&mut self, active: usize, work: usize) -> Result<()> {
+        let active = active.clamp(1, self.max_workers);
+        if self.workers.len() < active {
+            self.workers.resize_with(active, Self::new_worker);
+        }
+        let want = if self.fixed {
+            self.sizes.claims
+        } else {
+            const MIN_CLAIMS: usize = 1 << 11;
+            work.saturating_mul(2).next_power_of_two().clamp(MIN_CLAIMS.min(self.sizes.claims as usize), self.sizes.claims as usize) as u32
+        };
+        let needs_grow = self.claims.as_ref().is_none_or(|c| c.slots() < want);
+        if needs_grow {
+            self.claims = Some(SpanClaims::new(want, self.wide)?);
+        }
+        Ok(())
     }
 
     /// Settles rows from the front of `rows`, states of the level being expanded. `fanout` is
     /// how many successors a row makes on average
     pub(crate) fn settle(
         &mut self,
-        pool: &mut Pool<'_>,
+        pool: &mut Pool<'_, '_>,
         on: Progress<'_, P>,
         rows: Range<usize>,
         fanout: usize,
@@ -326,23 +357,25 @@ impl<P: Spec> Spans<P> {
             self.fixed = true;
             self.sizes = self.sizes.filed(size_of::<Candidate<P::St>>(), budget);
             self.target = self.sizes.successors;
-            self.claims = SpanClaims::new(self.sizes.claims, on.visited.wide())?;
+            self.claims = Some(SpanClaims::new(self.sizes.claims, self.wide)?);
         }
         let work = rows.len().saturating_mul(fanout);
-        let alone = work <= self.sizes.small || (self.workers.len() == 1 && on.visited.is_bitmap());
+        let alone = work <= self.sizes.small || (self.max_workers == 1 && on.visited.is_bitmap());
         if alone && on.live.is_none() && on.visited.enters() {
             return self.direct.settle(pool, on.states, on.visited, on.lineage, rows, checks);
         }
         let most = (self.target / fanout.max(1)).clamp(1, MAX_ROWS - 1);
         let rows = rows.start..rows.end.min(rows.start + most);
+        let span_work = rows.len().saturating_mul(fanout.max(1));
         let workers = work.div_ceil(self.sizes.small.max(1));
-        self.span(pool, workers, on, rows, checks)
+        self.span(pool, workers, span_work, on, rows, checks)
     }
 
     fn span(
         &mut self,
-        pool: &mut Pool<'_>,
+        pool: &mut Pool<'_, '_>,
         most: usize,
+        span_work: usize,
         on: Progress<'_, P>,
         rows: Range<usize>,
         checks: Checks,
@@ -362,7 +395,7 @@ impl<P: Spec> Spans<P> {
             pieces.push(at..end);
             at = end;
         }
-        let cut = Apart(AtomicU32::new(NONE));
+        self.prepare_span(most.min(pieces.len()), span_work)?;
         let parents = match states.packed() {
             Some(packed) => Parents::Packed(packed),
             None => {
@@ -371,22 +404,58 @@ impl<P: Spec> Spans<P> {
                 Parents::Loaded(rows.start, loaded)
             }
         };
-        let shared = Shared::<P> { parents, visited, claims: &self.claims, checks, live: live.is_some(), cut: &cut };
-        self.generate(pool, most, &shared, &pieces);
-        if visited.files() {
-            self.resolve(pool, most, &shared);
+        let cut = Apart(AtomicU32::new(NONE));
+        let mut full;
+        loop {
+            cut.0.store(NONE, Ordering::Relaxed);
+            let claims = self.claims.as_ref().expect("claims prepared above");
+            let shared = Shared::<P> { parents: &parents, visited, claims, checks, live: live.is_some(), cut: &cut };
+            self.generate(pool, most, &shared, &pieces);
+            full = false;
+            for worker in &mut self.workers {
+                let worker = held(worker);
+                if let Some(e) = worker.failed.take() {
+                    return Err(e.into());
+                }
+                full |= std::mem::take(&mut worker.full);
+            }
+            let cur_claims = claims.slots();
+            // if the lazily-sized claims table overflowed on a sudden fan-out spike while still
+            // below `sizes.claims`, grow it and retry the span instead of falling back to an
+            // expensive ordered walk
+            if full && !self.fixed && cur_claims < self.sizes.claims {
+                for worker in &mut self.workers {
+                    let worker = held(worker);
+                    worker.pieces.clear();
+                    worker.found.clear();
+                    worker.rows.clear();
+                    worker.sources.clear();
+                    worker.edges.clear();
+                    worker.steps.clear();
+                    worker.batch.keys.clear();
+                    worker.batch.states.clear();
+                    worker.fresh.clear();
+                    worker.suspect = NONE;
+                }
+                let next_slots = cur_claims.saturating_mul(2).min(self.sizes.claims);
+                self.claims = Some(SpanClaims::new(next_slots, self.wide)?);
+                continue;
+            }
+            if visited.files() {
+                self.resolve(pool, most, &shared);
+            }
+            break;
         }
+        let claims = self.claims.as_ref().expect("claims prepared above");
 
         // a worker's index beside each of its pieces, in the span's order
         let mut made: Vec<(usize, Piece)> = Vec::with_capacity(pieces.len());
         let mut found = Vec::with_capacity(self.workers.len());
-        let mut full = false;
         for (i, worker) in self.workers.iter_mut().enumerate() {
             let worker = held(worker);
             if let Some(e) = worker.failed.take() {
                 return Err(e.into());
             }
-            full |= std::mem::take(&mut worker.full);
             made.extend(worker.pieces.drain(..).map(|piece| (i, piece)));
             found.push(std::mem::take(&mut worker.found));
         }
@@ -400,7 +469,7 @@ impl<P: Spec> Spans<P> {
             room.states = room.states.min(u64::from(u32::MAX).saturating_sub(states.len() as u64));
         }
         let won = if !checks.plain || live.is_some() || visited.numbers() || claimed > room.states || room.row != u64::MAX {
-            let (claims, recorded) = (&self.claims, live.is_some());
+            let recorded = live.is_some();
             let won = pool.map(most, made.len(), &|_, i| {
                 let (owner, piece) = &made[i];
                 Self::confirm(claims, &found[*owner][piece.found.clone()], checks, recorded, &cut.0)
@@ -415,7 +484,7 @@ impl<P: Spec> Spans<P> {
         let mut end = if cut.0.load(Ordering::Relaxed) == NONE { End::Clean } else { End::Suspect };
         if let Some((recorder, roots)) = live
             && let Some(won) = &won
-            && let Some((row, step)) = self.record((recorder, roots), &Expanded { made: &made, found: &found, won }, rows.start, states.len() as u32, limit)
+            && let Some((row, step)) = self.record((recorder, roots), claims, &Expanded { made: &made, found: &found, won }, rows.start, states.len() as u32, limit)
         {
             (limit, end) = (row, End::Stepped(step));
         }
@@ -436,7 +505,6 @@ impl<P: Spec> Spans<P> {
             }
             None if limit == 0 || !visited.needs_reserve(claimed) => (0, vec![0; made.len()]),
             None => {
-                let claims = &self.claims;
                 let per_piece = pool.map(most, made.len(), &|_, i| {
                     let (owner, piece) = &made[i];
                     found[*owner][piece.found.clone()]
@@ -457,9 +525,9 @@ impl<P: Spec> Spans<P> {
             }
         };
         if to_insert > 0 {
-            visited.reserve::<P>(Some(pool), to_insert)?;
+            visited.reserve(Some(pool), to_insert)?;
         }
-        let commit = Commit { claims: &self.claims, visited, files: visited.files(), start: rows.start, limit };
+        let commit = Commit { claims, visited, files: visited.files(), start: rows.start, limit };
         let kept: Vec<OnceLock<Kept>> = made.iter().map(|_| OnceLock::new()).collect();
         let taken: Vec<AtomicBool> = made.iter().map(|_| AtomicBool::new(false)).collect();
         let workers = &self.workers;
@@ -507,7 +575,7 @@ impl<P: Spec> Spans<P> {
             found.clear();
             worker.found = found;
             for slot in worker.known.drain(..) {
-                self.claims.clear(slot);
+                claims.clear(slot);
             }
             worker.rows.clear();
             worker.sources.clear();
@@ -529,7 +597,7 @@ impl<P: Spec> Spans<P> {
     }
 
     /// Expands `pieces`, consecutive rows, claiming each new state at its place
-    fn generate(&self, pool: &mut Pool<'_>, most: usize, shared: &Shared<'_, P>, pieces: &[Range<usize>]) {
+    fn generate(&self, pool: &mut Pool<'_, '_>, most: usize, shared: &Shared<'_, P>, pieces: &[Range<usize>]) {
         let (cut, start) = (&shared.cut.0, pieces.first().map_or(0, |ids| ids.start));
         let next = Apart(AtomicUsize::new(0));
         let workers = &self.workers;
@@ -539,7 +607,13 @@ impl<P: Spec> Spans<P> {
                 let index = next.0.fetch_add(1, Ordering::Relaxed);
                 let Some(ids) = pieces.get(index) else { return };
                 if turn == 0 {
-                    worker.recent.fill(Fp128 { lo: 0, hi: 0 });
+                    if !shared.live {
+                        if worker.recent.is_empty() {
+                            worker.recent = vec![Fp128 { lo: 0, hi: 0 }; RECENT].into();
+                        } else {
+                            worker.recent.fill(Fp128 { lo: 0, hi: 0 });
+                        }
+                    }
                     worker.suspect = NONE;
                 }
                 let first = (ids.start - start) as u32;
@@ -558,7 +632,7 @@ impl<P: Spec> Spans<P> {
     /// Looks up the keys the span claimed in a store of files, whose blocks a worker reads once
     /// for all it found there. The claim of a known key then names its discovery and no
     /// candidate
-    fn resolve(&self, pool: &mut Pool<'_>, most: usize, shared: &Shared<'_, P>) {
+    fn resolve(&self, pool: &mut Pool<'_, '_>, most: usize, shared: &Shared<'_, P>) {
         let workers = &self.workers;
         // a worker's own list may be long and another's empty, so none is tied to its thread
         let _ = pool.map(most, workers.len(), &|_, i| {
@@ -600,6 +674,7 @@ impl<P: Spec> Spans<P> {
     fn record(
         &self,
         (recorder, roots): (&mut Recorder<P>, u64),
+        claims: &SpanClaims,
         expanded: &Expanded<'_, P::St>,
         start: usize,
         mut next: u32,
@@ -622,14 +697,14 @@ impl<P: Spec> Spans<P> {
                         let c = &found[c as usize];
                         // a raised atom of a later state waits for TLC's step on the state that found it
                         recorder.admit_with(&c.state, false, &won.atoms, n)?;
-                        self.claims.number(c.slot, u64::from(next));
+                        claims.number(c.slot, u64::from(next));
                         next += 1;
                     }
                     kept.clear();
                     for edge in &worker.edges[piece.edges + counts[0].kept as usize..piece.edges + counts[1].kept as usize] {
                         let id = match edge.to {
                             To::Known(id) => u32::try_from(id)?,
-                            To::Claimed(slot) => self.claims.numbered(slot).ok_or_else(|| eyre!("checker error: a step to a state with no number"))?,
+                            To::Claimed(slot) => claims.numbered(slot).ok_or_else(|| eyre!("checker error: a step to a state with no number"))?,
                             To::Lost => return Err(eyre!("checker error: a step to a state that was never claimed")),
                         };
                         recorder.alias(id, &edge.state)?;
@@ -711,7 +786,7 @@ impl Commit<'_> {
         };
         let expect = |ahead: &Candidate<P::St>| {
             self.claims.expect_slot(ahead.slot);
-            self.visited.expect::<P>(ahead.key);
+            self.visited.expect(ahead.key);
         };
         let mut in_block = 0usize;
         let mut keep = |c: &Candidate<P::St>| {
@@ -721,7 +796,7 @@ impl Commit<'_> {
             }
             if self.files {
                 kept.filed.push((c.key, next));
-            } else if let Err(full) = self.visited.insert::<P>(c.key, next) {
+            } else if let Err(full) = self.visited.insert(c.key, next) {
                 kept.full.get_or_insert(full);
                 kept.missed.push((c.key, next));
             }
@@ -852,7 +927,7 @@ impl<P: Spec> Worker<P> {
             }
         }
         let keys = if filed { &[][..] } else { &batch.keys[..] };
-        shared.visited.look::<P>(keys, &mut self.scratch, |i, known| {
+        shared.visited.look(keys, &mut self.scratch, |i, known| {
             if shared.live {
                 let to = match known {
                     Some(Some(id)) => To::Known(id),
@@ -937,7 +1012,7 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, '_, P> {
             }
             *recent = key;
         }
-        self.shared.visited.expect::<P>(key);
+        self.shared.visited.expect(key);
         self.worker.batch.keys.push(key);
         self.worker.batch.states.push((at, *s));
         if self.worker.batch.keys.len() == BATCH
@@ -1449,5 +1524,296 @@ mod tests {
             at = range.end;
         }
         assert_eq!(blocks, 3, "600 new states must pack into 3 blocks of 256, 256, 88");
+    }
+
+    static FAN_SPIKE_ORDERED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Level 0: state 0 -> 300 low-fanout states (1..=300) plus 1 high-fanout trigger (301).
+    /// Level 1: each of 1..=300 emits 1 successor; state 301 suddenly emits 6,000 successors,
+    /// overflowing the initial 2,048-slot SpanClaims table
+    struct FanSpike;
+
+    impl Spec for FanSpike {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "fan_spike",
+                code: ModelCode::Generated(b"fan_spike"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 0,
+                    atom_names: &[],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            match s[0] {
+                0 => {
+                    for i in 1..=301u64 {
+                        sink.generated();
+                        sink.emit(&[i]);
+                    }
+                    301
+                }
+                1..=300 => {
+                    sink.generated();
+                    sink.emit(&[10_000 + s[0]]);
+                    1
+                }
+                301 => {
+                    for i in 0..6_000u64 {
+                        sink.generated();
+                        sink.emit(&[20_000 + i]);
+                    }
+                    6_000
+                }
+                _ => 0,
+            }
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            let mut x = s[0].wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (x ^ (x >> 31)).max(1)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(&[s[0].wrapping_add(1)])
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            FAN_SPIKE_ORDERED.fetch_add(1, Ordering::Relaxed);
+            let mut emit = |st: [u64; 1]| {
+                visit(OrderedBuild {
+                    slot: 0,
+                    copies: 1,
+                    cursor: &[],
+                    outcome: crate::generated::BuildOutcome::Kept,
+                    state: &st,
+                })
+            };
+            let mut n = 0u32;
+            match s[0] {
+                0 => {
+                    for i in 1..=301u64 {
+                        n += 1;
+                        if !emit([i]) {
+                            return OrderedWalk::Walked(n);
+                        }
+                    }
+                }
+                1..=300 => {
+                    n += 1;
+                    if !emit([10_000 + s[0]]) {
+                        return OrderedWalk::Walked(n);
+                    }
+                }
+                301 => {
+                    for i in 0..6_000u64 {
+                        n += 1;
+                        if !emit([20_000 + i]) {
+                            return OrderedWalk::Walked(n);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            OrderedWalk::Walked(n)
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn sudden_high_fanout_grows_claims_and_settles_without_suspect_fallback() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        FAN_SPIKE_ORDERED.store(0, Ordering::Relaxed);
+
+        // Exercise Spans::span directly with unfixed default sizes (initial MIN_CLAIMS = 2048)
+        let storage = Storage { table: Table::Exact, workers: NonZeroUsize::new(2), ..Default::default() };
+        let mut states = Discovered::<FanSpike>::new(None).unwrap();
+        let mut visited = Visited::new::<FanSpike>(&storage, super::super::visited::Numbering::KeysAlone).unwrap();
+        let mut lineage = Lineage::new(None).unwrap();
+        for x in 0..=301u64 {
+            assert_eq!(visited.admit::<FanSpike>(x, &[x]).unwrap(), super::super::visited::Admitted::New);
+            states.push(&[x]).unwrap();
+            if x == 0 {
+                lineage.push_root(0, 0).unwrap();
+            } else {
+                lineage.push(0, x - 1).unwrap();
+            }
+        }
+        let quiet = Quiet::of::<FanSpike>().unwrap();
+        let mut spans = Spans::<FanSpike>::new(2, &visited, None, quiet).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+        std::thread::scope(|scope| {
+            let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
+            // Call span() directly with low span_work=301 so initial SpanClaims starts at 2048
+            // slots, overflows on row 301's 6,000 successors, grows cleanly, and retries
+            let settled = spans
+                .span(
+                    &mut pool,
+                    2,
+                    301,
+                    Progress { states: &mut states, visited: &mut visited, lineage: &mut lineage, live: None },
+                    1..302,
+                    checks,
+                )
+                .unwrap();
+            assert!(matches!(settled.end, End::Clean), "spike must grow claims instead of falling back to Suspect");
+            assert_eq!(settled.rows, 301);
+            assert_eq!(settled.counts.generated, 6_300);
+            assert_eq!(settled.counts.inserted, 6_300);
+        });
+        assert!(
+            spans.claims.as_ref().expect("claims allocated").slots() >= 8_192,
+            "claims table must grow past initial 2048 slots"
+        );
+        assert_eq!(states.len(), 6_602);
+        assert_eq!(lineage.len(), 6_602);
+        assert_eq!(FAN_SPIKE_ORDERED.load(Ordering::Relaxed), 0);
+
+        // Full end-to-end search must also never invoke ordered_builds and report exact counts
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Scalar,
+            model: "fan_spike".to_owned().try_into().unwrap(),
+            words: 1.try_into().unwrap(),
+            deadlock: false,
+            liveness: false,
+            seen_states: false,
+            search: Search::Bfs,
+        };
+        let mut seen = Discoveries::<FanSpike>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, None).unwrap();
+        match exit {
+            SearchExit::Bfs(BfsExit::Finished { totals, roots }) => {
+                assert_eq!(roots, 1);
+                assert_eq!(totals.distinct, 6_602);
+                assert_eq!(totals.generated, 6_602);
+            }
+            other => panic!("expected Finished BFS, got {other:?}"),
+        }
+        assert_eq!(
+            FAN_SPIKE_ORDERED.load(Ordering::Relaxed),
+            0,
+            "full search must never fall back to ordered_builds on a fan-out spike"
+        );
     }
 }

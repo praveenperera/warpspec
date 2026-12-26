@@ -12,11 +12,11 @@ use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use warpspec_abi::FaultKind;
-use warpspec_lir::traced::{Event, Outcome, SlotShape, TRACE_FAULT_FN, TraceWalk};
+use warpspec_lir::traced::{Event, Outcome, TRACE_FAULT_FN, TraceWalk};
 use warpspec_lir::{VerifiedModule, opt};
 
 use crate::Error;
-use crate::image::Code;
+use crate::image::{Code, Export, Image, Reader};
 
 type WalkFn = unsafe extern "C" fn(*const u64, *mut TraceSink) -> u32;
 type FaultFn = unsafe extern "C" fn(*const u64, u32, *const u64) -> u32;
@@ -206,10 +206,125 @@ unsafe extern "C" fn on_build(
     })
 }
 
+/// Widths and flags a compiled trace walk needs at runtime
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TracedShape {
+    words: u64,
+    famw: u64,
+    family: bool,
+    pruned: bool,
+}
+
+/// A model's trace walks compiled to relocatable native code, ready to persist in `.wscode`
+/// or load against a search's [`crate::Hosts`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TracedImage {
+    image: Image,
+    shape: TracedShape,
+}
+
+impl TracedImage {
+    /// Compiles `m`'s trace walks to a relocatable image, against the checker's runtime when
+    /// `runtime` is set
+    pub fn compile(m: &VerifiedModule, runtime: bool) -> Result<Self, Error> {
+        let shape = m.shape().ok_or_else(|| {
+            Error::new(
+                "module",
+                "the model has no slot functions for a trace walk to call",
+            )
+        })?;
+        let shape = TracedShape {
+            words: shape.words,
+            famw: shape.famw,
+            family: shape.family,
+            pruned: shape.pruned,
+        };
+        let with = opt::optimize(m);
+        let exports = [
+            Export::plain(TraceWalk::Full.name()),
+            Export::plain(TraceWalk::Builds.name()),
+            Export::plain(TraceWalk::Ordered.name()),
+            Export::plain(TRACE_FAULT_FN),
+        ];
+        let image = Image::compile(&with, &exports, runtime)?;
+        Ok(TracedImage { image, shape })
+    }
+
+    /// Maps the compiled trace walks executable against `hosts`
+    pub fn load_in(&self, hosts: &crate::Hosts) -> Result<TracedModel, Error> {
+        let jit = self.image.load(hosts)?;
+        // SAFETY: the signatures below are the ones the image compiled these functions with: a
+        // reference is a pointer, a u32 an i32, the sink a pointer; the verifier fixed the
+        // walks' and `trace_fault`'s signatures
+        let (full, builds, ordered, fault) = unsafe {
+            let walk = |name: &str| {
+                jit.ptr(name)
+                    .map(|p| std::mem::transmute::<*const u8, WalkFn>(p))
+            };
+            let fault = std::mem::transmute::<*const u8, FaultFn>(jit.ptr(TRACE_FAULT_FN)?);
+            (
+                walk(TraceWalk::Full.name())?,
+                walk(TraceWalk::Builds.name())?,
+                walk(TraceWalk::Ordered.name())?,
+                fault,
+            )
+        };
+        Ok(TracedModel {
+            _code: jit.code,
+            shape: self.shape,
+            full,
+            builds,
+            ordered,
+            fault,
+        })
+    }
+
+    /// State width in `u64` words that these trace walks were compiled for
+    pub(crate) fn words(&self) -> u64 {
+        self.shape.words
+    }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.shape.words.to_le_bytes());
+        out.extend_from_slice(&self.shape.famw.to_le_bytes());
+        out.push(u8::from(self.shape.family));
+        out.push(u8::from(self.shape.pruned));
+        self.image.encode(out);
+    }
+
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, String> {
+        let words = r.u64()?;
+        let famw = r.u64()?;
+        let family = match r.take(1)?[0] {
+            0 => false,
+            1 => true,
+            b => return Err(format!("a traced family flag of {b}")),
+        };
+        let pruned = match r.take(1)?[0] {
+            0 => false,
+            1 => true,
+            b => return Err(format!("a traced pruned flag of {b}")),
+        };
+        if words == 0 {
+            return Err("a traced image of zero-word states".into());
+        }
+        let image = Image::decode(r)?;
+        Ok(TracedImage {
+            image,
+            shape: TracedShape {
+                words,
+                famw,
+                family,
+                pruned,
+            },
+        })
+    }
+}
+
 /// A model's trace walks, compiled to native code
 pub struct TracedModel {
     _code: Code,
-    shape: SlotShape,
+    shape: TracedShape,
     full: WalkFn,
     builds: WalkFn,
     ordered: WalkFn,
@@ -237,44 +352,7 @@ impl TracedModel {
     /// Compiles `m`'s trace walks against `hosts`: the checker's runtime, which a model that
     /// calls it needs, and the arena its search was compiled against
     pub fn compile_with(m: &VerifiedModule, hosts: &crate::Hosts) -> Result<Self, Error> {
-        let shape = *m.shape().ok_or_else(|| {
-            Error::new(
-                "module",
-                "the model has no slot functions for a trace walk to call",
-            )
-        })?;
-        let with = opt::optimize(m);
-        let exports = [
-            TraceWalk::Full.name(),
-            TraceWalk::Builds.name(),
-            TraceWalk::Ordered.name(),
-            TRACE_FAULT_FN,
-        ];
-        let jit = crate::jit(&with, &exports, hosts)?;
-        // SAFETY: the signatures below are the ones the image compiled these functions with: a
-        // reference is a pointer, a u32 an i32, the sink a pointer; the verifier fixed the
-        // walks' and `trace_fault`'s signatures
-        let (full, builds, ordered, fault) = unsafe {
-            let walk = |name: &str| {
-                jit.ptr(name)
-                    .map(|p| std::mem::transmute::<*const u8, WalkFn>(p))
-            };
-            let fault = std::mem::transmute::<*const u8, FaultFn>(jit.ptr(TRACE_FAULT_FN)?);
-            (
-                walk(TraceWalk::Full.name())?,
-                walk(TraceWalk::Builds.name())?,
-                walk(TraceWalk::Ordered.name())?,
-                fault,
-            )
-        };
-        Ok(TracedModel {
-            _code: jit.code,
-            shape,
-            full,
-            builds,
-            ordered,
-            fault,
-        })
+        TracedImage::compile(m, hosts.runtime.is_some())?.load_in(hosts)
     }
 
     /// Runs the walk `which` from `s`, handing `on` each event until it breaks; returns what

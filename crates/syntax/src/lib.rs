@@ -604,6 +604,8 @@ pub struct Checked {
     /// pay the exponential expansion cost of SANY's XML dump unless a caller asks for it
     dump: std::sync::OnceLock<Vec<String>>,
     sources: Vec<SourceFile>,
+    /// Candidate `.tla` paths probed and observed absent while resolving `sources`
+    absent_files: Vec<PathBuf>,
     /// The semantic graph and each file's module node in analysis order, when accepted
     resolved: Option<(sema::graph::Graph, Vec<sema::graph::NodeId>)>,
 }
@@ -650,6 +652,12 @@ impl Checked {
     /// the root file last); empty when loading failed
     pub fn sources(&self) -> &[SourceFile] {
         &self.sources
+    }
+
+    /// Candidate `.tla` paths the loader probed in search directories and observed absent while
+    /// resolving [`Self::sources`]; empty when loading failed
+    pub fn absent_files(&self) -> &[PathBuf] {
+        &self.absent_files
     }
 }
 

@@ -17,10 +17,13 @@ use super::product::Pair;
 use super::store::Mem;
 use super::{LiveSpill, Rec, SafetyCheckers, observe_alias, pack, product, replay_view, view_error};
 use crate::check_order::{AtomOn, AtomRaised, NextStateOutcome, state_key, walk_next_state_solutions};
-use crate::generated::{AtomAt, FpKey, Spec};
+use crate::generated::{AtomAt, FpKey, Spec, SpecMeta};
 
-/// The liveness graph of one claimed search
-pub(crate) struct Recorder<P: Spec> {
+type ReplayCycleFn = fn(&super::Graph, usize, &[Pair], &[Pair], Generated) -> Result<()>;
+
+/// Non-generic core of a claimed search's liveness graph
+struct RecorderCore {
+    meta: &'static SpecMeta,
     graph: Rec,
     mem: Mem,
     trackers: SafetyCheckers,
@@ -38,6 +41,11 @@ pub(crate) struct Recorder<P: Spec> {
     /// The atoms of a row the search did not evaluate already
     steps: Steps,
     found: Found,
+}
+
+/// The liveness graph of one claimed search
+pub(crate) struct Recorder<P: Spec> {
+    core: RecorderCore,
     state: std::marker::PhantomData<P>,
 }
 
@@ -88,7 +96,7 @@ impl Steps {
         }
         let m = P::meta();
         self.stepped |= P::live_step(s, t, false, more(&mut self.atoms, words(m.live.step_atoms))) != 0;
-        if reaches::<P>() {
+        if reaches(m) {
             self.reached |= P::live_tableau(t, more(&mut self.arrived, words(m.live.state_atoms))) != 0;
         }
         if m.view {
@@ -126,8 +134,7 @@ fn words(atoms: usize) -> usize {
 }
 
 /// Whether the graph's edges keep the atoms of the states their steps reached
-fn reaches<P: Spec>() -> bool {
-    let m = P::meta();
+fn reaches(m: &'static SpecMeta) -> bool {
     m.view && m.live.tableau.is_some_and(|t| !t.is_empty())
 }
 
@@ -164,36 +171,8 @@ pub(crate) struct Generated {
     pub kept: u64,
 }
 
-impl<P: Spec> Recorder<P> {
-    /// An empty graph kept within `spill`, or why the model's temporal checks cannot run on
-    /// the graph this search records
-    pub(crate) fn new(spill: &LiveSpill) -> Result<Self> {
-        use warpspec_abi::check_order::TemporalGraph;
-        let m = P::meta();
-        if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::Direct {
-            return Err(crate::HostStop::unsupported(
-                "temporal PROPERTIES under SYMMETRY, which need the graph of every state rather than of orbits",
-            )
-            .into());
-        }
-        Self::build(spill, m.view, false)
-    }
-
-    /// An empty full-state graph kept within `spill`, for temporal checks under SYMMETRY
-    pub(crate) fn new_full_states(spill: &LiveSpill) -> Result<Self> {
-        use warpspec_abi::check_order::TemporalGraph;
-        let m = P::meta();
-        if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::FullStates {
-            return Err(crate::HostStop::unsupported(
-                "full-state liveness graph requires SYMMETRY without VIEW",
-            )
-            .into());
-        }
-        Self::build(spill, false, true)
-    }
-
-    fn build(spill: &LiveSpill, track_view: bool, full_states: bool) -> Result<Self> {
-        let m = P::meta();
+impl RecorderCore {
+    fn build(m: &'static SpecMeta, state_words: usize, fp_words: usize, spill: &LiveSpill, track_view: bool, full_states: bool) -> Result<Self> {
         if track_view && m.live.has_safety_temporal() {
             return Err(crate::HostStop::unsupported(
                 "liveness under the cfg's VIEW: safety-temporal PROPERTIES are checked on concrete successors in TLC's tableau and may disagree under aliased views",
@@ -201,15 +180,16 @@ impl<P: Spec> Recorder<P> {
             .into());
         }
         let bytes = |atoms: usize| atoms.div_ceil(8).max(1);
-        let reached = track_view && reaches::<P>();
+        let reached = track_view && reaches(m);
         let sbw = bytes(m.live.state_atoms);
         let mem = Mem::new(spill);
-        let mut graph = Rec::new(P::W, P::Fp::WORDS, sbw, bytes(m.live.step_atoms), if reached { sbw } else { 0 });
+        let mut graph = Rec::new(state_words, fp_words, sbw, bytes(m.live.step_atoms), if reached { sbw } else { 0 });
         if mem.budget == 0 {
             mem.start_spilling();
             graph.flush(&mem)?;
         }
         Ok(Self {
+            meta: m,
             graph,
             mem,
             trackers: SafetyCheckers::empty(),
@@ -220,38 +200,25 @@ impl<P: Spec> Recorder<P> {
             raised: HashSet::new(),
             steps: Steps::default(),
             found: Found::default(),
-            state: std::marker::PhantomData,
         })
     }
 
-    /// Adds a newly found state, `initial` where Init generated it. Returns the atom of an
-    /// initial tableau node that raised, which TLC evaluates before the state's invariants
-    pub(crate) fn admit(&mut self, s: &P::St, initial: bool) -> Result<Option<AtomRaised<P::St>>> {
-        let mut found = std::mem::take(&mut self.found);
-        found.clear();
-        found.push::<P>(s, initial && !self.full_states);
-        let raised = self.admit_with(s, initial, &found, 0);
-        self.found = found;
-        raised
-    }
-
-    /// [`Self::admit`] of a state whose atoms are the ones `found` holds at `n`
-    pub(crate) fn admit_with(&mut self, s: &P::St, initial: bool, found: &Found, n: usize) -> Result<Option<AtomRaised<P::St>>> {
+    fn admit_words(&mut self, state_words: &[u64], initial: bool, found: &Found, n: usize) -> Result<Option<u32>> {
         let id = u32::try_from(self.graph.states())
             .ok()
             .filter(|&id| id != u32::MAX)
             .ok_or_else(|| eyre!("checker error: the liveness graph has over 2^32 states"))?;
-        let (code, width) = (found.codes[n], words(P::meta().live.state_atoms));
+        let (code, width) = (found.codes[n], words(self.meta.live.state_atoms));
         let bits = &found.atoms[n * width..(n + 1) * width];
-        let at = P::meta().live.atom_at(code, initial && !self.full_states, |a| bits[a as usize / 64] >> (a % 64) & 1 == 1);
-        self.graph.states.extend_from_slice(s.as_ref());
+        let at = self.meta.live.atom_at(code, initial && !self.full_states, |a| bits[a as usize / 64] >> (a % 64) & 1 == 1);
+        self.graph.states.extend_from_slice(state_words);
         pack(bits, self.graph.sbw, &mut self.graph.sb);
         if initial {
             self.graph.init.push(id);
         }
         match at {
             None => {}
-            Some(AtomAt::Found) if initial => return Ok(Some(AtomRaised { code, on: AtomOn::State(*s) })),
+            Some(AtomAt::Found) if initial => return Ok(Some(code)),
             // the initial-state PROPERTY itself stops the search after the invariants
             Some(AtomAt::Found | AtomAt::Initial | AtomAt::Expanded) => {
                 self.raised.insert(id);
@@ -260,23 +227,11 @@ impl<P: Spec> Recorder<P> {
         Ok(None)
     }
 
-    /// An initial state or successor `s` of the view discovery `id` stands for
-    pub(crate) fn alias(&mut self, id: u32, s: &P::St) -> Result<()> {
-        if self.hashes {
-            let at = id as usize * P::W;
-            let rep = P::load(&self.graph.states.range(at, at + P::W)?);
-            observe_alias::<P>(&mut self.agreement, &rep, s);
-        }
-        Ok(())
-    }
-
-    /// Starts the finite checks once every initial state passed
-    pub(crate) fn start(&mut self) -> Result<()> {
-        self.trackers = SafetyCheckers::new::<P>(&self.graph)?;
+    fn start(&mut self) -> Result<()> {
+        self.trackers = SafetyCheckers::new(&self.meta.live, &self.graph)?;
         self.keep_budget()
     }
 
-    /// Moves the graph to files once it outgrows its budget
     fn keep_budget(&mut self) -> Result<()> {
         if self.mem.spilling() {
             self.graph.flush_if_full(&self.mem)
@@ -288,45 +243,28 @@ impl<P: Spec> Recorder<P> {
         }
     }
 
-    /// Records the expansion of `src`, the next state in discovery order, into `kept`, its
-    /// kept successors in generation order with their discoveries, then makes TLC's liveness
-    /// step on it (`LiveCheck.addNextState`)
-    pub(crate) fn expanded(&mut self, src: u32, s: &P::St, initial: bool, kept: &[(u32, P::St)]) -> Result<Next<P::St>> {
-        let mut steps = std::mem::take(&mut self.steps);
-        steps.clear();
-        steps.push::<P>(s, s);
-        for (_, t) in kept {
-            steps.push::<P>(s, t);
-        }
-        let next = self.expanded_with(src, s, initial, kept, &steps, 0);
-        self.steps = steps;
-        next
-    }
-
-    /// [`Self::expanded`] with the steps already evaluated, the ones of `steps` from `first` on
-    pub(crate) fn expanded_with(&mut self, src: u32, s: &P::St, initial: bool, kept: &[(u32, P::St)], steps: &Steps, first: usize) -> Result<Next<P::St>> {
+    /// Records the sorted, deduplicated edges for `src` and returns whether TLC's liveness step
+    /// must re-evaluate atoms on this row
+    fn record_edges(&mut self, src: u32, edge_ids: &[u32], fp_words: usize, steps: &Steps, first: usize) -> Result<bool> {
         if src as usize + 1 != self.graph.off.len() {
             bail!("checker error: state {src} was expanded out of order in the liveness graph");
         }
-        let live = &P::meta().live;
-        let (ew, sw, kw) = (words(live.step_atoms), words(live.state_atoms), P::Fp::WORDS);
-        // the stuttering step first, which every behavior may take
-        let edges: Vec<(u32, &P::St)> = std::iter::once((src, s)).chain(kept.iter().map(|(id, t)| (*id, t))).collect();
-        let row = |width: usize| first * width..(first + edges.len()) * width;
+        let live = &self.meta.live;
+        let (ew, sw, kw) = (words(live.step_atoms), words(live.state_atoms), fp_words);
+        let row = |width: usize| first * width..(first + edge_ids.len()) * width;
         let step = &steps.atoms[row(ew)];
         let arrived = if self.reached { &steps.arrived[row(sw)] } else { &[] };
         let hash = if self.hashes { &steps.hashes[row(kw)] } else { &[] };
-        let stepped = steps.stepped;
-        let evaluate = steps.reached || edges.iter().any(|(id, _)| self.raised.contains(id));
+        let evaluate = steps.reached || edge_ids.iter().any(|id| self.raised.contains(id));
 
-        let mut run: Vec<(u32, usize)> = edges.iter().enumerate().map(|(e, &(id, _))| (id, e)).collect();
+        let mut run: Vec<(u32, usize)> = edge_ids.iter().enumerate().map(|(e, &id)| (id, e)).collect();
         if self.trackers.active() {
             self.trackers.record_gen_succs(src, &run[1..]);
         }
         // the graph keeps an edge per successor and distinct atoms, the stutter after the
         // generated ones, and under a VIEW per concrete state a tableau or a replay tells apart
         let bits = |e: usize| {
-            let own = self.reached || self.hashes && edges[e].0 == src;
+            let own = self.reached || self.hashes && edge_ids[e] == src;
             (
                 &step[e * ew..(e + 1) * ew],
                 if self.reached { &arrived[e * sw..(e + 1) * sw] } else { &[][..] },
@@ -355,13 +293,147 @@ impl<P: Spec> Recorder<P> {
             }
         }
         self.graph.off.push(self.graph.dst.len() as u64);
+        Ok(steps.stepped || evaluate || self.trackers.active())
+    }
+
+    fn stats(&self) -> LivenessStats {
+        stats(self.meta, &self.mem, self.graph.states(), self.graph.edges(), None)
+    }
+
+    fn finish(
+        self,
+        threads: usize,
+        generated: Generated,
+        replay: ReplayCycleFn,
+    ) -> Result<(Option<Cycle>, LivenessStats)> {
+        let Self { meta, graph, mem, agreement, .. } = self;
+        if graph.off.len() != graph.states() + 1 {
+            bail!("checker error: the liveness graph holds a state that was never expanded");
+        }
+        let start = Instant::now();
+        let (states, edges) = (graph.states(), graph.edges());
+        let graph = graph.finish(&mem)?;
+        let live = &meta.live;
+        let view = graph.view(meta);
+        let (outcomes, workers) = product::check_all(&view, live.checks, live.fair, graph.ram_bytes() as u64, threads, &mem);
+        let mut product_nodes = 0;
+        let mut found = None;
+        for (check, outcome) in outcomes.into_iter().enumerate() {
+            let outcome = outcome?;
+            product_nodes = product_nodes.max(outcome.nodes as u64);
+            if let Some((stem, cycle)) = outcome.lasso {
+                if meta.view {
+                    replay(&graph, check, &stem, &cycle, generated)?;
+                }
+                found = Some(witness(meta, check, stem, cycle)?);
+                break;
+            }
+        }
+        if found.is_none() {
+            agreement.require_pass().map_err(view_error)?;
+        }
+        let (requested, allocated) = mem.array_bytes();
+        let checked = ProductStats {
+            check_s: start.elapsed().as_secs_f64(),
+            product_nodes,
+            check_workers: workers as u64,
+            array_bytes: ArrayBytes { requested, allocated },
+        };
+        Ok((found, stats(meta, &mem, states, edges, Some(checked))))
+    }
+}
+
+impl<P: Spec> Recorder<P> {
+    /// An empty graph kept within `spill`, or why the model's temporal checks cannot run on
+    /// the graph this search records
+    pub(crate) fn new(spill: &LiveSpill) -> Result<Self> {
+        use warpspec_abi::check_order::TemporalGraph;
+        let m = P::meta();
+        if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::Direct {
+            return Err(crate::HostStop::unsupported(
+                "temporal PROPERTIES under SYMMETRY, which need the graph of every state rather than of orbits",
+            )
+            .into());
+        }
+        Ok(Self {
+            core: RecorderCore::build(m, P::W, P::Fp::WORDS, spill, m.view, false)?,
+            state: std::marker::PhantomData,
+        })
+    }
+
+    /// An empty full-state graph kept within `spill`, for temporal checks under SYMMETRY
+    pub(crate) fn new_full_states(spill: &LiveSpill) -> Result<Self> {
+        use warpspec_abi::check_order::TemporalGraph;
+        let m = P::meta();
+        if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::FullStates {
+            return Err(crate::HostStop::unsupported(
+                "full-state liveness graph requires SYMMETRY without VIEW",
+            )
+            .into());
+        }
+        Ok(Self {
+            core: RecorderCore::build(m, P::W, P::Fp::WORDS, spill, false, true)?,
+            state: std::marker::PhantomData,
+        })
+    }
+
+    /// Adds a newly found state, `initial` where Init generated it. Returns the atom of an
+    /// initial tableau node that raised, which TLC evaluates before the state's invariants
+    pub(crate) fn admit(&mut self, s: &P::St, initial: bool) -> Result<Option<AtomRaised<P::St>>> {
+        let mut found = std::mem::take(&mut self.core.found);
+        found.clear();
+        found.push::<P>(s, initial && !self.core.full_states);
+        let raised = self.admit_with(s, initial, &found, 0);
+        self.core.found = found;
+        raised
+    }
+
+    /// [`Self::admit`] of a state whose atoms are the ones `found` holds at `n`
+    pub(crate) fn admit_with(&mut self, s: &P::St, initial: bool, found: &Found, n: usize) -> Result<Option<AtomRaised<P::St>>> {
+        Ok(self.core.admit_words(s.as_ref(), initial, found, n)?.map(|code| AtomRaised { code, on: AtomOn::State(*s) }))
+    }
+
+    /// An initial state or successor `s` of the view discovery `id` stands for
+    pub(crate) fn alias(&mut self, id: u32, s: &P::St) -> Result<()> {
+        if self.core.hashes {
+            let at = id as usize * P::W;
+            let rep = P::load(&self.core.graph.states.range(at, at + P::W)?);
+            observe_alias::<P>(&mut self.core.agreement, &rep, s);
+        }
+        Ok(())
+    }
+
+    /// Starts the finite checks once every initial state passed
+    pub(crate) fn start(&mut self) -> Result<()> {
+        self.core.start()
+    }
+
+    /// Records the expansion of `src`, the next state in discovery order, into `kept`, its
+    /// kept successors in generation order with their discoveries, then makes TLC's liveness
+    /// step on it (`LiveCheck.addNextState`)
+    pub(crate) fn expanded(&mut self, src: u32, s: &P::St, initial: bool, kept: &[(u32, P::St)]) -> Result<Next<P::St>> {
+        let mut steps = std::mem::take(&mut self.core.steps);
+        steps.clear();
+        steps.push::<P>(s, s);
+        for (_, t) in kept {
+            steps.push::<P>(s, t);
+        }
+        let next = self.expanded_with(src, s, initial, kept, &steps, 0);
+        self.core.steps = steps;
+        next
+    }
+
+    /// [`Self::expanded`] with the steps already evaluated, the ones of `steps` from `first` on
+    pub(crate) fn expanded_with(&mut self, src: u32, s: &P::St, initial: bool, kept: &[(u32, P::St)], steps: &Steps, first: usize) -> Result<Next<P::St>> {
+        let edge_ids: Vec<u32> = std::iter::once(src).chain(kept.iter().map(|(id, _)| *id)).collect();
+        let need_walk = self.core.record_edges(src, &edge_ids, P::Fp::WORDS, steps, first)?;
 
         // the walk evaluates the atoms again in TLC's order, which only an error or a finite
         // check can observe
-        if stepped || evaluate || self.trackers.active() {
-            let mut seen = HashSet::with_capacity(edges.len());
+        if need_walk {
+            let mut seen = HashSet::with_capacity(edge_ids.len());
             let distinct = |t: &P::St, id: u32| if P::meta().view { Ok(state_key::<P::Fp>(t.as_ref())) } else { Err(id) };
-            let mut next: Vec<P::St> = Vec::with_capacity(edges.len());
+            let mut next: Vec<P::St> = Vec::with_capacity(edge_ids.len());
             for (id, t) in kept {
                 if seen.insert(distinct(t, *id)) {
                     next.push(*t);
@@ -370,7 +442,7 @@ impl<P: Spec> Recorder<P> {
             if seen.insert(distinct(s, src)) {
                 next.push(*s);
             }
-            let (graph, trackers) = (&self.graph, &mut self.trackers);
+            let (graph, trackers) = (&self.core.graph, &mut self.core.trackers);
             // TLC reports a finite counterexample once the step's other solutions ran
             let mut found: Option<(usize, Vec<u32>)> = None;
             let outcome = walk_next_state_solutions::<P, ()>(s, initial, &next, |k| {
@@ -391,56 +463,23 @@ impl<P: Spec> Recorder<P> {
             }
             // TLC's step reads every atom a state's own expansion can raise, so an error it
             // never reached would leave a bit of the graph undefined
-            if stepped || self.raised.contains(&src) {
-                bail!("checker error: an atom of {} raised where TLC's liveness step does not evaluate it", live.checks.first().map_or("fairness", |c| c.0));
+            if steps.stepped || self.core.raised.contains(&src) {
+                bail!("checker error: an atom of {} raised where TLC's liveness step does not evaluate it", P::meta().live.checks.first().map_or("fairness", |c| c.0));
             }
         }
-        self.keep_budget()?;
+        self.core.keep_budget()?;
         Ok(Next::Passed)
     }
 
     /// What the pass recorded so far, for a search that stopped before the checks
     pub(crate) fn stats(&self) -> LivenessStats {
-        stats::<P>(&self.mem, self.graph.states(), self.graph.edges(), None)
+        self.core.stats()
     }
 
     /// Checks the finished graph on up to `threads` workers: the first check a fair accepting
     /// cycle violates, in cfg order
     pub(crate) fn finish(self, threads: usize, generated: Generated) -> Result<(Option<Cycle>, LivenessStats)> {
-        let Self { graph, mem, agreement, .. } = self;
-        if graph.off.len() != graph.states() + 1 {
-            bail!("checker error: the liveness graph holds a state that was never expanded");
-        }
-        let start = Instant::now();
-        let (states, edges) = (graph.states(), graph.edges());
-        let graph = graph.finish(&mem)?;
-        let live = &P::meta().live;
-        let view = graph.view::<P>();
-        let (outcomes, workers) = product::check_all(&view, live.checks, live.fair, graph.ram_bytes() as u64, threads, &mem);
-        let mut product_nodes = 0;
-        let mut found = None;
-        for (check, outcome) in outcomes.into_iter().enumerate() {
-            let outcome = outcome?;
-            product_nodes = product_nodes.max(outcome.nodes as u64);
-            if let Some((stem, cycle)) = outcome.lasso {
-                if P::meta().view {
-                    replays::<P>(&graph, check, &stem, &cycle, generated)?;
-                }
-                found = Some(witness::<P>(check, stem, cycle)?);
-                break;
-            }
-        }
-        if found.is_none() {
-            agreement.require_pass().map_err(view_error)?;
-        }
-        let (requested, allocated) = mem.array_bytes();
-        let checked = ProductStats {
-            check_s: start.elapsed().as_secs_f64(),
-            product_nodes,
-            check_workers: workers as u64,
-            array_bytes: ArrayBytes { requested, allocated },
-        };
-        Ok((found, stats::<P>(&mem, states, edges, Some(checked))))
+        self.core.finish(threads, generated, replays::<P>)
     }
 }
 
@@ -452,8 +491,8 @@ fn second_error() -> color_eyre::eyre::Report {
     .into()
 }
 
-fn stats<P: Spec>(mem: &Mem, states: usize, edges: usize, checked: Option<ProductStats>) -> LivenessStats {
-    let live = &P::meta().live;
+fn stats(meta: &'static SpecMeta, mem: &Mem, states: usize, edges: usize, checked: Option<ProductStats>) -> LivenessStats {
+    let live = &meta.live;
     let spilled = mem.spilling();
     LivenessStats {
         states: states as u64,
@@ -481,7 +520,7 @@ fn replays<P: Spec>(graph: &super::Graph, check: usize, stem: &[Pair], cycle: &[
     }
     let states = |walk: &[Pair]| walk.iter().map(|p| p.state).collect();
     replay_view::<P>(graph, states(stem), states(cycle))?;
-    let view = graph.view::<P>();
+    let view = graph.view(P::meta());
     let back = cycle.first().map(|p| p.state);
     let walk: Vec<u32> = stem.iter().chain(cycle).map(|p| p.state).chain(back).collect();
     for step in walk.windows(2) {
@@ -496,8 +535,8 @@ fn replays<P: Spec>(graph: &super::Graph, check: usize, stem: &[Pair], cycle: &[
 }
 
 /// The walk with a node of the cycle in each acceptance set of the check's tableau
-fn witness<P: Spec>(check: usize, stem: Vec<Pair>, cycle: Vec<Pair>) -> Result<Cycle> {
-    let (property, _, accept) = P::meta().live.checks[check];
+fn witness(meta: &'static SpecMeta, check: usize, stem: Vec<Pair>, cycle: Vec<Pair>) -> Result<Cycle> {
+    let (property, _, accept) = meta.live.checks[check];
     let close = stem.len();
     let witnesses = accept
         .iter()

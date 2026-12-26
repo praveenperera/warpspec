@@ -16,7 +16,7 @@ use super::claims::fetch;
 use super::pool::{Pool, WorkerId};
 use crate::Storage;
 use crate::storage::Table as Policy;
-use crate::generated::{CSet, Fp128, FpKey, FpTable, Inserted, Spec, Wide, zeroed_atomics};
+use crate::generated::{CSet, Fp128, FpKey, FpTable, Inserted, SlotHash, Spec, Wide, slot_hash, zeroed_atomics};
 
 /// Slots a table starts with
 const START: u64 = 1 << 12;
@@ -74,8 +74,8 @@ struct Hashed<K: FpKey> {
 }
 
 impl<K: FpKey> Hashed<K> {
-    fn new(slots: u64, numbering: Numbering) -> Result<Self> {
-        let keys = FpTable::new(slots)?;
+    fn new(slots: u64, numbering: Numbering, hash: SlotHash) -> Result<Self> {
+        let keys = FpTable::new(slots, hash)?;
         let ids = match numbering {
             Numbering::Numbered => Some(zeroed_atomics(slots, 1, "the discovery numbers")?),
             Numbering::KeysAlone => None,
@@ -97,15 +97,15 @@ impl<K: FpKey> Hashed<K> {
     }
 
     #[inline(always)]
-    fn find<P: Spec>(&self, key: K) -> Option<Option<u64>> {
-        let slot = self.keys.find_slot::<P>(key)?;
+    fn find(&self, key: K) -> Option<Option<u64>> {
+        let slot = self.keys.find_slot(key)?;
         Some(self.ids.as_ref().map(|ids| ids[slot].load(Ordering::Relaxed)))
     }
 
     /// Adds an absent `key` to a table with room for it, as any worker may
     #[inline(always)]
-    fn add<P: Spec>(&self, key: K, id: u64) -> usize {
-        let slot = match self.keys.insert::<P>(key) {
+    fn add(&self, key: K, id: u64) -> usize {
+        let slot = match self.keys.insert(key) {
             Inserted::Added(slot) => slot,
             Inserted::Present(_) | Inserted::Full => unreachable!("checker error: a key was claimed new twice"),
         };
@@ -132,10 +132,10 @@ impl<K: FpKey> Hashed<K> {
     }
 
     /// Moves to a table with room for `more` keys, on the workers of `pool` or this thread
-    fn make_room<P: Spec>(&mut self, more: u64, pool: Option<&mut Pool<'_>>) -> Result<()> {
+    fn make_room(&mut self, more: u64, pool: Option<&mut Pool<'_, '_>>) -> Result<()> {
         let Some(slots) = self.grown(more) else { return Ok(()) };
         let numbering = if self.ids.is_some() { Numbering::Numbered } else { Numbering::KeysAlone };
-        let mut larger = Self::new(slots, numbering)?;
+        let mut larger = Self::new(slots, numbering, self.keys.slot_hash())?;
         larger.len = self.len;
         let old = self.slots() as usize;
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -149,7 +149,7 @@ impl<K: FpKey> Hashed<K> {
                 for slot in from..old.min(from + MOVED) {
                     if let Some(key) = self.keys.key_at(slot) {
                         let id = self.ids.as_ref().map_or(0, |ids| ids[slot].load(Ordering::Relaxed));
-                        larger.add::<P>(key, id);
+                        larger.add(key, id);
                     }
                 }
             }
@@ -223,7 +223,10 @@ impl Visited {
     pub(crate) fn new<P: Spec>(policy: &Storage, numbering: Numbering) -> Result<Self> {
         let meta = P::meta();
         let spill = policy.index_spill();
-        let dense = || {
+        if matches!(policy.table, Policy::Wide) {
+            P::fp128_support()?;
+        }
+        let dense = if matches!(policy.table, Policy::Automatic) {
             DenseKey::new(meta.dense_key_bits).filter(|key| {
                 policy.slots.is_none()
                     && spill.as_ref().is_none_or(|cfg| key.bytes() <= cfg.ram / 2)
@@ -233,9 +236,28 @@ impl Visited {
                     && meta.intern.is_none()
                     && P::init().iter().all(|s| key.fingerprints(s.as_ref()[0], P::fp(s).lo()))
             })
+        } else {
+            None
         };
+        Self::init_store(policy, numbering, dense, slot_hash::<P>(), false)
+    }
+
+    /// A visited set keyed on raw concrete state words (without SYMMETRY canonicalization),
+    /// for full-state temporal checks under SYMMETRY
+    pub(crate) fn new_concrete(policy: &Storage, numbering: Numbering) -> Result<Self> {
+        Self::init_store(policy, numbering, None, None, true)
+    }
+
+    fn init_store(
+        policy: &Storage,
+        numbering: Numbering,
+        dense: Option<DenseKey>,
+        hash: SlotHash,
+        concrete: bool,
+    ) -> Result<Self> {
+        let spill = policy.index_spill();
         let numbers = || match numbering {
-            Numbering::Numbered => Hashed::new(START, numbering).map(Some),
+            Numbering::Numbered => Hashed::new(START, numbering, hash).map(Some),
             Numbering::KeysAlone => Ok(None),
         };
         // a run that names its slots gets them at once, so one the system refuses ends here
@@ -244,28 +266,29 @@ impl Visited {
         let fits = |slot: u64| spill.as_ref().filter(|cfg| slots.saturating_mul(slot) >= cfg.ram);
         let narrow = || match fits(16) {
             Some(cfg) => runs(cfg),
-            None => Hashed::new(slots, numbering).map(Store::Narrow),
+            None => Hashed::new(slots, numbering, hash).map(Store::Narrow),
         };
+        let narrow_key = if concrete { Keying::ConcreteNarrow } else { Keying::Narrow };
+        let wide_key = if concrete { Keying::ConcreteWide } else { Keying::Wide };
         let (keying, store) = match policy.table {
-            Policy::Automatic => match dense() {
+            Policy::Automatic if !concrete => match dense {
                 Some(key) => (Keying::Dense(key), Store::Bitmap { bits: AtomicBitmap::new(key), numbers: numbers()? }),
-                None => (Keying::Narrow, narrow()?),
+                None => (narrow_key, narrow()?),
             },
-            Policy::Exact => (Keying::Narrow, narrow()?),
+            Policy::Automatic | Policy::Exact => (narrow_key, narrow()?),
             Policy::Wide => {
-                P::fp128_support()?;
                 let store = match fits(24) {
                     Some(cfg) => runs(cfg)?,
-                    None => Store::Wide(Hashed::new(slots, numbering)?),
+                    None => Store::Wide(Hashed::new(slots, numbering, hash)?),
                 };
-                (Keying::Wide, store)
+                (wide_key, store)
             }
             Policy::Compact(n) => {
                 let store = match &spill {
                     Some(cfg) if crate::cset::Geo::new(n.get()).bytes() >= cfg.ram => runs(cfg)?,
                     _ => Store::Compact { set: CSet::from_buckets(n)?, numbers: numbers()? },
                 };
-                (Keying::Narrow, store)
+                (narrow_key, store)
             }
         };
         let limit = policy.slots.map(|n| n.get());
@@ -275,48 +298,6 @@ impl Visited {
             (Policy::Compact(_), None) => Limits { level: limit, ..limits },
             // the tier takes a level past its level table in parts, the least of them one
             // state's successors
-            (Policy::Compact(_), Some(_)) => Limits { row: limit, ..limits },
-        };
-        Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0 })
-    }
-
-    /// A visited set keyed on raw concrete state words (without SYMMETRY canonicalization),
-    /// for full-state temporal checks under SYMMETRY
-    pub(crate) fn new_concrete(policy: &Storage, numbering: Numbering) -> Result<Self> {
-        let spill = policy.index_spill();
-        let numbers = || match numbering {
-            Numbering::Numbered => Hashed::new(START, numbering).map(Some),
-            Numbering::KeysAlone => Ok(None),
-        };
-        let slots = policy.slots.map_or(START, |n| n.get().max(4));
-        let runs = |cfg: &Config| DiscoveryRuns::new(cfg).map(|runs| Store::Runs(Box::new(runs)));
-        let fits = |slot: u64| spill.as_ref().filter(|cfg| slots.saturating_mul(slot) >= cfg.ram);
-        let narrow = || match fits(16) {
-            Some(cfg) => runs(cfg),
-            None => Hashed::new(slots, numbering).map(Store::Narrow),
-        };
-        let (keying, store) = match policy.table {
-            Policy::Automatic | Policy::Exact => (Keying::ConcreteNarrow, narrow()?),
-            Policy::Wide => {
-                let store = match fits(24) {
-                    Some(cfg) => runs(cfg)?,
-                    None => Store::Wide(Hashed::new(slots, numbering)?),
-                };
-                (Keying::ConcreteWide, store)
-            }
-            Policy::Compact(n) => {
-                let store = match &spill {
-                    Some(cfg) if crate::cset::Geo::new(n.get()).bytes() >= cfg.ram => runs(cfg)?,
-                    _ => Store::Compact { set: CSet::from_buckets(n)?, numbers: numbers()? },
-                };
-                (Keying::ConcreteNarrow, store)
-            }
-        };
-        let limit = policy.slots.map(|n| n.get());
-        let limits = Limits { frontier: policy.frontier.map(|n| n.get()), ..Limits::default() };
-        let limits = match (policy.table, &spill) {
-            (Policy::Automatic | Policy::Exact | Policy::Wide, _) => Limits { total: limit, ..limits },
-            (Policy::Compact(_), None) => Limits { level: limit, ..limits },
             (Policy::Compact(_), Some(_)) => Limits { row: limit, ..limits },
         };
         Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0 })
@@ -380,11 +361,11 @@ impl Visited {
 
     /// Fetches the line a look-up of `key` reads, or `insert` writes
     #[inline(always)]
-    pub(crate) fn expect<P: Spec>(&self, key: Fp128) {
+    pub(crate) fn expect(&self, key: Fp128) {
         let word = match &self.store {
             Store::Bitmap { bits, .. } => bits.words().get((key.hi >> 6) as usize),
-            Store::Narrow(table) => table.keys.first_word::<P>(key.lo),
-            Store::Wide(table) => table.keys.first_word::<P>(key),
+            Store::Narrow(table) => table.keys.first_word(key.lo),
+            Store::Wide(table) => table.keys.first_word(key),
             Store::Compact { .. } | Store::Runs(_) | Store::Released(_) => None,
         };
         if let Some(word) = word {
@@ -396,7 +377,7 @@ impl Visited {
     /// discovered it, and as which discovery where the store numbers them. No worker may add a
     /// key at the same time
     #[inline(always)]
-    pub(crate) fn look<P: Spec>(&self, keys: &[Fp128], scratch: &mut FindScratch, mut each: impl FnMut(usize, Option<Option<u64>>)) -> Result<()> {
+    pub(crate) fn look(&self, keys: &[Fp128], scratch: &mut FindScratch, mut each: impl FnMut(usize, Option<Option<u64>>)) -> Result<()> {
         match &self.store {
             Store::Bitmap { bits, numbers: None } => {
                 for (i, key) in keys.iter().enumerate() {
@@ -410,12 +391,12 @@ impl Visited {
             }
             Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => {
                 for (i, key) in keys.iter().enumerate() {
-                    each(i, table.find::<P>(key.lo));
+                    each(i, table.find(key.lo));
                 }
             }
             Store::Wide(table) => {
                 for (i, key) in keys.iter().enumerate() {
-                    each(i, table.find::<P>(*key));
+                    each(i, table.find(*key));
                 }
             }
             Store::Runs(runs) => {
@@ -433,10 +414,10 @@ impl Visited {
     /// memory with [room](Self::reserve) for it. No worker may look a key up meanwhile. A key
     /// the store cannot take is an error, after which [`Self::overflowed`] may help
     #[inline(always)]
-    pub(crate) fn insert<P: Spec>(&self, key: Fp128, id: u64) -> Result<(), CapacityKind> {
+    pub(crate) fn insert(&self, key: Fp128, id: u64) -> Result<(), CapacityKind> {
         let number = |table: &Option<Hashed<u64>>| {
             if let Some(table) = table {
-                table.add::<P>(key.lo, id);
+                table.add(key.lo, id);
             }
         };
         match &self.store {
@@ -449,11 +430,11 @@ impl Visited {
                 }
             }
             Store::Narrow(table) => {
-                table.add::<P>(key.lo, id);
+                table.add(key.lo, id);
                 Ok(())
             }
             Store::Wide(table) => {
-                table.add::<P>(key, id);
+                table.add(key, id);
                 Ok(())
             }
             Store::Compact { set, numbers } => {
@@ -493,9 +474,9 @@ impl Visited {
     }
 
     /// Whether the store holds `key`
-    pub(crate) fn contains<P: Spec>(&self, key: Fp128) -> Result<bool> {
+    pub(crate) fn contains(&self, key: Fp128) -> Result<bool> {
         let mut found = false;
-        self.look::<P>(&[key], &mut FindScratch::default(), |_, hit| found = hit.is_some())?;
+        self.look(&[key], &mut FindScratch::default(), |_, hit| found = hit.is_some())?;
         Ok(found)
     }
 
@@ -599,7 +580,7 @@ impl Visited {
 
     /// Restores the empty visited set from a v2 checkpoint, copying compact buckets directly
     /// when the geometry matches so nearly full compact sets fit identically on resume
-    pub(crate) fn restore_checkpoint<P: Spec>(&mut self, saved: &crate::checkpoint::Loaded) -> Result<(), IndexStop> {
+    pub(crate) fn restore_checkpoint(&mut self, saved: &crate::checkpoint::Loaded) -> Result<(), IndexStop> {
         if self.numbering != Numbering::KeysAlone {
             return Err(eyre!("checkpoint restore requires unnumbered visited set").into());
         }
@@ -636,11 +617,11 @@ impl Visited {
             return Ok(());
         }
         let wide = self.wide();
-        self.restore_keys::<P>(saved.tot.distinct, |feed| saved.read_visited(wide, feed))
+        self.restore_keys(saved.tot.distinct, |feed| saved.read_visited(wide, feed))
     }
 
     /// Replaces the empty visited set with `count` keys streamed from a checkpoint
-    pub(crate) fn restore_keys<P: Spec>(
+    pub(crate) fn restore_keys(
         &mut self,
         count: u64,
         read: impl FnOnce(&mut dyn FnMut(&[u64]) -> Result<()>) -> Result<()>,
@@ -651,7 +632,7 @@ impl Visited {
         if self.limits.total.is_some_and(|n| count > n) {
             return Err(IndexStop::Full(CapacityKind::TableFull));
         }
-        self.reserve::<P>(None, count)?;
+        self.reserve(None, count)?;
         let wide = self.wide();
         let stride = if wide { 2 } else { 1 };
         let mut seen = 0u64;
@@ -685,7 +666,7 @@ impl Visited {
                                 return Ok(());
                             }
                         },
-                        Store::Narrow(table) => match table.keys.insert::<P>(key.lo) {
+                        Store::Narrow(table) => match table.keys.insert(key.lo) {
                             Inserted::Added(_) => false,
                             Inserted::Present(_) => true,
                             Inserted::Full => {
@@ -693,7 +674,7 @@ impl Visited {
                                 return Ok(());
                             }
                         },
-                        Store::Wide(table) => match table.keys.insert::<P>(key) {
+                        Store::Wide(table) => match table.keys.insert(key) {
                             Inserted::Added(_) => false,
                             Inserted::Present(_) => true,
                             Inserted::Full => {
@@ -765,7 +746,7 @@ impl Visited {
 
     /// Makes room for `more` keys, which [`Self::insert`] then takes, or moves the keys it
     /// already holds to files where that would pass the budget
-    pub(crate) fn reserve<P: Spec>(&mut self, pool: Option<&mut Pool<'_>>, more: u64) -> Result<(), IndexStop> {
+    pub(crate) fn reserve(&mut self, pool: Option<&mut Pool<'_, '_>>, more: u64) -> Result<(), IndexStop> {
         if more == 0 {
             return Ok(());
         }
@@ -781,8 +762,8 @@ impl Visited {
             return self.move_to_files();
         }
         match &mut self.store {
-            Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => table.make_room::<P>(more, pool)?,
-            Store::Wide(table) => table.make_room::<P>(more, pool)?,
+            Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => table.make_room(more, pool)?,
+            Store::Wide(table) => table.make_room(more, pool)?,
             Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) | Store::Released(_) => {}
         }
         Ok(())
@@ -909,14 +890,18 @@ impl Visited {
         {
             return Err(IndexStop::Error(eyre!("invalid dense key")));
         }
+        self.admit_key(id, key)
+    }
+
+    fn admit_key(&mut self, id: u64, key: Fp128) -> Result<Admitted, IndexStop> {
         let mut known = None;
-        self.look::<P>(&[key], &mut FindScratch::default(), |_, found| known = found)?;
+        self.look(&[key], &mut FindScratch::default(), |_, found| known = found)?;
         if let Some(discovery) = known {
             return Ok(Admitted::Repeat(discovery));
         }
-        self.reserve::<P>(None, 1)?;
+        self.reserve(None, 1)?;
         if !self.files() {
-            match self.insert::<P>(key, id) {
+            match self.insert(key, id) {
                 Ok(()) => self.added(1),
                 Err(full) => self.overflowed(full)?,
             }
@@ -931,9 +916,9 @@ impl Visited {
     }
 
     /// The discovery that holds `key`, None where the store keeps no numbers
-    pub(crate) fn find<P: Spec>(&self, key: Fp128) -> Result<Option<u64>> {
+    pub(crate) fn find(&self, key: Fp128) -> Result<Option<u64>> {
         let mut known = None;
-        self.look::<P>(&[key], &mut FindScratch::default(), |_, found| known = found)?;
+        self.look(&[key], &mut FindScratch::default(), |_, found| known = found)?;
         Ok(known.flatten())
     }
 
@@ -958,11 +943,11 @@ impl Visited {
     /// Adds a state's key on the only worker, unless the store holds it
     #[inline(always)]
     pub(crate) fn enter<P: Spec>(&mut self, state: &P::St) -> Entered {
-        fn hashed<P: Spec, K: FpKey>(table: &mut Hashed<K>, key: K) -> Entered {
+        fn hashed<K: FpKey>(table: &mut Hashed<K>, key: K) -> Entered {
             if table.room() == 0 {
-                return if table.find::<P>(key).is_some() { Entered::Repeat } else { Entered::NoRoom };
+                return if table.find(key).is_some() { Entered::Repeat } else { Entered::NoRoom };
             }
-            match table.keys.insert::<P>(key) {
+            match table.keys.insert(key) {
                 Inserted::Added(slot) => {
                     table.len += 1;
                     Entered::New(Entry(slot as u64))
@@ -980,8 +965,8 @@ impl Visited {
                     Insert::Outside => Entered::NoRoom,
                 }
             }
-            Store::Narrow(table) => hashed::<P, _>(table, P::fp(state).lo()),
-            Store::Wide(table) => hashed::<P, _>(table, Wide::<P>::fp(state)),
+            Store::Narrow(table) => hashed(table, P::fp(state).lo()),
+            Store::Wide(table) => hashed(table, Wide::<P>::fp(state)),
             Store::Compact { .. } | Store::Runs(_) | Store::Released(_) => Entered::NoRoom,
         }
     }
@@ -1072,17 +1057,17 @@ mod tests {
             }
             for id in 0..count {
                 let key = visited.key::<Params>(&[id]);
-                assert!(visited.contains::<Params>(key).unwrap(), "{name} missing {id}");
+                assert!(visited.contains(key).unwrap(), "{name} missing {id}");
                 if numbering == Numbering::Numbered {
-                    assert_eq!(visited.find::<Params>(key).unwrap(), Some(id), "{name} id {id}");
+                    assert_eq!(visited.find(key).unwrap(), Some(id), "{name} id {id}");
                 }
             }
-            assert!(!visited.contains::<Params>(visited.key::<Params>(&[99_999])).unwrap(), "{name} absent");
+            assert!(!visited.contains(visited.key::<Params>(&[99_999])).unwrap(), "{name} absent");
             // further inserts continue working under the restored budget
             for id in count..count + 64 {
                 assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New, "{name} post {id}");
             }
-            assert!(visited.contains::<Params>(visited.key::<Params>(&[count + 63])).unwrap(), "{name} post last");
+            assert!(visited.contains(visited.key::<Params>(&[count + 63])).unwrap(), "{name} post last");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

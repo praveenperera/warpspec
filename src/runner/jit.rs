@@ -440,10 +440,19 @@ impl JitModel {
         // one runtime and one arena for the search, its trace walks and its liveness atoms, so
         // a handle means the same value to each
         let hosts = Hosts::new(m, meta.runtime.is_some().then(runtime));
-        let (compiled, live) = match image {
-            Some(image) => (image.model.load_in(&hosts).map_err(compile)?, image.live),
+        let (compiled, traced, live) = match image {
+            Some(image) => {
+                let compiled = image.model.load_in(&hosts).map_err(compile)?;
+                let traced = image
+                    .model
+                    .load_traced_in(&hosts)
+                    .transpose()
+                    .map_err(compile)?;
+                (compiled, traced, image.live)
+            }
             None => (
                 warpspec_cranelift::CompiledModel::compile_in(m, &hosts).map_err(compile)?,
+                None,
                 LiveImage::compile(m).map_err(compile)?,
             ),
         };
@@ -457,13 +466,17 @@ impl JitModel {
                 reason: "the liveness atoms and the model's liveness tables disagree".into(),
             }));
         }
+        let traced_cell = OnceLock::new();
+        if let Some(traced) = traced {
+            let _ = traced_cell.set(Ok(traced));
+        }
         Ok(Self {
             words: meta.words,
             entry: compiled.entry_points(),
             _compiled: compiled,
             module: ModuleSource::Ready(m.clone()),
             has_runtime: m.meta.runtime,
-            traced: OnceLock::new(),
+            traced: traced_cell,
             ordered_calls: AtomicUsize::new(0),
             live,
             layout,
@@ -498,6 +511,15 @@ impl JitModel {
         }
         let compile = JitError::Compile;
         let compiled = artifact.model.load_in(&hosts).map_err(compile)?;
+        let traced_cell = OnceLock::new();
+        if let Some(traced) = artifact
+            .model
+            .load_traced_in(&hosts)
+            .transpose()
+            .map_err(compile)?
+        {
+            let _ = traced_cell.set(Ok(traced));
+        }
         let live = artifact
             .live
             .map(|l| l.load_in(&hosts))
@@ -518,7 +540,7 @@ impl JitModel {
                 cell: OnceLock::new(),
             },
             has_runtime: meta.runtime.is_some(),
-            traced: OnceLock::new(),
+            traced: traced_cell,
             ordered_calls: AtomicUsize::new(0),
             live,
             layout,

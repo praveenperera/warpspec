@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use warpspec_abi::check_order::PrunedCheck;
 use warpspec_abi::MULT_MAX;
 
-use crate::generated::{BuildOutcome, GenArgs, InvFailure, OrderedWalk, Spec, WithModel, parse_inv_failure, rt_begin, writes_registers};
+use crate::generated::{BuildOutcome, GenArgs, InvFailure, OrderedWalk, Spec, SpecMeta, WithModel, parse_inv_failure_meta, rt_begin, writes_registers};
 use crate::trace;
 use observe::{FalsePredicate, Observation, RawLog, first_action_note, mixed_violation_note, undecidable_note};
 
@@ -267,6 +267,73 @@ struct NearestTmp<St> {
     level: u64,
 }
 
+/// Width-erased state vector used by the single non-generic conformance engine
+type State = Box<[u64]>;
+
+type OrderedBuildVisitor<'a> = &'a mut dyn FnMut(u32, u32, BuildOutcome, &[u64]) -> bool;
+type OrderedBuildsFn = fn(&[u64], OrderedBuildVisitor<'_>) -> OrderedWalk;
+type CheckInitialFn = fn(
+    &[u64],
+    bool,
+    bool,
+    &'static [(&'static str, u32)],
+    &mut [u64],
+) -> Result<Option<crate::check_order::InitialConformFail>>;
+type EvalActionPropsFn = fn(&[u64], &[u64], &mut [u64]) -> Option<crate::check_order::ActionFail>;
+
+/// Model callbacks erased from `P: Spec` so the conformance engine compiles once across all widths
+#[derive(Clone, Copy)]
+struct ConformOps {
+    meta: &'static SpecMeta,
+    words: usize,
+    writes_registers: bool,
+    init: fn() -> Vec<State>,
+    rt_begin: fn() -> Result<()>,
+    ordered_builds: OrderedBuildsFn,
+    invariants_hold: fn(&[u64]) -> u32,
+    decode_var: fn(&[u64], usize) -> Result<trace::Val>,
+    vars_json: fn(&[u64]) -> Result<(Value, Value)>,
+    check_initial: CheckInitialFn,
+    eval_action_props: EvalActionPropsFn,
+}
+
+impl ConformOps {
+    fn for_spec<P: Spec>() -> Self {
+        Self {
+            meta: P::meta(),
+            words: P::words(),
+            writes_registers: writes_registers::<P>(),
+            init: || P::init().iter().map(|s| s.as_ref().into()).collect(),
+            rt_begin: || rt_begin::<P>(1, crate::generated::InitEffects::Upfront).map(|_| ()),
+            ordered_builds: |s, f| {
+                let st = P::load(s);
+                P::ordered_builds(&st, &mut |b| f(b.slot, b.copies, b.outcome, b.state.as_ref()))
+            },
+            invariants_hold: |s| {
+                let st = P::load(s);
+                P::invariants_hold(&st)
+            },
+            decode_var: |s, var| {
+                let st = P::load(s);
+                P::decode_var(&st, var)
+            },
+            vars_json: |s| {
+                let st = P::load(s);
+                trace::vars_json::<P>(&st)
+            },
+            check_initial: |s, inv, atoms, init, bits| {
+                let st = P::load(s);
+                crate::check_order::check_initial_conformance::<P>(&st, inv, atoms, init, bits)
+            },
+            eval_action_props: |from, to, bits| {
+                let a = P::load(from);
+                let b = P::load(to);
+                crate::check_order::eval_action_props::<P>(&a, &b, bits)
+            },
+        }
+    }
+}
+
 /// What the run checks along the log
 struct Checks {
     invariants: bool,
@@ -276,12 +343,12 @@ struct Checks {
 }
 
 impl Checks {
-    fn of<P: Spec>(skip_liveness: bool, c: &MatchOptions) -> Self {
-        let live = &P::meta().live;
+    fn of(meta: &'static SpecMeta, skip_liveness: bool, c: &MatchOptions) -> Self {
+        let live = &meta.live;
         // the model has liveness tables only when `live.on`, so no atom is read without them
         let props = !c.no_invariants && !skip_liveness && live.on;
         Self {
-            invariants: !c.no_invariants && !P::meta().invariant_names.is_empty(),
+            invariants: !c.no_invariants && !meta.invariant_names.is_empty(),
             state_atoms: props && (!live.init.is_empty() || live.state_atoms > 0),
             init: if props { live.init } else { &[] },
             action: if props { live.action } else { &[] },
@@ -289,10 +356,10 @@ impl Checks {
     }
 
     // a pruned state cannot witness a violation, but an unfinished check can stop the run
-    fn pruned<P: Spec>(&self, code: u32, properties: &[(&str, u32)]) -> Result<()> {
+    fn pruned(&self, meta: &'static SpecMeta, code: u32, properties: &[(&str, u32)]) -> Result<()> {
         let incomplete = match PrunedCheck::from_code(code) {
             Some(PrunedCheck::Invariant { code, fatal }) => {
-                parse_inv_failure::<P>(code).is_err() || (self.invariants && fatal)
+                parse_inv_failure_meta(meta, code).is_err() || (self.invariants && fatal)
             }
             Some(PrunedCheck::Property { index, error }) => {
                 !properties.is_empty() && (index >= properties.len() || error.is_some())
@@ -314,8 +381,8 @@ type StateKey = (Vec<u64>, u64);
 /// What a state is deduplicated by: its own words, as no fingerprint may merge two states a
 /// log tells apart (a VIEW or a SYMMETRY does), and its level when the model reads TLC's
 /// runtime, which may give one state different successors at different levels
-fn key<P: Spec>(s: &P::St, level: u64) -> StateKey {
-    (s.as_ref()[..P::words()].to_vec(), if P::meta().runtime.is_some() { level } else { 0 })
+fn key(ops: ConformOps, s: &[u64], level: u64) -> StateKey {
+    (s[..ops.words].to_vec(), if ops.meta.runtime.is_some() { level } else { 0 })
 }
 
 /// Sets the level TLC's runtime reports while the model expands a state at `level`, or
@@ -359,10 +426,10 @@ impl CheckFail {
 
 /// The indices into `o.vars` of the variables `s` disagrees with, all of them when `all`,
 /// else at most the first
-fn wrong<P: Spec>(o: &Observation, s: &P::St, all: bool) -> Result<Vec<usize>> {
+fn wrong(ops: ConformOps, o: &Observation, s: &[u64], all: bool) -> Result<Vec<usize>> {
     let mut out = Vec::new();
     for (i, v) in o.vars.iter().enumerate() {
-        if !v.value.matches(&P::decode_var(s, v.var)?.into()) {
+        if !v.value.matches(&(ops.decode_var)(s, v.var)?.into()) {
             out.push(i);
             if !all {
                 break;
@@ -382,30 +449,30 @@ fn allowed(o: &Observation, via: Via) -> bool {
     }
 }
 
-fn slot_name<P: Spec>(k: u32) -> &'static str {
-    P::meta().slot_names.get(k as usize).copied().unwrap_or("Next")
+fn slot_name(meta: &'static SpecMeta, k: u32) -> &'static str {
+    meta.slot_names.get(k as usize).copied().unwrap_or("Next")
 }
 
 /// The action `via` names, and the call with its constant arguments where it has them
-fn via_names<P: Spec>(via: Via) -> (&'static str, Option<&'static str>) {
+fn via_names(meta: &'static SpecMeta, via: Via) -> (&'static str, Option<&'static str>) {
     match via {
         Via::Init => ("Initial predicate", None),
         Via::Stutter => ("Stuttering", None),
         Via::Slot(k) => {
-            let call = slot_name::<P>(k);
+            let call = slot_name(meta, k);
             (trace::op_name(call), call.contains('(').then_some(call))
         }
     }
 }
 
 /// How a step names `via`: its call with constant arguments where it has them, else its action
-fn via_label<P: Spec>(via: Via) -> &'static str {
-    let (action, call) = via_names::<P>(via);
+fn via_label(meta: &'static SpecMeta, via: Via) -> &'static str {
+    let (action, call) = via_names(meta, via);
     call.unwrap_or(action)
 }
 
-fn state_json<P: Spec>(s: &P::St) -> Result<Value> {
-    let (vars, tla) = trace::vars_json::<P>(s)?;
+fn state_json(ops: ConformOps, s: &[u64]) -> Result<Value> {
+    let (vars, tla) = (ops.vars_json)(s)?;
     Ok(json!({"vars": vars, "tla": tla}))
 }
 
@@ -477,39 +544,41 @@ struct Expansion<St> {
     generated: u32,
 }
 
-struct Engine<'a, P: Spec> {
+struct Engine<'a> {
+    ops: ConformOps,
     c: &'a MatchOptions,
-    init: Vec<&'static P::St>,
-    nodes: Vec<Node<P::St>>,
+    init: Vec<State>,
+    nodes: Vec<Node<State>>,
     checks: Checks,
     /// Successors computed
     explored: u64,
     frontier_max: usize,
 }
 
-impl<P: Spec> Engine<'_, P> {
+impl Engine<'_> {
     /// A missing branch can change even a matching observation from a violation to a pass
-    fn successors(&self, s: &P::St, level: u64) -> Result<Expansion<P::St>> {
+    fn successors(&self, s: &[u64], level: u64) -> Result<Expansion<State>> {
         at_level(level);
         let mut edges = Vec::new();
         let mut generated = 0u32;
         let mut failure = None;
-        let walk = P::ordered_builds(s, &mut |b| {
+        let meta = self.ops.meta;
+        let walk = (self.ops.ordered_builds)(s, &mut |slot, copies, outcome, state| {
             let result = (|| -> Result<()> {
-                if b.slot as usize >= P::meta().slot_names.len() || !(1..=MULT_MAX).contains(&b.copies) {
+                if slot as usize >= meta.slot_names.len() || !(1..=MULT_MAX).contains(&copies) {
                     bail!("invalid successor slot or copy count");
                 }
-                if b.copies > 1 && P::meta().runtime.is_some_and(|rt| rt.one_worker || rt.prints) {
+                if copies > 1 && meta.runtime.is_some_and(|rt| rt.one_worker || rt.prints) {
                     bail!(MatchStop::Incomplete("cannot repeat an effectful successor".into()));
                 }
-                generated = generated.checked_add(b.copies)
+                generated = generated.checked_add(copies)
                     .ok_or_else(|| MatchStop::Incomplete("successor count overflow".into()))?;
-                match b.outcome {
-                    BuildOutcome::Kept => edges.push((b.slot, *b.state)),
+                match outcome {
+                    BuildOutcome::Kept => edges.push((slot, state.into())),
                     BuildOutcome::Pruned { code: 0 } => {}
-                    BuildOutcome::Pruned { code } => self.checks.pruned::<P>(code, self.checks.action)?,
+                    BuildOutcome::Pruned { code } => self.checks.pruned(meta, code, self.checks.action)?,
                     BuildOutcome::Failed { .. } | BuildOutcome::Fork => {
-                        bail!(MatchStop::Incomplete(format!("could not evaluate every successor of {}", slot_name::<P>(b.slot))));
+                        bail!(MatchStop::Incomplete(format!("could not evaluate every successor of {}", slot_name(meta, slot))));
                     }
                 }
                 Ok(())
@@ -531,7 +600,7 @@ impl<P: Spec> Engine<'_, P> {
     }
 
     /// Count generated copies only when advancing the log, before frontier deduplication
-    fn expand(&mut self, s: &P::St, level: u64) -> Result<Vec<(u32, P::St)>> {
+    fn expand(&mut self, s: &[u64], level: u64) -> Result<Vec<(u32, State)>> {
         let expansion = self.successors(s, level)?;
         self.explored = self.explored.checked_add(u64::from(expansion.generated))
             .ok_or_else(|| MatchStop::Incomplete("total successor count overflow".into()))?;
@@ -542,17 +611,17 @@ impl<P: Spec> Engine<'_, P> {
         usize::try_from(self.c.max_frontier).unwrap_or(usize::MAX)
     }
 
-    fn nearest_state(&self, r: Ref, tmp: &[NearestTmp<P::St>]) -> (P::St, u64) {
+    fn nearest_state<'a>(&'a self, r: Ref, tmp: &'a [NearestTmp<State>]) -> (&'a [u64], u64) {
         match r {
-            Ref::Node(id) => (self.nodes[id].state, self.nodes[id].level),
-            Ref::Tmp(i) => (tmp[i].state, tmp[i].level),
+            Ref::Node(id) => (&self.nodes[id].state, self.nodes[id].level),
+            Ref::Tmp(i) => (&tmp[i].state, tmp[i].level),
         }
     }
 
     /// Checks an initial state in TLC's order: temporal atoms, invariants, then initial-state
     /// properties
-    fn check_initial(&self, s: &P::St, state_bits: &mut [u64]) -> Result<Option<CheckFail>> {
-        if let Some(fail) = crate::check_order::check_initial_conformance::<P>(
+    fn check_initial(&self, s: &[u64], state_bits: &mut [u64]) -> Result<Option<CheckFail>> {
+        if let Some(fail) = (self.ops.check_initial)(
             s,
             self.checks.invariants,
             self.checks.state_atoms,
@@ -562,7 +631,7 @@ impl<P: Spec> Engine<'_, P> {
             let (kind, name) = match fail {
                 crate::check_order::InitialConformFail::TemporalAtom(a)
                 | crate::check_order::InitialConformFail::PropertyError(a) => {
-                    bail!(MatchStop::Incomplete(format!("could not evaluate {}", atom_property::<P>(self.checks.init, a))))
+                    bail!(MatchStop::Incomplete(format!("could not evaluate {}", atom_property(self.ops.meta, self.checks.init, a))))
                 }
                 crate::check_order::InitialConformFail::Invariant(f) => {
                     return CheckFail::invariant(f).map(Some);
@@ -576,22 +645,22 @@ impl<P: Spec> Engine<'_, P> {
 
     /// Checks a non-stuttering step `from -> to` (at `parent_level`) in TLC's order:
     /// invariants on `to`, then `[][A]_v` action properties on `from -> to`
-    fn check_step(&self, from: &P::St, to: &P::St, parent_level: u64, step_bits: &mut [u64]) -> Result<Option<CheckFail>> {
+    fn check_step(&self, from: &[u64], to: &[u64], parent_level: u64, step_bits: &mut [u64]) -> Result<Option<CheckFail>> {
         if self.checks.invariants {
             // the model checks a state at the level of the state it steps from
             at_level(parent_level);
-            let code = P::invariants_hold(to);
+            let code = (self.ops.invariants_hold)(to);
             if code != 0 {
-                return CheckFail::invariant(parse_inv_failure::<P>(code)?).map(Some);
+                return CheckFail::invariant(parse_inv_failure_meta(self.ops.meta, code)?).map(Some);
             }
         }
         if !self.checks.action.is_empty() {
             at_level(parent_level);
-            if let Some(fail) = crate::check_order::eval_action_props::<P>(from, to, step_bits) {
+            if let Some(fail) = (self.ops.eval_action_props)(from, to, step_bits) {
                 let (kind, name) = match fail {
                     crate::check_order::ActionFail::Error(k) => {
                         let a = self.checks.action[k].1;
-                        bail!(MatchStop::Incomplete(format!("could not evaluate {}", atom_property::<P>(self.checks.action, a))))
+                        bail!(MatchStop::Incomplete(format!("could not evaluate {}", atom_property(self.ops.meta, self.checks.action, a))))
                     }
                     crate::check_order::ActionFail::Violated(k) => (FalsePredicate::Action, self.checks.action[k].0.to_string()),
                 };
@@ -602,7 +671,7 @@ impl<P: Spec> Engine<'_, P> {
     }
 
     /// Materializes a clean hidden path into `self.nodes`
-    fn keep_clean(&mut self, r: CleanRef, tmp: &[Option<Tmp<P::St>>], kept_clean: &mut HashMap<usize, usize>) -> usize {
+    fn keep_clean(&mut self, r: CleanRef, tmp: &[Option<Tmp<State>>], kept_clean: &mut HashMap<usize, usize>) -> usize {
         match r {
             CleanRef::Node(id) => id,
             CleanRef::Tmp(i) => {
@@ -611,7 +680,7 @@ impl<P: Spec> Engine<'_, P> {
                 }
                 let t = tmp[i].as_ref().expect("CleanRef::Tmp always points to a useful hidden state");
                 let (parent_ref, slot) = t.clean.expect("CleanRef::Tmp always has a clean step");
-                let state = t.state;
+                let state = t.state.clone();
                 let level = t.level;
                 let parent = self.keep_clean(parent_ref, tmp, kept_clean);
                 self.nodes.push(Node { state, parent: Some(parent), via: Via::Slot(slot), line: None, level });
@@ -627,7 +696,7 @@ impl<P: Spec> Engine<'_, P> {
         &mut self,
         r: &ViolRef,
         obs_line: usize,
-        tmp: &[Option<Tmp<P::St>>],
+        tmp: &[Option<Tmp<State>>],
         kept_clean: &mut HashMap<usize, usize>,
         kept_viol: &mut HashMap<usize, (usize, Failed)>,
     ) -> (usize, Failed) {
@@ -639,7 +708,7 @@ impl<P: Spec> Engine<'_, P> {
                 }
                 let t = tmp[*i].as_ref().expect("ViolRef::Tmp always points to a useful hidden state");
                 let viol = t.violated.as_ref().expect("ViolRef::Tmp always has a violated step");
-                let state = t.state;
+                let state = t.state.clone();
                 let level = t.level;
                 let (parent, slot, fail_here) = match viol {
                     TmpViol::Here { parent, slot, fail } => (self.keep_clean(*parent, tmp, kept_clean), *slot, Err(fail.clone())),
@@ -681,26 +750,26 @@ impl<P: Spec> Engine<'_, P> {
     }
 
     /// Materializes `found` into `self.nodes` and returns the next frontier
-    fn materialize_found(&mut self, found: Vec<FoundMatch<P::St>>, tmp: &[Option<Tmp<P::St>>], obs_line: usize) -> Vec<FrontierState> {
+    fn materialize_found(&mut self, found: Vec<FoundMatch<State>>, tmp: &[Option<Tmp<State>>], obs_line: usize) -> Vec<FrontierState> {
         let mut kept_clean: HashMap<usize, usize> = HashMap::new();
         let mut kept_viol: HashMap<usize, (usize, Failed)> = HashMap::new();
         let mut matched = Vec::with_capacity(found.len());
         for m in found {
             let clean = m.clean.map(|(c_ref, via)| {
                 let parent = self.keep_clean(c_ref, tmp, &mut kept_clean);
-                self.nodes.push(Node { state: m.state, parent: Some(parent), via, line: Some(obs_line), level: m.level });
+                self.nodes.push(Node { state: m.state.clone(), parent: Some(parent), via, line: Some(obs_line), level: m.level });
                 self.nodes.len() - 1
             });
             let violated = m.violated.map(|fv| match fv {
                 FoundViol::Here { parent, via, fail } => {
                     let parent = self.keep_clean(parent, tmp, &mut kept_clean);
-                    self.nodes.push(Node { state: m.state, parent: Some(parent), via, line: Some(obs_line), level: m.level });
+                    self.nodes.push(Node { state: m.state.clone(), parent: Some(parent), via, line: Some(obs_line), level: m.level });
                     let id = self.nodes.len() - 1;
                     (id, Failed { node: id, obs_line, kind: fail.kind, name: fail.name })
                 }
                 FoundViol::Inherited { parent, via } => {
                     let (parent, fail) = self.keep_violated(&parent, obs_line, tmp, &mut kept_clean, &mut kept_viol);
-                    self.nodes.push(Node { state: m.state, parent: Some(parent), via, line: Some(obs_line), level: m.level });
+                    self.nodes.push(Node { state: m.state.clone(), parent: Some(parent), via, line: Some(obs_line), level: m.level });
                     let id = self.nodes.len() - 1;
                     (id, fail)
                 }
@@ -714,13 +783,14 @@ impl<P: Spec> Engine<'_, P> {
     /// matched or hidden state (`O(frontier + hidden * layer)` memory) and reuses each step's
     /// check result when the target both matches the observation and enters a hidden layer
     fn advance_streaming(&mut self, frontier: &[FrontierState], o: &Observation, step_bits: &mut [u64]) -> Result<Vec<FrontierState>> {
+        let ops = self.ops;
         let hidden = self.c.hidden;
         let max = self.max();
-        let mut found: Vec<FoundMatch<P::St>> = Vec::new();
+        let mut found: Vec<FoundMatch<State>> = Vec::new();
         let mut found_at: HashMap<(Vec<u64>, u64), usize> = HashMap::new();
 
-        let ensure_found = |found: &mut Vec<FoundMatch<P::St>>, found_at: &mut HashMap<(Vec<u64>, u64), usize>, state: P::St, level: u64| -> Result<usize> {
-            let k = key::<P>(&state, level);
+        let ensure_found = |found: &mut Vec<FoundMatch<State>>, found_at: &mut HashMap<(Vec<u64>, u64), usize>, state: State, level: u64| -> Result<usize> {
+            let k = key(ops, &state, level);
             if let Some(&idx) = found_at.get(&k) {
                 return Ok(idx);
             }
@@ -736,8 +806,8 @@ impl<P: Spec> Engine<'_, P> {
         if !self.c.no_stutter && allowed(o, Via::Stutter) {
             for fs in frontier {
                 let rep = fs.rep_node();
-                let (state, level) = (self.nodes[rep].state, self.nodes[rep].level);
-                if !wrong::<P>(o, &state, false)?.is_empty() {
+                let (state, level) = (self.nodes[rep].state.clone(), self.nodes[rep].level);
+                if !wrong(ops, o, &state, false)?.is_empty() {
                     continue;
                 }
                 let idx = ensure_found(&mut found, &mut found_at, state, level)?;
@@ -758,7 +828,7 @@ impl<P: Spec> Engine<'_, P> {
             }
         }
 
-        let mut tmp: Vec<Option<Tmp<P::St>>> = Vec::new();
+        let mut tmp: Vec<Option<Tmp<State>>> = Vec::new();
         let mut layer: Vec<WalkRef> = (0..frontier.len()).map(WalkRef::Frontier).collect();
 
         for depth in 0..=hidden {
@@ -770,7 +840,7 @@ impl<P: Spec> Engine<'_, P> {
                         let fs = &frontier[fi];
                         let rep = fs.rep_node();
                         (
-                            self.nodes[rep].state,
+                            self.nodes[rep].state.clone(),
                             self.nodes[rep].level,
                             fs.clean.map(CleanRef::Node),
                             fs.violated
@@ -781,7 +851,7 @@ impl<P: Spec> Engine<'_, P> {
                     WalkRef::Tmp(ti) => {
                         let t = tmp[ti].as_ref().expect("streaming hidden state is populated");
                         (
-                            t.state,
+                            t.state.clone(),
                             t.level,
                             t.clean.as_ref().map(|_| CleanRef::Tmp(ti)),
                             t.violated.as_ref().map(|_| (ViolRef::Tmp(ti), t.failures.clone())),
@@ -790,14 +860,14 @@ impl<P: Spec> Engine<'_, P> {
                 };
                 for (k, t) in self.expand(&s, level)? {
                     let next_level = level + 1;
-                    let matches_obs = allowed(o, Via::Slot(k)) && wrong::<P>(o, &t, false)?.is_empty();
+                    let matches_obs = allowed(o, Via::Slot(k)) && wrong(ops, o, &t, false)?.is_empty();
                     let need_hidden = depth < hidden;
                     if !matches_obs && !need_hidden {
                         continue;
                     }
                     let step_fail = if clean_ref.is_some() { self.check_step(&s, &t, level, step_bits)? } else { None };
                     if matches_obs {
-                        let idx = ensure_found(&mut found, &mut found_at, t, next_level)?;
+                        let idx = ensure_found(&mut found, &mut found_at, t.clone(), next_level)?;
                         // the source's failures come before this step's, as on the interpreter
                         if let Some((_, ref v_fails)) = viol_src {
                             merge_failures(&mut found[idx].failures, v_fails);
@@ -824,7 +894,7 @@ impl<P: Spec> Engine<'_, P> {
                         }
                     }
                     if need_hidden {
-                        let tk = key::<P>(&t, next_level);
+                        let tk = key(ops, &t, next_level);
                         let ti = match seen.entry(tk) {
                             Entry::Occupied(e) => *e.get(),
                             Entry::Vacant(e) => {
@@ -880,13 +950,14 @@ impl<P: Spec> Engine<'_, P> {
     /// only hidden states leading to a match as useful, and checks each useful transition at
     /// most once via `edge_cache`
     fn advance_deferred(&mut self, frontier: &[FrontierState], o: &Observation, step_bits: &mut [u64]) -> Result<Vec<FrontierState>> {
+        let ops = self.ops;
         let hidden = self.c.hidden;
         let max = self.max();
-        let mut matches: Vec<WalkMatch<P::St>> = Vec::new();
+        let mut matches: Vec<WalkMatch<State>> = Vec::new();
         let mut match_at: HashMap<(Vec<u64>, u64), usize> = HashMap::new();
 
-        let ensure_match = |matches: &mut Vec<WalkMatch<P::St>>, match_at: &mut HashMap<(Vec<u64>, u64), usize>, state: P::St, level: u64| -> Result<usize> {
-            let k = key::<P>(&state, level);
+        let ensure_match = |matches: &mut Vec<WalkMatch<State>>, match_at: &mut HashMap<(Vec<u64>, u64), usize>, state: State, level: u64| -> Result<usize> {
+            let k = key(ops, &state, level);
             if let Some(&idx) = match_at.get(&k) {
                 return Ok(idx);
             }
@@ -903,15 +974,15 @@ impl<P: Spec> Engine<'_, P> {
         if !self.c.no_stutter && allowed(o, Via::Stutter) {
             for (fi, fs) in frontier.iter().enumerate() {
                 let rep = fs.rep_node();
-                let (state, level) = (self.nodes[rep].state, self.nodes[rep].level);
-                if wrong::<P>(o, &state, false)?.is_empty() {
+                let (state, level) = (self.nodes[rep].state.clone(), self.nodes[rep].level);
+                if wrong(ops, o, &state, false)?.is_empty() {
                     let idx = ensure_match(&mut matches, &mut match_at, state, level)?;
                     matches[idx].edges.push(MatchEdge { from: WalkRef::Frontier(fi), via: Via::Stutter });
                 }
             }
         }
 
-        let mut walk_tmp: Vec<WalkTmp<P::St>> = Vec::new();
+        let mut walk_tmp: Vec<WalkTmp<State>> = Vec::new();
         let mut layer: Vec<WalkRef> = (0..frontier.len()).map(WalkRef::Frontier).collect();
 
         for depth in 0..=hidden {
@@ -921,18 +992,18 @@ impl<P: Spec> Engine<'_, P> {
                 let (s, level) = match wr {
                     WalkRef::Frontier(fi) => {
                         let rep = frontier[fi].rep_node();
-                        (self.nodes[rep].state, self.nodes[rep].level)
+                        (self.nodes[rep].state.clone(), self.nodes[rep].level)
                     }
-                    WalkRef::Tmp(ti) => (walk_tmp[ti].state, walk_tmp[ti].level),
+                    WalkRef::Tmp(ti) => (walk_tmp[ti].state.clone(), walk_tmp[ti].level),
                 };
                 for (k, t) in self.expand(&s, level)? {
                     let next_level = level + 1;
-                    if allowed(o, Via::Slot(k)) && wrong::<P>(o, &t, false)?.is_empty() {
-                        let idx = ensure_match(&mut matches, &mut match_at, t, next_level)?;
+                    if allowed(o, Via::Slot(k)) && wrong(ops, o, &t, false)?.is_empty() {
+                        let idx = ensure_match(&mut matches, &mut match_at, t.clone(), next_level)?;
                         matches[idx].edges.push(MatchEdge { from: wr, via: Via::Slot(k) });
                     }
                     if depth < hidden {
-                        let tk = key::<P>(&t, next_level);
+                        let tk = key(ops, &t, next_level);
                         match seen.entry(tk) {
                             Entry::Occupied(e) => {
                                 walk_tmp[*e.get()].edges.push(WalkEdge { from: wr, slot: k });
@@ -988,12 +1059,12 @@ impl<P: Spec> Engine<'_, P> {
         let mut edge_cache: HashMap<(WalkRef, StateKey), Option<CheckFail>> = HashMap::new();
 
         // Forward two-color check pass over useful hidden states (already in layer order)
-        let mut tmp: Vec<Option<Tmp<P::St>>> = (0..walk_tmp.len()).map(|_| None).collect();
+        let mut tmp: Vec<Option<Tmp<State>>> = (0..walk_tmp.len()).map(|_| None).collect();
         for (ti, wt) in walk_tmp.iter().enumerate() {
             if !useful[ti] {
                 continue;
             }
-            let dst_key = key::<P>(&wt.state, wt.level);
+            let dst_key = key(ops, &wt.state, wt.level);
             let mut clean: Option<(CleanRef, u32)> = None;
             let mut violated: Option<TmpViol> = None;
             let mut failures: Vec<(FalsePredicate, String)> = Vec::new();
@@ -1003,7 +1074,7 @@ impl<P: Spec> Engine<'_, P> {
                         let fs = &frontier[fi];
                         let rep = fs.rep_node();
                         (
-                            self.nodes[rep].state,
+                            &self.nodes[rep].state,
                             self.nodes[rep].level,
                             fs.clean.map(CleanRef::Node),
                             fs.violated
@@ -1014,7 +1085,7 @@ impl<P: Spec> Engine<'_, P> {
                     WalkRef::Tmp(p) => {
                         let pt = tmp[p].as_ref().expect("parent hidden state in earlier layer is already checked");
                         (
-                            pt.state,
+                            &pt.state,
                             pt.level,
                             pt.clean.as_ref().map(|_| CleanRef::Tmp(p)),
                             pt.violated.as_ref().map(|_| (ViolRef::Tmp(p), pt.failures.clone())),
@@ -1029,7 +1100,7 @@ impl<P: Spec> Engine<'_, P> {
                     let step_fail = match edge_cache.get(&ck) {
                         Some(cached) => cached.clone(),
                         None => {
-                            let res = self.check_step(&src_state, &wt.state, src_level, step_bits)?;
+                            let res = self.check_step(src_state, &wt.state, src_level, step_bits)?;
                             edge_cache.insert(ck, res.clone());
                             res
                         }
@@ -1054,13 +1125,13 @@ impl<P: Spec> Engine<'_, P> {
                     violated = Some(TmpViol::Inherited { parent: v_ref, slot: edge.slot });
                 }
             }
-            tmp[ti] = Some(Tmp { state: wt.state, level: wt.level, clean, violated, failures });
+            tmp[ti] = Some(Tmp { state: wt.state.clone(), level: wt.level, clean, violated, failures });
         }
 
         // Matched-state check pass and frontier materialization
         let mut found = Vec::with_capacity(matches.len());
         for wm in matches {
-            let dst_key = key::<P>(&wm.state, wm.level);
+            let dst_key = key(ops, &wm.state, wm.level);
             let mut clean: Option<(CleanRef, Via)> = None;
             let mut violated: Option<FoundViol> = None;
             let mut failures: Vec<(FalsePredicate, String)> = Vec::new();
@@ -1070,7 +1141,7 @@ impl<P: Spec> Engine<'_, P> {
                         let fs = &frontier[fi];
                         let rep = fs.rep_node();
                         (
-                            self.nodes[rep].state,
+                            &self.nodes[rep].state,
                             self.nodes[rep].level,
                             fs.clean.map(CleanRef::Node),
                             fs.violated
@@ -1081,7 +1152,7 @@ impl<P: Spec> Engine<'_, P> {
                     WalkRef::Tmp(p) => {
                         let pt = tmp[p].as_ref().expect("useful hidden state is already checked");
                         (
-                            pt.state,
+                            &pt.state,
                             pt.level,
                             pt.clean.as_ref().map(|_| CleanRef::Tmp(p)),
                             pt.violated.as_ref().map(|_| (ViolRef::Tmp(p), pt.failures.clone())),
@@ -1110,7 +1181,7 @@ impl<P: Spec> Engine<'_, P> {
                         let step_fail = match edge_cache.get(&ck) {
                             Some(cached) => cached.clone(),
                             None => {
-                                let res = self.check_step(&src_state, &wm.state, src_level, step_bits)?;
+                                let res = self.check_step(src_state, &wm.state, src_level, step_bits)?;
                                 edge_cache.insert(ck, res.clone());
                                 res
                             }
@@ -1142,9 +1213,10 @@ impl<P: Spec> Engine<'_, P> {
     }
 
     /// Offers `visit` every state `frontier` may step to for mismatch diagnosis
-    fn walk_nearest(&self, frontier: &[usize], o: &Observation, visit: &mut Visit<'_, P::St>) -> Result<Vec<NearestTmp<P::St>>> {
+    fn walk_nearest(&self, frontier: &[usize], o: &Observation, visit: &mut Visit<'_, State>) -> Result<Vec<NearestTmp<State>>> {
+        let ops = self.ops;
         let hidden = self.c.hidden;
-        let mut tmp: Vec<NearestTmp<P::St>> = Vec::new();
+        let mut tmp: Vec<NearestTmp<State>> = Vec::new();
         if !self.c.no_stutter {
             for &id in frontier {
                 let n = &self.nodes[id];
@@ -1157,12 +1229,12 @@ impl<P: Spec> Engine<'_, P> {
             let mut next = Vec::new();
             for r in layer {
                 let (s, level) = self.nearest_state(r, &tmp);
-                for (k, t) in self.successors(&s, level)?.edges {
+                for (k, t) in self.successors(s, level)?.edges {
                     visit(&t, level + 1, r, Via::Slot(k))?;
                     if depth == hidden {
                         continue;
                     }
-                    let tk = key::<P>(&t, level + 1);
+                    let tk = key(ops, &t, level + 1);
                     if let Entry::Vacant(e) = seen.entry(tk) {
                         e.insert(tmp.len());
                         tmp.push(NearestTmp { state: t, parent: r, slot: k, level: level + 1 });
@@ -1193,8 +1265,8 @@ impl<P: Spec> Engine<'_, P> {
         let mut steps = Vec::with_capacity(path.len());
         for (i, &n) in path.iter().enumerate() {
             let node = &self.nodes[n];
-            let (action, call) = via_names::<P>(node.via);
-            let mut step = state_json::<P>(&node.state)?;
+            let (action, call) = via_names(self.ops.meta, node.via);
+            let mut step = state_json(self.ops, &node.state)?;
             step["state"] = json!(i + 1);
             step["line"] = json!(node.line);
             step["action"] = json!(action);
@@ -1208,16 +1280,17 @@ impl<P: Spec> Engine<'_, P> {
 
     /// The candidates nearest to `o`: Init's states for the first observation, else the
     /// states the walk from `frontier` reaches, with the hidden states it took to them
-    fn nearest(&mut self, frontier: Option<&[FrontierState]>, o: &Observation) -> Result<Diagnosis<P::St>> {
+    fn nearest(&mut self, frontier: Option<&[FrontierState]>, o: &Observation) -> Result<Diagnosis<State>> {
+        let ops = self.ops;
         let mut near = Nearest::new(self.c.nearest);
-        let mut offer = |t: &P::St, level: u64, parent: Option<Ref>, via: Via| -> Result<()> {
-            let diff = wrong::<P>(o, t, true)?;
-            near.offer(Candidate { key: key::<P>(t, level), state: *t, parent, via, diff, action_ok: allowed(o, via) });
+        let mut offer = |t: &State, level: u64, parent: Option<Ref>, via: Via| -> Result<()> {
+            let diff = wrong(ops, o, t, true)?;
+            near.offer(Candidate { key: key(ops, t, level), state: t.clone(), parent, via, diff, action_ok: allowed(o, via) });
             Ok(())
         };
         let tmp = match frontier {
             None => {
-                for &s in &self.init {
+                for s in &self.init {
                     offer(s, 1, None, Via::Init)?;
                 }
                 Vec::new()
@@ -1237,8 +1310,10 @@ impl<P: Spec> Engine<'_, P> {
     /// The report of observation `o`, which no state reached from `frontier` matches (Init's
     /// states when `frontier` is `None`)
     fn mismatch(&mut self, frontier: Option<&[FrontierState]>, prev_line: Option<usize>, o: &Observation) -> Result<Value> {
+        let ops = self.ops;
+        let meta = ops.meta;
         let Diagnosis { best, tmp } = self.nearest(frontier, o)?;
-        let expected: serde_json::Map<String, Value> = o.vars.iter().map(|v| (P::meta().var_names[v.var].to_string(), v.raw.clone())).collect();
+        let expected: serde_json::Map<String, Value> = o.vars.iter().map(|v| (meta.var_names[v.var].to_string(), v.raw.clone())).collect();
         let mut nearest = Vec::with_capacity(best.len());
         let mut from_node = None;
         for c in &best {
@@ -1260,19 +1335,19 @@ impl<P: Spec> Engine<'_, P> {
                 .iter()
                 .map(|&i| -> Result<Value> {
                     let v = &o.vars[i];
-                    let actual = P::decode_var(&c.state, v.var)?;
+                    let actual = (ops.decode_var)(&c.state, v.var)?;
                     let mut tla = String::new();
                     actual.write_tla(&mut tla);
-                    Ok(json!({"var": P::meta().var_names[v.var], "expected": v.raw, "actual": actual.to_json(), "actual_tla": tla}))
+                    Ok(json!({"var": meta.var_names[v.var], "expected": v.raw, "actual": actual.to_json(), "actual_tla": tla}))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let (action, call) = via_names::<P>(c.via);
+            let (action, call) = via_names(meta, c.via);
             let mut entry = json!({
                 "distance": c.distance(),
                 "action": action,
                 "action_matches": c.action_ok,
-                "steps": steps.iter().map(|&v| via_label::<P>(v)).collect::<Vec<_>>(),
-                "state": state_json::<P>(&c.state)?,
+                "steps": steps.iter().map(|&v| via_label(meta, v)).collect::<Vec<_>>(),
+                "state": state_json(ops, &c.state)?,
                 "diff": diff,
             });
             if let Some(c) = call {
@@ -1292,7 +1367,7 @@ impl<P: Spec> Engine<'_, P> {
         match frontier {
             None => out["init_states"] = json!(self.init.len()),
             Some(f) => {
-                let shown = f.iter().take(self.c.nearest).map(|fs| state_json::<P>(&self.nodes[fs.rep_node()].state)).collect::<Result<Vec<_>>>()?;
+                let shown = f.iter().take(self.c.nearest).map(|fs| state_json(ops, &self.nodes[fs.rep_node()].state)).collect::<Result<Vec<_>>>()?;
                 out["last_matched"] = json!({"line": prev_line, "total": f.len(), "states": shown});
                 let trace_to = from_node.or_else(|| f.first().map(FrontierState::rep_node));
                 if let Some(id) = trace_to {
@@ -1319,8 +1394,8 @@ impl<P: Spec> Engine<'_, P> {
 
 /// The property checked on the atom `atom`, among `props` or the temporal ones conform does
 /// not check, or a label for it
-fn atom_property<P: Spec>(props: &[(&str, u32)], atom: u32) -> String {
-    let live = &P::meta().live;
+fn atom_property(meta: &'static SpecMeta, props: &[(&str, u32)], atom: u32) -> String {
+    let live = &meta.live;
     props
         .iter()
         .find(|(_, a)| *a == atom)
@@ -1387,37 +1462,41 @@ pub(crate) fn reply(result: Result<Value>) -> Result<Value> {
 }
 
 fn walk<P: Spec>(raw: &RawLog, c: &MatchOptions, skip_liveness: bool) -> Result<Value> {
+    walk_ops(ConformOps::for_spec::<P>(), raw, c, skip_liveness)
+}
+
+fn walk_ops(ops: ConformOps, raw: &RawLog, c: &MatchOptions, skip_liveness: bool) -> Result<Value> {
     let start = Instant::now();
-    let meta = P::meta();
+    let meta = ops.meta;
     // a log the spec's names do not resolve is the caller's to fix, which the report says
     // apart from the runner's own errors
     let log = match raw.resolve(meta.var_names, meta.slot_names) {
         Ok(log) => log,
         Err(e) => return Ok(log_error(e)),
     };
-    let checks = Checks::of::<P>(skip_liveness, c);
+    let checks = Checks::of(meta, skip_liveness, c);
     if meta.init_error.is_some() {
         bail!(MatchStop::Incomplete("incomplete initial state enumeration".into()));
     }
     for &code in meta.init_pruned {
-        checks.pruned::<P>(code, checks.init)?;
+        checks.pruned(meta, code, checks.init)?;
     }
     let mut notes: Vec<String> = first_action_note(&log.steps[0]).into_iter().collect();
     let unchecked = distinct(meta.live.checks.iter().map(|(p, _, _)| *p));
     // TLC's runtime as the search starts: the ASSUMEs' and Init's register writes done, their
     // prints muted, as conform reports only its verdict
     let _runtime = Runtime(crate::rt::mute(crate::rt::Mute::Prints));
-    rt_begin::<P>(1, crate::generated::InitEffects::Upfront)?;
-    if writes_registers::<P>() {
+    (ops.rt_begin)()?;
+    if ops.writes_registers {
         notes.push("the model writes TLC's registers with TLCSet as it steps, so a register it reads holds what conform's own order of steps left there, which need not be the order of the system's or of TLC's search".to_string());
     }
     let checked_props = distinct(checks.init.iter().chain(checks.action).map(|(p, _)| *p));
     let total_checked = (if checks.invariants { meta.invariant_names.len() } else { 0 }) + checked_props.len();
     // retain the first occurrence in TLC order, including for nearest-state ties
-    let mut seen = HashSet::new();
-    let init = P::init().iter().filter(|&s| seen.insert(&s.as_ref()[..P::words()])).collect();
+    let mut seen: HashSet<Vec<u64>> = HashSet::new();
+    let init: Vec<State> = (ops.init)().into_iter().filter(|s| seen.insert(s[..ops.words].to_vec())).collect();
     drop(seen);
-    let mut e = Engine::<P> { c, init, nodes: Vec::new(), checks, explored: 0, frontier_max: 0 };
+    let mut e = Engine { ops, c, init, nodes: Vec::new(), checks, explored: 0, frontier_max: 0 };
 
     let live = &meta.live;
     let mut state_bits = vec![0u64; live.state_atoms.div_ceil(64).max(1)];
@@ -1425,14 +1504,15 @@ fn walk<P: Spec>(raw: &RawLog, c: &MatchOptions, skip_liveness: bool) -> Result<
 
     let first = &log.steps[0];
     let mut initial = Vec::new();
-    for &s in &e.init {
-        if wrong::<P>(first, s, false)?.is_empty() {
+    for s in e.init.clone() {
+        if wrong(ops, first, &s, false)?.is_empty() {
             if initial.len() >= e.max() {
                 frontier_limit!("more than --max-frontier {} initial states match log line {}; observe more variables, or raise --max-frontier", c.max_frontier, first.line);
             }
-            e.nodes.push(Node { state: *s, parent: None, via: Via::Init, line: Some(first.line), level: 1 });
+            let check = e.check_initial(&s, &mut state_bits)?;
+            e.nodes.push(Node { state: s, parent: None, via: Via::Init, line: Some(first.line), level: 1 });
             let id = e.nodes.len() - 1;
-            let fs = match e.check_initial(s, &mut state_bits)? {
+            let fs = match check {
                 None => FrontierState { clean: Some(id), violated: None, failures: Vec::new() },
                 Some(cf) => {
                     let failures = vec![(cf.kind, cf.name.clone())];
@@ -1525,8 +1605,8 @@ pub(crate) mod test_support {
 
         fn cut<P: Spec>(no_invariants: bool) -> (bool, bool) {
             let c = MatchOptions { hidden: 0, no_stutter: true, no_invariants, max_frontier: 1, nearest: 1, behavior: false };
-            let checks = Checks::of::<P>(false, &c);
-            (checks.invariants, checks.pruned::<P>(PRUNED_TRUNCATED, checks.action).is_ok())
+            let checks = Checks::of(P::meta(), false, &c);
+            (checks.invariants, checks.pruned(P::meta(), PRUNED_TRUNCATED, checks.action).is_ok())
         }
         assert!(trace_overflow::INVARIANT_NAMES.is_empty());
         assert_eq!(cut::<trace_overflow::Params>(false), (false, true));
@@ -1539,10 +1619,16 @@ pub(crate) mod test_support {
 
     pub(crate) fn expansion<P: Spec<St = [u64; 1]>>() -> Result<Row> {
         let c = MatchOptions { hidden: 0, no_stutter: true, no_invariants: false, max_frontier: 1, nearest: 1, behavior: false };
-        let engine = Engine::<P> {
-            c: &c, init: vec![], nodes: vec![], checks: Checks::of::<P>(false, &c), explored: 0, frontier_max: 0,
+        let engine = Engine {
+            ops: ConformOps::for_spec::<P>(),
+            c: &c,
+            init: vec![],
+            nodes: vec![],
+            checks: Checks::of(P::meta(), false, &c),
+            explored: 0,
+            frontier_max: 0,
         };
         let expansion = engine.successors(&[0], 1)?;
-        Ok((expansion.generated, expansion.edges))
+        Ok((expansion.generated, expansion.edges.into_iter().map(|(k, s)| (k, [s[0]])).collect()))
     }
 }

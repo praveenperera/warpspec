@@ -2026,6 +2026,8 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         Some(v.run())
     }
 
+    const STANDARD_SLOT_HASH: bool = true;
+
     fn slot_of(fp: u64, cap: u64) -> u64 {
         ((fp >> 32) * cap) >> 32
     }

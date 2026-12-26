@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use warpspec_abi::wire::VisitedIndex;
 
 use crate::Totals;
-use crate::generated::{ArenaUnanswered, InternHooks, ModelCode, Spec};
+use crate::generated::{ArenaUnanswered, InternHooks, ModelCode, Spec, SpecMeta};
 use warpspec_store::spill::{as_bytes, as_bytes_mut};
 
 const MANIFEST: &str = "manifest.json";
@@ -134,20 +134,20 @@ fn source_hash(src: &[u8]) -> u64 {
 /// the width of the keys that tell its states apart. Nothing in
 /// it depends on how the model was compiled (its name in the runner, or the width the drivers
 /// pad its states to), so a generated model's checkpoint resumes under any CPU backend
-fn identity<P: Spec>(deadlock: bool, bits: u64) -> Value {
+fn identity(meta: &'static SpecMeta, words: usize, deadlock: bool, bits: u64) -> Value {
     let mut id = json!({
-        "source_hash": format!("{:016x}", match P::meta().code {
+        "source_hash": format!("{:016x}", match meta.code {
             ModelCode::Generated(src) => source_hash(src),
             // a library's bytes, whatever built them, are the model it runs
             ModelCode::Library(hash) => hash,
         }),
-        "state_words": P::words(),
-        "invariants": P::meta().invariant_names,
+        "state_words": words,
+        "invariants": meta.invariant_names,
         "check_deadlock": deadlock,
-        "init_generated": P::meta().init_generated,
+        "init_generated": meta.init_generated,
         "little_endian": cfg!(target_endian = "little"),
     });
-    if P::meta().symmetry {
+    if meta.symmetry {
         id["symmetry_frontier_order"] = json!("bfs-1-worker");
     }
     if bits != 64 {
@@ -816,11 +816,25 @@ impl Session {
     /// run checks deadlock and `wide` whether it tells states apart by 128-bit fingerprints,
     /// which must both match the run that saved the checkpoint
     pub(crate) fn open<P: Spec>(args: &CheckpointArgs, deadlock: bool, wide: bool) -> Result<Option<Self>> {
-        Self::identified::<P>(args, identity::<P>(deadlock, if wide { 128 } else { 64 }))
+        Self::open_meta(P::meta(), P::words(), args, deadlock, wide)
+    }
+
+    fn open_meta(meta: &'static SpecMeta, words: usize, args: &CheckpointArgs, deadlock: bool, wide: bool) -> Result<Option<Self>> {
+        Self::identified(words, meta.intern, args, identity(meta, words, deadlock, if wide { 128 } else { 64 }))
     }
 
     /// The packed artifact identifies both the code and its seed across CPU engines
     pub(crate) fn claim<P: Spec>(
+        args: &CheckpointArgs,
+        request: &warpspec_abi::wire::claim::Request,
+        wide: bool,
+    ) -> Result<Option<Self>> {
+        Self::claim_meta(P::meta(), P::words(), args, request, wide)
+    }
+
+    fn claim_meta(
+        meta: &'static SpecMeta,
+        words: usize,
         args: &CheckpointArgs,
         request: &warpspec_abi::wire::claim::Request,
         wide: bool,
@@ -835,18 +849,18 @@ impl Session {
         }
         if request.search != Search::Bfs
             || !matches!(request.encoding, Encoding::Packed { .. })
-            || P::meta().runtime.is_some()
+            || meta.runtime.is_some()
         {
             bail!("checkpoint recovery requires a CPU safety search without runtime effects");
         }
-        let mut id = json!({"state_words":P::words(),"claim":request.encoding,"model":request.model,"check_deadlock":request.deadlock});
+        let mut id = json!({"state_words":words,"claim":request.encoding,"model":request.model,"check_deadlock":request.deadlock});
         if wide {
             id[FINGERPRINT_BITS] = json!(128);
         }
-        Self::identified::<P>(args, id)
+        Self::identified(words, meta.intern, args, id)
     }
 
-    fn identified<P: Spec>(args: &CheckpointArgs, id: Value) -> Result<Option<Self>> {
+    fn identified(words: usize, intern: Option<InternHooks>, args: &CheckpointArgs, id: Value) -> Result<Option<Self>> {
         args.validate()?;
         let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
@@ -868,7 +882,6 @@ impl Session {
         }
 
         let resume = args.recover.as_deref().map(|d| load(d, &id)).transpose()?;
-        let intern = P::meta().intern;
         if let Some(l) = &resume {
             restore_arena(l, intern)?;
         }
@@ -907,7 +920,7 @@ impl Session {
             saves: 0,
             save_s: 0.0,
             identity: id,
-            words: P::words(),
+            words,
             intern,
             resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
             prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
@@ -938,6 +951,11 @@ impl Session {
     /// At the boundary before the level at `depth` (`tot.depth`) expands: saves when the step
     /// says to, writing the visited set and the frontier through `write`
     pub(crate) fn boundary(&mut self, tot: &Totals, write: impl FnOnce(&mut Stage) -> Result<()>) -> Result<Boundary> {
+        let mut write = Some(write);
+        self.boundary_dyn(tot, &mut |stage| write.take().expect("checkpoint write runs once")(stage))
+    }
+
+    fn boundary_dyn(&mut self, tot: &Totals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Boundary> {
         let step = self.step(tot.depth);
         if step == Step::Go || self.saved_depth == Some(tot.depth) {
             return Ok(if step == Step::Pause { Boundary::Pause } else { Boundary::Continue });
@@ -950,7 +968,7 @@ impl Session {
         Ok(if step == Step::Pause || PAUSE.load(Ordering::SeqCst) { Boundary::Pause } else { Boundary::Continue })
     }
 
-    fn save(&mut self, tot: &Totals, write: impl FnOnce(&mut Stage) -> Result<()>) -> Result<Option<ArenaUnanswered>> {
+    fn save(&mut self, tot: &Totals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Option<ArenaUnanswered>> {
         if let Some(why) = self.intern.and_then(|h| (h.unanswered)()) {
             return Ok(Some(why));
         }
@@ -1204,7 +1222,7 @@ mod tests {
         let v_sum = write_words(&data.join("visited.bin"), &[1]);
         let l_sum = write_words(&data.join("lineage.bin"), &[1, 0, 0, 0, 0]);
         let f_sum = write_words(&data.join("frontier.bin"), &[0]);
-        let id = identity::<P>(true, 64);
+        let id = identity(P::meta(), P::words(), true, 64);
         let write_manifest = |version: u64, totals: Value| {
             let mut m = json!({
                 "format": FORMAT,
@@ -1250,8 +1268,8 @@ mod tests {
         let _runtime = crate::rt::test_support::runtime_alone();
         type NonSym = crate::generated::trace_diehard::Params;
         type Sym = crate::generated::voting::Params;
-        assert!(identity::<NonSym>(true, 64).get("symmetry_frontier_order").is_none());
-        let sym_id = identity::<Sym>(true, 64);
+        assert!(identity(NonSym::meta(), NonSym::words(), true, 64).get("symmetry_frontier_order").is_none());
+        let sym_id = identity(Sym::meta(), Sym::words(), true, 64);
         assert_eq!(sym_id.get("symmetry_frontier_order"), Some(&json!("bfs-1-worker")));
 
         let dir = std::env::temp_dir().join(format!("warpspec-ck-sym-order-{}", std::process::id()));
@@ -1329,7 +1347,7 @@ mod tests {
     fn a_checkpoint_resumes_only_on_the_code_that_saved_it() {
         let _runtime = crate::rt::test_support::runtime_alone();
         type P = crate::generated::trace_diehard::Params;
-        let id = identity::<P>(true, 64);
+        let id = identity(P::meta(), P::words(), true, 64);
         let ModelCode::Generated(src) = P::meta().code else { panic!("trace_diehard is generated") };
         assert_eq!(src, include_str!("../../../model/gen/trace_diehard.rs").as_bytes());
         assert_eq!(id["source_hash"], json!(format!("{:016x}", source_hash(src))));

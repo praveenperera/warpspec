@@ -672,3 +672,148 @@ fn stale_models_evict_before_fresh_wscode_and_wsmeta_pair() {
         "fresh .wsmeta must survive when evicting stale models brings total within budget"
     );
 }
+
+/// Optional `.wswarm` entries are cleaned up when orphaned or when their paired `.wscode` is
+/// evicted under cache pruning
+#[test]
+fn warm_startup_entry_evicts_when_orphaned_and_with_paired_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+
+    let (code, report) = check_cached(LOCK, &cache, &["--cpu-backend", "jit"]);
+    assert_eq!(code, Some(0), "{report}");
+    let key = report["cache"]["key"].as_str().expect("cache key");
+    let code_path = cache.join(format!("v1/code/{key}.wscode"));
+    assert!(code_path.is_file(), "expected .wscode entry");
+    let warm_dir = cache.join("v1/warm");
+    let warms: Vec<_> = fs::read_dir(&warm_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(warms.len(), 1, "expected one .wswarm entry: {warms:?}");
+
+    // Seed an orphan .wswarm pointing to a missing .wscode key; pruning removes it while keeping
+    // the live pair
+    let orphan = warm_dir.join(format!("{}.wswarm", "0".repeat(64)));
+    let mut header = Vec::with_capacity(136);
+    header.extend_from_slice(b"WSWARM\0\n");
+    header.extend_from_slice(&"0".repeat(64).into_bytes());
+    header.extend_from_slice(&"a".repeat(64).into_bytes());
+    fs::write(&orphan, &header).unwrap();
+    let pair_bytes = fs::metadata(&code_path).unwrap().len()
+        + fs::metadata(cache.join(format!("v1/meta/{key}.wsmeta")))
+            .unwrap()
+            .len()
+        + fs::metadata(&warms[0]).unwrap().len();
+    let prune = harness::warpspec(&[
+        "cache",
+        "prune",
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--max-bytes",
+        &pair_bytes.to_string(),
+    ])
+    .output()
+    .unwrap();
+    assert!(prune.status.success(), "{prune:?}");
+    assert!(!orphan.exists(), "orphan .wswarm must evict first");
+    assert!(code_path.is_file(), "paired .wscode must survive");
+
+    // Pruning to 1 byte evicts both .wscode and its paired .wswarm
+    let wipe = harness::warpspec(&[
+        "cache",
+        "prune",
+        "--cache-dir",
+        cache.to_str().unwrap(),
+        "--max-bytes",
+        "1",
+    ])
+    .output()
+    .unwrap();
+    assert!(wipe.status.success(), "{wipe:?}");
+    assert!(!code_path.exists(), "pruned .wscode must be removed");
+    assert!(
+        !warms[0].exists(),
+        "paired .wswarm must be evicted alongside .wscode"
+    );
+}
+
+/// `WARPSPEC_CODE_CACHE_MAX` counts and trims `.wswarm` files alongside `.wscode` and `.wsmeta`,
+/// evicting orphan `.wswarm` files first and keeping total code-area bytes within the budget
+#[test]
+fn code_cache_limit_bounds_warm_startup_entries_and_cleans_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe_cache = dir.path().join("probe");
+    let (code, probe) = check_cached(LOCK, &probe_cache, &["--cpu-backend", "jit"]);
+    assert_eq!(code, Some(0), "{probe}");
+    let key = probe["cache"]["key"].as_str().expect("cache key");
+    let wscode_size = fs::metadata(probe_cache.join(format!("v1/code/{key}.wscode")))
+        .expect("wscode written")
+        .len();
+    let wsmeta_size = fs::metadata(probe_cache.join(format!("v1/meta/{key}.wsmeta")))
+        .expect("wsmeta written")
+        .len();
+    let warm_entry = fs::read_dir(probe_cache.join("v1/warm"))
+        .unwrap()
+        .next()
+        .expect("wswarm written")
+        .unwrap()
+        .path();
+    let wswarm_size = fs::metadata(&warm_entry).unwrap().len();
+    assert!(wscode_size > 0 && wsmeta_size > 0 && wswarm_size > 0);
+
+    // Budget fits .wscode + .wsmeta but NOT .wswarm: automatic trim under WARPSPEC_CODE_CACHE_MAX
+    // must drop the orphan and optional .wswarm while preserving .wscode and .wsmeta
+    let budget = wscode_size + wsmeta_size + wswarm_size / 2;
+    let bounded_cache = dir.path().join("bounded");
+    let warm_dir = bounded_cache.join("v1/warm");
+    fs::create_dir_all(&warm_dir).unwrap();
+    let orphan = warm_dir.join(format!("{}.wswarm", "0".repeat(64)));
+    let mut header = Vec::with_capacity(136);
+    header.extend_from_slice(b"WSWARM\0\n");
+    header.extend_from_slice(&"0".repeat(64).into_bytes());
+    header.extend_from_slice(&"b".repeat(64).into_bytes());
+    fs::write(&orphan, &header).unwrap();
+
+    let out = harness::warpspec(&[
+        "check",
+        LOCK,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+        "--threads",
+        "1",
+    ])
+    .arg("--cache-dir")
+    .arg(&bounded_cache)
+    .env("WARPSPEC_CODE_CACHE_MAX", budget.to_string())
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    assert!(
+        !orphan.exists(),
+        "WARPSPEC_CODE_CACHE_MAX trim must evict orphan .wswarm"
+    );
+    assert!(
+        bounded_cache
+            .join(format!("v1/code/{key}.wscode"))
+            .is_file(),
+        "live .wscode must survive within budget"
+    );
+    assert!(
+        bounded_cache
+            .join(format!("v1/meta/{key}.wsmeta"))
+            .is_file(),
+        "live .wsmeta must survive when budget covers .wscode + .wsmeta"
+    );
+    let remaining_warm: Vec<_> = fs::read_dir(&warm_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        remaining_warm.is_empty(),
+        "WARPSPEC_CODE_CACHE_MAX trim must evict .wswarm to stay within budget: {remaining_warm:?}"
+    );
+}

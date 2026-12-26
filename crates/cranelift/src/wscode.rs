@@ -22,7 +22,8 @@
 //! body: meta JSON (u32 length, bytes, Init's states left out)  Init's states (u32 count, u64s)
 //!       arena seed JSON (u32 length, bytes; `null` without an arena)
 //!       module digest (u32 length, UTF-8 hex bytes)
-//!       has invariant_failed u8  model image  has liveness u8  [3 × u32 widths, live image]
+//!       has invariant_failed u8  model image  has traced u8  [traced image]
+//!       has liveness u8  [3 × u32 widths, live image]
 //! ```
 //!
 //! A probe's body has no liveness part: it ends after the model image
@@ -44,7 +45,8 @@ use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 /// 13 requires an explicit dropped-check declaration
 /// 14 records the verified module's IR digest in the image body
 /// 15 carries typed `TrapReason` bits in compiled fault codes
-pub const FORMAT: u32 = 15;
+/// 16 optionally stores compiled trace walks alongside a verdict model image
+pub const FORMAT: u32 = 16;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write
@@ -197,6 +199,9 @@ impl ProbeArtifact {
         if parts.meta.runtime {
             return Err("a probe image that calls the checker's runtime".into());
         }
+        if parts.traced.is_some() {
+            return Err("a probe image that carries trace walks".into());
+        }
         let probe = ProbeImage::from_parts(parts);
         if !r.0.is_empty() {
             return Err("trailing bytes in the .wscode file".into());
@@ -226,6 +231,13 @@ fn body(parts: &ImageParts) -> Vec<u8> {
     put_bytes(&mut body, parts.module_digest.as_bytes());
     body.push(u8::from(parts.one_by_one));
     parts.image.encode(&mut body);
+    match &parts.traced {
+        None => body.push(0),
+        Some(traced) => {
+            body.push(1);
+            traced.encode(&mut body);
+        }
+    }
     body
 }
 
@@ -254,8 +266,19 @@ fn parts(r: &mut Reader<'_>) -> Result<ImageParts, String> {
         return Err("invalid module digest in the .wscode file".into());
     }
     let one_by_one = flag(r)?;
+    let image = Image::decode(r)?;
+    let traced = if flag(r)? {
+        let traced = crate::TracedImage::decode(r)?;
+        if traced.words() != meta.words {
+            return Err("a traced image of another state width".into());
+        }
+        Some(traced)
+    } else {
+        None
+    };
     Ok(ImageParts {
-        image: Image::decode(r)?,
+        image,
+        traced,
         meta,
         one_by_one,
         intern,

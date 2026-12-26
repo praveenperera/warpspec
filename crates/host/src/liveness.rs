@@ -640,8 +640,7 @@ impl SafetyCheckers {
         !self.trackers.is_empty()
     }
 
-    fn new<P: Spec>(g: &Rec) -> Result<Self> {
-        let live = &P::meta().live;
+    fn new(live: &'static crate::generated::LiveMeta, g: &Rec) -> Result<Self> {
         if !live.has_safety_temporal() {
             return Ok(Self::empty());
         }
@@ -1075,7 +1074,7 @@ fn view_error(why: &str) -> color_eyre::Report {
 /// Validate the concrete path before committing its verdict or counting its steps
 fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> Result<Lasso<P::St>> {
     warpspec_tableau::product::normalize_walk(&mut stem, &mut cycle);
-    let graph = g.view::<P>();
+    let graph = g.view(P::meta());
     let initial = g.state::<P>(stem.first().copied().unwrap_or(cycle[0]));
     let refuse = |why: &str| color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under VIEW: replay {why}")));
     let witness = warpspec_tableau::product::replay_view(
@@ -1117,8 +1116,7 @@ impl Graph {
         P::load(&self.states[i as usize * self.w..(i as usize + 1) * self.w])
     }
 
-    fn view<P: Spec>(&self) -> product::Graph<'_> {
-        let m = P::meta();
+    fn view(&self, m: &'static crate::generated::SpecMeta) -> product::Graph<'_> {
         product::Graph { off: &self.off, dst: &self.dst, eb: &self.eb, ebw: self.ebw, sb: &self.sb, sbw: self.sbw, db: &self.db, dbw: self.dbw, ch: &self.ch, chw: self.chw, states: &self.states, w: self.w, init: &self.init, view: m.view, tableau: m.live.tableau.unwrap_or(&[]) }
     }
 
@@ -1640,7 +1638,7 @@ fn explore<P: Spec>(
     // Init's walk found no failure, which admit's own checks of the kept states agree with
     check::<P>(got.err, got.inv)?;
     let mut safety_trackers = if checks != Checks::Safety && P::meta().live.has_safety_temporal() {
-        SafetyCheckers::new::<P>(&g)?
+        SafetyCheckers::new(&P::meta().live, &g)?
     } else {
         SafetyCheckers::empty()
     };
@@ -2152,7 +2150,7 @@ fn explore<P: Spec>(
     let t_live = Instant::now();
     let mut product_nodes = 0u64;
     let temporal = if checks == Checks::Safety { &[] } else { P::meta().live.checks };
-    let view = g.view::<P>();
+    let view = g.view(P::meta());
     let (outcomes, workers) = product::check_all(&view, temporal, P::meta().live.fair, g.ram_bytes() as u64, threads, mem);
     for ((k, c), r) in temporal.iter().enumerate().zip(outcomes) {
         let r = r?;

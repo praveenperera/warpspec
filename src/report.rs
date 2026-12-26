@@ -358,6 +358,21 @@ impl Output {
         self.progress = Some(Reporter::start(render, cadence));
     }
 
+    /// Starts live stderr progress reporting for a pre-startup warm check (no-op for `--json`,
+    /// `--quiet`, or `warpspec tlc`)
+    pub(crate) fn report_human_progress(&mut self) {
+        if self.tlc.is_some() || self.json || self.quiet {
+            return;
+        }
+        let (render, cadence) = Human::for_stderr();
+        self.progress = Some(Reporter::start(render, cadence));
+    }
+
+    /// Stops any live progress reporter before a warm check falls through to full startup
+    pub(crate) fn cancel_progress(&mut self) {
+        self.progress.take();
+    }
+
     /// Records the model the compiler took `generate` to make for the search that follows
     pub(crate) fn generated(&mut self, package: &CompiledPackage, generate: Duration) {
         self.model = model::Model::of(package, self.no_deadlock, generate);

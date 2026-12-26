@@ -704,7 +704,7 @@ pub(super) fn ordered_row<P: Spec>(
                 // successor; when the model has no pruned checks, copy 0 is kept, so a
                 // violating invariant or action property settles in BFS before copy 1 runs
                 if mode == CheckMode::Bfs && !meta.pruned_checks {
-                    let is_new = match table.contains::<P>(table.key::<P>(b.state)) {
+                    let is_new = match table.contains(table.key::<P>(b.state)) {
                         Ok(seen_before) => !seen_before,
                         Err(e) => {
                             stop = Some(RowStop::Storage(e.into()));

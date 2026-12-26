@@ -133,7 +133,7 @@ impl<St: Copy + Send + Sync> Ahead<St> {
 
     /// Builds the next of `remaining`, states of the level being expanded, unless built ones
     /// are left
-    fn prepare<P: Spec<St = St>>(&mut self, pool: &mut Pool<'_>, seen: &Discoveries<P>, remaining: Range<usize>) -> Result<()> {
+    fn prepare<P: Spec<St = St>>(&mut self, pool: &mut Pool<'_, '_>, seen: &Discoveries<P>, remaining: Range<usize>) -> Result<()> {
         const EACH: usize = 32;
         let workers = pool.workers().get();
         if workers == 1 || remaining.len() < 2 || !self.ready.is_empty() {
@@ -189,7 +189,7 @@ pub(super) struct Search<'a, P: Spec> {
 }
 
 impl<P: Spec> Search<'_, P> {
-    pub(super) fn run(mut self, pool: &mut Pool<'_>, route: Route, resume: Option<Loaded>, sizes: Option<Sizes>) -> Result<SearchExit> {
+    pub(super) fn run(mut self, pool: &mut Pool<'_, '_>, route: Route, resume: Option<Loaded>, sizes: Option<Sizes>) -> Result<SearchExit> {
         let meta = P::meta();
         let prefix = self.prefix;
         let mut dfid = match self.request.search {
@@ -747,7 +747,7 @@ impl<P: Spec> Search<'_, P> {
 
         // reset the table seeded by Init and restore the full checkpoint visited set
         *self.table = Visited::new::<P>(self.storage, Numbering::KeysAlone)?;
-        if let Err(stop) = self.table.restore_checkpoint::<P>(saved) {
+        if let Err(stop) = self.table.restore_checkpoint(saved) {
             return full(stop).map(Some);
         }
 
@@ -780,7 +780,7 @@ impl<P: Spec> Search<'_, P> {
                     P::decode_var(&state, i)?;
                 }
                 ensure!(
-                    self.table.contains::<P>(self.table.key::<P>(&state))?,
+                    self.table.contains(self.table.key::<P>(&state))?,
                     "checkpoint frontier state absent from visited set"
                 );
                 self.seen.states.push(&state)?;
