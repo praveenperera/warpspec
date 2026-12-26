@@ -135,6 +135,7 @@ enum CupRoot {
     Memo(usize),
     Entry(usize),
     RecDom { op: usize, bound: usize },
+    RecVal(usize),
 }
 
 /// The shared unions under one root, `(lazy index, definition name)` pairs in
@@ -169,6 +170,8 @@ pub(crate) struct FrozenSemanticStore {
     roots: Vec<FrozenRoot>,
     /// Each recursive function's kept domain, a set per bound, by its id's index
     rec_doms: Vec<Fold<Vec<Range<usize>>>>,
+    /// Each startup-kept recursive function's materialized value if built during startup
+    rec_vals: Vec<Option<Range<usize>>>,
     shared_cups: Vec<SharedCups>,
     /// The registers, in key order so the store does not depend on hashing
     registers: Vec<(StartupRegister, Range<usize>)>,
@@ -227,6 +230,7 @@ impl FrozenSemanticStore {
         let mut memos = Vec::with_capacity(prog.caches.len());
         let mut roots = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
+        let mut rec_vals = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
             memos.push(op.memo.borrow().try_map(|v| {
                 let hits = shared_in(v);
@@ -275,6 +279,22 @@ impl FrozenSemanticStore {
                 }
                 Ok(ranges)
             })?);
+            rec_vals.push(
+                op.rec_val
+                    .borrow()
+                    .as_ref()
+                    .map(|v| {
+                        let hits = shared_in(v);
+                        if !hits.is_empty() {
+                            shared_cups.push(SharedCups {
+                                root: CupRoot::RecVal(idx),
+                                hits,
+                            });
+                        }
+                        encode(&mut buf, v)
+                    })
+                    .transpose()?,
+            );
         }
         let regs = m.registers.values.borrow();
         let mut keyed: Vec<(StartupRegister, &Value)> = regs
@@ -310,6 +330,7 @@ impl FrozenSemanticStore {
             declared: prog.caches.iter().map(|op| op.declared.get()).collect(),
             roots,
             rec_doms,
+            rec_vals,
             shared_cups,
             registers,
             made_models: m.startup.made_models_order.borrow().clone(),
@@ -384,6 +405,9 @@ impl FrozenSemanticStore {
             *op.rec_dom.borrow_mut() =
                 ranges.try_map(|ranges| ranges.iter().map(decode).collect::<R<Vec<_>>>())?;
         }
+        for (op, range) in prog.caches.iter().zip(&self.rec_vals) {
+            *op.rec_val.borrow_mut() = range.as_ref().map(decode).transpose()?;
+        }
         for SharedCups { root, hits } in &self.shared_cups {
             let share = |v: &Value| {
                 let (mut lazy_idx, mut next) = (0usize, 0usize);
@@ -409,6 +433,11 @@ impl FrozenSemanticStore {
                     .borrow()
                     .value()
                     .and_then(|sets| sets.get(bound))
+                    .is_some_and(share),
+                CupRoot::RecVal(idx) => prog.caches[idx]
+                    .rec_val
+                    .borrow()
+                    .as_ref()
                     .is_some_and(share),
             };
             if !shared {

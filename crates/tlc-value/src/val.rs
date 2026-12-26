@@ -282,6 +282,40 @@ impl<'a> Budget<'a> {
         }
     }
 
+    /// Records that TLC called `toFcnRcd()` on `v` (`this.fcnRcd != null`), when running
+    /// under TLC comparison semantics
+    pub(crate) fn convert_lambda(self, v: &Value) -> R<()> {
+        if matches!(self.comparison, Comparison::Tlc)
+            && let Some(order) = v.order()
+        {
+            crate::order::Normalizer::of(self).convert_lambda(order)?;
+        }
+        Ok(())
+    }
+
+    /// Mirrors TLC's `toFcnRcd()` side effects during `a.compareTo(b)` / `a.equals(b)`:
+    /// a `FcnLambdaValue` on the left always converts itself first; on the right it converts
+    /// whenever the left function calls `toFcnRcd()` / `toRcd()`, but NOT when a `TupleValue`
+    /// on the left converts a `1..n` `FcnLambdaValue` via `toTuple()`
+    fn convert_lambda_cmp(self, a: &Value, b: &Value) -> R<()> {
+        if !matches!(self.comparison, Comparison::Tlc) {
+            return Ok(());
+        }
+        if a.order().is_some_and(|o| o.is_lambda() || o.is_unbuilt()) {
+            self.convert_lambda(a)?;
+        }
+        if a.is_fcn() && b.order().is_some_and(|o| o.is_lambda() || o.is_unbuilt()) {
+            // `TupleValue.compareTo`/`equals` calls `b.toTuple()` first, which builds a
+            // `TupleValue` directly for a 1..n `FcnLambdaValue` without caching `b.fcnRcd`
+            let tuple_skips_fcn_rcd =
+                matches!(a, Value::Seq(_, Dom::Tuple)) && matches!(b, Value::Seq(_, _));
+            if !tuple_skips_fcn_rcd {
+                self.convert_lambda(b)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Attaches an evaluator callback for opaque lazy functions and filters
     pub fn with_eval(mut self, eval: &'a dyn LazyEval) -> Self {
         self.eval = Some(eval);
@@ -582,6 +616,14 @@ impl<T> Items<T> {
     pub fn updated<U>(&self, entries: Vec<U>, b: Budget<'_>) -> R<Items<U>> {
         assert_eq!(self.len(), entries.len());
         b.entries(entries, self.order().copied())
+    }
+
+    /// Copy entries for `EXCEPT` (`takeExcept`): a converted `FcnLambdaValue` delegates to
+    /// `this.fcnRcd.takeExcept` (returning a plain `Order::Sorted` `FcnRcdValue`), while an
+    /// unconverted `FcnLambdaValue` produces a fresh unconverted lambda (see [`Order::after_except`])
+    pub fn updated_except<U>(&self, entries: Vec<U>, b: Budget<'_>) -> R<Items<U>> {
+        assert_eq!(self.len(), entries.len());
+        b.entries(entries, self.order().after_except())
     }
 
     /// Whether the trace supplied the order of these entries after normalization
@@ -1513,6 +1555,9 @@ impl Value {
         if self.has_mutable_order()
             || self.insertion_order().is_some()
             || self.sort_fault().is_some()
+            || self
+                .order()
+                .is_some_and(|o| (o.is_lambda() || o.is_unbuilt()) && !o.is_converted_lambda())
         {
             return true;
         }
@@ -2129,17 +2174,51 @@ impl Value {
     pub fn as_lambda(self, budget: Budget<'_>) -> R<Self> {
         match self {
             Self::Seq(xs, dom) if dom != Dom::Unbuilt => {
-                Ok(Self::Seq(budget.entries_of(&xs, Order::Lambda)?, dom))
+                Ok(Self::Seq(budget.entries_of(&xs, Order::lambda())?, dom))
             }
             Self::Fun(kv, dom) if dom != Dom::Unbuilt => {
-                Ok(Self::Fun(budget.entries_of(&kv, Order::Lambda)?, dom))
+                Ok(Self::Fun(budget.entries_of(&kv, Order::lambda())?, dom))
             }
             Self::Rec(fs, RecordForm::Function) if !fs.order().is_unbuilt() => Ok(Self::Rec(
-                budget.entries_of(&fs, Order::Lambda)?,
+                budget.entries_of(&fs, Order::lambda())?,
                 RecordForm::Function,
             )),
             other => Ok(other),
         }
+    }
+
+    /// Records that TLC's `toString()` (called by `ToString`, `Print`, `PrintT`) converted any
+    /// `FcnLambdaValue` inside `self` via `toFcnRcd()`
+    pub fn mark_lambdas_for_string(&self, budget: Budget<'_>) -> R<()> {
+        budget.convert_lambda(self)?;
+        match self {
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {}
+            Self::Set(xs) | Self::Seq(xs, _) => {
+                for x in xs.iter() {
+                    x.mark_lambdas_for_string(budget)?;
+                }
+            }
+            Self::Rec(fs, _) => {
+                for (_, x) in fs.iter() {
+                    x.mark_lambdas_for_string(budget)?;
+                }
+            }
+            Self::Fun(kv, _) => {
+                for (k, x) in kv.iter() {
+                    k.mark_lambdas_for_string(budget)?;
+                    x.mark_lambdas_for_string(budget)?;
+                }
+            }
+            Self::Lazy(l) => match &**l {
+                Lazy::Held(xs, _) | Lazy::Unreduced(xs, ..) => {
+                    for x in xs.iter() {
+                        x.mark_lambdas_for_string(budget)?;
+                    }
+                }
+                _ => {}
+            },
+        }
+        Ok(())
     }
 
     /// Whether two values are equal and built alike: the same kind, the same domain form,
@@ -2152,6 +2231,8 @@ impl Value {
             || self.normalization() != other.normalization()
             || self.insertion_order() != other.insertion_order()
             || self.domain_form() != other.domain_form()
+            || self.order().is_some_and(Order::is_converted_lambda)
+                != other.order().is_some_and(Order::is_converted_lambda)
         {
             return false;
         }
@@ -2615,6 +2696,7 @@ fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Opt
 
 /// TLC's `compareTo`: the order it sorts sets in, an error where it cannot compare
 pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
+    budget.convert_lambda_cmp(a, b)?;
     if a.is_fcn() && b.is_fcn() {
         budget.compare_function(a)?;
         budget.compare_function(b)?
@@ -2829,6 +2911,7 @@ fn cmp_list(a: &[Value], b: &[Value], budget: Budget<'_>) -> R<Ordering> {
 /// TLC's `equals`: values of one kind compared part by part, an untyped model value unequal
 /// to anything else, and an error for any other pair of kinds
 pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
+    budget.convert_lambda_cmp(a, b)?;
     if a.is_fcn() && b.is_fcn() {
         budget.compare_function(a)?;
         budget.compare_function(b)?
@@ -4298,6 +4381,11 @@ pub(crate) fn fun_in_order(
     order: Order,
     budget: Budget<'_>,
 ) -> R<Value> {
+    // an unbuilt function (`FcnLambdaValue`) keeps its conversion flag across all backing shapes
+    let order = match (dom, order) {
+        (Dom::Unbuilt, Order::Sorted) => Order::unbuilt(),
+        (_, order) => order,
+    };
     // an empty function keeps the form it was built in, as `DOMAIN` gives TLC's: the
     // interval it was built on, the empty set it lists, or the set it holds unbuilt
     if kv.is_empty() {
@@ -4322,11 +4410,6 @@ pub(crate) fn fun_in_order(
         ));
     }
     if kv.iter().all(|(k, _)| matches!(k, Value::Str(_))) {
-        // a function on strings keeps its unbuilt domain in its order, as it has no `Dom`
-        let order = match (dom, order) {
-            (Dom::Unbuilt, Order::Sorted) => Order::Unbuilt,
-            (_, order) => order,
-        };
         let fields = budget.entries_from(
             n,
             kv.into_iter().map(|(k, v)| match k {
@@ -4739,7 +4822,13 @@ pub fn holds_unsorted(v: &Value) -> bool {
 /// The comparison error TLC raises sorting an unsorted set enumeration ([`Origin::Enum`])
 /// inside `v`, when `v` holds one
 pub fn unsorted_error(v: &Value, budget: Budget<'_>) -> Option<Fault> {
-    sort_failure(v, budget).map(|(set, fault)| set.caught(fault))
+    sort_failure(v, budget).map(|(source, fault)| {
+        if source == SetSource::Expression {
+            fault.wrapped().sourced()
+        } else {
+            fault
+        }
+    })
 }
 
 /// An incompatible comparison that fails again when TLC prints the initial state
@@ -4748,7 +4837,7 @@ pub fn unprintable_initial(v: &Value, budget: Budget<'_>) -> Option<Fault> {
     matches!(fault, Fault::Eval(_)).then_some(fault)
 }
 
-fn sort_failure<'a>(v: &'a Value, budget: Budget<'_>) -> Option<(&'a LazySet, Fault)> {
+fn sort_failure(v: &Value, budget: Budget<'_>) -> Option<(SetSource, Fault)> {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             None
@@ -4764,15 +4853,58 @@ fn sort_failure<'a>(v: &'a Value, budget: Budget<'_>) -> Option<(&'a LazySet, Fa
                 xs.iter().find_map(|x| sort_failure(x, budget)).or_else(|| {
                     l.normalize_literal(xs, budget.for_storage())
                         .err()
-                        .map(|f| (l, f))
+                        .map(|f| (l.source(), f))
                 })
             }
-            Lazy::Union(s) => sort_failure(s, budget),
-            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
-                xs.iter().find_map(|x| sort_failure(x, budget))
+            Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => {
+                sort_failure(s, budget)
             }
+            // TLC's `SetOfFcnsValue.toString` expands an empty domain to `{<<>>}` and an empty
+            // range (with non-empty domain) to `{}` without sorting the other set's members
+            Lazy::FunSet(d, r) => {
+                if tlc_is_empty(d, budget.for_storage()).unwrap_or(false) {
+                    return None;
+                }
+                if tlc_is_empty(r, budget.for_storage()).unwrap_or(false) {
+                    return None;
+                }
+                sort_failure(d, budget).or_else(|| sort_failure(r, budget))
+            }
+            Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+                sort_failure(a, budget).or_else(|| sort_failure(b, budget))
+            }
+            // TLC's `SetOfRcdsValue.toString` and `SetOfTuplesValue.toString` expand to `{}`
+            // when any factor is empty without sorting the remaining factors
+            Lazy::RecSet(fs) => {
+                if fs.iter().any(|(_, s)| is_empty(s)) {
+                    return None;
+                }
+                fs.iter().find_map(|(_, s)| sort_failure(s, budget))
+            }
+            Lazy::Product(ss) => {
+                if ss.iter().any(is_empty) {
+                    return None;
+                }
+                ss.iter().find_map(|s| sort_failure(s, budget))
+            }
+            Lazy::Unreduced(xs, _, origin) => xs
+                .iter()
+                .find_map(|x| sort_failure(x, budget))
+                .or_else(|| match origin {
+                    Origin::Enum => unreachable!("handled above"),
+                    Origin::Filter(s, _) => sort_failure(s, budget),
+                    Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                        sort_failure(a, budget).or_else(|| sort_failure(b, budget))
+                    }
+                }),
+            Lazy::Held(xs, _) => xs.iter().find_map(|x| sort_failure(x, budget)),
             Lazy::FailedFilter(base, _, _) => sort_failure(base, budget),
-            _ => None,
+            Lazy::Filter(id) => budget
+                .lazy_eval()
+                .ok()
+                .and_then(|eval| eval.filter_base(*id).ok())
+                .and_then(|base| sort_failure(&base, budget)),
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => None,
         },
     }
 }
@@ -5593,6 +5725,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             if let Value::LazyFun(id) = x {
                 return lazy_member(&budget.lazy_eval()?.fun_materialize(*id)?, l, s, budget);
             }
+            budget.convert_lambda(x)?;
             budget.compare_function(x)?;
             match x.graph(budget)? {
                 Some(kv) => crate::stdlib::is_permutation(x, kv, base, budget),
@@ -5640,7 +5773,9 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             if !x.is_fcn() {
                 return wrong();
             }
-            // toFcnRcd normalizes even a record whose domain will fail the comparison
+            // SetOfFcnsValue.member calls `val.toFcnRcd()`, caching `fcnRcd` on `FcnLambdaValue`
+            // and normalizing even a record whose domain will fail the comparison
+            budget.convert_lambda(x)?;
             budget.compare_function(x)?;
             let dom = x.domain(budget)?;
             // SetOfFcnsValue.member asks the function's interval whether it equals the
@@ -5667,6 +5802,8 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                 lazy_member(&mat, l, s, budget)
             }
             Value::Rec(xs, _) => {
+                // SetOfRcdsValue.member calls `val.toRcd()`, which calls `toFcnRcd()` on `FcnLambdaValue`
+                budget.convert_lambda(x)?;
                 budget.compare_function(x)?;
                 if xs.len() != fs.len() {
                     return Ok(false);
@@ -5686,13 +5823,22 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             // TLC asks a function or tuple for its record form, which it has only on strings:
             // the empty tuple and an empty function on a listed set are the empty record, and
             // an empty function on an interval has none, which stops TLC
-            Value::Seq(xs, Dom::Tuple | Dom::Listed | Dom::Unbuilt) if xs.is_empty() => Ok(false),
-            Value::Seq(xs, Dom::Interval) if xs.is_empty() => Err(Fault::unsupported(format!(
-                "testing the empty interval function {x} against the set of records {s}"
-            ))),
-            _ if x.is_fcn() => Err(Fault::eval(format!(
-                "Attempted to check if non-record\n{x}\nis in the set of records:\n{s}"
-            ))),
+            Value::Seq(xs, Dom::Tuple | Dom::Listed | Dom::Unbuilt) if xs.is_empty() => {
+                budget.convert_lambda(x)?;
+                Ok(false)
+            }
+            Value::Seq(xs, Dom::Interval) if xs.is_empty() => {
+                budget.convert_lambda(x)?;
+                Err(Fault::unsupported(format!(
+                    "testing the empty interval function {x} against the set of records {s}"
+                )))
+            }
+            _ if x.is_fcn() => {
+                budget.convert_lambda(x)?;
+                Err(Fault::eval(format!(
+                    "Attempted to check if non-record\n{x}\nis in the set of records:\n{s}"
+                )))
+            }
             _ => wrong(),
         },
         Lazy::Cup(a, b, _) => Ok(member(x, a, budget)? || member(x, b, budget)?),
@@ -5726,11 +5872,18 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                 }
                 Ok(true)
             }
-            // TLC asks a function for its tuple form, and stops on a key that is no integer
-            Value::Fun(kv, _) if kv.iter().all(|(k, _)| matches!(k, Value::Int(_))) => Ok(false),
-            _ if x.is_fcn() => Err(Fault::eval(format!(
-                "Attempted to check if non-tuple\n{x}\nis in the set of tuples:\n{s}"
-            ))),
+            // TLC asks a function for its tuple form, then falls back to `toFcnRcd()` when
+            // `toTuple()` returns null, stopping on a key that is no integer
+            Value::Fun(kv, _) if kv.iter().all(|(k, _)| matches!(k, Value::Int(_))) => {
+                budget.convert_lambda(x)?;
+                Ok(false)
+            }
+            _ if x.is_fcn() => {
+                budget.convert_lambda(x)?;
+                Err(Fault::eval(format!(
+                    "Attempted to check if non-tuple\n{x}\nis in the set of tuples:\n{s}"
+                )))
+            }
             _ => wrong(),
         },
         Lazy::Seq(base) => {
@@ -6612,8 +6765,15 @@ pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
             )));
         }
         Lazy::FailedFilter(_, _, err) => return Err(err.to_fault()),
-        // `SetEnumValue.toSetEnum` is the enumeration itself, unsorted, repeats and all
-        Lazy::Unreduced(_, Walk::Elements, Origin::Enum) if !cached => return Ok(v),
+        // `SetEnumValue.toSetEnum()` returns `this`; `tlcEvalConst` (`cached`) then calls
+        // `deepNormalize()`, which is a no-op on an already-normalized `SetEnumValue` (`isNorm == true`)
+        // and sorts an unnormalized literal once in written order without re-sorting
+        Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => {
+            if cached {
+                v.deep_normalize(budget)?;
+            }
+            return Ok(v);
+        }
         _ => {}
     }
     let walked = walk(&v, Parts::Walked, budget)?;

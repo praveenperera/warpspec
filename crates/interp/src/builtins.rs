@@ -110,15 +110,18 @@ impl Machine<'_> {
                 "printing a lazy function or filter whose TLA+ text is not preserved",
             ));
         }
-        x.with_print_copy(self.budget(), |x, b| match x.to_tla_string(b) {
-            Err(Fault::Unsupported(_))
-                if !self.expired() && self.limits.memory.stopped().is_none() =>
-            {
-                Ok(x.to_string())
-            }
-            result => result,
-        })
-        .map_err(Fault::wrapped)
+        let rendered = x
+            .with_print_copy(self.budget(), |x, b| match x.to_tla_string(b) {
+                Err(Fault::Unsupported(_))
+                    if !self.expired() && self.limits.memory.stopped().is_none() =>
+                {
+                    Ok(x.to_string())
+                }
+                result => result,
+            })
+            .map_err(Fault::wrapped)?;
+        x.mark_lambdas_for_string(self.budget())?;
+        Ok(rendered)
     }
 
     /// A sequence parameter of a Java method, including its diagnostic on rejection
@@ -1416,9 +1419,9 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::ToString => {
                 let v = ev(0)?;
-                Ok(Value::Str(
-                    self.prog.interner.atom(&v.to_tla_string(self.budget())?),
-                ))
+                let rendered = v.to_tla_string(self.budget())?;
+                v.mark_lambdas_for_string(self.budget())?;
+                Ok(Value::Str(self.prog.interner.atom(&rendered)))
             }
             // EvaluatingValue.eval wraps every throwable from the Java override
             BuiltinId::TlcEval => {

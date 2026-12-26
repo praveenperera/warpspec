@@ -699,14 +699,20 @@ pub(crate) fn apply(f: &Value, k: &Value, budget: value::Budget<'_>) -> R<Value>
 }
 
 /// Function `f` with the value at key `k`, which is in its domain, replaced by `new`, its
-/// domain kept in the form it was built in, as TLC's `EXCEPT` keeps it
+/// domain kept in the form it was built in, as TLC's `EXCEPT` keeps it. A converted
+/// `FcnLambdaValue` delegates `takeExcept` to `this.fcnRcd`, returning a plain `FcnRcdValue`
 pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget<'_>) -> R<Value> {
     Ok(match f {
         Value::Seq(xs, dom) => {
             let i = k.as_int()? as usize - 1;
             let mut v = budget.vec_of(xs)?;
             v[i] = new;
-            Value::Seq(xs.updated(v, budget)?, *dom)
+            let dom = if xs.order().is_converted_lambda() && *dom == Dom::Unbuilt {
+                Dom::Listed
+            } else {
+                *dom
+            };
+            Value::Seq(xs.updated_except(v, budget)?, dom)
         }
         Value::Rec(fs, form) => {
             let Value::Str(a) = k else {
@@ -716,7 +722,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
                 slot.1 = new;
             }
-            Value::Rec(fs.updated(v, budget)?, *form)
+            Value::Rec(fs.updated_except(v, budget)?, *form)
         }
         Value::Fun(kv, dom) => {
             let mut v = budget.vec_of(kv)?;
@@ -726,7 +732,12 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
                     break;
                 }
             }
-            Value::Fun(kv.updated(v, budget)?, *dom)
+            let dom = if kv.order().is_converted_lambda() && *dom == Dom::Unbuilt {
+                Dom::Listed
+            } else {
+                *dom
+            };
+            Value::Fun(kv.updated_except(v, budget)?, dom)
         }
         _ => unreachable!("only a function has a key in its domain"),
     })

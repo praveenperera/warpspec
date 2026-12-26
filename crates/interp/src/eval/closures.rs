@@ -344,6 +344,7 @@ impl<'p> Machine<'p> {
         for op in &self.prog.caches {
             live.values(op.memo.borrow().value())?;
             live.values(op.rec_dom.borrow().value().into_iter().flatten())?;
+            live.values(op.rec_val.borrow().as_ref())?;
             if let Some(memo) = &op.subst {
                 for cell in &memo.0 {
                     if let Some(kept) = cell.borrow().as_ref() {

@@ -116,6 +116,43 @@ impl Written {
     }
 }
 
+/// Whether TLC has converted a `FcnLambdaValue` in place via `toFcnRcd()` (`this.fcnRcd != null`),
+/// shared by every holder of the Java object. Unlike [`Written`], `normalize()` does not set this;
+/// only `toFcnRcd()`-invoking operations (`compareTo`, `equals`, function/record set membership,
+/// `fingerPrint`, `toString`, `TLCEval`, `@@`) do. `isFinite()` still fails on a converted
+/// `FcnLambdaValue`, whereas `takeExcept()` delegates to `this.fcnRcd` and returns a plain
+/// `FcnRcdValue`
+#[derive(Debug)]
+pub struct Lambda {
+    converted: Rc<NormFlag>,
+}
+
+impl Lambda {
+    /// Whether TLC has cached `this.fcnRcd` on this `FcnLambdaValue`
+    pub fn converted(&self) -> bool {
+        self.converted.0.get()
+    }
+
+    fn fresh() -> Self {
+        Self {
+            converted: Rc::new(NormFlag(Cell::new(false))),
+        }
+    }
+
+    fn already_converted() -> Self {
+        Self {
+            converted: Rc::new(NormFlag(Cell::new(true))),
+        }
+    }
+
+    // `FcnLambdaValue.deepCopy` keeps the current `fcnRcd` state on a fresh object
+    fn copied(&self) -> Self {
+        Self {
+            converted: Rc::new(NormFlag(Cell::new(self.converted()))),
+        }
+    }
+}
+
 /// The order TLC holds a compound value's entries in, beside the sorted entries the
 /// interpreter stores. Every list a record, sequence or function holds is built with one
 pub enum Order {
@@ -127,12 +164,12 @@ pub enum Order {
     /// The order a trace or another search observed TLC holding the entries in, which
     /// nothing here normalizes again
     Observed(Slots),
-    /// A function on strings TLC holds unbuilt (`FcnLambdaValue`), which it lists in the
-    /// order of the set it was built on whenever it builds it
-    Unbuilt,
+    /// A function TLC holds unbuilt (`FcnLambdaValue` over a non-reducible domain), which
+    /// caches `this.fcnRcd` in place once converted via `toFcnRcd()`
+    Unbuilt(Lambda),
     /// A recursive function over a reducible domain that TLC holds as a `FcnLambdaValue`
-    /// while keeping its reducible domain form
-    Lambda,
+    /// while keeping its reducible domain form, caching `this.fcnRcd` in place once converted
+    Lambda(Lambda),
     /// A function whose normalization raises, stored in construction order with the error
     Unsortable(TlcError),
 }
@@ -158,28 +195,64 @@ impl Order {
         })
     }
 
-    /// The order of a copy with changed entries, such as an `EXCEPT`: TLC builds a new object
-    /// with the same order and normalization state, which no longer shares the source's flag
+    /// A fresh unconverted unbuilt `FcnLambdaValue` (`this.fcnRcd == null`)
+    pub fn unbuilt() -> Self {
+        Order::Unbuilt(Lambda::fresh())
+    }
+
+    /// An unbuilt `FcnLambdaValue` whose `this.fcnRcd` TLC has already cached
+    pub(crate) fn unbuilt_converted() -> Self {
+        Order::Unbuilt(Lambda::already_converted())
+    }
+
+    /// A fresh unconverted recursive `FcnLambdaValue` (`this.fcnRcd == null`)
+    pub fn lambda() -> Self {
+        Order::Lambda(Lambda::fresh())
+    }
+
+    /// A recursive `FcnLambdaValue` whose `this.fcnRcd` TLC has already cached
+    pub(crate) fn lambda_converted() -> Self {
+        Order::Lambda(Lambda::already_converted())
+    }
+
+    /// The order of a deep copy: TLC builds a new object with the same order and
+    /// normalization/conversion state, which no longer shares the source's flag
     pub fn copied(&self) -> Self {
         match self {
             Order::Sorted => Order::Sorted,
             Order::Written(w) => Order::Written(w.copied()),
             Order::Observed(s) => Order::Observed(s.clone()),
-            Order::Unbuilt => Order::Unbuilt,
-            Order::Lambda => Order::Lambda,
+            Order::Unbuilt(l) => Order::Unbuilt(l.copied()),
+            Order::Lambda(l) => Order::Lambda(l.copied()),
             Order::Unsortable(f) => Order::Unsortable(f.clone()),
         }
     }
 
-    /// The order of a list rebuilt from one TLC has normalized for good: a written order is
-    /// sorted from then on and no comparison can revert it, while an observed order and an
-    /// unbuilt or recursive lambda domain keep what normalization does not erase
+    /// The order of the result of `EXCEPT` (`takeExcept`): for a `FcnLambdaValue`, TLC checks
+    /// `if (this.fcnRcd != null)` and delegates to `this.fcnRcd.takeExcept(...)` (returning a
+    /// plain `FcnRcdValue`, i.e. [`Order::Sorted`]), whereas an unconverted `FcnLambdaValue`
+    /// returns a fresh unconverted `FcnLambdaValue`
+    pub fn after_except(&self) -> Self {
+        match self {
+            Order::Unbuilt(l) | Order::Lambda(l) if l.converted() => Order::Sorted,
+            Order::Unbuilt(_) => Order::unbuilt(),
+            Order::Lambda(_) => Order::lambda(),
+            Order::Sorted => Order::Sorted,
+            Order::Written(w) => Order::Written(w.copied()),
+            Order::Observed(s) => Order::Observed(s.clone()),
+            Order::Unsortable(f) => Order::Unsortable(f.clone()),
+        }
+    }
+
+    /// The order of a list rebuilt from one TLC has fingerprinted for good: a written order is
+    /// sorted from then on, and a `FcnLambdaValue` keeps its lambda class while recording that
+    /// `fingerPrint()` cached `this.fcnRcd` via `toFcnRcd()`
     pub fn settled(&self) -> Self {
         match self {
             Order::Sorted | Order::Written(_) => Order::Sorted,
             Order::Observed(s) => Order::Observed(s.clone()),
-            Order::Unbuilt => Order::Unbuilt,
-            Order::Lambda => Order::Lambda,
+            Order::Unbuilt(_) => Order::unbuilt_converted(),
+            Order::Lambda(_) => Order::lambda_converted(),
             Order::Unsortable(f) => Order::Unsortable(f.clone()),
         }
     }
@@ -191,8 +264,8 @@ impl Order {
             Order::Observed(s) => Some(s.as_slice()),
             Order::Written(_)
             | Order::Sorted
-            | Order::Unbuilt
-            | Order::Lambda
+            | Order::Unbuilt(_)
+            | Order::Lambda(_)
             | Order::Unsortable(_) => None,
         }
     }
@@ -203,8 +276,8 @@ impl Order {
             Order::Written(_) => true,
             Order::Sorted
             | Order::Observed(_)
-            | Order::Unbuilt
-            | Order::Lambda
+            | Order::Unbuilt(_)
+            | Order::Lambda(_)
             | Order::Unsortable(_) => false,
         }
     }
@@ -215,8 +288,8 @@ impl Order {
             Order::Written(w) => !w.normalized(),
             Order::Sorted
             | Order::Observed(_)
-            | Order::Unbuilt
-            | Order::Lambda
+            | Order::Unbuilt(_)
+            | Order::Lambda(_)
             | Order::Unsortable(_) => false,
         }
     }
@@ -228,8 +301,8 @@ impl Order {
             Order::Sorted
             | Order::Written(_)
             | Order::Observed(_)
-            | Order::Unbuilt
-            | Order::Lambda => None,
+            | Order::Unbuilt(_)
+            | Order::Lambda(_) => None,
         }
     }
 
@@ -239,20 +312,20 @@ impl Order {
             Order::Sorted => true,
             Order::Written(_)
             | Order::Observed(_)
-            | Order::Unbuilt
-            | Order::Lambda
+            | Order::Unbuilt(_)
+            | Order::Lambda(_)
             | Order::Unsortable(_) => false,
         }
     }
 
-    /// Whether TLC holds the string function unbuilt
+    /// Whether TLC holds the function unbuilt
     pub fn is_unbuilt(&self) -> bool {
         match self {
-            Order::Unbuilt => true,
+            Order::Unbuilt(_) => true,
             Order::Sorted
             | Order::Written(_)
             | Order::Observed(_)
-            | Order::Lambda
+            | Order::Lambda(_)
             | Order::Unsortable(_) => false,
         }
     }
@@ -260,12 +333,30 @@ impl Order {
     /// Whether TLC holds this materialized recursive function as a `FcnLambdaValue`
     pub fn is_lambda(&self) -> bool {
         match self {
-            Order::Lambda => true,
+            Order::Lambda(_) => true,
             Order::Sorted
             | Order::Written(_)
             | Order::Observed(_)
-            | Order::Unbuilt
+            | Order::Unbuilt(_)
             | Order::Unsortable(_) => false,
+        }
+    }
+
+    /// Whether this `FcnLambdaValue` (`Order::Lambda` or `Order::Unbuilt`) has already cached
+    /// `this.fcnRcd` via `toFcnRcd()`
+    pub fn is_converted_lambda(&self) -> bool {
+        match self {
+            Order::Lambda(l) | Order::Unbuilt(l) => l.converted(),
+            Order::Sorted | Order::Written(_) | Order::Observed(_) | Order::Unsortable(_) => false,
+        }
+    }
+
+    /// Whether this `FcnLambdaValue` (`Order::Lambda` or `Order::Unbuilt`) has not yet cached
+    /// `this.fcnRcd`, so a comparison, equality check, or `toFcnRcd()` can still convert it
+    pub fn is_unconverted_lambda(&self) -> bool {
+        match self {
+            Order::Lambda(l) | Order::Unbuilt(l) => !l.converted(),
+            Order::Sorted | Order::Written(_) | Order::Observed(_) | Order::Unsortable(_) => false,
         }
     }
 
@@ -275,8 +366,8 @@ impl Order {
             Order::Observed(_) => true,
             Order::Sorted
             | Order::Written(_)
-            | Order::Unbuilt
-            | Order::Lambda
+            | Order::Unbuilt(_)
+            | Order::Lambda(_)
             | Order::Unsortable(_) => false,
         }
     }
@@ -287,8 +378,8 @@ impl Order {
             Order::Written(w) => w.normalized(),
             Order::Sorted
             | Order::Observed(_)
-            | Order::Unbuilt
-            | Order::Lambda
+            | Order::Unbuilt(_)
+            | Order::Lambda(_)
             | Order::Unsortable(_) => false,
         }
     }
@@ -298,7 +389,7 @@ impl Order {
         match self {
             Order::Written(w) => Some(w.slots.as_slice().len()),
             Order::Observed(s) => Some(s.as_slice().len()),
-            Order::Sorted | Order::Unbuilt | Order::Lambda | Order::Unsortable(_) => None,
+            Order::Sorted | Order::Unbuilt(_) | Order::Lambda(_) | Order::Unsortable(_) => None,
         }
     }
 
@@ -309,7 +400,7 @@ impl Order {
             Order::Unsortable(_) => DomainOrder::Failed,
             Order::Written(w) if w.normalized() => DomainOrder::Normalized,
             Order::Written(_) | Order::Observed(_) => DomainOrder::Insertion,
-            Order::Sorted | Order::Unbuilt | Order::Lambda => DomainOrder::Unchecked,
+            Order::Sorted | Order::Unbuilt(_) | Order::Lambda(_) => DomainOrder::Unchecked,
         }
     }
 
@@ -319,8 +410,8 @@ impl Order {
             Order::Sorted => None,
             o @ (Order::Written(_)
             | Order::Observed(_)
-            | Order::Unbuilt
-            | Order::Lambda
+            | Order::Unbuilt(_)
+            | Order::Lambda(_)
             | Order::Unsortable(_)) => Some(Box::new(o)),
         }
     }
@@ -336,8 +427,14 @@ impl std::fmt::Debug for Order {
                 .field("normalized", &w.normalized())
                 .finish(),
             Order::Observed(s) => f.debug_tuple("Observed").field(&s.as_slice()).finish(),
-            Order::Unbuilt => f.write_str("Unbuilt"),
-            Order::Lambda => f.write_str("Lambda"),
+            Order::Unbuilt(l) => f
+                .debug_struct("Unbuilt")
+                .field("converted", &l.converted())
+                .finish(),
+            Order::Lambda(l) => f
+                .debug_struct("Lambda")
+                .field("converted", &l.converted())
+                .finish(),
             Order::Unsortable(e) => f.debug_tuple("Unsortable").field(e).finish(),
         }
     }
@@ -459,8 +556,32 @@ impl<'a> Normalizer<'a> {
             Order::Written(_)
             | Order::Sorted
             | Order::Observed(_)
-            | Order::Unbuilt
-            | Order::Lambda
+            | Order::Unbuilt(_)
+            | Order::Lambda(_)
+            | Order::Unsortable(_) => Ok(()),
+        }
+    }
+
+    /// Marks a `FcnLambdaValue` as having cached `this.fcnRcd` via `toFcnRcd()` in place
+    pub(crate) fn convert_lambda(self, order: &Order) -> R<()> {
+        match order {
+            Order::Lambda(l) | Order::Unbuilt(l) if !l.converted() => {
+                if self.refuse {
+                    return Err(Fault::unsupported(
+                        "function conversion depends on evaluation order",
+                    ));
+                }
+                l.converted.0.set(true);
+                if let Some(log) = self.log {
+                    log.record(&l.converted);
+                }
+                Ok(())
+            }
+            Order::Lambda(_)
+            | Order::Unbuilt(_)
+            | Order::Sorted
+            | Order::Written(_)
+            | Order::Observed(_)
             | Order::Unsortable(_) => Ok(()),
         }
     }
@@ -553,9 +674,10 @@ pub fn settle_listed(mut v: Value, b: Budget<'_>) -> R<Settled> {
 /// state it fingerprints: one the state holds as it is, or as a member of a set, function or held
 /// set it lists, but not one a held set was built from, which TLC walks without listing
 pub fn fingerprinted(v: &Value) {
-    let _ = v
-        .order()
-        .map_or(Ok(()), |order| Normalizer::permanent().normalize(order));
+    let _ = v.order().map_or(Ok(()), |order| {
+        Normalizer::permanent().normalize(order)?;
+        Normalizer::permanent().convert_lambda(order)
+    });
     crate::val::mark_converted(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
@@ -665,9 +787,17 @@ impl StampWalk {
                 (1u8, Some(&w.slots))
             }
             Order::Observed(s) => (2, Some(s)),
-            Order::Unbuilt => (3, None),
+            Order::Unbuilt(l) if l.converted() => (7, None),
+            Order::Unbuilt(_) => {
+                self.pending = self.pending.saturating_add(1);
+                (3, None)
+            }
             Order::Unsortable(_) => (4, None),
-            Order::Lambda => (5, None),
+            Order::Lambda(l) if l.converted() => (6, None),
+            Order::Lambda(_) => {
+                self.pending = self.pending.saturating_add(1);
+                (5, None)
+            }
         };
         (self.place, tag, slots).hash(&mut self.shape);
     }
@@ -957,6 +1087,8 @@ const WIRE_OBSERVED: u8 = 3;
 const WIRE_UNBUILT: u8 = 4;
 const WIRE_UNSORTABLE: u8 = 5;
 const WIRE_LAMBDA: u8 = 6;
+const WIRE_UNBUILT_CONVERTED: u8 = 7;
+const WIRE_LAMBDA_CONVERTED: u8 = 8;
 
 const ERR_EVAL: u8 = 0;
 const ERR_METHOD: u8 = 1;
@@ -990,8 +1122,10 @@ pub fn encode_order(order: &Order, out: &mut Vec<u8>) {
             out.push(WIRE_OBSERVED);
             slots(out, s);
         }
-        Order::Unbuilt => out.push(WIRE_UNBUILT),
-        Order::Lambda => out.push(WIRE_LAMBDA),
+        Order::Unbuilt(l) if l.converted() => out.push(WIRE_UNBUILT_CONVERTED),
+        Order::Unbuilt(_) => out.push(WIRE_UNBUILT),
+        Order::Lambda(l) if l.converted() => out.push(WIRE_LAMBDA_CONVERTED),
+        Order::Lambda(_) => out.push(WIRE_LAMBDA),
         Order::Unsortable(fault) => {
             out.push(WIRE_UNSORTABLE);
             encode_tlc_error(fault, out);
@@ -1014,8 +1148,10 @@ pub fn decode_order(input: &mut &[u8], len: usize, b: Budget<'_>) -> R<Order> {
         WIRE_WRITTEN => Order::written(slots(input)?),
         WIRE_WRITTEN_NORMALIZED => Order::written_normalized(len),
         WIRE_OBSERVED => Order::Observed(slots(input)?),
-        WIRE_UNBUILT => Order::Unbuilt,
-        WIRE_LAMBDA => Order::Lambda,
+        WIRE_UNBUILT => Order::unbuilt(),
+        WIRE_UNBUILT_CONVERTED => Order::unbuilt_converted(),
+        WIRE_LAMBDA => Order::lambda(),
+        WIRE_LAMBDA_CONVERTED => Order::lambda_converted(),
         WIRE_UNSORTABLE => Order::Unsortable(decode_tlc_error(input)?),
         tag => return Err(corrupt(format!("order tag {tag}"))),
     })
@@ -1026,7 +1162,12 @@ pub fn decode_order(input: &mut &[u8], len: usize, b: Budget<'_>) -> R<Order> {
 pub fn skip_order(input: &mut &[u8], len: usize) -> R<bool> {
     let tag = read_u8(input)?;
     match tag {
-        WIRE_SORTED | WIRE_WRITTEN_NORMALIZED | WIRE_UNBUILT | WIRE_LAMBDA => {}
+        WIRE_SORTED
+        | WIRE_WRITTEN_NORMALIZED
+        | WIRE_UNBUILT
+        | WIRE_UNBUILT_CONVERTED
+        | WIRE_LAMBDA
+        | WIRE_LAMBDA_CONVERTED => {}
         WIRE_WRITTEN | WIRE_OBSERVED => {
             take(input, len.saturating_mul(4))?;
         }
@@ -1252,29 +1393,32 @@ mod tests {
         assert!(Slots::invert(&[0, 2], b).is_err());
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct ObservableOrder {
+        visiting: Option<Vec<usize>>,
+        is_sorted: bool,
+        is_written: bool,
+        is_pending: bool,
+        is_observed: bool,
+        is_unbuilt: bool,
+        is_lambda: bool,
+        is_converted_lambda: bool,
+        sort_fault: String,
+    }
+
     // what a holder of the order can observe of it
-    fn observable(
-        o: &Order,
-    ) -> (
-        Option<Vec<usize>>,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        String,
-    ) {
-        (
-            o.visiting().map(<[usize]>::to_vec),
-            o.is_sorted(),
-            o.is_written(),
-            o.is_pending(),
-            o.is_observed(),
-            o.is_unbuilt(),
-            o.is_lambda(),
-            format!("{:?}", o.sort_fault()),
-        )
+    fn observable(o: &Order) -> ObservableOrder {
+        ObservableOrder {
+            visiting: o.visiting().map(<[usize]>::to_vec),
+            is_sorted: o.is_sorted(),
+            is_written: o.is_written(),
+            is_pending: o.is_pending(),
+            is_observed: o.is_observed(),
+            is_unbuilt: o.is_unbuilt(),
+            is_lambda: o.is_lambda(),
+            is_converted_lambda: o.is_converted_lambda(),
+            sort_fault: format!("{:?}", o.sort_fault()),
+        }
     }
 
     #[test]
@@ -1293,8 +1437,10 @@ mod tests {
             Order::written(slots()),
             normalized,
             Order::Observed(slots()),
-            Order::Unbuilt,
-            Order::Lambda,
+            Order::unbuilt(),
+            Order::unbuilt_converted(),
+            Order::lambda(),
+            Order::lambda_converted(),
         ];
         orders.extend(
             [
@@ -1310,7 +1456,7 @@ mod tests {
             .chain(arithmetic.map(|op| TlcError::Arithmetic(op, "x".into())))
             .map(Order::Unsortable),
         );
-        // each variant, and each state of a written order, is among the samples
+        // each variant, and each state of written and lambda orders, is among the samples
         let mut kinds = orders
             .iter()
             .map(|o| match o {
@@ -1318,13 +1464,15 @@ mod tests {
                 Order::Written(w) if w.normalized() => 1,
                 Order::Written(_) => 2,
                 Order::Observed(_) => 3,
-                Order::Unbuilt => 4,
-                Order::Lambda => 5,
-                Order::Unsortable(_) => 6,
+                Order::Unbuilt(l) if l.converted() => 4,
+                Order::Unbuilt(_) => 5,
+                Order::Lambda(l) if l.converted() => 6,
+                Order::Lambda(_) => 7,
+                Order::Unsortable(_) => 8,
             })
             .collect::<Vec<_>>();
         kinds.dedup();
-        assert_eq!(kinds, [0, 2, 1, 3, 4, 5, 6]);
+        assert_eq!(kinds, [0, 2, 1, 3, 5, 4, 7, 6, 8]);
         let mut wire = Vec::new();
         for o in &orders {
             encode_order(o, &mut wire);

@@ -4,8 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use warpspec_interp::{
-    CapturedInputs, CheckError, Limits, Options, Recorded, Report, RunConfig, Stop, Verdict,
-    check_with,
+    CapturedInputs, CheckError, InitStep, Limits, Options, Recorded, Report, RunConfig, Stop,
+    Verdict, check_with,
 };
 use warpspec_value::error::TlcError;
 
@@ -1096,4 +1096,277 @@ fn tlc_eval_converts_recursive_and_unbuilt_functions_to_fcn_rcd() {
     ] {
         Model::new(name, "Integers, FiniteSets, TLC", body, "INVARIANT Inv").ends(End::Pass, 2, 1);
     }
+}
+
+/// `FcnLambdaValue.takeExcept` checks `if (this.fcnRcd != null)` and delegates to
+/// `this.fcnRcd.takeExcept`, returning a finite `FcnRcdValue`, while an unconverted
+/// `FcnLambdaValue` returns a fresh non-finite `FcnLambdaValue` and `isFinite()` always fails
+#[test]
+fn converted_fcn_lambda_except_matches_tlc() {
+    let f_def = "f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1]";
+    let unbuilt_def = "f == [y \\in (SUBSET {1}) \\cup (SUBSET {1, 2}) |-> 1]";
+
+    // State fingerprinting, `=`, `\in` (function/record/const sets), and `ToString` convert
+    // `FcnLambdaValue` in place so a subsequent in-domain `EXCEPT` yields a finite `FcnRcdValue`
+    Model::new(
+        "lambda_state_fp_except",
+        "Naturals, FiniteSets",
+        &format!("VARIABLE x\n{f_def}\nInit == x = f\nNext == IsFiniteSet([x EXCEPT ![1] = 5]) /\\ x' = x"),
+        "",
+    )
+    .ends(End::Pass, 2, 1);
+
+    Model::new(
+        "lambda_state_fp_except_next_inv",
+        "Naturals, FiniteSets",
+        &format!("VARIABLE x\n{f_def}\nInit == x = f\nNext == x' = [x EXCEPT ![1] = 5]\nInv == x[1] = 5 => IsFiniteSet(x)"),
+        "INVARIANT Inv",
+    )
+    .ends(End::Pass, 3, 2);
+
+    for (name, body) in [
+        (
+            "lambda_eq_self_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == f = f /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_member_funset_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == f \\in [1..3 -> {{1}}] /\\ IsFiniteSet([f EXCEPT ![2] = 1])"),
+        ),
+        (
+            "lambda_tostring_except",
+            format!("VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == ToString(f) # \"\" /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_const_set_member_except",
+            format!("VARIABLE x\n{f_def}\nT == {{<<1, 1, 1>>}}\nInit == x = 0\nNext == x' = 0\nInv == f \\in T /\\ IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ),
+        (
+            "lambda_rec_eq_except",
+            "VARIABLE x\nf[y \\in {\"a\", \"b\"}] == IF y = \"a\" THEN 1 ELSE f[\"a\"]\nInit == x = 0\nNext == x' = 0\nInv == [a |-> 1, b |-> 1] = f /\\ IsFiniteSet([f EXCEPT ![\"a\"] = 5])".to_string(),
+        ),
+        (
+            "lambda_tuple_fallback_neq_except",
+            "VARIABLE x\nf[y \\in {0, 1}] == IF y = 0 THEN 1 ELSE f[0]\nInit == x = 0\nNext == x' = 0\nInv == <<1, 1>> # f /\\ IsFiniteSet([f EXCEPT ![0] = 5])".to_string(),
+        ),
+        (
+            "unbuilt_eq_except",
+            format!("VARIABLE x\n{unbuilt_def}\nInit == x = 0\nNext == x' = 0\nInv == f = f /\\ IsFiniteSet([f EXCEPT ![{{}}] = 5])"),
+        ),
+        (
+            "let_lambda_eq_except",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN f = f /\\ IsFiniteSet([f EXCEPT ![1] = 5])".to_string(),
+        ),
+    ] {
+        Model::new(name, "Naturals, FiniteSets, TLC", &body, "INVARIANT Inv")
+            .ends(End::Pass, 2, 1);
+    }
+
+    // Conversion on a startup-kept recursive function persists across states (TLC's `defns`)
+    Model::new(
+        "lambda_cross_state_eq_except",
+        "Naturals, FiniteSets",
+        &format!(
+            "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 1 - x\nInv == (x = 0 => f = f) /\\ (x = 1 => IsFiniteSet([f EXCEPT ![1] = 5]))"
+        ),
+        "INVARIANT Inv",
+    )
+    .ends(End::Pass, 3, 2);
+
+    Model::new(
+        "unbuilt_state_fp_except",
+        "Naturals, FiniteSets",
+        &format!("VARIABLE x\n{unbuilt_def}\nInit == x = f\nNext == IsFiniteSet([x EXCEPT ![{{}}] = 5]) /\\ x' = x"),
+        "",
+    )
+    .ends(End::Pass, 2, 1);
+
+    // Unconverted `EXCEPT`, `IsFiniteSet(f)` directly even after `=`, `TupleValue.equals` on a
+    // `1..n` lambda (uses `toTuple()`), and out-of-domain `EXCEPT` still fail `IsFiniteSet`
+    for (name, body) in [
+        (
+            "lambda_unconverted_except_err",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == IsFiniteSet([f EXCEPT ![1] = 5])"
+            ),
+        ),
+        (
+            "lambda_converted_still_nonfinite",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == f = f /\\ IsFiniteSet(f)"
+            ),
+        ),
+        (
+            "lambda_tuple_lhs_eq_no_convert",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == <<1, 1, 1>> = f /\\ IsFiniteSet([f EXCEPT ![1] = 5])"
+            ),
+        ),
+        (
+            "lambda_out_of_domain_except_err",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == f = f /\\ IsFiniteSet([f EXCEPT ![99] = 5])"
+            ),
+        ),
+        (
+            "unbuilt_unconverted_except_err",
+            format!(
+                "VARIABLE x\n{unbuilt_def}\nInit == x = 0\nNext == x' = 0\nInv == IsFiniteSet([f EXCEPT ![{{}}] = 5])"
+            ),
+        ),
+        (
+            "state_level_lambda_eq_except_err",
+            "VARIABLE x\nf[y \\in 1..3] == IF y = 1 THEN x ELSE f[y - 1]\nInit == x = 0\nNext == x' = 0\nInv == f = f /\\ IsFiniteSet([f EXCEPT ![1] = 5])".to_string(),
+        ),
+    ] {
+        Model::new(name, "Naturals, FiniteSets", &body, "INVARIANT Inv").ends(End::Eval, 1, 1);
+    }
+}
+
+/// `TLCEval` on an already-normalized `SetEnumValue` (`Origin::Enum`) does not re-sort it or
+/// mutate inner lazy sets' conversion state, while reversed element order converts during
+/// initial normalization and matches TLC's 31/6 counts
+#[test]
+fn tlc_eval_on_constant_set_of_lazy_sets_preserves_conversion_state() {
+    for (tag, expr) in [
+        ("cup", "((SUBSET {1}) \\cup (SUBSET {1, 2}))"),
+        (
+            "cap",
+            "((SUBSET {1}) \\cup (SUBSET {1, 2})) \\cap SUBSET {1, 2}",
+        ),
+        (
+            "filter",
+            "{s \\in ((SUBSET {1}) \\cup (SUBSET {1, 2})) : TRUE}",
+        ),
+        ("product", "((SUBSET {1}) \\cup (SUBSET {1, 2})) \\X {0}"),
+    ] {
+        // Unconverted element first: TLC gives 43/6; interpreter refuses cleanly rather than
+        // re-sorting via `TLCEval` and giving a wrong 31/6 count
+        for (suffix, body) in [
+            (
+                "neq",
+                format!(
+                    "VARIABLES x, y\nT == {{{expr}, {{{{9}}}}}}\nInit == x = 0 /\\ y = 0\nNext == TLCEval(T) # {{{{7}}}} /\\ x' = 1 /\\ \\E q \\in T : y' \\in q"
+                ),
+            ),
+            (
+                "const",
+                format!(
+                    "VARIABLES x, y\nT == TLCEval({{{expr}, {{{{9}}}}}})\nInit == x = 0 /\\ y = 0\nNext == x' = 1 /\\ \\E q \\in T : y' \\in q"
+                ),
+            ),
+            (
+                "walk",
+                format!(
+                    "VARIABLES x, y\nT == {{{expr}, {{{{9}}}}}}\nInit == x = 0 /\\ y = 0\nNext == x' = 1 /\\ \\E q \\in TLCEval(T) : y' \\in q"
+                ),
+            ),
+        ] {
+            Model::new(
+                &format!("tlceval_set_{tag}_{suffix}"),
+                "Naturals, TLC",
+                &body,
+                "",
+            )
+            .refuses();
+        }
+
+        // Reversed order: `T`'s initial sort puts `expr` on the left of `compareTo`, converting
+        // it in place so TLC yields 31 generated / 6 distinct
+        let rev_body = format!(
+            "VARIABLES x, y\nT == {{{{{{9}}}}, {expr}}}\nInit == x = 0 /\\ y = 0\nNext == TLCEval(T) # {{{{7}}}} /\\ x' = 1 /\\ \\E q \\in T : y' \\in q"
+        );
+        Model::new(
+            &format!("tlceval_set_{tag}_rev"),
+            "Naturals, TLC",
+            &rev_body,
+            "",
+        )
+        .ends(End::Pass, 31, 6);
+    }
+}
+
+/// Initial states holding any unsortable lazy set fail both fingerprinting and `errState.toString()`,
+/// producing `InitStep::Unprintable` (TLC exit 255), while empty short-circuits succeed (exit 0)
+/// and `Next`-state equivalents produce `Verdict::NextError` (TLC exit 75)
+#[test]
+fn initial_state_unsortable_lazy_sets_are_unprintable_while_next_is_eval_error() {
+    for (tag, expr) in [
+        ("funset", "[(SUBSET {3, \"a\"}) -> {0}]"),
+        ("cap", "(SUBSET {3, \"a\"}) \\cap (SUBSET {1})"),
+        ("cup", "(SUBSET {3, \"a\"}) \\cup (SUBSET {1})"),
+        ("diff", "(SUBSET {3, \"a\"}) \\ (SUBSET {1})"),
+        ("union", "UNION {SUBSET {3, \"a\"}}"),
+        ("product", "(SUBSET {3, \"a\"}) \\X {0}"),
+        ("recset", "[a : SUBSET {3, \"a\"}]"),
+        ("subset", "SUBSET {3, \"a\"}"),
+        ("seq", "Seq({3, \"a\"})"),
+        ("filter", "{y \\in SUBSET {3, \"a\"} : TRUE}"),
+    ] {
+        let init_report = Model::new(
+            &format!("init_unsortable_{tag}"),
+            "Naturals, Sequences",
+            &format!("VARIABLE x\nInit == x = {expr}\nNext == x' = x"),
+            "",
+        )
+        .run()
+        .unwrap_or_else(|stop| panic!("init_unsortable_{tag}: {stop:?}"));
+        assert!(
+            matches!(
+                init_report.verdict,
+                Verdict::InitError {
+                    message: CheckError::Unprintable(_),
+                    at: InitStep::Unprintable,
+                }
+            ),
+            "init_unsortable_{tag}: expected Unprintable initial error, got {:?}",
+            init_report.verdict
+        );
+
+        Model::new(
+            &format!("next_unsortable_{tag}"),
+            "Naturals, Sequences",
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = {expr}"),
+            "",
+        )
+        .ends(End::Eval, 2, 1);
+    }
+
+    // Empty short-circuits succeed in Init without sorting the other operand
+    for (tag, expr) in [
+        ("empty_funset", "[{} -> {3, \"a\"}]"),
+        ("empty_product", "{} \\X {3, \"a\"}"),
+        ("empty_recset", "[a : {}, b : {3, \"a\"}]"),
+        ("empty_cap", "{} \\cap {3, \"a\"}"),
+    ] {
+        Model::new(
+            &format!("init_{tag}_ok"),
+            "Naturals",
+            &format!("VARIABLE x\nInit == x = {expr}\nNext == x' = x"),
+            "",
+        )
+        .ends(End::Pass, 2, 1);
+    }
+
+    // `[{} -> {3, "a"}]` prints cleanly as `{<<>>}`, so when `y = Nat` fails fingerprinting,
+    // TLC reports a normal InitError (exit 75), NOT Unprintable (exit 255)
+    let printable_report = Model::new(
+        "init_empty_funset_with_nat",
+        "Naturals",
+        "VARIABLES x, y\nInit == x = [{} -> {3, \"a\"}] /\\ y = Nat\nNext == x' = x /\\ y' = y",
+        "",
+    )
+    .run()
+    .expect("runs");
+    assert!(
+        matches!(
+            printable_report.verdict,
+            Verdict::InitError {
+                at: InitStep::State(_),
+                ..
+            }
+        ),
+        "expected printable InitError (exit 75), got {:?}",
+        printable_report.verdict
+    );
 }

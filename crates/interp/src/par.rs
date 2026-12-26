@@ -593,11 +593,13 @@ fn encode_succ_state(
     start..buf.len()
 }
 
-// pools a decoded compound unless TLC may still normalize it: a list held as written is one
-// Java object whose normalization only its own holders see, so it is never shared with
-// another state's equal value
+// pools a decoded compound unless TLC may still normalize or convert it in place: a list held as
+// written or an unconverted FcnLambdaValue is one Java object whose mutation only its own holders
+// see, so it is never shared with another state's equal value
 fn pooled(v: Value, intern: &mut dyn FnMut(Value) -> R<Value>) -> R<Value> {
-    if v.order().is_some_and(Order::is_pending) {
+    if v.order()
+        .is_some_and(|o| o.is_pending() || o.is_unconverted_lambda())
+    {
         Ok(v)
     } else {
         intern(v)

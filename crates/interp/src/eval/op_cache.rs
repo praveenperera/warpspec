@@ -79,6 +79,9 @@ pub(crate) struct OpCache {
     pub(crate) state_memo: Option<StateMemo>,
     /// The domain sets of a recursive function definition TLC computes at startup
     pub(crate) rec_dom: RefCell<Fold<Vec<Value>>>,
+    /// The `FcnLambdaValue` materialized for a startup-kept recursive function definition,
+    /// shared across whole-value uses so `toFcnRcd()` conversion persists as in TLC's `defns`
+    pub(crate) rec_val: RefCell<Option<Value>>,
 }
 
 /// A definition's entry in TLC's root table (`defns`), which the cfg's fields read by name. The
@@ -118,6 +121,7 @@ impl OpCache {
                 .clone()
                 .map(|(vars, shape)| StateMemo::new(vars, shape)),
             rec_dom: RefCell::default(),
+            rec_val: RefCell::default(),
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprKind, LocalSlot, OpDef, OpId};
+use warpspec_tlc_value::order::Order;
 use warpspec_tlc_value::{RuntimeClass, SelectMiss};
 
 use crate::diagnostic::ValueSource;
@@ -119,6 +120,11 @@ impl<'p> Machine<'p> {
             if op.rec_fn
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
             {
+                if let Some(v) = cache.rec_val.borrow().clone()
+                    && v.order().is_some_and(Order::is_converted_lambda)
+                {
+                    return Ok(Callable::Val(v, ValueSource::Unsourced));
+                }
                 let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
                 return Ok(Callable::Lambda {
                     binds,
@@ -405,6 +411,14 @@ impl<'p> Machine<'p> {
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
             {
                 let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
+                if matches!(state, EntryState::Startup) {
+                    if let Some(v) = cache.rec_val.borrow().clone() {
+                        return Ok(v);
+                    }
+                    let v = self.build_func_cons(binds, &sets, body, &None, state.context(cx))?;
+                    *cache.rec_val.borrow_mut() = Some(v.clone());
+                    return Ok(v);
+                }
                 return self.build_func_cons(binds, &sets, body, &None, state.context(cx));
             }
             if let Some(memo) = &cache.subst {

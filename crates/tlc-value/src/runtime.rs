@@ -462,8 +462,10 @@ impl Value {
         }
     }
 
-    /// TLC's toFcnRcd normalizes records in place but keeps a function's current order
+    /// TLC's toFcnRcd normalizes records in place, caches `this.fcnRcd` on `FcnLambdaValue`,
+    /// and keeps a `FcnRcdValue`'s current order
     pub fn to_fcn_rcd(&self, b: Budget<'_>) -> R<Option<Self>> {
+        b.convert_lambda(self)?;
         Ok(Some(match self {
             Self::LazyFun(id) => return b.lazy_eval()?.fun_materialize(*id)?.to_fcn_rcd(b),
             Self::Rec(fields, RecordForm::Record) => {
@@ -476,7 +478,7 @@ impl Value {
             }
             Self::Seq(xs, Dom::Tuple) => Self::Seq(xs.clone(), Dom::Interval),
             Self::Seq(xs, Dom::Unbuilt) => {
-                let xs = if xs.order().is_lambda() {
+                let xs = if xs.order().is_lambda() || xs.order().is_unbuilt() {
                     b.entries_of(xs, Order::Sorted)?
                 } else {
                     xs.clone()
@@ -484,7 +486,7 @@ impl Value {
                 Self::Seq(xs, Dom::Listed)
             }
             Self::Fun(kv, Dom::Unbuilt) => {
-                let kv = if kv.order().is_lambda() {
+                let kv = if kv.order().is_lambda() || kv.order().is_unbuilt() {
                     b.entries_of(kv, Order::Sorted)?
                 } else {
                     kv.clone()

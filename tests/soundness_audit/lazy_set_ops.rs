@@ -572,3 +572,190 @@ fn compare_to_let_scoping_and_tlceval_recursive_match_tlc() {
         }
     }
 }
+
+/// Converted `FcnLambdaValue` (`EXCEPT` after fingerprinting / `=` / `\in`), `TLCEval` on
+/// constant sets of lazy sets, and unprintable initial states holding unsortable lazy sets
+/// match TLC's exit codes and counts on `interp` and `auto-cold`
+#[test]
+fn converted_lambda_tlceval_set_and_unprintable_initial_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let f_def = "f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1]";
+
+    // Converted `FcnLambdaValue` delegates `EXCEPT` to `this.fcnRcd` (finite, exit 0)
+    for (name, body, cfg_extra, want_distinct, want_generated) in [
+        (
+            "LambdaStateFpExcept",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = f\nNext == IsFiniteSet([x EXCEPT ![1] = 5]) /\\ x' = x"
+            ),
+            "",
+            1,
+            2,
+        ),
+        (
+            "LambdaStateFpNextInv",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = f\nNext == x' = [x EXCEPT ![1] = 5]\nInv == x[1] = 5 => IsFiniteSet(x)"
+            ),
+            "INVARIANT Inv\n",
+            2,
+            3,
+        ),
+        (
+            "LambdaEqExcept",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == f = f /\\ IsFiniteSet([f EXCEPT ![1] = 5])"
+            ),
+            "INVARIANT Inv\n",
+            1,
+            2,
+        ),
+        (
+            "LambdaMemberFunSetExcept",
+            format!(
+                "VARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == f \\in [1..3 -> {{1}}] /\\ IsFiniteSet([f EXCEPT ![2] = 1])"
+            ),
+            "INVARIANT Inv\n",
+            1,
+            2,
+        ),
+    ] {
+        let tla = format!("---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\n{body}\n====\n");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            &format!("INIT Init\nNEXT Next\n{cfg_extra}CHECK_DEADLOCK FALSE\n"),
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            let (d, g, _) = counts(&v);
+            assert_eq!((d, g), (want_distinct, want_generated), "{at}");
+        }
+    }
+
+    // Unconverted `EXCEPT`, direct `IsFiniteSet(f)` after `=`, and `<<1,1,1>> = f` still exit 75
+    for (name, inv) in [
+        ("LambdaUnconvExceptErr", "IsFiniteSet([f EXCEPT ![1] = 5])"),
+        ("LambdaConvDirectErr", "f = f /\\ IsFiniteSet(f)"),
+        (
+            "LambdaTupleEqNoConvErr",
+            "<<1, 1, 1>> = f /\\ IsFiniteSet([f EXCEPT ![1] = 5])",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\n{f_def}\nInit == x = 0\nNext == x' = 0\nInv == {inv}\n====\n"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            assert_eq!(code, Some(75), "{at}");
+        }
+    }
+
+    // `TLCEval` on a constant set of lazy sets never re-sorts an already-normalized `SetEnumValue`:
+    // unconverted element first refuses cleanly (never wrong 31/6), reversed order matches TLC 31/6
+    for (tag, expr) in [
+        ("Cup", "((SUBSET {1}) \\cup (SUBSET {1, 2}))"),
+        (
+            "Cap",
+            "((SUBSET {1}) \\cup (SUBSET {1, 2})) \\cap SUBSET {1, 2}",
+        ),
+        (
+            "Filter",
+            "{s \\in ((SUBSET {1}) \\cup (SUBSET {1, 2})) : TRUE}",
+        ),
+        ("Product", "((SUBSET {1}) \\cup (SUBSET {1, 2})) \\X {0}"),
+    ] {
+        let name = format!("TlcEvalSet{tag}Refused");
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nT == {{{expr}, {{{{9}}}}}}\nInit == x = 0 /\\ y = 0\nNext == TLCEval(T) # {{{{7}}}} /\\ x' = 1 /\\ \\E q \\in T : y' \\in q\n====\n"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            &name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            assert_clean_refusal(code, &v, &at);
+        }
+
+        let rev_name = format!("TlcEvalSet{tag}RevOk");
+        let rev_tla = format!(
+            "---- MODULE {rev_name} ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nT == {{{{{{9}}}}, {expr}}}\nInit == x = 0 /\\ y = 0\nNext == TLCEval(T) # {{{{7}}}} /\\ x' = 1 /\\ \\E q \\in T : y' \\in q\n====\n"
+        );
+        let (rev_tla, rev_cfg) = write_spec(
+            dir.path(),
+            &rev_name,
+            &rev_tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&rev_tla, &rev_cfg, backend, &[]);
+            let at = format!("{rev_name} {backend}: {v}");
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            let (d, g, _) = counts(&v);
+            assert_eq!((d, g), (6, 31), "{at}");
+        }
+    }
+
+    // Initial states holding unsortable lazy sets exit 255 (TLC `errState.toString()` throws),
+    // while `Next`-state equivalents exit 75
+    for (tag, expr) in [
+        ("FunSet", "[(SUBSET {3, \"a\"}) -> {0}]"),
+        ("Cap", "(SUBSET {3, \"a\"}) \\cap (SUBSET {1})"),
+        ("Cup", "(SUBSET {3, \"a\"}) \\cup (SUBSET {1})"),
+        ("Diff", "(SUBSET {3, \"a\"}) \\ (SUBSET {1})"),
+        ("Union", "UNION {SUBSET {3, \"a\"}}"),
+        ("Product", "(SUBSET {3, \"a\"}) \\X {0}"),
+        ("RecSet", "[a : SUBSET {3, \"a\"}]"),
+        ("Subset", "SUBSET {3, \"a\"}"),
+        ("Seq", "Seq({3, \"a\"})"),
+        ("Filter", "{y \\in SUBSET {3, \"a\"} : TRUE}"),
+    ] {
+        let init_name = format!("InitUnsortable{tag}");
+        let init_tla = format!(
+            "---- MODULE {init_name} ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = {expr}\nNext == x' = x\n====\n"
+        );
+        let (init_tla, init_cfg) = write_spec(
+            dir.path(),
+            &init_name,
+            &init_tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&init_tla, &init_cfg, backend, &[]);
+            let at = format!("{init_name} {backend}: {v}");
+            assert_eq!(code, Some(255), "{at}");
+        }
+
+        let next_name = format!("NextUnsortable{tag}");
+        let next_tla = format!(
+            "---- MODULE {next_name} ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = {expr}\n====\n"
+        );
+        let (next_tla, next_cfg) = write_spec(
+            dir.path(),
+            &next_name,
+            &next_tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&next_tla, &next_cfg, backend, &[]);
+            let at = format!("{next_name} {backend}: {v}");
+            assert_eq!(code, Some(75), "{at}");
+        }
+    }
+}

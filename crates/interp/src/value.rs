@@ -48,7 +48,11 @@ pub(crate) fn check_replay_text(v: &Value) -> crate::error::R<()> {
 pub(crate) fn can_reuse(v: &Value) -> bool {
     let mut stable = true;
     visit_values(v, &mut |x| {
-        stable &= !x.has_mutable_order() && !matches!(x, Value::Lazy(_) | Value::LazyFun(_));
+        stable &= !x.has_mutable_order()
+            && !x
+                .order()
+                .is_some_and(warpspec_tlc_value::order::Order::is_unconverted_lambda)
+            && !matches!(x, Value::Lazy(_) | Value::LazyFun(_));
     });
     stable
 }
@@ -59,6 +63,9 @@ pub(crate) fn can_reuse_filter(base: &Value, xs: &Items<Value>) -> bool {
     let mut reusable = true;
     visit_values(base, &mut |v| {
         reusable &= !v.has_mutable_order()
+            && !v
+                .order()
+                .is_some_and(warpspec_tlc_value::order::Order::is_unconverted_lambda)
             && match v {
                 Value::LazyFun(_) => false,
                 Value::Lazy(l) => match &**l {

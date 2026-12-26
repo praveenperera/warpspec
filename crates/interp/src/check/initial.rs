@@ -503,24 +503,24 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         tableau_prints: &mut Vec<std::ops::Range<usize>>,
     ) -> R<Initial> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
-        // one computing Init does; an unsorted set in a state variable fails both
-        // `fingerPrint()` and `errState.toString()`, throwing uncaught (exit 255)
+        // one computing Init does; when fingerprinting an initial state fails, TLC prints
+        // `errState.toString()`, and an unsorted set inside any state variable fails printing
+        // too, throwing uncaught (exit 255)
         let kept = match self.in_model(None, St::Full(&t), 1, &Known::NONE)? {
-            InModel::Kept => {
-                for v in t.iter() {
-                    if let Some(err) = value::unprintable_initial(v, self.m.budget()) {
-                        return Ok(Initial::Unprintable(err.to_string()));
+            InModel::Kept => match self.derived_key(State::Built(&t), 1) {
+                Ok(d) => Some(d),
+                Err(f) => {
+                    for v in t.iter() {
+                        if let Some(err) = value::unprintable_initial(v, self.m.budget()) {
+                            return Ok(Initial::Unprintable(err.to_string()));
+                        }
                     }
-                }
-                match self.derived_key(State::Built(&t), 1) {
-                    Ok(d) => Some(d),
-                    Err(f)
-                        if self.prog.plan.view.is_none()
-                            && self.prog.plan.symmetry.is_none()
-                            && self.prog.fingerprint_source.is_some()
-                            && t.len() == 1
-                            && matches!(&t[0], Value::Lazy(l) if matches!(**l, value::Lazy::Product(_) | value::Lazy::FunSet(..) | value::Lazy::RecSet(_) | value::Lazy::Subset(_)))
-                            && matches!(f, Fault::Eval(_)) =>
+                    if self.prog.plan.view.is_none()
+                        && self.prog.plan.symmetry.is_none()
+                        && self.prog.fingerprint_source.is_some()
+                        && t.len() == 1
+                        && matches!(&t[0], Value::Lazy(l) if matches!(**l, value::Lazy::Product(_) | value::Lazy::FunSet(..) | value::Lazy::RecSet(_) | value::Lazy::Subset(_)))
+                        && matches!(f, Fault::Eval(_))
                     {
                         let Value::Lazy(l) = &t[0] else {
                             unreachable!()
@@ -555,20 +555,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             }));
                         return Err(f);
                     }
-                    Err(f)
-                        if Raised::of(&f).is_some()
-                            && t.iter().any(value::holds_unlisted_union) =>
-                    {
+                    if Raised::of(&f).is_some() && t.iter().any(value::holds_unlisted_union) {
                         return Ok(Initial::Unprintable(f.to_string()));
                     }
-                    Err(f) => {
-                        if self.prog.plan.view.is_some() {
-                            self.evidence.failed_view(State::Built(&t), None, &f)?;
-                        }
-                        return Err(f);
+                    if self.prog.plan.view.is_some() {
+                        self.evidence.failed_view(State::Built(&t), None, &f)?;
                     }
+                    return Err(f);
                 }
-            }
+            },
             InModel::Pruned => None,
             InModel::NotBoolean(_, why) => {
                 return Ok(Initial::Raised(why, Raised::NotBoolean));
