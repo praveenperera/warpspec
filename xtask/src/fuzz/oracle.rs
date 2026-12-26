@@ -1018,6 +1018,79 @@ struct Report {
     cache: Option<ReportCache>,
     cpu_backend: Option<String>,
     speculative: Option<Speculative>,
+    tier0: Option<ReportTier0>,
+}
+
+/// What the interpreter's probe did in the check (`tier0` in the check's schema)
+#[derive(Deserialize)]
+struct ReportTier0 {
+    outcome: Tier0Outcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Tier0Outcome {
+    /// Its verdict is the report's
+    Checked,
+    /// It answered a spec the compiler declined
+    Fallback,
+    /// It passed its limit and the compiled model took over
+    Promoted,
+    /// It left the check to another engine
+    Declined,
+    /// Neither it nor the compiler supports the spec
+    Refused,
+}
+
+impl Tier0Outcome {
+    /// Whether the interpreter gave the check its verdict, which no stopped check has
+    fn answered(self) -> bool {
+        match self {
+            Self::Checked | Self::Fallback => true,
+            Self::Promoted | Self::Declined | Self::Refused => false,
+        }
+    }
+}
+
+/// The report fields only an answer fills, which a stopped check leaves out or null
+const ANSWER_FIELDS: [&str; 11] = [
+    "stats",
+    "stopped_bfs",
+    "simulation",
+    "violation",
+    "violations",
+    "lasso_trace",
+    "speculative",
+    "runner",
+    "invariants_before_stop",
+    "failures_before_stop",
+    "error_before_stop",
+];
+
+/// The report fields that show how far a compiled search came before a value left its encoding,
+/// which no other stop has
+const OVERFLOW_FIELDS: [&str; 2] = ["compiled_bfs", "trace"];
+
+/// The first part of an answer the stopped report `raw` carries, none where it keeps to what a
+/// stop may show
+fn leaked_answer(raw: &Value, report: &Report) -> Option<&'static str> {
+    let overflow = report
+        .error
+        .as_ref()
+        .is_some_and(|error| error.kind == "encoding_overflow");
+    let progress: &[&str] = if overflow { &[] } else { &OVERFLOW_FIELDS };
+    ANSWER_FIELDS
+        .iter()
+        .chain(progress)
+        .copied()
+        .find(|field| !raw[field].is_null())
+        .or_else(|| {
+            report
+                .tier0
+                .as_ref()
+                .is_some_and(|tier0| tier0.outcome.answered())
+                .then_some("tier0")
+        })
 }
 
 /// The speculative run a check took its answer from (`speculative` in the check's schema)
@@ -1089,6 +1162,14 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
                 "the report names exit code {}, the process gave {code:?}",
                 report.exit_code
             ),
+        );
+    }
+    if report.result == "stopped"
+        && let Some(field) = leaked_answer(raw, &report)
+    {
+        return Run::new(
+            Outcome::Fault,
+            format!("a stopped report carries an answer in `{field}`"),
         );
     }
     let error = report.error.unwrap_or_default();
@@ -1360,6 +1441,90 @@ mod tests {
         assert_eq!(read(&stop, 1), Outcome::Unanswered(Unanswered::Refused));
         stop["error"]["reason"] = "runner_error".into();
         assert_eq!(read(&stop, 1), Outcome::Fault);
+    }
+
+    #[test]
+    fn a_stopped_report_carries_no_part_of_an_answer() {
+        let read = |report: &Value| parse_report_value(report, Some(1), CpuBackend::Jit);
+        let with = |stop: &Value, field: &str, value: Value| {
+            let mut report = stop.clone();
+            report[field] = value;
+            read(&report)
+        };
+        let totals = serde_json::json!({"distinct":2,"generated":3,"depth":2});
+        let trace = serde_json::json!([{"tla":{"x":"0"}}, {"tla":{"x":"1"}}]);
+        // the fields a stop leaves empty are null, as warpspec writes them
+        let refused = serde_json::json!({
+            "result":"stopped", "exit_code":1, "cpu_backend":"jit",
+            "stats":null, "stopped_bfs":null, "compiled_bfs":null, "simulation":null,
+            "violation":null, "trace":null, "lasso_trace":null, "runner":null,
+            "error":{"kind":"runner","reason":"unsupported","message":"RandomElement"}
+        });
+        let mut overflow = refused.clone();
+        overflow["error"] = serde_json::json!({"kind":"encoding_overflow","message":"x"});
+        let stops = [
+            (&refused, Unanswered::Backend),
+            (&overflow, Unanswered::Encoding),
+        ];
+
+        let answers = [
+            ("violation", serde_json::json!({"property":"Inv"})),
+            (
+                "lasso_trace",
+                serde_json::json!({"stem":trace,"cycle":trace}),
+            ),
+            (
+                "simulation",
+                serde_json::json!({"seed":7,"traces_completed":1}),
+            ),
+            (
+                "tier0",
+                serde_json::json!({"outcome":"checked","seconds":0.1}),
+            ),
+            (
+                "tier0",
+                serde_json::json!({"outcome":"fallback","seconds":0.1}),
+            ),
+            ("stats", totals.clone()),
+            ("stopped_bfs", totals.clone()),
+            ("violations", serde_json::json!([])),
+            ("speculative", "tier0".into()),
+            ("runner", serde_json::json!({"distinct":2})),
+            ("invariants_before_stop", serde_json::json!([])),
+            ("failures_before_stop", serde_json::json!([])),
+            ("error_before_stop", serde_json::json!({"kind":"assert"})),
+        ];
+        for (stop, why) in stops {
+            assert_eq!(read(stop).outcome, Outcome::Unanswered(why));
+            for (field, value) in &answers {
+                let run = with(stop, field, value.clone());
+                assert_eq!(run.outcome, Outcome::Fault, "{why:?} {field}: {run:?}");
+                assert_eq!(
+                    run.detail,
+                    format!("a stopped report carries an answer in `{field}`")
+                );
+            }
+            // why the interpreter's probe left the check to another engine is no answer
+            for outcome in ["promoted", "declined", "refused"] {
+                let tier0 = serde_json::json!({"outcome":outcome,"reason":"x","seconds":0.1});
+                let run = with(stop, "tier0", tier0);
+                assert_eq!(run.outcome, Outcome::Unanswered(why), "{outcome}: {run:?}");
+            }
+        }
+
+        // only an encoding overflow shows how far the compiled search came
+        for (field, value) in [("compiled_bfs", totals), ("trace", trace)] {
+            assert_eq!(
+                with(&refused, field, value.clone()).outcome,
+                Outcome::Fault,
+                "{field}"
+            );
+            assert_eq!(
+                with(&overflow, field, value).outcome,
+                Outcome::Unanswered(Unanswered::Encoding),
+                "{field}"
+            );
+        }
     }
 
     #[test]
