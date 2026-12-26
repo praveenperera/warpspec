@@ -1635,6 +1635,45 @@ Inv == {SET_ORDER_GUARD}"
 }
 
 #[test]
+fn compiled_property_traps_report_their_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        r"EXTENDS Integers, Sequences
+CONSTANT m
+VARIABLE v
+Init == v \in {{0, 1}}
+Next == v' = 1 - v
+Guard == {SET_ORDER_GUARD}
+Safe == [][Guard]_v
+OnlyZero == v = 0
+NoReturn == v' /= 0"
+    );
+    let lines = [r#"{"v":1}"#, r#"{"v":0}"#];
+    let kept_initial = [r#"{"v":0}"#];
+    for (property, constraint, lines) in [
+        ("Guard", "", &lines[..1]),
+        ("Safe", "", &lines[..]),
+        ("Guard", "CONSTRAINT OnlyZero", &kept_initial[..]),
+        ("Safe", "ACTION_CONSTRAINT NoReturn", &lines[..]),
+    ] {
+        let config = format!("CONSTANT m = m\nPROPERTY {property}\n{constraint}");
+        for backend in ["jit", "rustc"] {
+            let (code, report) = case(dir.path(), &body, &config, lines, &[], backend);
+            assert_stop(code, &report, "generation");
+            assert_eq!(report["cpu_backend"], backend, "{report}");
+            assert_eq!(
+                report["error"]["message"],
+                format!(
+                    "{property} stopped: {}",
+                    warpspec_abi::TrapReason::SetOrder.description()
+                ),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn compiled_invariant_and_next_traps_report_their_reason() {
     use warpspec_abi::TrapReason;
 

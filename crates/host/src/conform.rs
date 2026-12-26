@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use warpspec_abi::check_order::PrunedCheck;
 use warpspec_abi::{FaultCause, FaultKind, MULT_MAX, decode_inv_code};
 
-use crate::generated::{BuildOutcome, GenArgs, InvFailure, OrderedWalk, Spec, SpecMeta, WithModel, parse_inv_failure_meta, rt_begin, writes_registers};
+use crate::generated::{BuildOutcome, Fault, GenArgs, InvFailure, OrderedWalk, Spec, SpecMeta, WithModel, parse_inv_failure_meta, rt_begin, writes_registers};
 use crate::trace;
 use observe::{FalsePredicate, Observation, RawLog, first_action_note, mixed_violation_note, undecidable_note};
 
@@ -51,6 +51,17 @@ use observe::{FalsePredicate, Observation, RawLog, first_action_note, mixed_viol
 enum MatchStop {
     FrontierLimit(String),
     Incomplete(String),
+}
+
+impl MatchStop {
+    fn check_fault(check: &str, fault: Option<Fault>) -> Self {
+        let message = match fault {
+            Some(Fault::Trap(trap)) if !trap.is_encoding_limit() => format!("{check} stopped: {}", trap.description()),
+            Some(Fault::Overflow | Fault::Trap(_)) => format!("encoding overflow checking {check}"),
+            _ => format!("could not evaluate {check}"),
+        };
+        Self::Incomplete(message)
+    }
 }
 
 impl std::fmt::Display for MatchStop {
@@ -294,7 +305,9 @@ struct ConformOps {
     decode_var: fn(&[u64], usize) -> Result<trace::Val>,
     vars_json: fn(&[u64]) -> Result<(Value, Value)>,
     check_initial: CheckInitialFn,
+    initial_atom_fault: fn(&[u64], u32) -> Option<Fault>,
     eval_action_props: EvalActionPropsFn,
+    step_fault: fn(&[u64], &[u64]) -> Option<Fault>,
 }
 
 impl ConformOps {
@@ -325,10 +338,21 @@ impl ConformOps {
                 let st = P::load(s);
                 crate::check_order::check_initial_conformance::<P>(&st, inv, atoms, init, bits)
             },
+            initial_atom_fault: |s, atom| {
+                let st = P::load(s);
+                let code = crate::rt::ExpansionReads::current().replay(|| P::atom_fault(&st, &st, atom))?;
+                Fault::from_code(code)
+            },
             eval_action_props: |from, to, bits| {
                 let a = P::load(from);
                 let b = P::load(to);
                 crate::check_order::eval_action_props::<P>(&a, &b, bits)
+            },
+            step_fault: |from, to| {
+                let a = P::load(from);
+                let b = P::load(to);
+                let code = crate::rt::ExpansionReads::current().replay(|| P::step_fault(&a, &b))?;
+                Fault::from_code(code)
             },
         }
     }
@@ -368,7 +392,16 @@ impl Checks {
                 }
             }
             Some(PrunedCheck::Property { index, error }) => {
-                !properties.is_empty() && (index >= properties.len() || error.is_some())
+                match properties.get(index) {
+                    Some(&(name, _)) => {
+                        if let Some(error) = error {
+                            let fault = crate::check_order::pruned_fault(error);
+                            bail!(MatchStop::check_fault(name, Some(fault)));
+                        }
+                        false
+                    }
+                    None => !properties.is_empty(),
+                }
             }
             // the cut state holds no value to check, which matters only when a check is on
             Some(PrunedCheck::Truncated) => self.invariants || !properties.is_empty(),
@@ -424,14 +457,11 @@ impl CheckFail {
     fn invariant(failure: InvFailure, code: u32) -> Result<Self> {
         match failure {
             InvFailure::Violated(name) => Ok(Self { kind: FalsePredicate::Invariant, name: name.into() }),
-            InvFailure::EvalError(name) => bail!(MatchStop::Incomplete(format!("could not evaluate invariant {name}"))),
+            InvFailure::EvalError(name) => bail!(MatchStop::check_fault(&format!("invariant {name}"), None)),
             InvFailure::Overflow(name) => {
-                if let Some(trap) = decode_inv_code(code).and_then(|decoded| decoded.trap)
-                    && !trap.is_encoding_limit()
-                {
-                    bail!(MatchStop::Incomplete(format!("invariant {name} stopped: {}", trap.description())));
-                }
-                bail!(MatchStop::Incomplete(format!("encoding overflow checking invariant {name}")));
+                let trap = decode_inv_code(code).and_then(|decoded| decoded.trap);
+                let fault = trap.map_or(Fault::Overflow, Fault::Trap);
+                bail!(MatchStop::check_fault(&format!("invariant {name}"), Some(fault)));
             }
         }
     }
@@ -653,7 +683,8 @@ impl Engine<'_> {
             let (kind, name) = match fail {
                 crate::check_order::InitialConformFail::TemporalAtom(a)
                 | crate::check_order::InitialConformFail::PropertyError(a) => {
-                    bail!(MatchStop::Incomplete(format!("could not evaluate {}", atom_property(self.ops.meta, self.checks.init, a))))
+                    let name = atom_property(self.ops.meta, self.checks.init, a);
+                    bail!(MatchStop::check_fault(&name, (self.ops.initial_atom_fault)(s, a)));
                 }
                 crate::check_order::InitialConformFail::Invariant(code) => {
                     return CheckFail::invariant(parse_inv_failure_meta(self.ops.meta, code)?, code).map(Some);
@@ -681,8 +712,8 @@ impl Engine<'_> {
             if let Some(fail) = (self.ops.eval_action_props)(from, to, step_bits) {
                 let (kind, name) = match fail {
                     crate::check_order::ActionFail::Error(k) => {
-                        let a = self.checks.action[k].1;
-                        bail!(MatchStop::Incomplete(format!("could not evaluate {}", atom_property(self.ops.meta, self.checks.action, a))))
+                        let name = self.checks.action[k].0;
+                        bail!(MatchStop::check_fault(name, (self.ops.step_fault)(from, to)));
                     }
                     crate::check_order::ActionFail::Violated(k) => (FalsePredicate::Action, self.checks.action[k].0.to_string()),
                 };

@@ -282,7 +282,7 @@ enum NextAfter {
     Nothing,
     /// The first left warpspec's encoding, which TLC computes, and none follows
     Limit,
-    /// The first is a raised error or a non-encoding trap computing a successor in this slot
+    /// Computing a successor failed in this slot, leaving its action incomplete
     BlocksAction { slot: u32, trapped: bool },
     /// It is unknown, for the reason given
     Unknown(&'static str),
@@ -403,12 +403,7 @@ impl<P: Spec> Expansion<'_, P> {
         }
         match self.slots().map(|x| x.overflow) {
             Some(Some(OverflowAction::Slot { slot, fault, .. })) => {
-                let trapped = fault.trap_reason().is_some_and(|trap| !trap.is_encoding_limit());
-                if trapped || Raised::of(Some(fault)).is_some() {
-                    NextAfter::BlocksAction { slot, trapped }
-                } else {
-                    limit
-                }
+                NextAfter::BlocksAction { slot, trapped: fault.is_non_tlc_stop() }
             }
             _ => NextAfter::Unknown(UNNAMED),
         }
@@ -466,9 +461,7 @@ impl<P: Spec> Expansion<'_, P> {
         match self.slots().map(|x| x.overflow) {
             Some(Some(OverflowAction::Slot { fault, .. })) => match Raised::of(Some(fault)) {
                 Some(raised) => ReplaySeen::Raised { check: ReplayCheck::Next, kind: Some(raised.kind()), name: None, state: None },
-                None => ReplaySeen::Unknown(fault.trap_reason()
-                    .filter(|trap| !trap.is_encoding_limit())
-                    .map_or(REPLAY_OVERFLOW, TrapReason::description)),
+                None => replay_trap(fault.trap_reason()),
             },
             _ => ReplaySeen::Unknown(UNNAMED),
         }
@@ -540,11 +533,7 @@ impl<P: Spec> Expansion<'_, P> {
             }
             for m in here {
                 let outcome = match PrunedCheck::parse(self.pruned[m].1) {
-                    PrunedCheck::Invariant { code, .. } => match parse_inv_failure::<P>(code) {
-                        Ok(InvFailure::Violated(_)) => ReplaySeen::Violated(ViolatedCheck::Invariant),
-                        Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised { check: ReplayCheck::PrunedInvariant, kind: None, name: inv_name::<P>(code), state: None },
-                        Ok(InvFailure::Overflow(_)) | Err(_) => ReplaySeen::Unknown(REPLAY_OVERFLOW),
-                    },
+                    PrunedCheck::Invariant { code, .. } => replay_invariant::<P>(code, ReplayCheck::PrunedInvariant),
                     PrunedCheck::Truncated => return ReplaySeen::Unknown(REPLAY_OVERFLOW),
                     // the search checks no `[][A]_v` conjunct under -dfid
                     PrunedCheck::Property { .. } => continue,
@@ -562,14 +551,24 @@ impl<P: Spec> Expansion<'_, P> {
             if code == 0 {
                 continue;
             }
-            let outcome = match parse_inv_failure::<P>(code) {
-                Ok(InvFailure::Violated(_)) => ReplaySeen::Violated(ViolatedCheck::Invariant),
-                Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised { check: ReplayCheck::Invariant, kind: None, name: inv_name::<P>(code), state: None },
-                Ok(InvFailure::Overflow(_)) | Err(_) => ReplaySeen::Unknown(REPLAY_OVERFLOW),
-            };
+            let outcome = replay_invariant::<P>(code, ReplayCheck::Invariant);
             return self.ended(Met::Kept(p), outcome);
         }
         ReplaySeen::Quiet
+    }
+}
+
+fn replay_trap(trap: Option<TrapReason>) -> ReplaySeen {
+    ReplaySeen::Unknown(trap.filter(|trap| !trap.is_encoding_limit())
+        .map_or(REPLAY_OVERFLOW, TrapReason::description))
+}
+
+fn replay_invariant<P: Spec>(code: u32, check: ReplayCheck) -> ReplaySeen {
+    match parse_inv_failure::<P>(code) {
+        Ok(InvFailure::Violated(_)) => ReplaySeen::Violated(ViolatedCheck::Invariant),
+        Ok(InvFailure::EvalError(name)) => ReplaySeen::Raised { check, kind: None, name: Some(name), state: None },
+        Ok(InvFailure::Overflow(_)) => replay_trap(decode_inv_code(code).and_then(|decoded| decoded.trap)),
+        Err(_) => ReplaySeen::Unknown(REPLAY_OVERFLOW),
     }
 }
 
@@ -889,10 +888,13 @@ fn settled<St: Copy>(f: Failure<St>, built_fault: impl FnOnce(&[St]) -> Option<F
         _ => return f,
     };
     let fault = built_fault(path).map(|failed| failed.fault);
-    if let Some(stop) = fault.and_then(|fault| fault.trap_reason()).and_then(trap_stop) {
+    let trap = fault.and_then(|fault| fault.trap_reason());
+    if let Some(stop) = trap.and_then(trap_stop) {
         return Failure::Stop(stop.into());
     }
-    if beside == Beside::Before && overflow_beats_invariant(fault) {
+    if (beside != Beside::No && trap.is_some())
+        || (beside == Beside::Before && overflow_beats_invariant(fault))
+    {
         return Failure::Encoding(path.to_vec());
     }
     f
@@ -1112,13 +1114,20 @@ mod tests {
             let init = P::init()[0];
             let invariant = Failure::Invariant { code, states: vec![init], beside: Beside::No, replay: None };
             let fault = FaultCause::Trap(trap).to_base_code();
-            let next = settled(Failure::Encoding(vec![init]), |_| {
-                Some(Failed { fault: Fault::from_code(fault).unwrap(), site: None, stage: Stage::Next })
-            });
+            let failed = Some(Failed { fault: Fault::from_code(fault).unwrap(), site: None, stage: Stage::Next });
+            let next = settled(Failure::Encoding(vec![init]), |_| failed);
+            let before_invariant = settled(
+                Failure::Invariant { code: 1, states: vec![init, init], beside: Beside::Before, replay: None },
+                |path| {
+                    assert_eq!(path, &[init]);
+                    failed
+                },
+            );
 
             for (failure, cause) in [
                 (invariant, Cause::Invariant { code, failure: InvFailure::Overflow("TypeOK") }),
                 (next, Cause::Overflow),
+                (before_invariant, Cause::Overflow),
             ] {
                 let error = stop::<P>(failure, false, json!({}));
                 if let Some(reason) = reason {
@@ -1134,6 +1143,24 @@ mod tests {
     }
 
     #[test]
+    fn replayed_invariant_traps_keep_their_reason() {
+        use warpspec_abi::INV_OVERFLOW;
+
+        type P = trace_diehard::Params;
+        for check in [ReplayCheck::Invariant, ReplayCheck::PrunedInvariant] {
+            for (trap, reason) in [
+                (TrapReason::Unsupported, TrapReason::Unsupported.description()),
+                (TrapReason::SetCharge, TrapReason::SetCharge.description()),
+                (TrapReason::Capacity, REPLAY_OVERFLOW),
+            ] {
+                let code = INV_OVERFLOW | trap.to_inv_bits() | 1;
+                assert_eq!(replay_invariant::<P>(code, check), ReplaySeen::Unknown(reason));
+            }
+            assert_eq!(replay_invariant::<P>(INV_OVERFLOW | 1, check), ReplaySeen::Unknown(REPLAY_OVERFLOW));
+        }
+    }
+
+    #[test]
     fn a_later_trap_blocks_checks_in_its_own_action() {
         use crate::generated::Fault;
 
@@ -1142,7 +1169,8 @@ mod tests {
         for (slot, trap, blocks) in [
             (0, TrapReason::Unsupported, true),
             (0, TrapReason::SetCharge, true),
-            (0, TrapReason::Capacity, false),
+            (0, TrapReason::Capacity, true),
+            (1, TrapReason::Capacity, false),
             (1, TrapReason::Unsupported, false),
         ] {
             let mut expansion = Expansion::<P> {

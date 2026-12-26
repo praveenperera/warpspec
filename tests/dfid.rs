@@ -975,6 +975,66 @@ Next == x < 6 /\ x' = x + 1 /\ s' = s \cup {x}";
 }
 
 #[test]
+fn dfid_stops_on_an_incomplete_action_before_reporting_its_invariant() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("SameAction.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE SameAction ----
+EXTENDS Integers, FiniteSets, TLC
+VARIABLES x, s
+Init == x = 0 /\ s = {1}
+Grow == x < 14 /\ x' = x + 1 /\ s' = s \cup {x}
+Choose == x = 14 /\
+    \E k \in {1, 2} :
+        IF k = 1 THEN x' = 15 /\ s' = s
+        ELSE Cardinality(SUBSET s) > 1 /\ Assert(FALSE, "boom") /\ x' = 16 /\ s' = s
+Next == Grow \/ Choose
+Inv == x /= 15
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // TLC raises the assertion while building Choose, before checking Inv on any of its states.
+    for backend in ["jit", "rustc"] {
+        let (out, report) = dfid(
+            &[
+                spec.to_str().unwrap(),
+                cfg.to_str().unwrap(),
+                "--cpu-backend",
+                backend,
+            ],
+            16,
+        );
+        assert_eq!(out.status.code(), Some(1), "{backend}: {report}");
+        assert_eq!(report["result"], "stopped", "{backend}: {report}");
+        assert_eq!(report["cpu_backend"], backend, "{report}");
+        assert_eq!(report["error"]["kind"], "runner", "{report}");
+        assert!(
+            report["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("incomplete depth-first action vector"),
+            "{report}"
+        );
+        assert_eq!(
+            report["error"]["reason"], "unsupported",
+            "{backend}: {report}"
+        );
+        for key in ["stats", "violation", "trace"] {
+            assert!(report[key].is_null(), "{backend}: {report}");
+        }
+    }
+}
+
+#[test]
 fn dfid_constraint_action_constraint_and_action_property_errors_count_replay() {
     let dir = tempfile::tempdir().unwrap();
 
