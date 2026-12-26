@@ -25,6 +25,7 @@ mod table;
 use std::collections::HashMap;
 
 use crate::analysis::index_in_bounds;
+use crate::build::{reachable_stmts, visit_reachable};
 use crate::interp::{self, Value};
 use crate::ir::{
     Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Local, Module, Pass, Place,
@@ -55,14 +56,20 @@ pub fn optimize_reachable(m: &Module, roots: &[&str]) -> Module {
     let funcs: HashMap<&str, &Func> = m.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
     while let Some(name) = todo.pop() {
         let Some(f) = funcs.get(name) else { continue };
-        on_exprs(&f.body, |e| {
+        let mut follow = |e: &Expr| {
             if let ExprKind::Call { func, .. } = &e.kind
                 && let Some((&callee, _)) = funcs.get_key_value(func.as_str())
                 && keep.insert(callee)
             {
                 todo.push(callee);
             }
-        });
+        };
+        if m.meta.optimized {
+            // without a sweep, even a dead call in previously optimized IR needs its definition
+            on_exprs(&f.body, follow);
+        } else {
+            visit_reachable(&f.body, &mut follow);
+        }
     }
     let pruned = Module {
         funcs: m
@@ -557,23 +564,23 @@ fn reads(f: &Func) -> Vec<u32> {
 /// can be skipped, expression statements that can be, and code after a jump
 fn sweep(b: &mut Block, info: &Info, reads: &[u32]) {
     let dead = |l: Local| info.owned[l.0 as usize] && reads[l.0 as usize] == 0;
-    let mut out = Vec::with_capacity(b.stmts.len());
-    for mut s in std::mem::take(&mut b.stmts) {
-        match &mut s {
+    b.stmts.truncate(reachable_stmts(b).len());
+    b.stmts.retain_mut(|s| {
+        match s {
             // only a local nothing else writes, so no assignment is left without its `let`
             Stmt::Let { local, init }
                 if info.fixed[local.0 as usize] && dead(*local) && droppable(init) =>
             {
-                continue;
+                return false;
             }
             Stmt::Assign { place, value }
                 if dead(place.root())
                     && droppable(value)
                     && in_bounds(place, &info.tys).is_some() =>
             {
-                continue;
+                return false;
             }
-            Stmt::Expr(e) if droppable(e) => continue,
+            Stmt::Expr(e) if droppable(e) => return false,
             Stmt::If { then, els, .. } => {
                 sweep(then, info, reads);
                 if let Some(e) = els {
@@ -589,18 +596,10 @@ fn sweep(b: &mut Block, info: &Info, reads: &[u32]) {
                 .for_each(|a| sweep(&mut a.body, info, reads)),
             _ => {}
         }
-        let jumps = matches!(
-            s,
-            Stmt::Break | Stmt::Continue | Stmt::Return(_) | Stmt::Exit { .. }
-        );
         // expression blocks inside statements are swept where their statements are visited
-        sweep_exprs(&mut s, info, reads);
-        out.push(s);
-        if jumps {
-            break;
-        }
-    }
-    b.stmts = out;
+        sweep_exprs(s, info, reads);
+        true
+    });
 }
 
 /// The type of `p` when naming it cannot panic, as writing a dead store to it must not:
@@ -626,14 +625,29 @@ fn in_bounds<'t>(p: &Place, tys: &'t [Ty]) -> Option<&'t Ty> {
 fn sweep_exprs(s: &mut Stmt, info: &Info, reads: &[u32]) {
     let f = |e: &mut Expr| sweep_expr(e, info, reads);
     match s {
+        Stmt::Assign { place, value } => {
+            sweep_place(place, info, reads);
+            f(value);
+        }
+        Stmt::LetRef { place, .. } => sweep_place(place, info, reads),
         Stmt::Let { init: e, .. }
-        | Stmt::Assign { value: e, .. }
         | Stmt::Expr(e)
         | Stmt::If { cond: e, .. }
         | Stmt::While { cond: e, .. }
         | Stmt::Switch { scrutinee: e, .. } => f(e),
         Stmt::Return(Some(e)) | Stmt::Exit { value: Some(e), .. } => f(e),
         _ => {}
+    }
+}
+
+fn sweep_place(p: &mut Place, info: &Info, reads: &[u32]) {
+    match p {
+        Place::Local(_) => {}
+        Place::Field(base, _) => sweep_place(base, info, reads),
+        Place::Index(base, index) => {
+            sweep_place(base, info, reads);
+            sweep_expr(index, info, reads);
+        }
     }
 }
 
@@ -659,8 +673,9 @@ fn sweep_expr(e: &mut Expr, info: &Info, reads: &[u32]) {
         | ExprKind::Arena(_, xs) => xs.iter_mut().for_each(|x| sweep_expr(x, info, reads)),
         ExprKind::Call { args, .. } => {
             for a in args {
-                if let Arg::Value(x) = a {
-                    sweep_expr(x, info, reads);
+                match a {
+                    Arg::Value(x) => sweep_expr(x, info, reads),
+                    Arg::Place(p) => sweep_place(p, info, reads),
                 }
             }
         }

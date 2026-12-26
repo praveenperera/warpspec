@@ -305,21 +305,31 @@ fn membership_guards_declines_gpu_and_preserves_tlc_failure() {
         "{decline:?}"
     );
 
-    let report = fixtures::interpreted("membership_guards");
-    assert!(
-        matches!(
-            report.verdict,
-            warpspec_interp::Verdict::InvariantError {
-                ref invariant,
-                at: warpspec_interp::InvariantErrorAt::Successor(_),
-                ..
-            } if invariant == "Inv"
-        ),
-        "{:?}",
-        report.verdict
+    assert_inv_error_at_two(fixtures::interpreted("membership_guards"));
+}
+
+fn assert_inv_error_at_two(report: warpspec_interp::Report) {
+    use warpspec_abi::check_order::{CheckMode, later_invariant_error_exit};
+    use warpspec_interp::{InvariantErrorAt, Verdict};
+
+    let Verdict::InvariantError {
+        invariant,
+        at: InvariantErrorAt::Successor(replay),
+        ..
+    } = &report.verdict
+    else {
+        panic!("{:?}", report.verdict);
+    };
+    assert_eq!(invariant, "Inv");
+    assert_eq!(
+        later_invariant_error_exit(CheckMode::Bfs, None, *replay),
+        Some(76)
     );
     let stats = report.stats;
-    assert_eq!((stats.generated, stats.distinct, stats.depth), (2, 2, 2));
+    assert_eq!(
+        (stats.generated, stats.distinct, stats.depth, stats.queue),
+        (2, 2, 2, 0)
+    );
     let trace = report.trace.unwrap().json;
     let rows = trace["trace"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
@@ -327,10 +337,14 @@ fn membership_guards_declines_gpu_and_preserves_tlc_failure() {
     assert_eq!(rows[1]["vars"]["v"], 2);
 }
 
-/// The fixed-domain fixture covers the GPU-compatible subset, powerset, EXCEPT and
-/// multi-bound application paths, and checks the exact invariant-error ABI.
+/// The varying domain needs the CPU runner, while the fixed domain exposes the same
+/// invariant error through the GPU ABI
 #[test]
 fn normalized_fn_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
+    use warpspec_interp::{Limits, Options, Stop, check};
+    use warpspec_lir::interp::{Interp, Value};
+    use warpspec_lir::ir::Int;
+
     let decline = gpu_module("normalized_fn").expect_err("function with a varying domain");
     assert_eq!(
         decline,
@@ -339,8 +353,28 @@ fn normalized_fn_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
         }
     );
 
-    use warpspec_lir::interp::{Interp, Value};
-    use warpspec_lir::ir::Int;
+    // with one worker TLC fails Inv at v = 1 (exit 76, 2 generated, 2 distinct,
+    // depth 2, v = 0 -> 1). The interpreter stops earlier at EXCEPT on M rather
+    // than guess whether TLC has normalized the function before the domain miss
+    let spec = root().join("crates/ptx/fixtures/NormalizedFn.tla");
+    let stop = check(
+        &spec,
+        &spec.with_extension("cfg"),
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect_err("normalization-dependent function application");
+    assert_eq!(
+        stop,
+        Stop::Unsupported(
+            "applying a function TLC may hold unbuilt at M, outside its domain, which \
+             TLC answers by whether it has normalized the function"
+                .into()
+        )
+    );
+
+    assert_inv_error_at_two(fixtures::interpreted("packed_invariant_fault"));
+
     let m = gpu_module("packed_invariant_fault").unwrap();
     let gpu = on_gpu(&m).unwrap();
     assert!(gpu.func("invariants_hold").is_some());

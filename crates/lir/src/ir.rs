@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::build::visit_reachable;
+
 /// An integer type
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Int {
@@ -134,6 +136,15 @@ pub enum Ty {
 }
 
 impl Ty {
+    fn widest_int(&self) -> u32 {
+        match self {
+            Ty::Int(i) => i.bits(),
+            Ty::Array(e, _) => e.widest_int(),
+            Ty::Tuple(ts) => ts.iter().map(Ty::widest_int).max().unwrap_or(0),
+            Ty::Bool | Ty::Unit => 0,
+        }
+    }
+
     pub fn int(&self) -> Option<Int> {
         match self {
             Ty::Int(i) => Some(*i),
@@ -1460,108 +1471,29 @@ impl Module {
         self.funcs.iter().chain(live)
     }
 
-    /// The widest integer type anywhere in the module, in bits: in a constant, a local, a
-    /// return type or an intermediate value; 0 when there is none
+    /// Widest integer in a constant, function signature or reachable expression, in bits
     pub fn widest_int(&self) -> u32 {
-        let mut w = Widest(0);
-        for c in &self.consts {
-            w.ty(&c.ty);
-        }
-        for f in self.all_funcs() {
-            w.ty(&f.ret);
-            f.locals.iter().for_each(|l| w.ty(&l.ty));
-            w.block(&f.body);
-        }
-        w.0
+        self.consts
+            .iter()
+            .map(|c| c.ty.widest_int())
+            .chain(self.all_funcs().map(Func::widest_int))
+            .max()
+            .unwrap_or(0)
     }
 }
 
-/// The widest integer type seen so far
-struct Widest(u32);
-
-impl Widest {
-    fn ty(&mut self, t: &Ty) {
-        match t {
-            Ty::Int(i) => self.0 = self.0.max(i.bits()),
-            Ty::Array(e, _) => self.ty(e),
-            Ty::Tuple(ts) => ts.iter().for_each(|t| self.ty(t)),
-            Ty::Bool | Ty::Unit => {}
+impl Func {
+    /// Widest integer needed to emit this function, in bits
+    pub(crate) fn widest_int(&self) -> u32 {
+        let mut bits = self.ret.widest_int();
+        // non-parameter locals get their types from initializers or places, but the
+        // locals table also retains bindings from statements the optimizer removed
+        for param in &self.params {
+            if let Some(local) = self.locals.get(param.local.0 as usize) {
+                bits = bits.max(local.ty.widest_int());
+            }
         }
-    }
-
-    fn block(&mut self, b: &Block) {
-        b.stmts.iter().for_each(|s| self.stmt(s));
-    }
-
-    fn stmt(&mut self, s: &Stmt) {
-        match s {
-            Stmt::Let { init, .. } => self.expr(init),
-            Stmt::LetRef { place, .. } => self.place(place),
-            Stmt::Assign { place, value } => {
-                self.place(place);
-                self.expr(value);
-            }
-            Stmt::Expr(e) | Stmt::Return(Some(e)) => self.expr(e),
-            Stmt::Exit { value: Some(e), .. } => self.expr(e),
-            Stmt::If { cond, then, els } => {
-                self.expr(cond);
-                self.block(then);
-                els.iter().for_each(|b| self.block(b));
-            }
-            Stmt::While { cond, body } => {
-                self.expr(cond);
-                self.block(body);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                self.block(body)
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                self.expr(scrutinee);
-                arms.iter().for_each(|a| self.block(&a.body));
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
-        }
-    }
-
-    fn place(&mut self, p: &Place) {
-        match p {
-            Place::Local(_) => {}
-            Place::Index(b, i) => {
-                self.place(b);
-                self.expr(i);
-            }
-            Place::Field(b, _) => self.place(b),
-        }
-    }
-
-    fn expr(&mut self, e: &Expr) {
-        self.ty(&e.ty);
-        match &e.kind {
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => self.expr(x),
-            ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
-                self.expr(l);
-                self.expr(r);
-            }
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| self.expr(x)),
-            ExprKind::Call { args, .. } => args.iter().for_each(|a| match a {
-                Arg::Value(x) => self.expr(x),
-                Arg::Place(p) => self.place(p),
-            }),
-            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| self.expr(x)),
-            ExprKind::Select(c, a, b) => {
-                self.expr(c);
-                self.expr(a);
-                self.expr(b);
-            }
-            ExprKind::Block { body, .. } => self.block(body),
-        }
+        visit_reachable(&self.body, &mut |e| bits = bits.max(e.ty.widest_int()));
+        bits
     }
 }

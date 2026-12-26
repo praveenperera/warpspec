@@ -2,16 +2,166 @@
 
 use warpspec_gen::fixtures::width;
 use warpspec_lir::{
-    Dialect, Lowered, Probe, VerifyError,
-    build::{ModuleBuilder, StagedVal},
-    gpu::{Blocker, Kind},
+    Dialect, GpuModule, Lowered, Probe, RustOptions, VerifyError,
+    build::{BuildError, ModuleBuilder, StagedVal},
+    emit, emit_rust_with,
+    gpu::{Blocker, IntegerLimit, Kind},
     ir::{ArenaFn, Expr, ExprKind, HostFn, Int, Pass, Stmt, Ty},
     lower_module, lower_module_skipping_pruned_checks,
     meta::{ChecksRefusal, Fair, LiveMeta, Liveness, ModelMeta, check_model_checks},
+    opt::{optimize, optimize_reachable},
     verify, verify_probe,
 };
 
 const TARGETS: [Dialect; 2] = [Dialect::Msl, Dialect::Cuda];
+
+#[test]
+fn dead_pruned_calls_need_no_checks_in_either_gpu_dialect() {
+    use StagedVal as V;
+
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        If,
+        Loop,
+        Switch,
+        Labeled,
+        CpuCall,
+        Fallthrough,
+    }
+
+    let build = |end| {
+        let mut m = ModuleBuilder::new();
+        m.set_init(1, vec![0], 1);
+        let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+        m.func("invariants_hold", Ty::Int(Int::U32), false, |f| {
+            f.param("s", state.clone(), Pass::Ref)?;
+            f.body().ret(V::u32(0))
+        })?;
+        // a dead call must not pull a CPU-only helper into either GPU kernel
+        m.func("fmix_hi", Ty::Int(Int::U64), false, |f| {
+            f.body().host_stmt(HostFn::VisitInt, vec![V::i64(42)])?;
+            f.body().ret(V::u64(42))
+        })?;
+        m.func("fingerprint", Ty::Int(Int::U64), false, |f| {
+            let s = f.param("s", state.clone(), Pass::Ref)?;
+            let mut b = f.body();
+            let index = b.expr_block(Ty::Int(Int::U64), |b, label| {
+                b.exit_val(label, V::u64(0))?;
+                b.call_stmt("fmix_hi", vec![])
+            })?;
+            let word = b.let_ref("word", s.place().index(index)?, false)?;
+            b.ret(word.get())
+        })?;
+        m.func("successors", Ty::Int(Int::U32), true, |f| {
+            let s = f.param("s", state, Pass::Ref)?;
+            let x = s.get().index(V::u64(0))?;
+            let mut b = f.body();
+            match end {
+                End::If => {
+                    b.if_else(x.eq(V::u64(0))?, |b| b.ret(V::u32(0)), |b| b.ret(V::u32(1)))?
+                }
+                End::Loop => b.infinite_loop(|b| b.ret(V::u32(0)))?,
+                End::Switch => b.switch(x, |s| {
+                    s.arm(&[0], |b| b.ret(V::u32(0)))?;
+                    s.default(|b| b.ret(V::u32(1)))
+                })?,
+                End::Labeled => b.labeled(|b, label| {
+                    b.infinite_loop(|b| {
+                        b.continue_loop()?;
+                        b.exit_unit(label)
+                    })
+                })?,
+                End::CpuCall => {
+                    b.call_stmt("fmix_hi", vec![])?;
+                    b.ret(V::u32(0))?;
+                }
+                End::Fallthrough => b.if_then(x.eq(V::u64(0))?, |b| b.ret(V::u32(0)))?,
+            }
+            b.sink_pruned(V::u32(1))?;
+            b.call_stmt("fmix_hi", vec![])?;
+            b.host_stmt(HostFn::VisitInt, vec![V::i64(1)])?;
+            b.let_val("wide", V::u128(0))?;
+            b.ret(V::u32(2))
+        })?;
+        m.finish()
+    };
+    assert!(matches!(
+        build(End::Fallthrough),
+        Err(BuildError::InvalidMeta(_))
+    ));
+    let cpu = verify(build(End::CpuCall).unwrap()).unwrap();
+    assert_eq!(
+        GpuModule::try_from(cpu).unwrap_err().kind,
+        Kind::CpuOnlyBuiltin
+    );
+    // the Rust emitter includes the standalone helper even when neither kernel calls it
+    let opts = RustOptions {
+        visit_module: Some("visit".into()),
+        ..RustOptions::default()
+    };
+    for end in [End::If, End::Loop, End::Switch, End::Labeled] {
+        let raw = build(end).unwrap();
+        assert!(!raw.meta.pruned_checks);
+        let m = verify(raw).unwrap();
+        let rust = emit_rust_with(&m, &opts).unwrap();
+        assert_eq!(rust.features.widest_int, 64);
+        let gpu = GpuModule::try_from(m).unwrap();
+        let code = TARGETS.map(|d| emit(&gpu, d).unwrap());
+        let optimized = optimize(&gpu);
+        let body = &optimized.func("successors").unwrap().body;
+        assert_eq!(body.stmts.len(), 1, "{end:?}: {body:?}");
+        let roots = ["successors", "invariants_hold", "fingerprint"];
+        let only_roots = optimize_reachable(&gpu, &roots);
+        assert_eq!(only_roots.funcs.len(), roots.len());
+        verify(only_roots).expect("no dangling call in a place index or a statement");
+        let trimmed = verify(optimized).unwrap();
+        assert_eq!(rust, emit_rust_with(&trimmed, &opts).unwrap(), "{end:?}");
+        let trimmed = GpuModule::try_from(trimmed).unwrap();
+        for (d, before) in TARGETS.into_iter().zip(code) {
+            assert_eq!(before, emit(&trimmed, d).unwrap(), "{end:?} {d:?}");
+        }
+    }
+}
+
+#[test]
+fn only_reachable_expressions_require_wide_integers() {
+    let model = |reachable| {
+        let mut raw = width(1).into_module();
+        let fingerprint = raw
+            .funcs
+            .iter_mut()
+            .find(|f| f.name == "fingerprint")
+            .unwrap();
+        let stmts = &mut fingerprint.body.stmts;
+        let wide = Stmt::Expr(StagedVal::u128(0).into_expr());
+        if reachable {
+            stmts.insert(0, wide);
+        } else {
+            stmts.push(wide);
+        }
+        GpuModule::try_from(verify(raw).unwrap()).unwrap()
+    };
+    let dead = model(false);
+    let live = model(true);
+    for target in TARGETS {
+        let lowered = dead
+            .clone()
+            .lower_for("dead", target, IntegerLimit::Bits64)
+            .unwrap();
+        assert_eq!(lowered.meta().int_bits, 64);
+        let err = live
+            .clone()
+            .lower_for("live", target, IntegerLimit::Bits64)
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            Kind::WideInteger {
+                bits: 128,
+                limit: 64
+            }
+        );
+    }
+}
 
 #[test]
 fn purpose_survives_emission_even_when_the_code_is_identical() {
