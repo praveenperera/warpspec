@@ -3,7 +3,7 @@
 
 /// Bytes of physical memory available now on Linux: `MemAvailable` from `/proc/meminfo`, or
 /// less when the process's cgroup leaves it less, as a container's memory limit does
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 pub fn available() -> Option<u64> {
     let mem = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| {
         let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
@@ -21,7 +21,7 @@ pub fn available() -> Option<u64> {
 /// The memory a Linux cgroup leaves a process, read from cgroupfs: `/proc/meminfo` reports the
 /// machine's memory, so inside a container with a memory limit it promises memory the
 /// limit's OOM kill comes before
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", not(miri)), test))]
 mod cgroup {
     /// A limit at or past this is no limit: cgroup v1 writes "unlimited" as about 2^63
     const UNLIMITED: u64 = 1 << 62;
@@ -148,7 +148,7 @@ mod cgroup {
 }
 
 /// Bytes of physical memory available now: `ullAvailPhys` from `GlobalMemoryStatusEx`
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 pub fn available() -> Option<u64> {
     /// MEMORYSTATUSEX
     #[repr(C)]
@@ -188,7 +188,7 @@ pub fn available() -> Option<u64> {
 /// Bytes of physical memory available now on macOS: the free (speculative included) and
 /// inactive pages of `host_statistics64`, which the kernel hands out without swapping. Apple
 /// silicon's GPU allocates from the same memory
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(miri)))]
 pub fn available() -> Option<u64> {
     /// `vm_statistics64`, of which only the page counts at the front are read
     #[repr(C)]
@@ -234,8 +234,9 @@ pub fn available() -> Option<u64> {
     ok.then(|| (u64::from(st.free_count) + u64::from(st.inactive_count)) * page as u64)
 }
 
-/// Unknown on other systems, where the callers fall back to no budget or ask for one
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+/// Unknown on other systems, where the callers fall back to no budget or ask for one, and under
+/// Miri, whose isolation has no host memory to report
+#[cfg(any(miri, not(any(target_os = "linux", target_os = "macos", windows))))]
 pub fn available() -> Option<u64> {
     None
 }
@@ -356,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos", windows), not(miri)))]
     fn available_memory_is_read() {
         let bytes = super::available().expect("this system reports its available memory");
         // every machine that runs the tests has more than 16 MiB free
