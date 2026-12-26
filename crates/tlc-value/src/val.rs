@@ -5603,33 +5603,46 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
             Ok(())
         }
         // `SetOfFcnsValue.elements()` returns `EMPTY_ENUMERATION` when `isEmpty()` holds;
-        // otherwise `SetOfFcnsValue$Enumerator.<init>` normalizes `domain` and, if nonempty,
-        // initializes `range.elements()` and pulls its first element
+        // otherwise `SetOfFcnsValue$DomIVEnumerator` sizes an interval domain and
+        // `SetOfFcnsValue$Enumerator` normalizes any other domain, then if nonempty opens
+        // `range.elements()` and pulls its first element
         Lazy::FunSet(dom, range) => {
             if tlc_is_empty(v, budget)? {
                 return Ok(());
             }
-            let ds = dom.normalized_members(budget)?;
-            if !ds.is_empty() {
+            if funset_domain_len(dom, budget)? > 0 {
                 has_element_after_init(range, budget)?;
             }
             Ok(())
         }
         // `SetOfRcdsValue.elements()` returns `EMPTY_ENUMERATION` when `isEmpty()` holds;
         // otherwise `SetOfRcdsValue$Enumerator.<init>` opens each field in `UniqueString`
-        // intern order and pulls its first element
+        // intern order and pulls its first element, stopping at an empty field
         Lazy::RecSet(fs) => {
             if tlc_is_empty(v, budget)? {
                 return Ok(());
             }
-            let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
-            ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
-            for (_, s) in ordered {
-                if !has_element_after_init(s, budget)? {
-                    break;
+            if fs.len() == 1 {
+                has_element_after_init(&fs[0].1, budget)?;
+                return Ok(());
+            }
+            let (mut empty, mut fault, mut multi_fault) = (false, None::<Fault>, false);
+            for (_, s) in fs {
+                budget.tick()?;
+                match has_element_after_init(s, budget) {
+                    Ok(false) => empty = true,
+                    Ok(true) => {}
+                    Err(f) if TlcError::of(&f).is_none() => return Err(f),
+                    Err(f) => record_order_fault(&mut fault, &mut multi_fault, f),
                 }
             }
-            Ok(())
+            match fault {
+                None => Ok(()),
+                Some(f) if !empty && !multi_fault => Err(f),
+                Some(_) => Err(Fault::maybe_eval(format!(
+                    "enumeration of {v} depends on TLC's field intern order"
+                ))),
+            }
         }
         // `SetOfTuplesValue.elements()` returns `EMPTY_ENUMERATION` when `isEmpty()` holds;
         // otherwise `SetOfTuplesValue$Enumerator.<init>` opens each factor left to right and
@@ -5666,49 +5679,134 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
     }
 }
 
-/// Whether `((Enumerable)v).elements().nextElement()` produces a value without constructing
-/// intermediate tuples/records/functions or materializing lazy filters past their first hit
-fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
+/// Outcome of calling `((Enumerable)v).elements().nextElement()` `need` times
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeCount {
+    /// Exhausted after `count < need` non-null elements without faulting
+    Exact(usize),
+    /// All `need` calls returned non-null without faulting, including any read-ahead
+    AtLeast(usize),
+}
+
+fn record_order_fault(slot: &mut Option<Fault>, multi: &mut bool, f: Fault) {
+    if let Some(prev) = slot.as_ref() {
+        if TlcError::of(prev) != TlcError::of(&f) {
+            *multi = true;
+        }
+    } else {
+        *slot = Some(f);
+    }
+}
+
+/// Domain size as `SetOfFcnsValue.elements()` computes it: `IntervalValue.size()` for
+/// `DomIVEnumerator` and `domain.toSetEnum().normalize().size()` for `Enumerator`
+fn funset_domain_len(dom: &Value, budget: Budget<'_>) -> R<u64> {
+    if let Value::Lazy(dl) = dom
+        && matches!(&**dl, Lazy::Interval(..))
+    {
+        return tlc_size(dom, budget);
+    }
+    Ok(dom.normalized_members(budget)?.len() as u64)
+}
+
+/// Models calling `((Enumerable)v).elements().nextElement()` `need` times (`need >= 1`),
+/// including the odometer read-ahead inside `SetOfTuplesValue$Enumerator.nextElement()`,
+/// `SetOfRcdsValue$Enumerator.nextElement()`, and `SetOfFcnsValue$Enumerator.nextElement()`
+fn probe_n_elements(v: &Value, need: usize, budget: Budget<'_>) -> R<ProbeCount> {
+    budget.tick()?;
+    if need == 0 {
+        return Ok(ProbeCount::AtLeast(0));
+    }
     if !walkable(v) {
         return Err(Fault::eval(format!(
             "Attempted to enumerate the non-enumerable set {v}"
         )));
     }
+    let count = |len: usize| {
+        if len >= need {
+            ProbeCount::AtLeast(need)
+        } else {
+            ProbeCount::Exact(len)
+        }
+    };
     match v {
-        Value::Set(xs) => Ok(!xs.is_empty()),
+        Value::Set(xs) => Ok(count(xs.len())),
         Value::Lazy(l) => match &**l {
             Lazy::Any => Err(Fault::eval("cannot enumerate ANY")),
             Lazy::Perms(base) => {
-                base.members(budget)?;
-                Ok(true)
+                let k = base.members(budget)?.len();
+                let mut fact = 1usize;
+                for i in 2..=k {
+                    fact = fact.saturating_mul(i);
+                    if fact >= need {
+                        break;
+                    }
+                }
+                Ok(count(fact))
             }
-            Lazy::Interval(lo, hi) => Ok(*lo <= *hi),
-            Lazy::Held(xs, _) => Ok(!xs.is_empty()),
+            Lazy::Interval(lo, hi) => {
+                if *lo > *hi {
+                    return Ok(ProbeCount::Exact(0));
+                }
+                let span = i128::from(*hi) - i128::from(*lo) + 1;
+                if span >= need as i128 {
+                    Ok(ProbeCount::AtLeast(need))
+                } else {
+                    Ok(ProbeCount::Exact(span as usize))
+                }
+            }
+            Lazy::Held(xs, held) => {
+                if xs.len() >= need {
+                    Ok(ProbeCount::AtLeast(need))
+                } else if xs.is_empty() {
+                    Ok(ProbeCount::Exact(0))
+                } else if walks_sorted(held) {
+                    Ok(count(xs.len()))
+                } else {
+                    // uncached lazy sets such as `{1} \cup {1}` can repeat elements during walk
+                    probe_n_elements(held, need, budget)
+                }
+            }
             Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => {
-                Ok(!v.members_for_enum(budget)?.is_empty())
+                Ok(count(v.members_for_enum(budget)?.len()))
             }
-            Lazy::Unreduced(xs, ..) => Ok(!xs.is_empty()),
+            Lazy::Unreduced(_, _, Origin::Filter(_, listed)) if listed.known() => {
+                Ok(count(v.members(budget)?.len()))
+            }
+            Lazy::Unreduced(xs, ..) => Ok(count(xs.len())),
             Lazy::FailedFilter(base, passed, err) => {
                 check_enumerator_init(base, budget)?;
                 if passed.is_empty() {
                     return Err(err.to_fault());
                 }
-                if walks_sorted(base) {
-                    Ok(true)
+                if !walks_sorted(base) {
+                    return Err(Fault::maybe_eval(format!(
+                        "enumeration of {v} depends on the order TLC walks its members in"
+                    )));
+                }
+                if passed.len() >= need {
+                    Ok(ProbeCount::AtLeast(need))
                 } else {
-                    Err(Fault::maybe_eval(format!(
-                        "first member of {v} depends on the order TLC walks its members in"
-                    )))
+                    Err(err.to_fault())
                 }
             }
             Lazy::Filter(id) => {
                 let base = budget.lazy_eval()?.filter_base(*id)?;
                 check_enumerator_init(&base, budget)?;
-                Ok(!budget.lazy_eval()?.filter_is_empty(*id)?)
+                if budget.lazy_eval()?.filter_is_empty(*id)? {
+                    return Ok(ProbeCount::Exact(0));
+                }
+                if need == 1 {
+                    Ok(ProbeCount::AtLeast(1))
+                } else {
+                    Err(Fault::maybe_eval(format!(
+                        "advancing lazy filter {v} past its first element"
+                    )))
+                }
             }
             Lazy::Cup(a, b, listed) => {
                 if listed.known() {
-                    return Ok(!v.members(budget)?.is_empty());
+                    return Ok(count(v.members(budget)?.len()));
                 }
                 if !walkable(a) || !walkable(b) {
                     return Err(Fault::eval(format!(
@@ -5717,28 +5815,117 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
                 }
                 check_enumerator_init(a, budget)?;
                 check_enumerator_init(b, budget)?;
-                if has_element_after_init(a, budget)? {
-                    return Ok(true);
+                match probe_n_elements(a, need, budget)? {
+                    ProbeCount::AtLeast(_) => Ok(ProbeCount::AtLeast(need)),
+                    ProbeCount::Exact(na) => match probe_n_elements(b, need - na, budget)? {
+                        ProbeCount::AtLeast(_) => Ok(ProbeCount::AtLeast(need)),
+                        ProbeCount::Exact(nb) => Ok(ProbeCount::Exact(na + nb)),
+                    },
                 }
-                has_element_after_init(b, budget)
             }
             Lazy::Subset(s) => {
-                s.normalized_members(budget)?;
-                Ok(true)
+                let k = s.normalized_members(budget)?.len();
+                if k >= usize::BITS as usize {
+                    Ok(ProbeCount::AtLeast(need))
+                } else {
+                    Ok(count(1usize << k))
+                }
             }
             Lazy::Union(inner) => {
                 check_enumerator_init(inner, budget)?;
-                union_walk(inner, "checking whether UNION S is empty", budget, &|m| {
-                    check_enumerator_init(m, budget).map_err(Fault::demote_module)?;
-                    has_element_after_init(m, budget).map_err(Fault::demote_module)
-                })
-            }
-            Lazy::FunSet(..) | Lazy::RecSet(..) | Lazy::Product(..) => {
-                if tlc_is_empty(v, budget)? {
-                    return Ok(false);
+                if need == 1 {
+                    let any =
+                        union_walk(inner, "checking whether UNION S is empty", budget, &|m| {
+                            check_enumerator_init(m, budget).map_err(Fault::demote_module)?;
+                            has_element_after_init(m, budget).map_err(Fault::demote_module)
+                        })?;
+                    return Ok(if any {
+                        ProbeCount::AtLeast(1)
+                    } else {
+                        ProbeCount::Exact(0)
+                    });
                 }
-                check_enumerator_init(v, budget)?;
-                Ok(true)
+                probe_union_elements(v, inner, need, budget)
+            }
+            Lazy::FunSet(dom, range) => {
+                if tlc_is_empty(v, budget)? {
+                    return Ok(ProbeCount::Exact(0));
+                }
+                let dom_len = funset_domain_len(dom, budget)?;
+                if dom_len == 0 {
+                    return Ok(count(1));
+                }
+                if probe_n_elements(range, 1, budget)? == ProbeCount::Exact(0) {
+                    return Ok(ProbeCount::Exact(0));
+                }
+                // `SetOfFcnsValue$Enumerator.nextElement()` advances slot `dom_len - 1` before
+                // returning each function, pulling up to `need + 1` elements from `range`
+                match probe_n_elements(range, need.saturating_add(1), budget)? {
+                    ProbeCount::AtLeast(_) => Ok(ProbeCount::AtLeast(need)),
+                    ProbeCount::Exact(c) => {
+                        let total = if c <= 1 {
+                            c as u128
+                        } else {
+                            (c as u128).saturating_pow(dom_len.min(u64::from(u32::MAX)) as u32)
+                        };
+                        if total >= need as u128 {
+                            Ok(ProbeCount::AtLeast(need))
+                        } else {
+                            Ok(ProbeCount::Exact(total as usize))
+                        }
+                    }
+                }
+            }
+            Lazy::RecSet(fs) => {
+                if tlc_is_empty(v, budget)? {
+                    return Ok(ProbeCount::Exact(0));
+                }
+                if fs.is_empty() {
+                    return Ok(count(1));
+                }
+                if fs.len() == 1 {
+                    if probe_n_elements(&fs[0].1, 1, budget)? == ProbeCount::Exact(0) {
+                        return Ok(ProbeCount::Exact(0));
+                    }
+                    return match probe_n_elements(&fs[0].1, need.saturating_add(1), budget)? {
+                        ProbeCount::AtLeast(_) => Ok(ProbeCount::AtLeast(need)),
+                        ProbeCount::Exact(c) => Ok(count(c)),
+                    };
+                }
+                let (mut empty, mut fault, mut multi_fault) = (false, None::<Fault>, false);
+                for (_, s) in fs {
+                    budget.tick()?;
+                    match probe_n_elements(s, 1, budget) {
+                        Ok(ProbeCount::Exact(0)) => empty = true,
+                        Ok(_) => {}
+                        Err(f) if TlcError::of(&f).is_none() => return Err(f),
+                        Err(f) => record_order_fault(&mut fault, &mut multi_fault, f),
+                    }
+                }
+                if let Some(f) = fault {
+                    if !empty && !multi_fault {
+                        return Err(f);
+                    }
+                    return Err(Fault::maybe_eval(format!(
+                        "enumeration of {v} depends on TLC's field intern order"
+                    )));
+                }
+                if empty {
+                    return Ok(ProbeCount::Exact(0));
+                }
+                probe_recset_readahead(v, fs, need, budget)
+            }
+            Lazy::Product(ss) => {
+                if tlc_is_empty(v, budget)? {
+                    return Ok(ProbeCount::Exact(0));
+                }
+                for s in ss {
+                    budget.tick()?;
+                    if probe_n_elements(s, 1, budget)? == ProbeCount::Exact(0) {
+                        return Ok(ProbeCount::Exact(0));
+                    }
+                }
+                probe_product_readahead(ss, need, budget)
             }
             Lazy::Cap(a, b) => {
                 let (walk, other) = if walkable(a) {
@@ -5751,7 +5938,7 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
                     )));
                 };
                 check_enumerator_init(walk, budget)?;
-                union_walk(walk, "enumeration", budget, &|x| {
+                probe_filtered_walk(v, walk, need, budget, &|x| {
                     member(x, other, budget).map_err(Fault::demote_module)
                 })
             }
@@ -5762,7 +5949,7 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
                     )));
                 }
                 check_enumerator_init(a, budget)?;
-                union_walk(a, "enumeration", budget, &|x| {
+                probe_filtered_walk(v, a, need, budget, &|x| {
                     Ok(!member(x, b, budget).map_err(Fault::demote_module)?)
                 })
             }
@@ -5772,6 +5959,272 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
         },
         _ => unreachable!("filtered by !walkable(v)"),
     }
+}
+
+/// Models the right-to-left odometer read-ahead of `SetOfTuplesValue$Enumerator.nextElement()`
+/// across `need` calls after `<init>` confirmed every factor is non-empty
+fn probe_product_readahead(ss: &[Value], need: usize, budget: Budget<'_>) -> R<ProbeCount> {
+    let mut steps = need;
+    let mut suffix_prod: usize = 1;
+    for s in ss.iter().rev() {
+        budget.tick()?;
+        match probe_n_elements(s, steps.saturating_add(1), budget)? {
+            ProbeCount::AtLeast(_) => return Ok(ProbeCount::AtLeast(need)),
+            ProbeCount::Exact(0) => return Ok(ProbeCount::Exact(0)),
+            ProbeCount::Exact(c) => {
+                suffix_prod = suffix_prod.saturating_mul(c);
+                steps /= c;
+                if steps == 0 {
+                    return Ok(ProbeCount::AtLeast(need));
+                }
+            }
+        }
+    }
+    Ok(if suffix_prod >= need {
+        ProbeCount::AtLeast(need)
+    } else {
+        ProbeCount::Exact(suffix_prod)
+    })
+}
+
+/// Models the odometer read-ahead of `SetOfRcdsValue$Enumerator.nextElement()` across `need`
+/// calls for `fs.len() > 1` without guessing TLC's `UniqueString` field intern order: if any
+/// field faults while another field has 2+ elements (which could absorb the step if interned
+/// last), refuses with `Fault::maybe_eval`
+fn probe_recset_readahead(
+    v: &Value,
+    fs: &[(Atom, Value)],
+    need: usize,
+    budget: Budget<'_>,
+) -> R<ProbeCount> {
+    if fs.len() == 1 {
+        return match probe_n_elements(&fs[0].1, need.saturating_add(1), budget)? {
+            ProbeCount::AtLeast(_) => Ok(ProbeCount::AtLeast(need)),
+            ProbeCount::Exact(c) => Ok(if c >= need {
+                ProbeCount::AtLeast(need)
+            } else {
+                ProbeCount::Exact(c)
+            }),
+        };
+    }
+    let mut has_multi_elem = false;
+    let mut total_at_least = false;
+    let mut total: usize = 1;
+    let mut fault = None::<Fault>;
+    let mut multi_fault = false;
+    for (_, s) in fs {
+        budget.tick()?;
+        match probe_n_elements(s, need.saturating_add(1), budget) {
+            Ok(ProbeCount::AtLeast(_)) => {
+                has_multi_elem = true;
+                total_at_least = true;
+            }
+            Ok(ProbeCount::Exact(c)) => {
+                if c > 1 {
+                    has_multi_elem = true;
+                }
+                total = total.saturating_mul(c);
+            }
+            Err(f) if TlcError::of(&f).is_none() => return Err(f),
+            Err(f) => record_order_fault(&mut fault, &mut multi_fault, f),
+        }
+    }
+    if let Some(f) = fault {
+        if !has_multi_elem && !multi_fault {
+            return Err(f);
+        }
+        return Err(Fault::maybe_eval(format!(
+            "enumeration of {v} depends on TLC's field intern order"
+        )));
+    }
+    if total_at_least || total >= need {
+        Ok(ProbeCount::AtLeast(need))
+    } else {
+        Ok(ProbeCount::Exact(total))
+    }
+}
+
+/// Pulls up to `need` elements from `UNION inner` (`need > 1`) in TLC's walk order, refusing
+/// with `Fault::maybe_eval` when `inner`'s walk order is not known
+fn probe_union_elements(
+    outer: &Value,
+    inner: &Value,
+    need: usize,
+    budget: Budget<'_>,
+) -> R<ProbeCount> {
+    if let Value::Lazy(l) = inner {
+        match &**l {
+            Lazy::Cup(a, b, listed) if !listed.known() => {
+                check_enumerator_init(a, budget)?;
+                check_enumerator_init(b, budget)?;
+                return match probe_union_elements(outer, a, need, budget)? {
+                    ProbeCount::AtLeast(_) => Ok(ProbeCount::AtLeast(need)),
+                    ProbeCount::Exact(na) => {
+                        match probe_union_elements(outer, b, need - na, budget)? {
+                            ProbeCount::AtLeast(_) => Ok(ProbeCount::AtLeast(need)),
+                            ProbeCount::Exact(nb) => Ok(ProbeCount::Exact(na + nb)),
+                        }
+                    }
+                };
+            }
+            Lazy::Held(_, held @ Value::Lazy(h))
+                if matches!(&**h, Lazy::Cup(..) | Lazy::Union(_)) && !walks_sorted(held) =>
+            {
+                return probe_union_elements(outer, held, need, budget);
+            }
+            Lazy::FailedFilter(base, passed, err) => {
+                check_enumerator_init(base, budget)?;
+                if passed.is_empty() {
+                    return Err(err.to_fault());
+                }
+                if !walks_sorted(base) {
+                    return Err(Fault::maybe_eval(format!(
+                        "advancing {outer} depends on the order TLC walks {inner}"
+                    )));
+                }
+                let mut found = 0usize;
+                for m in passed.iter() {
+                    budget.tick()?;
+                    check_enumerator_init(m, budget).map_err(Fault::demote_module)?;
+                    match probe_n_elements(m, need - found, budget).map_err(Fault::demote_module)? {
+                        ProbeCount::AtLeast(_) => return Ok(ProbeCount::AtLeast(need)),
+                        ProbeCount::Exact(k) => found += k,
+                    }
+                }
+                return Err(err.to_fault());
+            }
+            _ => {}
+        }
+    }
+    if !walks_sorted(inner) {
+        return Err(Fault::maybe_eval(format!(
+            "advancing {outer} depends on the order TLC walks {inner}"
+        )));
+    }
+    let ms = union_outer_members(inner, budget)?;
+    let mut found = 0usize;
+    for m in ms.iter() {
+        budget.tick()?;
+        check_enumerator_init(m, budget).map_err(Fault::demote_module)?;
+        match probe_n_elements(m, need - found, budget).map_err(Fault::demote_module)? {
+            ProbeCount::AtLeast(_) => return Ok(ProbeCount::AtLeast(need)),
+            ProbeCount::Exact(k) => found += k,
+        }
+    }
+    Ok(ProbeCount::Exact(found))
+}
+
+/// Pulls up to `need` elements from `walk` satisfying `keep` (used by `SetCapValue` and
+/// `SetDiffValue` enumerators), avoiding full materialization of lazy products/filters
+fn probe_filtered_walk(
+    outer: &Value,
+    walk: &Value,
+    need: usize,
+    budget: Budget<'_>,
+    keep: &dyn Fn(&Value) -> R<bool>,
+) -> R<ProbeCount> {
+    if need == 1 {
+        if let Value::Lazy(l) = walk
+            && matches!(&**l, Lazy::Product(_) | Lazy::RecSet(_) | Lazy::FunSet(..))
+            && contains_failed_filter(walk)
+        {
+            let Some(first) = first_element_of(walk, budget)? else {
+                return Ok(ProbeCount::Exact(0));
+            };
+            return if keep(&first)? {
+                Ok(ProbeCount::AtLeast(1))
+            } else {
+                Err(Fault::maybe_eval(format!(
+                    "enumeration of {outer} advances {walk} past its first element"
+                )))
+            };
+        }
+        let any = union_walk(walk, "enumeration", budget, keep)?;
+        return Ok(if any {
+            ProbeCount::AtLeast(1)
+        } else {
+            ProbeCount::Exact(0)
+        });
+    }
+    if let Value::Lazy(l) = walk {
+        match &**l {
+            Lazy::Cup(a, b, listed) if !listed.known() => {
+                check_enumerator_init(a, budget)?;
+                check_enumerator_init(b, budget)?;
+                return match probe_filtered_walk(outer, a, need, budget, keep)? {
+                    ProbeCount::AtLeast(_) => Ok(ProbeCount::AtLeast(need)),
+                    ProbeCount::Exact(na) => {
+                        match probe_filtered_walk(outer, b, need - na, budget, keep)? {
+                            ProbeCount::AtLeast(_) => Ok(ProbeCount::AtLeast(need)),
+                            ProbeCount::Exact(nb) => Ok(ProbeCount::Exact(na + nb)),
+                        }
+                    }
+                };
+            }
+            Lazy::FailedFilter(base, passed, err) => {
+                check_enumerator_init(base, budget)?;
+                if passed.is_empty() {
+                    return Err(err.to_fault());
+                }
+                if !walks_sorted(base) {
+                    return Err(Fault::maybe_eval(format!(
+                        "advancing {outer} depends on the order TLC walks {walk}"
+                    )));
+                }
+                let mut found = 0usize;
+                for x in passed.iter() {
+                    budget.tick()?;
+                    if keep(x)? {
+                        found += 1;
+                        if found == need {
+                            return Ok(ProbeCount::AtLeast(need));
+                        }
+                    }
+                }
+                return Err(err.to_fault());
+            }
+            _ => {}
+        }
+    }
+    if contains_failed_filter(walk) || walk.has_opaque_lazy() {
+        return Err(Fault::maybe_eval(format!(
+            "advancing {outer} over lazy set {walk}"
+        )));
+    }
+    let sorted = walks_sorted(walk);
+    let ms = union_outer_members(walk, budget)?;
+    let mut found = 0usize;
+    let mut fault = None::<Fault>;
+    for x in ms.iter() {
+        budget.tick()?;
+        match keep(x) {
+            Ok(true) => {
+                found += 1;
+                if sorted && found == need {
+                    return Ok(ProbeCount::AtLeast(need));
+                }
+            }
+            Ok(false) => {}
+            Err(f) if sorted || TlcError::of(&f).is_none() => return Err(f),
+            Err(f) => {
+                fault.get_or_insert(f);
+            }
+        }
+    }
+    match fault {
+        None if found >= need => Ok(ProbeCount::AtLeast(need)),
+        None => Ok(ProbeCount::Exact(found)),
+        Some(f) if found < need => Err(f),
+        Some(_) => Err(Fault::maybe_eval(format!(
+            "advancing {outer} depends on the order TLC walks {walk}"
+        ))),
+    }
+}
+
+/// Whether `((Enumerable)v).elements().nextElement()` produces a value without constructing
+/// intermediate tuples/records/functions or materializing lazy filters past their first hit
+fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
+    Ok(probe_n_elements(v, 1, budget)? != ProbeCount::Exact(0))
 }
 
 /// First member returned by TLC's `((Enumerable)v).elements().nextElement()`, or `None` when
@@ -5862,6 +6315,9 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 let Some(r0) = first_element_of(range, budget)? else {
                     return Ok(None);
                 };
+                // `SetOfFcnsValue$Enumerator.nextElement()` reads ahead in `range` before
+                // returning the first function
+                probe_n_elements(range, 2, budget)?;
                 let kv = ds.iter().map(|d| (d.clone(), r0.clone())).collect();
                 Value::fun(kv, Dom::Listed, budget).map(Some)
             }
@@ -5869,15 +6325,32 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 if tlc_is_empty(v, budget)? {
                     return Ok(None);
                 }
-                let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
-                ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
-                let mut pairs = Vec::with_capacity(ordered.len());
-                for (k, s) in ordered {
-                    let Some(val) = first_element_of(s, budget)? else {
-                        return Ok(None);
-                    };
-                    pairs.push((k.clone(), val));
+                let mut pairs = Vec::with_capacity(fs.len());
+                let (mut empty, mut fault, mut multi_fault) = (false, None::<Fault>, false);
+                for (k, s) in fs {
+                    budget.tick()?;
+                    match first_element_of(s, budget) {
+                        Ok(None) => empty = true,
+                        Ok(Some(val)) => pairs.push((k.clone(), val)),
+                        Err(f) if fs.len() == 1 || TlcError::of(&f).is_none() => {
+                            return Err(f);
+                        }
+                        Err(f) => record_order_fault(&mut fault, &mut multi_fault, f),
+                    }
                 }
+                if let Some(f) = fault {
+                    if !empty && !multi_fault {
+                        return Err(f);
+                    }
+                    return Err(Fault::maybe_eval(format!(
+                        "enumeration of {v} depends on TLC's field intern order"
+                    )));
+                }
+                if empty {
+                    return Ok(None);
+                }
+                // `SetOfRcdsValue$Enumerator.nextElement()` reads ahead before returning
+                probe_recset_readahead(v, fs, 1, budget)?;
                 Value::rec(pairs, budget).map(Some)
             }
             Lazy::Product(ss) => {
@@ -5891,6 +6364,9 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                     };
                     elems.push(val);
                 }
+                // `SetOfTuplesValue$Enumerator.nextElement()` reads ahead right-to-left before
+                // returning the first tuple
+                probe_product_readahead(ss, 1, budget)?;
                 Ok(Some(Value::tuple(budget.items(elems)?)))
             }
             Lazy::Cap(a, b) => {
@@ -7334,5 +7810,115 @@ mod tests {
             Value::enumeration(vec![sub_mixed], B).unwrap(),
         )));
         assert!(is_eval_fault(tlc_is_empty(&union_bad, B)));
+    }
+
+    #[test]
+    fn tlc_is_empty_models_product_recset_and_funset_enumerator_readahead() {
+        let interner = Interner::default();
+        let a = interner.atom("a");
+        let b = interner.atom("b");
+        let zero = Value::set(vec![Value::Int(0)], B, false).unwrap();
+        let one = Value::set(vec![Value::Int(1)], B, false).unwrap();
+        let zero_one = Value::set(vec![Value::Int(0), Value::Int(1)], B, false).unwrap();
+        let sub_one = Value::Lazy(LazySet::new(Lazy::Subset(one.clone())));
+        let div_zero = TlcError::Eval("The second argument of \\div is 0.".into());
+
+        // `f1` yields 1 element then faults; `f2` yields 2 elements then faults
+        let f1 = Value::Lazy(LazySet::new(Lazy::FailedFilter(
+            Value::Lazy(LazySet::new(Lazy::Subset(zero.clone()))),
+            Items::small(vec![Value::empty_set()]),
+            div_zero.clone(),
+        )));
+        let f2 = Value::Lazy(LazySet::new(Lazy::FailedFilter(
+            Value::Lazy(LazySet::new(Lazy::Subset(zero_one.clone()))),
+            Items::small(vec![Value::empty_set(), zero.clone()]),
+            div_zero,
+        )));
+
+        let cup_with_sub1 = |lhs: Value| Value::Lazy(LazySet::new(Lazy::cup(lhs, sub_one.clone())));
+        let is_eval_fault = |r: R<bool>| matches!(r, Err(Fault::Eval(_) | Fault::Sourced(_)));
+
+        // `{0} \X f1` and carry `f1 \X {0}` fault during read-ahead; `f1 \X {0, 1}` stops
+        let prod_right_f1 =
+            Value::Lazy(LazySet::new(Lazy::Product(vec![zero.clone(), f1.clone()])));
+        assert!(is_eval_fault(tlc_is_empty(
+            &cup_with_sub1(prod_right_f1.clone()),
+            B
+        )));
+
+        let prod_left_f1 = Value::Lazy(LazySet::new(Lazy::Product(vec![f1.clone(), zero.clone()])));
+        assert!(is_eval_fault(tlc_is_empty(&cup_with_sub1(prod_left_f1), B)));
+
+        let prod_left_f1_two_right = Value::Lazy(LazySet::new(Lazy::Product(vec![
+            f1.clone(),
+            zero_one.clone(),
+        ])));
+        assert!(!tlc_is_empty(&cup_with_sub1(prod_left_f1_two_right), B).unwrap());
+
+        // `f2` survives single-level read-ahead, but nested `{0} \X ({1} \X f2)` pulls a 3rd
+        let prod_right_f2 = Value::Lazy(LazySet::new(Lazy::Product(vec![one.clone(), f2.clone()])));
+        assert!(!tlc_is_empty(&cup_with_sub1(prod_right_f2.clone()), B).unwrap());
+
+        let nested_prod_f2 = Value::Lazy(LazySet::new(Lazy::Product(vec![
+            zero.clone(),
+            prod_right_f2.clone(),
+        ])));
+        assert!(is_eval_fault(tlc_is_empty(
+            &cup_with_sub1(nested_prod_f2),
+            B
+        )));
+
+        // `({0} \X f1) \X {1}` on the right of `\cup` still faults during `<init>`
+        let rhs_prod_f1 = Value::Lazy(LazySet::new(Lazy::Product(vec![
+            prod_right_f1,
+            one.clone(),
+        ])));
+        let cup_rhs_prod_f1 = Value::Lazy(LazySet::new(Lazy::cup(sub_one.clone(), rhs_prod_f1)));
+        assert!(is_eval_fault(tlc_is_empty(&cup_rhs_prod_f1, B)));
+
+        // `[a : f1]` and `[a : f1, b : {0}]` fault in every intern order; `[a : f1, b : {0, 1}]`
+        // depends on field intern order and refuses with `Fault::MaybeEval`
+        let rec_single_f1 = Value::Lazy(LazySet::new(Lazy::RecSet(vec![(a.clone(), f1.clone())])));
+        assert!(is_eval_fault(tlc_is_empty(
+            &cup_with_sub1(rec_single_f1),
+            B
+        )));
+
+        let rec_carry_f1 = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
+            (a.clone(), f1.clone()),
+            (b.clone(), zero.clone()),
+        ])));
+        assert!(is_eval_fault(tlc_is_empty(&cup_with_sub1(rec_carry_f1), B)));
+
+        let rec_order_dep = Value::Lazy(LazySet::new(Lazy::RecSet(vec![
+            (a.clone(), f1.clone()),
+            (b.clone(), zero_one.clone()),
+        ])));
+        assert!(matches!(
+            tlc_is_empty(&cup_with_sub1(rec_order_dep), B),
+            Err(Fault::MaybeEval(_))
+        ));
+
+        let rec_single_f2 = Value::Lazy(LazySet::new(Lazy::RecSet(vec![(a, f2.clone())])));
+        assert!(!tlc_is_empty(&cup_with_sub1(rec_single_f2), B).unwrap());
+
+        // `[{0} -> f1]` and `[{0, 1} -> f1]` fault on read-ahead; `[{} -> f1]` does not touch `f1`
+        let fun_one_f1 = Value::Lazy(LazySet::new(Lazy::FunSet(zero.clone(), f1.clone())));
+        assert!(is_eval_fault(tlc_is_empty(&cup_with_sub1(fun_one_f1), B)));
+
+        let fun_two_f1 = Value::Lazy(LazySet::new(Lazy::FunSet(zero_one.clone(), f1.clone())));
+        assert!(is_eval_fault(tlc_is_empty(&cup_with_sub1(fun_two_f1), B)));
+
+        let fun_empty_f1 = Value::Lazy(LazySet::new(Lazy::FunSet(Value::empty_set(), f1)));
+        assert!(!tlc_is_empty(&cup_with_sub1(fun_empty_f1), B).unwrap());
+
+        let fun_one_f2 = Value::Lazy(LazySet::new(Lazy::FunSet(zero.clone(), f2)));
+        assert!(!tlc_is_empty(&cup_with_sub1(fun_one_f2), B).unwrap());
+
+        let nested_fun_f2 = Value::Lazy(LazySet::new(Lazy::FunSet(zero, prod_right_f2)));
+        assert!(is_eval_fault(tlc_is_empty(
+            &cup_with_sub1(nested_fun_f2),
+            B
+        )));
     }
 }

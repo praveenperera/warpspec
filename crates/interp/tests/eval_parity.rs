@@ -88,6 +88,18 @@ impl Model {
     }
 
     #[track_caller]
+    fn refuses_maybe_eval(self) {
+        let name = self.dir.display().to_string();
+        let stop = self
+            .run()
+            .expect_err(&format!("{name}: expected Stop::MaybeEval"));
+        assert!(
+            matches!(stop, Stop::MaybeEval(_)),
+            "{name}: expected Stop::MaybeEval, got {stop:?}"
+        );
+    }
+
+    #[track_caller]
     fn refuses(self) {
         let name = self.dir.display().to_string();
         let stop = self
@@ -508,5 +520,125 @@ fn sortseq_and_integer_comparison_exception_classes_match_tlc() {
             "",
         )
         .ends(end, generated, distinct);
+    }
+}
+
+/// `SetOfTuplesValue$Enumerator`, `SetOfRcdsValue$Enumerator`, and `SetOfFcnsValue$Enumerator`
+/// read ahead inside `nextElement()` before returning their first element, including odometer
+/// carries across single-element factors and nested enumerators; field-order-dependent multi-field
+/// record-set read-ahead refuses cleanly
+#[test]
+fn product_recset_and_funset_enumerator_readahead_matches_tlc() {
+    let model = |name: &str, expr: &str| {
+        Model::new(
+            name,
+            "Integers",
+            &format!(
+                "VARIABLE x\n\
+                 Init == x = 0\n\
+                 F == {{s \\in SUBSET {{x}} : IF s = {{}} THEN TRUE ELSE 1 \\div 0 = 0}}\n\
+                 F2 == {{s \\in SUBSET {{0, 1}} : IF s = {{}} \\/ s = {{0}} THEN TRUE ELSE 1 \\div 0 = 0}}\n\
+                 Next == x' \\in ({expr})"
+            ),
+            "",
+        )
+    };
+
+    // read-ahead hits `F`'s second element (or `F2`'s third element when nested) -> exit 75
+    for (name, expr) in [
+        ("prod_right_f", r#"(({0} \X F) \cup (SUBSET {1})) \X {}"#),
+        ("prod_left_f", r#"((F \X {0}) \cup (SUBSET {1})) \X {}"#),
+        (
+            "prod_middle_f",
+            r#"(({0} \X F \X {0}) \cup (SUBSET {1})) \X {}"#,
+        ),
+        ("rec_single_f", r#"(([a : F]) \cup (SUBSET {1})) \X {}"#),
+        (
+            "rec_two_left_f",
+            r#"(([a : F, b : {0}]) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "rec_two_right_f",
+            r#"(([a : {0}, b : F]) \cup (SUBSET {1})) \X {}"#,
+        ),
+        ("fun_single_f", r#"(([{0} -> F]) \cup (SUBSET {1})) \X {}"#),
+        ("fun_two_f", r#"(([{0, 1} -> F]) \cup (SUBSET {1})) \X {}"#),
+        (
+            "nested_prod_f2",
+            r#"(({0} \X ({1} \X F2)) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "nested_fun_f2",
+            r#"(([{0} -> ({1} \X F2)]) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "cup_rhs_prod_f",
+            r#"((SUBSET {1}) \cup (({0} \X F) \X {1})) \X {}"#,
+        ),
+        (
+            "prod_cup_sub_f",
+            r#"(({0} \X (F \cup (SUBSET {1}))) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "prod_cap_f",
+            r#"(({0} \X (F \cap SUBSET {0})) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "prod_diff_f",
+            r#"(({0} \X (F \ {{1}})) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "prod_union_f",
+            r#"(({0} \X (UNION {F})) \cup (SUBSET {1})) \X {}"#,
+        ),
+    ] {
+        model(name, expr).ends(End::Eval, 1, 1);
+    }
+
+    // read-ahead stops on a multi-element factor, empty function domain, or `F2`'s 2nd element
+    for (name, expr) in [
+        (
+            "prod_left_f_two_right",
+            r#"((F \X {0, 1}) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "prod_middle_f_two_right",
+            r#"(({0} \X F \X {0, 1}) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "fun_empty_dom_f",
+            r#"(([{} -> F]) \cup (SUBSET {1})) \X {}"#,
+        ),
+        ("prod_right_f2", r#"(({0} \X F2) \cup (SUBSET {1})) \X {}"#),
+        ("prod_left_f2", r#"((F2 \X {0}) \cup (SUBSET {1})) \X {}"#),
+        ("rec_single_f2", r#"(([a : F2]) \cup (SUBSET {1})) \X {}"#),
+        (
+            "fun_single_f2",
+            r#"(([{0} -> F2]) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "fun_two_f2",
+            r#"(([{0, 1} -> F2]) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "prod_cup_enum_f",
+            r#"(({0} \X (F \cup {1})) \cup (SUBSET {1})) \X {}"#,
+        ),
+    ] {
+        model(name, expr).ends(End::Pass, 1, 1);
+    }
+
+    // `[a : F, b : {0, 1}]` depends on which field TLC interned last, so refuse cleanly
+    for (name, expr) in [
+        (
+            "rec_order_left_f",
+            r#"(([a : F, b : {0, 1}]) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "rec_order_right_f",
+            r#"(([a : {0, 1}, b : F]) \cup (SUBSET {1})) \X {}"#,
+        ),
+    ] {
+        model(name, expr).refuses_maybe_eval();
     }
 }

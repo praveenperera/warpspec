@@ -188,3 +188,92 @@ fn sortseq_comparator_exit_codes_match_tlc_across_backends() {
         }
     }
 }
+
+/// `SetOfTuplesValue$Enumerator`, `SetOfRcdsValue$Enumerator`, and `SetOfFcnsValue$Enumerator`
+/// read ahead inside `nextElement()` before returning their first element, so lazy-filter
+/// faults on element 2 (or element 3 when nested) raise TLC's exit 75 instead of passing, and
+/// field-order-dependent multi-field record sets refuse cleanly
+#[test]
+fn product_recset_and_funset_readahead_matches_tlc_across_backends() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    let run = |name: &str, expr: &str, want_code: i32| {
+        let tla = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Integers\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             F == {{s \\in SUBSET {{x}} : IF s = {{}} THEN TRUE ELSE 1 \\div 0 = 0}}\n\
+             F2 == {{s \\in SUBSET {{0, 1}} : IF s = {{}} \\/ s = {{0}} THEN TRUE ELSE 1 \\div 0 = 0}}\n\
+             Next == x' \\in ({expr})\n\
+             ====\n"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ALL_BACKENDS {
+            for mode in modes(dir.path(), name) {
+                if matches!(backend, "interp" | AUTO_COLD) && !mode.is_empty() {
+                    continue;
+                }
+                let (code, v) = check(&tla, &cfg, backend, &mode);
+                let at = format!("{name} {backend} {mode:?}: {v}");
+                if want_code == 1 || (matches!(backend, "jit" | "rustc") && code == Some(1)) {
+                    assert_clean_refusal(code, &v, &at);
+                    continue;
+                }
+                assert_eq!(code, Some(want_code), "{at}");
+                if want_code == 0 {
+                    assert_eq!(v["result"], "ok", "{at}");
+                    let (d, g, _) = counts(&v);
+                    assert_eq!((d, g), (1, 1), "{at}");
+                } else {
+                    assert_eq!(v["result"], "error", "{at}");
+                    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}");
+                }
+            }
+        }
+    };
+
+    for (name, expr) in [
+        ("ProdRightF", r#"(({0} \X F) \cup (SUBSET {1})) \X {}"#),
+        ("ProdLeftF", r#"((F \X {0}) \cup (SUBSET {1})) \X {}"#),
+        ("RecSingleF", r#"(([a : F]) \cup (SUBSET {1})) \X {}"#),
+        (
+            "RecTwoCarryF",
+            r#"(([a : F, b : {0}]) \cup (SUBSET {1})) \X {}"#,
+        ),
+        ("FunSingleF", r#"(([{0} -> F]) \cup (SUBSET {1})) \X {}"#),
+        ("FunTwoF", r#"(([{0, 1} -> F]) \cup (SUBSET {1})) \X {}"#),
+        (
+            "NestedProdF2",
+            r#"(({0} \X ({1} \X F2)) \cup (SUBSET {1})) \X {}"#,
+        ),
+        (
+            "NestedFunF2",
+            r#"(([{0} -> ({1} \X F2)]) \cup (SUBSET {1})) \X {}"#,
+        ),
+    ] {
+        run(name, expr, 75);
+    }
+
+    for (name, expr) in [
+        (
+            "ProdLeftFTwoRight",
+            r#"((F \X {0, 1}) \cup (SUBSET {1})) \X {}"#,
+        ),
+        ("FunEmptyDomF", r#"(([{} -> F]) \cup (SUBSET {1})) \X {}"#),
+        ("ProdRightF2", r#"(({0} \X F2) \cup (SUBSET {1})) \X {}"#),
+    ] {
+        run(name, expr, 0);
+    }
+
+    run(
+        "RecOrderDepF",
+        r#"(([a : F, b : {0, 1}]) \cup (SUBSET {1})) \X {}"#,
+        1,
+    );
+}
