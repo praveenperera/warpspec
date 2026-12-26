@@ -505,28 +505,22 @@ impl<'a> Resolved<'a> {
                         "an initial predicate that is not a state predicate".into(),
                     )));
             }
-            let cfg_has_init = cfg.specification.is_some() || cfg.init.is_some();
-            // with no variables, TLC finds no state only where startup left no initial predicate.
-            // it evaluates any other over the one empty state, which may fail or deadlock
-            init = if loader.var_names.is_empty() && cfg_has_init && raw_init.is_none() {
-                if cfg.invariants.is_empty() && cfg.properties.is_empty() {
-                    Some(Expr::bool(false))
-                } else {
-                    // startup requires the predicate for the checks it does not drop as TRUE
-                    if !(cfg.postconditions.is_empty() && cfg.possible.is_empty()) {
-                        fields
-                            .behavior
-                            .push(StartupStep::Fail(StartupError::Unsupported(
-                            "a POSTCONDITION or _POSSIBLE beside an INVARIANT or PROPERTY of a \
-                                 SPECIFICATION with no initial predicate and no variables"
-                                .into(),
-                        )));
-                    }
-                    None
-                }
-            } else {
-                raw_init
-            };
+            // keep a missing Init distinct until startup knows which checks still require it
+            init = raw_init;
+            if loader.var_names.is_empty()
+                && cfg.specification.is_some()
+                && init.is_none()
+                && !(cfg.invariants.is_empty() && cfg.properties.is_empty())
+                && !(cfg.postconditions.is_empty() && cfg.possible.is_empty())
+            {
+                fields
+                    .behavior
+                    .push(StartupStep::Fail(StartupError::Unsupported(
+                        "a POSTCONDITION or _POSSIBLE beside an INVARIANT or PROPERTY of a \
+                         SPECIFICATION with no initial predicate and no variables"
+                            .into(),
+                    )));
+            }
             next = raw_next;
             fingerprint_source = spec_init_names.as_deref().and_then(|names| {
                 let [name] = names else { return None };
@@ -745,7 +739,23 @@ impl<'a> Resolved<'a> {
             possible_checks = if possible.is_empty() {
                 None
             } else {
-                let generated = loader.possible(&possible, &mut constraints);
+                // DFID never checks the final counts. Its workers may not exist when
+                // tracking first reads their registers, so refuse only if reached
+                let generated = if opts.dfid.is_some() {
+                    let mut tracking = WrittenConstraints::default();
+                    let result = loader.possible(&possible, &mut tracking);
+                    for (source, target) in [
+                        (tracking.state, &mut constraints.state),
+                        (tracking.action, &mut constraints.action),
+                    ] {
+                        if source.tracks() {
+                            target.tracking(Expr::unsupported("the cfg's _POSSIBLE"));
+                        }
+                    }
+                    result.map(|_| None)
+                } else {
+                    loader.possible(&possible, &mut constraints).map(Some)
+                };
                 fields
                     .possible
                     .push(StartupStep::ValidatePossible(possible));
@@ -760,7 +770,7 @@ impl<'a> Resolved<'a> {
                 if !matches!(mode, LoadMode::Bfs | LoadMode::Finalized)
                     || opts.continue_search
                     || opts.simulate_mode
-                    || opts.dfid.is_some()
+                    || (opts.dfid.is_some() && !loader.var_names.is_empty())
                 {
                     fields
                         .possible
@@ -768,7 +778,7 @@ impl<'a> Resolved<'a> {
                             "the cfg's _POSSIBLE".into(),
                         )));
                 }
-                checks
+                checks.flatten()
             };
             view = cfg.view.as_ref().and_then(|n| {
                 let id = schedule(&mut fields.view, read_field(CfgField::View, n))?;

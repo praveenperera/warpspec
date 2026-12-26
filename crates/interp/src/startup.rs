@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup};
@@ -507,11 +507,20 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
             under_symmetry,
         });
     }
-    let Some(init) = init else {
-        return Ok(Begun::Settled {
-            verdict: Verdict::Passed,
-            under_symmetry,
-        });
+    let init = match init {
+        Some(init) => init,
+        // after RequireBehavior, a missing Init with Next means zero initial states,
+        // not a completed check: TLC still runs the search's finalizers
+        None if prog.plan.next.is_some() => {
+            static EMPTY_INIT: LazyLock<Expr> = LazyLock::new(|| Expr::bool(false));
+            &EMPTY_INIT
+        }
+        None => {
+            return Ok(Begun::Settled {
+                verdict: Verdict::Passed,
+                under_symmetry,
+            });
+        }
     };
     let exec = crate::uses::ExecutionPlan::new(m, &props);
     Ok(Begun::Searching(Box::new(Started {
