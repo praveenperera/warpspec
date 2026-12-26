@@ -956,7 +956,9 @@ impl<'p> Machine<'p> {
                         let x = mb.get(i, budget)?;
                         // TLC's Reducible.cup checks `!this.member(elem)` before adding,
                         // raising cross-kind comparison errors when both sides are nonempty
-                        if !value::member(&x, &a, budget).map_err(Fault::demote_module)? {
+                        if !value::member(&x, &a, budget)
+                            .map_err(budget.on_source(Fault::demote_module))?
+                        {
                             budget.push(&mut xs, x)?;
                             budget.check_set_size(xs.len() as u64)?;
                         }
@@ -1980,7 +1982,8 @@ impl<'p> Machine<'p> {
         for i in 0..ms.len() {
             budget.tick()?;
             let x = listing(ms.get(i, budget), reducible, "S \\cap T")?;
-            let r = value::member(&x, &other, budget).map_err(Fault::demote_module);
+            let r =
+                value::member(&x, &other, budget).map_err(budget.on_source(Fault::demote_module));
             if listing(r, reducible, "S \\cap T")? {
                 budget.push(&mut out, x)?;
                 if reducible {
@@ -2018,7 +2021,7 @@ impl<'p> Machine<'p> {
         for i in 0..ma.len() {
             budget.tick()?;
             let x = listing(ma.get(i, budget), reducible, "S \\ T")?;
-            let r = value::member(&x, &b, budget).map_err(Fault::demote_module);
+            let r = value::member(&x, &b, budget).map_err(budget.on_source(Fault::demote_module));
             if !listing(r, reducible, "S \\ T")? {
                 budget.push(&mut out, x)?;
                 if reducible {

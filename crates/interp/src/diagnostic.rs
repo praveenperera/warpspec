@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId};
+use warpspec_tlc_value::val::ValueSources;
 
 use crate::{
     CheckError,
@@ -117,9 +118,7 @@ pub(crate) enum ValueSource {
 #[derive(Default)]
 pub(crate) struct CallStack {
     pass: Cell<Option<DiagnosticPass>>,
-    /// Whether the pass is fingerprinting a state ([`Machine::fingerprinting`]), outside the
-    /// call-stack tool
-    untraced: Cell<bool>,
+    sources: Cell<ValueSources>,
     frames: RefCell<Vec<ExprId>>,
     failure: RefCell<Option<Frozen>>,
     /// The source of each variable's value in the state the pass builds: Init's state, or
@@ -255,19 +254,32 @@ impl Machine<'_> {
         self.calls.pass.get().is_some()
     }
 
-    /// Whether the pass is fingerprinting a state, where TLC evaluates with no call-stack
-    /// tool: it pushes no frame and gives the values it builds no source
+    /// Whether TLC pushes no frame and gives the values it builds no source
     pub(crate) fn untraced(&self) -> bool {
-        self.calls.untraced.get()
+        self.value_sources() != ValueSources::Tracked
+    }
+
+    /// Which sources TLC can consult during this evaluation
+    pub(crate) fn value_sources(&self) -> ValueSources {
+        self.calls.sources.get()
+    }
+
+    fn with_sources<T>(&self, sources: ValueSources, run: impl FnOnce() -> T) -> T {
+        let outer = self.calls.sources.replace(sources);
+        let result = run();
+        self.calls.sources.set(outer);
+        result
+    }
+
+    /// The graph sees FastTool's original exception before any diagnostic retry
+    pub(crate) fn fast_tool<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.with_sources(ValueSources::None, run)
     }
 
     /// Runs `run`, an evaluation TLC makes fingerprinting a state (`TLCState.fingerPrint`,
     /// which evaluates a VIEW), outside the call-stack tool
     pub(crate) fn fingerprinting<T>(&self, run: impl FnOnce() -> T) -> T {
-        let outer = self.calls.untraced.replace(true);
-        let result = run();
-        self.calls.untraced.set(outer);
-        result
+        self.with_sources(ValueSources::Inherited, run)
     }
 
     /// `fault`, raised by `view` evaluated on state `t` outside the call-stack tool
@@ -372,6 +384,19 @@ impl Machine<'_> {
                     self.calls
                         .failure
                         .replace(Some(self.capture(fault, None, unknown)));
+                }
+            }
+            // a value may catch the error after the inner expression froze its frames
+            Err(Fault::Sourced(_)) => {
+                if let Some(held) = self.calls.failure.borrow_mut().as_mut()
+                    && let DiagnosticStack::Nested(frames) = &mut held.diagnostic.stack
+                {
+                    held.diagnostic.stack = DiagnosticStack::Fingerprint {
+                        frames: std::mem::take(frames),
+                        source: None,
+                        pushed: Vec::new(),
+                    };
+                    held.unknown_source = false;
                 }
             }
             // a speculative evaluation may catch a fault and return a value

@@ -127,6 +127,12 @@ fn deferred_faults_round_trip_and_refusals_keep_their_message() {
 
 #[test]
 fn demote_module_and_sourced_keep_the_message() {
+    let undefined = Fault::undefined("missing");
+    assert_eq!(undefined.clone().wrapped(), Fault::eval("missing"));
+    assert_eq!(
+        undefined.wrapped().sourced(),
+        Fault::Sourced("missing".into())
+    );
     let demoted: Vec<FaultClass> = every_fault()
         .into_iter()
         .map(|f| {
@@ -141,7 +147,7 @@ fn demote_module_and_sourced_keep_the_message() {
         [
             FaultClass::Core,
             FaultClass::Sourced,
-            FaultClass::Core,
+            FaultClass::Undefined,
             FaultClass::Core,
             FaultClass::Core,
             FaultClass::Assert,

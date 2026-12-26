@@ -2184,18 +2184,23 @@ enum DeferredAtom {
     Incomplete,
     Membership,
     Module,
+    Successor,
     Pass,
 }
 
 fn check_deferred_atom(init: &str, next: &str, action: &str, goal: &str, want: DeferredAtom) {
     let dir = tempfile::tempdir().unwrap();
+    let (update, guard, kind, totals) = match want {
+        DeferredAtom::Successor => ("1 - y", r"y = 1 /\ ", "liveness_evaluation", [2, 2, 1, 2]),
+        _ => ("y", "", "temporal_evaluation", [1; 4]),
+    };
     let tla = format!(
         r"---- MODULE DeferredWitness ----
-EXTENDS Naturals
+EXTENDS Naturals, Sequences
 VARIABLES x, y
 Init == x = {init} /\ y = 0
-Next == x' = {next} /\ y' = y
-Prop == [](ENABLED ({action}) ~> {goal})
+Next == x' = {next} /\ y' = {update}
+Prop == [](({guard}ENABLED ({action})) ~> {goal})
 ====
 "
     );
@@ -2209,7 +2214,7 @@ Prop == [](ENABLED ({action}) ~> {goal})
         let (code, v) =
             crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
         let at = format!("{action} on {backend}: {v}");
-        // the compiled backends cannot store Nat as a value
+        // these witnesses require deferred evaluation in the interpreter
         if left_to_interpreter(&at, (backend, &[]), true, code, &v) {
             continue;
         }
@@ -2233,20 +2238,22 @@ Prop == [](ENABLED ({action}) ~> {goal})
                 ),
             ),
             DeferredAtom::Membership => (255, Some("Cannot decide if element:")),
-            DeferredAtom::Module => (255, None),
+            DeferredAtom::Module | DeferredAtom::Successor => (255, None),
         };
         assert_eq!(code, Some(exit), "{at}");
         assert_eq!(v["result"], "error", "{at}");
-        assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+        assert_eq!(v["error"]["kind"], kind, "{at}");
         let t = stop_totals(&v);
         let got = ["generated", "distinct", "queue", "depth"].map(|k| t[k].as_u64());
-        assert_eq!(got, [Some(1); 4], "{at}");
+        assert_eq!(got, totals.map(Some), "{at}");
         if matches!(want, DeferredAtom::Module) {
             assert!(v["trace"].is_null(), "{at}");
             continue;
         }
-        let message = v["error"]["message"].as_str().unwrap();
-        assert_eq!(message.lines().next(), first_line, "{at}");
+        if let Some(line) = first_line {
+            let message = v["error"]["message"].as_str().unwrap();
+            assert_eq!(message.lines().next(), Some(line), "{at}");
+        }
         let trace = v["trace"].as_array().unwrap();
         assert_eq!(trace.len(), 1, "{at}");
         let x = if init == FUNCTION { "<<0>>" } else { init };
@@ -2259,6 +2266,60 @@ Prop == [](ENABLED ({action}) ~> {goal})
 }
 
 const FUNCTION: &str = r"[k \in {1} |-> 0]";
+
+/// The initial check keeps FastTool's exception since replay skips a known state
+/// A later check reports the predecessor for both runtime and module errors
+#[test]
+fn deferred_values_in_the_initial_state_and_successor() {
+    use DeferredAtom::{Module, Successor, Undefined};
+
+    let check = |init, action: &str, initial| {
+        check_deferred_atom(init, "x", action, "y = 1", initial);
+        check_deferred_atom(init, "x", action, "y = 0", Successor);
+    };
+    for (init, read) in [
+        (FUNCTION, r"UNCHANGED (x = [k \in {1} |-> 0])"),
+        ("<<0>>", "UNCHANGED (Head(x))"),
+        (FUNCTION, r"x' = [k \in {1} |-> 0]"),
+    ] {
+        check(
+            init,
+            &format!(r"x' = [k \in {{1}} |-> y'] /\ {read}"),
+            Undefined,
+        );
+    }
+    check(
+        "0",
+        r"\E f \in {[k \in {1, 2} |-> 1 \div 0]} : f[1] = 0",
+        Module,
+    );
+
+    // the outer set can be built before the witness is read or inside UNCHANGED
+    let filter = r"{k \in Nat : k = y'}";
+    for (key, outer) in [
+        ("1", r"$ \ {2}"),
+        ("1", r"$ \cap Nat"),
+        ("1", r"$ \cup {2}"),
+        ("1", "UNION {$}"),
+        ("{1}", "SUBSET ($)"),
+        ("<<1,1>>", r"($) \X Nat"),
+        ("[a |-> 1]", "[a : $]"),
+        ("<<1>>", "[{1} -> $]"),
+    ] {
+        let stored = outer.replace('$', filter);
+        let inline = outer.replace('$', "x");
+        check(
+            "{}",
+            &format!(r"x' = ({stored}) /\ UNCHANGED ({key} \in x)"),
+            Undefined,
+        );
+        check(
+            "{}",
+            &format!(r"x' = {filter} /\ UNCHANGED ({key} \in ({inline}))"),
+            Undefined,
+        );
+    }
+}
 
 /// Application takes the caller's control, while EXCEPT and filter membership keep
 /// the captured control. The witness has no y even when the caller's state has one
@@ -2301,6 +2362,17 @@ fn deferred_witness_reads_use_the_control_of_the_operation() {
 #[test]
 fn deferred_witness_module_errors_keep_their_source() {
     use DeferredAtom::{Membership, Module, Pass};
+
+    // a composite set passes through the module error from Nat under FastTool
+    for action in [
+        r#""a" \in (Nat \ {2})"#,
+        r#""a" \in (Nat \cap Nat)"#,
+        r#""a" \in UNION {Nat}"#,
+        r#"x' = (Nat \ {2}) /\ UNCHANGED ("a" \in x)"#,
+        r#"x' = SUBSET Nat /\ UNCHANGED ({"a"} \in x)"#,
+    ] {
+        check_deferred_atom("{}", "x", action, "y = 1", Module);
+    }
 
     for (body, application, membership) in [
         (r"1 \div 0 = k", Module, Membership),

@@ -156,7 +156,9 @@ impl Members {
                 Lazy::Subset(s) => {
                     // `SubsetValue.elementsNormalized` lists its base with `toSetEnum`, whose
                     // growing vector -maxSetSize bounds
-                    let base = s.normalized_members(budget).map_err(|f| l.caught(f))?;
+                    let base = s
+                        .normalized_members(budget)
+                        .map_err(|f| l.caught(f, budget))?;
                     if base.len() < 63 {
                         let len = 1u128 << base.len();
                         return Ok(Self::Subset(base, len));
@@ -343,14 +345,14 @@ impl Members {
         machine: Option<&Machine<'_>>,
     ) -> Walked<Self> {
         if value_is_empty(&Value::Lazy(product.clone()), budget, machine)
-            .map_err(|f| f.map(|f| product.caught(f)))?
+            .map_err(|f| f.map(|f| product.caught(f, budget)))?
         {
             return Ok(Self::Listed(Items::small(Vec::new())));
         }
         let mut sets = Vec::with_capacity(ss.len());
         for s in ss {
             let m = Self::walk_in(s, budget, false, machine)
-                .map_err(|f| f.map(|f| product.caught(f)))?;
+                .map_err(|f| f.map(|f| product.caught(f, budget)))?;
             if m.len() == 0 {
                 return Ok(Self::Listed(Items::small(Vec::new())));
             }

@@ -9,8 +9,61 @@
 
 use tempfile::tempdir;
 
-use crate::harness::{json, run};
+use crate::harness::{AUTO_COLD, SelectCpu, json, run, stdout, tier0};
 use crate::support::{BACKENDS, arg, left_to_interpreter, write_spec};
+
+/// A finite function forced while replaying Next catches the body's error with its source
+#[test]
+fn deferred_finite_function_errors_in_next_replay() {
+    for expr in [
+        r"\E f \in {[k \in {1} |-> y']} : f = f",
+        r"\E f \in {[k \in {1, 2} |-> 1 \div 0]} : f[1] = 0",
+        r"\E f \in {[k \in {1} |-> 1 \div 0]} : f = f",
+    ] {
+        let dir = tempdir().unwrap();
+        let tla = format!(
+            r"---- MODULE FunctionReplay ----
+EXTENDS Naturals, Sequences
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == ({expr}) /\ x' = x /\ y' = y
+====
+"
+        );
+        let (spec, cfg) = write_spec(dir.path(), "FunctionReplay", &tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) =
+                crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
+            let at = format!("{expr} on {backend}: {v}");
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            let totals = crate::support::stop_totals(&v);
+            let got = ["generated", "distinct", "queue", "depth"].map(|k| totals[k].as_u64());
+            assert_eq!(got, [1, 1, 0, 1].map(Some), "{at}");
+            let trace = v["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), 1, "{at}");
+            assert_eq!(
+                trace[0]["tla"],
+                serde_json::json!({"x":"0","y":"0"}),
+                "{at}"
+            );
+
+            let out = tier0(&["tlc", "-workers", "1", "-config", arg(&cfg)])
+                .cpu_backend_arg(backend)
+                .arg(&spec)
+                .env("WARPSPEC_NO_GPU", "1")
+                .output()
+                .unwrap();
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(75), "{at}\n{text}");
+            assert!(
+                text.lines().any(|line| line == "Fingerprint Stack Trace:"),
+                "{at}\n{text}"
+            );
+        }
+    }
+}
 
 /// The error an expression raises
 #[derive(Clone, Copy, Debug)]

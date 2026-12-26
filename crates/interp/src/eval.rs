@@ -156,6 +156,7 @@ impl<'p> Machine<'p> {
             &self.limits.memory,
         )
         .with_eval(self)
+        .with_sources(self.value_sources())
     }
 
     /// Whether evaluation gave up at the deadline, rather than for what the spec needs

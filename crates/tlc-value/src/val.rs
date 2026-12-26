@@ -132,10 +132,23 @@ pub struct Budget<'a> {
     size_check: SizeCheck,
     comparison: Comparison,
     listed: ListedSets,
+    sources: ValueSources,
     /// What the check may hold in memory, which a large value is admitted against
     memory: Option<&'a Gate>,
     /// Evaluator callback for opaque lazy functions and filters, present during evaluation
     eval: Option<&'a dyn LazyEval>,
+}
+
+/// Which value sources can affect the exception TLC reports
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ValueSources {
+    /// Ordinary checks account for the diagnostic replay
+    #[default]
+    Tracked,
+    /// VIEW reads values the diagnostic pass may have built, but builds none with a source
+    Inherited,
+    /// FastTool evaluates graph atoms without any value sources
+    None,
 }
 
 #[derive(Clone, Copy)]
@@ -198,6 +211,7 @@ impl<'a> Budget<'a> {
             size_check: SizeCheck::Evaluation,
             comparison: Comparison::Tlc,
             listed: ListedSets::Tlc,
+            sources: ValueSources::Tracked,
             cutoff: None,
             ticks: None,
             expired: None,
@@ -286,6 +300,20 @@ impl<'a> Budget<'a> {
     pub fn with_eval(mut self, eval: &'a dyn LazyEval) -> Self {
         self.eval = Some(eval);
         self
+    }
+
+    /// Use the current tool's sources without changing values shared with replay
+    pub fn with_sources(mut self, sources: ValueSources) -> Self {
+        self.sources = sources;
+        self
+    }
+
+    /// Apply a value's exception handler only when TLC can attach a source
+    pub fn on_source(self, handler: impl FnOnce(Fault) -> Fault) -> impl FnOnce(Fault) -> Fault {
+        move |fault| match self.sources {
+            ValueSources::Tracked | ValueSources::Inherited => handler(fault),
+            ValueSources::None => fault,
+        }
     }
 
     /// The evaluator callback, or `Unsupported` outside evaluation
@@ -992,8 +1020,8 @@ impl LazySet {
     }
 
     /// Apply TLC's hasSource check at the operation that caught the fault
-    pub fn caught(&self, fault: Fault) -> Fault {
-        if self.source() == SetSource::Expression {
+    pub fn caught(&self, fault: Fault, budget: Budget<'_>) -> Fault {
+        if budget.sources != ValueSources::None && self.source() == SetSource::Expression {
             fault.wrapped().sourced()
         } else {
             fault
@@ -1002,7 +1030,7 @@ impl LazySet {
 
     // CallStackTool copies SetPredValue without its source. A held set
     // delegates to the original object, which still owns its source
-    fn composite_fault(&self, fault: Fault) -> Fault {
+    fn composite_fault(&self, fault: Fault, budget: Budget<'_>) -> Fault {
         match &**self {
             Lazy::Any
             | Lazy::Perms(_)
@@ -1022,7 +1050,7 @@ impl LazySet {
             | Lazy::Cap(..)
             | Lazy::Diff(..)
             | Lazy::Union(_)
-            | Lazy::Unreduced(..) => self.caught(fault),
+            | Lazy::Unreduced(..) => self.caught(fault, budget),
         }
     }
 }
@@ -3420,10 +3448,13 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
         Lazy::Unreduced(..) | Lazy::Perms(_) => listed(out),
         Lazy::Union(_) => listed(out).map_err(|f| {
             // only the outer UnionValue owns the source on the enumeration failure
-            set.caught(match f {
-                Fault::Sourced(message) => Fault::eval(message),
-                other => other,
-            })
+            set.caught(
+                match f {
+                    Fault::Sourced(message) => Fault::eval(message),
+                    other => other,
+                },
+                budget,
+            )
         }),
         Lazy::Any => {
             out.push_str("ANY");
@@ -3565,7 +3596,7 @@ fn strict_product_len<'a>(parts: impl Iterator<Item = &'a Value>, budget: Budget
 pub fn tlc_size(v: &Value, budget: Budget<'_>) -> R<u64> {
     let result = size_inner(v, budget);
     match v {
-        Value::Lazy(l) => result.map_err(|f| l.composite_fault(f)),
+        Value::Lazy(l) => result.map_err(|f| l.composite_fault(f, budget)),
         _ => result,
     }
 }
@@ -4635,7 +4666,7 @@ pub fn holds_unsorted(v: &Value) -> bool {
 /// The comparison error TLC raises sorting an unsorted set enumeration ([`Origin::Enum`])
 /// inside `v`, when `v` holds one
 pub fn unsorted_error(v: &Value, budget: Budget<'_>) -> Option<Fault> {
-    sort_failure(v, budget).map(|(set, fault)| set.caught(fault))
+    sort_failure(v, budget).map(|(set, fault)| set.caught(fault, budget))
 }
 
 /// An incompatible comparison that fails again when TLC prints the initial state
@@ -4897,7 +4928,7 @@ impl Listing {
             return l
                 .normalize_literal(xs, budget)
                 .map(Value::Set)
-                .map_err(|f| l.caught(f));
+                .map_err(|f| l.caught(f, budget));
         }
         let result = materialize_inner(l, budget, !matches!(self, Self::Elements));
         if result.is_ok() {
@@ -4905,7 +4936,7 @@ impl Listing {
         }
         // nextElement and toSetEnum walk outside the union's handler
         if matches!(self, Self::ValueOperation) && matches!(**l, Lazy::Cup(..) | Lazy::Union(_)) {
-            result.map_err(|f| l.caught(f))
+            result.map_err(|f| l.caught(f, budget))
         } else {
             result
         }
@@ -4992,7 +5023,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         let mut out = Vec::new();
         for x in ms.iter() {
             budget.tick()?;
-            if member(x, other, budget).map_err(Fault::demote_module)? {
+            if member(x, other, budget).map_err(budget.on_source(Fault::demote_module))? {
                 budget.push(&mut out, x.clone())?;
                 if check_bound {
                     budget.check_set_size(out.len() as u64)?;
@@ -5285,7 +5316,7 @@ pub(crate) fn search(x: &Value, xs: &[Value], budget: Budget<'_>) -> R<Result<us
     let mut hi = xs.len();
     while lo < hi {
         let mid = (lo + hi) / 2;
-        match cmp(x, &xs[mid], budget).map_err(Fault::wrapped)? {
+        match cmp(x, &xs[mid], budget).map_err(budget.on_source(Fault::wrapped))? {
             Ordering::Less => hi = mid,
             Ordering::Greater => lo = mid + 1,
             Ordering::Equal => return Ok(Ok(mid)),
@@ -5302,13 +5333,14 @@ pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
             if let Lazy::Perms(base) = &**l
                 && l.permutation_listing().is_some_and(Listed::known) =>
         {
-            crate::stdlib::search_permutations(x, base, budget).map_err(Fault::wrapped)
+            crate::stdlib::search_permutations(x, base, budget)
+                .map_err(budget.on_source(Fault::wrapped))
         }
         Value::Lazy(l) => match l.sorted_literal() {
             Some(xs) => member(x, &Value::Set(xs.clone()), budget),
             None => lazy_member(x, l, s, budget),
         }
-        .map_err(|f| l.composite_fault(f)),
+        .map_err(|f| l.composite_fault(f, budget)),
         v => Err(Fault::eval(format!(
             "Attempted to check if {} {x} is in {} {v}, which is not a set",
             x.describe(),
@@ -5458,7 +5490,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
         // TLC tests a member against the set it holds, never against the listing
         Lazy::Held(_, held) => member(x, held, budget),
         Lazy::FailedFilter(base, _, _) => {
-            if !member(x, base, budget).map_err(Fault::demote_module)? {
+            if !member(x, base, budget).map_err(budget.on_source(Fault::demote_module))? {
                 return Ok(false);
             }
             Err(Fault::unsupported(format!(
@@ -5524,9 +5556,9 @@ pub fn union_finite(sets: &Value, budget: Budget<'_>) -> R<bool> {
         )));
     }
     let infinite = union_walk(sets, "IsFiniteSet(UNION S)", budget, &|m| {
-        Ok(!finite_val(m, budget).map_err(Fault::demote_module)?)
+        Ok(!finite_val(m, budget).map_err(budget.on_source(Fault::demote_module))?)
     })
-    .map_err(Fault::demote_module)?;
+    .map_err(budget.on_source(Fault::demote_module))?;
     Ok(!infinite)
 }
 
@@ -6109,7 +6141,7 @@ fn kept(
     let mut out = Vec::new();
     for x in xs.iter() {
         budget.tick()?;
-        if keep(x).map_err(Fault::demote_module)? {
+        if keep(x).map_err(budget.on_source(Fault::demote_module))? {
             budget.push(&mut out, x.clone())?;
         }
     }
@@ -6364,8 +6396,8 @@ fn unreduced_member(
 pub fn subseteq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
     // EnumerableValue.isSubsetEq catches failures both opening and walking the enumeration
     subseteq_inner(a, b, budget).map_err(|f| match a {
-        Value::Lazy(l) => l.caught(f),
-        _ => f.wrapped(),
+        Value::Lazy(l) => l.caught(f, budget),
+        _ => budget.on_source(Fault::wrapped)(f),
     })
 }
 

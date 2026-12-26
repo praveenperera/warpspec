@@ -400,15 +400,13 @@ impl Fault {
         Fault::Unsupported(m.into())
     }
 
-    /// Demotes a module `EvalException` to a generic `Eval` error, matching TLC's composite
-    /// set values that catch `RuntimeException` and wrap it in `FingerprintException` (exit 75).
+    /// Converts module errors to core errors without losing an undefined identifier's code
     pub fn demote_module(self) -> Self {
         match self {
             Fault::Module(m)
             | Fault::Arithmetic(_, m)
             | Fault::EmptySequence(m)
-            | Fault::Overflow(m)
-            | Fault::Undefined(m) => Fault::Eval(m),
+            | Fault::Overflow(m) => Fault::Eval(m),
             other => other,
         }
     }
@@ -416,7 +414,9 @@ impl Fault {
     /// A runtime exception wrapped by TLC while forcing a value
     pub fn wrapped(self) -> Self {
         match self.demote_module() {
-            Fault::Assert(m) | Fault::Method(m) | Fault::Sourced(m) => Fault::Eval(m),
+            Fault::Undefined(m) | Fault::Assert(m) | Fault::Method(m) | Fault::Sourced(m) => {
+                Fault::Eval(m)
+            }
             other => other,
         }
     }

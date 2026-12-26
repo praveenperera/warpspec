@@ -135,7 +135,7 @@ pub fn union(s: Value, b: Budget<'_>) -> R<Value> {
 fn contains(xs: &[Value], x: &Value, b: Budget<'_>) -> R<bool> {
     for y in xs {
         b.tick()?;
-        if eq(y, x, b).map_err(Fault::demote_module)? {
+        if eq(y, x, b).map_err(b.on_source(Fault::demote_module))? {
             return Ok(true);
         }
     }
@@ -173,7 +173,8 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
         && crate::val::concrete(x)
         && left.iter().all(crate::val::concrete)
     {
-        let Err(at) = crate::val::search(x, &left, b).map_err(Fault::demote_module)? else {
+        let Err(at) = crate::val::search(x, &left, b).map_err(b.on_source(Fault::demote_module))?
+        else {
             return Ok(a);
         };
         b.check_set_size(left.len() as u64 + 1)?;
@@ -188,7 +189,7 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
     let mut xs = b.vec_of(&left)?;
     for x in right.iter() {
         b.tick()?;
-        if !member(x, &a, b).map_err(Fault::demote_module)? {
+        if !member(x, &a, b).map_err(b.on_source(Fault::demote_module))? {
             b.check_set_size(xs.len() as u64 + 1)?;
             b.push(&mut xs, x.clone())?
         }

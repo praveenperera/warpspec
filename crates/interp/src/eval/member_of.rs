@@ -55,8 +55,11 @@ impl<'p> Machine<'p> {
                 let a = self.eval(&args[0], env, cx)?;
                 let b = self.eval(&args[1], env, cx)?;
                 if !value::is_reducible(&a) {
-                    let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
-                    return Ok(in_a && !value::member(x, &b, budget).map_err(Fault::demote_module)?);
+                    let in_a = value::member(x, &a, budget)
+                        .map_err(budget.on_source(Fault::demote_module))?;
+                    return Ok(in_a
+                        && !value::member(x, &b, budget)
+                            .map_err(budget.on_source(Fault::demote_module))?);
                 }
                 let s = self.builtin_set_minus_vals(a, b)?;
                 return value::member(x, &s, budget);
@@ -65,8 +68,11 @@ impl<'p> Machine<'p> {
                 let a = self.eval(&args[0], env, cx)?;
                 let b = self.eval(&args[1], env, cx)?;
                 if !value::is_reducible(&a) && !value::is_reducible(&b) {
-                    let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
-                    return Ok(in_a && value::member(x, &b, budget).map_err(Fault::demote_module)?);
+                    let in_a = value::member(x, &a, budget)
+                        .map_err(budget.on_source(Fault::demote_module))?;
+                    return Ok(in_a
+                        && value::member(x, &b, budget)
+                            .map_err(budget.on_source(Fault::demote_module))?);
                 }
                 let s = self.builtin_intersect_vals(a, b)?;
                 return value::member(x, &s, budget);
@@ -142,7 +148,7 @@ impl<'p> Machine<'p> {
             }
         }
         // the set was built here, which TLC's replay of Init builds with its source
-        Self::scan(x, members.iter(), budget).map_err(Fault::sourced)
+        Self::scan(x, members.iter(), budget).map_err(budget.on_source(Fault::sourced))
     }
 
     /// Whether `x` equals a member of `members`, compared in their order as TLC's unsorted
@@ -153,7 +159,7 @@ impl<'p> Machine<'p> {
         budget: value::Budget<'_>,
     ) -> R<bool> {
         for m in members {
-            if value::eq(m, x, budget).map_err(Fault::wrapped)? {
+            if value::eq(m, x, budget).map_err(budget.on_source(Fault::wrapped))? {
                 return Ok(true);
             }
         }
