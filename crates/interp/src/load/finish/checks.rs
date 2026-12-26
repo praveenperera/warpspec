@@ -507,20 +507,6 @@ impl<'a> Resolved<'a> {
             }
             // keep a missing Init distinct until startup knows which checks still require it
             init = raw_init;
-            if loader.var_names.is_empty()
-                && cfg.specification.is_some()
-                && init.is_none()
-                && !(cfg.invariants.is_empty() && cfg.properties.is_empty())
-                && !(cfg.postconditions.is_empty() && cfg.possible.is_empty())
-            {
-                fields
-                    .behavior
-                    .push(StartupStep::Fail(StartupError::Unsupported(
-                        "a POSTCONDITION or _POSSIBLE beside an INVARIANT or PROPERTY of a \
-                         SPECIFICATION with no initial predicate and no variables"
-                            .into(),
-                    )));
-            }
             next = raw_next;
             fingerprint_source = spec_init_names.as_deref().and_then(|names| {
                 let [name] = names else { return None };

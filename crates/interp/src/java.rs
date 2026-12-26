@@ -453,12 +453,14 @@ impl<'p> Machine<'p> {
                 format!("TLCModelValue of a non-string {v}"),
             )),
             // a key that names no register, a negative index included, gives the default
-            (JavaNative::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
-                .and_then(|r| {
-                    self.log_shared(|| crate::eval::Shared::Read(Some(r.clone())));
-                    self.registers.values.borrow().get(&r).cloned()
-                })
-                .unwrap_or_else(|| d.clone())),
+            (JavaNative::TlcGetOrDefault, [k, d]) => {
+                let Some(r) = Register::of(k) else {
+                    return Ok(d.clone());
+                };
+                self.require_register_worker()?;
+                self.log_shared(|| crate::eval::Shared::Read(Some(r.clone())));
+                Ok(self.registers.values.borrow().get(&r).unwrap_or(d).clone())
+            }
             (JavaNative::SetToSeq, [s]) => stdlib::set_to_seq(s, budget),
             (
                 JavaNative::ReplaceFirstSubSeq | JavaNative::ReplaceAllSubSeqs,

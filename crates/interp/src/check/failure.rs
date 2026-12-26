@@ -7,8 +7,9 @@ use warpspec_abi::check_order::KeepCallStack;
 use warpspec_abi::finalization::CheckEnd;
 
 use crate::EvaluationDiagnostic;
-use crate::action::Label;
+use crate::action::{Act, Label};
 use crate::error::{R, TlcError};
+use crate::eval::Machine;
 use crate::list::List;
 use crate::value::Value;
 
@@ -123,6 +124,34 @@ pub(super) struct Broken {
     pub(super) successor: Option<(Rc<[Option<Value>]>, Label)>,
     /// TLC checks `from` for a deadlock once the error returns ([`Search::raised_first`])
     pub(super) then_deadlocked: bool,
+}
+
+impl Machine<'_> {
+    /// TLC names the action only when Next split into more than one action
+    pub(crate) fn incomplete_successor(&self, values: &[Option<Value>], act: &Act) -> String {
+        let missing: Vec<_> = self
+            .prog
+            .hir
+            .vars
+            .iter()
+            .zip(values)
+            .filter_map(|(name, value)| value.is_none().then_some(name.as_str()))
+            .collect();
+        let subject = if self.actions.get().is_some_and(|actions| actions.len() > 1) {
+            format!("action {} of the next-state relation", act.name)
+        } else {
+            "the next-state action".to_owned()
+        };
+        let agreement = if missing.len() == 1 {
+            "variable is"
+        } else {
+            "variables are"
+        };
+        format!(
+            "Successor state is not completely specified by {subject}. The following {agreement} not defined: {}.",
+            missing.join(", ")
+        )
+    }
 }
 
 impl Broken {

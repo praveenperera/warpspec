@@ -1160,6 +1160,7 @@ impl<'p> Machine<'p> {
                 v @ Value::Int(i) if i < 0 => Err(invalid_get_key(&v)),
                 // TLC names a register by the string itself, without quotes, when it is unset
                 k @ (Value::Int(_) | Value::Str(_)) if let Some(r) = Register::of(&k) => {
+                    self.require_register_worker()?;
                     self.log_shared(|| crate::eval::Shared::Read(Some(r.clone())));
                     self.registers
                         .values
@@ -1187,11 +1188,12 @@ impl<'p> Machine<'p> {
                 {
                     self.stats_record()
                 }
-                Value::Str(s)
-                    if s.as_str() == "all:named"
-                        && let Some((_, role)) = self.context().finalizer_slots() =>
-                {
-                    self.all_named(role)
+                Value::Str(s) if matches!(s.as_str(), "all" | "all:named") => {
+                    self.require_register_worker()?;
+                    match (s.as_str(), self.context().finalizer_slots()) {
+                        ("all:named", Some((_, role))) => self.all_named(role),
+                        _ => Err(Fault::unsupported(format!("TLCGet({})", Value::Str(s)))),
+                    }
                 }
                 Value::Str(s) if s.as_str().starts_with("-D") => {
                     match self.prog.jvm.get_tlc(s.as_str()) {
@@ -1291,12 +1293,22 @@ impl<'p> Machine<'p> {
                 let k = ev(0)?;
                 let v = ev(1)?;
                 match k {
+                    // only the breadth-first checker has a queue to pause
+                    Value::Str(ref name)
+                        if name.as_str() == "pause" && self.prog.dfid.is_some() =>
+                    {
+                        Ok(Value::TRUE)
+                    }
                     Value::Str(ref name) if name.as_str() == "exit" => {
                         if matches!(v, Value::Bool(true))
                             && self.startup.at.get().is_none()
                             && !self.startup.splitting_actions.get()
                         {
                             use crate::eval::Queue;
+                            // DFID inherits AbstractChecker.stop, which always raises
+                            if self.prog.dfid.is_some() {
+                                return Err(self.dfid_method_error("stop not implemented"));
+                            }
                             if self.search.queue.get() == Queue::Absent {
                                 return Err(Fault::unsupported(
                                     "TLCSet(\"exit\", TRUE) outside breadth-first search",
@@ -1332,6 +1344,7 @@ impl<'p> Machine<'p> {
                                 )),
                             };
                         }
+                        self.require_register_worker()?;
                         let v = v.normalized(self.budget())?;
                         self.observe(EffectEvent::RegisterWrite)?;
                         if let Register::Named(name) = &r {

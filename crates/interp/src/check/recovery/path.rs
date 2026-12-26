@@ -134,14 +134,21 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             if let Some(p) = problem {
                 return Err(recovery(p));
             }
-            if !found {
+            if found {
+                evidence.prefix = StepEvidence::Clean;
+                if let Some(p) = printer.as_deref_mut() {
+                    p.reached(m, 0)?;
+                }
+            } else {
                 evidence.prefix =
                     StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::NoMatchingInitialState);
-                return Ok(evidence);
-            }
-            evidence.prefix = StepEvidence::Clean;
-            if let Some(p) = printer.as_deref_mut() {
-                p.reached(m, 0)?;
+                // for a pruned successor of an initial state the worker still has both
+                // states in hand. It rebuilds the step before reading the missing row
+                if counterexample != Some(tr::CounterexampleRecovery::HeldParent)
+                    || !matches!(path, [_, (_, _, true, _)])
+                {
+                    return Ok(evidence);
+                }
             }
         }
         let cap = prog.max_set_size;

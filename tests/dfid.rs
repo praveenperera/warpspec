@@ -277,6 +277,155 @@ Post == FALSE
 }
 
 #[test]
+fn dfid_assumptions_run_before_worker_registers_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("RegCase.tla");
+    let path = spec.to_str().unwrap();
+    let write = |assume: &str, next: &str| {
+        std::fs::write(
+            &spec,
+            format!(
+                r#"---- MODULE RegCase ----
+EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Put(k) == TLCSet(k, Print("before", 5))
+ASSUME {assume}
+Init == PrintT("init") /\ x = 0
+Next == {next}
+===="#
+            ),
+        )
+        .unwrap();
+    };
+    for (assume, prints) in [
+        ("TLCSet(1, Nat)", vec![]),
+        ("TLCSet(1, 5)", vec![]),
+        ("TLCGet(1) = 5", vec![]),
+        (r#"TLCSet("s:r", 5)"#, vec![]),
+        (r#"TLCGet("s:r") = 5"#, vec![]),
+        (r#"TLCGet("all") = <<>>"#, vec![]),
+        (r#"TLCGet("all:named") = <<>>"#, vec![]),
+        ("TLCGetOrDefault(1, 5) = 5", vec![]),
+        (r#"TLCGetOrDefault("s:r", 5) = 5"#, vec![]),
+        (r#"TLCSet("exit", TRUE)"#, vec![]),
+        (r#"Put(1) /\ PrintT("late")"#, vec![r#""before"  5"#]),
+    ] {
+        write(assume, "x' = x");
+        for (cfg, depth) in [("INIT Init", 2), ("INIT Init NEXT Next", 3)] {
+            std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
+            for cpu in ["interp", "jit", "auto"] {
+                let (out, v) = dfid(&[path, "--cpu", "--cpu-backend", cpu], depth);
+                assert_eq!(out.status.code(), Some(10), "{assume} {cpu}: {v}");
+                assert_eq!(v["error"]["kind"], "assumption", "{v}");
+                assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+                assert_eq!(v["prints"], serde_json::json!(prints), "{v}");
+            }
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-tool", "-dfid", "4", path])
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{text}");
+        assert!(
+            text.contains("STARTMSG 2105:1") && !text.contains("states generated"),
+            "{text}"
+        );
+    }
+    write(r#"Put(1) /\ PrintT("late")"#, "x' = x");
+    let bfs = run(&["check", path, "--cpu-backend", "interp", "--json"]);
+    assert_eq!(bfs.status.code(), Some(0), "{}", stdout(&bfs));
+    let v: Value = serde_json::from_slice(&bfs.stdout).unwrap();
+    assert_eq!(
+        v["prints"],
+        serde_json::json!([r#""before"  5"#, r#""late""#, r#""init""#])
+    );
+    for assume in [
+        r#"TLCGet("level") = 0 /\ TLCSet("exit", FALSE) /\ (TRUE \/ TLCSet(1, Nat))"#,
+        r#"TLCGetOrDefault("foo", 5) = 5"#,
+        r#"TLCSet("pause", TRUE)"#,
+    ] {
+        write(assume, r"TLCSet(1, 5) /\ TLCGet(1) = 5 /\ x' = x");
+        assert_eq!(
+            passed(&[path, "--cpu-backend", "interp"], 3),
+            (2, 1, 1, true)
+        );
+    }
+    write("TRUE", r#"TLCSet("exit", TRUE) /\ x' = x"#);
+    let (out, v) = dfid(&[path, "--cpu-backend", "interp"], 2);
+    assert_eq!(out.status.code(), Some(255), "{v}");
+    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+    assert_eq!(v["prints"], serde_json::json!([r#""init""#]), "{v}");
+}
+
+#[test]
+fn dfid_refuses_an_init_batch_that_would_need_effectful_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Early.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Early ----
+EXTENDS TLC
+VARIABLE x
+Init == TLCSet(1, Print("before", 5)) /\ x = 0
+Next == x' = x
+===="#,
+    )
+    .unwrap();
+    std::fs::write(spec.with_extension("cfg"), "INIT Init NEXT Next").unwrap();
+    let (out, v) = dfid(&[spec.to_str().unwrap(), "--cpu-backend", "interp"], 2);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+    assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+}
+
+#[test]
+fn incomplete_successors_name_only_split_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Incomplete.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE Incomplete ----
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+A == UNCHANGED <<x, y>>
+C == x' = 1
+Next == A \/ C
+====",
+    )
+    .unwrap();
+    for (next, subject, generated) in [
+        ("Next", "action C of the next-state relation", 3),
+        ("C", "the next-state action", 2),
+    ] {
+        std::fs::write(spec.with_extension("cfg"), format!("INIT Init NEXT {next}")).unwrap();
+        for mode in [&[][..], &["-dfid", "3"]] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["tlc", "-tool", "--cpu-backend", "interp"])
+                .args(mode)
+                .arg(&spec)
+                .output()
+                .unwrap();
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(75), "{text}");
+            assert!(text.contains(&format!("STARTMSG 2109:1 @!@!@\nSuccessor state is not completely specified by {subject}. The following variable is not defined: y.")), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, 1 distinct states found"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains("x = 1") && text.contains("y = null"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_deeper_iteration_records_the_first_failed_check_on_replay() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("DfidReplay.tla");

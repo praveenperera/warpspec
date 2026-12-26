@@ -706,6 +706,14 @@ fn a_possible_predicate_the_search_never_evaluates_is_unwitnessed() {
 /// in the same action after a CONSTRAINT fault still triggers trace rebuild failure
 #[test]
 fn a_later_constraint_fault_does_not_truncate_the_trace_rebuild() {
+    let declined = |code, v: &Value| {
+        crate::startup_checks::assert_unsupported(
+            code,
+            v,
+            "unsupported effect: an argument with effects, which TLC evaluates at each use",
+            &[],
+        );
+    };
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let spec = |name: &str| {
@@ -741,7 +749,7 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
         for b in BACKENDS {
             let (code, v) = check(d, name, &src, cfg, b);
             if forces_compiled(b) {
-                assert_declined(&format!("{b} {name}"), code, &v, WITNESS_COUNTER);
+                declined(code, &v);
             } else {
                 assert_eq!(code, Some(12), "{b} {name}: {v}");
                 assert_eq!(v["result"], "violation", "{b} {name}: {v}");
@@ -774,12 +782,7 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
     for b in BACKENDS {
         let (code, v) = check(d, "RebuildPruneThenNext", &mixed_src, mixed_cfg, b);
         if forces_compiled(b) {
-            assert_declined(
-                &format!("{b} RebuildPruneThenNext"),
-                code,
-                &v,
-                WITNESS_COUNTER,
-            );
+            declined(code, &v);
         } else {
             assert_eq!(code, Some(12), "{b} RebuildPruneThenNext: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");

@@ -1,7 +1,7 @@
 //! `warpspec check` for people
 use super::{Finished, NUMBER_TOO_BIG, Render, deepest, false_check, json, print, tlc, totals};
 use crate::dispatch::Path;
-use crate::report::answer::{Answer, Publication, Resolved, has_counterexample};
+use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
 use crate::report::continued;
 use crate::report::stop::StopExtras;
 use crate::report::totals::Search;
@@ -298,11 +298,14 @@ impl Text<'_> {
 fn trace(finished: &Finished<'_>) {
     if let Some(why) = finished.display.omitted() {
         println!("No counterexample trace: {why}.");
-    } else if finished.display == TraceDisplay::Shown
-        && let Answer::Finished(r) = finished.resolved.answer
-        && let Some(t) = &r.report.trace
-    {
-        println!("{}", t.text);
+    } else if finished.display == TraceDisplay::Shown {
+        match finished.resolved.answer.check_trace() {
+            Some(CheckTrace::Initial(state)) => {
+                println!("While working on the initial state:\n{}", state.text)
+            }
+            Some(CheckTrace::Behavior(t)) => println!("{}", t.text),
+            None => {}
+        }
     }
 }
 

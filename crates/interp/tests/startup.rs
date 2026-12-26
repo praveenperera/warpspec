@@ -630,6 +630,8 @@ fn checks_over_no_variables_need_an_initial_predicate() {
         ("A /\\ ", "INVARIANT S\n"),
         ("", "PROPERTY T\n"),
         ("", "PROPERTIES Yes T\n"),
+        ("", "INVARIANT S\nPOSTCONDITION Post\n"),
+        ("", "PROPERTY T\n_POSSIBLE S\n"),
     ] {
         assert_eq!(
             stopped(conjunct, fields),
@@ -639,7 +641,16 @@ fn checks_over_no_variables_need_an_initial_predicate() {
     }
     let r = stopped("", "INVARIANT No\n");
     assert!(matches!(r, Stop::ConstantCheck { .. }), "{r:?}");
-    // TLC throws an unexpected exception running a POSTCONDITION here
-    let r = stopped("", "PROPERTY Yes\nPOSTCONDITION Post\n");
-    assert!(matches!(r, Stop::Unsupported(_)), "{r:?}");
+    // TLC resolves the constant postcondition only after the empty search
+    let r = run("", "PROPERTY Yes\nPOSTCONDITION Post\n").unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (0, 0, 0)
+    );
+    assert_eq!(r.prints.values(), [["\"post\""]]);
+    assert!(matches!(
+        r.finalized.unwrap().postconditions,
+        Postconditions::Unresolved { name, .. } if name == "Post"
+    ));
 }

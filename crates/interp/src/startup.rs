@@ -32,7 +32,7 @@ use crate::check::PrintPhase;
 use crate::check::{CheckError, Permutations, Stop, UnderSymmetry, Verdict, permutations, stop};
 use crate::constraints::ActiveConstraints;
 use crate::error::Fault;
-use crate::eval::{Binding, Ctx, Deferral, Env, Machine, RootEntry};
+use crate::eval::{Binding, Ctx, Deferral, Env, Machine, Queue, RootEntry, Stage};
 use crate::live::{Plan, PlanError, ResolvedProps};
 use crate::load::{FrozenProgram, PropPart, SpecConstant};
 use crate::par::{encode_value, value_holds_opaque};
@@ -395,6 +395,30 @@ fn specification(m: &Machine<'_>) -> Result<(), StartupFail> {
 
 type AssumptionFailure = (String, Option<(String, CheckError)>);
 
+impl Machine<'_> {
+    /// DFID installs its worker only when it starts expanding the initial states
+    pub(crate) fn require_register_worker(&self) -> crate::error::R<()> {
+        if self.prog.dfid.is_some()
+            && self.search.queue.get() != Queue::Absent
+            && self.registers.after_init.borrow().is_none()
+        {
+            return Err(self.dfid_method_error(
+                "TLC cannot access worker registers before the DFID worker starts",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A failed DFID Init batch would require repeating Init, including its effects
+    pub(crate) fn dfid_method_error(&self, message: &str) -> Fault {
+        if self.stage.get() != Stage::Startup && self.registers.after_init.borrow().is_none() {
+            Fault::unsupported(format!("DFID Init replay: {message}"))
+        } else {
+            Fault::Method(message.into())
+        }
+    }
+}
+
 /// Evaluates ASSUMEs once the checker has finished temporal setup
 pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<AssumptionFailure>, Stop> {
     for (at, e) in &m.prog.plan.assumes {
@@ -498,7 +522,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
     // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
     // TLCGet("distinct") starts at 0
     m.search.diameter.set(Some(1));
-    m.search.queue.set(crate::eval::Queue::Running);
+    m.search.queue.set(Queue::Running);
     m.search.distinct.set(Some(0));
     m.output.prints.enter(PrintPhase::Assumptions);
     if let Some((message, error)) = check_assumptions(m)? {

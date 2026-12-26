@@ -457,10 +457,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                                 }
                                 WalkEnd::Done(end) => end,
                             },
-                            // the walk's own error, or a step no action gives again, leaves
-                            // the worker with no counterexample, as TLC's does
+                            // a failed worker walk skips postconditions and dumps without
+                            // retracting the printer's rows, even if Init no longer matches
                             Some(
                                 kind @ (tr::RecoveryFailureKind::EvalFault(_)
+                                | tr::RecoveryFailureKind::TooManyNextStates
+                                | tr::RecoveryFailureKind::NoMatchingInitialState
                                 | tr::RecoveryFailureKind::NoMatchingTransition
                                 | tr::RecoveryFailureKind::NullSuccessor),
                             ) => pending.failed(kind),

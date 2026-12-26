@@ -9,9 +9,9 @@ use warpspec_abi::trace_recovery::{
     InvariantSite, RecoveryFailureKind, RecoveryPhase, TraceFailure, TraceRecoveryOutcome,
 };
 use warpspec_interp::{
-    CheckMessages, FinalReport, HeldWrite, PendingWrites, PostconditionHeld, PostconditionOutcome,
-    Postconditions, PrintAt, PrintLog, PropertyKind, StartupReport, Stats, Stop, Trace, TraceDump,
-    Verdict,
+    CheckMessages, FinalReport, HeldWrite, InitDiagnostic, InitialContext, PendingWrites,
+    PostconditionHeld, PostconditionOutcome, Postconditions, PrintAt, PrintLog, PropertyKind,
+    ShownState, StartupReport, Stats, Stop, Trace, TraceDump, Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -20,13 +20,31 @@ pub(crate) enum Answer {
     Finished(Box<FinalReport>),
 }
 
+/// A diagnostic state is part of the error, not a behavior recovered by the search
+pub(super) enum CheckTrace<'a> {
+    Initial(&'a ShownState),
+    Behavior(&'a Trace),
+}
+
 impl Answer {
+    /// The finite trace shown by check, using TLC's state attachment on an Init error
+    pub(super) fn check_trace(&self) -> Option<CheckTrace<'_>> {
+        let Self::Finished(r) = self else { return None };
+        if let Some(InitDiagnostic::Evaluation { context, .. }) = &r.report.init_diagnostic {
+            return match context.as_ref() {
+                InitialContext::Predicate => None,
+                InitialContext::AtState(state) => Some(CheckTrace::Initial(state)),
+            };
+        }
+        r.report.trace.as_ref().map(CheckTrace::Behavior)
+    }
+
     /// How many states the counterexample has, a lasso's stem and cycle each once
     pub(super) fn trace_states(&self) -> u64 {
-        let Self::Finished(r) = self else { return 0 };
-        match (&r.report.verdict, &r.report.trace) {
+        match (self.verdict(), self.check_trace()) {
             (Verdict::LivenessViolated { lasso, .. }, _) => lasso.stem + lasso.cycle,
-            (_, Some(t)) => t.json["trace"]
+            (_, Some(CheckTrace::Initial(_))) => 1,
+            (_, Some(CheckTrace::Behavior(t))) => t.json["trace"]
                 .as_array()
                 .map_or(0, |rows| rows.len() as u64),
             (_, None) => 0,

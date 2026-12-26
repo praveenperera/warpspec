@@ -6,8 +6,8 @@ use crate::progress::grouped;
 use crate::report::answer::Rows;
 use crate::report::stop::{ConfigFault, StopCause};
 use crate::report::transcript::{
-    Behavior, Failure, InitCheck, Item, Message, OrderedTranscript, Raising, Stack, StopTranscript,
-    TraceEnding, TraceRow, Walked,
+    Behavior, Failure, InitCheck, Interruption, Item, Message, OrderedTranscript, Raising, Stack,
+    StopTranscript, TraceEnding, TraceRow, Walked,
 };
 use crate::tlc::tool::Printer;
 use std::fmt::Display;
@@ -297,10 +297,17 @@ impl Stream {
         self.emit(code, 1, error);
     }
 
-    pub(super) fn unrecovered(self, error: Option<&TlcError>) {
+    pub(super) fn unrecovered(self, error: Interruption<'_>) {
         match error {
-            Some(error) => self.unexpected(EVAL, fault_code(error), error),
-            None => self.emit(1000, 1, "TLC could not recover the next state."),
+            Interruption::Raised(error) => self.unexpected(EVAL, fault_code(error), error),
+            Interruption::TooManyNextStates => self.unexpected(
+                "java.lang.RuntimeException",
+                1000,
+                &"Too many possible next states for the last state in the trace.",
+            ),
+            Interruption::MissingState => {
+                self.emit(1000, 1, "TLC could not recover the next state.")
+            }
         }
     }
 

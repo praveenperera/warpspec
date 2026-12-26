@@ -161,7 +161,7 @@ const FAILING_SUBSTITUTION_CFG: &str = "CONSTANT N <- Bad\nINIT Init\nNEXT Next\
 /// constant level, drops an error there and keeps no value, so an unused `N <- Bad` passes
 /// (2 distinct, 3 generated, depth 2, with `"bad"` printed for the substitution and again for
 /// `Bad`'s own definition), and a use raises the error in Init (exit 75, with `"bad"` printed
-/// three times before TLC repeats Init for diagnostics). A forced compiler that cannot
+/// three times before TLC repeats Init for diagnostics and once more on replay). A forced compiler that cannot
 /// perform the print during Init must keep the two startup prints on its stop
 #[test]
 fn a_failing_constant_level_substitution_fails_only_where_it_is_used() {
@@ -186,7 +186,7 @@ fn a_failing_constant_level_substitution_fails_only_where_it_is_used() {
         let v = assert_report(&at, code, v, &Tlc::InitEvaluation);
         assert_eq!(
             v["prints"],
-            value!(["\"bad\"", "\"bad\"", "\"bad\""]),
+            value!(["\"bad\"", "\"bad\"", "\"bad\"", "\"bad\""]),
             "{at}: {v}"
         );
     }
@@ -248,10 +248,9 @@ pub(crate) const DEFERRED_ERROR: Answer<'static> = Answer::Error {
     exit: 75,
     trace: &["0"],
 };
-pub(crate) const NO_VALUES: Answer<'static> = Answer::ForcedDecline(
-    "unsupported feature: no state the search generates gives variable x a value",
-    &Answer::Ok(0, 0),
-);
+const NO_LAYOUT: &str =
+    "unsupported feature: no state the search generates gives variable x a value";
+pub(crate) const NO_VALUES: Answer<'static> = Answer::ForcedDecline(NO_LAYOUT, &Answer::Ok(0, 0));
 
 pub(crate) const NO_EFFECTS: &str = "unsupported effect: the compilation is granted no effects";
 pub(crate) const JAVA: &str = "a Java method without a proven operand plan";
@@ -611,10 +610,13 @@ fn init_and_next_are_read_after_startup() {
             "a failing Init",
             spec("1 \\div 0", "x' = x", ""),
             "INIT Init\nNEXT Next\n",
-            Answer::Error {
-                exit: 75,
-                trace: &[],
-            },
+            Answer::ForcedDecline(
+                NO_LAYOUT,
+                &Answer::Error {
+                    exit: 75,
+                    trace: &[],
+                },
+            ),
             shown(div),
         ),
         (
@@ -726,9 +728,9 @@ Inv == x = "" \/ Len(x) = 2
             continue;
         }
         assert_eq!(code, Some(12), "{at}: {v}");
-        assert_eq!(v["stats"]["generated"], 2, "{at}: {v}");
-        assert_eq!(v["stats"]["distinct"], 2, "{at}: {v}");
-        assert!(v["trace"].to_string().contains("reviewprefix"), "{at}: {v}");
+        assert_eq!(counts(&v), (2, 2, 2), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+        assert_trace(&at, &v, &[r#""""#, r#""reviewprefix""#]);
     }
 }
 

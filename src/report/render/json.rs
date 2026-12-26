@@ -1,6 +1,6 @@
 //! The report `docs/schema/check-v1.json` describes
 use super::{Finished, NUMBER_TOO_BIG, Render, lines};
-use crate::report::answer::{Answer, AnswerKind, Publication, resolution};
+use crate::report::answer::{Answer, AnswerKind, CheckTrace, Publication, resolution};
 use crate::report::totals::{self, Search};
 use crate::report::transcript::StopTranscript;
 use crate::report::{Output, TraceDisplay, continued, draft, simulate};
@@ -143,16 +143,21 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
             }
         }
     }
-    if let Answer::Finished(r) = a
-        && let Some(t) = &r.report.trace
-    {
-        if *display == TraceDisplay::Shown {
-            out["trace"] = t.json["trace"].clone();
+    match a.check_trace() {
+        Some(CheckTrace::Initial(state)) if *display == TraceDisplay::Shown => {
+            out["trace"] =
+                json!([{"state":1,"action":"Initial predicate","vars":state.vars,"tla":state.tla}]);
         }
-        // what TLC printed is part of the answer whether or not the trace is shown
-        if let Some(met) = rebuild_error(t) {
-            out["trace_rebuild"] = json!(met);
+        Some(CheckTrace::Behavior(t)) => {
+            if *display == TraceDisplay::Shown {
+                out["trace"] = t.json["trace"].clone();
+            }
+            // what TLC printed is part of the answer whether or not the trace is shown
+            if let Some(met) = rebuild_error(t) {
+                out["trace_rebuild"] = json!(met);
+            }
         }
+        Some(CheckTrace::Initial(_)) | None => {}
     }
     diagnostics.json(&mut out);
     out
