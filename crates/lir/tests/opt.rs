@@ -10,8 +10,6 @@ pub mod fixtures;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
-use warpspec_gen::pipeline::lower::LowerError;
-use warpspec_gen::pipeline::{CompileRequest, DeclineReason, ProbePlatform};
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{Block, Expr, ExprKind, Int, Liveness, Module, Stmt};
 use warpspec_lir::opt::{optimize, simplify};
@@ -276,27 +274,40 @@ fn zeros(n: u64) -> Value {
     Value::Array((0..n).map(|_| Value::Int(Int::U64, 0)).collect())
 }
 
-/// A model the analysis declines: following it takes more steps than the analysis allows
-const UNFOLLOWED: &str = "live_aba_asyn_byz";
+const BYZANTINE_AGREEMENT: &str = "live_aba_asyn_byz";
 
 /// Every liveness atom of a model gives the same bits and errors optimized or not: each state
 /// atom on reachable states (initial or not) and each step atom on a step to each successor
 /// and to it with each bit flipped, real or not, as the masked tests rewrite them most
 #[test]
 fn every_models_liveness_atoms_mean_the_same_optimized() {
-    let request = CompileRequest::probe(ProbePlatform::Cpu);
-    assert!(matches!(
-        fixtures::try_compile(UNFOLLOWED, request),
-        Err(LowerError::Declined(
-            DeclineReason::UnsupportedFeature { .. }
-        ))
-    ));
     let (mut failed, mut steps, mut lively) = (Vec::new(), 0, 0);
-    let lowered = |name: &str| name.starts_with("live_") && name != UNFOLLOWED;
-    for (name, m) in &models(lowered) {
+    let mut byzantine_steps = 0;
+    for (name, m) in &models(|name| name.starts_with("live_")) {
         let Liveness::Lowered(live) = &m.live else {
             panic!("{name} has no liveness atoms");
         };
+        let byzantine = name == BYZANTINE_AGREEMENT;
+        if byzantine {
+            let meta = live.meta().unwrap();
+            assert_eq!(
+                (meta.state_atoms, meta.step_atoms, meta.checks.len()),
+                (7, 1, 3)
+            );
+            assert_eq!(
+                meta.atom_names,
+                [
+                    "fairness 0 (WF): ENABLED <<A>>_v",
+                    "Unforg_Ltl: state predicate 0",
+                    "Unforg_Ltl: state predicate 1",
+                    "Corr_Ltl: state predicate 2",
+                    "Corr_Ltl: state predicate 3",
+                    "Agreement_Ltl: state predicate 4",
+                    "Agreement_Ltl: state predicate 5",
+                    "fairness 0 (WF): <<A>>_v",
+                ]
+            );
+        }
         lively += 1;
         let mut with = m.clone();
         with.funcs.extend(live.funcs.iter().cloned());
@@ -309,7 +320,9 @@ fn every_models_liveness_atoms_mean_the_same_optimized() {
             let r = it.call(f, &mut args, None);
             (r, args.pop())
         };
-        'model: for s in sample(m, &a, 120) {
+        // Check a bounded sample for the Byzantine model's large state and action space.
+        // The remaining models still run the full liveness sweep.
+        'model: for s in sample(m, &a, if byzantine { 1 } else { 120 }) {
             for init in [false, true] {
                 let args = || vec![state(&s), Value::Bool(init), zeros(sw)];
                 let (want, got) = (run(&a, "live_state", args()), run(&b, "live_state", args()));
@@ -331,7 +344,7 @@ fn every_models_liveness_atoms_mean_the_same_optimized() {
                     ),
                     _ => None,
                 })
-                .take(6)
+                .take(if byzantine { 1 } else { 6 })
                 .collect();
             for t in succ {
                 let flips = (0..64 * t.len()).map(|bit| {
@@ -339,8 +352,12 @@ fn every_models_liveness_atoms_mean_the_same_optimized() {
                     flipped[bit / 64] ^= 1 << (bit % 64);
                     flipped
                 });
-                for t in [t.clone(), s.clone()].into_iter().chain(flips) {
+                for t in [t.clone(), s.clone()]
+                    .into_iter()
+                    .chain(flips.take(if byzantine { 1 } else { 64 * t.len() }))
+                {
                     steps += 1;
+                    byzantine_steps += usize::from(byzantine);
                     for real in [false, true] {
                         let args = || vec![state(&s), state(&t), Value::Bool(real), zeros(ew)];
                         let (want, got) =
@@ -371,6 +388,10 @@ fn every_models_liveness_atoms_mean_the_same_optimized() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(lively >= 20, "{lively} models with liveness atoms");
+    assert!(
+        byzantine_steps >= 3,
+        "Byzantine successor and stuttering atoms were not checked"
+    );
     assert!(steps > 5000, "{steps} steps");
 }
 

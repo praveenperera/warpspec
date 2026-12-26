@@ -14,7 +14,7 @@ enum Report {
         stats: Stats,
     },
     Violation {
-        stats: Stats,
+        stopped_bfs: Stats,
         violation: Violation,
         trace: Vec<serde_json::Value>,
     },
@@ -63,12 +63,12 @@ impl Model {
                 (stats, None)
             }
             Report::Violation {
-                stats,
+                stopped_bfs,
                 violation,
                 trace,
             } => {
-                assert_eq!(trace.len(), stats.depth, "{config}");
-                (stats, Some(violation.property))
+                assert_eq!(trace.len(), stopped_bfs.depth, "{config}");
+                (stopped_bfs, Some(violation.property))
             }
         };
         assert_eq!(actual.as_deref(), expected, "{config}");

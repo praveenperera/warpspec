@@ -11,7 +11,7 @@ use std::process::Command;
 #[path = "../../../tests/support/pipeline.rs"]
 mod pipeline;
 use fixtures::{module, probe};
-use warpspec_lir::build::{ModuleBuilder, StagedVal};
+use warpspec_lir::build::{ModuleBuilder, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
 use warpspec_lir::traced::{Event, TraceWalk};
@@ -120,7 +120,15 @@ fn every_checked_in_model_emits_warning_free_rust() {
                                 "{name}: verify must refuse pruned_checks=true, pruned_lowered=false"
                             ));
                         }
-                        m = module(name).into();
+                        match fixtures::try_module(name) {
+                            Ok(verdict) => m = verdict.into(),
+                            // The verdict hits the expansion limit on these configurations.
+                            // The probe still has to emit warning-free Rust.
+                            Err(warpspec_gen::pipeline::lower::LowerError::Declined(
+                                warpspec_gen::pipeline::DeclineReason::Expansion(_),
+                            )) if matches!(name.as_str(), "lm_n4c3" | "lm_n4c4" | "lm_n4c5") => {}
+                            Err(e) => return Some(format!("{name}: {e}")),
+                        }
                     }
                     let opts = RustOptions {
                         // Some checked-in pruned models have trace decoders outside the subset.
@@ -1716,6 +1724,119 @@ fn interp_walk(it: &Interp, walk: TraceWalk, s: &[u64], stop: bool) -> (String, 
     (sink.out, sink.kept)
 }
 
+/// Exercise the packed fork boundary directly. The TLA+ fixture lowers to a cursor over
+/// 1,073,741,824 individual bindings from x = 0 or 2. At x = 0, the three
+/// loops take 22,566,421,516 interpreter steps
+/// (21n³ + 17n² + 17n + 12 for a common bound n), far beyond the default budget.
+fn wide_fork_boundary() -> VerifiedModule {
+    let mut m = warpspec_gen::fixtures::width(1).into_module();
+    m.meta.pruned_checks = true;
+    m.meta.pruned_lowered = true;
+    m.meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
+    m.meta.pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
+    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    let mut b = ModuleBuilder::new();
+    *b.meta_mut() = m.meta.clone();
+    b.func("enabled", state.clone(), false, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        f.body().ret(StagedVal::fill(
+            s.get()
+                .index(StagedVal::u64(0))?
+                .lt(StagedVal::u64(3))?
+                .cast(Int::U64)?,
+            1,
+        ))
+    })
+    .unwrap();
+    b.func("build", Ty::Int(Int::U32), false, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        let t = f.param("t", state.clone(), Pass::RefMut)?;
+        f.param_typed::<u32>("slot", Pass::Value)?;
+        let mut body = f.body();
+        let x = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+        body.assign(
+            t.place().index(StagedVal::u64(0))?,
+            x.clone() + TypedVal::lit(1u64),
+        )?;
+        let outcome = x.clone().eq(TypedVal::lit(2u64)).select(
+            TypedVal::lit(warpspec_abi::CONSTRAINED),
+            TypedVal::lit(warpspec_abi::BUILT),
+        );
+        let copies = x.eq(TypedVal::lit(1u64)).select(
+            TypedVal::lit(1u32),
+            TypedVal::lit(warpspec_abi::MULT_MAX + 1),
+        );
+        let packed = abi::pack_build(&mut body, outcome, copies)?;
+        body.ret(packed)
+    })
+    .unwrap();
+    b.func("pruned", Ty::Int(Int::U32), false, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        f.param_typed::<u32>("slot", Pass::Value)?;
+        f.param("cursor", state.clone(), Pass::Ref)?;
+        f.body().ret(
+            s.get()
+                .index(StagedVal::u64(0))?
+                .eq(StagedVal::u64(2))?
+                .cast(Int::U32)?,
+        )
+    })
+    .unwrap();
+    b.func("successors", Ty::Int(Int::U32), true, |f| {
+        let s = f.param("s", state.clone(), Pass::Ref)?;
+        let mut body = f.body();
+        let x = body.let_val("x", s.get().index(StagedVal::u64(0))?)?;
+        body.if_then(x.get().ge(StagedVal::u64(3))?, |b| b.ret(StagedVal::u32(0)))?;
+        body.sink_generated()?;
+        body.if_then(x.get().lt(StagedVal::u64(2))?, |b| {
+            b.sink_emit(StagedVal::fill(x.get().wrapping_add(StagedVal::u64(1))?, 1))
+        })?;
+        body.if_then(x.get().ne(StagedVal::u64(1))?, |b| {
+            let check = b
+                .sink_checks_pruned()?
+                .and(x.get().eq(StagedVal::u64(2))?)?;
+            b.if_else(
+                check,
+                |b| b.sink_pruned(StagedVal::u32(1)),
+                |b| b.sink_overflow(),
+            )
+        })?;
+        body.ret(StagedVal::u32(1))
+    })
+    .unwrap();
+    m.funcs
+        .retain(|f| !matches!(f.name.as_str(), "enabled" | "build" | "successors"));
+    m.funcs.extend(b.finish().unwrap().funcs);
+    verify(m).unwrap()
+}
+
+/// Four maximally packed slots and five extra copies produce exactly 2^32 + 1.
+fn saturating_trace_count() -> VerifiedModule {
+    let mut m = warpspec_gen::fixtures::width(5).into_module();
+    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 5);
+    let mut b = ModuleBuilder::new();
+    *b.meta_mut() = m.meta.clone();
+    b.func("build", Ty::Int(Int::U32), false, |f| {
+        f.param("s", state.clone(), Pass::Ref)?;
+        let t = f.param("t", state, Pass::RefMut)?;
+        let slot = f.param_typed::<u32>("slot", Pass::Value)?.get();
+        let mut body = f.body();
+        body.assign(
+            t.place().index(slot.clone().cast::<u64>().into_val())?,
+            StagedVal::u64(1),
+        )?;
+        let count = slot
+            .eq(TypedVal::lit(4u32))
+            .select(TypedVal::lit(5u32), TypedVal::lit(warpspec_abi::MULT_MAX));
+        let packed = abi::pack_build(&mut body, TypedVal::lit(warpspec_abi::BUILT), count)?;
+        body.ret(packed)
+    })
+    .unwrap();
+    m.funcs.retain(|f| f.name != "build");
+    m.funcs.extend(b.finish().unwrap().funcs);
+    verify(m).unwrap()
+}
+
 /// The trace walks warpspec-lir writes, emitted as Rust and compiled, hand their sink the
 /// interpreter's events on every state a short search reaches: kept successors with the
 /// copies TLC counts, a build that stops the search with its site, check and cursor, a pruned
@@ -1762,11 +1883,12 @@ impl model::TraceSink for Lines {
 }
 
 const STATES: &[model::State] = &[@STATES@];
+const STOP_MODES: &[bool] = &[@STOP_MODES@];
 
 fn main() {
     let mut out = String::new();
     for s in STATES {
-        for stop in [false, true] {
+        for &stop in STOP_MODES {
             let mut sink = Lines { out: String::new(), stop };
             let n = model::traced_successors(s, &mut sink);
             writeln!(sink.out, "= {n:x}").unwrap();
@@ -1789,20 +1911,49 @@ fn main() {
         "trace_pruned",
         "pruned_family",
         "abi_faults",
+        "wide_fork_boundary",
+        "saturating_trace_count",
+        "trace_hanoi",
         "wide_fork",
         "fork_violation",
         "sum_count",
-        "trace_hanoi",
     ] {
-        let m = module(name);
-        let it = Interp::new(&m).expect("an interpreter");
+        let m = match name {
+            "wide_fork_boundary" => wide_fork_boundary(),
+            "saturating_trace_count" => saturating_trace_count(),
+            _ => module(name),
+        };
+        let it = Interp::new(&m)
+            .expect("an interpreter")
+            .with_stack_budget(1 << 20);
+        if name == "saturating_trace_count" {
+            let (events, states) = interp_walk(&it, TraceWalk::Builds, &m.meta.init, false);
+            assert_eq!(states.len(), 5);
+            assert!(events.ends_with("= ffffffff\n"), "{events}");
+        }
+        // These source models expose each binding separately. Check the first event
+        // on both engines and exercise the packed limits with the boundary fixtures.
+        let prefix_only = matches!(name, "wide_fork" | "fork_violation" | "sum_count");
+        let stop_modes: &[bool] = if prefix_only { &[true] } else { &[false, true] };
+        if prefix_only {
+            let (first, kept) = interp_walk(&it, TraceWalk::Builds, &m.meta.init, true);
+            assert_eq!(first, "K 0 1 1\n= 1\n", "{name}");
+            assert_eq!(kept, [vec![1]], "{name}");
+            if name == "fork_violation" {
+                let mut args = [Value::Array(vec![Value::int(Int::U64, 1)])];
+                assert_eq!(
+                    it.call("invariants_hold", &mut args, None).unwrap().bits(),
+                    Some(1)
+                );
+            }
+        }
         let w = m.meta.words as usize;
         // a short search over the walk's own kept successors, which stays small however many
         // copies a build counts
         let mut states: Vec<Vec<u64>> = m.meta.init.chunks(w).map(<[u64]>::to_vec).collect();
         let mut seen: HashSet<Vec<u64>> = states.iter().cloned().collect();
         let mut at = 0;
-        while at < states.len() && states.len() < 40 {
+        while !prefix_only && at < states.len() && states.len() < 40 {
             let (_, kept) = interp_walk(&it, TraceWalk::Builds, &states[at], false);
             for t in kept {
                 if states.len() < 40 && seen.insert(t.clone()) {
@@ -1813,7 +1964,7 @@ fn main() {
         }
         let mut want = String::new();
         for s in &states {
-            for stop in [false, true] {
+            for &stop in stop_modes {
                 for walk in TraceWalk::ALL {
                     want += &interp_walk(&it, walk, s, stop).0;
                 }
@@ -1846,6 +1997,10 @@ fn main() {
             driver
                 .replace("@MODEL@", &indented)
                 .replace("@STATES@", &literal.join(", "))
+                .replace(
+                    "@STOP_MODES@",
+                    if prefix_only { "true" } else { "false, true" }
+                )
         );
         let rs_path = dir.join(format!("{name}.rs"));
         std::fs::write(&rs_path, src).unwrap();
@@ -2005,7 +2160,7 @@ fn main() {
 #[test]
 fn a_sink_without_pruned_checks_keeps_the_wide_fork_overflow() {
     let dir = scratch("wide_fork_unpruned");
-    let m = module("wide_fork");
+    let m = wide_fork_boundary();
     assert!(
         m.meta.pruned_checks,
         "WideFork checks the state Small prunes"

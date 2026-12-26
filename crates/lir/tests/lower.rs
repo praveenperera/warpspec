@@ -1,6 +1,5 @@
-//! warpspec-lir over the checked-in models (model/gen): every one lowers to MSL and CUDA C++,
-//! and on Unix the MSL of two of them, built for the host with metal/msl/prelude.metal behind
-//! a small MSL shim (tests/host), searches to TLC's counts
+//! The checked-in model catalog exercises LIR wire round trips and GPU probes for both dialects.
+//! On Unix, two MSL probes also search to TLC's counts through the host shim.
 
 #[path = "support/pipeline_fixtures.rs"]
 pub mod fixtures;
@@ -9,9 +8,10 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 
-use fixtures::{gpu, gpu_probe, module, probe};
+use fixtures::{gpu, gpu_module, gpu_probe, gpu_probe_module, module, probe};
+use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
 use warpspec_lir::gpu::Kind;
-use warpspec_lir::meta::Pruned;
+use warpspec_lir::meta::{ChecksRefusal, Pruned};
 use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit};
 
 /// `m` as the GPU emitters take it
@@ -28,7 +28,7 @@ fn model(name: &str) -> String {
 }
 
 #[test]
-fn every_model_lowers_to_both_dialects() {
+fn every_gpu_probe_lowers_to_both_dialects() {
     let mut names: Vec<String> = std::fs::read_dir(root().join("model/gen"))
         .expect("model/gen")
         .filter_map(|e| Some(e.ok()?.path().file_stem()?.to_string_lossy().into_owned()))
@@ -36,8 +36,23 @@ fn every_model_lowers_to_both_dialects() {
     names.sort();
     assert!(names.len() >= 30, "{names:?}");
     let mut failed = Vec::new();
+    let mut declined = Vec::new();
     for name in &names {
-        let res = on_gpu(&probe(name)).and_then(|m| {
+        let probe = match gpu_probe_module(name) {
+            Ok(probe) => probe,
+            Err(reason) => {
+                declined.push(name.as_str());
+                assert!(
+                    matches!(
+                        reason,
+                        DeclineReason::UnsupportedFeature { .. } | DeclineReason::Expansion(_)
+                    ),
+                    "{name}: {reason}"
+                );
+                continue;
+            }
+        };
+        let res = on_gpu(&probe).and_then(|m| {
             for d in [Dialect::Msl, Dialect::Cuda] {
                 let code = emit(&m, d).map_err(|b| b.to_string())?;
                 if !code.contains("fingerprint(") {
@@ -52,12 +67,13 @@ fn every_model_lowers_to_both_dialects() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 
-    let m = probe("ewd998_n3");
+    assert_eq!(declined, ["pc_a4", "pc_r2", "pc_r3"]);
+    let m = gpu_probe_module("ewd998_n3").unwrap();
     assert_eq!(m.meta.words, 1);
     assert_eq!(m.meta.init.len(), 192);
     // pending and token.pos are encoded from -1, since Next steps past TypeOK's lower bounds,
     // and TLC interns "white" before "black" so color = [i |-> "white"] comes first
-    assert_eq!(m.meta.init[..2], [0x20249b739c, 0x20449b739c]);
+    assert_eq!(m.meta.init[..2], [0x222498a2880, 0x226498a2880]);
     assert_eq!(m.meta.init_generated, 192);
     assert!(!m.meta.check_deadlock);
     assert_eq!(
@@ -74,7 +90,7 @@ fn every_model_lowers_to_both_dialects() {
 /// stays out of the GPU kernels, whose tables key on the 64-bit hash alone
 #[test]
 fn gpu_kernels_leave_out_the_high_fingerprint_hash() {
-    let m = probe("ewd998_n3");
+    let m = gpu_probe_module("ewd998_n3").unwrap();
     assert!(m.func("fingerprint_hi").is_some());
     for d in [Dialect::Msl, Dialect::Cuda] {
         let code = emit(&on_gpu(&m).unwrap(), d).expect("emits");
@@ -120,8 +136,13 @@ fn pruned_state_checks_lower_for_the_gpu() {
 
     // neither GPU's liveness pass checks a pruned state, so a model with temporal PROPERTIES
     // stays off both
+    assert!(matches!(
+        gpu_module("pruned_seq_prop"),
+        Err(DeclineReason::DeviceLiveness(ChecksRefusal::PrunedLiveness))
+    ));
     for (d, backend) in [(Dialect::Msl, "Metal"), (Dialect::Cuda, "CUDA")] {
-        let b = gpu("pruned_seq_prop", d).expect_err(backend);
+        let b = warpspec_lir::lower_module(module("pruned_seq_prop"), "pruned_seq_prop", d)
+            .expect_err(backend);
         assert_eq!(b.kind, Kind::PrunedChecks);
         assert!(
             b.reason
@@ -135,7 +156,7 @@ fn pruned_state_checks_lower_for_the_gpu() {
 /// Builds the model's MSL for the host with `tests/host/bfs.h` and gives the search's JSON line
 #[cfg(unix)]
 fn host_search(name: &str) -> String {
-    let m = probe(name);
+    let m = gpu_probe_module(name).expect(name);
     let msl = emit(&on_gpu(&m).unwrap(), Dialect::Msl).expect("emits MSL");
     let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
     let words = m.meta.words;
@@ -220,9 +241,18 @@ fn every_model_round_trips_through_the_wire_format() {
     names.sort();
     let (mut read, mut live, mut pruned, mut refused) = (0, 0, 0, 0);
     let mut failed = Vec::new();
+    let mut verdict_declines = Vec::new();
     for name in &names {
         let src = model(name);
-        for m in [probe(name), module(name).into()] {
+        let verdict = match fixtures::try_module(name) {
+            Ok(m) => Some(m.into()),
+            Err(LowerError::Declined(DeclineReason::Expansion(_))) => {
+                verdict_declines.push(name.as_str());
+                None
+            }
+            Err(e) => panic!("{name}: {e}"),
+        };
+        for m in std::iter::once(probe(name)).chain(verdict) {
             let text = warpspec_lir::wire::to_string(&m, &src).unwrap();
             // a reader takes a verdict module, so a probe that left out its pruned checks
             // never reads back
@@ -243,6 +273,8 @@ fn every_model_round_trips_through_the_wire_format() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert_eq!(verdict_declines, ["lm_n4c3", "lm_n4c4", "lm_n4c5"]);
+    assert_eq!(read + refused + verdict_declines.len(), names.len() * 2);
     assert!(read >= 40, "only {read} lowerings");
     assert!(refused >= 1, "no probe left out its pruned checks");
     assert!(live >= 10, "only {live} lowerings with liveness atoms");
@@ -260,61 +292,68 @@ fn every_model_round_trips_through_the_wire_format() {
     assert_eq!(e, "the lowered model is of other generated Rust");
 }
 
-/// The membership-guards fixture lowers cleanly to LIR, CUDA, and MSL, and the LIR
-/// interpreter matches TLC: initial state `v = 0` passes `invariants_hold` (`0`), while
-/// successor `v = 2` stops with `INV_EVAL_ERROR | 1` (`0x4000_0001`) because TLC sorts
-/// `<<1, 2>>` ahead of `<<2, 1>>`
+/// A Java receiver-sensitive subset test needs TLC-compatible interpreter ordering.
 #[test]
-fn membership_guards_lower_to_cuda_and_msl_and_interp_matches_tlc() {
-    let m = module("membership_guards");
-    let cuda = emit(&on_gpu(&m).unwrap(), Dialect::Cuda).expect("membership_guards emits CUDA");
-    let msl = emit(&on_gpu(&m).unwrap(), Dialect::Msl).expect("membership_guards emits MSL");
-    assert!(cuda.contains("invariants_hold"), "{cuda}");
-    assert!(msl.contains("invariants_hold"), "{msl}");
-
-    let it = warpspec_lir::interp::Interp::new(&m).expect("interpreter");
-    let eval_inv = |v: u64| -> u64 {
-        let mut args = [warpspec_lir::interp::Value::Array(vec![
-            warpspec_lir::interp::Value::Int(warpspec_lir::ir::Int::U64, i128::from(v)),
-        ])];
-        it.call("invariants_hold", &mut args, None)
-            .expect("invariants_hold")
-            .bits()
-            .expect("u32 code") as u64
-    };
-    assert_eq!(eval_inv(0), 0, "v = 0 passes Inv");
-    assert_eq!(
-        eval_inv(2),
-        (1u64 << 30) | 1,
-        "v = 2 raises TLC invariant evaluation error on Inv"
+fn membership_guards_declines_gpu_and_preserves_tlc_failure() {
+    let decline = gpu_module("membership_guards").expect_err("receiver-sensitive comparison");
+    assert!(
+        matches!(
+            decline,
+            DeclineReason::IdentitySensitive { ref why, .. }
+                if why == "a subset test of sets whose members TLC may compare by receiver"
+        ),
+        "{decline:?}"
     );
+
+    let report = fixtures::interpreted("membership_guards");
+    assert!(
+        matches!(
+            report.verdict,
+            warpspec_interp::Verdict::InvariantError {
+                ref invariant,
+                at: warpspec_interp::InvariantErrorAt::Successor(_),
+                ..
+            } if invariant == "Inv"
+        ),
+        "{:?}",
+        report.verdict
+    );
+    let stats = report.stats;
+    assert_eq!((stats.generated, stats.distinct, stats.depth), (2, 2, 2));
+    let trace = report.trace.unwrap().json;
+    let rows = trace["trace"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["vars"]["v"], 0);
+    assert_eq!(rows[1]["vars"]["v"], 2);
 }
 
-/// The normalized-fn fixture lowers cleanly to LIR, CUDA, and MSL, and the LIR interpreter
-/// matches TLC: `v = 0` passes `invariants_hold` (`0`), while `v = 1` stops with
-/// `INV_EVAL_ERROR | 1` (`0x4000_0001`) because `F = F` normalized `F` before `F[<<1,1,2>>]`
+/// The fixed-domain fixture covers the GPU-compatible subset, powerset, EXCEPT and
+/// multi-bound application paths, and checks the exact invariant-error ABI.
 #[test]
-fn normalized_fn_lowers_to_cuda_and_msl_and_interp_matches_tlc() {
-    let m = module("normalized_fn");
-    let cuda = emit(&on_gpu(&m).unwrap(), Dialect::Cuda).expect("normalized_fn emits CUDA");
-    let msl = emit(&on_gpu(&m).unwrap(), Dialect::Msl).expect("normalized_fn emits MSL");
-    assert!(cuda.contains("invariants_hold"), "{cuda}");
-    assert!(msl.contains("invariants_hold"), "{msl}");
-
-    let it = warpspec_lir::interp::Interp::new(&m).expect("interpreter");
-    let eval_inv = |v: u64| -> u64 {
-        let mut args = [warpspec_lir::interp::Value::Array(vec![
-            warpspec_lir::interp::Value::Int(warpspec_lir::ir::Int::U64, i128::from(v)),
-        ])];
-        it.call("invariants_hold", &mut args, None)
-            .expect("invariants_hold")
-            .bits()
-            .expect("u32 code") as u64
-    };
-    assert_eq!(eval_inv(0), 0, "v = 0 passes Inv");
+fn normalized_fn_declines_gpu_and_fixed_domain_lowers_to_both_dialects() {
+    let decline = gpu_module("normalized_fn").expect_err("function with a varying domain");
     assert_eq!(
-        eval_inv(1),
-        (1u64 << 30) | 1,
-        "v = 1 raises TLC invariant evaluation error on Inv"
+        decline,
+        DeclineReason::UnsupportedFeature {
+            why: "a GPU target: a function built a key at a time".into(),
+        }
     );
+
+    use warpspec_lir::interp::{Interp, Value};
+    use warpspec_lir::ir::Int;
+    let m = gpu_module("packed_invariant_fault").unwrap();
+    let gpu = on_gpu(&m).unwrap();
+    assert!(gpu.func("invariants_hold").is_some());
+    for dialect in [Dialect::Cuda, Dialect::Msl] {
+        emit(&gpu, dialect).unwrap();
+    }
+
+    assert_eq!(m.meta.init, [0]);
+    assert_eq!(m.meta.invariant_names, ["Inv"]);
+    let it = Interp::new(&m).unwrap();
+    for (v, expected) in [(0, 0), (2, warpspec_abi::INV_EVAL_ERROR | 1)] {
+        let mut args = [Value::Array(vec![Value::int(Int::U64, v)])];
+        let actual = it.call("invariants_hold", &mut args, None).unwrap();
+        assert_eq!(actual.bits(), Some(u128::from(expected)), "v = {v}");
+    }
 }
