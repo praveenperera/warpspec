@@ -608,10 +608,7 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
     }
 
     fn cond(&mut self, fr: &mut Frame<'m>, e: &'m Expr) -> R<bool> {
-        match self.expr(fr, e)? {
-            Value::Bool(b) => Ok(b),
-            v => malformed(format!("a condition of {v:?}")),
-        }
+        truth(self.expr(fr, e)?)
     }
 
     /// The address of place `p`, its indices evaluated and checked
@@ -816,7 +813,7 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                 v => return malformed(format!("field {j} of {v:?}")),
             },
             ExprKind::Unary(op, x) => unary(*op, self.expr(fr, x)?)?,
-            ExprKind::Binary(op, l, r) => self.binary(fr, *op, l, r)?,
+            ExprKind::Binary(..) => self.binary(fr, e)?,
             ExprKind::Intrinsic(k, args) => {
                 let mut vs = Vec::with_capacity(args.len());
                 for a in args {
@@ -964,21 +961,35 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
         })
     }
 
-    fn binary(&mut self, fr: &mut Frame<'m>, op: BinOp, l: &'m Expr, r: &'m Expr) -> R<Value> {
-        match op {
-            BinOp::And | BinOp::Or => {
-                let a = self.cond(fr, l)?;
-                // short-circuit
-                if a == (op == BinOp::Or) {
-                    return Ok(Value::Bool(a));
-                }
-                return Ok(Value::Bool(self.cond(fr, r)?));
-            }
-            _ => {}
+    /// The value of the binary expression `e`. Its left operands are unwound iteratively, so a
+    /// long sum or conjunction, one term per member of a universe, uses constant stack while
+    /// every operator on the way still evaluates left to right and checks its value's shape
+    fn binary(&mut self, fr: &mut Frame<'m>, e: &'m Expr) -> R<Value> {
+        let mut spine = Vec::new();
+        let mut first = e;
+        while let ExprKind::Binary(op, l, r) = &first.kind {
+            spine.push((*op, &**r, &first.ty));
+            first = l;
         }
-        let a = self.expr(fr, l)?;
-        let b = self.expr(fr, r)?;
-        binary(op, a, b)
+        let mut v = self.expr(fr, first)?;
+        for (op, r, ty) in spine.into_iter().rev() {
+            v = match op {
+                BinOp::And | BinOp::Or => {
+                    let a = truth(v)?;
+                    // short-circuit
+                    Value::Bool(if a == (op == BinOp::Or) {
+                        a
+                    } else {
+                        self.cond(fr, r)?
+                    })
+                }
+                _ => binary(op, v, self.expr(fr, r)?)?,
+            };
+            if !v.has_shape(ty) {
+                return malformed(format!("{v:?} for an expression of type {ty:?}"));
+            }
+        }
+        Ok(v)
     }
 
     fn call(&mut self, fr: &mut Frame<'m>, name: &str, args: &'m [Arg], sink: bool) -> R<Value> {
@@ -1019,6 +1030,14 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
         let v = self.invoke(f, addrs)?;
         self.mem.truncate(mark);
         Ok(v)
+    }
+}
+
+/// The boolean a condition's value holds
+fn truth(v: Value) -> R<bool> {
+    match v {
+        Value::Bool(b) => Ok(b),
+        v => malformed(format!("a condition of {v:?}")),
     }
 }
 
@@ -1379,4 +1398,130 @@ pub(crate) fn intrinsic(k: Intrinsic, args: &[Value]) -> R<Value> {
             Value::int(i, (ubits(i, x).reverse_bits() >> (128 - i.bits())) as i128)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Interp, Value};
+    use crate::build::ModuleBuilder;
+    use crate::ir::{BinOp, Block, Expr, ExprKind, Func, Int, Stmt, Ty};
+
+    /// Which operand of each binary expression holds the next one
+    #[derive(Clone, Copy)]
+    enum Nest {
+        Left,
+        Right,
+    }
+
+    fn u32_lit(v: i128) -> Expr {
+        Expr {
+            ty: Ty::Int(Int::U32),
+            kind: ExprKind::Int(v),
+        }
+    }
+
+    fn bool_lit(b: bool) -> Expr {
+        Expr {
+            ty: Ty::Bool,
+            kind: ExprKind::Bool(b),
+        }
+    }
+
+    /// `op` over `first` and `n` copies of `term`
+    fn chain(op: BinOp, first: Expr, term: &Expr, n: usize, nest: Nest) -> Expr {
+        (0..n).fold(first, |acc, _| {
+            let ty = acc.ty.clone();
+            let (l, r) = match nest {
+                Nest::Left => (acc, term.clone()),
+                Nest::Right => (term.clone(), acc),
+            };
+            Expr {
+                ty,
+                kind: ExprKind::Binary(op, Box::new(l), Box::new(r)),
+            }
+        })
+    }
+
+    /// `e` as the interpreter evaluates it on a thread of 512 KiB
+    fn eval(e: Expr) -> Result<Value, Error> {
+        let mut module = ModuleBuilder::new().finish().unwrap();
+        module.funcs.push(Func {
+            name: "f".into(),
+            params: Vec::new(),
+            sink: false,
+            ret: e.ty.clone(),
+            locals: Vec::new(),
+            labels: 0,
+            body: Block {
+                stmts: vec![Stmt::Return(Some(e))],
+            },
+        });
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(512 << 10)
+                .spawn_scoped(s, || Interp::new(&module).unwrap().call("f", &mut [], None))
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn left_nested_operators_use_constant_stack() {
+        const N: usize = 8192;
+        // the deep trees are built and dropped on a stack of their own
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(|| {
+                let sum = |nest| chain(BinOp::Add, u32_lit(5), &u32_lit(3), N, nest);
+                let total = Value::Int(Int::U32, 5 + 3 * N as i128);
+                assert_eq!(eval(sum(Nest::Left)), Ok(total));
+                // the guard still ends a nest that recurses
+                assert_eq!(eval(sum(Nest::Right)), Err(Error::OutOfFuel));
+
+                let and =
+                    |first| chain(BinOp::And, bool_lit(first), &bool_lit(true), N, Nest::Left);
+                assert_eq!(eval(and(true)), Ok(Value::Bool(true)));
+                assert_eq!(eval(and(false)), Ok(Value::Bool(false)));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_left_spine_keeps_order_short_circuits_and_shapes() {
+        let fault = Expr {
+            ty: Ty::Bool,
+            kind: ExprKind::Binary(
+                BinOp::Eq,
+                Box::new(chain(BinOp::Div, u32_lit(1), &u32_lit(0), 1, Nest::Left)),
+                Box::new(u32_lit(0)),
+            ),
+        };
+        let joined = |op, l: Expr, r: &Expr| chain(op, l, r, 1, Nest::Left);
+        // (FALSE && fault) || TRUE skips the fault; (TRUE && fault) || TRUE reaches it first
+        let skipped = joined(BinOp::And, bool_lit(false), &fault);
+        assert_eq!(
+            eval(joined(BinOp::Or, skipped, &bool_lit(true))),
+            Ok(Value::Bool(true))
+        );
+        let reached = joined(BinOp::And, bool_lit(true), &fault);
+        assert_eq!(
+            eval(joined(BinOp::Or, reached, &bool_lit(true))),
+            Err(Error::Panic("attempt to divide by zero".into()))
+        );
+        // (10 - 4) - 3, not 10 - (4 - 3)
+        let sub = joined(BinOp::Sub, u32_lit(10), &u32_lit(4));
+        assert_eq!(
+            eval(joined(BinOp::Sub, sub, &u32_lit(3))),
+            Ok(Value::Int(Int::U32, 3))
+        );
+        // an inner operator whose value is not of its type
+        let mut wrong = joined(BinOp::Add, u32_lit(1), &u32_lit(1));
+        wrong.ty = Ty::Int(Int::U64);
+        let mut outer = joined(BinOp::Add, wrong, &u32_lit(1));
+        outer.ty = Ty::Int(Int::U32);
+        assert!(matches!(eval(outer), Err(Error::Malformed(_))));
+    }
 }
