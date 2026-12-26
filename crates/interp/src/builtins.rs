@@ -153,6 +153,7 @@ impl Machine<'_> {
                 )));
             }
         }
+        self.startup.observed_run_config.set(true);
         let i = &self.prog.interner;
         // TLC reports its seed and polynomial as the Java longs they are
         let long = |v: i64| Value::Str(i.atom(&v.to_string()));

@@ -186,6 +186,8 @@ pub(crate) struct StartupState {
     /// operation that needs it built, such as `Cardinality`, after which it walks no repeat
     pub(super) shared_cups: RefCell<Vec<(LazySet, String)>>,
     pub(super) environment_loaded: Cell<bool>,
+    /// Whether startup observed the run's worker count or walk parameters via `TLCGet("config")`
+    pub(crate) observed_run_config: Cell<bool>,
     /// Tool.getActions uses TLCState.Empty before any checker owns registers
     pub(crate) splitting_actions: Cell<bool>,
     /// The model values `TLCModelValue` made, which CBOR's decoder reads back

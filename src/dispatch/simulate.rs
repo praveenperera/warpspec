@@ -1,6 +1,6 @@
 //! Bind each walk to one startup and publish only the verified result
 use super::{CheckEffects, CpuOnly, Engine, Path, Retry, Run, eligibility, report};
-use crate::request::{Backend, Cpu, Depth, Mode, Request, Seed, Walk};
+use crate::request::{Backend, Cpu, Depth, Request, Seed, Walk};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -17,18 +17,12 @@ use warpspec_interp::{
 
 pub(super) fn check(
     r: Request,
+    plan: WalkPlan,
     cpu_option: Option<CpuOnly>,
     mut output: report::Output,
     effects: &std::sync::Arc<CheckEffects>,
     cache: Option<&crate::cache::Store>,
 ) -> ExitCode {
-    let Mode::Walk(w) = r.mode else {
-        unreachable!()
-    };
-    let plan = match plan(w, &r.options, output.tlc.is_some()) {
-        Ok(plan) => plan,
-        Err(stop) => return output.stop(stop),
-    };
     // nothing shares the printer before its search starts
     if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
         tlc.simulation_seed = Some(plan.options.startup_seed as i64);
@@ -356,6 +350,7 @@ fn execute(
     let warm_meta = (matches!(engine, Engine::Jit)
         && output.tlc.is_none()
         && !input.startup.had_effects
+        && !ready.startup_observed_run_config()
         && input.output.prints.is_empty()
         && input.plan.alias.is_none()
         && input.plan.postconditions.is_empty()

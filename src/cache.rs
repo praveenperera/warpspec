@@ -805,10 +805,6 @@ impl Store {
         let Ok(manifest) = key::source_manifest(&self.spec, &self.options) else {
             return;
         };
-        // specs referencing TLCGet may observe worker count or runtime state across threads
-        if manifest.mentions_tlc_get {
-            return;
-        }
         let Ok(sources) = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options)
         else {
             return;
@@ -883,8 +879,9 @@ pub(crate) fn load_warm_startup(
         }
     }
     for shadow in &warm.absent_shadows {
-        if std::fs::symlink_metadata(shadow).is_ok() {
-            return None;
+        match std::fs::symlink_metadata(shadow) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
         }
     }
     let code_key = Key::parse(&warm.code_key)?;

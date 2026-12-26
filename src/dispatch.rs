@@ -376,11 +376,18 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     if plan.depth.is_some() {
         r.options.workers = 1;
     }
+    let walk_plan = match &r.mode {
+        Mode::Walk(w) => match simulate::plan(w.clone(), &r.options, output.tlc.is_some()) {
+            Ok(plan) => Some(plan),
+            Err(stop) => return output.stop(stop),
+        },
+        Mode::Bfs | Mode::Continue | Mode::Dfid(_) => None,
+    };
     let effects = match CheckEffects::new() {
         Ok(owner) => owner,
         Err(e) => return output.stop(Stop::Fault(format!("the check's effects: {e}"))),
     };
-    output = match warm::try_run(&r, &plan, &pinned, output, &effects) {
+    output = match warm::try_run(&r, &plan, walk_plan.as_ref(), &pinned, output, &effects) {
         warm::WarmRun::Done(code) => return code,
         warm::WarmRun::Fallthrough(output) => *output,
     };
@@ -404,9 +411,10 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         Ok(cache) => cache,
         Err(e) => return output.stop(Stop::Fault(format!("{e}"))),
     };
-    if matches!(r.mode, Mode::Walk(_)) {
+    if let Some(walk_plan) = walk_plan {
         return simulate::check(
             r,
+            walk_plan,
             plan.cpu_only.first().copied(),
             output,
             &effects,
@@ -1324,6 +1332,7 @@ fn execute(
         && plan.graph.is_none()
         && !plan.storage.checkpoint.active()
         && !input.startup.had_effects
+        && !ready.startup_observed_run_config()
         && input.output.prints.is_empty()
         && input.plan.alias.is_none()
         && input.plan.postconditions.is_empty()

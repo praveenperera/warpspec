@@ -28,7 +28,7 @@ use warpspec_interp::{
 
 use crate::{
     cache::{LoadedWarmStartup, WarmStartupMeta},
-    dispatch::{CheckEffects, Engine, Path, Plan, simulate},
+    dispatch::{CheckEffects, Engine, Path, Plan},
     install::Pinned,
     progress, report,
     request::{Backend, Cpu, Mode, Request},
@@ -50,6 +50,7 @@ pub(super) enum WarmRun {
 pub(super) fn try_run(
     r: &Request,
     plan: &Plan,
+    walk_plan: Option<&warpspec_interp::WalkPlan>,
     pinned: &Pinned,
     mut output: report::Output,
     effects: &Arc<CheckEffects>,
@@ -57,19 +58,11 @@ pub(super) fn try_run(
     if !eligible(r, plan, &output) {
         return WarmRun::Fallthrough(Box::new(output));
     }
-    let walk_plan = match &r.mode {
-        Mode::Bfs => None,
-        Mode::Walk(w) => {
-            let Ok(wp) = simulate::plan(w.clone(), &r.options, false) else {
-                return WarmRun::Fallthrough(Box::new(output));
-            };
-            if wp.options.file.is_some() || wp.options.refuse_draws {
-                return WarmRun::Fallthrough(Box::new(output));
-            }
-            Some(wp)
-        }
-        Mode::Continue | Mode::Dfid(_) => return WarmRun::Fallthrough(Box::new(output)),
-    };
+    if let Some(wp) = walk_plan
+        && (wp.options.file.is_some() || wp.options.refuse_draws)
+    {
+        return WarmRun::Fallthrough(Box::new(output));
+    }
     let Some(loaded) = crate::cache::load_warm_startup(
         &r.spec,
         &r.cfg,
@@ -91,7 +84,7 @@ pub(super) fn try_run(
     if warm.liveness && plan.live_spill_ram.is_some() {
         return WarmRun::Fallthrough(Box::new(output));
     }
-    let Some(request) = build_request(&warm, &jit.model, walk_plan.as_ref()) else {
+    let Some(request) = build_request(&warm, &jit.model, walk_plan) else {
         return WarmRun::Fallthrough(Box::new(output));
     };
     let jit_inputs = CachedInputs {
@@ -134,7 +127,7 @@ pub(super) fn try_run(
     if !matches!(registers, Registers::Unchanged {}) {
         return WarmRun::Fallthrough(Box::new(output));
     }
-    let final_report = match (&walk_plan, claim.outcome()) {
+    let final_report = match (walk_plan, claim.outcome()) {
         (None, SearchExit::Bfs(BfsExit::Finished { totals, roots }))
             if totals.initial == warm.init_generated =>
         {

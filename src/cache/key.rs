@@ -169,7 +169,6 @@ impl Sources {
 pub(crate) struct SourceManifest {
     pub(crate) modules: Vec<(PathBuf, [u8; 32])>,
     pub(crate) absent_shadows: Vec<PathBuf>,
-    pub(crate) mentions_tlc_get: bool,
 }
 
 /// Lightweight pre-startup cache key hashed from `spec` and `cfg` bytes and normalized options
@@ -210,39 +209,56 @@ pub(crate) fn pre_startup_key(
     Ok(finish(hash, CODE_BUILD))
 }
 
-/// Collects the on-disk reached modules and built-in shadow paths for a cold run
+/// Collects the on-disk reached modules and higher-priority search-path shadow candidates for
+/// a cold run so a warm hit invalidates whenever any loaded module changes or a higher-priority
+/// directory gains a shadowing `<Module>.tla` file
 pub(crate) fn source_manifest(spec: &Path, opts: &Options) -> Result<SourceManifest> {
-    let checked = check_file(spec, &library(opts));
-    let mut search_dirs = Vec::new();
-    search_dirs.extend(opts.lib_first.iter().cloned());
-    if let Some(parent) = spec.parent() {
-        search_dirs.push(if parent.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            parent.to_path_buf()
-        });
+    let lib = library(opts);
+    let checked = check_file(spec, &lib);
+    if checked.sources().is_empty() {
+        return Err(eyre!("could not resolve module manifest for warm cache"));
     }
-    search_dirs.extend(opts.libs.iter().cloned());
+    let root_dir = spec
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let search_dirs: Vec<PathBuf> = lib
+        .path()
+        .iter()
+        .map(|dir| match dir {
+            warpspec_syntax::SearchDir::RootDir => root_dir.clone(),
+            warpspec_syntax::SearchDir::Dir(d) => d.clone(),
+        })
+        .collect();
 
     let mut modules = Vec::new();
     let mut seen_modules = BTreeSet::new();
     let mut absent_shadows = BTreeSet::new();
-    let mut mentions_tlc_get = false;
     for source in checked.sources() {
-        if let Some(path) = &source.path {
-            if source.text.contains("TLCGet") {
-                mentions_tlc_get = true;
-            }
-            if path != spec && seen_modules.insert(path.clone()) {
+        if source.parsed == 0 {
+            continue;
+        }
+        let file_name = format!("{}.tla", source.name);
+        if let Some(path) = &source.path
+            && path != spec
+        {
+            if seen_modules.insert(path.clone()) {
                 let bytes = fs::read(path)?;
                 let digest: [u8; 32] = Sha256::digest(&bytes).into();
                 modules.push((path.clone(), digest));
             }
-        } else {
-            if source.name.as_ref() != "TLC" && source.text.contains("TLCGet") {
-                mentions_tlc_get = true;
+            let resolved_canon = fs::canonicalize(path).ok();
+            for dir in &search_dirs {
+                let cand = dir.join(&file_name);
+                if cand == *path
+                    || (resolved_canon.is_some() && fs::canonicalize(&cand).ok() == resolved_canon)
+                {
+                    break;
+                }
+                absent_shadows.insert(cand);
             }
-            let file_name = format!("{}.tla", source.name);
+        } else {
             for dir in &search_dirs {
                 absent_shadows.insert(dir.join(&file_name));
             }
@@ -251,7 +267,6 @@ pub(crate) fn source_manifest(spec: &Path, opts: &Options) -> Result<SourceManif
     Ok(SourceManifest {
         modules,
         absent_shadows: absent_shadows.into_iter().collect(),
-        mentions_tlc_get,
     })
 }
 

@@ -673,6 +673,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.m.output.messages.borrow().clone()
     }
 
+    /// Whether startup observed run-level CLI settings (`TLCGet("config").worker`, or walk
+    /// parameters in simulation mode) outside the spec's options
+    pub fn startup_observed_run_config(&self) -> bool {
+        self.m.startup.observed_run_config.get()
+    }
+
     /// Whether the configured search checks deadlocks
     pub fn checks_deadlock(&self) -> bool {
         self.prog.check_deadlock

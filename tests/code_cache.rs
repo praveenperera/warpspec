@@ -981,3 +981,257 @@ Next == x' = x
     assert_eq!(r2["stats"]["distinct"], 3, "{r2}");
     assert_ne!(r2["cache"]["key"], r1["cache"]["key"], "{r2}");
 }
+
+#[test]
+fn earlier_search_path_module_invalidates_warm_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let lib = root.join("lib");
+    let cache = root.join("cache");
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(
+        lib.join("Helper.tla"),
+        "---- MODULE Helper ----\nLimit == 4\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Main.tla"),
+        "\
+---- MODULE Main ----
+EXTENDS Naturals, Helper
+VARIABLE x
+Init == x = 0
+Next == x < Limit /\\ x' = x + 1
+Inv == x < 7
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Main.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let run = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "Main.tla",
+                "Main.cfg",
+                "--lib",
+                "lib",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                "1",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    // Cold run resolves lib/Helper.tla (Limit == 4 -> Inv holds) and writes .wswarm
+    let (c1, r1) = run(&[]);
+    assert_eq!(c1, Some(0), "{r1}");
+    assert_eq!(r1["stats"]["distinct"], 5, "{r1}");
+    assert_eq!(
+        fs::read_dir(cache.join("v1/warm")).unwrap().count(),
+        1,
+        "expected .wswarm entry after passing run"
+    );
+
+    // Adding ./Helper.tla (higher priority than --lib lib) with Limit == 9 must invalidate
+    // .wswarm and violate Inv (exit 12), matching --no-cache
+    fs::write(
+        root.join("Helper.tla"),
+        "---- MODULE Helper ----\nLimit == 9\n====\n",
+    )
+    .unwrap();
+    let (c_warm, r_warm) = run(&[]);
+    let (c_cold, r_cold) = run(&["--no-cache"]);
+    assert_eq!(c_cold, Some(12), "{r_cold}");
+    assert_eq!(
+        c_warm,
+        Some(12),
+        "higher-priority ./Helper.tla must invalidate .wswarm: {r_warm}"
+    );
+    assert_eq!(r_warm["result"], "violation", "{r_warm}");
+}
+
+#[test]
+fn cfg_override_tlcget_worker_invalidates_warm_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    fs::write(
+        root.join("CfgWorker.tla"),
+        "\
+---- MODULE CfgWorker ----
+EXTENDS Naturals
+CONSTANT W(_)
+ASSUME W(\"config\").worker = 1
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 2
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("CfgWorker.cfg"),
+        "CONSTANT W <- TLCGet\nINIT Init\nNEXT Next\n",
+    )
+    .unwrap();
+
+    let run = |threads: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "CfgWorker.tla",
+                "CfgWorker.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                threads,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    // --threads 1 satisfies ASSUME W("config").worker = 1 and must not persist .wswarm
+    let (c1, r1) = run("1");
+    assert_eq!(c1, Some(0), "{r1}");
+    assert!(
+        !cache.join("v1/warm").exists()
+            || fs::read_dir(cache.join("v1/warm"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "startup observing TLCGet(\"config\").worker through cfg override must not write .wswarm"
+    );
+
+    // --threads 2 must fail the ASSUME (exit 10), never hitting a warm ok entry
+    let (c2, r2) = run("2");
+    assert_eq!(
+        c2,
+        Some(10),
+        "cfg-overridden TLCGet(\"config\").worker must fail at --threads 2: {r2}"
+    );
+}
+
+#[test]
+fn warm_simulation_without_seed_preserves_seed_on_violation_fallthrough() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    // Depth 1 stays at x \in {1, 2} (Inv holds, populates .wswarm); depth 2 reaches x \in {3, 4}
+    // (always violates Inv, forcing warm fallthrough with the exact resolved seed and choosing
+    // the branch x = 1 vs x = 2 according to that seed)
+    fs::write(
+        root.join("SimSeed.tla"),
+        "\
+---- MODULE SimSeed ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Step0A == x = 0 /\\ x' = 1
+Step0B == x = 0 /\\ x' = 2
+Step1 == x \\in {1, 2} /\\ x' = x + 2
+Next == Step0A \\/ Step0B \\/ Step1
+Inv == x < 3
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("SimSeed.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let run = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
+            .env_remove("XDG_CACHE_HOME")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .args([
+                "check",
+                "SimSeed.tla",
+                "SimSeed.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                "1",
+                "--simulate",
+                "--traces",
+                "1",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        (output.status.code(), json)
+    };
+
+    // Warm the .wswarm entry with a passing depth-1 walk
+    let (c_warm, r_warm) = run(&["--depth", "1", "--seed", "1"]);
+    assert_eq!(c_warm, Some(0), "{r_warm}");
+    assert_eq!(
+        fs::read_dir(cache.join("v1/warm")).unwrap().count(),
+        1,
+        "expected .wswarm entry after passing simulation"
+    );
+
+    // Run depth 2 without --seed: warm shortcut runs with a single resolved seed, hits the
+    // violation, falls through with that exact seed, and reports a reproducible failing trace
+    let (c_fail, r_fail) = run(&["--depth", "2"]);
+    assert_eq!(c_fail, Some(12), "{r_fail}");
+    assert_eq!(r_fail["result"], "violation", "{r_fail}");
+    let seed = r_fail["simulation"]["seed"]
+        .as_u64()
+        .expect("reported simulation seed");
+    let (c_replay, r_replay) = run(&["--depth", "2", "--seed", &seed.to_string(), "--no-cache"]);
+    assert_eq!(c_replay, Some(12), "{r_replay}");
+    assert_eq!(r_fail["trace"], r_replay["trace"], "{r_fail} vs {r_replay}");
+    for field in [
+        "seed",
+        "traces",
+        "depth",
+        "traces_completed",
+        "states_generated",
+        "failing_trace",
+        "init",
+        "init_generated",
+    ] {
+        assert_eq!(
+            r_fail["simulation"][field], r_replay["simulation"][field],
+            "simulation.{field} mismatch: {r_fail} vs {r_replay}"
+        );
+    }
+}
