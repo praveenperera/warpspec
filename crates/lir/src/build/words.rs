@@ -26,7 +26,9 @@ pub fn mask(width: u32) -> u64 {
     }
 }
 
-const _: () = assert!(warpspec_abi::MAX_WORDS <= u32::MAX as usize / 64);
+const _: () = {
+    assert!(warpspec_abi::MAX_WORDS <= u32::MAX as usize / 64);
+};
 
 /// The most words a carrier or state may have, the widest state the ABI supports
 pub const MAX_WORDS: u32 = warpspec_abi::MAX_WORDS as u32;

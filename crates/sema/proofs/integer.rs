@@ -24,8 +24,12 @@ fn check(p: IntegerPolicy, result: Result<i64, Fault>, expected: i128) {
         assert!(matches!(result, Ok(n) if i128::from(n) == expected));
     } else {
         match p {
-            IntegerPolicy::Math => assert!(matches!(result, Err(Fault::Unsupported(_)))),
-            IntegerPolicy::Tlc32 => assert!(matches!(result, Err(Fault::Overflow(_)))),
+            IntegerPolicy::Math => {
+                assert!(matches!(result, Err(Fault::Unsupported(_))));
+            }
+            IntegerPolicy::Tlc32 => {
+                assert!(matches!(result, Err(Fault::Overflow(_))));
+            }
         }
     }
 }

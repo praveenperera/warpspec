@@ -9,10 +9,11 @@
 //! output instead. TLC is a dev-time oracle only, so CI checks warpspec against the file
 //!
 //! A cell warpspec refuses, such as `--compact` under a `VIEW`, must stop with that refusal
-//! (exit 1, `stopped`) rather than answer: a refusal is never a wrong answer. Liveness
-//! counterexamples are warpspec's shortest lasso, not TLC's (docs/architecture.md), so a lasso
-//! cell checks TLC's verdict and counts, that the lasso violates the property, and that every
-//! backend and storage mode prints the same lasso
+//! (exit 1, `stopped`) rather than answer: a refusal is never a wrong answer. A liveness
+//! counterexample goes by the shortest stem into the first fair accepting component the search
+//! completes, not by TLC's lasso (docs/architecture.md), so a lasso cell checks TLC's verdict
+//! and counts, that the lasso is a fair behavior violating the property, and that every backend
+//! and storage mode prints the same lasso
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -47,6 +48,9 @@ struct Rep {
     type_ok: &'static str,
     /// Whether the compiled layout stores `v` this way
     layout: fn(&VarRepr) -> bool,
+    /// Why the compiler declines `VIEW View`, which the interpreter answers: `VSize` reads into
+    /// a `v` held behind an arena handle, and a VIEW's key is computed without the arena
+    view_decline: Option<&'static str>,
 }
 
 /// One word of packed record fields
@@ -59,30 +63,37 @@ const PACKED: Rep = Rep {
     size: "v.a",
     type_ok: "v \\in [a : 0..3, b : BOOLEAN]",
     layout: |r| matches!(r, VarRepr::Record(fields) if fields.len() == 2),
+    view_decline: None,
 };
 
-/// A sparse set of records over a universe of 6000, too wide for a bitset
+/// A sparse set of records whose `from` steps through 1..6002, a universe too wide for a bitset
 const SPARSE: Rep = Rep {
     name: "sparse",
     constants: "",
     cfg_constants: "",
     init: "{}",
-    step: "IF Cardinality(v) < 2 THEN v \\cup {[from |-> 1000 * x + Len(s) + 1, tag |-> \"t\"]} ELSE {}",
+    step: "IF Cardinality(v) < 2 THEN v \\cup {[from |-> 3000 * x + Len(s) + 1, tag |-> \"t\"]} ELSE {}",
     size: "Cardinality(v)",
-    type_ok: "v \\subseteq [from : 1..3000, tag : {\"t\", \"u\"}]",
+    type_ok: "v \\subseteq [from : 1..7000, tag : {\"t\", \"u\"}]",
     layout: |r| matches!(r, VarRepr::SparseSet { .. }),
+    view_decline: None,
 };
 
-/// A sequence of sequences, whose `Seq(Seq(Nat))` type has no packed layout
+/// A record whose fields come and go, each a sequence. A packed layout holds a function on a
+/// changing domain only where each of its values takes one leaf, so this one needs a handle
 const INTERNED: Rep = Rep {
     name: "interned",
     constants: "",
     cfg_constants: "",
-    init: "<<>>",
-    step: "IF Len(v) < 2 THEN Append(v, [j \\in 1..Len(v) |-> j + x]) ELSE Tail(v)",
-    size: "Len(v)",
-    type_ok: "v \\in Seq(Seq(Nat))",
+    init: "[a |-> <<>>]",
+    step: "LET key == IF x = 1 THEN \"b\" ELSE \"c\" IN \
+           IF Cardinality(DOMAIN v) < 2 \
+           THEN [k \\in DOMAIN v \\cup {key} |-> IF k = key THEN s ELSE v[k]] \
+           ELSE [a |-> s]",
+    size: "Cardinality(DOMAIN v)",
+    type_ok: "DOMAIN v \\subseteq {\"a\", \"b\", \"c\"} /\\ \\A k \\in DOMAIN v : v[k] \\in Seq(0..2)",
     layout: |r| matches!(r, VarRepr::Interned),
+    view_decline: Some("DOMAIN of a value whose sort is no function"),
 };
 
 /// `NULL` or one of 70 records, a variant record with a model value
@@ -95,6 +106,7 @@ const NULLABLE: Rep = Rep {
     size: "IF v = NULL THEN 0 ELSE (v.a % 3) + 1",
     type_ok: "v = NULL \\/ v.a \\in 0..70",
     layout: |r| matches!(r, VarRepr::Enum { .. } | VarRepr::Interned),
+    view_decline: Some("an equality of a Dynamic with a Model"),
 };
 
 /// Every representation the matrix crosses; a wide (N-word) payload joins as one more entry
@@ -255,7 +267,7 @@ enum Storage {
     /// `--compact 2^14`
     Compact,
     /// A compact set of 64 buckets spilling to disk with no host memory (`--spill-ram 0`); for
-    /// a liveness model, which refuses `--compact`, the liveness pass's own spill tier
+    /// a liveness model, the liveness pass's own spill tier
     Spill,
     /// The plain table keyed on 128-bit fingerprints (`--fp128`), which must answer exactly
     /// as the 64-bit one does
@@ -309,15 +321,21 @@ enum Want<'a> {
     Refused(&'static str),
 }
 
-/// Why warpspec refuses a cell, if it does
-fn refusal(model: Model, storage: Storage) -> Option<&'static str> {
+/// Why the compiler declines a model, if it does: a forced backend then refuses the check and
+/// the default one leaves it to the interpreter
+fn decline(rep: &Rep, model: Model) -> Option<&'static str> {
+    (model == Model::View).then_some(rep.view_decline).flatten()
+}
+
+/// Why warpspec refuses a cell on `backend`, if it does
+fn refusal(rep: &Rep, model: Model, storage: Storage, backend: &str) -> Option<&'static str> {
     if model == Model::View && matches!(storage, Storage::Compact | Storage::Spill) {
         return Some("--compact under the cfg's VIEW is not supported");
     }
-    if model.liveness() && storage == Storage::Compact {
-        return Some("--compact needs --skip-liveness");
+    if backend == AUTO_COLD {
+        return None;
     }
-    None
+    decline(rep, model)
 }
 
 /// The cells of one model: every storage mode, and the flags that model exercises
@@ -518,15 +536,7 @@ fn check(
 }
 
 /// Checks one report against TLC's recorded answer
-fn agrees(
-    what: &str,
-    rep: &Rep,
-    model: Model,
-    code: Option<i32>,
-    v: &Value,
-    tlc: &Value,
-    extra: Extra,
-) {
+fn agrees(what: &str, code: Option<i32>, v: &Value, tlc: &Value, extra: Extra) {
     let exit = tlc["exit"].as_i64().expect("an exit code") as i32;
     if extra == Extra::Continue {
         // TLC's -continue exits 0 past invariant violations; `warpspec check --continue` exits
@@ -551,22 +561,8 @@ fn agrees(
         0 => assert_eq!(stats(v), stats(tlc), "{what}: {v}"),
         12 => {
             assert_eq!(v["violation"]["property"], tlc["violation"], "{what}: {v}");
-            if rep.name == "sparse"
-                && model == Model::ConstraintViol
-                && v["cpu_backend"] != "interp"
-            {
-                // the compiled model checks the invariant before CONSTRAINT prunes the
-                // successor, so it catches the violation, but cannot print a pruned
-                // successor's sparse set; tier 0 prints it as TLC does
-                assert!(
-                    v["trace"].is_null(),
-                    "{what}: expected untraced sparse pruned violation: {v}"
-                );
-                assert_eq!(v["runner"]["trace_unprintable"], true, "{what}: {v}");
-            } else {
-                assert!(v["trace"].is_array(), "{what}: expected trace: {v}");
-                assert_eq!(json!(trace_of(&v["trace"])), tlc["trace"], "{what}: {v}");
-            }
+            assert!(v["trace"].is_array(), "{what}: expected trace: {v}");
+            assert_eq!(json!(trace_of(&v["trace"])), tlc["trace"], "{what}: {v}");
         }
         13 => {
             assert_eq!(stats(v), stats(tlc), "{what}: {v}");
@@ -598,7 +594,7 @@ fn matrix(rep: &Rep, backend: &str) {
                 rep.name,
                 model.name()
             );
-            let want = match refusal(model, storage) {
+            let want = match refusal(rep, model, storage, backend) {
                 Some(r) => Want::Refused(r),
                 None => Want::Tlc(
                     answers
@@ -644,19 +640,31 @@ fn matrix(rep: &Rep, backend: &str) {
                 Want::Refused(text) => {
                     assert_eq!(code, Some(1), "{what}: {v}");
                     assert_eq!(v["result"], "stopped", "{what}: {v}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{what}: {v}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{what}: {v}");
                     let msg = v["error"]["message"].as_str().unwrap_or_default();
                     assert!(msg.contains(text), "{what}: {v}");
                 }
                 Want::Tlc(tlc) => {
-                    agrees(&what, rep, model, code, &v, tlc, extra);
+                    agrees(&what, code, &v, tlc, extra);
                     if backend == AUTO_COLD {
                         // tier 0 reports where it checks the spec, and the compiled model the
-                        // default backend picks where tier 0 promotes or declines it
+                        // default backend picks where tier 0 promotes or declines it. Where the
+                        // compiler declines the spec only the interpreter answers, as a fallback
+                        // when the decline comes before tier 0's probe finishes
                         let by = v["cpu_backend"].as_str().unwrap_or_default();
-                        if v["tier0"]["outcome"] == "checked" {
-                            assert_eq!(by, "interp", "{what}: {v}");
-                        } else {
-                            assert!(matches!(by, "jit" | "rustc"), "{what}: {v}");
+                        let tier0 = &v["tier0"];
+                        match (tier0["outcome"].as_str(), decline(rep, model)) {
+                            (Some("checked"), _) => assert_eq!(by, "interp", "{what}: {v}"),
+                            (Some("fallback"), Some(why)) => {
+                                assert_eq!(by, "interp", "{what}: {v}");
+                                let reason = tier0["reason"].as_str().unwrap_or_default();
+                                assert!(reason.contains(why), "{what}: {v}");
+                            }
+                            (_, None) => {
+                                assert!(matches!(by, "jit" | "rustc"), "{what}: {v}");
+                            }
+                            (_, Some(_)) => panic!("{what}: no answer to a decline: {v}"),
                         }
                     } else {
                         assert_eq!(v["cpu_backend"], backend, "{what}: {v}");
@@ -734,7 +742,7 @@ fn assert_layout(rep: &Rep, what: &str) {
 enum VVal {
     Packed { a: i64, b: bool },
     Sparse(BTreeSet<(i64, String)>),
-    Interned(Vec<Vec<i64>>),
+    Interned(BTreeMap<String, Vec<i64>>),
     Nullable(Option<i64>),
 }
 
@@ -887,22 +895,6 @@ fn parse_int_seq(s: &str) -> Result<Vec<i64>, String> {
         .collect()
 }
 
-fn parse_int_seq_seq(s: &str) -> Result<Vec<Vec<i64>>, String> {
-    let t = s.trim();
-    let inner = t
-        .strip_prefix("<<")
-        .and_then(|r| r.strip_suffix(">>"))
-        .ok_or_else(|| format!("expected sequence of sequences, got `{t}`"))?
-        .trim();
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
-    split_top_level(inner, ",")?
-        .into_iter()
-        .map(parse_int_seq)
-        .collect()
-}
-
 fn parse_record(s: &str) -> Result<BTreeMap<String, String>, String> {
     let t = s.trim();
     let inner = t
@@ -1006,7 +998,12 @@ fn parse_v(rep: &Rep, s: &str) -> Result<VVal, String> {
             }
             Ok(VVal::Sparse(out))
         }
-        "interned" => Ok(VVal::Interned(parse_int_seq_seq(t)?)),
+        "interned" => Ok(VVal::Interned(
+            parse_record(t)?
+                .into_iter()
+                .map(|(k, seq)| Ok((k, parse_int_seq(&seq)?)))
+                .collect::<Result<_, String>>()?,
+        )),
         "nullable" => {
             if t == "NULL" {
                 Ok(VVal::Nullable(None))
@@ -1146,7 +1143,7 @@ fn init_state(rep: &Rep) -> XState {
     let v = match rep.name {
         "packed" => VVal::Packed { a: 0, b: false },
         "sparse" => VVal::Sparse(BTreeSet::new()),
-        "interned" => VVal::Interned(Vec::new()),
+        "interned" => VVal::Interned(BTreeMap::from([("a".to_string(), Vec::new())])),
         "nullable" => VVal::Nullable(None),
         other => panic!("unknown representation `{other}`"),
     };
@@ -1168,19 +1165,20 @@ fn v_step(v: &VVal, s: &[i64], x: i64) -> VVal {
         VVal::Sparse(set) => {
             if set.len() < 2 {
                 let mut next = set.clone();
-                next.insert((1000 * x + s.len() as i64 + 1, "t".to_string()));
+                next.insert((3000 * x + s.len() as i64 + 1, "t".to_string()));
                 VVal::Sparse(next)
             } else {
                 VVal::Sparse(BTreeSet::new())
             }
         }
-        VVal::Interned(seq) => {
-            if seq.len() < 2 {
-                let mut next = seq.clone();
-                next.push((1..=seq.len() as i64).map(|j| j + x).collect());
+        VVal::Interned(fields) => {
+            if fields.len() < 2 {
+                let key = if x == 1 { "b" } else { "c" };
+                let mut next = fields.clone();
+                next.insert(key.to_string(), s.to_vec());
                 VVal::Interned(next)
             } else {
-                VVal::Interned(seq[1..].to_vec())
+                VVal::Interned(BTreeMap::from([("a".to_string(), s.to_vec())]))
             }
         }
         VVal::Nullable(opt) => VVal::Nullable(match opt {

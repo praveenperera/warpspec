@@ -490,13 +490,28 @@ fn agrees_with_successors(
     Ok(())
 }
 
-/// `RuntimeEffect` has two invariants (`TypeOK = 1`, `Mixed = 2`): `Mixed`'s `Assert` raises
+/// The packed set cannot tell whether TLC uses a lazy product's membership test
+#[test]
+fn trace_kernels_trap_on_runtime_product_membership() {
+    let m = model("runtime_effect");
+    let it = interp(&m);
+    // x = 3 reaches membership with the product's one element present
+    let s = [8 | 3];
+    let want = interp_traced(&m, &it, &s).expect("interpreter trace");
+    assert_eq!(
+        want.code,
+        warpspec_abi::INV_OVERFLOW | warpspec_abi::TrapReason::MixedKinds.to_inv_bits() | 2
+    );
+    assert_eq!(ptx_traced(&ptx(&m), m.meta.words, 1, &s), Some(want));
+}
+
+/// `ListedRuntimeEffect` has two invariants (`TypeOK = 1`, `Mixed = 2`): `Mixed`'s `Assert` raises
 /// `INV_EVAL_ERROR | 2`, its guarded `TLCSet("exit", TRUE)` traps with `TrapReason::Unsupported`,
 /// its `<<1, 2>> \in f` evaluates cleanly (`0` when `f = {<<1, 2>>}`, `2` when `f = {}`), and
 /// `x # 4` violates `Mixed` (`2`)
 #[test]
 fn trace_kernels_preserve_runtime_effect_order() {
-    let m = model("runtime_effect");
+    let m = model("listed_runtime_effect");
     assert_eq!(m.meta.invariant_names, ["TypeOK", "Mixed"]);
     let it = interp(&m);
     let p = ptx(&m);

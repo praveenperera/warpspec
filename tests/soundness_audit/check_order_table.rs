@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::harness::AUTO_COLD;
-use crate::support::{check, tlc, write_spec};
+use crate::support::{check, check_all_modes, stopped_counts, tlc, write_spec};
 
 /// The engines, in the order a case's [`Case::runs`] names them
 const BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
@@ -368,6 +368,32 @@ fn assert_trace(at: &str, v: &Value, xs: &[i64]) {
         .unwrap_or_default();
     let want: Vec<Value> = xs.iter().map(|&x| Value::from(x)).collect();
     assert_eq!(trace, want, "{at}: {v}");
+}
+
+/// A pruned step still raises the first false Assert, not a generic evaluation error
+#[test]
+fn pruned_action_property_preserves_the_first_assert() {
+    let dir = tempfile::tempdir().unwrap();
+    check_all_modes(
+        dir.path(),
+        "PrunedChecksOrder",
+        include_str!("../../specs/regress/PrunedChecksOrder.tla"),
+        include_str!("../../specs/regress/PrunedChecksOrder.cfg"),
+        |at, code, v| {
+            assert_eq!(code, Some(14), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "action_property_assert", "{at}: {v}");
+            assert_eq!(v["error"]["property"], "Prop", "{at}: {v}");
+            assert_eq!(
+                v["error"]["message"].as_str().unwrap().lines().last(),
+                Some(r#""first""#),
+                "{at}: {v}"
+            );
+            assert_eq!(stopped_counts(v), (1, 3, 1), "{at}: {v}");
+            assert_trace(at, v, &[0, 1]);
+            assert_eq!(v["trace"][1]["pruned"], true, "{at}: {v}");
+        },
+    );
 }
 
 /// Asserts `warpspec check`'s report `v`, exiting `code`, is TLC's answer `want`
