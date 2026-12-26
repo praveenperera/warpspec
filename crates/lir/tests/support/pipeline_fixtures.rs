@@ -132,6 +132,7 @@ fn sources(name: &str) -> (&'static str, &'static str, &'static str, Case) {
         "abi_faults" => (PTX, "AbiFaults", "AbiFaults", IntBits(4)),
         "host_module_fault" => paired(LOCAL, "HostModuleFault"),
         "host_swap_record" => paired(LOCAL, "HostSwapRecord"),
+        "packed_invariant_fault" => paired(LOCAL, "PackedInvariantFault"),
         "cardinality_fault" => paired(PTX, "CardinalityFault"),
         "fork_fault" => paired(PTX, "ForkFault"),
         "fork_violation" => paired(PTX, "ForkViolation"),
