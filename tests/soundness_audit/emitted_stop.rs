@@ -1,26 +1,21 @@
 //! Where TLC's one worker stops inside one state's expansion. TLC checks each successor as
-//! Next emits it, so the failure that stops it, the failures it reports before that, and its
-//! totals all follow the order Next emits successors in, not just the state being expanded.
-//! `-continue` once picked its stop by the expanded state and the kind of failure, reporting a
-//! false invariant on a successor emitted after the Assert that stops TLC, or stopping on an
-//! invariant's error there and then finding no totals for it; it printed the expanded level as
-//! the depth where a successor queued before the stop puts TLC a level deeper. A one-worker
-//! VIEW search printed its counts from before the failing level, and the JIT counted a pruned
-//! successor as generated only once the state's expansion ended. Pinned TLC gives every
-//! verdict, count and depth below. WarpSpec shows a repeated Next error and trace once, with
-//! the call stack from replay.
+//! Next emits it, so the stopping failure, earlier violations, and totals follow emission order.
+//! A successor queued before the stop can increase the reported depth. The counts include
+//! pruned successors that Next emitted before the stop, including under VIEW.
+//! With `-continue`, TLC prints a fatal Next Assert and its trace again during call-stack
+//! replay. It prints the nested-expression stack, closing totals, and depth once.
 
 use std::process::Command;
 
-use crate::harness::{SelectCpu, cache_dir, repo, stdout};
+use crate::harness::{self, SelectCpu};
 use crate::support::BACKENDS;
 
-/// What TLC prints at a stop: its exit code, lines it prints, lines it does not
+/// The exit code, message occurrence counts, and absent messages at TLC's stop.
 struct Want {
     spec: &'static str,
     args: &'static [&'static str],
     exit: i32,
-    has: &'static [&'static str],
+    has: &'static [(&'static str, usize)],
     lacks: &'static [&'static str],
 }
 
@@ -31,12 +26,19 @@ const CASES: &[Want] = &[
         args: &["-continue"],
         exit: 14,
         has: &[
-            "Error: The first argument of Assert evaluated to FALSE",
-            "\"first fatal\"",
-            "x = 0\n",
-            "Error: The error occurred when TLC was evaluating the nested",
-            "1 states generated, 1 distinct states found, 0 states left on queue.",
-            "The depth of the complete state graph search is 1.",
+            ("Error: The first argument of Assert evaluated to FALSE", 2),
+            ("\"first fatal\"", 2),
+            ("Error: The behavior up to this point is:", 2),
+            ("x = 0\n", 2),
+            (
+                "Error: The error occurred when TLC was evaluating the nested",
+                1,
+            ),
+            (
+                "1 states generated, 1 distinct states found, 0 states left on queue.",
+                1,
+            ),
+            ("The depth of the complete state graph search is 1.", 1),
         ],
         lacks: &["Invariant Inv is violated", "x = 2"],
     },
@@ -46,11 +48,19 @@ const CASES: &[Want] = &[
         args: &["-continue"],
         exit: 14,
         has: &[
-            "Error: The first argument of Assert evaluated to FALSE",
-            "\"first fatal\"",
-            "x = 0\n",
-            "1 states generated, 1 distinct states found, 0 states left on queue.",
-            "The depth of the complete state graph search is 1.",
+            ("Error: The first argument of Assert evaluated to FALSE", 2),
+            ("\"first fatal\"", 2),
+            ("Error: The behavior up to this point is:", 2),
+            ("x = 0\n", 2),
+            (
+                "Error: The error occurred when TLC was evaluating the nested",
+                1,
+            ),
+            (
+                "1 states generated, 1 distinct states found, 0 states left on queue.",
+                1,
+            ),
+            ("The depth of the complete state graph search is 1.", 1),
         ],
         lacks: &["Evaluating invariant Inv failed", "x = 2"],
     },
@@ -61,12 +71,21 @@ const CASES: &[Want] = &[
         args: &["-continue"],
         exit: 14,
         has: &[
-            "Error: Invariant Inv is violated.",
-            "x = 1",
-            "Error: The first argument of Assert evaluated to FALSE",
-            "\"first fatal\"",
-            "2 states generated, 2 distinct states found, 1 states left on queue.",
-            "The depth of the complete state graph search is 2.",
+            ("Error: Invariant Inv is violated.", 1),
+            ("x = 1\n", 1),
+            ("Error: The first argument of Assert evaluated to FALSE", 2),
+            ("\"first fatal\"", 2),
+            ("Error: The behavior up to this point is:", 3),
+            ("x = 0\n", 3),
+            (
+                "Error: The error occurred when TLC was evaluating the nested",
+                1,
+            ),
+            (
+                "2 states generated, 2 distinct states found, 1 states left on queue.",
+                1,
+            ),
+            ("The depth of the complete state graph search is 2.", 1),
         ],
         lacks: &["x = 3"],
     },
@@ -76,9 +95,12 @@ const CASES: &[Want] = &[
         args: &[],
         exit: 12,
         has: &[
-            "Error: Invariant Inv is violated.",
-            "3 states generated, 3 distinct states found, 1 states left on queue.",
-            "The depth of the complete state graph search is 2.",
+            ("Error: Invariant Inv is violated.", 1),
+            (
+                "3 states generated, 3 distinct states found, 1 states left on queue.",
+                1,
+            ),
+            ("The depth of the complete state graph search is 2.", 1),
         ],
         lacks: &[],
     },
@@ -88,9 +110,12 @@ const CASES: &[Want] = &[
         args: &[],
         exit: 14,
         has: &[
-            "Error: The first argument of Assert evaluated to FALSE",
-            "5 states generated, 5 distinct states found, 3 states left on queue.",
-            "The depth of the complete state graph search is 2.",
+            ("Error: The first argument of Assert evaluated to FALSE", 1),
+            (
+                "5 states generated, 5 distinct states found, 3 states left on queue.",
+                1,
+            ),
+            ("The depth of the complete state graph search is 2.", 1),
         ],
         lacks: &["x = 11"],
     },
@@ -101,9 +126,12 @@ const CASES: &[Want] = &[
         args: &[],
         exit: 12,
         has: &[
-            "Error: Invariant Inv is violated.",
-            "6 states generated, 4 distinct states found, 2 states left on queue.",
-            "The depth of the complete state graph search is 2.",
+            ("Error: Invariant Inv is violated.", 1),
+            (
+                "6 states generated, 4 distinct states found, 2 states left on queue.",
+                1,
+            ),
+            ("The depth of the complete state graph search is 2.", 1),
         ],
         lacks: &[],
     },
@@ -117,13 +145,13 @@ fn one_worker_stops_where_next_emits_the_failure() {
                 .args(["tlc", "-workers", "1"])
                 .args(w.args)
                 .arg(w.spec)
-                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .cpu_backend_env(backend)
-                .current_dir(repo())
+                .current_dir(harness::repo())
                 .output()
                 .expect("run warpspec tlc");
-            let text = stdout(&out);
+            let text = harness::stdout(&out);
             let at = format!("{} {backend}", w.spec);
             assert_eq!(
                 out.status.code(),
@@ -131,8 +159,8 @@ fn one_worker_stops_where_next_emits_the_failure() {
                 "{at}:\n{text}\n{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            for line in w.has {
-                assert_eq!(text.matches(line).count(), 1, "{at}: {line}\n{text}");
+            for &(line, count) in w.has {
+                assert_eq!(text.matches(line).count(), count, "{at}: {line}\n{text}");
             }
             for line in w.lacks {
                 assert!(!text.contains(line), "{at}: {line}\n{text}");
