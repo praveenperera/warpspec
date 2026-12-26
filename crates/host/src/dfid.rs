@@ -429,6 +429,10 @@ fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>, name
                 row.failed = failed.map(|(_, f)| f);
                 return Ok(row);
             }
+            // skipping a property needs the rest of the walk, which split traces cannot recover
+            let Some(PrunedCheck::Invariant { code, .. }) = PrunedCheck::from_code(code) else {
+                return Err(incomplete);
+            };
             // only the non-family stand-in emits kept builds before returning
             // Missing. Without that evidence a single slot can hide a pruned tail
             if named == 0 || named != prefix.len() as u64 || slots.kept.len() != prefix.len()
@@ -437,9 +441,6 @@ fn from_slots<P: Spec>(sink: &Collect<P::St>, slots: ExpansionSlots<P::St>, name
             {
                 return Err(Failure::Unsettled(UNPLACED));
             }
-            let Some(PrunedCheck::Invariant { code, .. }) = PrunedCheck::from_code(code) else {
-                return Err(incomplete);
-            };
             row.action(at, 1)?.members.push(Member::Pruned(code));
         }
         _ => return Err(incomplete),
@@ -508,7 +509,7 @@ impl<P: Spec> Search<P> {
         crate::rt::set_thread_level(Some(level));
         let n = P::successors(&s, self.inline, &mut self.sink);
         if self.sink.interruption.is_some() {
-            return self.resolve_expansion(&s, k, None);
+            return self.resolve_expansion(&s, id, k, None);
         }
         if deadlock_on_expansion(n, self.deadlock, false) {
             return Err(Failure::Deadlock(self.path(None)));
@@ -520,7 +521,7 @@ impl<P: Spec> Search<P> {
             if new {
                 let code = P::invariants_hold(&t);
                 if code != 0 {
-                    return self.resolve_expansion(&s, k, Some((t, code)));
+                    return self.resolve_expansion(&s, id, k, Some((t, code)));
                 }
             }
             self.walk.successor(child, t);
@@ -572,11 +573,27 @@ impl<P: Spec> Search<P> {
         Ok(Some(Encounter::Build(failed)))
     }
 
-    fn resolve_expansion(&mut self, s: &P::St, k: u32, known: Option<(P::St, u32)>) -> Result<(), Failure<P::St>> {
+    fn resolve_expansion(&mut self, s: &P::St, id: usize, k: u32, known: Option<(P::St, u32)>) -> Result<(), Failure<P::St>> {
         let row = expansion::<P>(s, self.walk.path().len() as u64, &self.sink)?;
         let last = k.saturating_add(1) >= self.max_depth;
         let Some(first) = self.pass(&row, known)? else {
-            return Err(Failure::Unsettled(INCOMPLETE));
+            let (None, None, Some(Interruption::Pruned(code))) = (known, row.failed, self.sink.interruption) else {
+                return Err(Failure::Unsettled(INCOMPLETE));
+            };
+            if !matches!(PrunedCheck::from_code(code), Some(PrunedCheck::Property { .. })) {
+                return Err(Failure::Unsettled(INCOMPLETE));
+            }
+            // the pruned successor rules out deadlock. The pass already counted
+            // every action and marked its states, but traversal still needs the edges
+            for action in &row.complete {
+                for member in &action.members {
+                    if let Member::Kept(t) = member {
+                        self.walk.successor(self.marks[&P::fp(t)], *t);
+                    }
+                }
+            }
+            self.walk.expanded(id);
+            return Ok(());
         };
         let (check, state) = match first {
             Encounter::Build(failed) => {
@@ -848,6 +865,46 @@ mod tests {
 
     const BOOM: Event = Event::Fault(Fault::Assert, Stage::Next, 0);
     const RAISED: u32 = INV_EVAL_ERROR | 1;
+    const PROPERTY: u32 = warpspec_abi::PRUNED_PROPERTY | 1;
+
+    #[test]
+    fn skipped_pruned_property_keeps_new_and_seen_edges() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        // the second iteration must follow the already seen edge from Init
+        BUILDS.with_borrow_mut(|row| *row = vec![(0, Pruned(PROPERTY)), (6, Kept(0))]);
+        let v = run::<Script>(false, 3, false, true).unwrap();
+        assert_eq!(v["generated_all"], 7);
+        assert_eq!(v["generated_in_model"], 4);
+        assert_eq!(v["distinct"], 2);
+        assert_eq!(v["extra"]["widths"], json!([1, 1]));
+        assert_eq!(v["dfid"]["complete"], true);
+
+        BUILDS.with_borrow_mut(|row| *row = vec![(0, Pruned(PROPERTY))]);
+        let v = run::<Script>(false, 3, false, true).unwrap();
+        assert_eq!(v["generated_all"], 2);
+        assert_eq!(v["distinct"], 1);
+        assert_eq!(v["dfid"]["complete"], true);
+    }
+
+    #[test]
+    fn skipped_pruned_property_does_not_hide_a_later_failure() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let stop = counted(&[(0, Pruned(PROPERTY)), (6, Kept(1))], 2, 3, 2);
+        assert_eq!(code(&stop), 1);
+        let stop = counted(&[(0, Pruned(PROPERTY)), (6, BOOM)], 2, 2, 1);
+        assert_eq!(stop.fault.unwrap().fault, Fault::Assert);
+    }
+
+    #[test]
+    fn split_traces_cannot_resume_past_a_skipped_property() {
+        let prefix = Collect {
+            out: Vec::new(), gen_all: 1, interruption: Some(Interruption::Pruned(PROPERTY)),
+        };
+        let slots = ExpansionSlots {
+            kept: vec![(6, [2, 0])], pruned: vec![(0, PROPERTY)], overflow: None,
+        };
+        assert!(matches!(from_slots::<Script>(&prefix, slots, 0), Err(Failure::Unsettled(INCOMPLETE))));
+    }
 
     #[test]
     fn a_failed_build_discards_even_checked_members_of_its_action() {

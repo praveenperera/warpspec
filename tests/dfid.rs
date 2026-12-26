@@ -1034,6 +1034,41 @@ Inv == x /= 15
     }
 }
 
+#[test]
+fn skipping_an_action_property_keeps_the_rest_of_the_dfid_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("IgnorePruned.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE IgnorePruned ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \/ (x' = 2)
+Keep == x # 1
+Prop == [][x' # 1]_x
+Inv == x # 99
+====",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nPROPERTY Prop\n",
+    )
+    .unwrap();
+    let spec = spec.to_str().unwrap();
+    let (out, v) = dfid(&[spec], 3);
+    assert_eq!(out.status.code(), Some(13), "{v}");
+    assert_eq!(v["violation"]["property"], "Prop");
+    assert_eq!(v["stats"]["generated"], 2);
+    assert_eq!(v["stats"]["distinct"], 1);
+    assert_eq!(v["trace"][1]["pruned"], true);
+    assert_eq!(v["trace"][1]["vars"]["x"], 1);
+
+    // TLC with Prop omitted still counts the pruned state on all three expansions
+    assert_eq!(passed(&[spec, "--skip-liveness"], 3), (7, 2, 2, true));
+}
+
 /// TLC splits the constant existential into two actions. A domain that reads
 /// x keeps both branches in one action and the assertion then comes first
 #[test]
