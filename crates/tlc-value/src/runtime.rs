@@ -84,7 +84,13 @@ impl Value {
             Self::Model(_) => C::Model,
             Self::Seq(_, Dom::Tuple) => C::Tuple,
             Self::Rec(_, RecordForm::Record) => C::Record,
-            Self::Rec(xs, RecordForm::Function) if xs.order().is_unbuilt() => C::FcnLambda,
+            Self::Seq(xs, _) if xs.order().is_lambda() => C::FcnLambda,
+            Self::Fun(kv, _) if kv.order().is_lambda() => C::FcnLambda,
+            Self::Rec(xs, RecordForm::Function)
+                if xs.order().is_unbuilt() || xs.order().is_lambda() =>
+            {
+                C::FcnLambda
+            }
             Self::LazyFun(_) | Self::Seq(_, Dom::Unbuilt) | Self::Fun(_, Dom::Unbuilt) => {
                 C::FcnLambda
             }
@@ -150,7 +156,11 @@ impl Value {
                 Lazy::Unreduced(_, _, Origin::Enum) => Normalization::Insertion,
                 _ => Normalization::Lazy,
             },
-            _ if self.domain_form() == Some(Dom::Unbuilt) => Normalization::Lazy,
+            _ if self.domain_form() == Some(Dom::Unbuilt)
+                || self.order().is_some_and(Order::is_lambda) =>
+            {
+                Normalization::Lazy
+            }
             _ if self.visiting_slots().is_some() || self.sort_fault().is_some() => {
                 Normalization::Insertion
             }
@@ -467,8 +477,16 @@ impl Value {
             Self::Seq(xs, Dom::Tuple) => Self::Seq(xs.clone(), Dom::Interval),
             Self::Seq(xs, Dom::Unbuilt) => Self::Seq(xs.clone(), Dom::Listed),
             Self::Fun(kv, Dom::Unbuilt) => Self::Fun(kv.clone(), Dom::Listed),
+            Self::Seq(xs, dom) if xs.order().is_lambda() => {
+                Self::Seq(b.entries_of(xs, Order::Sorted)?, *dom)
+            }
+            Self::Fun(kv, dom) if kv.order().is_lambda() => {
+                Self::Fun(b.entries_of(kv, Order::Sorted)?, *dom)
+            }
             // TLC builds the function over the set it was built on, which it holds normalized
-            Self::Rec(fields, RecordForm::Function) if fields.order().is_unbuilt() => {
+            Self::Rec(fields, RecordForm::Function)
+                if fields.order().is_unbuilt() || fields.order().is_lambda() =>
+            {
                 Self::Rec(b.entries_of(fields, Order::Sorted)?, RecordForm::Function)
             }
             Self::Seq(..) | Self::Fun(..) | Self::Rec(..) => self.clone(),

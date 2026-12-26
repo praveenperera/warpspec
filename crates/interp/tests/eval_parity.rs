@@ -641,6 +641,15 @@ fn isfiniteset_and_choose_normalization_match_tlc() {
             "choose_cap_nat_err",
             "(CHOOSE y \\in ((SUBSET {0}) \\cap Nat) : TRUE) = {}",
         ),
+        // `SetOfFcnsValue.size()` does not cache, and `{} # S` dispatches on `{}` without caching `S`
+        (
+            "choose_funset_after_card_err",
+            r#"LET S == [{} -> (SUBSET {x, "a"})] IN Cardinality(S) = 1 /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+        ),
+        (
+            "choose_funset_after_rhs_neq_err",
+            r#"LET S == [{} -> (SUBSET {x, "a"})] IN {} # S /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+        ),
     ] {
         check_inv(
             name,
@@ -651,4 +660,211 @@ fn isfiniteset_and_choose_normalization_match_tlc() {
             1,
         );
     }
+
+    // after `Cardinality(S)` (on Cap/Diff/Pred) or left-receiver `S # {}` (on FunSet) converts
+    // `S` in place, TLC's `normalize()` leaves the raw operands alone and `CHOOSE` succeeds
+    for (name, inv) in [
+        (
+            "choose_cap_after_card_ok",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) IN Cardinality(S) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+        ),
+        (
+            "choose_funset_after_lhs_neq_ok",
+            r#"LET S == [{} -> (SUBSET {x, "a"})] IN S # {} /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+        ),
+        (
+            "choose_pred_cap_after_card_ok",
+            r#"LET S == {z \in ((SUBSET {}) \cap (SUBSET {x, "a"})) : TRUE} IN Cardinality(S) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+        ),
+        (
+            "choose_pred_funset_after_card_ok",
+            r#"LET S == {z \in [{} -> (SUBSET {x, "a"})] : TRUE} IN Cardinality(S) = 1 /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+        ),
+        (
+            "diff_after_card_ok",
+            r#"LET S == (SUBSET {}) \ (SUBSET {x, "a"}) IN Cardinality(S) = 0 /\ (S = {})"#,
+        ),
+    ] {
+        check_inv(
+            name,
+            "Naturals, FiniteSets, Sequences",
+            inv,
+            End::Pass,
+            2,
+            1,
+        );
+    }
+}
+
+/// Recursive functions stay `FcnLambdaValue` in TLC even over reducible domains like `1..3`,
+/// so `IsFiniteSet` rejects them directly, inside lazy sets, and when stored in a state,
+/// while non-recursive functions over reducible domains still pass
+#[test]
+fn recursive_functions_remain_fcn_lambda_for_isfiniteset() {
+    for (name, body, end, generated, distinct) in [
+        (
+            "rec_let_sub_err",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN IsFiniteSet(SUBSET f)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_let_plain_err",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN IsFiniteSet(f)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_let_cup_nat_err",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN ~IsFiniteSet(f \\cup Nat)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_let_nat_cap_err",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN IsFiniteSet(Nat \\cap f)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_let_after_apply_err",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN f[3] = 1 /\\ IsFiniteSet(f)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_top_sub_err",
+            "VARIABLE x\nf[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1]\nInit == x = 0\nNext == x' = 0\nInv == IsFiniteSet(SUBSET f)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_in_state_err",
+            "VARIABLE x\nf[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1]\nInit == x = f\nNext == x' = x\nInv == IsFiniteSet(x)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_str_dom_err",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in {\"a\", \"b\"}] == IF y = \"a\" THEN 1 ELSE f[\"a\"] IN IsFiniteSet(f)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_multi_arg_err",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[a \\in 1..2, b \\in 1..2] == IF a = 1 THEN b ELSE f[a - 1, b] IN IsFiniteSet(f)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_empty_dom_err",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in {}] == f[y] IN IsFiniteSet(f)",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_empty_dom_domain_ok",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in {}] == f[y] IN DOMAIN f = {}",
+            End::Pass,
+            2,
+            1,
+        ),
+        (
+            "rec_except_is_finite_err",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN IsFiniteSet([f EXCEPT ![1] = 2])",
+            End::Eval,
+            1,
+            1,
+        ),
+        (
+            "rec_except_oob_ok",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN [f EXCEPT ![4] = 9] = f",
+            End::Pass,
+            2,
+            1,
+        ),
+        (
+            "nonrec_let_ok",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == LET f[y \\in 1..3] == y IN IsFiniteSet(f) /\\ IsFiniteSet(SUBSET f)",
+            End::Pass,
+            2,
+            1,
+        ),
+        (
+            "nonrec_top_ok",
+            "VARIABLE x\nf[y \\in 1..3] == y\nInit == x = 0\nNext == x' = 0\nInv == IsFiniteSet(f) /\\ IsFiniteSet(SUBSET f)",
+            End::Pass,
+            2,
+            1,
+        ),
+    ] {
+        Model::new(name, "Integers, FiniteSets", body, "INVARIANT Inv")
+            .ends(end, generated, distinct);
+    }
+}
+
+/// State-fingerprinted lazy sets are converted in place by TLC so later walks follow their
+/// settled order, while constant-level held lazy sets whose raw walk differs still refuse
+#[test]
+fn state_fingerprinted_lazy_sets_walk_settled_while_constant_containers_refuse() {
+    for (name, body, generated, distinct) in [
+        (
+            "state_product_cup",
+            "VARIABLES x, y\nInit == x = ([t : {\"b\"}] \\cup [t : {\"a\"}]) \\X {0} /\\ y = <<[t |-> \"a\"], 0>>\nNext == y' \\in x /\\ x' = x",
+            5,
+            2,
+        ),
+        (
+            "state_rec_field_product",
+            "VARIABLES x, y\nInit == x = [m |-> (([t : {\"b\"}] \\cup [t : {\"a\"}]) \\X {0})] /\\ y = <<[t |-> \"a\"], 0>>\nNext == y' \\in x.m /\\ x' = x",
+            5,
+            2,
+        ),
+        (
+            "state_diff_cup",
+            "VARIABLES x, y\nInit == x = ((SUBSET {1}) \\cup (SUBSET {1, 2})) \\ {{2}} /\\ y = {}\nNext == y' \\in x /\\ x' = x",
+            10,
+            3,
+        ),
+        (
+            "state_recset_cup",
+            "VARIABLES x, y\nInit == x = [a : ((SUBSET {1}) \\cup (SUBSET {1, 2}))] /\\ y = [a |-> {}]\nNext == y' \\in x /\\ x' = x",
+            17,
+            4,
+        ),
+        (
+            "state_funset_cup",
+            "VARIABLES x, y\nInit == x = [{1} -> ((SUBSET {1}) \\cup (SUBSET {1, 2}))] /\\ y = [k \\in {1} |-> {}]\nNext == y' \\in x /\\ x' = x",
+            17,
+            4,
+        ),
+        (
+            "state_cap_cup",
+            "VARIABLES x, y\nInit == x = ((SUBSET {1}) \\cup (SUBSET {1, 2})) \\cap (SUBSET {1, 2}) /\\ y = {}\nNext == y' \\in x /\\ x' = x",
+            17,
+            4,
+        ),
+    ] {
+        Model::new(name, "Integers", body, "").ends(End::Pass, generated, distinct);
+    }
+
+    // constant-level container is never fingerprinted as a state variable, so TLC walks its
+    // raw product with repeats (25 generated) rather than settled (17); refuse cleanly
+    Model::new(
+        "const_container_product_refused",
+        "Integers",
+        "VARIABLE x\nS == <<((SUBSET {1}) \\cup (SUBSET {1, 2})) \\X {0}>>\nInit == x = <<{1}, 0>>\nNext == x' \\in S[1]",
+        "",
+    )
+    .refuses();
 }

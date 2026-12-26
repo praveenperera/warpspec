@@ -282,6 +282,12 @@ impl<'a> Budget<'a> {
         }
     }
 
+    fn cache_converted(self, v: &Value) {
+        if matches!(self.comparison, Comparison::Tlc) {
+            mark_converted(v);
+        }
+    }
+
     /// Attaches an evaluator callback for opaque lazy functions and filters
     pub fn with_eval(mut self, eval: &'a dyn LazyEval) -> Self {
         self.eval = Some(eval);
@@ -814,6 +820,7 @@ struct LazyObject {
 enum ListingState {
     None,
     Union(Listed),
+    Converted(Listed),
     Permutations(Listed),
     Literal(Rc<OnceCell<Items<Value>>>),
     ModelUnion {
@@ -837,6 +844,17 @@ impl LazySet {
             Lazy::Perms(_) => ListingState::Permutations(Listed::default()),
             Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => {
                 ListingState::Literal(Rc::default())
+            }
+            Lazy::Subset(_)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+            | Lazy::Cap(..)
+            | Lazy::Diff(..)
+            | Lazy::Filter(_)
+            | Lazy::FailedFilter(..)
+            | Lazy::Unreduced(_, _, Origin::Cap(..) | Origin::Diff(..)) => {
+                ListingState::Converted(Listed::default())
             }
             _ => ListingState::None,
         };
@@ -907,6 +925,26 @@ impl LazySet {
             (Lazy::Cup(_, _, listed), _) | (_, ListingState::Union(listed)) => Some(listed),
             _ => None,
         }
+    }
+
+    /// Shared conversion marker of any lazy set whose `convertAndCache()` caches a
+    /// `SetEnumValue` in place
+    pub fn conversion_listing(&self) -> Option<&Listed> {
+        if let Lazy::Held(_, Value::Lazy(base)) = &**self {
+            return base.conversion_listing();
+        }
+        match (&**self, &self.0.listing) {
+            (Lazy::Cup(_, _, listed), _)
+            | (Lazy::Unreduced(_, _, Origin::Filter(_, listed)), _)
+            | (_, ListingState::Union(listed))
+            | (_, ListingState::Converted(listed)) => Some(listed),
+            _ => None,
+        }
+    }
+
+    /// Whether TLC has already converted and cached this lazy set in place
+    pub fn is_converted(&self) -> bool {
+        self.conversion_listing().is_some_and(Listed::known)
     }
 
     /// Shared normalization state of a symbolic permutation enumeration
@@ -1492,7 +1530,7 @@ impl Value {
             Value::LazyFun(_) => true,
             Value::Lazy(l) => match &**l {
                 Lazy::Interval(a, b) => interval_len(*a, *b) > LIST_LIMIT,
-                Lazy::Held(xs, _) => xs.needs_fingerprint_norm(),
+                Lazy::Held(xs, _) => !l.is_converted() || xs.needs_fingerprint_norm(),
                 Lazy::Unreduced(_, _, Origin::Enum) => true,
                 _ => true,
             },
@@ -2070,7 +2108,7 @@ impl Value {
                 .iter()
                 .any(|(k, v)| k.has_opaque_lazy() || v.has_opaque_lazy()),
             Value::Lazy(l) => match &**l {
-                Lazy::Filter(_) => true,
+                Lazy::Filter(_) | Lazy::FailedFilter(..) => true,
                 Lazy::Any => false,
                 Lazy::Perms(base) => base.has_opaque_lazy(),
                 Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
@@ -2083,22 +2121,38 @@ impl Value {
                 }
                 Lazy::RecSet(fs) => fs.iter().any(|(_, s)| s.has_opaque_lazy()),
                 Lazy::Product(ss) => ss.iter().any(Value::has_opaque_lazy),
-                Lazy::FailedFilter(base, passed, _) => {
-                    base.has_opaque_lazy() || passed.iter().any(Value::has_opaque_lazy)
-                }
             },
         }
     }
 }
 
 impl Value {
+    /// Tags a materialized recursive function over a reducible domain as a TLC `FcnLambdaValue`
+    /// while preserving its reducible domain form
+    pub fn as_lambda(self, budget: Budget<'_>) -> R<Self> {
+        match self {
+            Self::Seq(xs, dom) if dom != Dom::Unbuilt => {
+                Ok(Self::Seq(budget.entries_of(&xs, Order::Lambda)?, dom))
+            }
+            Self::Fun(kv, dom) if dom != Dom::Unbuilt => {
+                Ok(Self::Fun(budget.entries_of(&kv, Order::Lambda)?, dom))
+            }
+            Self::Rec(fs, RecordForm::Function) if !fs.order().is_unbuilt() => Ok(Self::Rec(
+                budget.entries_of(&fs, Order::Lambda)?,
+                RecordForm::Function,
+            )),
+            other => Ok(other),
+        }
+    }
+
     /// Whether two values are equal and built alike: the same kind, the same domain form,
     /// and a set kept unlisted only as the one same set. A value may stand for another only
     /// where they are identical, as equal values built differently can differ in what
     /// `DOMAIN` prints, which keys a function raises on, and which set a member is tested
     /// against
     pub fn identical(&self, other: &Value) -> bool {
-        if self.normalization() != other.normalization()
+        if self.runtime_class() != other.runtime_class()
+            || self.normalization() != other.normalization()
             || self.insertion_order() != other.insertion_order()
             || self.domain_form() != other.domain_form()
         {
@@ -2517,7 +2571,19 @@ fn left_lazy_converts_before_model(l: &Lazy) -> bool {
 
 /// Converts a left-hand lazy set before comparing it against a `ModelValue`, matching TLC's
 /// left-operand dispatch order
-fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Option<Value>> {
+fn convert_left_lazy_for_model(
+    a: &Value,
+    l: &Lazy,
+    budget: Budget<'_>,
+    mark_all: bool,
+) -> R<Option<Value>> {
+    let mark = || {
+        if mark_all {
+            budget.cache_converted(a);
+        } else {
+            budget.cache_union(a);
+        }
+    };
     match l {
         Lazy::Any | Lazy::Perms(_) => Ok(None),
         Lazy::Interval(..) => {
@@ -2525,11 +2591,17 @@ fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Opt
             let _ = tlc_size(a, budget)?;
             Ok(None)
         }
-        Lazy::Filter(id) => budget.lazy_eval()?.filter_materialize(*id).map(Some),
+        Lazy::Filter(id) => {
+            let out = budget.lazy_eval()?.filter_materialize(*id)?;
+            mark();
+            Ok(Some(out))
+        }
         Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
         Lazy::Subset(_) => {
             let _ = tlc_size(a, budget)?;
-            materialize(l, budget).map(Some)
+            let out = materialize(l, budget)?;
+            mark();
+            Ok(Some(out))
         }
         Lazy::Cap(..)
         | Lazy::Cup(..)
@@ -2544,7 +2616,7 @@ fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Opt
                 )));
             }
             let out = materialize(l, budget)?;
-            budget.cache_union(a);
+            mark();
             Ok(Some(out))
         }
         Lazy::Nat
@@ -2628,7 +2700,7 @@ fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             cmp(&mat, b, budget)
         }
         (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
-            if let Some(mat) = convert_left_lazy_for_model(a, l, budget)? {
+            if let Some(mat) = convert_left_lazy_for_model(a, l, budget, false)? {
                 return cmp(&mat, b, budget);
             }
             if model_type(m).is_none() {
@@ -2691,8 +2763,8 @@ fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
         }
         (Value::Lazy(_), _) | (_, Value::Lazy(_)) if a.is_set() && b.is_set() => {
             let (x, y) = (a.members(budget)?, b.members(budget)?);
-            // TLC dispatches `a.compareTo(b)` on `a`, calling `convertAndCache()` only on `a`
-            // and `toSetEnum()` (which does not cache) on `b`
+            // keep only union listing here so sort operand order does not mark other lazy
+            // sets converted behind a held wrapper
             budget.cache_union(a);
             // a listed operand is the set its caller holds, which compares as TLC sorts it
             cmp_other(&Value::Set(x), &Value::Set(y), budget)
@@ -2804,10 +2876,11 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
                 unreachable!()
             };
             let mat = budget.lazy_eval()?.filter_materialize(id)?;
+            budget.cache_converted(a);
             eq(&mat, b, budget)
         }
         (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
-            if let Some(mat) = convert_left_lazy_for_model(a, l, budget)? {
+            if let Some(mat) = convert_left_lazy_for_model(a, l, budget, true)? {
                 return eq(&mat, b, budget);
             }
             if model_type(m).is_none() {
@@ -2933,6 +3006,7 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         && let Lazy::Filter(id) = **x
     {
         let ma = budget.lazy_eval()?.filter_materialize(id)?;
+        budget.cache_converted(a);
         return eq(&ma, b, budget);
     }
     if let Value::Lazy(y) = b
@@ -2996,7 +3070,7 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             let (x, y) = (a.members(budget)?, b.members(budget)?);
             // TLC dispatches `a.equals(b)` on `a`, calling `convertAndCache()` only on `a`
             // and `toSetEnum()` (which does not cache) on `b`
-            budget.cache_union(a);
+            budget.cache_converted(a);
             eq(&Value::Set(x), &Value::Set(y), budget)
         }
     }
@@ -3166,7 +3240,8 @@ pub fn is_unlisted(l: &Lazy) -> bool {
                 }
         }
         Lazy::Union(s) => union_is_unlisted(s),
-        Lazy::Diff(..) | Lazy::Filter(_) => true,
+        Lazy::Diff(a, b) => !a.is_set() || !b.is_set() || unlisted(a),
+        Lazy::Filter(_) => true,
         Lazy::Unreduced(..) | Lazy::Held(..) | Lazy::FailedFilter(..) => false,
     }
 }
@@ -3223,6 +3298,11 @@ pub fn tlc_normalize(v: &Value, budget: Budget<'_>) -> R<()> {
     let Value::Lazy(l) = v else {
         return Ok(());
     };
+    // TLC's lazy sets skip normalizing raw operands once `convertAndCache()` has populated
+    // their cached `SetEnumValue`
+    if l.is_converted() {
+        return Ok(());
+    }
     match &**l {
         // `SetEnumValue.normalize()` sorts and deduplicates the enumeration
         Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => v.normalized_members(budget).map(drop),
@@ -3241,13 +3321,7 @@ pub fn tlc_normalize(v: &Value, budget: Budget<'_>) -> R<()> {
             tlc_normalize(&base, budget)
         }
         Lazy::FailedFilter(base, _, _) => tlc_normalize(base, budget),
-        Lazy::Unreduced(_, _, Origin::Filter(base, listed)) => {
-            if listed.known() {
-                Ok(())
-            } else {
-                tlc_normalize(base, budget)
-            }
-        }
+        Lazy::Unreduced(_, _, Origin::Filter(base, _)) => tlc_normalize(base, budget),
         // `SetOfTuplesValue.normalize()` normalizes each factor left to right
         Lazy::Product(ss) => {
             for s in ss {
@@ -3702,25 +3776,40 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
                 )))
             } else {
                 let len = materialize(l, budget)?.members(budget)?.len() as u64;
-                budget.cache_union(v);
+                budget.cache_converted(v);
                 Ok(len)
             }
         }
         // a literal already owns its vector. size forces its deferred comparison errors
         Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => Ok(v.members(budget)?.len() as u64),
-        // TLC normalizes the set to size it, which -maxSetSize bounds
-        Lazy::Unreduced(..) => Ok(v.members(budget)?.len() as u64),
-        Lazy::Held(xs, _) => {
+        // TLC's SetCapValue/SetDiffValue/SetPredValue.size() call convertAndCache()
+        Lazy::Unreduced(..) => {
+            let len = v.members(budget)?.len() as u64;
+            budget.cache_converted(v);
+            Ok(len)
+        }
+        Lazy::Held(xs, held) => {
             l.list_permutations(budget);
+            if size_caches_conversion(held) {
+                budget.cache_converted(v);
+            }
             Ok(xs.len() as u64)
         }
         Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Err(Fault::eval(format!(
             "Attempted to compute the number of elements in the overridden value {v}."
         ))),
-        Lazy::Diff(..) => Err(Fault::eval(format!(
-            "Attempted to compute the number of elements in {v}, which TLC cannot list"
-        ))),
+        Lazy::Diff(..) => {
+            if is_unlisted(l) {
+                Err(Fault::eval(format!(
+                    "Attempted to compute the number of elements in {v}, which TLC cannot list"
+                )))
+            } else {
+                let len = materialize(l, budget)?.members(budget)?.len() as u64;
+                budget.cache_converted(v);
+                Ok(len)
+            }
+        }
         Lazy::Union(_) => {
             if definitely_non_enumerable(v, budget)? {
                 Err(Fault::eval(format!(
@@ -3728,7 +3817,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
                 )))
             } else {
                 let n = materialize(l, budget)?.members(budget)?.len() as u64;
-                budget.cache_union(v);
+                budget.cache_converted(v);
                 Ok(n)
             }
         }
@@ -3738,14 +3827,20 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
                     "Attempted to compute the number of elements in {v}, which TLC cannot list"
                 )))
             } else {
-                Ok(materialize(l, budget)?.members(budget)?.len() as u64)
+                let len = materialize(l, budget)?.members(budget)?.len() as u64;
+                budget.cache_converted(v);
+                Ok(len)
             }
         }
-        Lazy::Filter(id) => Ok(budget
-            .lazy_eval()?
-            .filter_materialize(*id)?
-            .members(budget)?
-            .len() as u64),
+        Lazy::Filter(id) => {
+            let len = budget
+                .lazy_eval()?
+                .filter_materialize(*id)?
+                .members(budget)?
+                .len() as u64;
+            budget.cache_converted(v);
+            Ok(len)
+        }
         Lazy::Subset(s) => match tlc_size(s, budget)? {
             n if n > u64::from(max.ilog2()) => Err(over()),
             n => Ok(1 << n),
@@ -4218,7 +4313,12 @@ pub(crate) fn fun_in_order(
     // an empty function keeps the form it was built in, as `DOMAIN` gives TLC's: the
     // interval it was built on, the empty set it lists, or the set it holds unbuilt
     if kv.is_empty() {
-        return Ok(Value::Seq(no_values(), dom));
+        let items = if order.is_sorted() {
+            no_values()
+        } else {
+            budget.entries(Vec::new(), order)?
+        };
+        return Ok(Value::Seq(items, dom));
     }
     let consecutive_from = |lo: i64| {
         kv.iter()
@@ -4709,13 +4809,80 @@ pub fn failed_filter_error(v: &Value) -> Option<Fault> {
     }
 }
 
-/// Marks a union as converted and cached in place after TLC calls
-/// `convertAndCache` (equality, ordering, sizing, or fingerprinting)
-pub(crate) fn mark_union_listed(v: &Value) {
-    if let Value::Lazy(l) = v
-        && let Some(listed) = l.union_listing()
-    {
-        listed.set();
+/// Whether `v` contains any [`Lazy::FailedFilter`] at any depth, including inside lazy set
+/// combinators (`\cup`, `\cap`, `\`, etc.) whose listing would hit the deferred predicate error
+fn contains_failed_filter(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
+            false
+        }
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains_failed_filter),
+        Value::Rec(fs, _) => fs.iter().any(|(_, x)| contains_failed_filter(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .any(|(k, x)| contains_failed_filter(k) || contains_failed_filter(x)),
+        Value::Lazy(l) => match &**l {
+            Lazy::FailedFilter(..) => true,
+            Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => {
+                contains_failed_filter(s)
+            }
+            Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) | Lazy::FunSet(a, b) => {
+                contains_failed_filter(a) || contains_failed_filter(b)
+            }
+            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| contains_failed_filter(s)),
+            Lazy::Product(ss) => ss.iter().any(contains_failed_filter),
+            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => xs.iter().any(contains_failed_filter),
+            Lazy::Any
+            | Lazy::Interval(..)
+            | Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Filter(_) => false,
+        },
+    }
+}
+
+/// Whether TLC's `size()` calls `convertAndCache()` on `v`: true for `SetCupValue`,
+/// `UnionValue`, `SetCapValue`, `SetDiffValue`, and `SetPredValue`, false for `SubsetValue`,
+/// `SetOfFcnsValue`, `SetOfRcdsValue`, and `SetOfTuplesValue`
+fn size_caches_conversion(v: &Value) -> bool {
+    let Value::Lazy(l) = v else {
+        return false;
+    };
+    match &**l {
+        Lazy::Cup(..)
+        | Lazy::Union(_)
+        | Lazy::Cap(..)
+        | Lazy::Diff(..)
+        | Lazy::Filter(_)
+        | Lazy::Unreduced(_, _, Origin::Cap(..) | Origin::Diff(..) | Origin::Filter(..)) => true,
+        Lazy::Held(_, base) => size_caches_conversion(base),
+        _ => false,
+    }
+}
+
+/// Marks a lazy union as listed in place after TLC compares it as the left operand
+fn mark_union_listed(v: &Value) {
+    if let Value::Lazy(l) = v {
+        if let Some(listed) = l.union_listing() {
+            listed.set();
+        }
+        if let Lazy::Held(_, held) = &**l {
+            mark_union_listed(held);
+        }
+    }
+}
+
+/// Marks a lazy set as converted and cached in place after TLC calls `convertAndCache`
+/// (equality, fingerprinting, or sizing on kinds whose `size()` caches)
+pub(crate) fn mark_converted(v: &Value) {
+    if let Value::Lazy(l) = v {
+        if let Some(listed) = l.conversion_listing() {
+            listed.set();
+        }
+        if let Lazy::Held(_, held) = &**l {
+            mark_converted(held);
+        }
     }
 }
 
@@ -4987,7 +5154,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 "listing the non-enumerable or very large set {s}"
             )));
         }
-        if failed_filter_error(a).is_some() || failed_filter_error(b).is_some() {
+        if contains_failed_filter(a) || contains_failed_filter(b) {
             return Err(Fault::maybe_eval(format!(
                 "listing {a} \\cap {b}, which contains a lazy filtered set whose predicate fails"
             )));
@@ -5003,6 +5170,41 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         for x in ms.iter() {
             budget.tick()?;
             if member(x, other, budget).map_err(Fault::demote_module)? {
+                budget.push(&mut out, x.clone())?;
+                if check_bound {
+                    budget.check_set_size(out.len() as u64)?;
+                }
+            }
+        }
+        return Value::set_unsized(out, budget, check_bound);
+    }
+    if let Lazy::Diff(a, b) = l {
+        if !a.is_set() || !b.is_set() {
+            let _ = a.members_for_enum(budget)?;
+            let _ = b.members_for_enum(budget)?;
+        }
+        if is_unlisted(l) {
+            let mut s = String::new();
+            l.write_unlisted(&mut s);
+            if definitely_non_enumerable(a, budget).unwrap_or(false) {
+                return Err(Fault::Sourced(format!(
+                    "Attempted to enumerate the non-enumerable set {s}"
+                )));
+            }
+            return Err(Fault::unsupported(format!(
+                "listing the non-enumerable or very large set {s}"
+            )));
+        }
+        if contains_failed_filter(a) {
+            return Err(Fault::maybe_eval(format!(
+                "listing {a} \\ {b}, which contains a lazy filtered set whose predicate fails"
+            )));
+        }
+        let ms = union_outer_members(a, budget)?;
+        let mut out = Vec::new();
+        for x in ms.iter() {
+            budget.tick()?;
+            if !member(x, b, budget).map_err(Fault::demote_module)? {
                 budget.push(&mut out, x.clone())?;
                 if check_bound {
                     budget.check_set_size(out.len() as u64)?;
@@ -6421,8 +6623,8 @@ fn walks_sorted(v: &Value) -> bool {
             // written out of order, and still normalized before it is walked
             | Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => true,
             Lazy::Cup(..) | Lazy::Union(_) => l.union_listing().is_some_and(Listed::known),
-            Lazy::Held(_, held) => walks_sorted(held),
-            _ => false,
+            Lazy::Held(_, held) => l.is_converted() || walks_sorted(held),
+            _ => l.is_converted(),
         },
         _ => false,
     }
@@ -7431,9 +7633,54 @@ mod tests {
         assert!(is_core_err(tlc_normalize(&recset, B)));
 
         // `SetCupValue.normalize()` and `UnionValue.normalize()` are no-ops unless converted
-        let cup = Value::Lazy(LazySet::new(Lazy::cup(sub_empty, sub_mixed.clone())));
+        let cup = Value::Lazy(LazySet::new(Lazy::cup(
+            sub_empty.clone(),
+            sub_mixed.clone(),
+        )));
         assert!(tlc_normalize(&cup, B).is_ok());
-        let union = Value::Lazy(LazySet::new(Lazy::Union(sub_mixed)));
+        let union = Value::Lazy(LazySet::new(Lazy::Union(sub_mixed.clone())));
         assert!(tlc_normalize(&union, B).is_ok());
+
+        // `SetCapValue.size()` calls `convertAndCache()`, so a later `tlc_normalize` skips operands
+        let cap_sized = Value::Lazy(LazySet::new(Lazy::Cap(
+            sub_empty.clone(),
+            sub_mixed.clone(),
+        )));
+        assert_eq!(tlc_size(&cap_sized, B).unwrap(), 1);
+        assert!(tlc_normalize(&cap_sized, B).is_ok());
+
+        // `SetOfFcnsValue.size()` does not cache, while left-receiver `equals()` does
+        let funset_sized = Value::Lazy(LazySet::new(Lazy::FunSet(
+            Value::empty_set(),
+            sub_mixed.clone(),
+        )));
+        assert_eq!(tlc_size(&funset_sized, B).unwrap(), 1);
+        assert!(is_core_err(tlc_normalize(&funset_sized, B)));
+        // right-hand `equals` calls `toSetEnum()` without caching
+        let funset_rhs = Value::Lazy(LazySet::new(Lazy::FunSet(
+            Value::empty_set(),
+            sub_mixed.clone(),
+        )));
+        assert!(!eq(&Value::empty_set(), &funset_rhs, B).unwrap());
+        assert!(is_core_err(tlc_normalize(&funset_rhs, B)));
+        // left-hand `equals` calls `convertAndCache()`, so `tlc_normalize` skips range operands
+        let funset_lhs = Value::Lazy(LazySet::new(Lazy::FunSet(Value::empty_set(), sub_mixed)));
+        assert!(!eq(&funset_lhs, &Value::empty_set(), B).unwrap());
+        assert!(tlc_normalize(&funset_lhs, B).is_ok());
+
+        // fingerprinting a held lazy set marks it converted
+        let held = Value::Lazy(LazySet::new(Lazy::Product(vec![sub_empty])))
+            .normalized(B)
+            .unwrap();
+        let Value::Lazy(held_lazy) = &held else {
+            unreachable!("normalized product is held");
+        };
+        assert!(!held_lazy.is_converted());
+        assert!(held.needs_fingerprint_norm());
+        let settled = crate::order::settle_listed(held, B).unwrap();
+        let Value::Lazy(settled_lazy) = settled.value() else {
+            unreachable!("settled product stays held");
+        };
+        assert!(settled_lazy.is_converted());
     }
 }

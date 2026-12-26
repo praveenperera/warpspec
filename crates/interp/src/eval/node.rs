@@ -306,7 +306,14 @@ impl<'p> Machine<'p> {
                 // LazyArena::depth also tracks LET frame lifetimes, independently of KeepLazy
                 if matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
                 {
-                    return self.build_func_cons_eager(binds, &sets, body, env, cx, FunctionBuild::Construct(self.effects()));
+                    return self.build_func_cons_eager(
+                        binds,
+                        &sets,
+                        body,
+                        env,
+                        cx,
+                        FunctionBuild::Construct(self.effects()),
+                    );
                 }
                 self.build_func_cons(binds, &sets, body, env, cx)
             }

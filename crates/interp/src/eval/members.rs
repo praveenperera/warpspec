@@ -248,133 +248,58 @@ impl Members {
                 Lazy::Unreduced(xs, value::Walk::Elements, _) => {
                     return Ok(Self::Walk(xs.clone()));
                 }
-                Lazy::Held(xs, Value::Lazy(hl)) => match &**hl {
-                    Lazy::Union(s) => {
-                        let raw = Self::of_union_in(set, s, budget, false, machine)?;
-                        if raw.len() != xs.len() as u128 {
-                            return Err(WalkFault::UnionOrder(value::union_walk_refused(set)));
-                        }
-                        for j in 0..raw.len() {
-                            if raw.get(j, budget)? != xs[j as usize] {
+                Lazy::Held(xs, Value::Lazy(hl)) => {
+                    // state fingerprinting or an earlier convertAndCache() already settled
+                    // this lazy set in place, so TLC walks its cached sorted listing
+                    if l.is_converted() {
+                        return Ok(Self::Listed(xs.clone()));
+                    }
+                    match &**hl {
+                        Lazy::Union(s) => {
+                            let raw = Self::of_union_in(set, s, budget, false, machine)?;
+                            if raw.len() != xs.len() as u128 {
                                 return Err(WalkFault::UnionOrder(value::union_walk_refused(set)));
                             }
-                        }
-                    }
-                    Lazy::Cup(a, b, listed) => {
-                        if listed.known() {
-                            return Ok(Self::Listed(xs.clone()));
-                        }
-                        let ma = Self::walk_in(a, budget, false, machine)?;
-                        let mb = Self::walk_in(b, budget, false, machine)?;
-                        let total = ma.len().saturating_add(mb.len());
-                        let mut same = total == xs.len() as u128;
-                        if same {
-                            let mut idx = 0usize;
-                            for side in [&ma, &mb] {
-                                for j in 0..side.len() {
-                                    if side.get(j, budget)? != xs[idx] {
-                                        same = false;
-                                        break;
-                                    }
-                                    idx += 1;
-                                }
-                                if !same {
-                                    break;
-                                }
-                            }
-                        }
-                        if !same {
-                            return Err(Fault::unsupported(format!(
-                                "the union {set} kept inside a value or state, which TLC \
-                                 walks as written and with repeats until it converts it \
-                                 in place"
-                            ))
-                            .into());
-                        }
-                    }
-                    Lazy::Unreduced(raw, value::Walk::Elements, origin)
-                        if !matches!(origin, value::Origin::Enum) =>
-                    {
-                        if let value::Origin::Filter(_, listed) = origin
-                            && listed.known()
-                        {
-                            return Ok(Self::Listed(xs.clone()));
-                        }
-                        if raw.iter().ne(xs.iter()) {
-                            return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
-                                "the lazy set {set} kept inside a value or state, whose \
-                                 raw enumeration order or repeats differ from its normalized \
-                                 listing depending on TLC's in-place conversion history"
-                            ))));
-                        }
-                    }
-                    Lazy::Product(..) | Lazy::RecSet(..) | Lazy::FunSet(..) => {
-                        let raw = Self::walk_in(&Value::Lazy(hl.clone()), budget, false, machine)?;
-                        let mut same = raw.len() == xs.len() as u128;
-                        if same {
                             for j in 0..raw.len() {
                                 if raw.get(j, budget)? != xs[j as usize] {
-                                    same = false;
-                                    break;
+                                    return Err(WalkFault::UnionOrder(value::union_walk_refused(
+                                        set,
+                                    )));
                                 }
                             }
                         }
-                        if !same {
-                            return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
-                                "the lazy set {set} kept inside a value or state, whose \
-                                 raw enumeration order or repeats differ from its normalized \
-                                 listing depending on TLC's in-place conversion history"
-                            ))));
-                        }
-                    }
-                    Lazy::Cap(a, b) => {
-                        let (walk, other) = if value::walkable(a) { (a, b) } else { (b, a) };
-                        let raw = Self::walk_in(walk, budget, false, machine)?;
-                        let mut idx = 0usize;
-                        let mut same = true;
-                        for j in 0..raw.len() {
-                            let x = raw.get(j, budget)?;
-                            if value::member(&x, other, budget).map_err(Fault::demote_module)? {
-                                if xs.get(idx) != Some(&x) {
-                                    same = false;
-                                    break;
+                        Lazy::Cup(a, b, _) => {
+                            let ma = Self::walk_in(a, budget, false, machine)?;
+                            let mb = Self::walk_in(b, budget, false, machine)?;
+                            let total = ma.len().saturating_add(mb.len());
+                            let mut same = total == xs.len() as u128;
+                            if same {
+                                let mut idx = 0usize;
+                                for side in [&ma, &mb] {
+                                    for j in 0..side.len() {
+                                        if side.get(j, budget)? != xs[idx] {
+                                            same = false;
+                                            break;
+                                        }
+                                        idx += 1;
+                                    }
+                                    if !same {
+                                        break;
+                                    }
                                 }
-                                idx += 1;
+                            }
+                            if !same {
+                                return Err(Fault::unsupported(format!(
+                                    "the union {set} kept inside a value or state, which TLC \
+                                     walks as written and with repeats until it converts it \
+                                     in place"
+                                ))
+                                .into());
                             }
                         }
-                        if !same || idx != xs.len() {
-                            return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
-                                "the lazy set {set} kept inside a value or state, whose \
-                                 raw enumeration order or repeats differ from its normalized \
-                                 listing depending on TLC's in-place conversion history"
-                            ))));
-                        }
-                    }
-                    Lazy::Diff(a, b) => {
-                        let raw = Self::walk_in(a, budget, false, machine)?;
-                        let mut idx = 0usize;
-                        let mut same = true;
-                        for j in 0..raw.len() {
-                            let x = raw.get(j, budget)?;
-                            if !value::member(&x, b, budget).map_err(Fault::demote_module)? {
-                                if xs.get(idx) != Some(&x) {
-                                    same = false;
-                                    break;
-                                }
-                                idx += 1;
-                            }
-                        }
-                        if !same || idx != xs.len() {
-                            return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
-                                "the lazy set {set} kept inside a value or state, whose \
-                                 raw enumeration order or repeats differ from its normalized \
-                                 listing depending on TLC's in-place conversion history"
-                            ))));
-                        }
-                    }
-                    Lazy::Filter(id) => {
-                        if let Some(m) = machine {
-                            let raw = m.walk_filter(*id, true)?;
+                        Lazy::Unreduced(raw, value::Walk::Elements, origin)
+                            if !matches!(origin, value::Origin::Enum) =>
+                        {
                             if raw.iter().ne(xs.iter()) {
                                 return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
                                     "the lazy set {set} kept inside a value or state, whose \
@@ -383,9 +308,88 @@ impl Members {
                                 ))));
                             }
                         }
+                        Lazy::Product(..) | Lazy::RecSet(..) | Lazy::FunSet(..) => {
+                            let raw =
+                                Self::walk_in(&Value::Lazy(hl.clone()), budget, false, machine)?;
+                            let mut same = raw.len() == xs.len() as u128;
+                            if same {
+                                for j in 0..raw.len() {
+                                    if raw.get(j, budget)? != xs[j as usize] {
+                                        same = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !same {
+                                return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
+                                    "the lazy set {set} kept inside a value or state, whose \
+                                     raw enumeration order or repeats differ from its normalized \
+                                     listing depending on TLC's in-place conversion history"
+                                ))));
+                            }
+                        }
+                        Lazy::Cap(a, b) => {
+                            let (walk, other) = if value::walkable(a) { (a, b) } else { (b, a) };
+                            let raw = Self::walk_in(walk, budget, false, machine)?;
+                            let mut idx = 0usize;
+                            let mut same = true;
+                            for j in 0..raw.len() {
+                                let x = raw.get(j, budget)?;
+                                if value::member(&x, other, budget).map_err(Fault::demote_module)? {
+                                    if xs.get(idx) != Some(&x) {
+                                        same = false;
+                                        break;
+                                    }
+                                    idx += 1;
+                                }
+                            }
+                            if !same || idx != xs.len() {
+                                return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
+                                    "the lazy set {set} kept inside a value or state, whose \
+                                     raw enumeration order or repeats differ from its normalized \
+                                     listing depending on TLC's in-place conversion history"
+                                ))));
+                            }
+                        }
+                        Lazy::Diff(a, b) => {
+                            let raw = Self::walk_in(a, budget, false, machine)?;
+                            let mut idx = 0usize;
+                            let mut same = true;
+                            for j in 0..raw.len() {
+                                let x = raw.get(j, budget)?;
+                                if !value::member(&x, b, budget).map_err(Fault::demote_module)? {
+                                    if xs.get(idx) != Some(&x) {
+                                        same = false;
+                                        break;
+                                    }
+                                    idx += 1;
+                                }
+                            }
+                            if !same || idx != xs.len() {
+                                return Err(WalkFault::UnionOrder(Fault::unsupported(format!(
+                                    "the lazy set {set} kept inside a value or state, whose \
+                                     raw enumeration order or repeats differ from its normalized \
+                                     listing depending on TLC's in-place conversion history"
+                                ))));
+                            }
+                        }
+                        Lazy::Filter(id) => {
+                            if let Some(m) = machine {
+                                let raw = m.walk_filter(*id, true)?;
+                                if raw.iter().ne(xs.iter()) {
+                                    return Err(WalkFault::UnionOrder(Fault::unsupported(
+                                        format!(
+                                            "the lazy set {set} kept inside a value or state, whose \
+                                         raw enumeration order or repeats differ from its normalized \
+                                         listing depending on TLC's in-place conversion history"
+                                        ),
+                                    )));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 Lazy::Filter(id) => {
                     if let Some(m) = machine {
                         let out = m.walk_filter(*id, true)?;

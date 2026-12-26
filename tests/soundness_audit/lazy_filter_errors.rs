@@ -121,8 +121,10 @@ fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
         ),
     ];
     // Cases that tier 0 evaluates directly to TLC's exact verdict (via `Lazy::FailedFilter` +
-    // fingerprint-time normalization) while the compiled backends (`jit`, `rustc`) still refuse
+    // lazy `\cap` + fingerprint-time normalization) while the compiled backends (`jit`, `rustc`)
+    // still refuse
     let tier0_verdict = |name: &str| match name {
+        "NeverListed" | "CoreNeverListed" => Some((0, Some((2, 2)))),
         "Disabled" => Some((0, Some((1, 1)))),
         "CountedAlone" => Some((255, None)),
         _ => None,

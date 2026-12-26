@@ -330,7 +330,130 @@ fn isfiniteset_and_choose_normalization_match_tlc_across_backends() {
             "ChoosePredNormErr",
             r#"(CHOOSE y \in {z \in ({} \X (SUBSET {x, "a"})) : TRUE} : TRUE) = {}"#,
         ),
+        (
+            "ChooseFunSetAfterCardErr",
+            r#"LET S == [{} -> (SUBSET {x, "a"})] IN Cardinality(S) = 1 /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+        ),
+        (
+            "ChooseFunSetAfterRhsNeqErr",
+            r#"LET S == [{} -> (SUBSET {x, "a"})] IN {} # S /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+        ),
+        (
+            "RecLetSubErr",
+            r#"LET f[y \in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN IsFiniteSet(SUBSET f)"#,
+        ),
+        (
+            "RecLetPlainErr",
+            r#"LET f[y \in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN IsFiniteSet(f)"#,
+        ),
+        (
+            "RecLetCupNatErr",
+            r#"LET f[y \in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN ~IsFiniteSet(f \cup Nat)"#,
+        ),
+        (
+            "RecLetNatCapErr",
+            r#"LET f[y \in 1..3] == IF y = 1 THEN 1 ELSE f[y - 1] IN IsFiniteSet(Nat \cap f)"#,
+        ),
     ] {
-        check_inv_across_backends(dir.path(), name, "Naturals, FiniteSets, Sequences", inv, 75);
+        check_inv_across_backends(dir.path(), name, "Integers, FiniteSets, Sequences", inv, 75);
+    }
+
+    for (name, inv) in [
+        (
+            "ChooseCapAfterCardOk",
+            r#"LET S == (SUBSET {}) \cap (SUBSET {x, "a"}) IN Cardinality(S) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+        ),
+        (
+            "ChooseFunSetAfterLhsNeqOk",
+            r#"LET S == [{} -> (SUBSET {x, "a"})] IN S # {} /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+        ),
+        (
+            "ChoosePredCapAfterCardOk",
+            r#"LET S == {z \in ((SUBSET {}) \cap (SUBSET {x, "a"})) : TRUE} IN Cardinality(S) = 1 /\ (CHOOSE y \in S : TRUE) = {}"#,
+        ),
+        (
+            "ChoosePredFunSetAfterCardOk",
+            r#"LET S == {z \in [{} -> (SUBSET {x, "a"})] : TRUE} IN Cardinality(S) = 1 /\ (CHOOSE y \in S : TRUE) = <<>>"#,
+        ),
+        (
+            "NonRecLetOk",
+            r#"LET f[y \in 1..3] == y IN IsFiniteSet(f) /\ IsFiniteSet(SUBSET f)"#,
+        ),
+    ] {
+        check_inv_across_backends(dir.path(), name, "Integers, FiniteSets, Sequences", inv, 0);
+    }
+}
+
+/// State-fingerprinted lazy sets are converted in place by TLC and walk in settled order,
+/// while constant-level containers that are never fingerprinted still refuse cleanly
+#[test]
+fn state_stored_lazy_sets_and_constant_containers_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    for (name, body, want_distinct, want_generated) in [
+        (
+            "StateProductCup",
+            "VARIABLES x, y\nInit == x = ([t : {\"b\"}] \\cup [t : {\"a\"}]) \\X {0} /\\ y = <<[t |-> \"a\"], 0>>\nNext == y' \\in x /\\ x' = x",
+            2,
+            5,
+        ),
+        (
+            "StateRecFieldProduct",
+            "VARIABLES x, y\nInit == x = [m |-> (([t : {\"b\"}] \\cup [t : {\"a\"}]) \\X {0})] /\\ y = <<[t |-> \"a\"], 0>>\nNext == y' \\in x.m /\\ x' = x",
+            2,
+            5,
+        ),
+        (
+            "StateCapCup",
+            "VARIABLES x, y\nInit == x = ((SUBSET {1}) \\cup (SUBSET {1, 2})) \\cap (SUBSET {1, 2}) /\\ y = {}\nNext == y' \\in x /\\ x' = x",
+            4,
+            17,
+        ),
+    ] {
+        let tla = format!("---- MODULE {name} ----\nEXTENDS Integers\n{body}\n====\n");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ALL_BACKENDS {
+            for mode in modes(dir.path(), name) {
+                if matches!(backend, "interp" | AUTO_COLD) && !mode.is_empty() {
+                    continue;
+                }
+                let (code, v) = check(&tla, &cfg, backend, &mode);
+                let at = format!("{name} {backend} {mode:?}: {v}");
+                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                    assert_clean_refusal(code, &v, &at);
+                    continue;
+                }
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(v["result"], "ok", "{at}");
+                let (d, g, _) = counts(&v);
+                assert_eq!((d, g), (want_distinct, want_generated), "{at}");
+            }
+        }
+    }
+
+    let name = "ConstContainerProductRefused";
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nS == <<((SUBSET {{1}}) \\cup (SUBSET {{1, 2}})) \\X {{0}}>>\nInit == x = <<{{1}}, 0>>\nNext == x' \\in S[1]\n====\n"
+    );
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        name,
+        &tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ALL_BACKENDS {
+        for mode in modes(dir.path(), name) {
+            if matches!(backend, "interp" | AUTO_COLD) && !mode.is_empty() {
+                continue;
+            }
+            let (code, v) = check(&tla, &cfg, backend, &mode);
+            let at = format!("{name} {backend} {mode:?}: {v}");
+            assert_clean_refusal(code, &v, &at);
+        }
     }
 }

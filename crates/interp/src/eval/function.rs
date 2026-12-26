@@ -221,10 +221,20 @@ impl<'p> Machine<'p> {
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
-        if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
-            Value::on_normalized_domain(kv, dom, self.budget())
+        let built = if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
+            Value::on_normalized_domain(kv, dom, self.budget())?
         } else {
-            Value::fun(kv, dom, self.budget())
+            Value::fun(kv, dom, self.budget())?
+        };
+        // TLC's Tool.eval always constructs recursive functions as FcnLambdaValue even over
+        // reducible domains, so IsFiniteSet rejects them while DOMAIN and printing stay exact
+        if self
+            .function_helper(body, env, binds.len())
+            .is_some_and(|helper| helper.recursive)
+        {
+            built.as_lambda(self.budget())
+        } else {
+            Ok(built)
         }
     }
 
