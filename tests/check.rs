@@ -2029,6 +2029,213 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
     );
 }
 
+#[allow(non_snake_case)]
+mod StatelessSpec {
+    use super::*;
+
+    const BACKENDS: &[&str] = &["auto", AUTO_COLD, "jit", "rustc", "interp"];
+    type Totals = (u64, u64, u64);
+    type Expected = (i32, &'static str, Option<&'static str>, Option<Totals>);
+    const ZERO: Option<Totals> = Some((0, 0, 0));
+
+    fn check(spec: &str, cfg: &str, backend: &str, expected: Expected) -> Value {
+        let out = run(&["check", spec, cfg, "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        let at = format!("{spec} {cfg} {backend}: {v}");
+        let (code, result, error, totals) = expected;
+        assert_eq!(out.status.code(), Some(code), "{at}");
+        assert_eq!(v["exit_code"], code, "{at}");
+        assert_eq!(v["result"], result, "{at}");
+        assert_eq!(v["error"]["kind"].as_str(), error, "{at}");
+        if let Some(totals) = totals {
+            assert_eq!(counts(&v), totals, "{at}");
+            assert_eq!(closing(&v)["queue"], 0, "{at}");
+        } else {
+            assert!(v["stats"].is_null() && v["stopped_bfs"].is_null(), "{at}");
+        }
+        for field in [
+            "runner",
+            "compiled_bfs",
+            "trace",
+            "lasso_trace",
+            "simulation",
+        ] {
+            assert!(v[field].is_null(), "{field}: {at}");
+        }
+        v
+    }
+
+    #[test]
+    fn regression_fixtures() {
+        let passed = (0, "ok", None, ZERO);
+        let config = (151, "stopped", Some("config"), None);
+        let evaluation = (75, "error", Some("init_evaluation"), ZERO);
+        for (module, cfg, expected) in [
+            ("StatelessSpec", "StatelessSpec", passed),
+            ("StatelessSpecDiv", "StatelessSpecDiv", evaluation),
+            ("StatelessSpecError", "StatelessSpecError", evaluation),
+            ("StatelessSpecError", "StatelessSpecErrorProp", evaluation),
+            ("StatelessSpecValue", "StatelessSpecTrueProp", passed),
+            ("StatelessSpecValue", "StatelessSpecFalseProp", config),
+            ("StatelessSpecValue", "StatelessSpecNumProp", config),
+            ("StatelessInit", "StatelessInit", passed),
+            ("StatelessProperty", "StatelessPropertyBox", config),
+            ("StatelessProperty", "StatelessPropertyConst", config),
+        ] {
+            let spec = format!("specs/regress/{module}.tla");
+            let cfg_path = format!("specs/regress/{cfg}.cfg");
+            for &backend in BACKENDS {
+                let v = check(&spec, &cfg_path, backend, expected);
+                assert!(v["violation"].is_null(), "{cfg} {backend}: {v}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{cfg} {backend}: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_and_empty_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("StatelessEdges.tla");
+        let conf = spec.with_extension("cfg");
+        let body = r#"---- MODULE StatelessEdges ----
+EXTENDS Integers, TLC
+StartupPrint == PrintT("startup")
+Spec == [][TRUE]_<<>>
+T == TRUE
+F == FALSE
+Num == 7
+Fault == 1 \div 0
+RuntimeInit == TLCGet("level") = 0
+RuntimeStep == (TLCGet("level") >= 0)'
+"#;
+        let passed = (0, "ok", None, ZERO);
+        let config = (151, "stopped", Some("config"), None);
+        let evaluation = (75, "error", Some("init_evaluation"), ZERO);
+        let no_action = (75, "error", Some("no_next_action"), None);
+        let assumption = (10, "error", Some("assumption"), None);
+        let yes = r#"Print("assume", TRUE)"#;
+        let no = r#"Print("assume", FALSE)"#;
+        let fault = r#"Print("assume", TRUE) /\ (1 \div 0 = 0)"#;
+        let printed_yes = Some(r#""assume"  TRUE"#);
+        let printed_no = Some(r#""assume"  FALSE"#);
+        for (cfg, assume, expected, printed) in [
+            ("SPECIFICATION Spec", yes, passed, printed_yes),
+            ("SPECIFICATION Spec", no, assumption, printed_no),
+            ("SPECIFICATION Spec", fault, assumption, printed_yes),
+            ("SPECIFICATION Spec\nINVARIANT T", yes, passed, printed_yes),
+            ("SPECIFICATION Spec\nINVARIANT F", yes, config, None),
+            ("SPECIFICATION T", yes, config, None),
+            ("SPECIFICATION F", yes, config, None),
+            ("SPECIFICATION Num", yes, evaluation, printed_yes),
+            ("INIT T", yes, config, None),
+            ("INIT Fault", yes, evaluation, printed_yes),
+            ("INIT RuntimeInit", yes, no_action, printed_yes),
+            ("NEXT T", yes, config, None),
+            ("NEXT RuntimeStep", yes, passed, printed_yes),
+            (
+                "INIT RuntimeInit\nNEXT RuntimeStep",
+                yes,
+                (0, "ok", None, Some((1, 2, 1))),
+                printed_yes,
+            ),
+        ] {
+            std::fs::write(&spec, format!("{body}ASSUME {assume}\n====\n")).unwrap();
+            std::fs::write(&conf, format!("{cfg}\n")).unwrap();
+            for &backend in BACKENDS {
+                let v = check(
+                    spec.to_str().unwrap(),
+                    conf.to_str().unwrap(),
+                    backend,
+                    expected,
+                );
+                let prints: Vec<_> = std::iter::once(r#""startup""#).chain(printed).collect();
+                assert!(v["violation"].is_null(), "{cfg} {backend}: {v}");
+                assert_eq!(
+                    v["prints"],
+                    serde_json::json!(prints),
+                    "{cfg} {backend}: {v}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn postconditions_follow_tlcs_action_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("StatelessPost.tla");
+        let cfg = spec.with_extension("cfg");
+        std::fs::write(
+            &spec,
+            r#"---- MODULE StatelessPost ----
+EXTENDS Integers, TLC
+Spec == [][TRUE]_<<>>
+EmptyInit == TLCGet("level") < 0
+Good == TLCGet("distinct") = 0 /\ PrintT("post")
+Bad == TLCGet("distinct") = 0 /\ Print("post", FALSE)
+ASSUME PrintT("assume")
+====
+"#,
+        )
+        .unwrap();
+        for (selection, condition, outcome, exit, result, printed) in [
+            (
+                "SPECIFICATION Spec",
+                "Good",
+                Some("true"),
+                0,
+                "ok",
+                Some(r#""post""#),
+            ),
+            (
+                "SPECIFICATION Spec",
+                "Bad",
+                Some("false"),
+                10,
+                "violation",
+                Some(r#""post"  FALSE"#),
+            ),
+            ("INIT EmptyInit", "Bad", None, 0, "ok", None),
+        ] {
+            std::fs::write(&cfg, format!("{selection}\nPOSTCONDITION {condition}\n")).unwrap();
+            for &backend in BACKENDS {
+                let v = check(
+                    spec.to_str().unwrap(),
+                    cfg.to_str().unwrap(),
+                    backend,
+                    (exit, result, None, ZERO),
+                );
+                let at = format!("{selection} {condition} {backend}: {v}");
+                assert_eq!(
+                    v["postcondition"]["checked"][0]["outcome"].as_str(),
+                    outcome,
+                    "{at}"
+                );
+                if let Some(outcome) = outcome {
+                    assert_eq!(v["postcondition"]["checked"][0]["name"], condition, "{at}");
+                    assert_eq!(
+                        v["postcondition"]["printed"],
+                        serde_json::json!([printed.unwrap()]),
+                        "{at}"
+                    );
+                    if outcome == "false" {
+                        assert_eq!(v["violation"]["kind"], "postcondition", "{at}");
+                        assert_eq!(v["violation"]["property"], condition, "{at}");
+                    } else {
+                        assert!(v["violation"].is_null(), "{at}");
+                    }
+                } else {
+                    assert!(
+                        v["postcondition"].is_null() && v["violation"].is_null(),
+                        "{at}"
+                    );
+                }
+                let prints: Vec<_> = std::iter::once(r#""assume""#).chain(printed).collect();
+                assert_eq!(v["prints"], serde_json::json!(prints), "{at}");
+            }
+        }
+    }
+}
+
 /// Generator gaps found against TLC, each now checked as TLC checks it: IF over a singleton
 /// literal set, unions of runtime records, Init values of differing shapes, Init's evaluation
 /// errors, `[j \in 1..n |-> e]` past a word, `<-` with a built-in constant, a PROPERTY or

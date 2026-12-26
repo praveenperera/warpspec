@@ -685,6 +685,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         &self.prog.source_deps
     }
 
+    /// Whether the spec has no state variables. The reference run then checks
+    /// Init and any behavior over the empty state, with no compiled state layout.
+    pub fn is_stateless(&self) -> bool {
+        self.prog.hir.vars.is_empty()
+    }
+
     /// Whether the configured search checks deadlocks
     pub fn checks_deadlock(&self) -> bool {
         self.prog.check_deadlock
@@ -1300,7 +1306,33 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
         if let Requirement::Supplied(seen) = seen_states {
             *self.m.seen_states.borrow_mut() = seen.states;
         }
+        // TLC's ModelChecker returns after a successful Init when its action list and queue
+        // are empty, before reaching the postconditions.
+        let skip_postconditions = match &found.0 {
+            Verdict::Passed => {
+                self.prog.dfid.is_none() && self.m.actions.get().is_some_and(Vec::is_empty)
+            }
+            Verdict::NoNextAction
+            | Verdict::Violated { .. }
+            | Verdict::InvariantError { .. }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::Continued(_) => false,
+        };
         let finalized = match ending {
+            Some(Ending::NoTrace { .. }) if skip_postconditions => {
+                Ok(Finalized::nothing(Postconditions::NotRun))
+            }
             Some(ending) => finish_search(&self.m, &found.0, &found.1, ending),
             None => Ok(Finalized::nothing(Postconditions::None)),
         };
