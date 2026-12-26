@@ -108,16 +108,17 @@ fn feature(stem: &str, cfg: Option<&str>, options: CompileOptions) {
 /// Compares the two builds of the catalog model `name` on its first states and on those
 /// states with bits flipped
 fn flipped(name: &str) {
-    let package = source::package(name, source::VERDICT).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let walked = agree(name, &package, Reach::Flipped(1000));
+    let walked = first_states(name);
     assert!(walked.broken > 0, "{name}: no state broke an invariant");
     assert!(walked.flipped > 1000, "{name}: too few states compared");
 }
 
 /// Compares the two builds of the catalog model `name` on its first states, flipped or not
-fn first_states(name: &str) {
-    let package = source::package(name, source::VERDICT).unwrap_or_else(|e| panic!("{name}: {e}"));
-    agree(name, &package, Reach::Flipped(1000));
+fn first_states(name: &str) -> Walked {
+    source::with_package(name, source::VERDICT, |package| {
+        agree(name, package, Reach::Flipped(1000))
+    })
+    .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn agree(name: &str, package: &CompiledPackage, reach: Reach) -> Walked {
@@ -231,10 +232,9 @@ fn pc_a4_agrees_with_rustc() {
 
 #[test]
 fn voting_agrees_with_rustc() {
-    let package = source::package("voting", source::VERDICT).expect("compile voting");
-    let walked = agree("voting", &package, Reach::Flipped(1000));
+    let walked = first_states("voting");
     let (reachable, _) = walked.log.split_once(FLIPPED).expect("flipped walk");
-    // TLC finds 77 distinct states, generates 451 states, and reaches depth 11.
+    // TLC finds 77 distinct states, generates 451 states, and reaches depth 11
     assert_eq!(reachable.lines().last(), Some("77 451 11"));
     assert_eq!(walked.flipped, 3 * 77, "compare every flipped probe");
     assert!(walked.broken > 0, "no flipped state broke an invariant");
@@ -243,13 +243,7 @@ fn voting_agrees_with_rustc() {
 /// Trace slots without a family cursor
 #[test]
 fn trace_hanoi_agrees_with_rustc() {
-    // Hanoi's compiler specialization needs a larger stack in debug builds.
-    std::thread::Builder::new()
-        .stack_size(32 << 20)
-        .spawn(|| first_states("trace_hanoi"))
-        .expect("spawn Hanoi differential test")
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    first_states("trace_hanoi");
 }
 
 /// Trace slots with a family cursor
