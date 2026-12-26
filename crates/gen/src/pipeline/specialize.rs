@@ -67,10 +67,9 @@ use super::core_ir::{
     Invariant, Judge, LiveProgram, Mark, SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt,
     TempId, needs_runtime,
 };
-use super::lower::LowerError;
 use super::schema::Layout;
 use super::types::{
-    CoreVal, DeclineReason, EffectGrant, FaultSiteId, LayoutPlan, Sort, TrapReason,
+    CoreVal, DeclineReason, EffectGrant, FaultSiteId, LayoutPlan, LowerError, Sort, TrapReason,
 };
 
 pub use env::Env;
@@ -169,9 +168,7 @@ impl<'i, 's> Specialized<'i, 's> {
 ///
 /// The layout gives the sort of each state variable, which a read of it carries. The program
 /// still has to pass [`verify_core`](super::core_ir::verify_core) before lowering
-pub fn specialize<'i, 's>(
-    layout: Layout<'i, 's>,
-) -> Result<Specialized<'i, 's>, super::lower::LowerError> {
+pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>, LowerError> {
     let state = super::control::PollState::default();
     let control = Polling::new(&super::control::Unbounded, &state);
     let layout = Rc::new(layout);

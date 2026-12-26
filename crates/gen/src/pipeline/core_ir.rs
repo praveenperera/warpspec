@@ -1187,12 +1187,6 @@ pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
     }
 }
 
-/// Whether evaluating a block stops at a check on some path, which decides whether TLC's
-/// order among the atoms shows
-pub(super) fn block_raises(b: &Block) -> bool {
-    Raises(&|_| true).block(b)
-}
-
 /// Whether walking an action stops at a check on some path
 pub(super) fn action_raises(a: &Action) -> bool {
     Raises(&|_| true).action(a)

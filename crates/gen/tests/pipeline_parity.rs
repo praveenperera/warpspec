@@ -2191,3 +2191,90 @@ fn diff_right_empty_non_set_raises_core_eval_error() {
         );
     }
 }
+
+/// Converting a larger source set into a wider target sort via `IF`, `CASE`, or set-combine
+/// (`\cup`, `\cap`, `\`) must reserve enough `SetRooms` capacity for the converted operands
+#[test]
+fn converted_set_target_sorts_reserve_source_room() {
+    case(
+        "ConvertedSetIfAndCombine",
+        r#"EXTENDS Naturals, FiniteSets
+VARIABLES flag, x
+Big == {[a |-> x + i] : i \in 1..4}
+Small == {[b |-> 1]}
+Init == flag = TRUE /\ x \in {0, 1}
+Next ==
+    /\ flag' = ~flag
+    /\ x' = x
+InvIf ==
+    LET chosen == IF flag THEN Big ELSE Small
+    IN Cardinality(chosen) >= 1
+InvCase ==
+    LET chosen == CASE flag -> Big [] ~flag -> Small
+    IN Cardinality(chosen) >= 1
+InvInter == (Big \cap Small) = {}
+InvDiffLeftSmall == (Small \ Big) = Small
+InvDiffLeftBig == Cardinality(Big \ Small) = Cardinality(Big)
+InvUnion == Cardinality(Big \cup Small) = Cardinality(Big) + 1"#,
+        "INVARIANT InvIf InvCase InvInter InvDiffLeftSmall InvDiffLeftBig InvUnion\n\
+         CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (4, 6, 2));
+}
+
+/// Liveness atoms derive stop ownership from lowering: non-stopping atoms stay inlined with
+/// no helper function, while atoms that emit a stop compile cleanly with exact TLC parity
+#[test]
+fn liveness_and_shared_regions_use_emitted_stops() {
+    // non-stopping state and step atoms must not force helper functions in the module
+    let compiled = case(
+        "SilentLivenessInlined",
+        r#"VARIABLE x
+Init == x = FALSE
+Next == x' = ~x
+Progress == []<>x
+Changes == [][x' # x]_x"#,
+        "PROPERTY Progress Changes",
+    )
+    .compiles(End::LivenessViolated("Progress".into()), (2, 3, 2));
+    let helpers: Vec<&str> = compiled
+        .lir()
+        .funcs
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| n.starts_with("state_atom_") || n.starts_with("step_atom_"))
+        .collect();
+    assert!(
+        helpers.is_empty(),
+        "expected non-stopping liveness atoms to stay inlined, found helpers {helpers:?}"
+    );
+
+    // a liveness property whose atom builds a set / performs a stopping check must compile
+    // cleanly, outline only stopping atoms, and match TLC
+    let compiled = Case::new(
+        "LivenessAtomWithSetAndNarrowingStop",
+        r#"EXTENDS Naturals, FiniteSets
+VARIABLE x
+Big == {[a |-> x + i] : i \in 1..4}
+Small == {[b |-> 1]}
+Init == x = 0
+Next == x' = (x + 1) % 3
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Silent == []<>(x = 2)
+SetProp == []<>(Cardinality((IF x = 0 THEN Big ELSE Small) \cup Small) >= 1)
+DivStep == [][(x' + 1) \div (x + 1) >= 0]_x"#,
+        "SPECIFICATION Spec\nPROPERTY Silent SetProp DivStep\nCHECK_DEADLOCK FALSE\n",
+    )
+    .compiles(End::Pass, (3, 4, 3));
+    let stopping_helpers: Vec<&str> = compiled
+        .lir()
+        .funcs
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| n.starts_with("state_atom_") || n.starts_with("step_atom_"))
+        .collect();
+    assert!(
+        !stopping_helpers.is_empty(),
+        "expected stopping liveness atoms to outline helper functions"
+    );
+}

@@ -3,7 +3,7 @@
 use super::CompiledPackage;
 use super::analysis::PipelineFacts;
 use super::control::{ControlledError, PollState, Polling, Unbounded};
-use super::lower::LowerError;
+use super::types::LowerError;
 
 pub use super::analysis::analyze;
 pub use super::lower::lower;

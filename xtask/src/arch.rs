@@ -290,6 +290,10 @@ pub const BUILD_DECODERS: &[&str] = &["COUNT_SHIFT", "OUTCOME_MASK", "PACKING", 
 /// The generator's sources, scanned for [`Legacy`] mechanisms
 pub const GEN_SRC: &str = "crates/gen/src";
 
+/// Compiler pipeline stages under `crates/gen/src/pipeline/` that sit before `pipeline::lower`
+/// and must not import or reference it
+pub const PRE_LOWER_STAGES: &[&str] = &["analysis", "schema", "specialize"];
+
 /// The lattices that tried to track TLC's Java heap history inside the stager. `OrderLog` is
 /// the retired warpspec-value journal; warpspec-tlc-value's order module keeps a crate-private
 /// one of that name, which the generator cannot name
@@ -661,6 +665,13 @@ pub enum RuleKind {
     },
     /// A legacy staging mechanism in [`GEN_SRC`]
     LegacyMechanism(Legacy),
+    /// An earlier compiler pipeline stage imports or references a later stage
+    PipelineStageInversion {
+        /// The earlier stage
+        stage: &'static str,
+        /// The later stage it must not reach
+        target: &'static str,
+    },
     /// A file other than the owners of a [`SingleOwner`] job does it
     SingleOwner {
         /// The job
@@ -685,6 +696,7 @@ impl RuleKind {
             RuleKind::BackendSlotWalk { .. } => "backend-slot-walk",
             RuleKind::BackendBuildDecode { .. } => "backend-build-decode",
             RuleKind::LegacyMechanism(_) => "legacy-mechanism",
+            RuleKind::PipelineStageInversion { .. } => "pipeline-stage-inversion",
             RuleKind::SingleOwner { .. } => "single-owner",
             RuleKind::MissingSource => "missing-source",
             RuleKind::UnparsableSource => "unparsable-source",
@@ -2068,8 +2080,189 @@ fn check_gen(root: &Path, found: &mut Found) {
         }
         let module = file_module(&src, &path);
         scan_gen_items(&key, &module, &file.items, &mut index, found);
+        check_pipeline_stage_imports(&key, &module, &file.items, found);
     }
     check_context_in_model(&index, found);
+}
+
+/// Whether `segs`, written inside `module` (relative to `crates/gen/src`), reaches
+/// `crate::pipeline::lower`
+fn resolves_to_pipeline_lower(module: &[String], segs: &[String]) -> bool {
+    let Some((first, rest)) = segs.split_first() else {
+        return false;
+    };
+    let mut cur: Vec<&str> = match first.as_str() {
+        "crate" => Vec::new(),
+        "self" => module.iter().map(String::as_str).collect(),
+        "super" => {
+            let mut m: Vec<&str> = module.iter().map(String::as_str).collect();
+            if m.pop().is_none() {
+                return false;
+            }
+            m
+        }
+        "pipeline" => vec!["pipeline"],
+        _ => return false,
+    };
+    for seg in rest {
+        match seg.as_str() {
+            "self" => {}
+            "super" => {
+                if cur.pop().is_none() {
+                    return false;
+                }
+            }
+            name => cur.push(name),
+        }
+        if cur.len() >= 2 && cur[0] == "pipeline" && cur[1] == "lower" {
+            return true;
+        }
+    }
+    cur.len() >= 2 && cur[0] == "pipeline" && cur[1] == "lower"
+}
+
+/// Every qualified path `a::b::...` in `ts`, with the 1-based line of its first segment
+fn qualified_paths(ts: TokenStream) -> Vec<(Vec<String>, usize)> {
+    let mut toks = Vec::new();
+    flatten(ts, &mut toks, true);
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let Some((first, line)) = ident_at(&toks, i) else {
+            i += 1;
+            continue;
+        };
+        if !path_sep_at(&toks, i + 1) {
+            i += 1;
+            continue;
+        }
+        let mut segs = vec![first.to_owned()];
+        i += 1;
+        while path_sep_at(&toks, i) {
+            i += 2;
+            if let Some((next, _)) = ident_at(&toks, i) {
+                segs.push(next.to_owned());
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        paths.push((segs, line));
+    }
+    paths
+}
+
+fn check_use_stage(
+    tree: &UseTree,
+    prefix: &mut Vec<String>,
+    module: &[String],
+    out: &mut Vec<usize>,
+) {
+    match tree {
+        UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            if resolves_to_pipeline_lower(module, prefix) {
+                out.push(p.ident.span().start().line);
+            } else {
+                check_use_stage(&p.tree, prefix, module, out);
+            }
+            prefix.pop();
+        }
+        UseTree::Name(n) => {
+            if n.ident != "self" {
+                prefix.push(n.ident.to_string());
+            }
+            if resolves_to_pipeline_lower(module, prefix) {
+                out.push(n.ident.span().start().line);
+            }
+            if n.ident != "self" {
+                prefix.pop();
+            }
+        }
+        UseTree::Rename(r) => {
+            if r.ident != "self" {
+                prefix.push(r.ident.to_string());
+            }
+            if resolves_to_pipeline_lower(module, prefix) {
+                out.push(r.ident.span().start().line);
+            }
+            if r.ident != "self" {
+                prefix.pop();
+            }
+        }
+        UseTree::Glob(g) => {
+            if resolves_to_pipeline_lower(module, prefix) {
+                out.push(g.star_token.span.start().line);
+            }
+        }
+        UseTree::Group(g) => {
+            for item in &g.items {
+                check_use_stage(item, prefix, module, out);
+            }
+        }
+    }
+}
+
+fn check_pipeline_stage_imports(
+    path: &Path,
+    module: &[String],
+    items: &[Item],
+    found: &mut Found,
+) {
+    let Some(stage) = module
+        .first()
+        .filter(|m| m.as_str() == "pipeline")
+        .and_then(|_| module.get(1))
+        .and_then(|s| PRE_LOWER_STAGES.iter().copied().find(|&p| p == s.as_str()))
+    else {
+        return;
+    };
+    let rule = RuleKind::PipelineStageInversion {
+        stage,
+        target: "lower",
+    };
+    let reason = || {
+        format!(
+            "pipeline::{stage} must not import or reference pipeline::lower; move shared layout \
+             or error types into pipeline::types instead"
+        )
+    };
+    for item in items {
+        if test_only(item_attrs(item)) {
+            continue;
+        }
+        match item {
+            Item::Use(u) => {
+                let mut lines = Vec::new();
+                check_use_stage(&u.tree, &mut Vec::new(), module, &mut lines);
+                for line in lines {
+                    found.at_path(rule, path, Some(line), reason());
+                }
+            }
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    let inner_module = [module, &[m.ident.to_string()]].concat();
+                    check_pipeline_stage_imports(path, &inner_module, inner, found);
+                }
+            }
+            Item::Impl(imp) => {
+                let mut imp = imp.clone();
+                imp.items.retain(|i| !test_only(impl_item_attrs(i)));
+                for (segs, line) in qualified_paths(imp.to_token_stream()) {
+                    if resolves_to_pipeline_lower(module, &segs) {
+                        found.at_path(rule, path, Some(line), reason());
+                    }
+                }
+            }
+            _ => {
+                for (segs, line) in qualified_paths(item.to_token_stream()) {
+                    if resolves_to_pipeline_lower(module, &segs) {
+                        found.at_path(rule, path, Some(line), reason());
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -3975,6 +4168,79 @@ mod tests {
             report.violations()[0].at,
             Location::Path(PathBuf::from("crates/intern/src"))
         );
+    }
+
+    #[test]
+    fn pipeline_stage_inversion_into_lower_fails() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "analysis",
+                "crates/gen/src/pipeline/analysis.rs",
+                "pub fn f() -> Result<(), super::lower::LowerError> { Ok(()) }\n",
+            ),
+            (
+                "schema",
+                "crates/gen/src/pipeline/schema.rs",
+                "use crate::pipeline::lower::rep::layout_has_bitset;\npub fn f() {}\n",
+            ),
+            (
+                "specialize",
+                "crates/gen/src/pipeline/specialize/sets.rs",
+                "use crate::pipeline::lower::rep::{layout_has_bitset, layout_lists_integers};\n",
+            ),
+            (
+                "specialize",
+                "crates/gen/src/pipeline/specialize/sets.rs",
+                "use super::super::lower::rep;\npub fn f() {}\n",
+            ),
+            (
+                "specialize",
+                "crates/gen/src/pipeline/specialize.rs",
+                "use super::{types, lower::LowerError};\npub fn f() {}\n",
+            ),
+            (
+                "analysis",
+                "crates/gen/src/pipeline/analysis/infer.rs",
+                "pub fn f() { let _ = crate::pipeline::lower::rep::MAX_UNIVERSE; }\n",
+            ),
+        ];
+        for &(stage, file, code) in cases {
+            let f = Fixture::clean();
+            f.write(file, code);
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                only(RuleKind::PipelineStageInversion {
+                    stage,
+                    target: "lower"
+                }),
+                "{file}: {report}"
+            );
+            assert_eq!(
+                report.violations()[0].at,
+                Location::Path(PathBuf::from(file))
+            );
+        }
+
+        // comments, string literals, tests, and imports of pipeline::types stay clean
+        let f = Fixture::clean();
+        f.write(
+            "crates/gen/src/pipeline/specialize/sets.rs",
+            r#"
+            //! crate::pipeline::lower::rep in a doc comment never matches
+            use crate::pipeline::types::{INT_SET, LayoutPlan, LowerError};
+            pub const NOTE: &str = "crate::pipeline::lower::rep super::lower";
+            pub fn ok(_: &LayoutPlan) -> Result<usize, LowerError> { Ok(INT_SET) }
+            #[cfg(test)]
+            mod tests {
+                use crate::pipeline::lower::rep;
+                #[test]
+                fn ignored() { let _ = rep::MAX_UNIVERSE; }
+            }
+            "#,
+        );
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{report}");
     }
 
     #[test]

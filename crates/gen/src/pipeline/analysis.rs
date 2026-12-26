@@ -672,7 +672,7 @@ pub(super) fn checked_facts<'i, 's>(
 pub fn analyze<'i, 's>(
     input: &'i CompilerInput<'s>,
     options: CompileOptions,
-) -> Result<PipelineFacts<'i, 's>, super::lower::LowerError> {
+) -> Result<PipelineFacts<'i, 's>, super::types::LowerError> {
     let state = super::control::PollState::default();
     let control = Polling::new(&super::control::Unbounded, &state);
     analyze_under(input, options, control).map_err(ControlledError::unbounded)

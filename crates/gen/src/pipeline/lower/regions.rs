@@ -16,14 +16,14 @@ use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::hir::VarId;
 
 use super::parts::{Part, Parts};
-use super::rep::{Kind, Rep, Universes, may_stop, rep_may_narrow};
+use super::rep::{Kind, Rep, Universes};
 use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Ctx, Ending, Held, HeldValue, Lowering, Role};
 use super::words_ty;
 use crate::pipeline::core_ir::{
     Action, Block, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
     FaultSite, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource, Sort,
-    Stmt, TempId, each_stmt,
+    Stmt, TempId,
 };
 
 /// How many LIR nodes a call takes at least, which a function has to save at each use
@@ -44,9 +44,7 @@ struct Region {
     params: Vec<(TempId, Param)>,
     result: Rep,
     states: States,
-    /// Whether it may end without a value
-    stops: bool,
-    /// The faults it stops with, absent where the lowering declined its body alone
+    /// The faults lowering its body emitted, absent where lowering declined the body alone
     faults: OnceCell<Option<Vec<FaultKind>>>,
 }
 
@@ -127,11 +125,7 @@ impl Regions {
         for (i, region) in self.shared.iter().enumerate() {
             let raised = Rc::new(RefCell::new(Vec::new()));
             let built = carry(|held| {
-                let value = region.result.ty(l.u);
-                let ret = match region.stops {
-                    true => Ty::Tuple(vec![super::U32, value]),
-                    false => value,
-                };
+                let ret = Ty::Tuple(vec![super::U32, region.result.ty(l.u)]);
                 out.func(name(prefix, i), ret, false, |f| {
                     let mut state = |name, read| match read {
                         true => f.param(name, words_ty(l.words), Pass::Value).map(Some),
@@ -139,28 +133,29 @@ impl Regions {
                     };
                     let s = state("s", region.states.current)?;
                     let t = state("t", region.states.next)?;
-                    let mut cx = Ctx::new(l, Role::Region, s, t, None);
+                    let mut params = Vec::new();
                     for (temp, param) in &region.params {
                         let Some(rep) = &param.held else { continue };
                         let x = f.param(&format!("v{}", temp.0), rep.ty(l.u), Pass::Value)?;
-                        held.hold(cx.bind(*temp, x, rep.clone()))?;
-                        if let Some(sort) = &param.domain {
-                            let f = CoreVal::Dynamic(*temp, sort.clone());
-                            cx.domains.insert(*temp, f);
-                        }
+                        params.push((*temp, x, rep.clone(), param.domain.clone()));
                     }
                     let mut b = f.body();
-                    if region.stops {
-                        let none = b.let_val("none", region.result.zero(l.u)?)?;
-                        let raised = raised.clone();
-                        cx.ending = Some(Ending { raised, none });
+                    let none = b.let_val("none", region.result.zero(l.u)?)?;
+                    let ending = Ending {
+                        raised: raised.clone(),
+                        none,
+                    };
+                    let mut cx = Ctx::new(l, Role::Region(ending), s, t, None);
+                    for (temp, x, rep, domain) in params {
+                        held.hold(cx.bind(temp, x, rep))?;
+                        if let Some(sort) = domain {
+                            let f = CoreVal::Dynamic(temp, sort);
+                            cx.domains.insert(temp, f);
+                        }
                     }
                     held.hold(cx.in_place(&mut b, &region.stmt))?;
                     let x = held.hold(cx.bound(&region.stmt, &region.result))?;
-                    b.ret(match region.stops {
-                        true => StagedVal::tuple(vec![StagedVal::u32(0), x]),
-                        false => x,
-                    })
+                    b.ret(StagedVal::tuple(vec![StagedVal::u32(0), x]))
                 })
             });
             let faults = match built {
@@ -233,7 +228,10 @@ impl<'m> Ctx<'m> {
         }
         let name = name(self.l.codecs.prefix(), *i);
         let local = format!("v{}", dst.0);
-        let out = if region.stops {
+        let out = if faults.is_empty() {
+            let answer = b.call(&name, args)?;
+            b.let_val(&local, answer.field(1)?)?
+        } else {
             let answer = b.call(&name, args)?;
             let answer = b.let_val("answer", answer)?;
             let code = answer.get().field(0)?;
@@ -243,29 +241,10 @@ impl<'m> Ctx<'m> {
                 })
             })?;
             b.let_val(&local, answer.get().field(1)?)?
-        } else {
-            let x = b.call(&name, args)?;
-            b.let_val(&local, x)?
         };
         self.bind(dst, out, region.result.clone())?;
         Ok(true)
     }
-}
-
-/// Whether `s` builds a set, whose every member is checked for room, even where the program
-/// proves there is some
-fn builds_set(s: &Stmt) -> bool {
-    let mut found = false;
-    each_stmt(std::slice::from_ref(s), &mut |s| {
-        found |= matches!(
-            s,
-            Stmt::Let {
-                def: Def::Expr(CoreExpr::Set(_)),
-                ..
-            }
-        );
-    });
-    found
 }
 
 /// The value `s` binds for the statements after it
@@ -482,21 +461,12 @@ impl Finder<'_> {
             params: params.iter().map(|(_, p)| p.clone()).collect(),
             tested: self.tested.contains(&dst),
         };
-        let alone = Block {
-            stmts: vec![s.clone()],
-            end: End::Yield(CoreVal::Dynamic(dst, sort.clone())),
-        };
         let result = Rep::of(&sort, self.u).ok()?;
-        let narrows = rep_may_narrow(&result)
-            || params
-                .iter()
-                .any(|(_, p)| p.held.as_ref().is_some_and(rep_may_narrow));
         let region = Region {
             stmt: s.clone(),
             params,
             result,
             states,
-            stops: may_stop(&alone, self.u) || builds_set(s) || narrows,
             faults: OnceCell::new(),
         };
         Some((dst, key, region))

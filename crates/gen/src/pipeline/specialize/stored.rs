@@ -18,13 +18,10 @@ use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreBuilder, CoreExpr, CoreUnOp, CoreVal, Domain, End, SetOp,
     SetSource, Sort, TempId,
 };
-use crate::pipeline::types::VarRepr;
+use crate::pipeline::types::{INT_SET, VarRepr};
 
 /// Most values a shape is listed for to compare two of them
 const COMPARED: usize = 64;
-
-/// Most integers the sets of a model are held as bits over
-const INT_SET: usize = 256;
 
 /// What comparing any value of one shape with any of another gives
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

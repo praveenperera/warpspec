@@ -1163,7 +1163,13 @@ fn slot_fn(
                      held: &stop::Carry|
      -> warpspec_lir::build::BuildResult<()> {
         for (i, slot) in slice.iter().enumerate() {
-            let (s, t, it, mark) = (s.clone(), t.clone(), it.clone(), mark.cloned());
+            let (s, t, it, mark, role) = (
+                s.clone(),
+                t.clone(),
+                it.clone(),
+                mark.cloned(),
+                role.clone(),
+            );
             sw.arm(&[(offset + i) as i128], |b| {
                 let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
                 let at = b.let_val("at", StagedVal::u64(0))?;
@@ -1173,7 +1179,7 @@ fn slot_fn(
                     at,
                     mark_site: mark,
                 };
-                let mut cx = Ctx::new(l, role, s, Some(t.clone()), Some(cursor));
+                let mut cx = Ctx::new(l, role.clone(), s, Some(t.clone()), Some(cursor));
                 let exhausted = |b: &mut BlockBuilder<'_, '_>| {
                     b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
                     let ended = StagedVal::u64(warpspec_abi::DISABLED.into());

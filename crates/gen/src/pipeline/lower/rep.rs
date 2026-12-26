@@ -18,8 +18,8 @@ use super::compare::Compared;
 use super::mask::{Universe, UniverseId, words};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::{
-    Action, Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Effect, End, FoldPlan,
-    FoldSource, Generated, IterPlan, Judge, SetOp, SetSource, Sort, Stmt, TempId, block_raises,
+    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain,
+    Effect, End, FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
 };
 use crate::pipeline::specialize::{Registers, sorts};
 use crate::pipeline::symmetry::Group;
@@ -195,24 +195,103 @@ impl Universes {
                 fun_keys.push(c.clone());
             }
             Seen::Producer(sort, n) => rooms.reserve(sort, n),
-            Seen::Let(_, _, CoreExpr::First(v)) => rooms.reserve(&sorts::of(v), 1),
-            Seen::Let(_, _, CoreExpr::Set(s)) => match &s.source {
-                SetSource::Power(v) => rooms.reserve(&sorts::of(v), 1),
-                SetSource::Flatten(v) => rooms.reserve(&sorts::elem(&sorts::of(v)), 1),
-                SetSource::Comprehension { .. } | SetSource::Listed(_) | SetSource::Combine(..) => {
+            Seen::Coerce(v, target) => rooms.flow(&sorts::of(v), target),
+            Seen::Let(_, sort, expr) => match expr {
+                CoreExpr::Val(v) | CoreExpr::Convert { value: v, .. } => {
+                    rooms.flow(&sorts::of(v), sort);
                 }
+                CoreExpr::Select {
+                    then_val, else_val, ..
+                } => {
+                    rooms.flow(&sorts::of(then_val), sort);
+                    rooms.flow(&sorts::of(else_val), sort);
+                }
+                CoreExpr::First(v) => rooms.reserve(&sorts::of(v), 1),
+                CoreExpr::Set(s) => match &s.source {
+                    SetSource::Power(v) => rooms.reserve(&sorts::of(v), 1),
+                    SetSource::Flatten(v) => {
+                        let elem = sorts::elem(&sorts::of(v));
+                        rooms.reserve(&elem, 1);
+                        rooms.flow(&elem, sort);
+                    }
+                    SetSource::Combine(_, x, y) => {
+                        rooms.flow(&sorts::of(x), sort);
+                        rooms.flow(&sorts::of(y), sort);
+                    }
+                    SetSource::Listed(xs) => {
+                        if let Sort::Set(elem) = sort {
+                            for x in xs {
+                                rooms.flow(&sorts::of(x), elem);
+                            }
+                        }
+                    }
+                    SetSource::Comprehension { kind, plan, .. } => {
+                        if let Sort::Set(elem) = sort
+                            && *kind == Collect::Filter
+                            && let [b] = plan.bounds.as_slice()
+                            && let Domain::Set(s) = &b.domain
+                        {
+                            rooms.flow(&sorts::elem(&sorts::of(s)), elem);
+                        }
+                    }
+                },
+                CoreExpr::MakeSeq(vs) => {
+                    cap = cap.max(u32::try_from(vs.len()).unwrap_or(u32::MAX));
+                    if let Sort::Tuple(ts) = sort {
+                        vs.iter()
+                            .zip(ts)
+                            .for_each(|(v, t)| rooms.flow(&sorts::of(v), t));
+                    } else if let Sort::Seq(elem) = sort {
+                        vs.iter().for_each(|v| rooms.flow(&sorts::of(v), elem));
+                    }
+                }
+                CoreExpr::MakeRecord(fs) => {
+                    if let Sort::Record(gs) = sort {
+                        for (n, v) in fs {
+                            if let Some(t) = gs.get(n) {
+                                rooms.flow(&sorts::of(v), t);
+                            }
+                        }
+                    }
+                }
+                CoreExpr::Except { base, key, value } => {
+                    rooms.flow(&sorts::of(base), sort);
+                    if let Sort::Function { range, .. } | Sort::Seq(range) = sort {
+                        rooms.flow(&sorts::of(value), range);
+                    } else if let Sort::Record(gs) = sort
+                        && let CoreVal::Static(k) = key
+                        && let Node::Str(n) = k.node()
+                        && let Some(t) = gs.get(n.as_str())
+                    {
+                        rooms.flow(&sorts::of(value), t);
+                    }
+                }
+                CoreExpr::Insert { base, value, .. } => {
+                    rooms.flow(&sorts::of(base), sort);
+                    if let Sort::Function { range, .. } = sort {
+                        rooms.flow(&sorts::of(value), range);
+                    }
+                }
+                CoreExpr::Binary(CoreBinOp::Append, x, y) => {
+                    rooms.flow(&sorts::of(x), sort);
+                    if let Sort::Seq(elem) = sort {
+                        rooms.flow(&sorts::of(y), elem);
+                    }
+                }
+                CoreExpr::Binary(CoreBinOp::Concat, x, y) => {
+                    rooms.flow(&sorts::of(x), sort);
+                    rooms.flow(&sorts::of(y), sort);
+                }
+                CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, Sort::Seq(_))) => {
+                    seq_domains = true;
+                }
+                CoreExpr::ReadVar(_)
+                | CoreExpr::ReadPrime(_)
+                | CoreExpr::Unary(..)
+                | CoreExpr::Binary(..)
+                | CoreExpr::Arena { .. } => {}
             },
-            Seen::Let(_, _, CoreExpr::MakeSeq(vs)) => {
-                cap = cap.max(u32::try_from(vs.len()).unwrap_or(u32::MAX));
-            }
-            Seen::Let(
-                _,
-                _,
-                CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, Sort::Seq(_))),
-            ) => {
-                seq_domains = true;
-            }
-            Seen::Let(..) | Seen::State(..) => {}
+            Seen::State(..) => {}
         });
         if seq_domains {
             check_universe(cap as usize)?;
@@ -347,6 +426,10 @@ impl Universes {
                 | Sort::Dynamic => {}
             }
         }
+        if u.seq_cap > 0 {
+            u.rooms.reserve(&Sort::Set(Box::new(Sort::Int)), u.seq_cap);
+        }
+        u.rooms.propagate();
         if compound == CompoundKeys::Indexed {
             constants.append(&mut fun_keys);
             u.list_sets(layout, constants, registers.set_integers.as_ref(), tree)?;
@@ -364,25 +447,18 @@ impl Universes {
         tree: &Tree,
     ) -> Result<(), DeclineReason> {
         let mut stored: Vec<(Sort, Vec<CanonValue>)> = Vec::new();
-        for var in layout
-            .schema
-            .vars
-            .iter()
-            .chain(layout.view.iter().flat_map(|v| &v.vars))
-        {
-            stored_bits(&var.sort, &var.repr, &mut |elem, universe| {
-                let atoms = Kind::of(elem).map(|k| k != Kind::Int && self.values(k).len() > 64);
-                if !atoms.unwrap_or(true) || sorts::has_dynamic(elem) {
-                    return;
-                }
-                match stored.iter_mut().find(|(s, _)| s == elem) {
-                    Some((_, held)) => held.extend_from_slice(universe),
-                    None => stored.push((elem.clone(), universe.to_vec())),
-                }
-            });
-        }
+        layout.for_each_stored_bitset(&mut |elem, universe| {
+            let atoms = Kind::of(elem).map(|k| k != Kind::Int && self.values(k).len() > 64);
+            if !atoms.unwrap_or(true) || sorts::has_dynamic(elem) {
+                return;
+            }
+            match stored.iter_mut().find(|(s, _)| s == elem) {
+                Some((_, held)) => held.extend_from_slice(universe),
+                None => stored.push((elem.clone(), universe.to_vec())),
+            }
+        });
         // sets of integers are lists unless every integer any of them may hold is known
-        let listed_ints = layout_lists_integers(layout);
+        let listed_ints = layout.lists_integers();
         if let Some(ints) = integers.filter(|_| !listed_ints && layout.view.is_none()) {
             let ints = ints.iter().map(|i| tree.int(*i));
             let ints: Vec<_> = ints.chain(self.ints.iter().cloned()).collect();
@@ -641,79 +717,6 @@ fn depth(sort: &Sort) -> usize {
     below + 1
 }
 
-/// Calls `f` with the member sort and universe of every set of sort `s` stored as `r` that
-/// the layout holds as bits
-pub(crate) fn stored_bits(s: &Sort, r: &VarRepr, f: &mut impl FnMut(&Sort, &[CanonValue])) {
-    match (s, r) {
-        (Sort::Set(e), VarRepr::BitSet { universe, .. }) => f(e, universe),
-        (Sort::Set(e), VarRepr::SparseSet { elem, .. })
-        | (Sort::Seq(e), VarRepr::Seq { elem, .. })
-        | (
-            Sort::Function { range: e, .. },
-            VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
-        ) => stored_bits(e, elem, f),
-        (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
-            xs.iter().zip(rs).for_each(|(s, r)| stored_bits(s, r, f))
-        }
-        (Sort::Record(fs), VarRepr::Record(rs)) => {
-            for (n, r) in rs {
-                if let Some(s) = fs.get(n) {
-                    stored_bits(s, r, f);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Whether `layout` stores a `VarRepr::BitSet` whose element sort equals `elem`
-pub(crate) fn layout_has_bitset(layout: &LayoutPlan, elem: &Sort) -> bool {
-    let mut found = false;
-    for var in layout
-        .schema
-        .vars
-        .iter()
-        .chain(layout.view.iter().flat_map(|v| &v.vars))
-    {
-        stored_bits(&var.sort, &var.repr, &mut |e, _| {
-            if e == elem {
-                found = true;
-            }
-        });
-    }
-    found
-}
-
-/// Whether the layout stores a set of integers inside `s` as a list
-pub(crate) fn lists_integers(s: &Sort, r: &VarRepr) -> bool {
-    match (s, r) {
-        (Sort::Set(e), VarRepr::SparseSet { elem, .. }) => {
-            **e == Sort::Int || lists_integers(e, elem)
-        }
-        (Sort::Seq(e), VarRepr::Seq { elem, .. })
-        | (
-            Sort::Function { range: e, .. },
-            VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
-        ) => lists_integers(e, elem),
-        (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
-            xs.iter().zip(rs).any(|(s, r)| lists_integers(s, r))
-        }
-        (Sort::Record(fs), VarRepr::Record(rs)) => {
-            (rs.iter()).any(|(n, r)| fs.get(n).is_some_and(|s| lists_integers(s, r)))
-        }
-        _ => false,
-    }
-}
-
-/// Whether `layout` stores any set of integers as a `VarRepr::SparseSet`
-pub(crate) fn layout_lists_integers(layout: &LayoutPlan) -> bool {
-    layout
-        .schema
-        .vars
-        .iter()
-        .any(|var| lists_integers(&var.sort, &var.repr))
-}
-
 /// Every key a layout's functions may have
 fn repr_keys(r: &VarRepr, out: &mut Vec<CanonValue>) {
     match r {
@@ -782,21 +785,108 @@ fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, De
 }
 
 /// The most members a register set listing them holds, by sort. All values of one sort share
-/// a register form, including conditional arms
+/// a register form, including conditional arms and converted set-combine operands
 #[derive(Default)]
-struct SetRooms(Vec<(Sort, u32)>);
+struct SetRooms {
+    caps: Vec<(Sort, u32)>,
+    flows: Vec<(Sort, Sort)>,
+}
 
 impl SetRooms {
     fn get(&self, sort: &Sort) -> u32 {
-        (self.0.iter())
+        (self.caps.iter())
             .find(|(s, _)| s == sort)
             .map_or(0, |(_, n)| *n)
     }
 
     fn reserve(&mut self, sort: &Sort, cap: u32) {
-        match self.0.iter_mut().find(|(s, _)| s == sort) {
+        match self.caps.iter_mut().find(|(s, _)| s == sort) {
             Some((_, n)) => *n = (*n).max(cap),
-            None => self.0.push((sort.clone(), cap)),
+            None => self.caps.push((sort.clone(), cap)),
+        }
+    }
+
+    /// Records that a value of sort `from` is coerced into sort `to`, so any set sort inside
+    /// `to` must reserve at least as much room as the corresponding set sort inside `from`
+    fn flow(&mut self, from: &Sort, to: &Sort) {
+        if from == to || matches!(from, Sort::Bottom) || matches!(to, Sort::Dynamic) {
+            return;
+        }
+        match (from, to) {
+            (Sort::Set(fe), Sort::Set(te)) => {
+                let edge = (from.clone(), to.clone());
+                if !self.flows.contains(&edge) {
+                    self.flows.push(edge);
+                }
+                self.flow(fe, te);
+            }
+            (Sort::Seq(fe), Sort::Seq(te)) => self.flow(fe, te),
+            (Sort::Tuple(xs), Sort::Tuple(ys)) if xs.len() == ys.len() => {
+                xs.iter().zip(ys).for_each(|(x, y)| self.flow(x, y));
+            }
+            (Sort::Tuple(xs), Sort::Seq(te)) => {
+                xs.iter().for_each(|x| self.flow(x, te));
+            }
+            (Sort::Seq(fe), Sort::Tuple(ys)) => {
+                ys.iter().for_each(|y| self.flow(fe, y));
+            }
+            (Sort::Record(fs), Sort::Record(gs))
+                if fs.len() == gs.len() && fs.keys().eq(gs.keys()) =>
+            {
+                fs.values()
+                    .zip(gs.values())
+                    .for_each(|(x, y)| self.flow(x, y));
+            }
+            (Sort::Record(fs), Sort::Variants(rows)) => {
+                if let Some(gs) = rows
+                    .iter()
+                    .find(|gs| gs.len() == fs.len() && gs.keys().eq(fs.keys()))
+                {
+                    fs.values()
+                        .zip(gs.values())
+                        .for_each(|(x, y)| self.flow(x, y));
+                }
+            }
+            (Sort::Variants(frows), Sort::Variants(trows)) => {
+                for fs in frows {
+                    if let Some(gs) = trows
+                        .iter()
+                        .find(|gs| gs.len() == fs.len() && gs.keys().eq(fs.keys()))
+                    {
+                        fs.values()
+                            .zip(gs.values())
+                            .for_each(|(x, y)| self.flow(x, y));
+                    }
+                }
+            }
+            (Sort::Tuple(xs), Sort::Function { range, .. }) => {
+                xs.iter().for_each(|x| self.flow(x, range));
+            }
+            (Sort::Record(fs), Sort::Function { range, .. }) => {
+                fs.values().for_each(|x| self.flow(x, range));
+            }
+            (Sort::Function { range: fr, .. }, Sort::Function { range: tr, .. }) => {
+                self.flow(fr, tr);
+            }
+            _ => {}
+        }
+    }
+
+    /// Propagates capacities along every recorded coercion edge to a fixpoint
+    fn propagate(&mut self) {
+        let flows = self.flows.clone();
+        loop {
+            let mut changed = false;
+            for (from, to) in &flows {
+                let cap = self.get(from);
+                if cap > self.get(to) {
+                    self.reserve(to, cap);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -949,6 +1039,8 @@ pub enum Seen<'a> {
     /// The value a successor gives a variable, which [`Seen::Val`] also visits
     State(usize, &'a CoreVal),
     Producer(&'a Sort, u32),
+    /// A value coerced into a target sort (e.g., an `If` arm or `Fold` accumulator)
+    Coerce(&'a CoreVal, &'a Sort),
     /// A constant key put into a function
     Key(&'a CanonValue),
     Val(&'a CoreVal, bool),
@@ -1023,106 +1115,6 @@ pub(super) fn meet_rep(ra: Rep, rb: Rep, allow_handle: bool) -> Rep {
     }
 }
 
-/// Whether a register value of form `rep` can require a runtime narrowing guard during coercion
-pub(super) fn rep_may_narrow(rep: &Rep) -> bool {
-    match rep {
-        Rep::Handle | Rep::Seq(..) | Rep::Members(..) => true,
-        Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Mask(_) => false,
-        Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(rep_may_narrow),
-        Rep::Record(fs) => fs.iter().any(|(_, r)| rep_may_narrow(r)),
-        Rep::Fun(_, r) => rep_may_narrow(r),
-    }
-}
-
-/// Whether a value of `sort` lowers to a form that [`rep_may_narrow`] marks as narrowable
-fn sort_may_narrow(sort: &Sort, u: &Universes) -> bool {
-    match sort {
-        Sort::Dynamic | Sort::Seq(_) => true,
-        Sort::Set(_) => !matches!(Rep::of(sort, u), Ok(Rep::Set(_) | Rep::Mask(_))),
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => false,
-        Sort::Tuple(xs) => xs.iter().any(|s| sort_may_narrow(s, u)),
-        Sort::Record(fs) => fs.values().any(|s| sort_may_narrow(s, u)),
-        Sort::Variants(rows) => rows
-            .iter()
-            .any(|fs| fs.values().any(|s| sort_may_narrow(s, u))),
-        Sort::Function { range, .. } => sort_may_narrow(range, u),
-    }
-}
-
-/// Whether evaluating `body` may stop the run: at a check the program makes, where the arena of
-/// interned values is full, or at a check the lowering adds because a register holds fewer
-/// entries than the value may have
-pub fn may_stop(body: &Block, u: &Universes) -> bool {
-    if u.seed.is_some() || block_raises(body) {
-        return true;
-    }
-    let mut stops = false;
-    visit_block(body, &mut |seen| {
-        stops |= match seen {
-            Seen::Let(_, sort, e) => expr_may_stop(e, u) || sort_may_narrow(sort, u),
-            // a value outside a listed universe has no bit there
-            Seen::Producer(Sort::Set(e), _) => {
-                u.listed.iter().any(|x| x.sort() == &**e) || sort_may_narrow(e, u)
-            }
-            Seen::Producer(sort, _) => sort_may_narrow(sort, u),
-            Seen::Val(v, _) | Seen::State(_, v) => sort_may_narrow(&sorts::of(v), u),
-            Seen::Key(_) => false,
-        };
-    });
-    stops
-}
-
-/// Whether the lowering checks that the value of `e` fits its register
-fn expr_may_stop(e: &CoreExpr, u: &Universes) -> bool {
-    match e {
-        CoreExpr::Set(set) => match &set.source {
-            SetSource::Listed(xs) => u32::try_from(xs.len()).map_or(true, |n| n > set.capacity),
-            // the result has no member its left operand, held in the same form, does not; a
-            // bitmask difference still checks that its left side fits the listed universe
-            SetSource::Combine(SetOp::Intersect, ..) => false,
-            SetSource::Combine(SetOp::Difference, ..) => !u.listed.is_empty(),
-            SetSource::Combine(SetOp::Union, ..)
-            | SetSource::Flatten(_)
-            | SetSource::Power(_)
-            | SetSource::Comprehension { .. } => true,
-        },
-        CoreExpr::Binary(op, ..) => match op {
-            CoreBinOp::Append | CoreBinOp::Concat => true,
-            CoreBinOp::Eq
-            | CoreBinOp::Ne
-            | CoreBinOp::Lt
-            | CoreBinOp::Le
-            | CoreBinOp::Gt
-            | CoreBinOp::Ge
-            | CoreBinOp::Add
-            | CoreBinOp::Sub
-            | CoreBinOp::Mul
-            | CoreBinOp::Div
-            | CoreBinOp::Mod
-            | CoreBinOp::Pow
-            | CoreBinOp::In
-            | CoreBinOp::SubsetEq
-            | CoreBinOp::And
-            | CoreBinOp::Or
-            | CoreBinOp::Apply
-            | CoreBinOp::Range => false,
-        },
-        // interned values stop where the arena is full, which `may_stop` asks of the module
-        CoreExpr::Convert { .. }
-        | CoreExpr::Arena { .. }
-        | CoreExpr::Val(_)
-        | CoreExpr::ReadVar(_)
-        | CoreExpr::ReadPrime(_)
-        | CoreExpr::Unary(..)
-        | CoreExpr::Select { .. }
-        | CoreExpr::First(_)
-        | CoreExpr::MakeSeq(_)
-        | CoreExpr::MakeRecord(_)
-        | CoreExpr::Except { .. }
-        | CoreExpr::Insert { .. } => false,
-    }
-}
-
 /// The temporaries of `p` read only as the set of a membership test
 pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
     let mut tests: HashMap<TempId, usize> = HashMap::new();
@@ -1135,6 +1127,7 @@ pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
         Seen::Let(..)
         | Seen::State(..)
         | Seen::Producer(..)
+        | Seen::Coerce(..)
         | Seen::Key(_)
         | Seen::Val(CoreVal::Static(_), _) => {}
     });
@@ -1206,6 +1199,17 @@ fn visit_block(b: &Block, f: &mut impl FnMut(Seen<'_>)) {
     }
 }
 
+fn visit_yields(b: &Block, target: &Sort, f: &mut impl FnMut(Seen<'_>)) {
+    match &b.end {
+        End::Yield(v) => f(Seen::Coerce(v, target)),
+        End::Raise(_) => {}
+        End::If { then, els, .. } => {
+            visit_yields(then, target, f);
+            visit_yields(els, target, f);
+        }
+    }
+}
+
 fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
     for s in stmts {
         match s {
@@ -1214,6 +1218,15 @@ fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
                     f(Seen::Let(*dst, sort, expr));
                     if let CoreExpr::Set(set) = expr {
                         f(Seen::Producer(sort, set.capacity));
+                        if let Sort::Set(elem) = sort
+                            && let SetSource::Comprehension {
+                                kind: Collect::Map,
+                                body,
+                                ..
+                            } = &set.source
+                        {
+                            visit_yields(body, elem, f);
+                        }
                     }
                     visit_expr(expr, f);
                 }
@@ -1230,17 +1243,27 @@ fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
                 }
             },
             Stmt::If {
-                cond, then, els, ..
+                cond,
+                sort,
+                then,
+                els,
+                ..
             } => {
                 f(Seen::Val(cond, false));
+                visit_yields(then, sort, f);
+                visit_yields(els, sort, f);
                 visit_block(then, f);
                 visit_block(els, f);
             }
             Stmt::Fold { plan, body, .. } => {
                 match plan {
                     FoldPlan::Quantifier { plan, .. } => visit_plan(plan, f),
-                    FoldPlan::Value { seed, source, .. } => {
+                    FoldPlan::Value {
+                        seed, sort, source, ..
+                    } => {
                         f(Seen::Val(seed, false));
+                        f(Seen::Coerce(seed, sort));
+                        visit_yields(body, sort, f);
                         match source {
                             FoldSource::Members(plan) => visit_plan(plan, f),
                             FoldSource::Copies { count, .. } => f(Seen::Val(count, false)),
@@ -1642,7 +1665,7 @@ mod tests {
                 keys: Vec::new(),
             }],
             listed: Vec::new(),
-            rooms: SetRooms(Vec::new()),
+            rooms: SetRooms::default(),
             seq_cap: 0,
         }
     }
@@ -1662,5 +1685,43 @@ mod tests {
         );
         assert_eq!(seeded.handles(Keys::Scalar(Kind::Str)), None);
         assert_eq!(seeded.handles(Keys::Compound(0)), None);
+    }
+
+    #[test]
+    fn set_rooms_propagates_across_converted_target_sorts() {
+        use std::collections::BTreeMap;
+
+        let rec_a = BTreeMap::from([("a".to_owned(), Sort::Int)]);
+        let rec_b = BTreeMap::from([("b".to_owned(), Sort::Int)]);
+        let set_a = Sort::Set(Box::new(Sort::Record(rec_a.clone())));
+        let set_b = Sort::Set(Box::new(Sort::Record(rec_b.clone())));
+        let set_variants = Sort::Set(Box::new(Sort::Variants(vec![rec_a, rec_b])));
+        let set_pair = Sort::Set(Box::new(Sort::Tuple(vec![Sort::Int, Sort::Int])));
+        let set_seq = Sort::Set(Box::new(Sort::Seq(Box::new(Sort::Int))));
+        let set_dyn = Sort::Set(Box::new(Sort::Dynamic));
+        let unrelated = Sort::Set(Box::new(Sort::Str));
+
+        let mut rooms = SetRooms::default();
+        rooms.reserve(&set_a, 5);
+        rooms.reserve(&set_b, 2);
+        rooms.reserve(&set_pair, 7);
+
+        // direct IF / set-combine conversion from record set to variant-record set
+        rooms.flow(&set_a, &set_variants);
+        rooms.flow(&set_b, &set_variants);
+        // chained conversion from tuple set -> seq set -> dynamic set
+        rooms.flow(&set_pair, &set_seq);
+        rooms.flow(&set_seq, &set_dyn);
+        // nested conversion inside a tuple
+        let nested_src = Sort::Tuple(vec![set_a.clone(), Sort::Int]);
+        let nested_dst = Sort::Tuple(vec![set_dyn.clone(), Sort::Int]);
+        rooms.flow(&nested_src, &nested_dst);
+
+        rooms.propagate();
+
+        assert_eq!(rooms.get(&set_variants), 5);
+        assert_eq!(rooms.get(&set_seq), 7);
+        assert_eq!(rooms.get(&set_dyn), 7);
+        assert_eq!(rooms.get(&unrelated), 0);
     }
 }

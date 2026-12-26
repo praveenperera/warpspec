@@ -41,15 +41,14 @@ use super::{
     too_large, unsupported,
 };
 use crate::pipeline::analysis::{
-    Application, LazyForm, MAX_SET_BITS, MemberShape, OperatorCall, Origin, SetClass, Shape,
-    ShapeFrames, ShapeId, UnionOrder, application, computed, lists_tuples, member_shape, set_form,
+    Application, LazyForm, MemberShape, OperatorCall, Origin, SetClass, Shape, ShapeFrames,
+    ShapeId, UnionOrder, application, computed, lists_tuples, member_shape, set_form,
 };
 use crate::pipeline::core_ir::{
     ArenaOp, Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
     FoldPlan, FoldSource, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, stmts_need_runtime,
 };
-use crate::pipeline::lower::rep::{layout_has_bitset, layout_lists_integers};
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::types::{DeclineReason, INT_SET};
 use warpspec_lir::budget::{NODE_LIMIT, NodeBudget};
 
 /// Most members a register has room for of a set no stored form bounds
@@ -1351,7 +1350,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether a set of `sort` lowers to a bitmask (`Rep::Set` or `Rep::Mask`) rather than a
-    /// capacity-bounded member array, reading the shared layout rules owned by `lower/rep.rs`
+    /// capacity-bounded member array, reading the shared layout rules owned by `LayoutPlan`
     fn is_bitmask_set(&mut self, sort: &Sort) -> bool {
         let Sort::Set(elem) = sort else {
             return false;
@@ -1361,7 +1360,7 @@ impl<'a> Spec<'a> {
         }
         match &**elem {
             Sort::Bool => true,
-            Sort::Str => self.input.names.len() <= 64 || layout_has_bitset(self.layout, elem),
+            Sort::Str => self.input.names.len() <= 64 || self.layout.has_bitset(elem),
             Sort::Model => {
                 let models_fit = self.models.as_ref().is_some_and(|m| match m.node() {
                     Node::Set(xs) => xs.len() <= 64,
@@ -1373,12 +1372,12 @@ impl<'a> Spec<'a> {
                     | Node::Rec(_)
                     | Node::Fun(_) => false,
                 });
-                models_fit || layout_has_bitset(self.layout, elem)
+                models_fit || self.layout.has_bitset(elem)
             }
             Sort::Int => {
                 self.layout.view.is_none()
-                    && !layout_lists_integers(self.layout)
-                    && layout_has_bitset(self.layout, elem)
+                    && !self.layout.lists_integers()
+                    && self.layout.has_bitset(elem)
                     && self.int_sets_bounded()
             }
             Sort::Bottom
@@ -1388,12 +1387,12 @@ impl<'a> Spec<'a> {
             | Sort::Record(_)
             | Sort::Variants(_)
             | Sort::Function { .. }
-            | Sort::Dynamic => layout_has_bitset(self.layout, elem),
+            | Sort::Dynamic => self.layout.has_bitset(elem),
         }
     }
 
     /// Whether every integer set shape known so far across state variables and temporaries has a
-    /// finite element range within `MAX_SET_BITS`
+    /// finite element range within `INT_SET`
     fn int_sets_bounded(&mut self) -> bool {
         let shapes: Vec<ShapeId> = self
             .vars
@@ -1419,7 +1418,7 @@ impl<'a> Spec<'a> {
                     Shape::Int(_) => self
                         .shapes
                         .count(elem_id)
-                        .is_some_and(|n| n <= MAX_SET_BITS as u64),
+                        .is_some_and(|n| n <= INT_SET as u64),
                     Shape::Dynamic => false,
                     Shape::Bottom
                     | Shape::Value(_)

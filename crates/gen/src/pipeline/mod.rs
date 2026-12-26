@@ -55,8 +55,9 @@ use std::rc::Rc;
 
 use analysis::PipelineFacts;
 use control::{CompileControl, ControlledError, PollState, Polling, Unbounded};
-use lower::{LowerError, Weight};
+use lower::Weight;
 use schema::Layout;
+use types::LowerError;
 use warpspec_lir::{Blocker, Dialect, GpuModule, RunnableGpu, VerdictReady};
 use warpspec_sema::startup::CompilerInput;
 
