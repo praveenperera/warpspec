@@ -12,7 +12,7 @@ use warpspec_sema::hir::ExprId;
 use warpspec_sema::order::model_type;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
-use super::{R, Raising, Spec, sorts, unsupported};
+use super::{R, Spec, sorts, unsupported};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSiteId, Sort, Stmt,
 };
@@ -105,7 +105,7 @@ impl Spec<'_> {
     /// Whether a value may be held whole here: the arena is the CPU runner's, and a VIEW's key
     /// is computed before there is one
     pub(super) fn has_arena(&self) -> bool {
-        !self.input.request.target().is_gpu() && self.raising != Raising::Fingerprint
+        !self.input.request.target().is_gpu() && !self.raising.is_fingerprint()
     }
 
     /// `v` in the sort `to`, stopping the run at `site` on a value it has no form for

@@ -297,6 +297,10 @@ impl JitRun {
     fn extras(&self) -> Extras {
         let live = self.model.live.as_ref();
         Extras {
+            init_generation: match &self.model.init_stop {
+                Some(InitStop::Generation { fault, .. }) => Some(*fault),
+                _ => None,
+            },
             unkeyed_init: self.model.unkeyed_init.clone(),
             init_error: self.tables.view_init_error,
             inv_one_code: self.tables.inv_one_code,
@@ -861,7 +865,9 @@ impl Tables {
         };
         // a VIEW's error on Init reaches the host beside the table ([`Extras::init_error`])
         let (init_error, init_constraint_error) = match &model.init_stop {
-            Some(InitStop::Eval(why)) => (h.str(why), h.str("")),
+            Some(InitStop::Eval(why) | InitStop::Generation { message: why, .. }) => {
+                (h.str(why), h.str(""))
+            }
             Some(InitStop::Constraint(why)) => (h.str(""), h.str(why)),
             Some(InitStop::View) | None => (h.str(""), h.str("")),
         };

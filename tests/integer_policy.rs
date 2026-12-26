@@ -542,12 +542,6 @@ Inv == IF y = 0 THEN x = 0 ELSE 2147483647 + 1 > 0
             12,
             |backend, _, v| {
                 let forced = matches!(backend, "jit" | "rustc");
-                if forced && length == 1 {
-                    // forced runners cannot replay a pruned initial state
-                    assert_eq!(v["exit_code"], 1, "{backend} {v}");
-                    unsupported(v);
-                    return;
-                }
                 assert_eq!(v["exit_code"], 12, "{backend} {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{v}");
                 if forced {

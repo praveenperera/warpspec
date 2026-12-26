@@ -822,6 +822,10 @@ impl bfs::Model for Walk<'_> {
         self.0.meta.init_generated
     }
 
+    fn init_stopped(&self) -> bool {
+        self.0.meta.init_stop.is_some()
+    }
+
     fn check_deadlock(&self) -> bool {
         self.0.meta.check_deadlock
     }
@@ -945,6 +949,10 @@ impl bfs::Model for CompiledModel {
 
     fn init_generated(&self) -> u64 {
         self.loaded.meta.init_generated
+    }
+
+    fn init_stopped(&self) -> bool {
+        self.loaded.meta.init_stop.is_some()
     }
 
     fn check_deadlock(&self) -> bool {

@@ -25,14 +25,14 @@ use crate::pipeline::analysis::{
 };
 
 use super::{
-    Halt, Mode, R, Raising, Spec, St, members, sorts, static_bool, static_int, static_str,
+    Fails, Halt, Mode, R, Raising, Spec, St, members, sorts, static_bool, static_int, static_str,
     unsupported,
 };
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, Domain, End, FoldPlan, FoldSource, IterPlan, SetOp, SetSource, Stmt,
 };
 use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Effect, EffectPhase, Sort};
-use crate::pipeline::types::{DeclineReason, EffectGrant, TrapReason};
+use crate::pipeline::types::{DeclineReason, EffectGrant, FaultSite, TrapReason};
 
 /// Most integers an interval whose bounds are known only at run time is listed over
 const INTERVAL_ROOM: i64 = 256;
@@ -74,6 +74,9 @@ impl<'a> Spec<'a> {
         }
         if let Some(call) = BagCall::of(b, args) {
             return self.bag_query(call, env, st, id);
+        }
+        if let (B::TlcEval, [operand]) = (b, args) {
+            return self.tlc_eval(operand, env, st);
         }
         if let (B::Permutations, [set]) = (b, args) {
             let v = self.value(set, env, st)?;
@@ -287,7 +290,6 @@ impl<'a> Spec<'a> {
                 ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1])
             }),
             B::SubSeq => self.sub_seq(arg(0), arg(1), arg(2), id),
-            B::TlcEval => Ok(arg(0)),
             B::Print => {
                 // TLC prints both arguments and returns the second
                 self.printable(&vals[0])?;
@@ -314,6 +316,7 @@ impl<'a> Spec<'a> {
                 unsupported("an infinite set as a value")
             }
             B::JavaTime
+            | B::TlcEval
             | B::Any
             | B::ToString
             | B::Permutations
@@ -338,6 +341,39 @@ impl<'a> Spec<'a> {
             | B::BagMethod(_)
             | B::Java(_) => unsupported(format!("the module operator {b:?}")),
         }
+    }
+
+    /// TLC's EvaluatingValue wraps errors evaluating the operand as core evaluator errors
+    fn tlc_eval(&mut self, operand: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        // keep fingerprint mode for VIEW keys (including symmetry and forced
+        // entries), but wrap their checks at the site like any other operand
+        let first = self.b.sites().len();
+        let start = self.b.top_stmts().len();
+        let result = self.raising(self.raising.tlc_eval(), |s| s.value(operand, env, st));
+        // ordinary demotion leaves undefined identifiers unchanged. only a
+        // terminal raise can be replaced without changing the operand's branches
+        let wraps = |site: &FaultSite| {
+            matches!(
+                site.fault().cause(),
+                FaultCause::UndefinedIdent | FaultCause::ModuleError | FaultCause::AssertFalse
+            )
+        };
+        if matches!(result, Err(Halt::Decline(_) | Halt::Halted(_))) {
+            return result;
+        }
+        if (self.b.top_stmts().len() != start
+            || matches!(result, Err(Halt::Fails(Fails::If { .. }))))
+            && self.b.sites()[first..].iter().any(wraps)
+        {
+            return unsupported("a conditional error inside TLCEval");
+        }
+        if let Err(Halt::Fails(Fails::Raise(id))) = &result {
+            let site = &self.b.sites()[usize::try_from(id.0).expect("site index fits usize")];
+            if wraps(site) {
+                return self.fail(FaultCause::EvalError, site.label.clone(), site.expr);
+            }
+        }
+        result
     }
 
     /// `SetToBag(S)` and `BagToSet(B)`: TLC converts the operand in Java, failing on a value

@@ -615,6 +615,9 @@ fn interp_search(m: &Module) -> Found {
             Err(code) => return found(&seen, generated, Some(format!("pruned {code}"))),
         }
     }
+    if m.meta.init_stop.is_some() {
+        return found(&seen, generated, Some("init error".into()));
+    }
     while !cur.is_empty() {
         let mut next = Vec::new();
         for s in &cur {
@@ -651,6 +654,7 @@ fn interp_search(m: &Module) -> Found {
 fn cranelift_stop(stop: Option<CStop>) -> Option<String> {
     stop.map(|s| match s {
         CStop::Invariant(c) => format!("invariant {c}"),
+        CStop::Init => "init error".into(),
         CStop::Encoding => "fault".into(),
         CStop::Deadlock => "deadlock".into(),
         CStop::Pruned(c) => format!("pruned {c}"),

@@ -51,7 +51,7 @@ use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
 };
 use warpspec_lir::interp::{Interp, Value};
-use warpspec_lir::ir::{HostFn, Int, Pass, RecoveryEffects, Ty};
+use warpspec_lir::ir::{HostFn, InitReplay, Int, Pass, RecoveryEffects, Ty};
 use warpspec_lir::{verify, verify_probe};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
@@ -462,14 +462,6 @@ fn build_raw(
     };
     if l.view.is_some() {
         initial_views(budget, &l, input, &mut init, words)?;
-    }
-    if let init::InitEnd::Fault(f) = &init.end {
-        // no runner replays an Init that stops partway, so the interpreter checks it
-        return Err(unsupported(format!(
-            "an Init that stops with an error ({:?} at {}) after {} initial states",
-            f.fault, f.label, f.after
-        ))
-        .into());
     }
     if init.writes_registers()
         && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
@@ -931,6 +923,68 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
     }
 }
 
+/// CPU claims need a concrete row at every ordinal, including passing pruned states
+fn initial_evidence(
+    meta: &mut warpspec_lir::ir::Meta,
+    init: &init::InitStates,
+    gpu: bool,
+) -> LR<()> {
+    use warpspec_abi::wire::claim::{Fault, UnkeyedInit};
+    use warpspec_lir::ir::InitStop;
+
+    if meta.view || !gpu {
+        for p in &init.pruned {
+            let state = p
+                .words
+                .clone()
+                .ok_or_else(|| unsupported("a pruned initial row outside the model's layout"))?;
+            meta.unkeyed_init
+                .push(UnkeyedInit::Pruned { at: p.at, state });
+        }
+    }
+    meta.init_stop = match &init.end {
+        init::InitEnd::Complete => None,
+        init::InitEnd::View { at, state, raised } => {
+            meta.unkeyed_init.push(UnkeyedInit::View {
+                at: *at,
+                state: state.clone(),
+                fault: Fault {
+                    site: 0,
+                    raised: *raised,
+                },
+            });
+            Some(InitStop::View)
+        }
+        init::InitEnd::Fault(f) => {
+            // raised() excludes traps such as an incomplete candidate, which
+            // needs a partial state. a constraint fault needs the predicate index.
+            // the interpreter owns errors before the first emission, and devices
+            // cannot replay a generation fault after a checked prefix
+            let Some(raised) = f.fault.raised().filter(|&r| {
+                !gpu && f.stage == init::InitStage::Init
+                    && f.after != 0
+                    && r != warpspec_abi::RaisedKind::Unknown
+            }) else {
+                return Err(unsupported(format!(
+                    "an Init that stops with an error ({:?} at {}) after {} initial states",
+                    f.fault, f.label, f.after
+                ))
+                .into());
+            };
+            if u64::from(f.after) != init.generated {
+                return bug("an Init fault out of order");
+            }
+            Some(InitStop::Generation {
+                fault: Fault { site: 0, raised },
+                message: format!("Evaluating Init failed: {}", f.label)
+                    .try_into()
+                    .expect("nonempty diagnostic"),
+            })
+        }
+    };
+    Ok(())
+}
+
 fn module(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
@@ -1013,27 +1067,18 @@ fn module(
                 .collect();
         }
         meta.view = input.plan.view.is_some();
-        if meta.view {
-            use warpspec_abi::wire::claim::{Fault, UnkeyedInit};
-            for p in &init.pruned {
-                let state = p.words.clone().ok_or_else(|| {
-                    unsupported("a pruned initial row outside the VIEW model's layout")
-                })?;
-                meta.unkeyed_init
-                    .push(UnkeyedInit::Pruned { at: p.at, state });
-            }
-            if let init::InitEnd::View { at, state, raised } = &init.end {
-                meta.init_stop = Some(warpspec_lir::ir::InitStop::View);
-                meta.unkeyed_init.push(UnkeyedInit::View {
-                    at: *at,
-                    state: state.clone(),
-                    fault: Fault {
-                        site: 0,
-                        raised: *raised,
-                    },
-                });
-            }
-        }
+        initial_evidence(meta, init, input.request.target().is_gpu())?;
+        // specialization can fold a startup register into a constant. witness
+        // verification runs the original predicate and constraints, not the fold
+        let facts = core.layout().program();
+        meta.init_replay = if std::iter::once(facts.search.init)
+            .chain(input.checks.constraints.iter().map(|c| c.expr))
+            .any(|e| facts.effects.at(e.id()).reads_registers)
+        {
+            InitReplay::LiveRegisters
+        } else {
+            InitReplay::Independent
+        };
         meta.symmetry = layout.has_symmetry;
         if let Some(rt) = rt {
             meta.runtime = true;

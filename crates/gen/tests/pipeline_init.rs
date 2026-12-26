@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
-use warpspec_abi::{FaultCause, FaultKind, InitEffect};
+use warpspec_abi::{FaultCause, FaultKind, InitEffect, TrapReason};
 use warpspec_gen::pipeline::core_ir::{
     Action, Block, CoreExpr, Def, End as CoreEnd, InitAction, SetOp, SetSource, Stmt, verify_core,
 };
@@ -146,7 +146,7 @@ fn request(target: CompileTarget) -> CompileRequest {
 fn evidence(c: &Case, target: CompileTarget) -> Result<InitStates, LowerError> {
     let snap = frozen(c);
     let input = snap.compiler_input(request(target)).unwrap();
-    let solved = analyze(&input, CompileOptions::default()).unwrap();
+    let solved = analyze(&input, CompileOptions::default())?;
     infer_schema(solved)
         .map_err(LowerError::from)
         .and_then(specialize)
@@ -196,7 +196,7 @@ fn a_check_of_no_variables_is_not_an_init_that_generates_no_state() {
         let init = evidence(&NO_VARIABLES, target);
         assert_eq!(
             decline(init),
-            "a check of no variables, from which TLC generates no initial state"
+            "the specification states no initial predicate"
         );
         let init = evidence(&EMPTY_INIT, target);
         assert_eq!(
@@ -318,6 +318,87 @@ Next == UNCHANGED x",
 }
 
 #[test]
+fn a_view_let_keeps_separate_fault_sites_inside_and_outside_tlc_eval() {
+    use FaultCause::{EvalError, ModuleError};
+
+    for (pair, expected) in [
+        ("a, TLCEval(a)", [ModuleError, EvalError]),
+        ("TLCEval(a), a", [EvalError, ModuleError]),
+    ] {
+        // TLC stops at the first division by zero in either order. inspect
+        // both checks so reusing the first evaluation cannot hide the second
+        let case = Case {
+            name: "CachedView",
+            body: &format!(
+                r"VARIABLE x
+Init == x \in 0..1
+Next == x' = x
+V == LET a == 12 \div x IN <<{pair}>>"
+            ),
+            cfg: "INIT Init\nNEXT Next\nVIEW V",
+        };
+        let snap = frozen(&case);
+        let input = snap
+            .compiler_input(request(CompileTarget::Cpu(EffectGrant::Denied)))
+            .unwrap();
+        let solved = analyze(&input, CompileOptions::default()).unwrap();
+        let spec = specialize(infer_schema(solved).unwrap()).unwrap();
+        let causes: Vec<_> = spec
+            .program()
+            .sites
+            .iter()
+            .map(|site| site.fault().cause())
+            .filter(|cause| !matches!(cause, FaultCause::Trap(_)))
+            .collect();
+        assert_eq!(causes, expected, "{pair}");
+    }
+}
+
+#[test]
+fn tlc_eval_does_not_expose_a_conditional_undefined_site() {
+    let case = Case {
+        name: "ConditionalRaise",
+        body: r"VARIABLES x, y
+Init == x \in 0..1 /\ y = 1
+Next == x' = TLCEval(IF x = 0 THEN y' ELSE 1) /\ y' = 1",
+        cfg: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE",
+    };
+    // TLC raises a core error at x = 0 after two initial states. the
+    // conditional branch must not report the unwrapped undefined identifier
+    for target in TARGETS {
+        assert!(matches!(
+            package(&case, target),
+            Err(LowerError::Declined(
+                DeclineReason::UnsupportedFeature { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn an_unassigned_initial_variable_is_not_a_raised_error() {
+    let case = Case {
+        name: "IncompleteInit",
+        body: "VARIABLE x\nInit == (x = 1) \\/ TRUE\nNext == x' = x",
+        cfg: "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE",
+    };
+    for target in TARGETS {
+        let init = evidence(&case, target).unwrap();
+        let InitEnd::Fault(fault) = init.end else {
+            panic!("expected an incomplete candidate after x = 1")
+        };
+        assert_eq!(fault.after, 1);
+        assert_eq!(fault.fault, FaultKind::Trap(TrapReason::Unsupported));
+        assert!(matches!(
+            package(&case, target),
+            Err(LowerError::Declined(
+                DeclineReason::UnsupportedFeature { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
 fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
     for target in TARGETS {
         let init = evidence(&LATE_FAULT, target);
@@ -340,12 +421,28 @@ fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
             ]
         );
         assert_eq!(init.distinct(), 2);
-        // no runner replays an Init that stops partway, so the interpreter checks it
-        assert_eq!(
-            decline(package(&LATE_FAULT, target)),
-            "an Init that stops with an error (ModuleError at The second argument of \\div is \
-             0.) after 2 initial states"
-        );
+        if target.is_gpu() {
+            assert_eq!(
+                decline(package(&LATE_FAULT, target)),
+                "an Init that stops with an error (ModuleError at The second argument of \\div is \
+                 0.) after 2 initial states"
+            );
+        } else {
+            let pkg = package(&LATE_FAULT, target).unwrap();
+            let m = pkg.lir().unwrap();
+            assert_eq!(m.meta.init, init.words);
+            assert!(matches!(
+                m.meta.init_stop,
+                Some(warpspec_lir::ir::InitStop::Generation {
+                    fault: warpspec_abi::wire::claim::Fault {
+                        site: 0,
+                        raised: warpspec_abi::RaisedKind::Module
+                    },
+                    ..
+                })
+            ));
+            assert!(warpspec_lir::GpuModule::try_from(m.clone()).is_err());
+        }
 
         // an error on the first state is a fault after none, not an Init of no states
         let init = evidence(&FIRST_FAULT, target);
@@ -448,6 +545,19 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
         let lowered = &pkg.lir().unwrap().meta;
         assert_eq!(lowered.init_at, [1, 3, 2]);
         assert_eq!(lowered.init_pruned, [1]);
+        if !target.is_gpu() {
+            use warpspec_abi::wire::claim::UnkeyedInit;
+            assert_eq!(
+                lowered.unkeyed_init,
+                init.pruned
+                    .iter()
+                    .map(|p| UnkeyedInit::Pruned {
+                        at: p.at,
+                        state: p.words.clone().unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
         assert_eq!(m.init_generated, 5);
         assert_eq!(
             m.init_evidence().unwrap().items().collect::<Vec<_>>(),

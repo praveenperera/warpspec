@@ -326,6 +326,7 @@ pub(crate) fn is_reserved_meta_item(name: &str) -> bool {
             | "INV_ONE_CODE"
             | "DENSE_KEY_BITS"
             | "INIT_EVAL_ERROR"
+            | "INIT_GENERATION"
             | "INIT_CONSTRAINT_ERROR"
             | "INIT_PRUNED"
             | "INIT_AT"
@@ -476,6 +477,7 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
                 | "INIT_AT"
                 | "INVARIANT_NAMES"
                 | "INIT_EVAL_ERROR"
+                | "INIT_GENERATION"
                 | "INIT_CONSTRAINT_ERROR",
                 _,
             ) => true,

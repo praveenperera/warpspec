@@ -1115,6 +1115,11 @@ pub enum InitStop {
     /// reports it; unlike an Init branch error, TLC's `-dfid` and `-simulate` check earlier
     /// initial states before stopping on it
     Constraint(InitMessage),
+    /// Init raised before emitting its next state, with a fault the CPU can replay
+    Generation {
+        fault: warpspec_abi::wire::claim::Fault,
+        message: InitMessage,
+    },
 }
 
 impl InitStop {
@@ -1157,6 +1162,16 @@ mod fault_code {
     }
 }
 
+/// What verifying a witness needs when it runs the initial predicate again
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InitReplay {
+    /// The initial walk is independent of TLC registers
+    Independent,
+    /// The verifier cannot defer register reads, or independence is unproven
+    #[default]
+    LiveRegisters,
+}
+
 /// What the host needs besides the code
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1178,11 +1193,14 @@ pub struct Meta {
     /// fingerprint can stand for several states
     #[serde(default)]
     pub view: bool,
-    /// Rows a VIEW search must replay without consulting the fingerprint table
+    /// Initial occurrences the search must replay without consulting the fingerprint table
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     /// The first error after the initial states already generated
     pub init_stop: Option<InitStop>,
+    /// A compiled pass needs no replay, but a witness must repeat Init
+    #[serde(default)]
+    pub init_replay: InitReplay,
     /// Whether `invariants_hold` fails with one code only (the generated model's
     /// `INV_ONE_CODE`), so the lowest code a level reports is the first TLC meets
     #[serde(default)]

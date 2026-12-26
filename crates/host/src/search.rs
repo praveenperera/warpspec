@@ -294,6 +294,18 @@ fn begin<P: Spec>(
     let kept_roots = history.roots.iter().filter(|c| c.admission.kept()).count() as u64;
     seen.tally = Tally { roots: seen.states.len() as u64, kept: kept_roots, widest: seen.states.len() as u64 };
     let prefix = InitPrefix { emitted: meta.init_generated, inserted: seen.states.len() as u64 };
+    // check the finished prefix only after any earlier failure has won. Continued
+    // history replay starts at depth one even for zero emissions, while a finished
+    // DFID claim requires depth zero whenever there are no distinct states
+    match (mode, prefix) {
+        (CheckMode::Continue, InitPrefix { emitted: 0, .. }) => {
+            return Ok(refusal("continued replay of an empty Init", Progress::BeforeInit));
+        }
+        (CheckMode::Dfid, InitPrefix { emitted: 1.., inserted: 0 }) => {
+            return Ok(refusal("depth-first replay of an entirely pruned Init", Progress::Unavailable));
+        }
+        _ => {}
+    }
     let workers = match route {
         Route::Parallel(_) | Route::Ordered { ahead: Some(_), .. } => storage.workers.unwrap_or(NonZeroUsize::MIN),
         Route::Ordered { ahead: None, .. } => NonZeroUsize::MIN,

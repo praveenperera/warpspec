@@ -108,7 +108,7 @@ pub trait Spec: 'static {
     /// The model's names, counts and liveness tables
     fn meta() -> &'static SpecMeta;
     fn init() -> &'static [Self::St];
-    /// Initial occurrences with a concrete row but no VIEW key
+    /// Initial occurrences with a concrete row but no visited key
     fn unkeyed_init() -> Vec<warpspec_abi::wire::claim::UnkeyedInit> {
         Vec::new()
     }
@@ -1519,6 +1519,8 @@ pub enum InitStop {
     /// The next branch of Init raises TLC's error, worded as the run reports it (starting
     /// [`INIT_EVAL_ERROR`])
     Eval(&'static str),
+    /// The generator raised a classified fault that a streamed claim can replay
+    Generation { message: &'static str, fault: InitGeneration },
     /// Evaluating a CONSTRAINT on the next initial state raises TLC's error, worded as the run
     /// reports it (starting [`INIT_EVAL_ERROR`]); unlike `Eval`, TLC's `-dfid` and `-simulate`
     /// check earlier initial states before stopping on it
@@ -1526,11 +1528,12 @@ pub enum InitStop {
 }
 
 impl InitStop {
-    /// What a generated module's `INIT_ERROR`, `INIT_EVAL_ERROR` and `INIT_CONSTRAINT_ERROR`
-    /// say, the latter two empty where Init raises no error after its states
-    pub const fn of(view: bool, eval: &'static str, constraint: &'static str) -> Option<Self> {
+    /// Parses the module's stop fields, distinguishing a replayable fault from a diagnostic alone
+    pub const fn of(view: bool, eval: &'static str, constraint: &'static str, generation: Option<InitGeneration>) -> Option<Self> {
         if view {
             Some(Self::View)
+        } else if let Some(fault) = generation {
+            Some(Self::Generation { message: eval, fault })
         } else if !eval.is_empty() {
             Some(Self::Eval(eval))
         } else if !constraint.is_empty() {
@@ -1553,7 +1556,7 @@ impl std::fmt::Display for InitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.stop {
             InitStop::View => write!(f, "checker error: {INIT_VIEW_ERROR}"),
-            InitStop::Eval(m) | InitStop::Constraint(m) => write!(f, "checker error: {m}"),
+            InitStop::Generation { message: m, .. } | InitStop::Eval(m) | InitStop::Constraint(m) => write!(f, "checker error: {m}"),
         }
     }
 }
@@ -1907,7 +1910,7 @@ pub trait WithModel {
     fn run<P: Spec>(self) -> Self::Out;
 }
 
-pub use warpspec_abi::wire::claim::UnkeyedInit;
+pub use warpspec_abi::wire::claim::{Fault as InitGeneration, UnkeyedInit};
 
 /// The generated models a runner compiles in, which [`models!`] lists
 pub trait Registry {
@@ -1950,10 +1953,12 @@ macro_rules! init_stop_of {
         const INIT_EVAL_ERROR: &str = "";
         #[allow(dead_code)]
         const INIT_CONSTRAINT_ERROR: &str = "";
+        #[allow(dead_code)]
+        const INIT_GENERATION: Option<$crate::generated::InitGeneration> = None;
         {
             #[allow(unused_imports)]
             use $name::*;
-            $crate::generated::InitStop::of($name::INIT_ERROR, INIT_EVAL_ERROR, INIT_CONSTRAINT_ERROR)
+            $crate::generated::InitStop::of($name::INIT_ERROR, INIT_EVAL_ERROR, INIT_CONSTRAINT_ERROR, INIT_GENERATION)
         }
     }};
 }

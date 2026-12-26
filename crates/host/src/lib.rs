@@ -708,7 +708,9 @@ fn runner_stop(e: &color_eyre::Report) -> warpspec_abi::wire::RunnerStop {
     if let Some(err) = e.downcast_ref::<generated::InitError>() {
         return match err.stop {
             generated::InitStop::View => RunnerStop::new(StopReason::InitViewError),
-            generated::InitStop::Eval(m) | generated::InitStop::Constraint(m) => RunnerStop { message: Some(m.into()), ..RunnerStop::new(StopReason::InitEvalError) },
+            generated::InitStop::Generation { message: m, .. }
+            | generated::InitStop::Eval(m)
+            | generated::InitStop::Constraint(m) => RunnerStop { message: Some(m.into()), ..RunnerStop::new(StopReason::InitEvalError) },
         };
     }
     if let Some(h) = e.downcast_ref::<HostStop>() {

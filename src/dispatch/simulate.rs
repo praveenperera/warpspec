@@ -206,16 +206,7 @@ fn execute(
     let (mut exec_model, warm_cached, init_generated, unsupported_walk) =
         if let crate::cache::WarmLookup::Hit(warm) = warm_lookup {
             output.generated_cached(&warm.model.meta, warm.model.unkeyed_init.len());
-            let walkable_init = !warm.model.meta.view
-                && !warm.model.meta.init.is_empty()
-                && warm.model.init_stop.is_none()
-                && !warm.model.has_init_pruned
-                && warm
-                    .model
-                    .meta
-                    .init_generated
-                    .checked_mul(warm.model.meta.words as u64)
-                    == Some(warm.model.meta.init.len() as u64);
+            let walkable_init = warm.artifact.model.meta().walkable_init();
             let init_generated = warm.model.meta.init_generated;
             let unsupported_walk =
                 warm.model.checks_liveness || warm.model.meta.liveness.is_some() || !walkable_init;

@@ -811,6 +811,8 @@ pub type LiveAtomFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const 
 /// says, which a model library cannot give: the generator's description of the lowering tells it
 #[derive(Clone, Debug, Default)]
 pub struct Extras {
+    /// A generation fault the claim can name, absent for message-only model libraries
+    pub init_generation: Option<warpspec_abi::wire::claim::Fault>,
     /// Initial states the search checks without a key
     pub unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     /// Whether TLC stops with an error evaluating the VIEW of an initial state once Init's
@@ -1244,7 +1246,7 @@ unsafe fn parse_checked(
         symmetry: m.has_symmetry,
         init_generated: m.init_generated,
         // a library built some other way reports no VIEW stop, as the table cannot say so
-        init_error: InitStop::of(extras.init_error, init_error, init_constraint_error),
+        init_error: InitStop::of(extras.init_error, init_error, init_constraint_error, extras.init_generation),
         view: m.has_view,
         invariant_names,
         inv_one_code: extras.inv_one_code,
@@ -2871,7 +2873,7 @@ mod tests {
                 overflow_fault: Some(Self::overflow_fault),
                 action_fault: Some(Self::action_fault),
                 init_error: str_ref(match P::meta().init_error {
-                    Some(InitStop::Eval(m)) => m,
+                    Some(InitStop::Generation { message: m, .. } | InitStop::Eval(m)) => m,
                     Some(InitStop::View | InitStop::Constraint(_)) | None => "",
                 }),
                 runtime: std::ptr::null(),
@@ -2922,7 +2924,7 @@ mod tests {
                 overflow_next: Some(Self::overflow_next),
                 init_constraint_error: str_ref(match P::meta().init_error {
                     Some(InitStop::Constraint(m)) => m,
-                    Some(InitStop::View | InitStop::Eval(_)) | None => "",
+                    Some(InitStop::View | InitStop::Eval(_) | InitStop::Generation { .. }) | None => "",
                 }),
                 live_safety_sinks: if l.on { u32s(l.safety_sinks) } else { u32s(&[]) },
                 traced_ordered: Some(Self::traced_ordered),

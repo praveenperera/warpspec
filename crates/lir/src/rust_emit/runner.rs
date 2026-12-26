@@ -349,16 +349,50 @@ fn meta(m: &Module, layout: &Layout, o: &mut String) -> R<()> {
         slot_names: layout.slot_names(),
     };
     emit_meta_consts(m, &have, Some(&runner), o)?;
+    if let Some(crate::ir::InitStop::Generation { fault, .. }) = &m.meta.init_stop {
+        writeln!(o, "pub const INIT_GENERATION: Option<warpspec_abi::wire::claim::Fault> = Some(warpspec_abi::wire::claim::Fault {{ site: {}, raised: warpspec_abi::RaisedKind::{:?} }});", fault.site, fault.raised).unwrap();
+    }
     if !m.meta.unkeyed_init.is_empty() {
         use warpspec_abi::wire::claim::UnkeyedInit;
-        o.push_str("pub const UNKEYED_INIT: fn() -> Vec<warpspec_abi::wire::claim::UnkeyedInit> = || {\n    use warpspec_abi::{RaisedKind, wire::claim::{Fault, UnkeyedInit}};\n    vec![\n");
+        // keep the allocation loop independent of the number of rows: rustc
+        // otherwise optimizes a separate allocation and cleanup path per state
+        o.push_str(
+            r#"pub const UNKEYED_INIT: fn() -> Vec<warpspec_abi::wire::claim::UnkeyedInit> = || {
+    use warpspec_abi::wire::claim::UnkeyedInit;
+    const ROWS: &[(u32, State)] = &[
+"#,
+        );
+        let mut view = None;
         for row in &m.meta.unkeyed_init {
-            match row {
-                UnkeyedInit::Pruned { at, state } => writeln!(o, "        UnkeyedInit::Pruned {{ at: {at}, state: vec!{state:?} }},").unwrap(),
-                UnkeyedInit::View { at, state, fault } => writeln!(o, "        UnkeyedInit::View {{ at: {at}, state: vec!{state:?}, fault: Fault {{ site: {}, raised: RaisedKind::{:?} }} }},", fault.site, fault.raised).unwrap(),
-            }
+            let (at, state) = match row {
+                UnkeyedInit::Pruned { at, state } => (at, state),
+                UnkeyedInit::View { at, state, fault } => {
+                    view = Some((at, fault));
+                    (at, state)
+                }
+            };
+            writeln!(o, "        ({at}, {state:?}),").unwrap();
         }
-        o.push_str("    ]\n};\n");
+        o.push_str(
+            r#"    ];
+    ROWS.iter().map(|&(at, ref words)| {
+        let state = words.to_vec();
+"#,
+        );
+        // only the terminal ordinal can have a VIEW fault
+        if let Some((at, fault)) = view {
+            writeln!(
+                o,
+                "        if at == {at} {{
+            use warpspec_abi::{{RaisedKind, wire::claim::Fault}};
+            let fault = Fault {{ site: {}, raised: RaisedKind::{:?} }};
+            return UnkeyedInit::View {{ at, state, fault }};
+        }}",
+                fault.site, fault.raised
+            )
+            .unwrap();
+        }
+        o.push_str("        UnkeyedInit::Pruned { at, state }\n    }).collect()\n};\n");
     }
     o.push('\n');
     Ok(())
