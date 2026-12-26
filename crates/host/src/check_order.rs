@@ -969,7 +969,7 @@ fn walk_init<P: Spec, F>(
 /// errors let earlier initial states be checked first.
 pub fn check_pre_init_eval<P: Spec>() -> Result<()> {
     match P::meta().init_error {
-        Some(InitStop::Eval(m)) => Err(Report::new(crate::HostStop::init_eval_error(
+        Some(InitStop::Generation { message: m, .. } | InitStop::Eval(m)) => Err(Report::new(crate::HostStop::init_eval_error(
             m,
             format!("checker error: {m}"),
         ))),

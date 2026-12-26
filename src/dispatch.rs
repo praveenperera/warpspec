@@ -854,21 +854,6 @@ impl ExecModel {
         }
     }
 
-    fn has_unsupported_init(&self) -> bool {
-        match self {
-            Self::Compiled(p) => p.lir().is_some_and(|m| {
-                m.meta.unkeyed_init.is_empty()
-                    && (m.meta.init.is_empty()
-                        || !m.meta.init_pruned.is_empty()
-                        || m.meta.init_stop.is_some())
-            }),
-            Self::Cached(c) => {
-                c.unkeyed_init.is_empty()
-                    && (c.meta.init.is_empty() || c.has_init_pruned || c.init_stop.is_some())
-            }
-        }
-    }
-
     fn install_arena(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
         match self {
             Self::Compiled(p) => p.install_arena(bytes),
@@ -1175,9 +1160,6 @@ fn execute(
             tier0,
             output,
         );
-    }
-    if exec_model.has_unsupported_init() {
-        return fallback(ready, "unsupported initial states".into(), tier0, output);
     }
     let bound = ready
         .bind_input(&input)

@@ -18,6 +18,10 @@ pub trait Model {
     fn init(&self) -> &[u64];
     /// Init's states as TLC counts them generated
     fn init_generated(&self) -> u64;
+    /// Whether Init raised after the listed prefix, before the first expansion
+    fn init_stopped(&self) -> bool {
+        false
+    }
     fn check_deadlock(&self) -> bool;
     /// Appends `s`'s successors to `out`; returns the successors Next generated
     fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32;
@@ -39,6 +43,8 @@ pub trait Model {
 /// Why the search stopped early
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
+    /// Init raised after the checked prefix
+    Init,
     /// An invariant failed; the code `invariants_hold` returned
     Invariant(u32),
     /// A value left the range its encoding holds
@@ -172,7 +178,7 @@ fn check_init<M: Model + ?Sized>(m: &M, seen: &mut Seen, cur: &mut Vec<u64>) -> 
             }
         }
     }
-    None
+    m.init_stopped().then_some(Stop::Init)
 }
 
 /// Evaluates one expanded state's `StateBuf` in TLC's exact check-order and stop-precedence:

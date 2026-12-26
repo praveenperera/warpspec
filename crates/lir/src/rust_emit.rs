@@ -252,6 +252,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         "INV_ONE_CODE",
         "DENSE_KEY_BITS",
         "INIT_EVAL_ERROR",
+        "INIT_GENERATION",
         "INIT_CONSTRAINT_ERROR",
         "INIT_PRUNED",
         "INIT_AT",
@@ -731,7 +732,9 @@ pub(super) fn emit_meta_consts(
         );
     }
     let (eval, constraint) = match &meta.init_stop {
-        Some(crate::ir::InitStop::Eval(why)) => (why.to_string(), None),
+        Some(
+            crate::ir::InitStop::Eval(why) | crate::ir::InitStop::Generation { message: why, .. },
+        ) => (why.to_string(), None),
         Some(crate::ir::InitStop::Constraint(why)) => (String::new(), Some(why.to_string())),
         Some(crate::ir::InitStop::View) | None => (String::new(), None),
     };

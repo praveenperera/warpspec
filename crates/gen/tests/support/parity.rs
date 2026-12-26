@@ -693,7 +693,7 @@ impl Compiled {
                 let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles");
                 (bfs::search(&jit), init_view_stop(m, &jit))
             });
-            // the search walks only the states Init kept, so it cannot see that Init stopped
+            // the VIEW fault also needs its full key and exception evidence
             if let Some(counts) = stopped_init {
                 assert_eq!(End::InitError, reference.end, "{name}");
                 assert_eq!(Some(counts), reference.counts, "{name}");
@@ -724,6 +724,7 @@ impl Compiled {
             }
             let end = match found.stop {
                 None => End::Pass,
+                Some(FirstStop::Init) => End::InitError,
                 Some(FirstStop::Deadlock) => End::Deadlock,
                 Some(FirstStop::Encoding) => End::NextError,
                 // TLC checks a successor before the CONSTRAINT prunes it, and names the same check
@@ -872,7 +873,7 @@ impl Compiled {
             Some(FirstStop::Invariant(code) | FirstStop::Pruned(code)) => {
                 code & self.lir().meta.inv_overflow != 0
             }
-            None | Some(FirstStop::Deadlock) => false,
+            None | Some(FirstStop::Deadlock | FirstStop::Init) => false,
         }
     }
 
@@ -1511,6 +1512,9 @@ impl BfsModel for RecordingModel<'_> {
     fn init_generated(&self) -> u64 {
         self.inner.init_generated()
     }
+    fn init_stopped(&self) -> bool {
+        self.inner.init_stopped()
+    }
     fn check_deadlock(&self) -> bool {
         self.inner.check_deadlock()
     }
@@ -1752,6 +1756,16 @@ fn verify_compiled_bfs(
                 ));
             }
             Outcome::Agrees
+        }
+        Some(FirstStop::Init) => {
+            let got = (found.distinct, found.generated, found.depth);
+            if reference.end == End::InitError && reference.counts == Some(got) {
+                Outcome::Agrees
+            } else {
+                Outcome::Wrong(format!(
+                    "{name} ({stage}): Init error at {got:?}, reference gave {reference:?}"
+                ))
+            }
         }
         Some(FirstStop::Deadlock) => {
             if reference.end != End::Deadlock {

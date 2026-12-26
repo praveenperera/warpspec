@@ -69,10 +69,6 @@ fn check(dir: &Path, name: &str, init: &str, small: bool, backend: &str, extra: 
     args.extend_from_slice(extra);
     let out = run(&args);
     let v = json(&out);
-    if name == "TwoPrunedInit" && matches!(backend, "jit" | "rustc") {
-        refused(&v, out.status.code());
-        return v;
-    }
     assert_eq!(
         out.status.code(),
         Some(12),
@@ -171,9 +167,6 @@ fn continue_reports_what_tlc_continue_reports() {
     for c in cases {
         for b in BACKENDS.into_iter().chain(["interp"]) {
             let v = check(dir.path(), c.name, c.init, c.small, b, &["--continue"]);
-            if c.name == "TwoPrunedInit" && matches!(b, "jit" | "rustc") {
-                continue;
-            }
             assert_eq!(counts(&v), c.counts, "{} {b}: {v}", c.name);
             assert_eq!(failures(&v), c.want, "{} {b}: {v}", c.name);
             let v = check(dir.path(), c.name, c.init, c.small, b, &[]);
@@ -299,11 +292,6 @@ Last == x # 1
                 "--json",
             ]);
             let v = json(&out);
-            // constrained continued checks still decline on compiled backends
-            if matches!(b, "jit" | "rustc") && constraint.is_some() {
-                refused(&v, out.status.code());
-                continue;
-            }
             assert_eq!(out.status.code(), Some(cont_exit), "{name} {b}: {v}");
             assert_eq!(
                 crate::harness::continued_counts(&v),
@@ -467,11 +455,6 @@ Inv == {inv}
                 "--json",
             ]);
             let v = json(&out);
-            // an Init that raises after a prefix is not a compiled initial batch
-            if matches!(b, "jit" | "rustc") {
-                refused(&v, out.status.code());
-                continue;
-            }
             assert_eq!(out.status.code(), Some(exit), "{name} {b}: {v}");
             assert_eq!(
                 crate::harness::continued_counts(&v),

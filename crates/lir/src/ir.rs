@@ -1115,6 +1115,11 @@ pub enum InitStop {
     /// reports it; unlike an Init branch error, TLC's `-dfid` and `-simulate` check earlier
     /// initial states before stopping on it
     Constraint(InitMessage),
+    /// Init raised before emitting its next state, with a fault the CPU can replay
+    Generation {
+        fault: warpspec_abi::wire::claim::Fault,
+        message: InitMessage,
+    },
 }
 
 impl InitStop {
@@ -1178,7 +1183,7 @@ pub struct Meta {
     /// fingerprint can stand for several states
     #[serde(default)]
     pub view: bool,
-    /// Rows a VIEW search must replay without consulting the fingerprint table
+    /// Initial occurrences the search must replay without consulting the fingerprint table
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     /// The first error after the initial states already generated

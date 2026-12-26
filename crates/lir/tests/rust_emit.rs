@@ -768,7 +768,9 @@ fn emitted_rust_handles_hostile_strings_keywords_and_wide_tuples() {
         InitStop::constraint("bad 'constraint' \t \0").unwrap(),
     ] {
         let (name, message): (&str, &str) = match &stop {
-            InitStop::Eval(why) => ("INIT_EVAL_ERROR", why),
+            InitStop::Eval(why) | InitStop::Generation { message: why, .. } => {
+                ("INIT_EVAL_ERROR", why)
+            }
             InitStop::Constraint(why) => ("INIT_CONSTRAINT_ERROR", why),
             InitStop::View => unreachable!(),
         };

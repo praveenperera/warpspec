@@ -151,7 +151,6 @@ pub(crate) struct CachedModel {
     pub(crate) intern: Option<Intern>,
     pub(crate) init_stop: Option<InitStop>,
     pub(crate) unkeyed_init: Vec<UnkeyedInit>,
-    pub(crate) has_init_pruned: bool,
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
     slot_famw: Option<u64>,
@@ -1148,6 +1147,14 @@ fn load_warm_jit_locked(
         || img_meta.init != cached.meta.init
         || img_meta.init_generated != cached.meta.init_generated
         || img_meta.init_at != cached.meta.init_at
+        || img_meta.view_init_error() != cached.meta.view_init_error
+        || img_meta.pruned_checks != cached.meta.pruned.codes().is_some()
+        || cached.meta.pruned.codes().is_some_and(|codes| {
+            !img_meta.pruned_lowered
+                || img_meta.init_pruned != codes.init
+                || img_meta.pruned_property != codes.property
+                || img_meta.pruned_truncated != codes.truncated
+        })
         || img_meta.tlc_action_ids != cached.meta.tlc_action_ids
         || img_meta.init_stop != cached.init_stop
         || img_meta.unkeyed_init != cached.unkeyed_init
@@ -1174,7 +1181,6 @@ fn load_warm_jit_locked(
         intern: cached.intern,
         init_stop: cached.init_stop,
         unkeyed_init: cached.unkeyed_init,
-        has_init_pruned: !img_meta.init_pruned.is_empty(),
         checks_liveness: cached.checks_liveness,
         module_digest: cached.module_digest,
         slot_famw: cached.slot_famw,
@@ -2053,10 +2059,22 @@ mod tests {
         let cfg = root.join("M.cfg");
         std::fs::write(
             &tla,
-            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 4\n====\n",
+            r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == (x = 0) \/ (x = 1) \/ (x = 2) \/ (x = 1 \div 0)
+Next == x' = (x + 1) % 4
+Keep == x % 2 = 0
+Inv == x # 1
+====
+",
         )
         .unwrap();
-        std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+        std::fs::write(
+            &cfg,
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n",
+        )
+        .unwrap();
 
         let cache = crate::request::Cache {
             policy: CachePolicy::Directory {
@@ -2133,8 +2151,21 @@ mod tests {
                     assert!(key2.has_cached_image(CompileOptions::default()));
                 }
 
-                // corrupting the metadata bytes makes warm_jit return Miss
                 let good_meta = std::fs::read(&meta_path).unwrap();
+                // a valid checksum does not prove the two files describe the same Init
+                let mut altered = decode_meta(key2.key(), &good_meta).unwrap();
+                let Pruned::Checked(codes) = &mut altered.meta.pruned else {
+                    panic!("missing pruned checks");
+                };
+                assert_eq!(codes.init, [1]);
+                codes.init.clear();
+                std::fs::write(&meta_path, encode_meta(key2.key(), &altered).unwrap()).unwrap();
+                assert!(matches!(
+                    key2.warm_jit(&input, CompileOptions::default()),
+                    WarmLookup::Miss
+                ));
+
+                // corrupting the metadata bytes makes warm_jit return Miss
                 let mut bad_meta = good_meta.clone();
                 let last = bad_meta.len() - 1;
                 bad_meta[last] ^= 0xff;

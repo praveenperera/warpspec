@@ -380,6 +380,11 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
             "initial state counts disagree with their positions".into()
         ));
     }
+    if let Some(crate::ir::InitStop::Generation { fault, .. }) = &m.meta.init_stop
+        && (fault.site != 0 || fault.raised == warpspec_abi::RaisedKind::Unknown)
+    {
+        return Err(err("invalid Init generation fault".into()));
+    }
     if !m.meta.unkeyed_init.is_empty() {
         use warpspec_abi::wire::claim::UnkeyedInit;
         let mut places = m
@@ -398,7 +403,8 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
             let (at, state) = match row {
                 UnkeyedInit::Pruned { at, state } => (u64::from(*at), state),
                 UnkeyedInit::View { at, state, fault } => {
-                    if u64::from(*at) + 1 != m.meta.init_generated
+                    if !m.meta.view
+                        || u64::from(*at) + 1 != m.meta.init_generated
                         || fault.site != 0
                         || fault.raised == warpspec_abi::RaisedKind::Unknown
                     {
@@ -414,11 +420,8 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
             places.push(at);
         }
         places.sort_unstable();
-        if !m.meta.view
-            || stopped != m.meta.view_init_error()
-            || places.into_iter().ne(0..m.meta.init_generated)
-        {
-            return Err(err("incomplete VIEW initial states".into()));
+        if stopped != m.meta.view_init_error() || places.into_iter().ne(0..m.meta.init_generated) {
+            return Err(err("incomplete initial states".into()));
         }
     }
     if !m.meta.init_pruned.is_empty() {
@@ -693,6 +696,14 @@ impl<P: Purpose> TryFrom<Verified<P>> for GpuModule<P> {
     type Error = Blocker;
 
     fn try_from(m: Verified<P>) -> Result<Self, Blocker> {
+        if matches!(
+            m.meta.init_stop,
+            Some(crate::ir::InitStop::Generation { .. })
+        ) {
+            return Err(runtime(
+                "the model requires replay of an Init generation fault",
+            ));
+        }
         if m.intern.is_some() {
             return Err(interned("the model's values are interned handles"));
         }

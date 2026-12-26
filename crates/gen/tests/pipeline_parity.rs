@@ -368,7 +368,7 @@ fn an_error_in_init_keeps_the_states_before_it() {
         ),
         (
             "InitFault",
-            Answer::Declines(End::InitError, (1, 1, 1), Decline::Feature),
+            Answer::Compiles(End::InitError, (1, 1, 1)),
             r"x = 0 /\ 1 \div x > 0",
             "",
         ),

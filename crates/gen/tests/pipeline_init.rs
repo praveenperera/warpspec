@@ -146,7 +146,7 @@ fn request(target: CompileTarget) -> CompileRequest {
 fn evidence(c: &Case, target: CompileTarget) -> Result<InitStates, LowerError> {
     let snap = frozen(c);
     let input = snap.compiler_input(request(target)).unwrap();
-    let solved = analyze(&input, CompileOptions::default()).unwrap();
+    let solved = analyze(&input, CompileOptions::default())?;
     infer_schema(solved)
         .map_err(LowerError::from)
         .and_then(specialize)
@@ -196,7 +196,7 @@ fn a_check_of_no_variables_is_not_an_init_that_generates_no_state() {
         let init = evidence(&NO_VARIABLES, target);
         assert_eq!(
             decline(init),
-            "a check of no variables, from which TLC generates no initial state"
+            "the specification states no initial predicate"
         );
         let init = evidence(&EMPTY_INIT, target);
         assert_eq!(
@@ -340,12 +340,28 @@ fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
             ]
         );
         assert_eq!(init.distinct(), 2);
-        // no runner replays an Init that stops partway, so the interpreter checks it
-        assert_eq!(
-            decline(package(&LATE_FAULT, target)),
-            "an Init that stops with an error (ModuleError at The second argument of \\div is \
-             0.) after 2 initial states"
-        );
+        if target.is_gpu() {
+            assert_eq!(
+                decline(package(&LATE_FAULT, target)),
+                "an Init that stops with an error (ModuleError at The second argument of \\div is \
+                 0.) after 2 initial states"
+            );
+        } else {
+            let pkg = package(&LATE_FAULT, target).unwrap();
+            let m = pkg.lir().unwrap();
+            assert_eq!(m.meta.init, init.words);
+            assert!(matches!(
+                m.meta.init_stop,
+                Some(warpspec_lir::ir::InitStop::Generation {
+                    fault: warpspec_abi::wire::claim::Fault {
+                        site: 0,
+                        raised: warpspec_abi::RaisedKind::Module
+                    },
+                    ..
+                })
+            ));
+            assert!(warpspec_lir::GpuModule::try_from(m.clone()).is_err());
+        }
 
         // an error on the first state is a fault after none, not an Init of no states
         let init = evidence(&FIRST_FAULT, target);
@@ -448,6 +464,19 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
         let lowered = &pkg.lir().unwrap().meta;
         assert_eq!(lowered.init_at, [1, 3, 2]);
         assert_eq!(lowered.init_pruned, [1]);
+        if !target.is_gpu() {
+            use warpspec_abi::wire::claim::UnkeyedInit;
+            assert_eq!(
+                lowered.unkeyed_init,
+                init.pruned
+                    .iter()
+                    .map(|p| UnkeyedInit::Pruned {
+                        at: p.at,
+                        state: p.words.clone().unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
         assert_eq!(m.init_generated, 5);
         assert_eq!(
             m.init_evidence().unwrap().items().collect::<Vec<_>>(),

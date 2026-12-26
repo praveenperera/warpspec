@@ -45,18 +45,18 @@ pub(super) fn admit<P: Spec>(
     let walk = is_walk(request);
     let allow_omitted = evidence == InitEvidence::AllowOmittedPruned && P::unkeyed_init().is_empty();
     let exits = |exit: Result<SearchExit>| exit.map(Some);
-    let init_failure = |checked: Vec<Candidate>, earlier: Vec<Event>, ordinal: u64, failure: InitialCheck| -> Result<SearchExit> {
+    let init_failure = |checked: Vec<Candidate>, earlier: Vec<Event>, failure: InitFault| -> Result<SearchExit> {
         let tail = if batch {
             InitTail::Batch {
                 remaining: meta
                     .init_generated
-                    .checked_sub(ordinal + 1)
+                    .checked_sub(checked.len() as u64)
                     .ok_or_else(|| eyre!("invalid Init batch"))?,
             }
         } else {
             InitTail::Immediate
         };
-        let exit = InitExit { checked, tail, failure: InitFault::Check(failure) };
+        let exit = InitExit { checked, tail, failure };
         Ok(if batch {
             SearchExit::Dfid(DfidExit::InitFailure(exit))
         } else if mode == CheckMode::Continue {
@@ -94,7 +94,7 @@ pub(super) fn admit<P: Spec>(
                 claim_progress::<P>(mode, roots.len() as u64, seen.states.len()),
             ))),
             ClaimRoot::Unkeyed(UnkeyedInit::Pruned { state, .. }) => {
-                if !meta.view || state.len() != P::words() {
+                if state.len() != P::words() {
                     return Ok(Some(damaged("invalid pruned initial row")));
                 }
                 let mut padded = vec![0; P::W];
@@ -145,7 +145,7 @@ pub(super) fn admit<P: Spec>(
                 && let Some(raised) = recorder.admit(&state, true)?
             {
                 return exits(match raised_atom::<P>(&raised) {
-                    Ok((which, fault)) => init_failure(take(roots), take(&mut rows.events), ordinal, InitialCheck::Atom { which, fault }),
+                    Ok((which, fault)) => init_failure(take(roots), take(&mut rows.events), InitFault::Check(InitialCheck::Atom { which, fault })),
                     Err(stop) => stopped(seen, stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
                 });
             }
@@ -179,7 +179,7 @@ pub(super) fn admit<P: Spec>(
                 Search::Continue if predicate == (Predicate::Violated {}) => {
                     rows.events.push(Event::Initial { ordinal, failure });
                 }
-                Search::Bfs | Search::Dfid { .. } | Search::Continue => return exits(init_failure(take(roots), take(&mut rows.events), ordinal, failure)),
+                Search::Bfs | Search::Dfid { .. } | Search::Continue => return exits(init_failure(take(roots), take(&mut rows.events), InitFault::Check(failure))),
                 Search::Generate(_) | Search::Simulate(_) => {
                     return Ok(Some(SearchExit::Simulate(SimulationExit {
                         stats: WalkStats {
@@ -202,9 +202,16 @@ pub(super) fn admit<P: Spec>(
         }
         match initial_property::<P>(rows.properties, &state, fate, &mut rows.bits) {
             Ok(None) => {}
-            Ok(Some(failure)) => return exits(init_failure(take(roots), take(&mut rows.events), ordinal, failure)),
+            Ok(Some(failure)) => return exits(init_failure(take(roots), take(&mut rows.events), InitFault::Check(failure))),
             Err(stop) => return exits(stopped(seen, stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len()))),
         }
+    }
+    // a streamed Init raises only after the whole emitted prefix has passed its checks
+    if let Some(InitStop::Generation { fault, .. }) = meta.init_error {
+        if roots.len() as u64 != meta.init_generated {
+            return Ok(Some(damaged("incomplete Init prefix before generation fault")));
+        }
+        return exits(init_failure(take(roots), take(&mut rows.events), InitFault::Generation(fault)));
     }
     if !walk && allow_omitted && meta.init_error.is_none() && (roots.len() as u64) < meta.init_generated {
         let placeholder = Candidate { state: vec![0; P::words()], admission: Admission::Pruned };

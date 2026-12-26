@@ -349,6 +349,9 @@ fn meta(m: &Module, layout: &Layout, o: &mut String) -> R<()> {
         slot_names: layout.slot_names(),
     };
     emit_meta_consts(m, &have, Some(&runner), o)?;
+    if let Some(crate::ir::InitStop::Generation { fault, .. }) = &m.meta.init_stop {
+        writeln!(o, "pub const INIT_GENERATION: Option<warpspec_abi::wire::claim::Fault> = Some(warpspec_abi::wire::claim::Fault {{ site: {}, raised: warpspec_abi::RaisedKind::{:?} }});", fault.site, fault.raised).unwrap();
+    }
     if !m.meta.unkeyed_init.is_empty() {
         use warpspec_abi::wire::claim::UnkeyedInit;
         o.push_str("pub const UNKEYED_INIT: fn() -> Vec<warpspec_abi::wire::claim::UnkeyedInit> = || {\n    use warpspec_abi::{RaisedKind, wire::claim::{Fault, UnkeyedInit}};\n    vec![\n");
