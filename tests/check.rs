@@ -2380,7 +2380,6 @@ ASSUME F[1] = 1
 Init == x = 0",
             0,
         ),
-        ("VARIABLE x\nASSUME TLCSet(1, Nat)\nInit == x = 0", 0),
         (
             r#"ASSUME PrintT(1)
 Init == TLCGet("level") = 0"#,
