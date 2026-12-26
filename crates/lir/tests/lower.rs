@@ -1,6 +1,5 @@
-//! warpspec-lir over the checked-in models (model/gen): every one lowers to MSL and CUDA C++,
-//! and on Unix the MSL of two of them, built for the host with metal/msl/prelude.metal behind
-//! a small MSL shim (tests/host), searches to TLC's counts
+//! The checked-in model catalog exercises LIR wire round trips and GPU probes for both dialects.
+//! On Unix, two MSL probes also search to TLC's counts through the host shim.
 
 #[path = "support/pipeline_fixtures.rs"]
 pub mod fixtures;
@@ -9,9 +8,10 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 
-use fixtures::{gpu, gpu_probe, module, probe};
+use fixtures::{gpu, gpu_module, gpu_probe, gpu_probe_module, module, probe};
+use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
 use warpspec_lir::gpu::Kind;
-use warpspec_lir::meta::Pruned;
+use warpspec_lir::meta::{ChecksRefusal, Pruned};
 use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit};
 
 /// `m` as the GPU emitters take it
@@ -28,7 +28,7 @@ fn model(name: &str) -> String {
 }
 
 #[test]
-fn every_model_lowers_to_both_dialects() {
+fn every_gpu_probe_lowers_to_both_dialects() {
     let mut names: Vec<String> = std::fs::read_dir(root().join("model/gen"))
         .expect("model/gen")
         .filter_map(|e| Some(e.ok()?.path().file_stem()?.to_string_lossy().into_owned()))
@@ -36,8 +36,23 @@ fn every_model_lowers_to_both_dialects() {
     names.sort();
     assert!(names.len() >= 30, "{names:?}");
     let mut failed = Vec::new();
+    let mut declined = Vec::new();
     for name in &names {
-        let res = on_gpu(&probe(name)).and_then(|m| {
+        let probe = match gpu_probe_module(name) {
+            Ok(probe) => probe,
+            Err(reason) => {
+                declined.push(name.as_str());
+                assert!(
+                    matches!(
+                        reason,
+                        DeclineReason::UnsupportedFeature { .. } | DeclineReason::Expansion(_)
+                    ),
+                    "{name}: {reason}"
+                );
+                continue;
+            }
+        };
+        let res = on_gpu(&probe).and_then(|m| {
             for d in [Dialect::Msl, Dialect::Cuda] {
                 let code = emit(&m, d).map_err(|b| b.to_string())?;
                 if !code.contains("fingerprint(") {
@@ -52,12 +67,16 @@ fn every_model_lowers_to_both_dialects() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 
-    let m = probe("ewd998_n3");
+    assert_eq!(
+        declined,
+        ["lm_n4c3", "lm_n4c4", "lm_n4c5", "pc_a4", "pc_r2", "pc_r3"]
+    );
+    let m = gpu_probe_module("ewd998_n3").unwrap();
     assert_eq!(m.meta.words, 1);
     assert_eq!(m.meta.init.len(), 192);
     // pending and token.pos are encoded from -1, since Next steps past TypeOK's lower bounds,
     // and TLC interns "white" before "black" so color = [i |-> "white"] comes first
-    assert_eq!(m.meta.init[..2], [0x20249b739c, 0x20449b739c]);
+    assert_eq!(m.meta.init[..2], [0x222498a2880, 0x226498a2880]);
     assert_eq!(m.meta.init_generated, 192);
     assert!(!m.meta.check_deadlock);
     assert_eq!(
@@ -74,7 +93,7 @@ fn every_model_lowers_to_both_dialects() {
 /// stays out of the GPU kernels, whose tables key on the 64-bit hash alone
 #[test]
 fn gpu_kernels_leave_out_the_high_fingerprint_hash() {
-    let m = probe("ewd998_n3");
+    let m = gpu_probe_module("ewd998_n3").unwrap();
     assert!(m.func("fingerprint_hi").is_some());
     for d in [Dialect::Msl, Dialect::Cuda] {
         let code = emit(&on_gpu(&m).unwrap(), d).expect("emits");
@@ -120,8 +139,13 @@ fn pruned_state_checks_lower_for_the_gpu() {
 
     // neither GPU's liveness pass checks a pruned state, so a model with temporal PROPERTIES
     // stays off both
+    assert!(matches!(
+        gpu_module("pruned_seq_prop"),
+        Err(DeclineReason::DeviceLiveness(ChecksRefusal::PrunedLiveness))
+    ));
     for (d, backend) in [(Dialect::Msl, "Metal"), (Dialect::Cuda, "CUDA")] {
-        let b = gpu("pruned_seq_prop", d).expect_err(backend);
+        let b = warpspec_lir::lower_module(module("pruned_seq_prop"), "pruned_seq_prop", d)
+            .expect_err(backend);
         assert_eq!(b.kind, Kind::PrunedChecks);
         assert!(
             b.reason
@@ -135,7 +159,7 @@ fn pruned_state_checks_lower_for_the_gpu() {
 /// Builds the model's MSL for the host with `tests/host/bfs.h` and gives the search's JSON line
 #[cfg(unix)]
 fn host_search(name: &str) -> String {
-    let m = probe(name);
+    let m = gpu_probe_module(name).expect(name);
     let msl = emit(&on_gpu(&m).unwrap(), Dialect::Msl).expect("emits MSL");
     let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
     let words = m.meta.words;
@@ -220,9 +244,18 @@ fn every_model_round_trips_through_the_wire_format() {
     names.sort();
     let (mut read, mut live, mut pruned, mut refused) = (0, 0, 0, 0);
     let mut failed = Vec::new();
+    let mut verdict_declines = Vec::new();
     for name in &names {
         let src = model(name);
-        for m in [probe(name), module(name).into()] {
+        let verdict = match fixtures::try_module(name) {
+            Ok(m) => Some(m.into()),
+            Err(LowerError::Declined(DeclineReason::Expansion(_))) => {
+                verdict_declines.push(name.as_str());
+                None
+            }
+            Err(e) => panic!("{name}: {e}"),
+        };
+        for m in std::iter::once(probe(name)).chain(verdict) {
             let text = warpspec_lir::wire::to_string(&m, &src).unwrap();
             // a reader takes a verdict module, so a probe that left out its pruned checks
             // never reads back
@@ -243,6 +276,8 @@ fn every_model_round_trips_through_the_wire_format() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert_eq!(verdict_declines, ["lm_n4c3", "lm_n4c4", "lm_n4c5"]);
+    assert_eq!(read + refused + verdict_declines.len(), names.len() * 2);
     assert!(read >= 40, "only {read} lowerings");
     assert!(refused >= 1, "no probe left out its pruned checks");
     assert!(live >= 10, "only {live} lowerings with liveness atoms");

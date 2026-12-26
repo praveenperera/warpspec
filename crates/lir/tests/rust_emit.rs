@@ -120,7 +120,15 @@ fn every_checked_in_model_emits_warning_free_rust() {
                                 "{name}: verify must refuse pruned_checks=true, pruned_lowered=false"
                             ));
                         }
-                        m = module(name).into();
+                        match fixtures::try_module(name) {
+                            Ok(verdict) => m = verdict.into(),
+                            // The verdict hits the expansion limit on these configurations.
+                            // The probe still has to emit warning-free Rust.
+                            Err(warpspec_gen::pipeline::lower::LowerError::Declined(
+                                warpspec_gen::pipeline::DeclineReason::Expansion(_),
+                            )) if matches!(name.as_str(), "lm_n4c3" | "lm_n4c4" | "lm_n4c5") => {}
+                            Err(e) => return Some(format!("{name}: {e}")),
+                        }
                     }
                     let opts = RustOptions {
                         // Some checked-in pruned models have trace decoders outside the subset.

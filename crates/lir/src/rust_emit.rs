@@ -1870,7 +1870,7 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn block(&mut self, b: &Block) -> R<()> {
-        for s in &b.stmts {
+        for s in reachable_stmts(b) {
             self.stmt(s)?;
         }
         Ok(())
@@ -3190,8 +3190,24 @@ fn collect_let_ref_expr(
     }
 }
 
+/// A direct exit, including one inside an unconditional block, leaves no live suffix.
+fn exits_block(s: &Stmt) -> bool {
+    match s {
+        Stmt::Return(_) | Stmt::Exit { .. } | Stmt::Break | Stmt::Continue => true,
+        Stmt::Block(b) => b.stmts.iter().any(exits_block),
+        _ => false,
+    }
+}
+
+fn reachable_stmts(b: &Block) -> &[Stmt] {
+    match b.stmts.iter().position(exits_block) {
+        Some(last) => &b.stmts[..=last],
+        None => &b.stmts,
+    }
+}
+
 fn collect_mutability(b: &Block, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &mut [bool]) {
-    for s in &b.stmts {
+    for s in reachable_stmts(b) {
         match s {
             Stmt::Assign { place, value } => {
                 if let Some(m) = needs_mut.get_mut(place.root().0 as usize) {
@@ -3300,7 +3316,9 @@ fn collect_mut_expr(e: &Expr, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &
 }
 
 fn label_used_in_block(label: Label, b: &Block) -> bool {
-    b.stmts.iter().any(|s| label_used_in_stmt(label, s))
+    reachable_stmts(b)
+        .iter()
+        .any(|s| label_used_in_stmt(label, s))
 }
 
 fn label_used_in_stmt(label: Label, s: &Stmt) -> bool {

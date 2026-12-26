@@ -3,14 +3,17 @@
 use std::path::Path;
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
-    EffectGrant, ProbePlatform, lower::LowerError,
+    DeclineReason, EffectGrant, ProbePlatform, lower::LowerError,
 };
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
-use warpspec_lir::{Blocker, Dialect, Lowered, ProbeModule, VerifiedModule};
+use warpspec_lir::{Dialect, Lowered, ProbeModule, VerifiedModule};
 
-/// The CPU artifact is also the input to host tests of the two GPU emitters
+/// Compile all checks for the CPU
 pub const VERDICT: CompileRequest =
     CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+
+const GPU_VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
+const GPU_PROBE: CompileRequest = CompileRequest::probe(ProbePlatform::Gpu);
 
 enum Case {
     Standard,
@@ -24,6 +27,7 @@ fn sources(name: &str) -> (&'static str, &'static str, &'static str, Case) {
     use Case::{IntBits, Isolated, SafetyOnly, Standard};
     const REGRESS: &str = "specs/regress";
     const EXAMPLES: &str = "crates/gen/fixtures/examples";
+    const LOCAL: &str = "crates/lir/tests/fixtures";
     const PTX: &str = "crates/ptx/fixtures";
     const MUTEX: &str = "specs/lamport_mutex";
     const EWD: &str = "specs/ewd998";
@@ -126,6 +130,8 @@ fn sources(name: &str) -> (&'static str, &'static str, &'static str, Case) {
         "sym_wide_split" => paired(REGRESS, "SymWideSplit"),
         "trace_hanoi" => (EXAMPLES, "MC", "MC", Isolated(&["Hanoi.tla", "Bits.tla"])),
         "abi_faults" => (PTX, "AbiFaults", "AbiFaults", IntBits(4)),
+        "host_module_fault" => paired(LOCAL, "HostModuleFault"),
+        "host_swap_record" => paired(LOCAL, "HostSwapRecord"),
         "cardinality_fault" => paired(PTX, "CardinalityFault"),
         "fork_fault" => paired(PTX, "ForkFault"),
         "fork_violation" => paired(PTX, "ForkViolation"),
@@ -212,29 +218,102 @@ pub fn try_compile(name: &str, request: CompileRequest) -> Result<CompiledPackag
     pipeline::compile(&input, bounds)
 }
 
+fn on_fixture_stack<T: Send>(name: &str, f: impl FnOnce() -> T + Send) -> T {
+    if name == "trace_hanoi" {
+        // The unrolled Hanoi fixture exceeds the default test thread's stack in debug builds.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, f)
+                .expect("start Hanoi fixture compiler")
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    } else {
+        f()
+    }
+}
+
 /// Keep all verdict checks
 pub fn module(name: &str) -> VerifiedModule {
-    compile(name, VERDICT)
-        .lir()
-        .expect("verdict artifact")
-        .clone()
+    try_module(name).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+pub fn try_module(name: &str) -> Result<VerifiedModule, LowerError> {
+    on_fixture_stack(name, || {
+        let package = try_compile(name, VERDICT)?;
+        Ok(package.lir().expect("verdict artifact").clone())
+    })
 }
 
 /// Request probe code without converting a declined verdict to a probe
 pub fn probe(name: &str) -> ProbeModule {
-    let package = compile(name, CompileRequest::probe(ProbePlatform::Cpu));
-    let CompiledArtifact::Probe(m) = package.artifact() else {
-        panic!("{name}: expected a probe")
-    };
-    m.clone()
+    on_fixture_stack(name, || {
+        let package = compile(name, CompileRequest::probe(ProbePlatform::Cpu));
+        let CompiledArtifact::Probe(m) = package.artifact() else {
+            panic!("{name}: expected a probe")
+        };
+        m.clone()
+    })
+}
+
+fn gpu_package(name: &str, request: CompileRequest) -> Result<CompiledPackage, DeclineReason> {
+    try_compile(name, request).map_err(|e| match e {
+        LowerError::Declined(reason) => reason,
+        LowerError::Internal(why) => panic!("{name}: internal compiler error: {why}"),
+    })
+}
+
+/// Compile a verdict for the GPU before testing either dialect's emitter
+pub fn gpu_module(name: &str) -> Result<VerifiedModule, DeclineReason> {
+    on_fixture_stack(name, || {
+        let package = gpu_package(name, GPU_VERDICT)?;
+        Ok(package.lir().expect("GPU verdict artifact").clone())
+    })
+}
+
+/// Compile a GPU probe independently of the verdict
+pub fn gpu_probe_module(name: &str) -> Result<ProbeModule, DeclineReason> {
+    on_fixture_stack(name, || {
+        let package = gpu_package(name, GPU_PROBE)?;
+        let CompiledArtifact::Probe(m) = package.artifact() else {
+            panic!("{name}: expected a GPU probe");
+        };
+        Ok(m.clone())
+    })
 }
 
 /// Emit the verified model for a host dialect test
-pub fn gpu(name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
-    warpspec_lir::lower_module(module(name), name, dialect)
+pub fn gpu(name: &str, dialect: Dialect) -> Result<Lowered, DeclineReason> {
+    let m = gpu_module(name)?;
+    Ok(warpspec_lir::lower_module(m, name, dialect)
+        .unwrap_or_else(|e| panic!("{name} {dialect:?}: {e}")))
 }
 
 /// Emit a non-verdict probe for a host dialect test
-pub fn gpu_probe(name: &str, dialect: Dialect) -> Result<Lowered<warpspec_lir::Probe>, Blocker> {
-    warpspec_lir::lower_module_skipping_pruned_checks(probe(name), name, dialect)
+pub fn gpu_probe(
+    name: &str,
+    dialect: Dialect,
+) -> Result<Lowered<warpspec_lir::Probe>, DeclineReason> {
+    let m = gpu_probe_module(name)?;
+    Ok(
+        warpspec_lir::lower_module_skipping_pruned_checks(m, name, dialect)
+            .unwrap_or_else(|e| panic!("{name} {dialect:?}: {e}")),
+    )
+}
+
+/// Check an original fixture on the interpreter when its values require the CPU
+pub fn interpreted(name: &str) -> warpspec_interp::Report {
+    let (dir, spec, cfg, case) = sources(name);
+    assert!(matches!(case, Case::Standard), "{name}");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(dir);
+    warpspec_interp::check(
+        &dir.join(format!("{spec}.tla")),
+        &dir.join(format!("{cfg}.cfg")),
+        &Options::default(),
+        Limits::default(),
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e:?}"))
 }
