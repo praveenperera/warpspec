@@ -367,7 +367,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/host/", &["stop_counts", "symmetry_storage"]),
     (
         "crates/host/src/dfid",
-        &["tlcget_modes", "check_order", "stop_totals"],
+        &["dfid", "tlcget_modes", "check_order", "stop_totals"],
     ),
     (
         "crates/host/src/rt",
@@ -463,7 +463,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/src/cbor", &["cbor"]),
     (
         "crates/interp/src/check",
-        &["lazy_filter_errors", "lasso_recovery"],
+        &["dfid", "lazy_filter_errors", "lasso_recovery"],
     ),
     (
         "crates/tlc-value/src/diagnostic",
