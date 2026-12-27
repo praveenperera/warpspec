@@ -4,7 +4,8 @@
 //! would leave an `IOExec` command or helper spinning in the background. [`output`] runs the
 //! child in its own process group (on Unix) or a kill-on-close job object (on Windows), and
 //! [`install_signal_handlers`] forwards termination and stop signals to every running group
-//! before `warpspec` dies of the signal itself
+//! before `warpspec` dies of the signal itself. No destructor runs then, so the handler also
+//! removes the spill directories of a search running in this process
 
 use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
@@ -107,15 +108,17 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
     Group::spawn(command)?.wait_with_output()
 }
 
-/// Kills every currently tracked child process group (async-signal-safe on Unix, no-op off Unix)
+/// Kills every currently tracked child process group and removes this process's spill
+/// directories, for a handler of a signal about to end the process (async-signal-safe)
 #[cfg(unix)]
 pub fn kill_running_groups() {
     unix::signal_groups(libc::SIGKILL);
+    unix::remove_spill_dirs();
 }
 
-/// Makes SIGINT, SIGTERM, SIGHUP and SIGQUIT kill every running child group before `warpspec`
-/// dies of the signal, and SIGTSTP stop the groups with `warpspec` until it continues. A no-op
-/// off Unix
+/// Makes SIGINT, SIGTERM, SIGHUP and SIGQUIT kill every running child group and remove the
+/// spill directories before `warpspec` dies of the signal, and SIGTSTP stop the groups with
+/// `warpspec` until it continues. A no-op off Unix
 pub fn install_signal_handlers() {
     #[cfg(unix)]
     unix::install();
@@ -200,8 +203,37 @@ mod unix {
         }
     }
 
+    /// Removes the spill directories this process made, waiting up to a second in all for
+    /// another thread to finish making one or to unlink the file it just opened in one. If the
+    /// signal interrupted the thread that was doing so, the wait runs out
+    pub(super) fn remove_spill_dirs() {
+        let mut waits = 0..200;
+        for dir in warpspec_store::spill::live_dirs::close() {
+            loop {
+                let settled = dir.settled();
+                // SAFETY: rmdir is async-signal-safe and the path is a C string that is never
+                // freed
+                let left = unsafe { libc::rmdir(dir.path().as_ptr()) } != 0 && not_empty();
+                if (settled && !left) || waits.next().is_none() {
+                    break;
+                }
+                // SAFETY: poll is async-signal-safe, and with no descriptors it only sleeps
+                unsafe {
+                    libc::poll(std::ptr::null_mut(), 0, 5);
+                }
+            }
+        }
+    }
+
+    /// Whether the last call failed because a directory still holds a file
+    fn not_empty() -> bool {
+        // reads errno without allocating
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        matches!(errno, Some(libc::ENOTEMPTY | libc::EEXIST))
+    }
+
     extern "C" fn on_signal(sig: libc::c_int) {
-        signal_groups(libc::SIGKILL);
+        super::kill_running_groups();
         // die of the signal itself so the parent sees the exact terminating signal
         // SAFETY: signal and raise are async-signal-safe
         unsafe {
