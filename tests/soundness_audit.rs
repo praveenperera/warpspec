@@ -88,6 +88,9 @@ mod fixed_table;
 #[path = "soundness_audit/dense_bitmap.rs"]
 mod dense_bitmap;
 
+#[path = "soundness_audit/dfid.rs"]
+mod dfid;
+
 #[path = "soundness_audit/after_run.rs"]
 mod after_run;
 

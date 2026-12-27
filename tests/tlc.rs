@@ -5743,6 +5743,101 @@ fn ignores_tlc_tuning_and_refuses_what_it_cannot_honour() {
 }
 
 #[test]
+fn help_separates_the_options_it_runs_from_those_it_refuses() {
+    let help = tlc(&["-help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help = stdout(&help);
+    let (supported, refused) = help
+        .split_once("Recognized but not available:")
+        .expect("the options it refuses");
+    for option in ["-checkpoint MIN", "-metadir DIR", "-recover DIR"] {
+        assert!(supported.contains(option), "{option}: {help}");
+        assert!(!refused.contains(option), "{option}: {help}");
+    }
+    assert_eq!(refused.trim(), "-lncheck off", "{help}");
+}
+
+/// TLC (2026.11.28) names an action by the definition it came from, or `UnnamedAction` for a
+/// disjunct the SPECIFICATION writes out, and only where Next split. It lists the variables
+/// left unassigned by name. Exit 75, one state distinct
+#[test]
+fn incomplete_successors_name_the_action_and_sort_the_variables() {
+    const NEXT: &str = "INIT Init NEXT Next";
+    const SPEC: &str = "SPECIFICATION Spec";
+    let dir = tempfile::tempdir().unwrap();
+    let one = "the next-state action";
+    let split = |name: &str| format!("action {name} of the next-state relation");
+    for (name, defs, cfg, subject, generated) in [
+        (
+            "Written",
+            r"Spec == Init /\ [][A \/ z' = 1]_v",
+            SPEC,
+            split("UnnamedAction"),
+            3,
+        ),
+        (
+            "Bound",
+            r"Spec == Init /\ [][A \/ \E i \in 1..2: z' = i]_v",
+            SPEC,
+            split("UnnamedAction"),
+            3,
+        ),
+        (
+            "Single",
+            r"Spec == Init /\ [][z' = 1]_v",
+            SPEC,
+            one.to_owned(),
+            2,
+        ),
+        (
+            "Defined",
+            r"Spec == Init /\ [][A \/ C]_v",
+            SPEC,
+            split("C"),
+            3,
+        ),
+        (
+            "SpecNext",
+            "Next == A \\/ z' = 1\nSpec == Init /\\ [][Next]_v",
+            SPEC,
+            split("Next"),
+            3,
+        ),
+        ("CfgNext", r"Next == A \/ z' = 1", NEXT, split("Next"), 3),
+        ("CfgSingle", "Next == z' = 1", NEXT, one.to_owned(), 2),
+    ] {
+        let spec = dir.path().join(format!("{name}.tla"));
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES z, b, a, B\nv == <<z, b, a, B>>\nInit == z = 0 /\\ b = 0 /\\ a = 0 /\\ B = 0\nA == UNCHANGED v\nC == z' = 1\n{defs}\n====\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(spec.with_extension("cfg"), format!("{cfg}\n")).unwrap();
+        for backend in ["interp", "auto"] {
+            for mode in [&[][..], &["-dfid", "3"]] {
+                let args = [&["--cpu-backend", backend][..], mode].concat();
+                let out = tlc(&[&args[..], &[spec.to_str().unwrap()]].concat());
+                let text = stdout(&out);
+                let at = format!("{name} {args:?}: {text}");
+                assert_eq!(out.status.code(), Some(75), "{at}");
+                assert!(
+                    text.contains(&format!("Successor state is not completely specified by {subject}. The following variables are not defined: B, a, b.\n")),
+                    "{at}"
+                );
+                assert!(
+                    text.contains(&format!(
+                        "{generated} states generated, 1 distinct states found"
+                    )),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn cfg_values_beyond_tlcs() {
     // TLC's cfg parser rejects negative numbers and tuples; warpspec reads both
     let out = check(&["tests/specs/tlc/CfgValues"]);

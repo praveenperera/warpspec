@@ -740,7 +740,8 @@ impl Check {
 #[derive(Args, Default)]
 pub(crate) struct Features {
     /// Download NVIDIA NVRTC into the cache without prompting if needed
-    #[arg(long, conflicts_with = "cpu")]
+    // hidden because preflight refuses it
+    #[arg(long, hide = true, conflicts_with = "cpu")]
     pub install_nvrtc: bool,
     /// Key the visited set on 128-bit fingerprints instead of 64-bit ones
     #[arg(long, conflicts_with_all = ["compact", "no_dense_bitmap", "random_walk"])]
@@ -753,7 +754,8 @@ pub(crate) struct Features {
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub frontier: Option<u64>,
     /// CUDA device index [default: 0]
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16), conflicts_with = "cpu")]
+    // hidden because preflight refuses it
+    #[arg(long, hide = true, value_name = "N", value_parser = clap::value_parser!(u16), conflicts_with = "cpu")]
     pub gpu_device: Option<u16>,
     /// Host memory limit for automatic spilling
     #[arg(

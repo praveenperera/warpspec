@@ -409,6 +409,15 @@ impl Machine<'_> {
         Ok(())
     }
 
+    /// Starts the worker of one DFID iteration. TLC creates its workers anew at every depth,
+    /// and a worker owns its numbered and named registers, so none it set at an earlier depth
+    /// is left. The last worker stays for the call-stack replay, which reads its registers
+    pub(crate) fn start_dfid_worker(&self) {
+        let registers = &self.registers;
+        registers.values.borrow_mut().clear();
+        registers.writes.set(registers.writes.get().wrapping_add(1));
+    }
+
     /// A failed DFID Init batch would require repeating Init, including its effects
     pub(crate) fn dfid_method_error(&self, message: &str) -> Fault {
         if self.stage.get() != Stage::Startup && self.registers.after_init.borrow().is_none() {

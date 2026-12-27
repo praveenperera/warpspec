@@ -12,7 +12,7 @@ An explicit-state model checker for TLA+ that runs on every CPU core, Apple sili
 
 A check prints only the output of the run that supplied its verdict. Startup runs once, on the interpreter, whichever engine searches after it: its writes and processes happen once, in TLC's order, and the compiled search or the interpreter's fallback starts from what startup left. If a state does not fit the compiled layout, automatic selection can retry on the interpreter without repeating startup writes or processes. An encoding limit can show the path to the limit without repeating the effects of a TLC counterexample. A stopped check keeps output from the selected run's startup and discards buffered search prints, state dumps, and the raw runner report. Partial compiled search counts can appear in `compiled_bfs`. Files already written by an authoritative startup and processes already started cannot be undone.
 
-By default, integer overflow stops the check without a verdict (exit 1). With `--tlc-ints`, overflow in `Next` is a TLC module error (exit 255). An untaken branch cannot raise an arithmetic error.
+By default, integers are signed 64-bit, so a check accepts values past TLC's 32-bit range. An overflow past 64 bits stops the check without a verdict (exit 1). `--tlc-ints` keeps TLC's 32-bit range instead, where an overflow in `Next` is a TLC module error (exit 255). An untaken branch cannot raise an arithmetic error.
 
 For a temporal property, warpspec checks specification assumptions before it checks the property. A postcondition can read a numbered register set by an assumption if the search leaves it unchanged. See [Liveness](docs/architecture.md#liveness) for when each type of property runs.
 

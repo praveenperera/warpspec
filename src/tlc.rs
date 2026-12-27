@@ -36,9 +36,10 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -postCondition MOD!OP  (evaluated after the check; repeatable)
   -dumpTrace json|tla FILE  -difftrace
   -view  (print the states of a counterexample as the cfg's VIEW)
+  -checkpoint MIN  (minutes between saves of a CPU safety search, 0 for none)
+  -metadir DIR  (where -checkpoint saves; default states)  -recover DIR
 Recognized but not available:
-  -lncheck off
-  -checkpoint MIN  -recover DIR  -metadir DIR";
+  -lncheck off";
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Takes {

@@ -129,9 +129,13 @@ impl<E: Evidence> Search<'_, '_, E> {
         }
         loop {
             let walk = self.dfid.as_mut().ok_or_else(mismatch)?;
+            let before = walk.iteration();
             let Some((id, ())) = walk.next(&roots) else {
                 return Ok((Verdict::Passed, None));
             };
+            if walk.iteration() != before {
+                self.m.start_dfid_worker();
+            }
             let depth = walk.path().len() as u64;
             let replay = walk.iteration() + 1 < walk.bound();
             if let Some(result) = self.dfid_parent(node_id(id)?, depth, replay)? {

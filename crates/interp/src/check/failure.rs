@@ -127,9 +127,10 @@ pub(super) struct Broken {
 }
 
 impl Machine<'_> {
-    /// TLC names the action only when Next split into more than one action
+    /// TLC names the action only when Next split into more than one action, and lists the
+    /// variables by name, whatever order the spec declares them in (`TLCStateMut.getUnassigned`)
     pub(crate) fn incomplete_successor(&self, values: &[Option<Value>], act: &Act) -> String {
-        let missing: Vec<_> = self
+        let mut missing: Vec<_> = self
             .prog
             .hir
             .vars
@@ -137,10 +138,13 @@ impl Machine<'_> {
             .zip(values)
             .filter_map(|(name, value)| value.is_none().then_some(name.as_str()))
             .collect();
-        let subject = if self.actions.get().is_some_and(|actions| actions.len() > 1) {
-            format!("action {} of the next-state relation", act.name)
-        } else {
-            "the next-state action".to_owned()
+        missing.sort_unstable();
+        let subject = match self.actions.get().map(Vec::as_slice) {
+            Some(actions @ [_, _, ..]) => {
+                let name = actions[act.split() as usize].tlc_name();
+                format!("action {name} of the next-state relation")
+            }
+            _ => "the next-state action".to_owned(),
         };
         let agreement = if missing.len() == 1 {
             "variable is"

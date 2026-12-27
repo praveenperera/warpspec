@@ -242,7 +242,7 @@ device: none usable: no NVIDIA GPU found (the CUDA driver sees none)
 
 The report separates model eligibility from device availability. For example, a CI runner without a GPU can still check that a model is eligible. The report lists known blockers from settings, the configuration and the spec, with source locations and suggested changes where available.
 
-The flags that shape a check count too. Each flag that keeps the search on the CPU, such as `--continue`, `--fp128`, `--compact`, `--spill`, `--slots`, `--frontier` or an explicit thread count greater than one, is a blocker of its own. With `--simulate` the report is about random walks, and `--skip-liveness` leaves out the temporal properties. A flag combination that a check refuses stops the report with the same message. On NVIDIA the report is for the kernels a check would use, which are the direct PTX ones unless `WARPSPEC_CUDA_BACKEND` says otherwise.
+The flags that shape a check count too. Each flag that keeps the search on the CPU, such as `--continue`, `--fp128`, `--compact`, `--spill`, `--slots`, `--frontier` or a `--threads` value that gives more than one thread, is a blocker of its own. `--threads auto` is a blocker too on a machine with more than one core. Leave `--threads` out to allow the GPU. With `--simulate` the report is about random walks, and `--skip-liveness` leaves out the temporal properties. A flag combination that a check refuses stops the report with the same message. On NVIDIA the report is for the kernels a check would use, which are the direct PTX ones unless `WARPSPEC_CUDA_BACKEND` says otherwise.
 
 Some blockers appear only after others are fixed, because the model cannot be prepared for the GPU until then. The report stops where a check would start compiling kernels. A model that the GPU compiler refuses, or a search that outgrows the GPU's memory, is therefore reported as eligible, and a check of it goes to the CPU with that reason.
 
@@ -308,13 +308,13 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--build-only` | Compile for the CPU without searching. See [building without a search](#building-without-a-search). |
 | `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache` | Select the [cache](#warpspec-cache), set its size limit, or bypass it. With `--no-cache` or a limit of 0, the rustc runner builds in a temporary directory and nothing is kept. |
 
-`--gpu-device` and `--install-nvrtc` appear in `check --help` but are not supported. To use NVRTC, install it separately and set `WARPSPEC_CUDA_BACKEND=nvrtc`.
+`--gpu-device` and `--install-nvrtc` are not supported, and a check with either exits 1. To pick an NVIDIA GPU, set `CUDA_VISIBLE_DEVICES`. To use NVRTC, install it separately and set `WARPSPEC_CUDA_BACKEND=nvrtc`.
 
 ### Building without a search
 
 `warpspec check Spec.tla --build-only` uses the JIT by default. Use `--cpu-backend rustc` to build a standalone runner instead. A later check can reuse cached code for the same model and settings. A successful build is not a verdict.
 
-Startup runs without file writes or external processes. If startup needs either, or the model cannot compile, the command exits 1. Do not combine `--build-only` with `--no-cache`, `--gpu`, `--gpu-report`, `--simulate`, `--generate` or `--cpu-backend interp`. With a cache limit of zero the JIT can compile but cannot keep its code. The rustc runner needs a cache and stops with exit 1.
+Startup runs as it does in a check, but the build writes no file and starts no process. It skips a plain CSV, JSON or CBOR write and treats it as done, since the check that follows makes it. It exits 1 if startup needs a process, another kind of write, or a later read that could depend on a skipped write. It also exits 1 if the model cannot compile. Do not combine `--build-only` with `--no-cache`, `--gpu`, `--gpu-report`, `--simulate`, `--generate` or `--cpu-backend interp`. With a cache limit of zero the JIT can compile but cannot keep its code. The rustc runner needs a cache and stops with exit 1.
 
 ## `warpspec gen`
 
