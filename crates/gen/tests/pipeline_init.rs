@@ -23,7 +23,9 @@ use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, CoreVal, DeclineReason,
     EffectGrant, VarRepr, compile,
 };
-use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup};
+use warpspec_interp::{
+    CompileDecline, Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup,
+};
 use warpspec_lir::ModelMeta;
 use warpspec_lir::interp::{Interp, Value as LirValue};
 use warpspec_lir::ir::Int;
@@ -122,6 +124,11 @@ fn write(c: &Case, dir: &std::path::Path) -> PathBuf {
 }
 
 fn frozen(c: &Case) -> Arc<StartupSnapshot> {
+    snapshot(c).unwrap()
+}
+
+/// What startup leaves the compilers of `c`, or why it leaves them nothing
+fn snapshot(c: &Case) -> Result<Arc<StartupSnapshot>, CompileDecline> {
     let dir = tempfile::tempdir().unwrap();
     let spec = write(c, dir.path());
     startup(
@@ -132,7 +139,7 @@ fn frozen(c: &Case) -> Arc<StartupSnapshot> {
             let StartupOutcome::Ready(ready) = outcome else {
                 panic!("{}: expected a search", c.name)
             };
-            Ok(ready.snapshot().unwrap().clone())
+            Ok(ready.snapshot().cloned().map_err(Clone::clone))
         },
     )
     .unwrap()
@@ -388,25 +395,21 @@ fn tlc_eval_keeps_lexical_constants_apart_from_bound_values() {
             body: &format!("VARIABLE x\nInit == x \\in 0..3\nNext == x' = (x+1)%4\nInv == {expr}"),
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv",
         };
+        if declined {
+            assert_eq!(
+                snapshot(&case).err(),
+                Some(CompileDecline::DetachedEval),
+                "{expr}"
+            );
+            continue;
+        }
         for target in TARGETS {
             let result = package(&case, target);
-            if declined {
-                assert!(
-                    matches!(
-                        result,
-                        Err(LowerError::Declined(
-                            DeclineReason::UnsupportedFeature { .. }
-                        ))
-                    ),
-                    "{expr}"
-                );
-            } else {
-                assert_eq!(
-                    result.unwrap().lir().unwrap().meta.init_generated,
-                    4,
-                    "{expr}"
-                );
-            }
+            assert_eq!(
+                result.unwrap().lir().unwrap().meta.init_generated,
+                4,
+                "{expr}"
+            );
         }
     }
 }
