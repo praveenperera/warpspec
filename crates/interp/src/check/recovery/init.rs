@@ -455,6 +455,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let message = CheckError::raised(error.fault().clone())?;
                         let raised =
                             Raised::of(error.fault()).ok_or_else(|| error.fault().clone())?;
+                        // an error of unknown source keeps its kind, whose totals are then unknown
+                        let raised = match replayed(raised, self.m.thrown()) {
+                            Replayed::Known(placed) => placed,
+                            Replayed::UnknownSource => raised,
+                        };
                         let stop = Pass2::AtomError {
                             atom,
                             message,

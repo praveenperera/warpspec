@@ -661,6 +661,98 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
     }
 }
 
+/// An atom failing on the first initial state, the states TLC counts and whether the compiled
+/// backends take it
+struct InitAtomCase {
+    atom: &'static str,
+    generated: u64,
+    compiled: bool,
+}
+
+const fn init_atom(atom: &'static str, generated: u64) -> InitAtomCase {
+    InitAtomCase {
+        atom,
+        generated,
+        compiled: true,
+    }
+}
+
+fn check_init_atom(case: InitAtomCase) {
+    let InitAtomCase {
+        atom,
+        generated,
+        compiled,
+    } = case;
+    let text = format!(
+        r"---- MODULE InitAtom ----
+EXTENDS Integers, FiniteSets
+VARIABLES x, y
+Init == x \in 0..4 /\ y = 0
+Next == UNCHANGED <<x, y>>
+Spec == Init /\ [][Next]_<<x, y>>
+F == {{k \in Nat : 1 \div y = k}}
+L == <>({atom})
+====
+"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "InitAtom",
+        &text,
+        "SPECIFICATION Spec\nPROPERTY L\n",
+    );
+    for b in BACKENDS.iter().copied().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("{atom} {b}: {v}");
+        if left_to_interpreter(&at, (b, &[]), !compiled, out.status.code(), &v) {
+            continue;
+        }
+        assert_eq!(out.status.code(), Some(75), "{at}");
+        assert_eq!(v["error"]["kind"], "property_evaluation", "{at}");
+        let s = stop_totals(&v);
+        let got = ["generated", "distinct", "queue", "depth"]
+            .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+        assert_eq!(got, [generated, 2, 2, 1], "{at}");
+    }
+}
+
+crate::support::case_tests! {
+    /// An atom that fails on the first initial state fails again on the second, in TLC's second
+    /// pass over Init. That pass goes past the error, counting all five initial states, only
+    /// where the operation that failed was on a value holding a source, which a lazy filter
+    /// never does
+    an_initial_atom_error_counts_the_states_its_source_decides, check_init_atom;
+    member => init_atom(r"1 \in F", 2),
+    not_member => init_atom(r"1 \notin F", 2),
+    member_in_exists => init_atom(r"\E i \in {1} : i \in F", 2),
+    // no compiler lists an infinite set
+    cardinality => InitAtomCase { compiled: false, ..init_atom(r"Cardinality(F) = 1", 2) },
+    division => init_atom(r"1 \div y = 1", 2),
+    enabled_member => init_atom(r"ENABLED (x' = 1 /\ 1 \in F)", 2),
+    intersection => init_atom(r"1 \in (F \cap {1})", 5),
+    difference => init_atom(r"1 \in (F \ {2})", 5),
+    difference_from_listed => init_atom(r"1 \in ({1} \ F)", 5),
+    union => init_atom(r"1 \in UNION {F}", 5),
+    subset => init_atom(r"{1} \subseteq F", 5),
+    listed_strings => init_atom(r#"x \in {"a", "b"}"#, 5),
+    enabled_intersection => init_atom(r"ENABLED (x' = 1 /\ 1 \in (F \cap {1}))", 5),
+    // the error the second pass meets decides, not the one before it
+    sourced_on_the_second_state => init_atom(r"IF x = 1 THEN 1 \in (F \cap {1}) ELSE 1 \in F", 5),
+    unsourced_on_the_second_state => init_atom(r"IF x = 1 THEN 1 \in F ELSE 1 \in (F \cap {1})", 2),
+}
+
 /// Initial-state liveness atom errors replay `Init` as TLC does and report TLC's exact
 /// `(generated, distinct, queue, depth)` totals at the stop, with the initial state the replay
 /// finds failing an invariant as TLC prints it, and initial-state property / invariant

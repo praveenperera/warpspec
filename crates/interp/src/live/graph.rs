@@ -1493,7 +1493,7 @@ fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
 
 /// The value of state atom `a` on `s`, or how it failed
 fn state_atom<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
-    m.fast_tool(|| state_value(m, a, s))
+    m.atom_tool(|| state_value(m, a, s))
 }
 
 fn state_value<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
@@ -1543,7 +1543,7 @@ fn step_atom<'p>(
     s: &[Value],
     t: &[Value],
 ) -> Result<bool, AtomFault> {
-    m.fast_tool(|| step_value(m, a, s, t))
+    m.atom_tool(|| step_value(m, a, s, t))
 }
 
 fn step_value<'p>(
