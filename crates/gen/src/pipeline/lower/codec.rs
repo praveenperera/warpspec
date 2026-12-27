@@ -70,7 +70,9 @@ impl Codecs {
                         Some(Part::Update {
                             var: of, key, base, ..
                         }) if *of == var => {
-                            add(&mut codecs.stores, var, Some(key));
+                            if let CoreVal::Static(key) = key {
+                                add(&mut codecs.stores, var, Some(key));
+                            }
                             at = Some(*base);
                         }
                         Some(Part::Read {
