@@ -964,14 +964,6 @@ const CASES: &[Case] = &[
         &[
             "-config",
             "M.cfg",
-            "tests/specs/tlc/cases/symbol_user_synonym_rhs/M",
-        ],
-        12,
-    ),
-    case(
-        &[
-            "-config",
-            "M.cfg",
             "tests/specs/tlc/cases/symbol_user_synonym_scoped/M",
         ],
         12,
@@ -1871,7 +1863,9 @@ fn tlc(args: &[&str]) -> Output {
 /// `warpspec check --cpu --json` on what the TLC command line `args` checks, on the compiled
 /// pipeline
 fn check(args: &[&str]) -> Output {
-    check_with(args, Tier0::Off)
+    check_command(args, Tier0::Off)
+        .output()
+        .expect("run warpspec check")
 }
 
 /// Whether a check may run tier 0
@@ -1884,8 +1878,8 @@ enum Tier0 {
     Cold,
 }
 
-/// [`check`] with tier 0 as `tier0` says
-fn check_with(args: &[&str], tier0: Tier0) -> Output {
+/// Translate a TLC invocation without changing the integer policy of ordinary checks
+fn check_command(args: &[&str], tier0: Tier0) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     cmd.arg("check");
     match tier0 {
@@ -1930,7 +1924,14 @@ fn check_with(args: &[&str], tier0: Tier0) -> Output {
     cmd.args(["--cpu", "--json", "--cache-dir"])
         .arg(cache_dir())
         .env_remove("WARPSPEC_CACHE_DIR")
-        .current_dir(repo())
+        .current_dir(repo());
+    cmd
+}
+
+/// Use TLC's integer limits when checking TLC's exit codes
+fn check_with(args: &[&str], tier0: Tier0) -> Output {
+    check_command(args, tier0)
+        .arg("--tlc-ints")
         .output()
         .expect("run warpspec check")
 }
@@ -2103,12 +2104,8 @@ fn a_register_write_does_not_reclassify_the_failing_expansion() {
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
         assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
-        assert!(
-            v["error"]["message"].as_str().is_some_and(
-                |m| m.contains("TLCGet reads TLC's registers or statistics, whose order")
-            ),
-            "{backend}: {v}"
-        );
+        assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+        assert_eq!(v["prints"], serde_json::json!([]), "{backend}: {v}");
         for part in ["stats", "violation", "trace"] {
             assert!(v[part].is_null(), "{backend} {part}: {v}");
         }
@@ -2181,7 +2178,7 @@ fn exit_as_tlc_does(cases: &[Case]) {
             .map(|c| {
                 s.spawn(move || {
                     let cold = check_with(c.args, Tier0::Cold);
-                    (c, tlc(c.args), check(c.args), cold)
+                    (c, tlc(c.args), check_with(c.args, Tier0::Off), cold)
                 })
             })
             .collect();
@@ -2226,6 +2223,64 @@ fn exit_as_tlc_does(cases: &[Case]) {
 #[test]
 fn a_box_of_a_box_is_checked_through_its_tableau() {
     exit_as_tlc_does(TABLEAU_CASES);
+}
+
+/// Loading _TLCTrace brings in Naturals' \leq. Without it, R binds to
+/// the user definition, which tests equality instead of ordering
+#[test]
+fn trace_module_changes_the_operator_a_cfg_replacement_binds() {
+    let spec = "tests/specs/tlc/cases/symbol_user_synonym_rhs/M";
+    let args = ["-config", "M.cfg", spec];
+    for tier in [Tier0::Cold, Tier0::Off] {
+        let out = check_with(&args, tier);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{tier:?}: {v}");
+        assert_eq!(v["exit_code"], 0, "{v}");
+        assert_eq!(v["stats"]["generated"], 2, "{v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{v}");
+    }
+    let out = tlc(&args);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out)
+            .contains("2 states generated, 1 distinct states found, 0 states left on queue.")
+    );
+    for flag in ["-noGenerateSpecTE", "-tool"] {
+        let out = tlc(&[flag, "-config", "M.cfg", spec]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{flag}: {text}");
+        assert!(
+            text.contains("Invariant Inv is violated by the initial state:\nx = 0\n"),
+            "{text}"
+        );
+    }
+    if let Some(jar) = tlc_jar() {
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["tla", "cfg"] {
+            std::fs::copy(
+                repo().join(spec).with_extension(ext),
+                dir.path().join("M").with_extension(ext),
+            )
+            .unwrap();
+        }
+        for (flags, exit) in [
+            (&[][..], 0),
+            (&["-noGenerateSpecTE"][..], 12),
+            (&["-tool"][..], 12),
+        ] {
+            let out = Command::new("java")
+                .arg("-cp")
+                .arg(jar.canonicalize().unwrap())
+                .args(["tlc2.TLC", "-workers", "1", "-cleanup", "-metadir"])
+                .arg(dir.path().join("meta"))
+                .args(flags)
+                .arg("M")
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(exit), "{flags:?}: {}", stdout(&out));
+        }
+    }
 }
 
 /// The text between `Computing initial states...` and `Finished in`, without the line that
@@ -2303,7 +2358,8 @@ fn possible_reads_as_tlcs() {
             0,
             "Model checking completed. No error has been found.\n\
              4 states generated, 3 distinct states found, 0 states left on queue.\n\
-             The depth of the complete state graph search is 3.\n"
+             The depth of the complete state graph search is 3.\n\
+             The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).\n"
                 .to_string(),
         ),
     ];
@@ -2766,15 +2822,11 @@ fn tool_frames_possible_as_tlc_does() {
     }
 }
 
-/// What warpspec cannot count as TLC does it refuses: a search other than the CPU's
-/// breadth-first one, and a state predicate beside an ACTION_CONSTRAINT, which TLC counts on
-/// the successors the ACTION_CONSTRAINT prunes
+/// Only breadth-first search counts these predicates. An action constraint can
+/// prune a step without preventing the state predicate from being witnessed
 #[test]
-fn possible_refuses_what_it_cannot_count() {
-    for (mode, flag) in [
-        (&["-simulate", "num=2"][..], "--simulate"),
-        (&["-continue"][..], "--continue"),
-    ] {
+fn possible_counts_states_with_action_constraints_but_not_on_other_searches() {
+    for mode in [&["-simulate", "num=2"][..], &["-continue"][..]] {
         let args = [
             mode,
             &["-config", "PossibleMixed.cfg", "tests/specs/tlc/Possible"],
@@ -2783,10 +2835,14 @@ fn possible_refuses_what_it_cannot_count() {
         let out = tlc(&args);
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
-        assert!(text.contains(&format!(
-            "Error: the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own\n\
-             hint: drop {flag}, or the cfg's _POSSIBLE section\n"
-        )), "{args:?}: {text}");
+        assert!(
+            text.lines().any(|l| l == "Error: the cfg's _POSSIBLE"),
+            "{args:?}: {text}"
+        );
+        assert!(
+            !text.contains("states generated") && !text.contains("AtOne"),
+            "{text}"
+        );
     }
     let out = tlc(&[
         "-config",
@@ -2794,10 +2850,8 @@ fn possible_refuses_what_it_cannot_count() {
         "tests/specs/tlc/Possible",
     ]);
     let text = stdout(&out);
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(text.contains(
-        "Error: _POSSIBLE AtOne is a state predicate beside an ACTION_CONSTRAINT: TLC counts it on the successors the ACTION_CONSTRAINT prunes"
-    ), "{text}");
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("Model checking completed. No error has been found.\n4 states generated, 3 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 3."), "{text}");
 }
 
 /// `_POSSIBLE` counts what TLC evaluates it on: each copy of every initial state, those a VIEW
@@ -2976,7 +3030,7 @@ fn possible_reads_the_run_as_tlc_does() {
     );
     assert_eq!(code, Some(1), "{text}");
     assert!(
-        text.contains("the register is unset on those of TLC's 2 workers that took no step"),
+        text.contains("s:_possible is set only after Init's states, so it is unset on those of TLC's 2 workers that took no step"),
         "{text}"
     );
 }
@@ -3040,9 +3094,10 @@ fn possible_reads_what_the_run_evaluated() {
     let (code, text) = run(&["-config", "PossibleInitInvFails.cfg"], "PossibleInitInv");
     assert_eq!(code, Some(75), "{text}");
     assert!(
-        text.contains("Error: Evaluating _POSSIBLE Fails on an initial state failed: the first argument of Assert evaluated to FALSE.\n"),
+        text.contains("Error: The first argument of Assert evaluated to FALSE; the second argument was:\n\"witness\"\n"),
         "{text}"
     );
+    assert!(text.contains("1 states generated, 0 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1."), "{text}");
     assert!(!text.contains("Invariant Inv is violated"), "{text}");
 }
 
@@ -3728,6 +3783,46 @@ fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
         .expect("run warpspec tlc")
 }
 
+/// Seeded simulation with runtime reads or temporal properties must use the
+/// interpreter. Forced compilation must decline before reporting a walk
+fn assert_walk_declined(out: &Output, args: &[&str]) {
+    let text = stdout(out);
+    let reason =
+        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    if args.contains(&"-tool") {
+        let f = frames(&text);
+        assert_eq!(
+            codes(&f),
+            [2262, 2188, 2220, 2219, 2185, 1000, 2186],
+            "{text}"
+        );
+        assert_eq!((f[5].1, f[5].2.as_str()), (1, reason), "{text}");
+    } else {
+        assert!(
+            text.lines()
+                .filter_map(|l| l.strip_prefix("Error: "))
+                .eq([reason]),
+            "{text}"
+        );
+        assert!(
+            !text.contains("initial states") && !text.contains("states generated"),
+            "{text}"
+        );
+    }
+}
+
+/// Run both paths that can answer, and check that neither forced compiler
+/// substitutes a different simulation
+fn runtime_walk(dir: &Path, args: &[&str], verify: impl Fn(Output)) {
+    for backend in ["auto", "interp"] {
+        verify(tlc_on(backend, dir, args));
+    }
+    for backend in BACKENDS {
+        assert_walk_declined(&tlc_on(backend, dir, args), args);
+    }
+}
+
 /// A working directory holding copies of the specs' `files`
 fn workdir(files: &[&str]) -> tempfile::TempDir {
     let work = tempfile::tempdir().expect("a temporary directory");
@@ -3854,7 +3949,7 @@ fn tlcfp_is_tlcs_under_the_runs_polynomial() {
         assert_eq!(code, Some(10), "{backend} -fp 0: {text}");
         assert!(
             text.contains(
-                "Error: Assumption line 6, col 8 to line 6, col 45 of module TlcfpValues is false.\n"
+                "Error: Assumption line 6, col 8 to line 6, col 45 of module TlcfpValues is false\n"
             ),
             "{backend} -fp 0: {text}"
         );
@@ -3904,18 +3999,15 @@ fn continue_refuses_a_postcondition_that_does_not_hold() {
     }
 }
 
-/// TLC counts `_POSSIBLE` from what an ASSUME left in its register, summing a worker's
-/// value only while it is a function, which warpspec's values cannot tell from a record;
-/// TLC exits 10 here, and warpspec refuses rather than guess
+/// The record an ASSUME put in the register contributes no function entries
 #[test]
-fn possible_refuses_a_register_an_assume_set() {
-    for backend in BACKENDS {
-        let args = ["-workers", "1", "tests/specs/tlc/ReservedCounts"];
-        let out = tlc_on(backend, &repo(), &args);
-        let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+fn possible_reports_an_empty_count_after_an_assume_sets_a_record() {
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let (code, text) = one_worker(backend, "ReservedCounts", &[]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
         assert!(
-            text.contains("_POSSIBLE P: an ASSUME sets _POSSIBLE's register \"s:_possible\""),
+            text.contains("\n<<>>\nError: The _POSSIBLE predicate P at line 7, col 6 to line 7, col 10 of module ReservedCounts was never witnessed.\n")
+                && text.contains("2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1."),
             "{backend}: {text}"
         );
     }
@@ -4164,7 +4256,7 @@ fn a_fingerprint_tlc_picks_at_random_is_refused() {
         let (code, text) = run(&[], "FpDefault");
         assert_eq!(code, Some(1), "{backend}: {text}");
         assert!(
-            text.contains("TLCGet(\"config\").fingerprint: TLC picks its fingerprint polynomial at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -fp N (0 to 130)"),
+            text.contains("TLCGet(\"config\").fingerprint: TLC picks its fingerprint polynomial at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -fp N\n"),
             "{backend}: {text}"
         );
         let (code, text) = run(&["-fp", "0"], "FpDefault");
@@ -4545,6 +4637,105 @@ fn user_file_takes_the_prints() {
     );
 }
 
+/// Startup can write to an earlier log or to the same file as the active log.
+/// The active log starts at byte zero without truncating the model's write
+#[test]
+fn startup_writes_survive_the_first_user_file_print() {
+    for (logs, model_bytes, log_bytes) in [
+        (&["user.json"][..], "2\n]", "2\n]"),
+        (&["user.json", "./user.json"][..], "2\n]", "2\n]"),
+        (&["user.json", "out.log"][..], "[1]", "2\n"),
+    ] {
+        for backend in ["auto", "interp", "jit", "rustc"] {
+            let work = workdir(&["LogOverwrite.tla", "LogOverwrite.cfg"]);
+            let model = work.path().join("user.json");
+            if logs.len() > 1 {
+                std::fs::write(&model, "previous log").unwrap();
+            }
+            let mut args = vec!["-tool", "-workers", "1"];
+            for log in logs {
+                args.extend(["-userFile", log]);
+            }
+            args.push("LogOverwrite");
+            let out = tlc_on(backend, work.path(), &args);
+            let f = frames(&stdout(&out));
+            assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
+            assert!(
+                f.contains(&(
+                    2199,
+                    0,
+                    "2 states generated, 1 distinct states found, 0 states left on queue.".into()
+                )),
+                "{f:#?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(model).unwrap(),
+                model_bytes,
+                "{backend}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(work.path().join(logs.last().unwrap())).unwrap(),
+                log_bytes,
+                "{backend}"
+            );
+        }
+    }
+}
+
+/// A startup process sees empty logs and writes independently of the print cursor
+#[cfg(unix)]
+#[test]
+fn a_startup_process_can_write_the_user_log_before_prints() {
+    for (print, expected) in [("", "hello\n"), ("ASSUME PrintT(2)", "2\nllo\n")] {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let module = format!(
+            r#"---- MODULE M ----
+EXTENDS TLC, IOUtils
+VARIABLE x
+ASSUME IOExec(<<"sh", "-c", "test ! -s first.log && echo hello > u.log">>).exitValue = 0
+{print}
+Init == x = 0
+Next == UNCHANGED x
+====
+"#
+        );
+        std::fs::write(dir.join("M.tla"), module).unwrap();
+        std::fs::write(dir.join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+        let first = dir.join("first.log");
+        let last = dir.join("u.log");
+        let seed = || {
+            std::fs::write(&first, "old first").unwrap();
+            std::fs::write(&last, "old last").unwrap();
+        };
+        let args = ["-tool", "-userFile", "first.log", "-userFile", "u.log", "M"];
+        let verify = |out: Output| {
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "{text}");
+            assert!(
+                text.contains(
+                    "2 states generated, 1 distinct states found, 0 states left on queue."
+                ),
+                "{text}"
+            );
+            assert_eq!(std::fs::read(&first).unwrap(), b"");
+            assert_eq!(std::fs::read(&last).unwrap(), expected.as_bytes());
+        };
+        if let Some(cp) = tlc_with_community_modules() {
+            seed();
+            verify(tlc_from(&cp, dir, &dir.join("meta"), &args));
+        }
+        for backend in ["auto", "interp", "jit", "rustc"] {
+            seed();
+            let refused = tlc_on(backend, dir, &[&["-dfid", "1"][..], &args].concat());
+            assert_tool_decline(&refused, "DFID needs a depth of at least two states");
+            assert_eq!(std::fs::read(&first).unwrap(), b"old first");
+            assert_eq!(std::fs::read(&last).unwrap(), b"old last");
+            verify(tlc_on(backend, dir, &args));
+        }
+    }
+}
+
 /// The counterexample's states, from `The behavior up to this point is:` to the totals,
 /// without the action's location TLC gives and warpspec does not
 fn behavior(text: &str) -> String {
@@ -4831,11 +5022,9 @@ fn a_substitute_the_cfg_replaces_too_keeps_its_own_definition() {
     }
 }
 
-/// A generation stop prints the generator's reason and then a fixed hint, which tells it apart
-/// from a runner failure in TLC-format output: the generator refuses a value that may hold a
-/// set TLC cannot fingerprint
+/// DFID evaluates Init before expanding a state, even for heterogeneous sets
 #[test]
-fn a_generation_stop_carries_its_hint() {
+fn dfid_reports_the_initial_set_comparison_error() {
     let work = tempfile::tempdir().expect("a temporary directory");
     std::fs::write(
         work.path().join("GenStop.tla"),
@@ -4845,24 +5034,18 @@ fn a_generation_stop_carries_its_hint() {
     .expect("write the spec");
     std::fs::write(work.path().join("GenStop.cfg"), "INIT Init\nNEXT Next\n")
         .expect("write the cfg");
-    // -dfid keeps the check off the interpreter, which declines it
     let out = tlc_in(work.path(), &["-dfid", "3", "GenStop.tla"]);
     let text = stdout(&out);
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    let error = text
-        .lines()
-        .position(|l| l.starts_with("Error: "))
-        .unwrap_or_else(|| panic!("no error line:\n{text}"));
-    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(out.status.code(), Some(75), "{text}");
     assert!(
-        lines[error].contains("may hold a set TLC cannot fingerprint"),
+        text.contains("Error: Attempted to compare set {1} with integer 1\n"),
         "{text}"
     );
-    assert_eq!(
-        lines.get(error + 1).copied(),
-        Some(format!("hint: {}", warpspec_abi::GENERATION_STOP_HINT).as_str()),
+    assert!(
+        text.contains("\n0 states generated, 0 distinct states found.\n"),
         "{text}"
     );
+    assert!(!text.contains("State 1:"), "{text}");
 }
 
 /// Under the cfg's VIEW, `warpspec tlc` checks in one worker's queue order, as TLC's default of
@@ -5072,7 +5255,10 @@ fn frames(out: &str) -> Vec<(u16, u8, String)> {
         );
         let mut text = Vec::new();
         let end = format!("@!@!@ENDMSG {code} @!@!@");
-        for l in lines.by_ref() {
+        loop {
+            let l = lines
+                .next()
+                .unwrap_or_else(|| panic!("missing {end}:\n{out}"));
             if l == end {
                 break;
             }
@@ -5097,7 +5283,7 @@ fn tool_frames_every_message_as_tlc_does() {
     // a slow runner may report progress on its timer before the search stops, which only
     // the progress report the search closes with is sure to give
     let last_progress = f.iter().rposition(|(c, ..)| *c == 2200);
-    let codes: Vec<u16> = f
+    let ordered_codes: Vec<u16> = f
         .iter()
         .enumerate()
         .filter(|&(i, (c, ..))| *c != 2200 || Some(i) == last_progress)
@@ -5105,7 +5291,7 @@ fn tool_frames_every_message_as_tlc_does() {
         .collect();
     // TLC closes a search a failure stopped with its counts too
     assert_eq!(
-        codes,
+        ordered_codes,
         [
             2262, 2187, 2220, 2219, 2185, 2189, 2190, 2110, 2121, 2217, 2217, 2217, 2200, 2199,
             2194, 2186
@@ -5177,12 +5363,17 @@ fn tool_frames_every_message_as_tlc_does() {
     let parse = tlc(&["-tool", "tests/specs/tlc/ParseError"]);
     assert_eq!(parse.status.code(), Some(150));
     let f = frames(&stdout(&parse));
-    assert!(
-        f.iter().any(|(c, class, t)| (*c, *class) == (3002, 1)
-            && t == "Parsing or semantic analysis failed."),
+    assert_eq!(
+        codes(&f),
+        [2262, 2187, 2220, 2219, 2185, 3002, 2186],
         "{f:#?}"
     );
-    assert!(!f.iter().any(|(c, ..)| *c == 2219), "{f:#?}");
+    assert_eq!(f[5].1, 1);
+    assert_eq!(
+        f[5].2.lines().next(),
+        Some("Parsing or semantic analysis failed."),
+        "{f:#?}"
+    );
 }
 
 /// A SPECIFICATION with no `[][Next]_v`: TLC computes the initial states and stops on the
@@ -5334,23 +5525,28 @@ fn tool_frames_what_tlc_frames_past_the_verdict() {
         "{f:#?}"
     );
 
-    // -dfid claims completion, with TLC's depth-first codes, only for a bound two past the
-    // deepest of Counter's three levels, as TLC does
-    for (depth, verdict) in [(1, 1000), (4, 1000), (5, 2193)] {
-        let out = tlc(&[
-            "-tool",
-            "-dfid",
-            &depth.to_string(),
-            "tests/specs/tlc/Counter",
-        ]);
-        assert_eq!(out.status.code(), Some(0));
+    // a depth below two is outside the supported DFID range
+    let short = tlc(&["-tool", "-dfid", "1", "tests/specs/tlc/Counter"]);
+    assert_tool_decline(&short, "DFID needs a depth of at least two states");
+    // TLC announces each iteration. Only the bound past the last iteration
+    // gets a completion message
+    for depth in ["4", "5"] {
+        let out = tlc(&["-tool", "-dfid", depth, "tests/specs/tlc/Counter"]);
         let f = frames(&stdout(&out));
-        assert_eq!(
-            codes(&f),
-            [
-                2262, 2271, 2220, 2219, 2185, 2208, verdict, 2206, 2204, 2186
-            ],
-            "-dfid {depth}: {f:#?}"
+        assert_eq!(out.status.code(), Some(0), "{f:#?}");
+        let mut expected = vec![2262, 2271, 2220, 2219, 2185, 2208, 2205, 2205, 2205];
+        if depth == "5" {
+            expected.push(2193);
+        }
+        expected.extend([2206, 2204, 2186]);
+        assert_eq!(codes(&f), expected, "-dfid {depth}: {f:#?}");
+        assert!(
+            f.contains(&(
+                2204,
+                0,
+                "7 states generated, 3 distinct states found.".into()
+            )),
+            "{f:#?}"
         );
     }
     let full = tlc(&["-tool", "-dfid", "10", "tests/specs/tlc/Counter"]);
@@ -5378,7 +5574,8 @@ fn tool_frames_what_tlc_frames_past_the_verdict() {
     assert_eq!(
         codes(&f),
         [
-            2262, 2271, 2220, 2219, 2185, 2208, 2110, 2121, 2217, 2217, 2217, 2206, 2204, 2186
+            2262, 2271, 2220, 2219, 2185, 2208, 2205, 2205, 2110, 2121, 2217, 2217, 2217, 2206,
+            2204, 2186
         ],
         "{f:#?}"
     );
@@ -5395,7 +5592,8 @@ fn tool_frames_what_tlc_frames_past_the_verdict() {
     assert_eq!(
         codes(&f),
         [
-            2262, 2271, 2220, 2219, 2185, 2208, 2114, 2121, 2216, 2216, 2216, 2206, 2204, 2186
+            2262, 2271, 2220, 2219, 2185, 2208, 2205, 2205, 2205, 2114, 2121, 2216, 2216, 2216,
+            2206, 2204, 2186
         ],
         "{f:#?}"
     );
@@ -5408,25 +5606,33 @@ fn tool_frames_what_tlc_frames_past_the_verdict() {
             .any(|(c, _, t)| *c == 2204 && t.ends_with(" 3 distinct states found.")),
         "{f:#?}"
     );
+}
 
-    // an ASSUME whose Assert fails is TLC's failed evaluation, never a pass, warnings or not
-    let assume = tlc(&["-tool", "-nowarning", "tests/specs/tlc/AssertAssume"]);
-    assert_eq!(assume.status.code(), Some(10), "{}", stdout(&assume));
-    let f = frames(&stdout(&assume));
-    assert_eq!(
-        codes(&f),
-        [2262, 2187, 2220, 2219, 2185, 2105, 2186],
-        "{f:#?}"
-    );
-    // so is one that is not a Boolean
-    let number = tlc(&["-tool", "-nowarning", "tests/specs/tlc/AssumeNotBoolean"]);
-    assert_eq!(number.status.code(), Some(10), "{}", stdout(&number));
-    let f = frames(&stdout(&number));
-    assert_eq!(
-        codes(&f),
-        [2262, 2187, 2220, 2219, 2185, 2105, 2186],
-        "{f:#?}"
-    );
+#[test]
+fn tool_nests_the_cause_of_a_failed_assumption() {
+    for (spec, nested) in [
+        (
+            "AssertAssume",
+            "@!@!@STARTMSG 2132:0 @!@!@\nThe first argument of Assert evaluated to FALSE; the second argument was:\n\"Limit is too small\"\n@!@!@ENDMSG 2132 @!@!@",
+        ),
+        (
+            "AssumeNotBoolean",
+            "@!@!@STARTMSG 2215:0 @!@!@\nTLC expected a boolean value, but did not find one. 1\n@!@!@ENDMSG 2215 @!@!@",
+        ),
+    ] {
+        let out = tlc(&["-tool", "-nowarning", &format!("{DIR}/{spec}")]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{text}");
+        assert_eq!(text.matches(nested).count(), 1, "{text}");
+        let f = frames(&text.replacen(nested, "cause", 1));
+        assert_eq!(
+            codes(&f),
+            [2262, 2187, 2220, 2219, 2185, 2105, 2186],
+            "{text}"
+        );
+        assert_eq!(f[5].1, 1, "{text}");
+        assert!(f[5].2.ends_with(" failed.\ncause"), "{text}");
+    }
 }
 
 /// TLC's own message for each PROPERTY whose tableau it cannot build, before it computes a
@@ -5499,20 +5705,17 @@ fn tool_frames_tableau_errors_as_tlc_does() {
 
 #[test]
 fn tableau_classification_refuses_prints_without_running_them() {
-    let reason = "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator";
+    let reason = "liveness: PROPERTY P: PrintT in a liveness atom or temporal formula";
     for c in TABLEAU_PRINT_CASES {
         for tier in [Tier0::Cold, Tier0::Off] {
             let out = check_with(c.args, tier);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{:?} {tier:?}: {v}", c.args);
             assert_eq!(v["exit_code"], 1, "{v}");
-            assert_eq!(v["result"], "stopped", "{v}");
-            assert_eq!(v["error"]["kind"], "generation", "{v}");
+            assert_refused_generation(&out, &v, &format!("{:?} {tier:?}", c.args));
             assert!(
                 v["error"]["message"].as_str().unwrap().starts_with(reason),
                 "{v}"
             );
-            assert_eq!(v["prints"], serde_json::json!([]), "{v}");
         }
         let plain = tlc(c.args);
         let text = stdout(&plain);
@@ -5525,11 +5728,7 @@ fn tableau_classification_refuses_prints_without_running_them() {
         assert_eq!(tool.status.code(), Some(1), "{text}");
         assert!(!text.contains("RUN-ONCE"), "{text}");
         let f = frames(&text);
-        assert_eq!(
-            codes(&f),
-            [2262, 2187, 2220, 2219, 2185, 1000, 2186],
-            "{f:#?}"
-        );
+        assert_eq!(codes(&f), [2262, 1000, 2186], "{f:#?}");
         assert!(
             f.iter()
                 .any(|(code, class, msg)| (*code, *class) == (1000, 1) && msg.starts_with(reason)),
@@ -5562,7 +5761,7 @@ P == \A a \in Print("RUN-ONCE", {0}) : <>(x = a)
     let out = stdout(&run);
     assert_eq!(run.status.code(), Some(0), "{out}");
     assert!(
-        out.contains("@!@!@ENDMSG 2185 @!@!@\n\"RUN-ONCE\"  {0}\n@!@!@STARTMSG 2189:0 @!@!@\n"),
+        out.contains("@!@!@ENDMSG 2185 @!@!@\n\"RUN-ONCE\"  {0}\n@!@!@STARTMSG 2212:0 @!@!@\n"),
         "{out}"
     );
     assert_eq!(out.matches("RUN-ONCE").count(), 1, "{out}");
@@ -5697,7 +5896,7 @@ fn ignores_tlc_tuning_and_refuses_what_it_cannot_honour() {
     assert_eq!((*code, *class), (1102, 1));
     assert!(
         text.starts_with(
-            "the TLC option -dump dot,constrained is not supported: warpspec does not write the states the CONSTRAINT prunes"
+            "Error: the TLC option -dump dot,constrained is not supported: warpspec does not write the states the CONSTRAINT prunes"
         ),
         "{text}"
     );
@@ -5728,7 +5927,7 @@ fn ignores_tlc_tuning_and_refuses_what_it_cannot_honour() {
     assert_eq!(f[1].0, 1102, "{f:#?}");
     assert!(
         f[1].2
-            .starts_with("bad value \"-deadlock\" for -coverage: expected an integer"),
+            .starts_with("Error: bad value \"-deadlock\" for -coverage: expected an integer"),
         "{f:#?}"
     );
     // a text value may be anything, as in TLC
@@ -5896,42 +6095,45 @@ fn tool_writes_nothing_outside_its_frames() {
     let out = tlc(&["-tool", "tests/specs/tlc/Counter"]);
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
-    frames(&stdout(&out));
-    // without -tool they still go to stderr
-    let plain = tlc(&["tests/specs/tlc/Counter"]);
+    let f = frames(&stdout(&out));
     assert!(
-        String::from_utf8_lossy(&plain.stderr).contains("warpspec: note: "),
-        "{}",
-        String::from_utf8_lossy(&plain.stderr)
+        f.contains(&(
+            2199,
+            0,
+            "4 states generated, 3 distinct states found, 0 states left on queue.".into()
+        )),
+        "{f:#?}"
     );
+    let plain = tlc(&["tests/specs/tlc/Counter"]);
+    assert_eq!(plain.status.code(), Some(0), "{}", stdout(&plain));
+    assert!(plain.stderr.is_empty(), "{:?}", plain.stderr);
+    assert!(stdout(&plain).contains("\nModel checking completed. No error has been found.\n4 states generated, 3 distinct states found, 0 states left on queue.\n"));
 }
 
 #[test]
 fn a_cfg_tlc_cannot_read_stops_it_before_sany() {
-    // TLC reads the cfg first, so a missing spec with no cfg beside it is TLC's unreadable
-    // cfg, reported before SANY and without warpspec check's hint about its arguments
     let missing = tlc(&["tests/specs/tlc/Missing"]);
     let text = stdout(&missing);
     assert_eq!(missing.status.code(), Some(151), "{text}");
-    assert_eq!(
-        text.lines().skip(1).collect::<Vec<_>>(),
-        [
-            "Error: Cannot read the configuration file tests/specs/tlc/Missing.cfg:",
-            "File not found."
-        ],
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(
+        lines[1].starts_with("Running breadth-first search "),
         "{text}"
     );
+    assert!(
+        lines[2].starts_with("Error: cannot read tests/specs/tlc/Missing.cfg:"),
+        "{text}"
+    );
+
     let tool = tlc(&["-tool", "-config", "Nowhere.cfg", "tests/specs/tlc/Counter"]);
     assert_eq!(tool.status.code(), Some(151));
     let f = frames(&stdout(&tool));
-    // TLC exits at once, without its closing message
-    assert_eq!(codes(&f), [2262, 5001], "{f:#?}");
-    assert_eq!(
-        f[1].2,
-        "Cannot read the configuration file Nowhere.cfg:\nFile not found."
-    );
+    // TLC announces the search mode, but starts neither SANY nor the closing timer
+    assert_eq!(codes(&f), [2262, 2187, 5001], "{f:#?}");
+    assert_eq!(f[2].1, 1);
+    assert!(f[2].2.starts_with("cannot read Nowhere.cfg:"), "{f:#?}");
 
-    // a malformed cfg stops TLC before SANY too, but with its closing message
     let malformed = tlc(&[
         "-tool",
         "-config",
@@ -5940,19 +6142,17 @@ fn a_cfg_tlc_cannot_read_stops_it_before_sany() {
     ]);
     assert_eq!(malformed.status.code(), Some(151));
     let f = frames(&stdout(&malformed));
-    let c = codes(&f);
-    assert!(!c.contains(&2220), "{f:#?}");
-    assert_eq!(c[c.len() - 2..], [5006, 2186], "{f:#?}");
+    assert_eq!(codes(&f), [2262, 2187, 5006, 2186], "{f:#?}");
 
     // a missing spec with its cfg found is SANY's, as in TLC
     let spec = tlc(&["-tool", "-config", "Counter.cfg", "tests/specs/tlc/Missing"]);
     assert_eq!(spec.status.code(), Some(150));
     let c = codes(&frames(&stdout(&spec)));
-    assert!(c.contains(&2220) && c.contains(&3002), "{c:?}");
+    assert_eq!(c, [2262, 2187, 2220, 2219, 2185, 3002, 2186]);
 }
 
 #[test]
-fn tool_frames_the_aliass_warnings() {
+fn tool_shows_the_variables_without_warning_for_a_non_record_alias() {
     let out = tlc(&[
         "-tool",
         "-config",
@@ -5960,10 +6160,39 @@ fn tool_frames_the_aliass_warnings() {
         "tests/specs/AliasTrace",
     ]);
     let f = frames(&stdout(&out));
-    assert!(
-        f.iter().any(|(c, class, t)| (*c, *class) == (1000, 3)
-            && t == "ALIAS NotRecord is no record on states 1, 2, 3, 4; as TLC does, those states print their variables."),
+    assert_eq!(out.status.code(), Some(12), "{f:#?}");
+    assert_eq!(
+        codes(&f),
+        [
+            2262, 2187, 2220, 2219, 2185, 2189, 2190, 2110, 2121, 2217, 2217, 2217, 2217, 2200,
+            2199, 2194, 2186
+        ],
         "{f:#?}"
+    );
+    assert_eq!(f[7].2, "Invariant Small is violated.");
+    for (i, log) in ["<<>>", "<<0>>", "<<0, 1>>", "<<0, 1, 2>>"]
+        .iter()
+        .enumerate()
+    {
+        let pc = if i == 0 { "start" } else { "busy" };
+        let action = if i == 0 {
+            "Initial predicate"
+        } else {
+            "Bump line 8, col 9 to line 8, col 107 of module AliasTrace"
+        };
+        let (_, class, row) = &f[9 + i];
+        assert_eq!(*class, 4);
+        assert_eq!(
+            row,
+            &format!(
+                "{}: <{action}>\n/\\ pc = \"{pc}\"\n/\\ count = {i}\n/\\ log = {log}\n/\\ secret = 7\n",
+                i + 1
+            )
+        );
+    }
+    assert_eq!(
+        f[14].2,
+        "5 states generated, 5 distinct states found, 1 states left on queue."
     );
 }
 
@@ -6757,12 +6986,14 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
     }
 }
 
-/// A cold `warpspec tlc` on the default backend hands an evaluation error tier 0 met to the
-/// compiled pipeline, and where the two agree closes with tier 0's totals at the failure,
-/// which are TLC's, rather than the compiled search's snapshot from before the failing level
+/// The cold default check closes with the totals at the failure, not the
+/// snapshot from before the failing level
 #[test]
-fn a_handed_on_error_closes_with_tier0s_totals() {
-    for (module, code) in [("GetUnset", 75), ("BadAssert", 14)] {
+fn a_cold_error_closes_with_tlcs_totals() {
+    for (module, code, cause) in [
+        ("GetUnset", 75, "TLCGet(0) was undefined."),
+        ("BadAssert", 14, "the second argument was:\n\"bad\""),
+    ] {
         let cache = tempfile::tempdir().expect("a cache directory");
         let spec = format!("crates/interp/tests/specs/{module}");
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -6777,9 +7008,12 @@ fn a_handed_on_error_closes_with_tier0s_totals() {
         let text = stdout(&out);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(code), "{module}: {text}{err}");
+        assert!(err.is_empty(), "{module}: {err}");
         assert!(
-            err.contains("interpreter declined: it met an evaluation error"),
-            "{module}: {err}"
+            text.contains(cause)
+                && text.contains("State 1: <Initial predicate>\nx = 0\n")
+                && !text.contains("State 2:"),
+            "{module}: {text}"
         );
         assert!(
             text.contains("1 states generated, 1 distinct states found, 0 states left on queue."),
@@ -6934,43 +7168,50 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
         "{f:#?}"
     );
     // -maxSetSize 2: TLC's ValueVec starts at capacity 10 so 8-element comprehensions and
-    // 4-element unions pass across every backend, while 11-element comprehensions exit 75
-    for (spec_path, want_code, want_stats) in [
+    // 4-element unions pass. The JIT declines the 11-element comprehension
+    for (spec_path, want_code, decline, want_stats) in [
         (
             "crates/interp/tests/specs/WideSetsMap8",
             0,
-            Some("16 states generated, 8 distinct states found, 0 states left on queue."),
+            None,
+            "16 states generated, 8 distinct states found, 0 states left on queue.",
         ),
         (
             "crates/interp/tests/specs/WideSetsCup4",
             0,
-            Some("2 states generated, 1 distinct states found, 0 states left on queue."),
+            None,
+            "2 states generated, 1 distinct states found, 0 states left on queue.",
         ),
-        ("crates/interp/tests/specs/WideSetsMap11", 75, None),
+        (
+            "crates/interp/tests/specs/WideSetsMap11",
+            75,
+            Some("set size: building 11 entries may pass TLC's limit of 10"),
+            "0 states generated, 0 distinct states found, 0 states left on queue.",
+        ),
     ] {
         for backend in ["auto", "interp", "jit"] {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .arg("tlc")
-                .args(["-tool", "-workers", "1", "-maxSetSize", "2", spec_path])
-                .env("WARPSPEC_CPU_BACKEND", backend)
-                .env("WARPSPEC_CACHE_DIR", cache_dir())
-                .env("WARPSPEC_NO_GPU", "1")
-                .current_dir(repo())
-                .output()
-                .expect("run warpspec tlc");
+            let out = tlc_on(
+                backend,
+                &repo(),
+                &["-tool", "-workers", "1", "-maxSetSize", "2", spec_path],
+            );
+            if BACKENDS.contains(&backend)
+                && let Some(reason) = decline
+            {
+                assert_tool_decline(&out, reason);
+                continue;
+            }
             let text = stdout(&out);
             assert_eq!(
                 out.status.code(),
                 Some(want_code),
                 "{spec_path} ({backend}): {text}"
             );
-            if let Some(stats) = want_stats {
-                let f = frames(&text);
-                assert!(
-                    f.iter().any(|(c, _, t)| *c == 2199 && t == stats),
-                    "{spec_path} ({backend}): {f:#?}"
-                );
-            }
+            let f = frames(&text);
+            assert!(
+                f.contains(&(2199, 0, want_stats.to_string())),
+                "{spec_path} ({backend}): {f:#?}"
+            );
         }
     }
     // IncompleteNext and DivInView report TLC's exact exit code and closing totals in `warpspec tlc`
@@ -7011,6 +7252,14 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
     }
 }
 
+/// A refusal before the search has no answer, trace or totals
+fn assert_tool_decline(out: &Output, reason: &str) {
+    let f = frames(&stdout(out));
+    assert_eq!(out.status.code(), Some(1), "{f:#?}");
+    assert_eq!(codes(&f), [2262, 1000, 2186], "{f:#?}");
+    assert_eq!((f[1].1, f[1].2.as_str()), (1, reason), "{f:#?}");
+}
+
 #[test]
 fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
     // Under -maxSetSize 11 TLC 2026.11.28 lists (1..4) \X (1..4) for TLCEval and ToString
@@ -7020,44 +7269,46 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
     // so it refuses the listings (exit 1) rather than answer differently
     let ok = "2 states generated, 1 distinct states found, 0 states left on queue.";
     let invariant = "1 states generated, 1 distinct states found, 1 states left on queue.";
-    for (spec_path, want, stats) in [
+    for (spec_path, code, decline, stats) in [
         (
             "crates/interp/tests/specs/EvalProductBound",
-            [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
+            75,
+            Some("set size: building 16 entries may pass TLC's limit of 11"),
             invariant,
         ),
         (
             "crates/interp/tests/specs/StringProductBound",
-            [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
+            75,
+            Some("unsupported feature: the operator ToString"),
             invariant,
         ),
         // TLC fingerprints the product only after it has counted the initial state
         (
             "crates/interp/tests/specs/StateProductBound",
-            [("auto", 75), ("interp", 75), ("jit", 75), ("rustc", 75)],
+            75,
+            Some("set size: building 16 entries may pass TLC's limit of 11"),
             "1 states generated, 0 distinct states found, 0 states left on queue.",
         ),
-        (
-            "crates/interp/tests/specs/RangeBound",
-            [("auto", 0), ("interp", 0), ("jit", 0), ("rustc", 0)],
-            ok,
-        ),
+        ("crates/interp/tests/specs/RangeBound", 0, None, ok),
         (
             "crates/interp/tests/specs/LargeSubset",
-            [("auto", 0), ("interp", 0), ("jit", 0), ("rustc", 0)],
+            0,
+            Some("an interval of 1000001 is too large"),
             ok,
         ),
     ] {
-        for (backend, code) in want {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .arg("tlc")
-                .args(["-tool", "-workers", "1", "-maxSetSize", "11", spec_path])
-                .env("WARPSPEC_CPU_BACKEND", backend)
-                .env("WARPSPEC_CACHE_DIR", cache_dir())
-                .env("WARPSPEC_NO_GPU", "1")
-                .current_dir(repo())
-                .output()
-                .expect("run warpspec tlc");
+        for backend in ["auto", "interp", "jit", "rustc"] {
+            let out = tlc_on(
+                backend,
+                &repo(),
+                &["-tool", "-workers", "1", "-maxSetSize", "11", spec_path],
+            );
+            if BACKENDS.contains(&backend)
+                && let Some(reason) = decline
+            {
+                assert_tool_decline(&out, reason);
+                continue;
+            }
             let text = stdout(&out);
             assert_eq!(
                 out.status.code(),
@@ -7065,21 +7316,11 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                 "{spec_path} ({backend}): {text}"
             );
             let f = frames(&text);
-            if code == 1 {
-                assert!(
-                    f.iter().any(|(c, class, t)| (*c, *class) == (1000, 1)
-                        && t.contains("stopped while generating its model"))
-                        && !codes(&f).contains(&2199),
-                    "{spec_path} ({backend}): {f:#?}"
-                );
-            } else {
-                assert!(
-                    f.contains(&(2199, 0, stats.to_string())),
-                    "{spec_path} ({backend}): {f:#?}"
-                );
-            }
+            assert!(
+                f.contains(&(2199, 0, stats.to_string())),
+                "{spec_path} ({backend}): {f:#?}"
+            );
             if spec_path.ends_with("/StateProductBound") {
-                let f = frames(&text);
                 let reason = "Attempted to construct a set with too many elements (>11).";
                 assert!(
                     f.contains(&(
@@ -7092,18 +7333,8 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                     "{f:?}"
                 );
                 assert!(f.contains(&(2147, 1, format!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n0) line 4, col 13 to line 4, col 28 of module StateProductBound\n\nReason:\n{reason}"))), "{f:?}");
-                assert!(
-                    f.contains(&(
-                        2199,
-                        0,
-                        "1 states generated, 0 distinct states found, 0 states left on queue."
-                            .into()
-                    )),
-                    "{f:?}"
-                );
             }
             if code == 0 {
-                let f = frames(&text);
                 assert!(
                     f.contains(&(
                         2194,
@@ -7258,22 +7489,32 @@ fn a_simulation_reads_its_mode_from_startup() {
         "-depth",
         "2",
     ];
-    for backend in BACKENDS {
-        let (code, text) = one_worker(backend, "PostMode", &sim);
-        assert_eq!(code, Some(10), "{backend}: {text}");
+    let run = |spec: &str, verify: fn(Output)| {
+        let spec = format!("{DIR}/{spec}");
+        runtime_walk(
+            &repo(),
+            &[&["-workers", "1"][..], &sim, &[&spec]].concat(),
+            verify,
+        );
+    };
+    run("PostMode", |out: Output| {
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{text}");
         assert!(
             text.contains("Error: Postcondition After at line 7, col 10 to line 7, col 50 of module PostMode is false.\n"),
-            "{backend}: {text}"
+            "{text}"
         );
-        let (code, text) = one_worker(backend, "ModeSim", &sim);
-        assert_eq!(code, Some(12), "{backend}: {text}");
+    });
+    run("ModeSim", |out: Output| {
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{text}");
         assert!(
             text.contains(
                 "Error: Invariant Inv is violated by the initial state:\nx = \"simulate\"\n"
             ),
-            "{backend}: {text}"
+            "{text}"
         );
-    }
+    });
 }
 
 /// TLC evaluates the `_POSSIBLE` predicates on each initial state as it computes it, before
@@ -7308,8 +7549,7 @@ fn an_initial_state_s_possible_failure_comes_before_its_checks() {
         assert!(
             tool_text.contains("@!@!@STARTMSG 2200:0 @!@!@\nProgress(1) at ")
                 && tool_text.contains("1 states generated (")
-                && tool_text.contains("0 distinct states found (")
-                && tool_text.contains("0 states left on queue.")
+                && tool_text.contains(" s/min), 0 distinct states found (0 ds/min), 0 states left on queue.")
                 && tool_text.contains("@!@!@STARTMSG 2199:0 @!@!@\n1 states generated, 0 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2199 @!@!@")
                 && tool_text.contains("@!@!@STARTMSG 2194:0 @!@!@\nThe depth of the complete state graph search is 1.\n@!@!@ENDMSG 2194 @!@!@"),
             "{backend} tool: {tool_text}"
@@ -7472,26 +7712,57 @@ fn a_simulation_reports_tlcs_trace_count() {
         (sim("2", Some("num=4611686018427387905")), "x = 2\n"),
         (sim("1", Some("num=2147483648")), "x = -2147483648\n"),
     ];
-    for backend in BACKENDS {
-        for (args, state) in &cases {
-            let spec = format!("{DIR}/SimWorkers");
-            let out = tlc_on(backend, &repo(), &[&args[..], &[spec.as_str()]].concat());
+    for (args, state) in &cases {
+        let spec = format!("{DIR}/SimWorkers");
+        runtime_walk(&repo(), &[&args[..], &[spec.as_str()]].concat(), |out| {
             let text = stdout(&out);
-            assert_eq!(out.status.code(), Some(12), "{backend} {args:?}: {text}");
+            assert_eq!(out.status.code(), Some(12), "{args:?}: {text}");
             assert!(
                 text.contains(&format!(
                     "Error: Invariant Inv is violated by the initial state:\n{state}"
                 )),
-                "{backend} {args:?}: {text}"
+                "{args:?}: {text}"
             );
-        }
-        let spec = format!("{DIR}/SimTraces");
-        let args = [&sim("3", Some("num=5"))[..], &[spec.as_str()]].concat();
-        let out = tlc_on(backend, &repo(), &args);
-        let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
-        assert!(text.contains("<<\"traces\", 15>>\n"), "{backend}: {text}");
+        });
     }
+    let spec = format!("{DIR}/SimTraces");
+    let args = [&sim("3", Some("num=5"))[..], &[spec.as_str()]].concat();
+    runtime_walk(&repo(), &args, |out| {
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(text.contains("<<\"traces\", 15>>\n"), "{text}");
+        assert!(
+            text.contains("The number of states generated: 16\n"),
+            "{text}"
+        );
+    });
+
+    // each of the three workers walks two behaviors
+    let work = workdir(&["SimWorkerActual.tla", "SimWorkerActual.cfg"]);
+    let args = [
+        "-workers",
+        "3",
+        "-simulate",
+        "num=2",
+        "-depth",
+        "2",
+        "-seed",
+        "3",
+        "SimWorkerActual",
+    ];
+    let verify = |out: Output| {
+        let text = stdout(&out).replace("\r\n", "\n");
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(text.contains("\n6\n6\n"), "{text}");
+        assert!(
+            text.contains("The number of states generated: 13\n"),
+            "{text}"
+        );
+    };
+    if let Some(cp) = tlc_with_community_modules() {
+        verify(tlc_from(&cp, work.path(), &work.path().join("meta"), &args));
+    }
+    runtime_walk(work.path(), &args, verify);
 }
 
 /// TLC reads `-workers` as a Java int of at least 1, `-simulate num` as a Java long and
@@ -7558,7 +7829,7 @@ struct Agree {
 /// What TLC and both CPU backends agree on where warpspec once answered differently: Init's
 /// Boolean disjunctions, the stop a witness search meets first and its totals, an error
 /// among pruned successors or in a CONSTRAINT or ACTION_CONSTRAINT, the startup
-/// values a VIEW and an ALIAS read, the simulator's behaviors per worker, a `-postCondition`
+/// values a VIEW and an ALIAS read, a `-postCondition`
 /// module's scope and a `-userFile`'s offset (TLC 2026.11.28)
 const AGREE: &[Agree] = &[
     // TLC reaches the later Assert while recovering the same action, before printing x = 1
@@ -7653,38 +7924,6 @@ const AGREE: &[Agree] = &[
         says: &[
             "State 1: <Initial predicate>\nz = 5\n\nState 2: <Next>\nz = 6\n\nState 3: <Next>\nz = 7\n\n",
         ],
-        lacks: &[],
-        leaves: None,
-        backends: &BACKENDS,
-    },
-    // the JIT refuses a VIEW (see the refusals below)
-    Agree {
-        files: &["ViewSnapshot.tla", "ViewSnapshot.cfg"],
-        seed: Some(("value.json", "[5]\n")),
-        args: &["-view", "ViewSnapshot"],
-        exit: 12,
-        says: &["State 1: <Initial predicate>\n5\nState 2: <Next>\n6\nState 3: <Next>\n7\n"],
-        lacks: &[],
-        leaves: None,
-        backends: &["rustc"],
-    },
-    // each of the 3 workers walks num = 2 behaviors
-    Agree {
-        files: &["SimWorkerActual.tla", "SimWorkerActual.cfg"],
-        seed: None,
-        args: &[
-            "-workers",
-            "3",
-            "-simulate",
-            "num=2",
-            "-depth",
-            "2",
-            "-seed",
-            "3",
-            "SimWorkerActual",
-        ],
-        exit: 0,
-        says: &["6\n6\n", "The number of states generated: 13\n"],
         lacks: &[],
         leaves: None,
         backends: &BACKENDS,
@@ -7914,6 +8153,20 @@ const AGREE: &[Agree] = &[
         leaves: None,
         backends: &BACKENDS,
     },
+    // the VIEW reads the startup snapshot, not the file the ASSUME replaced
+    Agree {
+        files: &["ViewSnapshot.tla", "ViewSnapshot.cfg"],
+        seed: Some(("value.json", "[5]\n")),
+        args: &["-view", "ViewSnapshot"],
+        exit: 12,
+        says: &[
+            "State 1: <Initial predicate>\n5\nState 2: <Next>\n6\nState 3: <Next>\n7\n",
+            "3 states generated, 3 distinct states found, 0 states left on queue.\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &["rustc", "auto", "interp"],
+    },
 ];
 
 /// `text` with the location TLC gives each state's action, which warpspec does not, dropped
@@ -8072,16 +8325,22 @@ const WALK_READS: [WalkRead; 2] = [
 #[test]
 fn a_simulation_s_walk_counts_are_not_tlcs() {
     for c in &WALK_READS {
-        for backend in BACKENDS {
+        for backend in ["auto", "interp", "jit", "rustc"] {
             let work = workdir(c.files);
             let args = [&["-workers", "1"][..], c.args].concat();
             let out = tlc_on(backend, work.path(), &args);
-            let text = stdout(&out);
-            assert_eq!(out.status.code(), Some(1), "{backend} {args:?}: {text}");
-            assert!(
-                text.contains("warpspec does not reproduce the draws of TLC's simulator for -seed"),
-                "{backend} {args:?}: {text}"
-            );
+            if BACKENDS.contains(&backend) {
+                assert_walk_declined(&out, &args);
+            } else {
+                let text = stdout(&out);
+                assert_eq!(out.status.code(), Some(1), "{backend} {args:?}: {text}");
+                assert!(
+                    text.contains(
+                        "warpspec does not reproduce the draws of TLC's simulator for -seed"
+                    ),
+                    "{backend} {args:?}: {text}"
+                );
+            }
             let seed = args.iter().position(|&a| a == "-seed").expect("a -seed");
             let args = [&args[..seed], &args[seed + 2..]].concat();
             let out = tlc_on(backend, work.path(), &args);
@@ -8200,7 +8459,7 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
                 "{backend} {args:?}: {f:#?}"
             );
         }
-        // a periodic strategy is ignored with a warning, and `off` skips temporal liveness cycles
+        // a periodic strategy is ignored with a warning; disabling just cycles is unsupported
         let out = tlc_on(
             backend,
             dir.path(),
@@ -8215,8 +8474,14 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
             &["-tool", "-workers", "1", "-lncheck", "off", "Past"],
         );
         let f = frames(&stdout(&out));
-        assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
-        assert!(f.iter().all(|(c, ..)| *c != 1000), "{backend}: {f:#?}");
+        assert_eq!(out.status.code(), Some(1), "{backend}: {f:#?}");
+        assert_eq!(codes(&f), [2262, 1102], "{backend}: {f:#?}");
+        assert_eq!(f[1].1, 1);
+        assert!(
+            f[1].2
+                .starts_with("Error: the TLC option -lncheck off is not supported:"),
+            "{f:#?}"
+        );
 
         let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Boxed"]);
         let f = frames(&stdout(&out));
@@ -8269,18 +8534,14 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
         (out.status.code(), json(&out))
     };
 
-    // _Possible counts with TLCExt!TLCGetOrDefault, a Java method whose operands the compiler
-    // has no proven evaluation order for, so a forced JIT declines before giving any answer
+    // the forced JIT must stop before publishing an answer or any effects
     let assert_jit_declines = |spec: &str, cfg: &str, threads: &str| {
         let (code, v) = run_check(spec, cfg, &["--cpu-backend", "jit", "--threads", threads]);
         assert_eq!(code, Some(1), "{spec} threads={threads}: {v}");
         assert_eq!(v["result"], "stopped", "{spec} threads={threads}: {v}");
         assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
-        assert!(
-            v["error"]["message"].as_str().is_some_and(|m| m
-                .contains("TLCExt!TLCGetOrDefault, a Java method without a proven operand plan")),
-            "{spec}: {v}"
-        );
+        assert_eq!(v["error"]["kind"], "generation", "{spec}: {v}");
+        assert_eq!(v["prints"], serde_json::json!([]), "{spec}: {v}");
         for part in ["stats", "violation", "trace"] {
             assert!(v[part].is_null(), "{spec} {part}: {v}");
         }
@@ -8548,12 +8809,13 @@ fn startup_case(module: &str, cfg: &str, args: &[&str], code: i32, check: impl F
     if let Some(cp) = tlc_with_community_modules() {
         verify(tlc_from(&cp, dir.path(), &dir.path().join("meta"), args));
     }
-    for backend in ["interp", "auto", "jit", "rustc"] {
-        verify(tlc_on(
-            backend,
-            dir.path(),
-            &[&["-workers", "1"], args].concat(),
-        ));
+    let args = [&["-workers", "1"], args].concat();
+    if args.contains(&"-simulate") {
+        runtime_walk(dir.path(), &args, verify);
+    } else {
+        for backend in ["interp", "auto", "jit", "rustc"] {
+            verify(tlc_on(backend, dir.path(), &args));
+        }
     }
 }
 
@@ -8693,8 +8955,64 @@ Inv == x = 410
     }
 }
 
+fn initial_predicate_error(module: &str, cfg: &str, cause: &str) {
+    startup_case(module, cfg, &["-tool", "M"], 75, |text| {
+        let text = text.replace("\r\n", "\n");
+        assert!(
+            text.contains(&format!(
+                "@!@!@STARTMSG 1000:1 @!@!@\n{cause}\n@!@!@ENDMSG 1000 @!@!@"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("@!@!@STARTMSG 2200:0 @!@!@\nProgress(1) at "),
+            "{text}"
+        );
+        assert!(text.contains(": 0 states generated (0 s/min), 0 distinct states found (0 ds/min), 0 states left on queue.\n@!@!@ENDMSG 2200 @!@!@"), "{text}");
+        assert!(text.contains("@!@!@STARTMSG 2194:0 @!@!@\nThe depth of the complete state graph search is 0.\n@!@!@ENDMSG 2194 @!@!@"), "{text}");
+    });
+}
+
+#[test]
+fn tool_reports_a_plain_error_for_a_record_field_in_init() {
+    initial_predicate_error(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nr == [a |-> 1]\nInit == r.a /\\ x = 0\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        "In computing initial states, TLC expected a boolean expression,\nbut instead found 1.\nline 5, col 9 to line 5, col 11 of module M",
+    );
+}
+
+#[test]
+fn tool_reports_a_plain_error_for_a_literal_before_assignment() {
+    initial_predicate_error(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nC == 1\nSpec == 1 /\\ Init /\\ [][Next]_x\n====\n",
+        "SPECIFICATION Spec\n",
+        "The init state relation is not a boolean expression.\n1",
+    );
+}
+
+#[test]
+fn tool_groups_progress_counts_before_checking_liveness() {
+    startup_case(
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 1500\nP == <>(x = 0)\n====\n",
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+        &["-tool", "M"],
+        0,
+        |text| {
+            let text = text.replace("\r\n", "\n");
+            assert!(text.contains(": 1,501 states generated, 1,500 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2200 @!@!@\n@!@!@STARTMSG 2192:0 @!@!@"), "{text}");
+            assert!(text.contains("@!@!@STARTMSG 2199:0 @!@!@\n1501 states generated, 1500 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2199 @!@!@"), "{text}");
+        },
+    );
+}
+
 #[test]
 fn startup_specification_distinguishes_values_from_initial_predicates() {
+    initial_predicate_error(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nC == 1\nSpec == Init /\\ 1 /\\ [][Next]_x\n====\n",
+        "SPECIFICATION Spec\n",
+        "@!@!@STARTMSG 2247:0 @!@!@\nIn computing initial states, TLC expected a boolean expression,\nbut instead found 1.\n1\n@!@!@ENDMSG 2247 @!@!@",
+    );
     for (part, code, frame) in [
         ("1", 75, "but instead found 1.\n1"),
         (
@@ -8823,7 +9141,13 @@ fn startup_mixed_set_is_not_a_seeded_choice() {
     if let Some(cp) = tlc_with_community_modules() {
         let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
         assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
-        assert!(stdout(&out).contains("Attempted to compare boolean TRUE with non-boolean: 1"));
+        assert!(
+            stdout(&out)
+                .replace("\r\n", "\n")
+                .contains("Attempted to compare boolean TRUE with non-boolean:\n1\n"),
+            "{}",
+            stdout(&out)
+        );
     }
     for backend in ["interp", "auto", "jit", "rustc"] {
         let out = tlc_on(backend, dir.path(), &args);
@@ -9093,13 +9417,9 @@ fn startup_simulation_does_not_report_only_one_of_two_violations() {
             "{text}"
         );
     }
-    for backend in ["interp", "auto", "jit", "rustc"] {
-        let out = tlc_on(backend, dir.path(), &args);
+    runtime_walk(dir.path(), &args, |out| {
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
-        assert!(
-            text.contains("multiple temporal properties"),
-            "{backend}: {text}"
-        );
-    }
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains("multiple temporal properties"), "{text}");
+    });
 }

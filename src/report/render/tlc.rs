@@ -464,7 +464,16 @@ impl Stream {
     }
 
     fn checking_liveness(self, stats: &Stats) {
-        self.progress(stats);
+        // TLC gives just the counts here, not the closing rates
+        self.progress(
+            stats.depth,
+            format_args!(
+                "{} states generated, {} distinct states found, {} states left on queue.",
+                grouped(stats.generated),
+                grouped(stats.distinct),
+                grouped(stats.queue)
+            ),
+        );
         self.emit(2192,0,format_args!("Checking temporal properties for the complete state space with {} total distinct states at ({})",stats.distinct,now()));
     }
     /// Init and each action with where the spec writes it and how many new states it found
@@ -530,30 +539,47 @@ impl Stream {
     }
     pub(crate) fn init(self, init: InitCount) {
         let n = init.distinct;
+        let plural = if init.generated == 1 { "" } else { "s" };
         if n == init.generated {
-            let plural = if n == 1 { "" } else { "s" };
             self.emit(2190,0,format_args!("Finished computing initial states: {n} distinct state{plural} generated at {}.",now()));
         } else {
-            self.emit(2191,0,format_args!("Finished computing initial states: {} states generated, with {n} of them distinct at {}.",init.generated,now()));
+            self.emit(2191,0,format_args!("Finished computing initial states: {} state{plural} generated, with {n} of them distinct at {}.",init.generated,now()));
         }
     }
 
-    fn progress(self, s: &Stats) {
+    fn closing_progress(self, stats: &Stats, elapsed: Duration) {
+        // TLC resets the rate counters at close and measures from the start of the run
+        let rate = |count| Rate {
+            count,
+            a_second: if elapsed.is_zero() {
+                0.0
+            } else {
+                count as f64 / elapsed.as_secs_f64()
+            },
+        };
+        self.searching(
+            stats.depth,
+            stats.queue,
+            [rate(stats.generated), rate(stats.distinct)],
+        );
+    }
+
+    fn progress(self, depth: u64, counts: impl Display) {
+        // the first worker level is one even when the final graph depth is zero
+        let depth = depth.max(1);
         self.emit(
             2200,
             0,
-            format_args!("Progress({}) at {}: {}", s.depth, now(), totals(s)),
+            format_args!("Progress({depth}) at {}: {counts}", now()),
         );
     }
 
     /// A search's counts among TLC's messages, with its rates a minute
     pub(crate) fn searching(self, depth: u64, queue: u64, [generated, distinct]: [Rate; 2]) {
-        self.emit(
-            2200,
-            0,
+        self.progress(
+            depth,
             format_args!(
-                "Progress({depth}) at {}: {} states generated ({} s/min), {} distinct states found ({} ds/min), {} states left on queue.",
-                now(),
+                "{} states generated ({} s/min), {} distinct states found ({} ds/min), {} states left on queue.",
                 grouped(generated.count),
                 generated.a_minute(),
                 grouped(distinct.count),
@@ -727,7 +753,7 @@ impl Tlc<'_> {
             }
             Item::Summary(stats) => {
                 if s.0 {
-                    s.progress(stats);
+                    s.closing_progress(stats, self.0.started.elapsed());
                 }
                 s.emit(2199, 0, totals(stats));
                 s.emit(2194, 0, deepest(stats));

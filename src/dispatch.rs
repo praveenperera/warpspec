@@ -8,6 +8,7 @@ use crate::{
         rustc,
         storage::{self, Memory, Storage, Table as Keys},
     },
+    tlc::tool::UserOutput,
 };
 use std::{
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
@@ -337,13 +338,17 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         };
     }
     // nothing shares the printer before its search starts
-    if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
+    let user_output = if let Some(tlc) = output.tlc.as_mut().and_then(std::sync::Arc::get_mut) {
         match tlc.open_user_files() {
-            Ok(crate::tlc::tool::UserOutput::Console) => {}
-            // live progress writes startup's prints to it during the search
-            Ok(crate::tlc::tool::UserOutput::File) => output.report_size_limit(),
+            Ok(user) => user,
             Err(code) => return code,
         }
+    } else {
+        UserOutput::Console
+    };
+    // live progress writes startup's prints to it during the search
+    if matches!(user_output, UserOutput::File(_)) {
+        output.report_size_limit();
     }
     let dumps = std::mem::take(&mut r.dumps);
     r.options.coverage = dumps.coverage;
@@ -384,7 +389,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         },
         Mode::Bfs | Mode::Continue | Mode::Dfid(_) => None,
     };
-    let effects = match CheckEffects::new() {
+    let effects = match CheckEffects::with_user_output(user_output) {
         Ok(owner) => owner,
         Err(e) => return output.stop(Stop::Fault(format!("the check's effects: {e}"))),
     };
