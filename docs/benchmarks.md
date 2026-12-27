@@ -283,6 +283,15 @@ A time fails only outside the spread of the runs: neither median may lie in the 
 
 `cargo xtask bench jit-coverage --baseline v0.4.0/warpspec` runs the regression manifest with both binaries, compares verdicts, exit codes, violations and counts across answered runs (`DIFF`), flags models where the candidate lost a baseline answer (`ANSWER_LOST`) or timed out/faulted after a baseline stop (`FAULTED`), highlights models the baseline stopped on that the candidate now answers (`NEWLY_ANSWERED`, which `--fail-on-newly-answered` turns into a gate failure), and lists models that left the JIT (`LOST`).
 
+Use `--corpus` instead of `--manifest` to check every model in the manifests under `corpus/examples/specifications`. The command pairs each module with the exact configurations listed for it. For example, `--filter MCNanoSmall` selects `MCNano.tla` with `MCNanoSmall.cfg`. Corpus checks ignore all `[[jit_exception]]` entries. With `--gate`, any model that leaves the JIT fails the check.
+
+```sh
+cargo xtask bench jit-coverage --baseline v0.4.0/warpspec \
+  --corpus --jobs 1 --gate --max-slowdown 1.5 --min-baseline-s 0.5
+```
+
+Each check uses one CPU thread. Use `--jobs 1` to run one model at a time. For matching JIT answers, the table shows search times (`timings.run_s`, excluding compilation) in seconds, largest slowdown first. This example fails if the baseline took at least 0.5 seconds (the default minimum) and the candidate took **more than** 1.5 times as long. Without `--max-slowdown`, the table lists all increases above the minimum baseline time, but timing cannot fail the check. Without `--gate`, the command only reports regressions.
+
 The `CLI benchmark` workflow runs the small case set on pull requests that touch the CPU search or its code generation, with a 1.5x time limit because shared runners are noisy. It fails the pull request when the gate does.
 
 ### Engine microbenchmarks
