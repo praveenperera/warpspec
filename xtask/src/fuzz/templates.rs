@@ -1690,6 +1690,24 @@ Next == ({force}) /\ UNCHANGED x"
 }
 
 fn continued_deadlock(rng: &mut Rng) -> TextSpec {
+    if rng.clone().below(8) == 2 {
+        // the only route to the deadlock starts at a state the invariant excludes
+        rng.next_u64();
+        let step = rng.range(2, 32);
+        let inv = rng.pick(&["x # 2", "x < 2"]);
+        return small_case(
+            "",
+            format!(
+                r"Init == x = 0
+Next == \/ x < 2 /\ x' = x + 1
+        \/ x = 2 /\ x' = x + {step}
+Inv == {inv}"
+            ),
+            "INVARIANT Inv\n",
+            true,
+            "expand_violation",
+        );
+    }
     let end = rng.range(2, 12);
     let bad = rng.range(1, end);
     small_case(
@@ -3341,6 +3359,23 @@ Next == UNCHANGED x"
             rng.next_u64();
             return kept_lazy(rng);
         }
+        6 | 7 => {
+            // walking the updated domain must still enumerate both copies of each key
+            rng.next_u64();
+            let n = rng.range(1, 3);
+            let key = rng.pick(&["{}", "{1}"]);
+            return small_case(
+                "",
+                format!(
+                    r"P == SUBSET (1..{n})
+Init == x = {{}}
+Next == x' \in DOMAIN [[t \in P \cup P |-> 1] EXCEPT ![{key}] = 2]"
+                ),
+                "",
+                true,
+                "lazy_union_except",
+            );
+        }
         _ => {}
     }
     let mut features = BTreeSet::from(["lazy_function"]);
@@ -4726,6 +4761,33 @@ fn empty_factor(rng: &mut Rng) -> TextSpec {
 
 /// The first bound advances before the second, so swapping them changes which event wins
 fn set_quantifier_spec(rng: &mut Rng) -> TextSpec {
+    if rng.clone().below(16) == 2 {
+        // the primed set must retain the order of the lazy products until the witness search
+        rng.next_u64();
+        let n = rng.range(1, 9);
+        let good = r"((0..0) \X (0..0))";
+        let bad = format!(r"(({n}..{n}) \X ({n}..{n}))");
+        let (left, right) = if rng.chance(1, 2) {
+            (good, bad.as_str())
+        } else {
+            (bad.as_str(), good)
+        };
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    r"VARIABLES s, x
+Init == s = {{}} /\ x = <<0,0>>
+Next == UNCHANGED <<s,x>>
+Inv == ENABLED (s' = ({left} \cup {right}) /\ x' \in s'
+                /\ IF x' = <<0,0>> THEN TRUE ELSE <<TRUE>>[5])
+"
+                ),
+            ),
+            cfg: cfg(&[], &["Inv".into()], "", true),
+            features: BTreeSet::from(["enabled_primed_union"]),
+        };
+    }
     if rng.clone().chance(1, 16) {
         return small_case(
             "",
@@ -5844,7 +5906,10 @@ mod tests {
                     "filter_short_circuit",
                 ][..],
             ),
-            (Template::ContinuedDeadlock, &["continued_deadlock"][..]),
+            (
+                Template::ContinuedDeadlock,
+                &["continued_deadlock", "expand_violation"][..],
+            ),
             (
                 Template::CommunityIo,
                 &[
@@ -5925,6 +5990,7 @@ mod tests {
                     "lazy_mixed_domain",
                     "domain_in_target",
                     "let_function_domain",
+                    "lazy_union_except",
                     "applied_init",
                     "lambda_sort",
                     "asymmetric_literal",
@@ -6147,6 +6213,7 @@ mod tests {
                     "fault_first",
                     "lazy_before_store",
                     "tuple_binder",
+                    "enabled_primed_union",
                     "repeat_domain",
                     "narrowed_domain",
                     "record_lockstep",

@@ -84,15 +84,12 @@ impl<'a> Bindings<'a> {
                 }
                 let at = inst.subs.iter().position(|(s, _)| s == n);
                 let itself = at.is_none_or(|i| matches!(&inst.subs[i].1, Ast::Ident(y) if y == n));
-                let own = if itself && self.undefined.values().any(|u| u == n) {
-                    // the expansion keeps `F <- F` as the group's own occurrence of F, which
-                    // would read the constant left undefined there and not the caller's F
-                    caller_operator(n, m.constant_arity.get(n).copied().unwrap_or(0))
-                } else if at.is_none() && self.cfg_names.contains(n) {
-                    Ast::Ident(Name::new(n.as_str()))
-                } else {
+                if !itself || !(self.affects(n) || self.undefined.values().any(|u| u == n)) {
                     continue;
-                };
+                }
+                // expansion leaves calls through a bare `F <- F` in the declaring module,
+                // but the caller owns the configured operator, even across nested instances
+                let own = caller_operator(n, lower::constant_arity(group, n));
                 match at {
                     Some(i) => inst.subs[i].1 = own,
                     None => inst.subs.push((n.clone(), own)),

@@ -764,7 +764,7 @@ impl BaselineArgs {
 /// `explicit`, else the release binary this checkout builds
 fn candidate_bin(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
     let bin = match explicit {
-        Some(bin) => util::absolute(&bin)?,
+        Some(bin) => bin,
         None => host::env_nonempty("CARGO_TARGET_DIR")
             .map_or_else(|| root.join("target"), PathBuf::from)
             .join("release/warpspec"),
@@ -774,7 +774,7 @@ fn candidate_bin(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
         "there is no warpspec binary at {}; build one with cargo build --release --bin warpspec",
         bin.display()
     );
-    Ok(bin)
+    util::absolute(&bin)
 }
 
 /// The two sides of a comparison
@@ -2121,10 +2121,13 @@ pub struct JitCoverageArgs {
     /// The models to run [default: specs/regress/manifest.json]
     #[arg(long)]
     pub manifest: Option<PathBuf>,
+    /// Run all models under corpus/examples without JIT exceptions
+    #[arg(long, conflicts_with = "manifest")]
+    pub corpus: bool,
     /// Run only the models whose cfg path contains this text
     #[arg(long)]
     pub filter: Option<String>,
-    /// Where the allowed exceptions are [default: specs/bench/cases.toml]
+    /// Where the allowed exceptions are (ignored for --corpus) [default: specs/bench/cases.toml]
     #[arg(long)]
     pub cases_file: Option<PathBuf>,
     /// Models checked at once, each with one thread
@@ -2133,13 +2136,128 @@ pub struct JitCoverageArgs {
     /// One check's limit in seconds
     #[arg(long, default_value = "60")]
     pub timeout: NonZeroU64,
-    /// Exit with a failure when a model left the JIT or disagreed on its answer. Without it
-    /// the models are only listed
+    /// Maximum candidate/baseline ratio for one-thread JIT run time
+    #[arg(long, value_parser = ratio)]
+    pub max_slowdown: Option<f64>,
+    /// Ignore timing changes below this baseline run time in seconds
+    #[arg(long, default_value = "0.5", value_parser = baseline_duration)]
+    pub min_baseline_s: Duration,
+    /// Fail on unexcused JIT losses, changed or lost answers, faults, unknown results,
+    /// timeouts or a slowdown above --max-slowdown. With --corpus, a baseline timeout
+    /// is not a failure if the candidate answers or also times out
     #[arg(long)]
     pub gate: bool,
     /// Also fail the gate when a previously stopped model is newly answered (requires TLC check)
     #[arg(long)]
     pub fail_on_newly_answered: bool,
+}
+
+fn baseline_duration(text: &str) -> Result<Duration, String> {
+    text.parse()
+        .ok()
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .ok_or_else(|| format!("{text:?} is not a nonnegative duration in seconds"))
+}
+
+struct CoverageInputs {
+    models: Vec<util::ManifestModel>,
+    exceptions: BTreeMap<String, String>,
+}
+
+fn corpus_models(root: &Path) -> Result<Vec<util::ManifestModel>> {
+    let examples = root.join("corpus/examples");
+    let mut models = BTreeMap::new();
+    let mut dirs = vec![examples.join("specifications")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).wrap_err_with(|| format!("reading {}", dir.display()))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+                continue;
+            }
+            if entry.file_name() != "manifest.json" {
+                continue;
+            }
+            for model in util::load_manifest(&examples, &entry.path())? {
+                if let Some(previous) = models.insert(model.cfg_path.clone(), model) {
+                    bail!("duplicate corpus model {}", previous.cfg_path);
+                }
+            }
+        }
+    }
+    Ok(models.into_values().collect())
+}
+
+impl CoverageInputs {
+    fn load(root: &Path, args: &JitCoverageArgs) -> Result<Self> {
+        let mut inputs = if args.corpus {
+            Self {
+                models: corpus_models(root)?,
+                exceptions: BTreeMap::new(),
+            }
+        } else {
+            let manifest = args
+                .manifest
+                .clone()
+                .unwrap_or_else(|| util::regress_manifest(root));
+            let cases = args.cases_file.clone().unwrap_or_else(|| root.join(CASES));
+            Self {
+                models: util::load_manifest(root, &manifest)?,
+                exceptions: CaseSet::load(root, &cases)?.jit_exceptions,
+            }
+        };
+        if let Some(text) = &args.filter {
+            inputs.models.retain(|m| m.cfg_path.contains(text));
+        }
+        ensure!(!inputs.models.is_empty(), "no models to check");
+        for model in &inputs.models {
+            for path in [&model.spec, &model.cfg] {
+                ensure!(path.is_file(), "missing model input {}", path.display());
+            }
+        }
+        Ok(inputs)
+    }
+}
+
+/// One-thread search times for identical answers from two JIT runs
+struct JitTiming<'a> {
+    cfg: &'a str,
+    baseline: Duration,
+    candidate: Duration,
+}
+
+impl JitTiming<'_> {
+    fn slowdown(&self) -> f64 {
+        if self.baseline == self.candidate {
+            return 1.0;
+        }
+        self.candidate.div_duration_f64(self.baseline)
+    }
+}
+
+fn timing_failures(
+    mut timings: Vec<JitTiming<'_>>,
+    minimum: Duration,
+    maximum: Option<f64>,
+) -> usize {
+    let threshold = maximum.unwrap_or(1.0);
+    timings.retain(|t| t.baseline >= minimum && t.slowdown() > threshold);
+    timings.sort_by(|a, b| b.slowdown().total_cmp(&a.slowdown()));
+    println!(
+        "One-thread JIT run time (baseline >= {} s, slowdown > {threshold}x):",
+        minimum.as_secs_f64()
+    );
+    println!("baseline_s candidate_s slowdown  model");
+    for t in &timings {
+        println!(
+            "{:10.6} {:11.6} {:7.2}x  {}",
+            t.baseline.as_secs_f64(),
+            t.candidate.as_secs_f64(),
+            t.slowdown(),
+            t.cfg
+        );
+    }
+    if maximum.is_some() { timings.len() } else { 0 }
 }
 
 /// What became of one model's engine and answer
@@ -2176,8 +2294,27 @@ pub enum Coverage {
     Lost(EngineOutcome),
     /// It left the JIT for a written reason (and any answer still agreed)
     Excused(String),
-    /// The baseline timed out or crashed, so nothing shows whether the JIT was lost
+    /// Neither check finished before its time limit
+    MutualTimeout,
+    /// Only the candidate finished with an answer, so neither parity nor a JIT gain is known
+    AnsweredAfterTimeout,
+    /// The baseline faulted, or it timed out and the candidate stopped or faulted
     Unknown(EngineOutcome),
+}
+
+impl Coverage {
+    fn is_failure(&self, args: &JitCoverageArgs) -> bool {
+        match self {
+            Self::Kept | Self::Gained | Self::Never | Self::Excused(_) => false,
+            Self::MutualTimeout | Self::AnsweredAfterTimeout => !args.corpus,
+            Self::NewlyAnswered { .. } => args.fail_on_newly_answered,
+            Self::AnswerMismatch { .. }
+            | Self::AnswerLost { .. }
+            | Self::Faulted { .. }
+            | Self::Lost(_)
+            | Self::Unknown(_) => true,
+        }
+    }
 }
 
 /// Compares which engine answered and whether both answers agree
@@ -2226,14 +2363,15 @@ pub fn coverage(round: &Pair<Observed>, exception: Option<&str>) -> Coverage {
                 now: cand.engine(),
             },
         },
+        (Observed::OtherEngine { .. } | Observed::Settled(_), Observed::Jit(_)) => Coverage::Gained,
+        (Observed::TimedOut, Observed::TimedOut) => Coverage::MutualTimeout,
         (
-            Observed::OtherEngine { .. }
-            | Observed::Settled(_)
-            | Observed::TimedOut
-            | Observed::Faulted(_),
-            Observed::Jit(_),
-        ) => Coverage::Gained,
-        (Observed::TimedOut, _) => Coverage::Unknown(EngineOutcome::TimedOut),
+            Observed::TimedOut,
+            Observed::Jit(_) | Observed::OtherEngine { .. } | Observed::Settled(_),
+        ) => Coverage::AnsweredAfterTimeout,
+        (Observed::TimedOut, Observed::Stopped(_) | Observed::Faulted(_)) => {
+            Coverage::Unknown(EngineOutcome::TimedOut)
+        }
         (Observed::Faulted(why), _) => Coverage::Unknown(EngineOutcome::Faulted(why.clone())),
         (
             Observed::OtherEngine { .. } | Observed::Settled(_),
@@ -2259,23 +2397,18 @@ pub fn coverage(round: &Pair<Observed>, exception: Option<&str>) -> Coverage {
 /// answered models
 pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
     let root = root.path();
-    let baseline = args.baseline.pin()?;
-    let candidate = candidate_bin(root, args.candidate)?;
-    let cases = args.cases_file.unwrap_or_else(|| root.join(CASES));
-    let exceptions = CaseSet::load(root, &cases)?.jit_exceptions;
-    let manifest = args
-        .manifest
-        .unwrap_or_else(|| util::regress_manifest(root));
-    let mut models = util::load_manifest(root, &manifest)?;
-    if let Some(text) = &args.filter {
-        models.retain(|m| m.cfg_path.contains(text));
-    }
-
-    ensure!(!models.is_empty(), "no models to check");
+    let CoverageInputs { models, exceptions } = CoverageInputs::load(root, &args)?;
+    let baseline = args.baseline.clone().pin()?;
+    let candidate = candidate_bin(root, args.candidate.clone())?;
     let next = AtomicUsize::new(0);
     let found = Mutex::new(Vec::with_capacity(models.len()));
     let limit = Duration::from_secs(args.timeout.get());
     let check = |model: &util::ManifestModel, bin: &Path| {
+        // model effects such as SVG frames must not reach the checkout or the other run
+        let work = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(e) => return Observed::Faulted(format!("cannot create check directory: {e}")),
+        };
         let check = Check {
             bin,
             spec: &model.spec,
@@ -2284,7 +2417,8 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
             limit,
         };
         let mut cmd = check.command();
-        cmd.arg("--no-cache")
+        cmd.current_dir(work.path())
+            .arg("--no-cache")
             .arg("--lib")
             .arg(root.join("crates/modules"));
         check.observe(&mut cmd)
@@ -2297,16 +2431,10 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
                         baseline: check(model, &baseline.bin),
                         candidate: check(model, &candidate),
                     };
-                    let exception = exceptions.get(&model.cfg_path).map(String::as_str);
-                    let row = (
-                        model.cfg_path.as_str(),
-                        round.candidate.engine(),
-                        coverage(&round, exception),
-                    );
                     found
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(row);
+                        .push((model.cfg_path.as_str(), round));
                 }
             });
         }
@@ -2317,7 +2445,6 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     found.sort_by_key(|(cfg, ..)| *cfg);
     let (
-        mut kept,
         mut gained,
         mut newly_answered,
         mut never,
@@ -2327,12 +2454,30 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
         mut faulted,
         mut lost,
         mut unknown,
+        mut mutual_timeouts,
+        mut answered_after_timeout,
     ) = (
-        0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+        0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
     );
-    for (cfg, now, cov) in &found {
-        match cov {
-            Coverage::Kept => kept += 1,
+    let mut failed = 0;
+    let mut timings = Vec::new();
+    for (cfg, round) in &found {
+        let exception = exceptions.get(*cfg).map(String::as_str);
+        let outcome = coverage(round, exception);
+        failed += usize::from(outcome.is_failure(&args));
+        match outcome {
+            Coverage::Kept => {
+                let (Observed::Jit(base), Observed::Jit(candidate)) =
+                    (&round.baseline, &round.candidate)
+                else {
+                    unreachable!("only two JIT answers can keep the JIT");
+                };
+                timings.push(JitTiming {
+                    cfg,
+                    baseline: base.search,
+                    candidate: candidate.search,
+                });
+            }
             Coverage::Gained => gained += 1,
             Coverage::NewlyAnswered {
                 was,
@@ -2345,7 +2490,7 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
             Coverage::Never => never += 1,
             Coverage::Excused(why) => {
                 excused += 1;
-                println!("ALLOWED {cfg} ({why}): {now}");
+                println!("ALLOWED {cfg} ({why}): {}", round.candidate.engine());
             }
             Coverage::AnswerMismatch {
                 baseline_engine,
@@ -2376,25 +2521,31 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
                 lost += 1;
                 println!("LOST {cfg}: {now}");
             }
+            Coverage::MutualTimeout => {
+                mutual_timeouts += 1;
+                println!("MUTUAL_TIMEOUT {cfg}: both checks timed out");
+            }
+            Coverage::AnsweredAfterTimeout => {
+                answered_after_timeout += 1;
+                println!(
+                    "BASELINE_TIMEOUT {cfg}: candidate gave {}",
+                    round.candidate.engine()
+                );
+            }
             Coverage::Unknown(was) => {
                 unknown += 1;
-                println!("UNKNOWN {cfg}: the baseline gave {was}");
+                println!(
+                    "UNKNOWN {cfg}: baseline gave {was}; candidate gave {}",
+                    round.candidate.engine()
+                );
             }
         }
     }
 
-    let failed = mismatched
-        + answer_lost
-        + faulted
-        + lost
-        + unknown
-        + if args.fail_on_newly_answered {
-            newly_answered
-        } else {
-            0
-        };
+    let kept = timings.len();
+    failed += timing_failures(timings, args.min_baseline_s, args.max_slowdown);
     println!(
-        "{} models: {kept} kept the JIT, {gained} gained it, {newly_answered} newly answered, {never} never had it, {excused} allowed off it, {mismatched} mismatched, {answer_lost} answer lost, {faulted} faulted, {lost} lost, {unknown} unknown",
+        "{} models: {kept} kept the JIT, {gained} gained it, {newly_answered} newly answered, {never} never had it, {excused} allowed off it, {mismatched} mismatched, {answer_lost} answer lost, {faulted} faulted, {lost} lost, {unknown} unknown, {mutual_timeouts} mutual timeouts, {answered_after_timeout} answered after baseline timeout",
         found.len()
     );
     finish(failed, args.gate)
@@ -2403,6 +2554,181 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCommand {
+        #[command(flatten)]
+        args: JitCoverageArgs,
+    }
+
+    #[test]
+    fn only_corpus_allows_a_baseline_timeout_with_an_answer_or_another_timeout() {
+        let corpus =
+            TestCommand::parse_from(["test", "--baseline", "old", "--gate", "--corpus"]).args;
+        let manifest = TestCommand::parse_from([
+            "test",
+            "--baseline",
+            "old",
+            "--gate",
+            "--manifest",
+            "models.json",
+        ])
+        .args;
+        let of = |baseline, candidate| {
+            coverage(
+                &Pair {
+                    baseline,
+                    candidate,
+                },
+                None,
+            )
+        };
+        let CheckReport::Ran(run) = CheckReport::parse(&Exited {
+            code: 0,
+            stdout: include_str!("../../tests/fixtures/bench/master-pass.json").into(),
+            wall: Duration::from_secs(1),
+            peak_rss: Bytes(1024),
+        })
+        .unwrap() else {
+            panic!("expected a JIT answer")
+        };
+        let settled = Observed::Settled(Box::new(run.answer.clone()));
+        let jit = Observed::Jit(run);
+        let mutual = of(Observed::TimedOut, Observed::TimedOut);
+        assert_eq!(mutual, Coverage::MutualTimeout);
+        assert!(!mutual.is_failure(&corpus));
+        assert!(mutual.is_failure(&manifest));
+        for answer in [settled, jit] {
+            let answered = of(Observed::TimedOut, answer.clone());
+            assert_eq!(answered, Coverage::AnsweredAfterTimeout);
+            assert!(!answered.is_failure(&corpus));
+            assert!(answered.is_failure(&manifest));
+            let lost = of(answer, Observed::TimedOut);
+            assert!(lost.is_failure(&corpus));
+            assert!(lost.is_failure(&manifest));
+        }
+    }
+
+    #[test]
+    fn a_baseline_timeout_never_hides_a_stop_or_fault() {
+        let args =
+            TestCommand::parse_from(["test", "--baseline", "old", "--gate", "--corpus"]).args;
+        let stopped = Observed::Stopped(Stop {
+            kind: "generation".into(),
+            reason: Some("unsupported".into()),
+            message: "unsupported operator".into(),
+        });
+        let fault = Observed::Faulted("bad report".into());
+        for (baseline, candidate) in [
+            (Observed::TimedOut, fault.clone()),
+            (Observed::TimedOut, stopped.clone()),
+            (fault, Observed::TimedOut),
+            (stopped, Observed::TimedOut),
+        ] {
+            let outcome = coverage(
+                &Pair {
+                    baseline,
+                    candidate,
+                },
+                None,
+            );
+            assert!(matches!(
+                outcome,
+                Coverage::Unknown(_) | Coverage::Faulted { .. }
+            ));
+            assert!(outcome.is_failure(&args));
+        }
+    }
+
+    #[test]
+    fn corpus_uses_manifest_pairs_without_waivers() {
+        let root = tempfile::tempdir().unwrap();
+        let examples = root.path().join("corpus/examples");
+        let specs = [("nested/NanoBlockchain", "MCNano"), ("Paxos", "MCPaxos")];
+        for (dir, module) in specs {
+            let dir = format!("specifications/{dir}");
+            fs::create_dir_all(examples.join(&dir)).unwrap();
+            fs::write(examples.join(format!("{dir}/{module}.tla")), "").unwrap();
+            fs::write(examples.join(format!("{dir}/{module}Small.cfg")), "").unwrap();
+            fs::write(
+                examples.join(&dir).join("manifest.json"),
+                json!({
+                    "modules": [{
+                        "path": format!("{dir}/{module}.tla"),
+                        "models": [{"path": format!("{dir}/{module}Small.cfg")}]
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let cases = root.path().join(CASES);
+        fs::create_dir_all(cases.parent().unwrap()).unwrap();
+        fs::write(
+            cases,
+            r#"[[jit_exception]]
+cfg = "specifications/Paxos/MCPaxosSmall.cfg"
+reason = "not a corpus waiver"
+"#,
+        )
+        .unwrap();
+        let args = TestCommand::parse_from(["test", "--baseline", "old", "--corpus"]).args;
+        let inputs = CoverageInputs::load(root.path(), &args).unwrap();
+        assert_eq!(inputs.models.len(), 2);
+        for (dir, module) in specs {
+            let prefix = format!("specifications/{dir}/{module}");
+            let cfg = format!("{prefix}Small.cfg");
+            let model = inputs.models.iter().find(|m| m.cfg_path == cfg).unwrap();
+            assert_eq!(model.spec, examples.join(format!("{prefix}.tla")));
+            assert_eq!(model.cfg, examples.join(&cfg));
+            assert!(!inputs.exceptions.contains_key(&cfg));
+        }
+        assert!(
+            TestCommand::try_parse_from([
+                "test",
+                "--baseline",
+                "old",
+                "--corpus",
+                "--manifest",
+                "other"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn timing_gate_uses_inclusive_floor_and_strict_ratio() {
+        let args = TestCommand::parse_from([
+            "test",
+            "--baseline",
+            "old",
+            "--max-slowdown",
+            "1.5",
+            "--gate",
+        ])
+        .args;
+        let check = |base, candidate, maximum| {
+            timing_failures(
+                vec![JitTiming {
+                    cfg: "Model.cfg",
+                    baseline: Duration::from_millis(base),
+                    candidate: Duration::from_millis(candidate),
+                }],
+                args.min_baseline_s,
+                maximum,
+            )
+        };
+        assert_eq!(check(500, 750, args.max_slowdown), 0);
+        assert_eq!(check(499, 2000, args.max_slowdown), 0);
+        assert_eq!(check(500, 2000, None), 0);
+        let failures = check(500, 751, args.max_slowdown);
+        assert_eq!(failures, 1);
+        assert!(finish(failures, args.gate).is_err());
+        assert!(finish(failures, false).is_ok());
+        assert!(baseline_duration("NaN").is_err());
+        assert!(baseline_duration("-1").is_err());
+    }
 
     #[test]
     fn parse_vmhwm_reads_linux_proc_status() {
