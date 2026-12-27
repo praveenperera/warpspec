@@ -63,12 +63,49 @@ fn a_proved_width_is_selected_before_search() {
 fn locked_layout_names_the_first_field_before_search() {
     let schema: Value = serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
-    for (name, flags, kind, at) in [
-        ("WidenCount", &["--int-bits", "6"][..], "int", "x"),
-        ("DropAppendFull", &["--seq-words", "1"], "seq_len", "s"),
+    for (name, flags, kind, at, tlc) in [
+        (
+            "WidenCount",
+            &["--int-bits", "6"][..],
+            "int",
+            "x",
+            ("ok", 0, (101, 101, 101)),
+        ),
+        (
+            "DropAppendFull",
+            &["--seq-words", "1"],
+            "seq_len",
+            "s",
+            ("deadlock", 11, (3, 4, 2)),
+        ),
     ] {
-        for backend in [AUTO_COLD, "jit", "rustc"] {
-            let flags = [flags, &["--no-auto-widen"]].concat();
+        let flags = [flags, &["--no-auto-widen"]].concat();
+        // tier 0 has no layout to lock, so a cold check gives TLC's whole answer where the
+        // probe finishes before the compiler refuses the field, and else stops as below
+        let spec = format!("tests/specs/{name}.tla");
+        let cold = [
+            "check",
+            &spec,
+            "--cpu",
+            "--json",
+            "--cpu-backend",
+            AUTO_COLD,
+        ];
+        let out = run(&[&cold[..], &flags].concat());
+        let v = json(&out);
+        validator.validate(&v).unwrap();
+        if v["result"] == "stopped" {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert_eq!(v["error"]["cause"]["kind"], kind, "{v}");
+        } else {
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(
+                (v["result"].as_str(), out.status.code(), counts(&v)),
+                (Some(tlc.0), Some(tlc.1), tlc.2),
+                "{v}"
+            );
+        }
+        for backend in ["auto", "jit", "rustc"] {
             let v = check(name, backend, &flags, 1);
             validator.validate(&v).unwrap();
             assert_eq!(v["result"], "stopped");

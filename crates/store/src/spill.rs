@@ -25,6 +25,7 @@ use crate::packed::{self, Packer};
 use eyre::{Report, Result, bail, eyre};
 
 mod discoveries;
+pub mod live_dirs;
 mod pages;
 
 pub use discoveries::{DiscoveryRuns, Entry, FindScratch};
@@ -376,8 +377,8 @@ pub fn as_bytes_mut(w: &mut [u64]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr().cast(), std::mem::size_of_val(w)) }
 }
 
-/// Creates a directory of the caller's own under `root`, `warpspec-spill-<pid>-<nanos>-<n>`.
-/// `warpspec check` removes those of a runner that dies of a signal, by the name up to the pid
+/// Creates a directory of the caller's own under `root`, `warpspec-spill-<pid>-<nanos>-<n>`,
+/// and lists it in [`live_dirs`], from which `warpspec` removes it when a signal ends the process
 pub fn own_dir(root: &Path) -> std::io::Result<PathBuf> {
     // one search makes several at once, so the clock alone may not tell them apart
     static MADE: AtomicU64 = AtomicU64::new(0);
@@ -385,7 +386,7 @@ pub fn own_dir(root: &Path) -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let n = MADE.fetch_add(1, Ordering::Relaxed);
     let dir = root.join(format!("warpspec-spill-{}-{nanos}-{n}", std::process::id()));
-    std::fs::create_dir(&dir)?;
+    live_dirs::create(&dir)?;
     Ok(dir)
 }
 
