@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use warpspec_interp::{Limits, Options, PrintPhase, Report, Stop, Verdict, check};
+use warpspec_interp::{ConfigError, Limits, Options, PrintPhase, Report, Stop, Verdict, check};
 
 /// A directory under the system temp dir, removed when dropped
 struct Scratch(PathBuf);
@@ -41,7 +41,7 @@ fn counts(r: &Report) -> (u64, u64, u64) {
 
 fn startup_refusal(r: Result<Report, Stop>) -> String {
     match r {
-        Err(Stop::Config(message) | Stop::ConstantCheck { message }) => message,
+        Err(Stop::Config(ConfigError { message, .. }) | Stop::ConstantCheck { message }) => message,
         other => panic!("a startup refusal, not {other:?}"),
     }
 }

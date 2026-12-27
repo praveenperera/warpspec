@@ -8,7 +8,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use warpspec_sema::level::{Form, JavaOp, LevelHost, LevelWalk, Unfold, from_rank, reads_by_args};
+use warpspec_sema::level::{
+    Form, JavaOp, LevelHost, LevelWalk, Unfold, from_rank, reads_by_args, sany_ignores,
+};
 
 pub(crate) use warpspec_sema::level::{Level, LevelSemantics};
 
@@ -138,14 +140,17 @@ pub(crate) struct IrLevels<'p> {
 }
 
 /// The level a call of the built-in operator `bi` counts at least under `sem`, and whether
-/// its arguments count too
-fn builtin_level(bi: &BuiltinId, sem: LevelSemantics) -> (Level, bool) {
-    let op = match bi {
-        BuiltinId::TlcGet => JavaOp::named("TLCGet"),
-        BuiltinId::Java(j) => j.level_op(),
-        _ => None,
+/// its argument `arg` counts too
+fn builtin_level(bi: BuiltinId, sem: LevelSemantics) -> (Level, impl Fn(usize) -> bool) {
+    let least = match sem {
+        LevelSemantics::SanyLexical => Level::Constant,
+        LevelSemantics::TlcBound => {
+            JavaOp::of_builtin(bi).map_or(Level::Constant, JavaOp::min_level)
+        }
     };
-    op.map_or((Level::Constant, true), |op| op.read(sem))
+    (least, move |arg| {
+        sem == LevelSemantics::TlcBound || !sany_ignores(bi, arg)
+    })
 }
 
 fn key(e: &Expr, scope: Scope) -> Key {
@@ -403,7 +408,6 @@ impl<'p> LevelHost for IrLevels<'p> {
             return Form::Other(vec![Node::Expr(lvl, c.clone())]);
         }
         let at = |x: &'p Expr| Node::Expr(x, c.clone());
-        let under = |x: &'p Expr, n: usize| Node::Expr(x, c.bound(self, n));
         match &e.kind {
             ExprKind::Lit(_)
             | ExprKind::Const(_)
@@ -434,14 +438,17 @@ impl<'p> LevelHost for IrLevels<'p> {
                 unfold: Some(self.call(*id, None, sem)),
             },
             ExprKind::Builtin(bi, args) => {
-                let (least, reads) = builtin_level(bi, sem);
+                let (least, reads) = builtin_level(*bi, sem);
                 Form::Use {
                     least,
-                    args: if reads { nodes(args, c) } else { Vec::new() },
+                    args: (0..)
+                        .zip(args)
+                        .filter(|&(i, _)| reads(i))
+                        .map(|(_, x)| at(x))
+                        .collect(),
                     unfold: None,
                 }
             }
-            ExprKind::Lambda(l) => Form::Other(vec![under(&l.body, 1)]),
             ExprKind::Let(g, body) => match sem {
                 LevelSemantics::SanyLexical => Form::Let {
                     defs: Vec::new(),
@@ -468,15 +475,42 @@ impl<'p> LevelHost for IrLevels<'p> {
                     }
                 }
             },
+            _ => Form::Other(
+                self.children(e, c)
+                    .into_iter()
+                    .map(|(x, c)| Node::Expr(x, c))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl<'p> IrLevels<'p> {
+    /// The direct subexpressions of `e` in `c`, each in the frames `e` binds around it
+    fn children(&self, e: &'p Expr, c: &Ctx<'p>) -> Vec<(&'p Expr, Ctx<'p>)> {
+        let at = |x: &'p Expr| (x, c.clone());
+        let under = |x: &'p Expr, n: usize| (x, c.bound(self, n));
+        match &e.kind {
+            ExprKind::Lambda(l) => vec![under(&l.body, 1)],
+            ExprKind::Let(g, body) => {
+                let inner = c.push(self, Kind::Let(g, c.clone()));
+                g.defs
+                    .iter()
+                    .map(|d| {
+                        let params = usize::from(!d.params.is_empty());
+                        (&d.body, inner.bound(self, params))
+                    })
+                    .chain([(&**body, inner.clone())])
+                    .collect()
+            }
             ExprKind::Quant(_, bs, body)
             | ExprKind::FuncCons(bs, body)
             | ExprKind::SetMap(body, bs) => {
-                let mut v: Vec<_> = bs.iter().map(|b| at(&b.set)).collect();
-                v.push(under(body, bs.len()));
-                Form::Other(v)
+                let sets = bs.iter().map(|b| at(&b.set));
+                sets.chain([under(body, bs.len())]).collect()
             }
             ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
-                Form::Other(vec![at(&b.set), under(body, 1)])
+                vec![at(&b.set), under(body, 1)]
             }
             ExprKind::Except(f, ups) => {
                 let mut v = vec![at(f)];
@@ -488,14 +522,80 @@ impl<'p> LevelHost for IrLevels<'p> {
                     }
                     v.push(under(x, 1));
                 }
-                Form::Other(v)
+                v
             }
             _ => {
                 let mut v = Vec::new();
                 e.each_child(&mut |x| v.push(at(x)));
-                Form::Other(v)
+                v
             }
         }
+    }
+}
+
+/// An expression in the frames entered since the body of the definition it is written in,
+/// which has no parameters
+pub(crate) struct Scoped<'p> {
+    walk: Rc<IrLevels<'p>>,
+    expr: &'p Expr,
+    frames: Ctx<'p>,
+}
+
+impl<'p> Scoped<'p> {
+    /// The body `expr` of a definition without parameters, or an expression the cfg names
+    pub(crate) fn top(ops: &'p [OpDef], expr: &'p Expr) -> Self {
+        Self {
+            walk: Rc::new(IrLevels::new(ops, Outer::Formal)),
+            expr,
+            frames: Ctx::new(&None),
+        }
+    }
+
+    pub(crate) fn expr(&self) -> &'p Expr {
+        self.expr
+    }
+
+    /// Every direct subexpression
+    pub(crate) fn children(&self) -> Vec<Self> {
+        self.walk
+            .children(self.expr, &self.frames)
+            .into_iter()
+            .map(|(expr, frames)| Self {
+                walk: self.walk.clone(),
+                expr,
+                frames,
+            })
+            .collect()
+    }
+
+    /// Whether a quantifier, a parameter or another binder is around the expression, a LET's
+    /// definitions aside
+    pub(crate) fn binds_name(&self) -> bool {
+        (0..self.frames.len).any(|depth| matches!(self.frames.frame(depth), Some(Kind::Bound)))
+    }
+
+    /// Whether the expression names a definition of a LET around it
+    pub(crate) fn names_let(&self) -> bool {
+        match &self.expr.kind {
+            ExprKind::Local(s) | ExprKind::CallLocal(s, _) => {
+                matches!(self.frames.frame(s.depth), Some(Kind::Let(..)))
+            }
+            _ => false,
+        }
+    }
+
+    /// The level SANY gives the expression where it is written
+    pub(crate) fn sany_level(&self) -> Level {
+        let walk = IrLevels {
+            last_frame: self.walk.last_frame.clone(),
+            ops: self.walk.ops,
+            outer: self.walk.outer,
+        };
+        warpspec_sema::level::level_of(
+            walk,
+            &Node::Expr(self.expr, self.frames.clone()),
+            LevelSemantics::SanyLexical,
+        )
     }
 }
 

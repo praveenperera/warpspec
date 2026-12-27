@@ -273,8 +273,11 @@ impl<P: Spec> Search<'_, P> {
                 }
                 self.table.start_level(cursor.end());
             }
+            let mut deepened = false;
             let (mut index, visit) = if let Some(iterations) = &mut dfid {
+                let before = iterations.progress();
                 let Some(next) = iterations.next() else { break };
+                deepened = iterations.progress() != before;
                 self.table.start_level(iterations.level_start());
                 next
             } else if expanded < self.seen.states.len() {
@@ -299,7 +302,7 @@ impl<P: Spec> Search<'_, P> {
                 }
             }
             // a report shows each level as it starts, and a wide one as it goes on
-            if boundary || spans.is_some() || expanded.is_multiple_of(PROGRESS_ROWS) {
+            if boundary || deepened || spans.is_some() || expanded.is_multiple_of(PROGRESS_ROWS) {
                 crate::progress::publish(match &dfid {
                     Some(iterations) => iterations.progress(),
                     None => crate::progress::Snapshot::Bfs {

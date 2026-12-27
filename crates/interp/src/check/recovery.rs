@@ -271,7 +271,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let actions: Vec<Option<Label>> = path.iter().skip(1).map(|step| step.1.clone()).collect();
         let steps = TraceSteps {
             actions: &actions,
-            reported: end.counterexample_on_console(),
+            reported: end.counterexample_on_console(mode),
             close: None,
         };
         let initial = matches!(

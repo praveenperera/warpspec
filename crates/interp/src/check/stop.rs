@@ -1,5 +1,7 @@
 //! Why a check gave no answer
 
+use warpspec_sema::plan::ConfigError;
+
 use crate::check::PrintLog;
 use crate::error::Fault;
 use crate::eval::{Draws, Machine};
@@ -26,6 +28,21 @@ impl NumeralSite {
     }
 }
 
+/// Which text SANY rejects, with its messages
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpecError {
+    /// The modules of the specification
+    Written(String),
+    /// The module TLC generates for the `_POSSIBLE` predicates
+    Generated(String),
+}
+
+impl From<&str> for SpecError {
+    fn from(message: &str) -> Self {
+        Self::Written(message.into())
+    }
+}
+
 /// Why a check did not finish here
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -49,12 +66,15 @@ pub enum Stop {
     Fault(String),
     /// An invariant is above state level (TLC exit 76)
     InvariantLevel { name: String, message: String },
-    /// SANY rejects the spec, with its messages
-    Spec(String),
+    /// TLC finds that no behavior can violate the PROPERTYs, as it unrolls one or once it has
+    /// built the liveness checks (`EC.TLC_LIVE_FORMULA_TAUTOLOGY`, TLC exit 77)
+    Tautology,
+    /// SANY rejects the spec (TLC exit 150)
+    Spec(SpecError),
     /// TLC rejects an oversized numeral before startup
     NumberTooBig { site: NumeralSite, numeral: String },
     /// The cfg does not parse, or names what the spec does not define
-    Config(String),
+    Config(ConfigError),
     /// Reading or parsing the configuration failed before SANY
     ConfigFile(warpspec_syntax::cfg::ErrorKind, String),
     /// The checks require a next-state predicate the configuration omitted
@@ -83,12 +103,15 @@ impl Stop {
             | Stop::MaybeEval(m)
             | Stop::Fault(m)
             | Stop::Unsupported(m)
-            | Stop::Spec(m)
-            | Stop::Config(m)
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
             | Stop::Memory(m) => m.as_str().into(),
+            Stop::Spec(SpecError::Written(m) | SpecError::Generated(m)) => m.as_str().into(),
+            Stop::Config(e) => e.message.as_str().into(),
             Stop::InvariantLevel { message, .. } => message.as_str().into(),
+            Stop::Tautology => {
+                "Temporal formula is a tautology (its negation is unsatisfiable).".into()
+            }
             Stop::TableFull(_) => "table full".into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
@@ -111,6 +134,7 @@ impl Stop {
             | Stop::Unsupported(_)
             | Stop::Fault(_)
             | Stop::InvariantLevel { .. }
+            | Stop::Tautology
             | Stop::Spec(_)
             | Stop::NumberTooBig { .. }
             | Stop::Config(_)

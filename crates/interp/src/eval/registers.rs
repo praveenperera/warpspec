@@ -36,17 +36,24 @@ pub(crate) enum Shared {
     /// A read of one register, or of every register where `None`
     Read(Option<Register>),
     Write(Register),
-    /// A `TLCCache` entry found
-    CacheHit(TlcCacheKey),
-    /// A `TLCCache` entry filled
-    CacheFill(TlcCacheKey),
+    /// A value TLC keeps for the run found
+    CacheHit(CacheKey),
+    /// A value TLC keeps for the run filled
+    CacheFill(CacheKey),
 }
 
 /// What starts the name of a register TLC names rather than numbers
 pub(crate) const NAMED_PREFIX: &str = "s:";
 
-/// Cache key for `TLCExt!TLCCache` constant-level entries: `(expression, closure_val)`.
-pub(crate) type TlcCacheKey = (ExprId, Value);
+/// What names a value TLC computes once for the run
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CacheKey {
+    /// `TLCExt!TLCCache(expression, closure)` of a constant expression, by the closure's value
+    Closure(ExprId, Value),
+    /// `TLCEval(expression)` where TLC takes the expression for a constant
+    /// ([`crate::tlc_eval`])
+    Eval(ExprId),
+}
 
 /// Startup's random calls in evaluation order, the one owner of how many it recorded
 pub(super) struct StartupDraws {

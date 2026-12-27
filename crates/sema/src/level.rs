@@ -89,6 +89,65 @@ pub fn java_min_level_in(module: &str, name: &str) -> Option<Level> {
     }
 }
 
+/// Whether SANY's level of a call of the built-in `bi` leaves out argument `arg`, counted from
+/// 0 ([`sany_ignores_in`])
+pub fn sany_ignores(bi: crate::hir::BuiltinId, arg: usize) -> bool {
+    use crate::hir::BuiltinId as B;
+    let (module, name) = match bi {
+        B::Times => ("Naturals", "*"),
+        B::Print => ("TLC", "Print"),
+        B::PrintT => ("TLC", "PrintT"),
+        B::Assert => ("TLC", "Assert"),
+        B::TlcGet => ("TLC", "TLCGet"),
+        B::TlcSet => ("TLC", "TLCSet"),
+        B::DotDiGraph => ("GraphViz", "DotDiGraph"),
+        B::Java(j) => match j.source() {
+            Some(op) => op,
+            None => return false,
+        },
+        _ => return false,
+    };
+    sany_ignores_in(module, name, arg)
+}
+
+/// Whether the TLA+ definition of `name` in the standard or community module `module` reads its
+/// parameter `arg` nowhere, so SANY's level of a call leaves that argument out: `Naturals`
+/// defines `a*b` as `TRUE`, by which `2*x` is a constant expression to SANY whatever `x` is.
+/// TLC computes each of these in Java, which does read the argument
+pub fn sany_ignores_in(module: &str, name: &str, arg: usize) -> bool {
+    match (module, name) {
+        ("Naturals", "*")
+        | ("TLC", "TLCGet" | "TLCSet" | "PrintT")
+        | (
+            "TLCExt",
+            "TLCGetOrDefault" | "TLCGetAndSet" | "ToTrace" | "TLCDefer" | "TLCFP"
+            | "TLCEvalDefinition",
+        )
+        | (
+            "Json",
+            "JsonSerialize" | "JsonDeserialize" | "ndJsonSerialize" | "ndJsonDeserialize"
+            | "IsSequence",
+        )
+        | ("_TLCTrace", "_TLCTraceSerialize" | "_TLCTraceDeserialize")
+        | ("CBOR", "ToCBOR" | "FromCBOR" | "CBORSerialize" | "CBORDeserialize")
+        | ("CSV", "CSVWrite" | "CSVWriteRecord" | "CSVRead" | "CSVRecords")
+        | ("GraphViz", "DotDiGraph")
+        | (
+            "IOUtils",
+            "IOSerialize" | "IODeserialize" | "Serialize" | "Deserialize" | "IOExec" | "IOEnvExec"
+            | "IOExecTemplate" | "IOEnvExecTemplate",
+        )
+        | ("SVG", "SVGElemToString" | "NodeOfRingNetwork")
+        | ("Statistics", "ChiSquare") => true,
+        ("TLC", "Print" | "Assert") => arg == usize::from(name == "Assert"),
+        ("TLCExt", "TLCCache") => arg == 1,
+        ("Randomization", "RandomSetOfSubsets" | "TestRandomSetOfSubsets") => arg == 1,
+        ("SVG", "NodesOfDirectedMultiGraph") => arg > 0,
+        ("VectorClocks", "CausalOrder") => arg == 2 || arg == 3,
+        _ => false,
+    }
+}
+
 /// An operator TLC implements in Java with a `minLevel` above constant
 /// ([`java_min_level`]), which the two level questions read differently
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,9 +161,9 @@ impl JavaOp {
     pub fn named(name: &str) -> Option<Self> {
         Some(Self {
             min_level: java_min_level(name)?,
-            // SANY reads the TLA+ definition, not the Java: `PickSuccessor(exp)` is
-            // `IF exp THEN TRUE ELSE ...`, and every other one a `CHOOSE` or `TRUE` that
-            // reads none of its parameters
+            // SANY reads the TLA+ definition, not the Java ([`sany_ignores_in`]):
+            // `PickSuccessor(exp)` is `IF exp THEN TRUE ELSE ...`, and every other one a
+            // `CHOOSE` or `TRUE` that reads none of its parameters
             sany_reads_args: name == "PickSuccessor",
         })
     }
@@ -1056,6 +1115,89 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use LevelSemantics::{SanyLexical, TlcBound};
+
+    /// The parameters of `name` in the standard module `module`, and whether its definition
+    /// names each, none where the module defines no such operator
+    fn parameters_named(module: &str, name: &str) -> Option<Vec<bool>> {
+        let text = warpspec_syntax::standard_source(module)?;
+        let mut plain = String::new();
+        let mut depth = 0;
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            let step = if rest.starts_with("(*") {
+                depth += 1;
+                2
+            } else if rest.starts_with("*)") {
+                depth -= 1;
+                2
+            } else if depth == 0 && rest.starts_with("\\*") {
+                rest.find('\n').unwrap_or(rest.len())
+            } else {
+                if depth == 0 {
+                    plain.push(c);
+                }
+                c.len_utf8()
+            };
+            rest = &rest[step..];
+        }
+        let words = |s: &str| -> Vec<String> {
+            s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|w| !w.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut lines = plain.lines();
+        let (head, first) = lines.find_map(|l| {
+            let (head, body) = l.split_once("==")?;
+            let head = head.trim().trim_start_matches("LOCAL ").trim();
+            let same = match head.split_once('(') {
+                Some((n, _)) => n.trim() == name,
+                None => {
+                    head.replace(' ', "") == format!("a{name}b")
+                        || name == "\\div" && head.split_whitespace().nth(1) == Some(name)
+                }
+            };
+            same.then_some((head.to_owned(), body.to_owned()))
+        })?;
+        // a definition ends where the next line at the left margin begins
+        let rest: Vec<&str> = lines
+            .take_while(|l| l.is_empty() || l.starts_with(char::is_whitespace))
+            .collect();
+        let body = words(&format!("{first} {}", rest.join(" ")));
+        let params = match head.split_once('(') {
+            Some((_, ps)) => words(ps).into_iter().filter(|w| w != "_").collect(),
+            None => vec!["a".to_owned(), "b".to_owned()],
+        };
+        Some(params.iter().map(|p| body.contains(p)).collect())
+    }
+
+    #[test]
+    fn sany_ignores_the_arguments_the_module_text_never_names() {
+        // a parameter the text passes on to another operator that ignores it
+        let passed_on = ["TLCGetAndSet", "TestRandomSetOfSubsets"];
+        let mut read = 0;
+        for id in crate::overrides::JavaOverride::ALL {
+            let op = id.operator();
+            let Some(named) = parameters_named(op.module, op.name) else {
+                continue;
+            };
+            assert_eq!(named.len(), op.arity, "{}!{}", op.module, op.name);
+            for (arg, named) in named.into_iter().enumerate() {
+                let ignored = sany_ignores_in(op.module, op.name, arg);
+                assert!(
+                    ignored != named || passed_on.contains(&op.name),
+                    "{}!{} argument {arg}",
+                    op.module,
+                    op.name
+                );
+                read += 1;
+            }
+        }
+        assert!(read > 80, "read {read} parameters");
+        assert_eq!(parameters_named("Naturals", "*"), Some(vec![false, false]));
+        assert_eq!(parameters_named("Naturals", "+"), Some(vec![true, true]));
+        assert_eq!(parameters_named("TLC", "Print"), Some(vec![false, true]));
+    }
 
     /// A module's names: its variables and definitions, any other name a constant
     struct Module {

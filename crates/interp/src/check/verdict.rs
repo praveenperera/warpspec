@@ -53,8 +53,13 @@ impl CheckError {
     }
 
     pub(super) fn predicate(prog: &Program, expr: &Expr, fallback: &str) -> Self {
-        let location = prog.check_locations.get(&expr.id());
-        Self::non_boolean(location.map_or(fallback, String::as_str))
+        if let Some(at) = prog.check_locations.get(&expr.id()) {
+            return Self::non_boolean(at);
+        }
+        match prog.locations.get(&expr.id()) {
+            Some(at) => Self::non_boolean(&at.location()),
+            None => Self::non_boolean(fallback),
+        }
     }
 
     pub(crate) fn raised(f: Fault) -> R<Self> {
@@ -301,14 +306,25 @@ pub enum InitialContext {
     AtState(ShownState),
 }
 
+/// Which of TLC's messages says that a conjunct of Init is no Boolean
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonBooleanInit {
+    /// Text without a message code of its own, for a literal or an operator TLC evaluates itself
+    Uncoded,
+    /// The message naming the value found
+    Found,
+    /// The message for a function or sequence applied to its argument, which names no value
+    Applied,
+}
+
 /// TLC's second pass over a failed initial predicate
 #[derive(Clone, Debug, PartialEq)]
 pub enum InitDiagnostic {
-    /// A non-boolean conjunct, before or after all variables were assigned
+    /// A conjunct that is no Boolean
     Predicate {
         message: String,
         stack: Vec<SpecLoc>,
-        nested: bool,
+        form: NonBooleanInit,
         prints: Vec<Vec<String>>,
     },
     /// Output repeated by CallStackTool when evaluating Init raises an exception
@@ -316,11 +332,6 @@ pub enum InitDiagnostic {
         context: Box<InitialContext>,
         diagnostic: EvaluationDiagnostic,
         prints: Vec<Vec<String>>,
-    },
-    /// An initial value failed to fingerprint after Init produced the state
-    Fingerprint {
-        state: String,
-        source: crate::load::FingerprintSource,
     },
 }
 
@@ -412,6 +423,8 @@ impl Raised {
     pub(crate) fn claimed(self) -> Option<RaisedKind> {
         match self {
             Raised::Undefined => Some(RaisedKind::Undefined),
+            // TLC's test for a Boolean raises a core error of its own
+            Raised::NotBoolean => Some(RaisedKind::Core),
             _ => self.kind(),
         }
     }

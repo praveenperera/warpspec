@@ -198,7 +198,8 @@ pub fn pause() {
     eprintln!("{PREFIX}{}", json!({"kind": "paused"}));
 }
 
-/// Records `snapshot` as the search's latest counts
+/// Records `snapshot` as the search's latest counts. TLC reports every level a depth-first
+/// search starts, so its line is written at once
 pub fn publish(snapshot: Snapshot) {
     if let Some(h) = hook() {
         let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
@@ -211,10 +212,21 @@ pub fn publish(snapshot: Snapshot) {
     if !enabled() {
         return;
     }
-    let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
-    l.snapshot = Some(snapshot);
-    l.placed = false;
-    l.dirty = true;
+    let starts = {
+        let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        let starts = match (snapshot, l.snapshot) {
+            (Snapshot::Dfid { depth, .. }, Some(Snapshot::Dfid { depth: last, .. })) => depth != last,
+            (Snapshot::Dfid { .. }, _) => true,
+            (Snapshot::Bfs { .. } | Snapshot::Simulate { .. }, _) => false,
+        };
+        l.snapshot = Some(snapshot);
+        l.placed = false;
+        l.dirty = true;
+        starts
+    };
+    if starts {
+        write_latest();
+    }
 }
 
 /// Records a breadth-first search starting level `depth` with `queue` states to expand

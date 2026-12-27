@@ -362,6 +362,7 @@ impl WireReplay {
                 depth: t.diameter,
                 queue: t.queue,
                 widest_level,
+                workers: None,
                 seconds: 0.,
             },
             ClosingTotals::Dfid(t) => dfid::stats(&claim, t)?,

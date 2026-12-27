@@ -51,11 +51,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         let mut buf = vec![None; self.prog.hir.vars.len()];
         let mut depth = 0;
-        let mut par_eligible = E::LIVE
-            && self.checks == Checks::All
-            && self.graph.is_none()
-            && self.cont.is_none()
-            && par::can_parallelize(self.m, &self.limits, self.live.as_ref());
+        let mut par_eligible = self.parallel();
         let check_invs_on_kept = self.prog.plan.view.is_none()
             && self.perms.is_empty()
             && !par::inv_uses_level(self.prog);

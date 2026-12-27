@@ -13,7 +13,7 @@ use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
-use crate::value::{self, Items, Lazy, LazySet, Value};
+use crate::value::{self, Dom, Items, Lazy, LazySet, Value};
 
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
@@ -209,7 +209,7 @@ impl<'p> Machine<'p> {
                         if keep && let Some(c) = memo.get_callable(cx, self.budget(), Some(frame)) {
                             return Ok(c);
                         }
-                        let fenv = Some(frame.clone());
+                        let fenv = self.let_env(d, *from, frame);
                         let res = self.eval_lazy_mode(&d.body, &fenv, cx, mode)?;
                         if keep {
                             memo.put_callable(cx, &res, Some(frame), &self.lazy.cyclic_frames);
@@ -242,85 +242,231 @@ impl<'p> Machine<'p> {
         if !self.in_diagnostic() {
             return ValueSource::Unknown;
         }
-        let (mut e, mut env, mut cx) = (e, env.clone(), *cx);
-        // a chain of definitions longer than this is refused rather than followed
+        let Ok(Origin { e, cx, .. }) = self.origin(e, env, cx) else {
+            return ValueSource::Unknown;
+        };
+        match &e.kind {
+            _ if builds_with_source(e) => self.built_at(e),
+            // a cfg constant, a definition SpecProcessor computed at startup, or the result
+            // of a module's Java method
+            ExprKind::Const(_)
+            | ExprKind::Builtin(
+                BuiltinId::Range
+                | BuiltinId::Nat
+                | BuiltinId::IntSet
+                | BuiltinId::Strings
+                | BuiltinId::Any,
+                _,
+            ) => ValueSource::Unsourced,
+            ExprKind::Var(i) => self.var_source(i.index(), false, &cx),
+            ExprKind::Primed(i) => self.var_source(i.index(), true, &cx),
+            ExprKind::Call(id, args)
+                if args.is_empty()
+                    && self.may_keep(*id)
+                    && self.prog.cache(*id).memo.borrow().value().is_some() =>
+            {
+                ValueSource::Unsourced
+            }
+            _ => ValueSource::Unknown,
+        }
+    }
+
+    /// Whether TLC lists the members of the set `e` as it evaluates it (`Reducible`), as far as
+    /// what `e` stands for shows it: a filter of a listed set is listed, and a union of two
+    pub(super) fn lists_members(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx<'_>) -> bool {
+        let Ok(at) = self.origin(e, env, cx) else {
+            return false;
+        };
+        let lists = |x: &'p Expr| self.lists_members(x, &at.env, &at.cx);
+        match &at.e.kind {
+            // a cfg writes each set member by member
+            ExprKind::Const(_)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetMap(..)
+            | ExprKind::Builtin(BuiltinId::Boolean | BuiltinId::Range, _) => true,
+            ExprKind::SetFilter(b, _) => lists(&b.set),
+            ExprKind::Builtin(BuiltinId::Union, sides) => sides.iter().all(lists),
+            ExprKind::Builtin(BuiltinId::Intersect, sides) => sides.iter().any(lists),
+            ExprKind::Builtin(BuiltinId::SetMinus, sides) => lists(&sides[0]),
+            // `origin` stops at a definition whose value startup kept
+            ExprKind::Call(id, args) if args.is_empty() => {
+                let op = &self.prog.hir.ops[*id];
+                op.params.is_empty()
+                    && !op.recursive
+                    && !op.rec_fn
+                    && self.lists_members(&op.body, &None, &Ctx::CONSTANT)
+            }
+            _ => false,
+        }
+    }
+
+    /// The expression whose value `e` passes on unchanged in `env` and `cx`, through labels, LETs,
+    /// arguments and definitions, `Err` where a chain of them is too long to follow
+    pub(super) fn origin<'e>(
+        &self,
+        e: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx<'e>,
+    ) -> Result<Origin<'p, 'e>, ChainTooLong> {
+        let mut at = Origin {
+            e,
+            env: env.clone(),
+            cx: *cx,
+        };
         for _ in 0..32 {
-            if let Branch::Into { expr, env: inner } = Branch::unguarded(e, &env) {
-                e = expr;
-                env = inner.unwrap_or(env);
+            if let Branch::Into { expr, env: inner } = Branch::unguarded(at.e, &at.env) {
+                at.e = expr;
+                at.env = inner.unwrap_or(at.env);
                 continue;
             }
-            match &e.kind {
-                // Tool.evalAppl sets the source of the tuples, records and sets it builds, and of
-                // the operand a set operator returns. Fingerprinting a state evaluates with no
-                // call-stack tool, which sets none
-                ExprKind::Tuple(_)
-                | ExprKind::Record(_)
-                | ExprKind::SetEnum(_)
-                | ExprKind::SetMap(..)
-                | ExprKind::FuncSet(..)
-                | ExprKind::RecordSet(_)
-                | ExprKind::Product(_)
-                | ExprKind::Builtin(
-                    BuiltinId::Union
-                    | BuiltinId::Intersect
-                    | BuiltinId::SetMinus
-                    | BuiltinId::BigUnion
-                    | BuiltinId::Domain
-                    | BuiltinId::Subset,
-                    _,
-                ) => {
-                    return self.built_at(e);
-                }
-                // a cfg constant, a definition SpecProcessor computed at startup, or the result
-                // of a module's Java method
-                ExprKind::Const(_)
-                | ExprKind::Builtin(
-                    BuiltinId::Range | BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings,
-                    _,
-                ) => return ValueSource::Unsourced,
-                ExprKind::Var(i) => return self.var_source(i.index(), false, &cx),
-                ExprKind::Primed(i) => return self.var_source(i.index(), true, &cx),
-                ExprKind::Prime(x) if !cx.primed => {
-                    e = x;
-                    cx = cx.primed();
+            match &at.e.kind {
+                ExprKind::Prime(x) if !at.cx.primed => {
+                    at.e = x;
+                    at.cx = at.cx.primed();
                 }
                 ExprKind::Local(s) => {
-                    let (b, frame) = lookup(&env, *s);
-                    match b {
-                        Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
-                            let tenv = tenv.clone();
-                            e = x;
-                            env = tenv;
+                    let (b, frame) = lookup(&at.env, *s);
+                    let (e, env) = match b {
+                        Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => (*x, tenv.clone()),
+                        Binding::Let(d, from, _) if d.params.is_empty() => {
+                            (&d.body, self.let_env(d, *from, frame))
                         }
-                        Binding::Let(d, ..) if d.params.is_empty() => {
-                            let frame = Some(frame.clone());
-                            e = &d.body;
-                            env = frame;
-                        }
-                        Binding::Val(_) | Binding::Op(_) | Binding::Let(..) => {
-                            return ValueSource::Unknown;
-                        }
-                    }
+                        Binding::Val(_) | Binding::Op(_) | Binding::Let(..) => return Ok(at),
+                    };
+                    at.e = e;
+                    at.env = env;
                 }
                 ExprKind::Call(id, args) if args.is_empty() => {
                     let op = &self.prog.hir.ops[*id];
-                    if !op.params.is_empty() || op.rec_fn {
-                        return ValueSource::Unknown;
+                    if !op.params.is_empty() || op.rec_fn || self.may_keep(*id) {
+                        return Ok(at);
                     }
-                    if self.may_keep(*id) {
-                        return match self.prog.cache(*id).memo.borrow().value().is_some() {
-                            true => ValueSource::Unsourced,
-                            false => ValueSource::Unknown,
-                        };
-                    }
-                    e = &op.body;
-                    env = None;
+                    at.env = self.definition_env(*id, &at.env);
+                    at.e = &op.body;
                 }
-                _ => return ValueSource::Unknown,
+                _ => return Ok(at),
             }
         }
-        ValueSource::Unknown
+        Err(ChainTooLong)
+    }
+
+    /// The sources of the members of the set `set` evaluates to in `env` and `cx`, which TLC
+    /// gives the values it takes from the set
+    pub(crate) fn member_sources(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> MemberSources {
+        let unknown = MemberSources::All(ValueSource::Unknown);
+        if !self.in_diagnostic() {
+            return unknown;
+        }
+        let Ok(at) = self.origin(set, env, cx) else {
+            return unknown;
+        };
+        match &at.e.kind {
+            ExprKind::SetFilter(bind, _) => self.member_sources(&bind.set, &at.env, &at.cx),
+            ExprKind::SetMap(body, _) if builds_with_source(body) => {
+                MemberSources::All(self.built_at(body))
+            }
+            // these make each member as they list it, outside the evaluator
+            ExprKind::FuncSet(..)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Product(_)
+            | ExprKind::Builtin(BuiltinId::Subset, _) => MemberSources::All(ValueSource::Unsourced),
+            ExprKind::SetEnum(items) => {
+                let source = |e| self.built_by(e, &at.env, &at.cx);
+                if let [e] = &items[..] {
+                    return MemberSources::All(source(e));
+                }
+                if !items.iter().all(is_literal) {
+                    return unknown;
+                }
+                // the members are literals, which evaluate again with no effect
+                let listed = items.iter().map(|e| {
+                    let v = self.off_stack(|| self.eval(e, &at.env, &at.cx))?;
+                    Ok((v, source(e)))
+                });
+                listed
+                    .collect::<R<Vec<_>>>()
+                    .map_or(unknown, MemberSources::Listed)
+            }
+            _ => unknown,
+        }
+    }
+
+    /// The source of `member`, taken from a set whose members have `sources`
+    pub(crate) fn member_source(&self, sources: &MemberSources, member: &Value) -> ValueSource {
+        match (self.source_of(member), sources) {
+            (ValueSource::Unknown, MemberSources::All(source)) => *source,
+            (ValueSource::Unknown, MemberSources::Listed(listed)) => {
+                let mut same = listed
+                    .iter()
+                    .filter(|(v, _)| value::same(v, member, self.budget()));
+                match (same.next(), same.next()) {
+                    (Some((_, source)), None) => *source,
+                    // the sort kept one of several equal members
+                    _ => ValueSource::Unknown,
+                }
+            }
+            (known, _) => known,
+        }
+    }
+
+    /// The source an error updating `v`, the value of `f` in `env` and `cx`, at the path `keys`
+    /// leaves through. A function TLC builds holds no source. One on an interval refuses a key of
+    /// another kind itself, and any other looks its key `k` up by asking each key of its domain in
+    /// turn whether it equals `k`, `key.equals(k)`
+    pub(super) fn update_source(
+        &self,
+        (f, v): (&'p Expr, &Value),
+        keys: &[Value],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> ValueSource {
+        let source = self.source_of(v);
+        if !self.in_diagnostic() || self.lazy.built_early.get() {
+            return source;
+        }
+        if self.interval_refuses(v, keys) {
+            return ValueSource::Unsourced;
+        }
+        let (Value::Fun(kv, _), [k]) = (v, keys) else {
+            return source;
+        };
+        let fails = |key: &&Value| value::eq(key, k, self.budget()).is_err();
+        let mut failing = kv.iter().map(|(key, _)| key).filter(fails);
+        let (Some(key), None) = (failing.next(), failing.next()) else {
+            return source;
+        };
+        let Ok(at) = self.origin(f, env, cx) else {
+            return source;
+        };
+        match &at.e.kind {
+            ExprKind::FuncCons(binds, _) if binds.len() == 1 => {
+                let keys = self.member_sources(&binds[0].set, &at.env, &at.cx);
+                self.member_source(&keys, key)
+            }
+            _ => source,
+        }
+    }
+
+    /// Whether the path `keys` from `v` leads through functions on intervals alone to one its next
+    /// key is no integer for
+    fn interval_refuses(&self, v: &Value, keys: &[Value]) -> bool {
+        let mut at = v.clone();
+        for k in keys {
+            if !matches!(
+                at,
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+            ) {
+                return false;
+            }
+            if !matches!(k, Value::Int(_)) {
+                return true;
+            }
+            match at.apply(k, self.budget()) {
+                Ok(Some(next)) => at = next,
+                Ok(None) | Err(_) => return false,
+            }
+        }
+        false
     }
 
     /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
@@ -343,6 +489,10 @@ impl<'p> Machine<'p> {
         match x {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
                 ValueSource::Unsourced
+            }
+            // an infinite set refuses any other value without asking it
+            Value::Lazy(l) if matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any) => {
+                self.receiver(a, x, env, cx)
             }
             _ => self.between(self.receiver(a, x, env, cx), self.receiver(b, y, env, cx)),
         }
@@ -367,6 +517,59 @@ impl<'p> Machine<'p> {
                 excepts: Vec::new(),
             })),
         }
+    }
+}
+
+/// An expression whose value others pass on unchanged, with where it is evaluated
+pub(super) struct Origin<'p, 'e> {
+    pub(super) e: &'p Expr,
+    pub(super) env: Env<'p>,
+    pub(super) cx: Ctx<'e>,
+}
+
+/// A chain of definitions longer than [`Machine::origin`] follows
+pub(super) struct ChainTooLong;
+
+/// The sources of a set's members
+pub(crate) enum MemberSources {
+    /// Every member's
+    All(ValueSource),
+    /// Each member as an enumeration writes it, with its source
+    Listed(Vec<(Value, ValueSource)>),
+}
+
+/// Whether `Tool.evalAppl` sets the source of what `e` builds, as it does of the tuples, records
+/// and sets it builds, and of the operand a set operator returns. Fingerprinting a state evaluates
+/// with no call-stack tool, which sets none
+fn builds_with_source(e: &Expr) -> bool {
+    matches!(
+        &e.kind,
+        ExprKind::Tuple(_)
+            | ExprKind::Record(_)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetMap(..)
+            | ExprKind::FuncSet(..)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Product(_)
+            | ExprKind::Builtin(
+                BuiltinId::Union
+                    | BuiltinId::Intersect
+                    | BuiltinId::SetMinus
+                    | BuiltinId::BigUnion
+                    | BuiltinId::Domain
+                    | BuiltinId::Subset,
+                _,
+            )
+    )
+}
+
+/// Whether `e` is a value written out, which any evaluation gives with no effect
+fn is_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Lit(_) | ExprKind::Const(_) => true,
+        ExprKind::Tuple(xs) | ExprKind::SetEnum(xs) => xs.iter().all(is_literal),
+        ExprKind::Record(fields) => fields.iter().all(|(_, x)| is_literal(x)),
+        _ => false,
     }
 }
 

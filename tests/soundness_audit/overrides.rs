@@ -2,7 +2,7 @@
 
 use crate::gen_error_class::{Answer as Whole, assert_answers};
 use crate::startup_checks::{
-    Answer, JAVA, NO_EFFECTS, NO_VALUES, Shown, assert_refused_everywhere, assert_tlc_or_stop,
+    Answer, NO_LAYOUT, NO_VALUES, Shown, assert_refused_everywhere, assert_tlc_or_stop,
     assert_tlc_or_stop_showing,
 };
 use crate::support::{Verdict, assert_startup_verdict as assert_verdict};
@@ -47,7 +47,7 @@ Inv == /\ x = "Xab"
         CFG,
         &[],
         Answer::ForcedDecline(
-            "unbounded recursion: LET definition flatten!app is recursive",
+            "unsupported feature: SequencesExt!ReplaceFirstSubSeq, a Java method without a proven operand plan",
             &Answer::Ok(1, 2),
         ),
     );
@@ -70,7 +70,7 @@ Inv == x = <<1>>
         &format!("{CFG}CONSTANT SubSeqs <- Empty\n"),
         &[],
         Answer::ForcedDecline(
-            "SequencesExt!ReplaceFirstSubSeq, a Java method without a proven operand plan",
+            "unsupported feature: SequencesExt!ReplaceFirstSubSeq, a Java method without a proven operand plan",
             &Answer::Ok(1, 2),
         ),
     );
@@ -82,8 +82,10 @@ Inv == x = <<1>>
         &Whole::new(0, (1, 2, 1)),
     );
 
-    let is_prefix = "SequencesExt!IsPrefix, a Java method without a proven operand plan";
-    let contains = "SequencesExt!Contains, a Java method without a proven operand plan";
+    let is_prefix =
+        "unsupported feature: SequencesExt!IsPrefix, a Java method without a proven operand plan";
+    let contains =
+        "unsupported feature: SequencesExt!Contains, a Java method without a proven operand plan";
     // the sequence length changes at runtime. Java compares only present
     // elements, stopping at the first mismatch or the first hit
     let spec = r#"---- MODULE M ----
@@ -131,11 +133,11 @@ Inv == /\ IsPrefix(x,x)
                 why,
                 &Answer::Error {
                     exit: 75,
-                    trace: &["[a |-> 1]"],
+                    trace: &[],
                 },
             ),
         );
-        let whole = Whole::new(75, (1, 1, 1)).trace(&["x = [a |-> 1]"]);
+        let whole = Whole::new(75, (1, 1, 1));
         assert_answers(call, &spec, CFG, &[], &whole);
     }
 }
@@ -308,12 +310,7 @@ fn an_unscoped_standard_override_misses_a_local_instance() {
                 property: "Inv",
                 trace,
             };
-            let local = if what == "function set" {
-                Answer::ForcedDecline("enumerating an infinite set", &Answer::Ok(1, 2))
-            } else {
-                Answer::Ok(1, 2)
-            };
-            for (import, want) in [("LOCAL INSTANCE", local), ("EXTENDS", violated)] {
+            for (import, want) in [("LOCAL INSTANCE", Answer::Ok(1, 2)), ("EXTENDS", violated)] {
                 let what = format!("{what}, {replace}, {import}");
                 assert_tlc_or_stop(&what, spec, &cfg, &[("Z", &z(import))], want);
             }
@@ -387,14 +384,6 @@ fn an_instance_substitution_reads_nat_where_it_is_written() {
             },
         ),
     ] {
-        let want = if import == "LOCAL INSTANCE" {
-            Answer::ForcedDecline(
-                "unsupported feature: an infinite set as a value",
-                &Answer::Ok(1, 2),
-            )
-        } else {
-            want
-        };
         let what = format!("substitution, Z by {import}");
         assert_tlc_or_stop(&what, &spec, cfg, &[("Z", &z(import)), ("B", b)], want);
     }
@@ -492,16 +481,7 @@ fn copied_references_keep_their_declarations() {
     module_bindings::cases(|case, root, cfg, z, b, outcome| {
         let want = match outcome {
             Outcome::Pass => Answer::Ok(1, 2),
-            Outcome::PassJava => Answer::ForcedDecline(JAVA, &Answer::Ok(1, 2)),
-            Outcome::InfiniteArgument => Answer::ForcedDecline(
-                "unsupported feature: an infinite set as a value",
-                &Answer::Violated {
-                    exit: 12,
-                    property: "Inv",
-                    trace: &["200"],
-                },
-            ),
-            Outcome::InitialViolation => Answer::Violated {
+            Outcome::InfiniteArgument | Outcome::InitialViolation => Answer::Violated {
                 exit: 12,
                 property: "Inv",
                 trace: &["200"],
@@ -658,8 +638,8 @@ fn java_arity_error(method: &str, detail: &str) -> String {
 /// TLC takes a Java method of any arity on the right of a `<-` and meets the mismatch only
 /// where it applies it (TLC 2026.11): `+ <- [Z] EmptyBag`, `Len` or `STRING` evaluates the
 /// arguments of Z's Add where it is applied, printing "a" and "b", then stops Init with the
-/// method handle's error (exit 75, no state), and passes where Add is not applied (exit 0, 1
-/// distinct, 2 generated); a value in place of `+` skips the arguments, printing nothing
+/// method handle's error (exit 75, no state), printing both again as it locates the error, and
+/// passes where Add is not applied (exit 0, 1 distinct, 2 generated); a value in place of `+` skips the arguments, printing nothing
 #[test]
 fn a_java_method_of_another_arity_fails_where_it_is_applied() {
     let z = "---- MODULE Z ----\nEXTENDS Naturals\nAdd(a, b) == a + b\n====\n";
@@ -691,7 +671,7 @@ fn a_java_method_of_another_arity_fails_where_it_is_applied() {
     ] {
         let entry = format!("+ <- [Z] {by}");
         let applied = Answer::ForcedDecline(
-            NO_EFFECTS,
+            NO_LAYOUT,
             &Answer::Error {
                 exit: 75,
                 trace: &[],
@@ -699,7 +679,7 @@ fn a_java_method_of_another_arity_fails_where_it_is_applied() {
         );
         let message = java_arity_error(method, detail);
         let shown = Shown {
-            prints: &["\"a\"", "\"b\""],
+            prints: &["\"a\"", "\"b\"", "\"a\"", "\"b\""],
             message: Some(&message),
         };
         assert_tlc_or_stop_showing(&entry, &printing, &cfg(&entry), &[("Z", z)], applied, shown);
@@ -716,7 +696,10 @@ fn a_java_method_of_another_arity_fails_where_it_is_applied() {
         &printing,
         &cfg("+ <- [Z] TRUE"),
         &[("Z", z)],
-        Answer::Ok(1, 2),
+        Answer::ForcedDecline(
+            "unsupported effect: an argument with effects, which TLC evaluates at each use",
+            &Answer::Ok(1, 2),
+        ),
         Shown::default(),
     );
 }
@@ -724,7 +707,8 @@ fn a_java_method_of_another_arity_fails_where_it_is_applied() {
 /// TLC holds `STRING` as the Java method `Strings.STRING()`, not as a value (TLC 2026.11): a
 /// `<-` of it on an operator of no arguments reads the set of strings (`"a" \in F`, exit 0, 1
 /// distinct, 2 generated), and on `F(a)`, scoped or not, or on a constant `C(_)`, a use
-/// evaluates its argument, printing "arg", then stops Init (exit 75, no state); an unused
+/// evaluates its argument, printing "arg", then stops Init (exit 75, no state), printing "arg"
+/// again as it locates the error; an unused
 /// `F(a)` passes
 #[test]
 fn string_replaces_an_operator_as_a_java_method() {
@@ -740,11 +724,11 @@ fn string_replaces_an_operator_as_a_java_method() {
         "cannot convert MethodHandle()Value to (Value[])Value",
     );
     let applied = Shown {
-        prints: &["\"arg\""],
+        prints: &["\"arg\"", "\"arg\""],
         message: Some(&message),
     };
     let error = Answer::ForcedDecline(
-        NO_EFFECTS,
+        NO_LAYOUT,
         &Answer::Error {
             exit: 75,
             trace: &[],
@@ -981,12 +965,22 @@ fn a_use_bound_to_tlcget_is_read_at_tlcgets_level() {
         )
     };
     let cfg = "INIT Init\nNEXT Next\nCONSTANT Foo <- TLCGet\n";
-    for (init, next, want) in [
-        ("Foo(\"level\") = 1", "x' = x", Answer::Ok(0, 0)),
-        ("x = 0 /\\ Foo(\"level\") = 1", "x' = x", Answer::Ok(0, 0)),
-        ("x = 0", "Foo(\"level\") = 1 /\\ x' = x", Answer::Ok(1, 2)),
+    let register = r#"unsupported effect: the named TLC register "level""#;
+    for (init, next, want, why) in [
+        ("Foo(\"level\") = 1", "x' = x", Answer::Ok(0, 0), NO_LAYOUT),
+        (
+            "x = 0 /\\ Foo(\"level\") = 1",
+            "x' = x",
+            Answer::Ok(0, 0),
+            register,
+        ),
+        (
+            "x = 0",
+            "Foo(\"level\") = 1 /\\ x' = x",
+            Answer::Ok(1, 2),
+            register,
+        ),
     ] {
-        let why = "unsupported effect: TLCGet reads TLC's registers or statistics, whose order no compiled search fixes";
         let want = Answer::ForcedDecline(why, &want);
         assert_tlc_or_stop(init, &tla(init, next), cfg, &[], want);
     }
@@ -1009,7 +1003,7 @@ fn a_scoped_replacement_of_a_java_method_keeps_the_method_for_another_name() {
         cfg,
         &[],
         Answer::ForcedDecline(
-            "TLCExt!TLCFP, a Java method without a proven operand plan",
+            "unsupported feature: TLCExt!TLCFP, a Java method without a proven operand plan",
             &Answer::Ok(1, 2),
         ),
     );

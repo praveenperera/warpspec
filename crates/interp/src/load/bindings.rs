@@ -16,7 +16,7 @@ use warpspec_sema::scopes::Scopes;
 use warpspec_syntax::lower::{self, Ast, Instance, InternalRef, Module, Name, QualifiedName};
 use warpspec_syntax::resolved::DeclKey;
 
-use super::{L, Loader, config, refused_reference, unsupported, value_err};
+use super::{ConfigFault, L, Loader, config, refused_reference, unsupported, value_err};
 use crate::value::{Dom, Items, Value};
 
 /// The lowered spelling of a name SANY spells canonically, which the loaded definitions
@@ -614,9 +614,10 @@ impl Loader<'_> {
                 name: n,
             };
             if !matches!(plan.lookup(occurrence).source, Source::Declaration(_)) {
-                return Err(config(format!(
-                    "the constant {n}, which the cfg gives no value"
-                )));
+                return Err(config(
+                    ConfigFault::General,
+                    format!("the constant {n}, which the cfg gives no value"),
+                ));
             }
         }
         Ok(())

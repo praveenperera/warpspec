@@ -186,10 +186,6 @@ fn a_liveness_atom_error_exits_255_with_tlcs_totals() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                let pruned = name == "LiveInitPruneDiv";
-                if left_to_interpreter(&at, (b, extra), pruned, out.status.code(), &v) {
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], kind, "{at}");
@@ -2285,6 +2281,7 @@ fn check_deferred_atom(init: &str, next: &str, action: &str, goal: &str, want: D
     check_witness_atom(init, next, action, goal, want, AtomSupport::Interpreter);
 }
 
+#[derive(Clone, Copy)]
 enum AtomSupport {
     Interpreter,
     All,
@@ -2394,11 +2391,12 @@ fn deferred_filter_errors_depend_on_the_operation() {
 /// A later check reports the predecessor for both runtime and module errors
 #[test]
 fn deferred_values_in_the_initial_state_and_successor() {
+    use AtomSupport::{All, Interpreter};
     use DeferredAtom::{Module, Successor, Undefined};
 
-    let check = |init, action: &str, initial| {
-        check_deferred_atom(init, "x", action, "y = 1", initial);
-        check_deferred_atom(init, "x", action, "y = 0", Successor);
+    let check = |init, action: &str, initial, support| {
+        check_witness_atom(init, "x", action, "y = 1", initial, support);
+        check_witness_atom(init, "x", action, "y = 0", Successor, support);
     };
     for (init, read) in [
         (FUNCTION, r"UNCHANGED (x = [k \in {1} |-> 0])"),
@@ -2409,12 +2407,14 @@ fn deferred_values_in_the_initial_state_and_successor() {
             init,
             &format!(r"x' = [k \in {{1}} |-> y'] /\ {read}"),
             Undefined,
+            All,
         );
     }
     check(
         "0",
         r"\E f \in {[k \in {1, 2} |-> 1 \div 0]} : f[1] = 0",
         Module,
+        All,
     );
 
     // the outer set can be built before the witness is read or inside UNCHANGED
@@ -2435,11 +2435,13 @@ fn deferred_values_in_the_initial_state_and_successor() {
             "{}",
             &format!(r"x' = ({stored}) /\ UNCHANGED ({key} \in x)"),
             Undefined,
+            Interpreter,
         );
         check(
             "{}",
             &format!(r"x' = {filter} /\ UNCHANGED ({key} \in ({inline}))"),
             Undefined,
+            Interpreter,
         );
     }
 }

@@ -301,6 +301,16 @@ pub enum CheckMode {
     Conform,
 }
 
+impl CheckMode {
+    /// Whether TLC runs the mode on its simulator, which walks behaviors
+    pub const fn simulates(self) -> bool {
+        match self {
+            CheckMode::Simulate | CheckMode::Generate => true,
+            CheckMode::Bfs | CheckMode::Dfid | CheckMode::Continue | CheckMode::Conform => false,
+        }
+    }
+}
+
 /// Whether a mode checks each initial state as Init gives it, or computes all of Init first
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InitBatch {

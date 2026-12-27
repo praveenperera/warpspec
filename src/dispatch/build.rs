@@ -10,6 +10,7 @@ use super::{CheckEffects, Engine, Path, Plan, Prepared, Run, eligibility, lower_
 use crate::cache::{CodeUse, Store};
 use crate::report;
 use crate::request::{Backend, Cpu, Mode, Request};
+use crate::runner::rustc;
 use std::path::Path as FilePath;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -77,7 +78,7 @@ impl EffectObserver for Withheld {
 
 /// What a build came to
 enum Outcome {
-    /// Startup settled the check, whose own answer stands
+    /// The check ended with no build: startup settled it, or nothing here can compile it
     Settled(report::Completion),
     /// The model compiled, with the cache entry that keeps its code unless the cache is off
     Built(Engine, Option<CodeUse>),
@@ -200,6 +201,7 @@ fn build(
         Ok(prepared) => prepared,
         Err(Run::Declined(why)) => return declined(why),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+        Err(Run::NoCargo) => return Ok(Outcome::Settled(report::Completion::NoCargo)),
     };
     match prepared {
         Prepared::Jit(_, code) => Ok(Outcome::Built(engine, code)),
@@ -212,9 +214,13 @@ fn build(
                     Stop::Unsupported(nothing("the cache has no entry to keep the runner in"))
                 })?;
             let building = Instant::now();
-            let runner = keyed
-                .runner(&source)
-                .map_err(|e| Stop::Fault(format!("build the rustc runner: {e:#}")))?;
+            let runner = match keyed.runner(&source) {
+                Ok(runner) => runner,
+                Err(e) if e.is::<rustc::NoCargo>() => {
+                    return Ok(Outcome::Settled(report::Completion::NoCargo));
+                }
+                Err(e) => return Err(Stop::Fault(format!("build the rustc runner: {e:#}"))),
+            };
             if !runner.code.hit {
                 output.spent_building(building.elapsed());
             }

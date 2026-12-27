@@ -21,6 +21,7 @@ use super::super::{
 };
 use super::index::{Indexed, Substitution};
 use crate::eval::{CachePlan, MemoShape};
+use crate::tlc_eval::Detached;
 
 /// Output of stage 2 (`resolve`), consumed by stage 3 (`check`)
 pub(super) struct Resolved<'a> {
@@ -306,6 +307,12 @@ impl<'a> Indexed<'a> {
                 && let Some(shape) = MemoShape::of(&op.body.kind)
             {
                 cache_plan[i].state_memo = Some((read_vars[i].iter().copied().collect(), shape));
+            }
+        }
+        let wrapped = |id: OpId| op_wrapped.get(id.index()).copied().unwrap_or(false);
+        if let Some(detached) = Detached::new(&ops, &[], wrapped) {
+            for (i, plan) in cache_plan.iter_mut().enumerate() {
+                plan.context = detached.context_use(OpId::from_index(i));
             }
         }
         for op in &mut ops {

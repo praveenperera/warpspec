@@ -24,11 +24,11 @@ use super::apart::{Apart, record_apart};
 use super::let_instances::expand_let_instances;
 use super::possible::POSSIBLE_MODULE;
 use super::{
-    L, LoadMode, Loader, Options, Program, StandardScope, bindings, config, is_standard_op, locals,
-    unsupported,
+    ConfigFault, L, LoadMode, Loader, Options, Program, StandardScope, bindings, config,
+    is_standard_op, locals, unsupported,
 };
 use crate::bundled;
-use crate::check::Stop;
+use crate::check::{SpecError, Stop};
 use crate::value::Interner;
 
 /// Loads the spec `spec` under the cfg `cfg` for `mode`
@@ -120,7 +120,7 @@ fn load_inner(
     let checked = check_file(spec, &graph);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
-        return Err(Stop::Spec(errors.join("\n")));
+        return Err(Stop::Spec(SpecError::Written(errors.join("\n"))));
     }
     // standard and proof modules follow the same shared rule as `warpspec-gen` (`Loaded::of`):
     // unmodified copies (per `same_module_text`) are built-in, local proof modules holding only
@@ -253,7 +253,7 @@ fn load_inner(
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // TLC checks the cfg against the spec once, in its own order, before anything reads it
     let lowered = warpspec_sema::cfg::from_config(cfg.clone()).map_err(|e| match e {
-        warpspec_sema::CfgError::Config(m) => config(m),
+        warpspec_sema::CfgError::Config(m) => config(ConfigFault::General, m),
         warpspec_sema::CfgError::TooBig(n) => {
             numeral_error(opts.integers, &n, crate::NumeralSite::Cfg)
         }
@@ -261,7 +261,7 @@ fn load_inner(
         e @ warpspec_sema::CfgError::TableRowAfterValue { .. } => unsupported(e.to_string()),
     })?;
     let plan_error = |e: PlanError| match e {
-        PlanError::Config(m) => config(m),
+        PlanError::Config(m) => config(ConfigFault::General, m),
         PlanError::Refusal(m) => unsupported(m.to_string()),
     };
     // the modules TLC processes the cfg against, those it loads to write a trace included
@@ -269,7 +269,7 @@ fn load_inner(
         warpspec_syntax::tlc_loaded_modules(spec, library, opts.generate_spec_te).map_err(
             |errors| {
                 let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
-                Stop::Spec(errors.join("\n"))
+                Stop::Spec(SpecError::Written(errors.join("\n")))
             },
         )
     };
@@ -289,7 +289,7 @@ fn load_inner(
     let clashes = locals::Clashes::of(&sources, checked.root(), &option_only);
     let resolved = checked
         .spec()
-        .ok_or_else(|| Stop::Spec("the spec SANY accepted has no resolved graph".to_string()))?;
+        .ok_or_else(|| Stop::Spec("the spec SANY accepted has no resolved graph".into()))?;
     let sany = LoadedModules::of(&resolved, &loaded).map_err(plan_error)?;
     let plan =
         SpecProcessor::plan(sany, &lowered.base, &lowered.scoped_values).map_err(plan_error)?;
@@ -610,20 +610,17 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
             continue;
         }
         scope.bindings.implicit(&mut inst, &group);
-        // a parameterized instance's definitions take its parameters first; one of a module
-        // with variables is left unexpanded, as a parameter may then stand for a variable,
-        // which the substitutions here do not thread through
+        // a parameterized instance's definitions take its parameters first, and so does the
+        // substitution of a variable one of them stands for
         let expanded = scope
             .let_overrides
             .check_context(&inst, &group)
             .and_then(|_| {
                 if inst.params.is_empty() {
-                    lower::expand(&inst, &group)
-                } else if group.iter().any(|g| !g.variables.is_empty()) {
-                    Err(format!("INSTANCE {} declares variables", inst.module))
-                } else {
-                    lower::pinst::expand(&inst, &group)
+                    return lower::expand(&inst, &group);
                 }
+                inst = lower::pinst::variable_params(&inst, &group)?;
+                lower::pinst::expand(&inst, &group)
             });
         match expanded {
             Ok(x) => {

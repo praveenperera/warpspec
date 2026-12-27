@@ -3949,7 +3949,7 @@ fn tlcfp_is_tlcs_under_the_runs_polynomial() {
         assert_eq!(code, Some(10), "{backend} -fp 0: {text}");
         assert!(
             text.contains(
-                "Error: Assumption line 6, col 8 to line 6, col 45 of module TlcfpValues is false\n"
+                "Error: Assumption line 6, col 8 to line 6, col 45 of module TlcfpValues is false.\n"
             ),
             "{backend} -fp 0: {text}"
         );
@@ -5046,6 +5046,90 @@ fn dfid_reports_the_initial_set_comparison_error() {
         "{text}"
     );
     assert!(!text.contains("State 1:"), "{text}");
+}
+
+/// TLC says which level its depth-first search starts before anything it evaluates there prints,
+/// with `-tool` too, and the prints of the states it checks again come after the next level's
+/// start. The compilers refuse the prints before they show a level
+#[test]
+fn dfid_starts_each_level_before_its_prints() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(
+        work.path().join("Levels.tla"),
+        "---- MODULE Levels ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         Init == x = 0 /\\ PrintT(\"init\")\n\
+         Next == x < 3 /\\ PrintT(<<\"next\", x>>) /\\ x' = x + 1\n\
+         Below == PrintT(<<\"inv\", x>>) /\\ x < 2\n====\n",
+    )
+    .expect("write the spec");
+    let steps = "INIT Init\nNEXT Next\n";
+    for (cfg, checks) in [("Levels.cfg", ""), ("Below.cfg", "INVARIANT Below\n")] {
+        std::fs::write(work.path().join(cfg), format!("{steps}{checks}")).expect("write the cfg");
+    }
+    let init = "Finished computing initial states: 1 states generated, with 1 of them distinct.";
+    let two = "Starting level 2: 1 states generated, 1 distinct states found.";
+    let three = "Starting level 3: 2 states generated, 2 distinct states found.";
+    let totals = "4 states generated, 3 distinct states found.";
+    let passes = [
+        r#""init""#,
+        init,
+        two,
+        r#"<<"next", 0>>"#,
+        three,
+        r#"<<"next", 0>>"#,
+        r#"<<"next", 1>>"#,
+        totals,
+    ];
+    let fails = [
+        r#""init""#,
+        r#"<<"inv", 0>>"#,
+        init,
+        two,
+        r#"<<"next", 0>>"#,
+        r#"<<"inv", 1>>"#,
+        three,
+        r#"<<"next", 0>>"#,
+        r#"<<"next", 1>>"#,
+        r#"<<"inv", 2>>"#,
+        totals,
+    ];
+    let shown = |text: &str| -> Vec<String> {
+        let told = |l: &&str| {
+            l.starts_with(['"', '<'])
+                || l.starts_with("Finished computing")
+                || l.starts_with("Starting level")
+                || l.ends_with("distinct states found.")
+        };
+        text.lines().filter(told).map(String::from).collect()
+    };
+    for (cfg, depth, exit, want) in [
+        ("Levels.cfg", "3", 0, &passes[..]),
+        ("Below.cfg", "9", 12, &fails[..]),
+    ] {
+        for form in [&[][..], &["-tool"]] {
+            let args = [&["-config", cfg, "-dfid", depth], form, &["Levels"]].concat();
+            for backend in ["interp", "auto"] {
+                let out = tlc_on(backend, work.path(), &args);
+                let text = stdout(&out);
+                assert_eq!(
+                    out.status.code(),
+                    Some(exit),
+                    "{args:?} on {backend}: {text}"
+                );
+                assert_eq!(shown(&text), want, "{args:?} on {backend}: {text}");
+            }
+            for backend in BACKENDS {
+                let out = tlc_on(backend, work.path(), &args);
+                let text = stdout(&out);
+                assert_eq!(out.status.code(), Some(1), "{args:?} on {backend}: {text}");
+                assert!(
+                    text.contains("unsupported effect: the compilation is granted no effects"),
+                    "{args:?} on {backend}: {text}"
+                );
+                assert!(shown(&text).is_empty(), "{args:?} on {backend}: {text}");
+            }
+        }
+    }
 }
 
 /// Under the cfg's VIEW, `warpspec tlc` checks in one worker's queue order, as TLC's default of
@@ -7168,7 +7252,8 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
         "{f:#?}"
     );
     // -maxSetSize 2: TLC's ValueVec starts at capacity 10 so 8-element comprehensions and
-    // 4-element unions pass. The JIT declines the 11-element comprehension
+    // 4-element unions pass. Init itself lists the 11-element comprehension, so the original
+    // Init walk settles it with TLC's error under the JIT as well
     for (spec_path, want_code, decline, want_stats) in [
         (
             "crates/interp/tests/specs/WideSetsMap8",
@@ -7185,7 +7270,7 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
         (
             "crates/interp/tests/specs/WideSetsMap11",
             75,
-            Some("set size: building 11 entries may pass TLC's limit of 10"),
+            None,
             "0 states generated, 0 distinct states found, 0 states left on queue.",
         ),
     ] {
@@ -7266,14 +7351,15 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
     // and raises its evaluation error (exit 75, x = 0), fingerprints the same product kept
     // in a state only after generating it, and walks (1..12) and (1..1000001) member by
     // member for \subseteq Nat (exit 0). The compiled model cannot tell how TLC built a set,
-    // so it refuses the listings (exit 1) rather than answer differently
+    // so the original Init walk settles a listing an initial state makes, and the compiled
+    // backends refuse one that only a later state makes (exit 1) rather than answer differently
     let ok = "2 states generated, 1 distinct states found, 0 states left on queue.";
     let invariant = "1 states generated, 1 distinct states found, 1 states left on queue.";
     for (spec_path, code, decline, stats) in [
         (
             "crates/interp/tests/specs/EvalProductBound",
             75,
-            Some("set size: building 16 entries may pass TLC's limit of 11"),
+            None,
             invariant,
         ),
         (
@@ -7286,7 +7372,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/StateProductBound",
             75,
-            Some("set size: building 16 entries may pass TLC's limit of 11"),
+            None,
             "1 states generated, 0 distinct states found, 0 states left on queue.",
         ),
         ("crates/interp/tests/specs/RangeBound", 0, None, ok),
@@ -7344,6 +7430,34 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                     "{spec_path} ({backend}): {f:#?}"
                 );
             }
+        }
+    }
+    // Next lists the product only where the state admits it, so Init settles nothing
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = Cardinality(TLCEval((1..4) \\X (1..4)))\n====\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &["-tool", "-workers", "1", "-maxSetSize", "11", "M"],
+        );
+        if BACKENDS.contains(&backend) {
+            assert_tool_decline(
+                &out,
+                "set size: building 16 entries may pass TLC's limit of 11",
+            );
+        } else {
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
+            assert!(
+                text.contains("Attempted to construct a set with too many elements (>11)."),
+                "{backend}: {text}"
+            );
         }
     }
 }

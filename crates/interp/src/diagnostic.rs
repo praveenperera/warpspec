@@ -466,6 +466,44 @@ impl Machine<'_> {
         })
     }
 
+    /// Notes that TLC failed to list a set past `-maxSetSize` that a variable of the state `t`
+    /// holds, taking its fingerprint with no VIEW or SYMMETRY, and whether that is what `fault`
+    /// is. `ModelChecker.DoInitFunctor` keeps the exception and the walk unwinds normally, so no
+    /// call stack is frozen and only the set's own source says where it is
+    pub(crate) fn unlisted_variable(&self, t: &[Value], fault: &Fault) -> bool {
+        if self.calls.pass.get() != Some(DiagnosticPass::Init) {
+            return false;
+        }
+        let mut sourced = t.iter().enumerate().filter(|(_, v)| !is_scalar(v));
+        let (Some((var, Value::Lazy(l))), None) = (sourced.next(), sourced.next()) else {
+            return false;
+        };
+        if !crate::render::unlisted(self.prog, l) {
+            return false;
+        }
+        let built = self.calls.built.borrow().get(var).copied();
+        let stack = match built {
+            Some(ValueSource::Built(site)) => match self.prog.locations.get(&site.expr()) {
+                Some(source) => DiagnosticStack::State {
+                    source: source.clone(),
+                },
+                None => return false,
+            },
+            Some(ValueSource::Unsourced) => DiagnosticStack::Nested(Vec::new()),
+            Some(ValueSource::Closure(_) | ValueSource::Unknown) | None => return false,
+        };
+        let Ok(fault) = CheckError::raised(fault.clone()) else {
+            return false;
+        };
+        self.calls.failure.replace(Some(Frozen {
+            diagnostic: EvaluationDiagnostic { fault, stack },
+            doubt: None,
+            unwound: true,
+            top: None,
+        }));
+        true
+    }
+
     /// `fault`, raised comparing the permuted images of state `built` under SYMMETRY. TLC
     /// raises it through the innermost value holding a source, which a part a permutation
     /// leaves as it is keeps, so an error is raised where it is only where no part of the
@@ -666,10 +704,13 @@ impl Machine<'_> {
     /// keeping every expression the pass pushes from here for [`Self::keep_frozen_pushes`]
     pub(crate) fn diagnostic_going_on(&self, fault: &CheckError) -> EvaluationDiagnostic {
         let held = self.frozen_failure(fault);
-        self.calls.gone_on.replace(Some(GoneOn {
-            top: held.top,
-            pushed: Vec::new(),
-        }));
+        // an exception raised outside every expression froze no stack
+        if held.top.is_some() {
+            self.calls.gone_on.replace(Some(GoneOn {
+                top: held.top,
+                pushed: Vec::new(),
+            }));
+        }
         held.diagnostic
     }
 

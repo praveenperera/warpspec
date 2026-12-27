@@ -105,6 +105,12 @@ mod assigned;
 #[path = "soundness_audit/startup_checks.rs"]
 mod startup_checks;
 
+#[path = "soundness_audit/tool_answers.rs"]
+mod tool_answers;
+
+#[path = "soundness_audit/tlc_eval.rs"]
+mod tlc_eval;
+
 #[path = "soundness_audit/liveness_after_stop.rs"]
 mod liveness_after_stop;
 #[path = "soundness_audit/liveness_atoms.rs"]

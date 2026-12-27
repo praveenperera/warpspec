@@ -15,7 +15,7 @@ mod totals;
 pub(crate) mod transcript;
 use crate::dispatch::{CheckEffects, Engine, Path};
 
-use crate::progress::{self, Human, Reporter, Search};
+use crate::progress::{self, Deepening, Human, Reporter, Search};
 use crate::request::{Backend, Cpu, Mode, Request};
 pub(crate) use answer::Answer;
 use diagnostics::Diagnostics;
@@ -37,6 +37,8 @@ use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
 pub(crate) enum Completion {
     Paused,
     RunnerFault(String),
+    /// The rustc runner cannot be compiled for want of cargo
+    NoCargo,
     Answer(Answer),
     Overflow(stop::Overflow),
     Encoding {
@@ -144,6 +146,8 @@ pub(crate) struct Output {
     usage_mode: Option<&'static str>,
     json: bool,
     pub(crate) dfid: Option<Dfid>,
+    /// The levels a depth-first search started, once its live reports ended
+    deepened: Vec<Deepening>,
     pub(crate) index: Option<warpspec_abi::wire::VisitedIndex>,
     /// What the compiled search's liveness pass used
     pub(crate) liveness: Option<warpspec_abi::wire::LivenessStats>,
@@ -419,7 +423,9 @@ impl Output {
             (None, Some(note)) => eprintln!("{note}"),
             (_, None) => {}
         }
+        self.deepened = progress::take_deepened();
     }
+
     /// Records the cache entry the compiled code came from, once its runner has exited
     pub(crate) fn cached(&mut self, code: Option<crate::cache::CodeUse>) {
         self.cache = code;
@@ -481,6 +487,7 @@ impl Output {
             usage_mode: None,
             json,
             dfid: None,
+            deepened: Vec::new(),
             index: None,
             liveness: None,
             hint: None,
@@ -519,6 +526,7 @@ impl Output {
                 ExitCode::from(3)
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
+            Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
             Ok(Completion::Answer(answer)) => self.settle(answer, &startup, effects, state_dump),
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, &startup),
             Ok(Completion::Encoding { name, limit }) => {

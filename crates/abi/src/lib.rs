@@ -434,6 +434,7 @@ mod tests {
             StopKind::Spec,
             StopKind::Config,
             StopKind::InvariantLevel,
+            StopKind::Tautology,
             StopKind::Generation,
             StopKind::Build,
             StopKind::GpuUnavailable,

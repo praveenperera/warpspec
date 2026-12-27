@@ -33,13 +33,13 @@ pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
 pub use limits::{Limits, Progress};
 pub use report::{
-    CheckMessages, InitCount, Outdegree, POSSIBLE_REGISTER, PossibleRegisters, PrintAt, PrintEntry,
-    PrintLog, PrintPhase, RecoveredTrace, Report, Stats, Trace,
+    CheckMessages, InitCount, InitialAction, Outdegree, POSSIBLE_REGISTER, PossibleRegisters,
+    PrintAt, PrintEntry, PrintLog, PrintPhase, RecoveredTrace, Report, Stats, Trace,
 };
-pub use stop::{NumeralSite, Stop};
+pub use stop::{NumeralSite, SpecError, Stop};
 pub use verdict::{
     CheckError, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
-    InvariantErrorAt, Lasso, NextCause, PropertyKind, Pruner, Replay, Verdict,
+    InvariantErrorAt, Lasso, NextCause, NonBooleanInit, PropertyKind, Pruner, Replay, Verdict,
 };
 pub use warpspec_sema::startup::UnderSymmetry;
 

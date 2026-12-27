@@ -1449,10 +1449,10 @@ enum Job {
     Init(InitJob),
 }
 
-/// Members `members` of Init's first choice ([`crate::action::Fork`]), each walked by one
-/// worker
+/// Members of Init's first choice ([`crate::action::Fork`]), each walked by one worker
 struct InitJob {
-    members: Range<u128>,
+    /// The members the coordinator listed, so no worker evaluates the choice's set
+    members: Encoded,
     /// Whether a worker evaluates the invariants on each state it finds, which it may only
     /// where they read no `TLCGet("level")`, no VIEW is fingerprinted and no SYMMETRY applies
     check_invs: bool,
@@ -1771,19 +1771,45 @@ impl ParPool {
 }
 
 impl ParPool {
-    /// Walks members `members` of Init's first choice on the workers: the states of each
-    /// member they finished, from the first, decoded in Init's order, and what follows them
+    /// Walks `members` of Init's first choice on the workers: the states of each member they
+    /// finished, from the first, decoded in Init's order, and what follows them
     pub(crate) fn init_window(
         &self,
         m: &Machine<'_>,
         prog: &Program,
-        members: Range<u128>,
+        members: &[Value],
         check_invs: bool,
     ) -> R<Window> {
-        let n = usize::try_from(members.end - members.start).expect("a window fits in memory");
-        let results = (0..n).map(|_| Mutex::new(None)).collect();
+        let mut encoded = self.encoded();
+        let mut unshared = false;
+        for x in members {
+            // a value a worker cannot hold as this thread does leaves its member to this one
+            if !encodable(x) {
+                unshared = true;
+            } else {
+                let range = encode_state(
+                    &mut encoded.buf,
+                    std::slice::from_ref(x),
+                    self.base_atoms.len(),
+                    &mut unshared,
+                );
+                encoded.ranges.push(range);
+            }
+            if unshared {
+                self.reuse_states(encoded);
+                return Ok(Window {
+                    done: Vec::new(),
+                    then: WindowEnd::HandBack,
+                });
+            }
+            // the members left out wait for the next window
+            if encoded.buf.len() > INIT_WINDOW_BYTES {
+                break;
+            }
+        }
+        let results = encoded.ranges.iter().map(|_| Mutex::new(None)).collect();
         let Job::Init(job) = self.finish(Job::Init(InitJob {
-            members,
+            members: encoded,
             check_invs,
             cursor: AtomicUsize::new(0),
             last: AtomicUsize::new(usize::MAX),
@@ -1793,6 +1819,7 @@ impl ParPool {
         else {
             unreachable!();
         };
+        self.reuse_states(job.members);
         let mut done = Vec::new();
         for slot in job.results {
             let (buf, states) = match slot.into_inner().expect("init result slot") {
@@ -1926,7 +1953,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                     run_expand_job(&m, &prog, &props, &perms, &atoms, base_ranked, &mut buf, ej)
                 }
                 Job::CheckInvs(ij) => run_inv_job(&m, &prog, &props, &atoms, base_ranked, ij),
-                Job::Init(ij) => run_init_job(&m, &prog, &props, base_ranked, ij),
+                Job::Init(ij) => run_init_job(&m, &prog, &props, &atoms, ij),
             }
             drop(job);
             let mut st = shared.mu.lock().expect("pool mutex");
@@ -2467,120 +2494,192 @@ fn expand_one_parent<'p>(
     }
 }
 
+/// The states one worker finds of the member of Init's first choice it is walking
+#[derive(Default)]
+struct MemberWalk {
+    /// The member's place in the window
+    at: usize,
+    buf: Vec<u8>,
+    states: Vec<(Range<usize>, bool)>,
+    /// The bytes this member charged the window
+    charged: usize,
+    /// Why the walk stopped before the member's end, if it did
+    left: Option<Left>,
+}
+
+/// Why a worker leaves a member of Init's first choice
+#[derive(Clone, Copy)]
+enum Left {
+    GiveUp,
+    Deferred,
+}
+
+/// The members of a window one worker claims, in order, as its one walk of Init asks for them
+struct Claims<'j, 'm, 'p> {
+    m: &'m Machine<'p>,
+    prog: &'p Program,
+    atoms: &'j [Atom],
+    job: &'j InitJob,
+    walk: &'j RefCell<MemberWalk>,
+    /// The member being walked
+    at: Option<usize>,
+}
+
+impl Claims<'_, '_, '_> {
+    /// Claims the next member, unless the window ends before it
+    fn claim(&mut self) -> Option<usize> {
+        let idx = self.job.cursor.fetch_add(1, Ordering::Relaxed);
+        let within = idx < self.job.results.len() && idx <= self.job.last.load(Ordering::Relaxed);
+        self.at = within.then_some(idx);
+        self.walk.borrow_mut().at = idx;
+        self.at
+    }
+
+    /// Records what the member being walked came to, `whole` when its walk met no error
+    fn settle(&mut self, whole: bool) {
+        let Some(idx) = self.at.take() else {
+            return;
+        };
+        let walk = self.walk.take();
+        let fresh = self.prog.interner.ranked() > self.atoms.len();
+        let left = if !whole || fresh {
+            Some(Left::GiveUp)
+        } else {
+            walk.left
+        };
+        let result = match left {
+            None => InitMember::States {
+                buf: walk.buf,
+                states: walk.states,
+            },
+            Some(left) => {
+                // the states this worker drops leave the window's budget to the others
+                self.job.bytes.fetch_sub(walk.charged, Ordering::Relaxed);
+                self.job.last.fetch_min(idx, Ordering::Relaxed);
+                match left {
+                    Left::GiveUp => InitMember::GiveUp,
+                    Left::Deferred => InitMember::Deferred,
+                }
+            }
+        };
+        *self.job.results[idx].lock().expect("init result slot") = Some(result);
+    }
+}
+
+impl crate::action::MemberFeed for Claims<'_, '_, '_> {
+    fn next(&mut self) -> R<Option<Value>> {
+        self.settle(true);
+        // TLCGet("level") is 0 while Init is computed
+        self.m.search.level.set(0);
+        let Some(idx) = self.claim() else {
+            return Ok(None);
+        };
+        let wire = &self.job.members.buf[self.job.members.ranges[idx].clone()];
+        let member = decode_state(
+            wire,
+            None,
+            1,
+            self.atoms,
+            &self.prog.interner,
+            self.m.budget(),
+        )?;
+        Ok(member.first().cloned())
+    }
+}
+
+/// Walks Init once as the coordinator's walk would, giving its first choice each member of
+/// the window this worker claims and keeping the initial states each one gives
 fn run_init_job<'a>(
     m: &Machine<'a>,
     prog: &'a Program,
     props: &crate::live::ResolvedProps<'a>,
-    base_ranked: usize,
+    atoms: &[Atom],
     job: &InitJob,
 ) {
-    let n = job.results.len();
-    loop {
-        let idx = job.cursor.fetch_add(1, Ordering::Relaxed);
-        if idx >= n || idx > job.last.load(Ordering::Relaxed) {
-            return;
-        }
-        let res = init_member(m, prog, props, base_ranked, job, idx);
-        if matches!(res, InitMember::GiveUp | InitMember::Deferred) {
-            job.last.fetch_min(idx, Ordering::Relaxed);
-        }
-        *job.results[idx].lock().expect("init result slot") = Some(res);
+    let base_ranked = atoms.len();
+    let walk = RefCell::new(MemberWalk::default());
+    let mut claims = Claims {
+        m,
+        prog,
+        atoms,
+        job,
+        walk: &walk,
+        at: None,
+    };
+    let walked = prog.plan.init.as_ref().is_some_and(|init| {
+        let mut next = vec![None; prog.hir.vars.len()];
+        m.search.level.set(0);
+        let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+            let mut walk = walk.borrow_mut();
+            let left = keep_init_state(m, prog, props, base_ranked, job, &mut walk, t);
+            walk.left = left;
+            Ok(left.is_none())
+        };
+        let mut sink = Sink::new(&mut emit);
+        let fork = Some(crate::action::Fork::Take(&mut claims));
+        crate::action::enumerate_init(m, init, &mut next, &mut sink, fork).is_ok()
+    });
+    // a walk that failed before the choice found none of the states of the member it would
+    // have taken first
+    if !walked && claims.at.is_none() {
+        claims.claim();
     }
+    claims.settle(walked);
 }
 
-/// Walks member `idx` of the window `job` as the coordinator's walk would, keeping each
-/// initial state it emits
-fn init_member<'a>(
+/// Keeps `t`, an initial state of the member `walk` is at, or says why the walk leaves the
+/// member there
+fn keep_init_state<'a>(
     m: &Machine<'a>,
     prog: &'a Program,
     props: &crate::live::ResolvedProps<'a>,
     base_ranked: usize,
     job: &InitJob,
-    idx: usize,
-) -> InitMember {
-    let member = job.members.start + idx as u128;
-    let check_invs = job.check_invs;
-    let Some(init) = &prog.plan.init else {
-        return InitMember::GiveUp;
+    walk: &mut MemberWalk,
+    t: Succ<'_>,
+) -> Option<Left> {
+    // an earlier member's failure or deferral leaves this one to a later window, if any
+    if walk.at > job.last.load(Ordering::Relaxed) {
+        return Some(Left::Deferred);
+    }
+    let vals: Vec<Value> = t.iter().cloned().collect();
+    // fingerprinting a state marks the filters it lists, and lazy/opaque state values
+    // are normalized at fingerprint time on the coordinator
+    if !vals.iter().all(encodable) {
+        return Some(Left::GiveUp);
+    }
+    let mut fresh = false;
+    let range = encode_state(&mut walk.buf, &vals, base_ranked, &mut fresh);
+    let invariants_hold = job.check_invs && {
+        let held = matches!(eval_invariants(m, props, St::Full(&vals), 1), Ok(None));
+        m.search.level.set(0);
+        held
     };
-    let mut buf = Vec::new();
-    let mut states = Vec::new();
-    let mut gave_up = false;
-    let mut deferred = false;
-    let mut charged = 0usize;
-    let mut next = vec![None; prog.hir.vars.len()];
-    let reached = Cell::new(false);
-    // TLCGet("level") is 0 while Init is computed
-    m.search.level.set(0);
-    let walked = {
-        let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
-            // an earlier member's failure or deferral leaves this one to a later window, if any
-            if idx > job.last.load(Ordering::Relaxed) {
-                deferred = true;
-                return Ok(false);
-            }
-            let vals: Vec<Value> = t.iter().cloned().collect();
-            // fingerprinting a state marks the filters it lists, and lazy/opaque state values
-            // are normalized at fingerprint time on the coordinator
-            if vals.iter().any(|v| {
-                value_holds_filter(v) || value_holds_opaque(v) || v.needs_fingerprint_norm()
-            }) {
-                gave_up = true;
-                return Ok(false);
-            }
-            let mut fresh = false;
-            let range = encode_state(&mut buf, &vals, base_ranked, &mut fresh);
-            let invariants_hold = check_invs && {
-                let held = matches!(eval_invariants(m, props, St::Full(&vals), 1), Ok(None));
-                m.search.level.set(0);
-                held
-            };
-            // a value the coordinator has not interned has no rank it shares with this worker;
-            // a state an invariant may fail on ends the walk here, and the coordinator walks
-            // the member again itself, meeting the failure in the one-worker walk's order with
-            // whatever the check then does, while the members after it stop at once
-            if fresh
-                || prog.interner.ranked() > base_ranked
-                || buf.len() > INIT_MEMBER_BYTES
-                || (check_invs && !invariants_hold)
-            {
-                gave_up = true;
-                return Ok(false);
-            }
-            let len = range.len();
-            charged += len;
-            let held = job.bytes.fetch_add(len, Ordering::Relaxed) + len;
-            if idx > 0 && held > INIT_WINDOW_BYTES {
-                deferred = true;
-                return Ok(false);
-            }
-            states.push((range, invariants_hold));
-            Ok(true)
-        };
-        let mut sink = Sink::new(&mut emit);
-        crate::action::enumerate_init(
-            m,
-            init,
-            &mut next,
-            &mut sink,
-            Some(crate::action::Fork::Take {
-                member,
-                reached: &reached,
-            }),
-        )
-    };
-    // a walk that never reached the choice found none of the member's states
-    let kept =
-        if gave_up || walked.is_err() || !reached.get() || prog.interner.ranked() > base_ranked {
-            InitMember::GiveUp
-        } else if deferred {
-            InitMember::Deferred
-        } else {
-            return InitMember::States { buf, states };
-        };
-    // the states this worker drops leave the window's budget to the others
-    job.bytes.fetch_sub(charged, Ordering::Relaxed);
-    kept
+    // a value the coordinator has not interned has no rank it shares with this worker;
+    // a state an invariant may fail on ends the walk here, and the coordinator walks
+    // the member again itself, meeting the failure in the one-worker walk's order with
+    // whatever the check then does, while the members after it stop at once
+    if fresh
+        || prog.interner.ranked() > base_ranked
+        || walk.buf.len() > INIT_MEMBER_BYTES
+        || (job.check_invs && !invariants_hold)
+    {
+        return Some(Left::GiveUp);
+    }
+    let len = range.len();
+    walk.charged += len;
+    let held = job.bytes.fetch_add(len, Ordering::Relaxed) + len;
+    if walk.at > 0 && held > INIT_WINDOW_BYTES {
+        return Some(Left::Deferred);
+    }
+    walk.states.push((range, invariants_hold));
+    None
+}
+
+/// Whether a worker can hold `v` exactly as this thread does: it has no filter fingerprinting
+/// marks, no handle bound to one machine, and nothing fingerprinting normalizes
+fn encodable(v: &Value) -> bool {
+    !value_holds_filter(v) && !value_holds_opaque(v) && !v.needs_fingerprint_norm()
 }
 
 fn run_inv_job<'a>(

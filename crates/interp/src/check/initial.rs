@@ -33,8 +33,8 @@ use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::symmetry::Permutations;
 use crate::check::verdict::{
-    CheckError, InitDiagnostic, InitStep, InitTotals, InitialContext, InvariantErrorAt,
-    PropertyKind, Raised, Verdict,
+    CheckError, InitStep, InitTotals, InitialContext, InvariantErrorAt, PropertyKind, Raised,
+    Verdict,
 };
 use crate::check::witness::{Evidence, mismatch};
 
@@ -56,7 +56,7 @@ pub(super) struct InitAtomError {
 const FAN_AFTER: Duration = Duration::from_millis(5);
 
 /// The members of Init's first choice one window hands to the workers
-const FAN_CHUNK: u128 = 1024;
+const FAN_CHUNK: usize = 1024;
 
 /// A parallel Init's coordinator ([`crate::action::Fanout`]): it starts the worker pool once
 /// Init's first choice looks worth it and hands the workers windows of its members
@@ -103,16 +103,16 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
         self.pool.is_some()
     }
 
-    fn chunk(&self) -> u128 {
+    fn chunk(&self) -> usize {
         FAN_CHUNK
     }
 
-    fn window(&mut self, range: std::ops::Range<u128>) -> R<crate::action::Window> {
+    fn window(&mut self, members: Vec<Value>) -> R<crate::action::Window> {
         let pool = self
             .pool
             .as_ref()
             .expect("a window follows the pool's start");
-        let window = pool.init_window(self.m, self.prog, range, self.check_invs)?;
+        let window = pool.init_window(self.m, self.prog, &members, self.check_invs)?;
         if window.then == crate::action::WindowEnd::HandBack {
             self.gave_up = true;
         }
@@ -215,26 +215,19 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut init_pool: Option<ParPool> = None;
         let invariants_hold = Cell::new(false);
         let batch = self.deepens();
-        let mut fan = (!batch
-            && E::LIVE
-            && self.checks == Checks::All
-            && self.prog.plan.view.is_none()
-            && self.perms.is_empty()
-            && self.graph.is_none()
-            && self.cont.is_none()
-            && par::can_parallelize(self.m, &self.limits, self.live.as_ref()))
-        .then(|| InitFan {
-            m,
-            prog,
-            perms: self.perms.clone(),
-            limits: self.limits.clone(),
-            check_invs: !par::inv_uses_level(prog),
-            started: None,
-            pool: &mut init_pool,
-            hint: &invariants_hold,
-            no_pool: false,
-            gave_up: false,
-        });
+        let mut fan = (self.parallel() && self.prog.plan.view.is_none() && self.perms.is_empty())
+            .then(|| InitFan {
+                m,
+                prog,
+                perms: self.perms.clone(),
+                limits: self.limits.clone(),
+                check_invs: !par::inv_uses_level(prog),
+                started: None,
+                pool: &mut init_pool,
+                hint: &invariants_hold,
+                no_pool: false,
+                gave_up: false,
+            });
         // an error fingerprinting an initial state whose variable holds an unsorted set that
         // TLC also fails to print (uncaught RuntimeException, exit 255, no totals)
         let mut unprintable: Option<String> = None;
@@ -514,47 +507,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 match self.derived_key(State::Built(&t), 1) {
                     Ok(d) => Some(d),
-                    Err(f)
-                        if self.prog.plan.view.is_none()
-                            && self.prog.plan.symmetry.is_none()
-                            && self.prog.fingerprint_source.is_some()
-                            && t.len() == 1
-                            && matches!(&t[0], Value::Lazy(l) if matches!(**l, value::Lazy::Product(_) | value::Lazy::FunSet(..) | value::Lazy::RecSet(_) | value::Lazy::Subset(_)))
-                            && matches!(f, Fault::Eval(_)) =>
-                    {
-                        let Value::Lazy(l) = &t[0] else {
-                            unreachable!()
-                        };
-                        let shown = match &**l {
-                            value::Lazy::Product(sets) => format!(
-                                "({})",
-                                sets.iter()
-                                    .map(ToString::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(r" \X ")
-                            ),
-                            value::Lazy::FunSet(d, c) => format!("[{d} -> {c}]"),
-                            value::Lazy::RecSet(fields) => format!(
-                                "[{}]",
-                                fields
-                                    .iter()
-                                    .map(|(k, v)| format!("{}: {v}", k.as_str()))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                            value::Lazy::Subset(base) => format!("SUBSET {base}"),
-                            _ => unreachable!(),
-                        };
-                        let state = format!("{} = {shown}", self.prog.hir.vars[0]);
-                        self.m
-                            .output
-                            .init_diagnostic
-                            .replace(Some(InitDiagnostic::Fingerprint {
-                                state,
-                                source: self.prog.fingerprint_source.clone().unwrap(),
-                            }));
-                        return Err(f);
-                    }
                     Err(f)
                         if Raised::of(&f).is_some()
                             && t.iter().any(value::holds_unlisted_union) =>

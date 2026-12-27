@@ -1,13 +1,14 @@
 //! Stops start with an empty report, never a partially published answer
 use super::transcript::StopTranscript;
 use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
+use crate::runner::rustc::NoCargo;
 use std::process::ExitCode;
 use warpspec_abi::{
     stop::StopKind,
     wire::{StopDisposition, StopTag},
 };
 use warpspec_gen::pipeline::types::EncodingLimit;
-use warpspec_interp::{Postconditions, PrintLog, Stop};
+use warpspec_interp::{Postconditions, PrintLog, SpecError, Stop};
 use warpspec_syntax::cfg::ErrorKind;
 
 /// Why a check stopped
@@ -23,8 +24,15 @@ pub(crate) enum StopCause<'a> {
     Other,
     /// The interpreter ran once the compiler declined the spec, and does not support it either
     NoEngine,
+    /// SANY rejects the module TLC generates for the `_POSSIBLE` predicates
+    GeneratedModule,
     /// This INVARIANT is a temporal formula
     InvariantLevel(&'a str),
+    /// No behavior can violate the PROPERTYs
+    Tautology {
+        /// The constant-level INVARIANTs TLC warned of before it stopped
+        warned: &'a [String],
+    },
     Config {
         fault: ConfigFault,
         /// The constant-level INVARIANTs TLC warned of before it stopped
@@ -44,9 +52,10 @@ pub(crate) enum ConfigFault {
     /// A check the cfg names is a constant formula that cannot be checked
     ConstantCheck,
     MissingNext,
+    /// What the cfg names is not what TLC can read there
+    Spec(warpspec_interp::ConfigFault),
     /// The file itself could not be read as a cfg
     File(ErrorKind),
-    Other,
 }
 
 /// The evidence a stopped check may show beside why it stopped, which is never an answer's
@@ -145,6 +154,20 @@ pub(super) fn fault(
     plain(output, tag, &error, None, startup, StopCause::Other)
 }
 
+/// A rustc runner that cannot be compiled for want of cargo
+pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
+    let tag = StopTag::Kind(StopKind::Build);
+    let hint = Some(NoCargo::HINT);
+    plain(
+        output,
+        tag,
+        &NoCargo.to_string(),
+        hint,
+        startup,
+        StopCause::Other,
+    )
+}
+
 /// The message of a check the interpreter cannot take over for `reason`, once the compiled
 /// pipeline stopped for `why`
 pub(crate) fn uncompiled(reason: &str, why: &str) -> String {
@@ -234,6 +257,10 @@ fn shown<'a>(
                 StopCause::InvariantLevel(name),
             );
         }
+        Stop::Tautology => (
+            StopTag::Kind(StopKind::Tautology),
+            StopCause::Tautology { warned },
+        ),
         Stop::Unsupported(_) => {
             let tag = match output.stage {
                 // no engine was asked yet, so the refusal is of the spec, as a compiler's is
@@ -246,7 +273,10 @@ fn shown<'a>(
             StopTag::Reason(StopDisposition::Unsettled),
             StopCause::Other,
         ),
-        Stop::Spec(_) => (StopTag::Kind(StopKind::Spec), StopCause::Other),
+        Stop::Spec(SpecError::Written(_)) => (StopTag::Kind(StopKind::Spec), StopCause::Other),
+        Stop::Spec(SpecError::Generated(_)) => {
+            (StopTag::Kind(StopKind::Spec), StopCause::GeneratedModule)
+        }
         Stop::NumberTooBig { site, numeral } => {
             return output
                 .renderer()
@@ -255,7 +285,7 @@ fn shown<'a>(
         Stop::ConstantCheck { .. } => config(ConfigFault::ConstantCheck),
         Stop::MissingNext => config(ConfigFault::MissingNext),
         Stop::ConfigFile(kind, _) => config(ConfigFault::File(*kind)),
-        Stop::Config(_) => config(ConfigFault::Other),
+        Stop::Config(e) => config(ConfigFault::Spec(e.fault)),
         Stop::TableFull(p) => {
             allowed = StopExtras::FullTable { printed: p };
             (StopTag::Kind(StopKind::Capacity), StopCause::Other)

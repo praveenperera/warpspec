@@ -463,7 +463,12 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/src/cbor", &["cbor"]),
     (
         "crates/interp/src/check",
-        &["dfid", "lazy_filter_errors", "lasso_recovery"],
+        &[
+            "dfid",
+            "lazy_filter_errors",
+            "lasso_recovery",
+            "tool_answers",
+        ],
     ),
     (
         "crates/tlc-value/src/diagnostic",
@@ -506,7 +511,7 @@ const RULES: &[(&str, &[&str])] = &[
         &["fingerprint", "lazy_fingerprint"],
     ),
     ("crates/interp/src/java.rs", RECORDS),
-    ("crates/interp/src/level", &["level_bounds"]),
+    ("crates/interp/src/level", &["level_bounds", "tlc_eval"]),
     (
         "crates/interp/src/live",
         &[
@@ -524,9 +529,10 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/src/par", &["lazy_filter_errors"]),
     (
         "crates/interp/src/simulate",
-        &["sim_effects", "tlc_seed", "tlcget_modes"],
+        &["sim_effects", "tlc_seed", "tlcget_modes", "tool_answers"],
     ),
     ("crates/interp/src/tlc_bin.rs", RECORDS),
+    ("crates/interp/src/tlc_eval", &["tlc_eval"]),
     (
         "crates/interp/src/uses",
         &["liveness_schedule", "init_effects", "lasso_recovery"],
@@ -563,7 +569,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/sema/src/level",
-        &["level_bounds", "constant_subscript"],
+        &["level_bounds", "constant_subscript", "tlc_eval"],
     ),
     (
         "crates/sema/src/liveness",
@@ -727,6 +733,7 @@ const RULES: &[(&str, &[&str])] = &[
             "after_run",
             "interacting_failures",
             "possible_dump",
+            "tool_answers",
         ],
     ),
     (

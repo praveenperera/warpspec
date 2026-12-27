@@ -3,7 +3,6 @@
 #[derive(Clone, Copy, Debug)]
 pub enum Outcome {
     Pass,
-    PassJava,
     InitialViolation,
     InfiniteArgument,
     ConfigError,
@@ -46,13 +45,13 @@ pub fn cases(mut run: impl FnMut(&str, &str, &str, &str, &str, Outcome)) {
         "EXTENDS Z\nVARIABLE x\nSetToBag(s) == 999\nMySetToBag(s) == 888\nInit == x = InZ({1})\nInv == x = [i \\in {1} |-> 1]",
         "I == INSTANCE Bags\nInZ(s) == I!SetToBag(s)",
         "SetToBag <- MySetToBag",
-        Outcome::PassJava,
+        Pass,
     );
     holds(
         "VARIABLE x\nI == INSTANCE Bags\nF(s) == 999\nInit == x = F({1})\nInv == x = [i \\in {1} |-> 1]",
         "",
         "F <- SetToBag",
-        Outcome::PassJava,
+        Pass,
     );
     holds(
         "EXTENDS Bags\nVARIABLE x\nEmpty(s) == {}\nInit == x = BagToSet(SetToBag({1}))\nInv == x = {}",

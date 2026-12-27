@@ -56,6 +56,12 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
     } = finished;
     let a = resolved.answer;
     let mut out = draft::answered(output, &resolved.result, resolved.code, transcript.prints());
+    // a spec may keep the interpreter's search in TLC's order on one worker
+    if let Answer::Finished(r) = a
+        && let Some(workers) = r.report.stats.workers
+    {
+        out["threads"] = json!(workers);
+    }
     if let Answer::Finished(r) = a
         && let Some(sym) = &r.report.under_symmetry
     {

@@ -305,12 +305,7 @@ const FIXTURES: &[(&str, &str, i32, Interp)] = &[
     ("tests/specs", "CommunityViz", 0, Interp::Exits(0)),
     ("tests/specs", "CommunityCBOR", 0, Interp::Exits(0)),
     ("tests/specs", "CommunityIOEdges", 0, Interp::Exits(0)),
-    (
-        "tests/specs/review",
-        "AnyPrints",
-        10,
-        Interp::Refuses("Any"),
-    ),
+    ("tests/specs/review", "AnyPrints", 10, Interp::Exits(10)),
     ("tests/specs/review", "CborDeep", 0, Interp::Exits(0)),
     (
         "tests/specs/review",
@@ -356,12 +351,7 @@ const FIXTURES: &[(&str, &str, i32, Interp)] = &[
         Interp::Exits(0),
     ),
     ("tests/specs/review", "TextErrors", 0, Interp::Exits(0)),
-    (
-        "tests/specs/review",
-        "JavaParity",
-        0,
-        Interp::Refuses("Any, which TLC computes from the clock or randomness"),
-    ),
+    ("tests/specs/review", "JavaParity", 0, Interp::Exits(0)),
     ("tests/specs/review", "StartupEffects", 0, Interp::Exits(0)),
     ("tests/specs/review", "TextLinks", 0, Interp::Exits(0)),
 ];

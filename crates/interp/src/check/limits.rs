@@ -34,7 +34,8 @@ impl Limits {
 
 /// Observations from the coordinator, excluding uncommitted worker results and replays
 pub struct Progress {
-    /// Current level, zero while computing initial states
+    /// Current level, zero while computing initial states. Under iterative deepening, the
+    /// length in states of the behaviors an iteration that starts explores
     pub depth: u64,
     /// All states generated, including repeats
     pub generated: u64,

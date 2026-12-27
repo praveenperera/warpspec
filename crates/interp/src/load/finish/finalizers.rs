@@ -20,6 +20,7 @@ use super::super::{L, Loader, bindings, sites, unsupported};
 use super::schedule::Scheduled;
 use crate::constraints::WrittenConstraints;
 use crate::eval::OpCache;
+use crate::tlc_eval::ContextUse;
 use crate::value::Atom;
 
 /// The model values a cfg value names, recording first-seen order for TLC's model indices
@@ -60,11 +61,11 @@ impl Scheduled<'_> {
             init,
             next,
             init_sources,
-            fingerprint_source,
             spec_checks,
             spec_action,
             spec_split,
             spec_init_names,
+            last_init,
             spec_next_name,
             fairness,
             prop_parts,
@@ -262,18 +263,8 @@ impl Scheduled<'_> {
         // failure, even with no ALIAS, `_POSSIBLE` or POSTCONDITION, so trace recovery prints
         // land in TLC's order around the error and behavior headers
         let named = alias.is_some() || !postconditions.is_empty() || possible_checks.is_some();
-        if let (Some(trace), Some(body)) = (&view_trace, &view) {
-            // a definition startup computed keeps the value it drew, which the row checks
-            let u = uses.expr(body).without(crate::uses::Uses::DRAWS);
-            if u.observable() || u.varies() {
-                return Err(unsupported(format!(
-                    "-view with the VIEW {}, whose value or effects depend on when TLC evaluates it to print a state",
-                    trace.name
-                )));
-            }
-            if trace.diff && alias.is_some() {
-                return Err(unsupported("-view and -difftrace with an ALIAS"));
-            }
+        if view_trace.as_ref().is_some_and(|trace| trace.diff) && alias.is_some() {
+            return Err(unsupported("-view and -difftrace with an ALIAS"));
         }
         let finalizes = match mode {
             // the TLC stream needs a display schedule for each continued trace
@@ -348,9 +339,13 @@ impl Scheduled<'_> {
         let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
         let replay_trace = named || view_trace.is_some();
+        let detached_evals = cache_plan
+            .iter()
+            .any(|plan| plan.context != ContextUse::Unread);
         let frozen = FrozenProgram {
             module_name,
             cache_plan,
+            detached_evals,
             action_source,
             fp: opts.fp,
             seed: opts.seed,
@@ -389,11 +384,11 @@ impl Scheduled<'_> {
                 postconditions,
             },
             init_sources,
+            last_init,
             locations: locations.into_inner(),
             applied_parameters: applied.into_names(),
             java_operators,
             has_specification: cfg.specification.is_some(),
-            fingerprint_source,
             spec_checks,
             spec_split,
             prop_parts,

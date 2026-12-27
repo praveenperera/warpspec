@@ -132,14 +132,20 @@ impl Machine<'_> {
         }
     }
 
+    /// Whether TLC has yet to make its checker or simulator: SpecProcessor is still computing the
+    /// constant definitions, or splitting a PROPERTY or Next
+    fn before_checker(&self) -> bool {
+        self.startup.at.get().is_some() || self.startup.splitting.get()
+    }
+
     /// Field `name` of `TLCGet("config")`, the settings of TLC's breadth-first run: its
     /// mode, deadlock check and workers, and its seed and fingerprint polynomial where the
     /// command line gives them, as TLC picks them at random otherwise. TLC's installation
     /// directory, any other field and the record as a whole are refused, as tier 0 does not
     /// know every field's value
     pub(crate) fn config_field(&self, name: &str) -> R<Value> {
-        if self.startup.splitting_actions.get() {
-            return Err(Fault::eval("TLCGet(config) was undefined."));
+        if self.before_checker() {
+            return Err(undefined_get("config"));
         }
         match self.effects() {
             Effects::Run => {}
@@ -515,8 +521,8 @@ impl Machine<'_> {
     /// Field `name` of `TLCGet("spec")`, matching `TLCGetSet.TLCGetStringValue` (`SPEC`).
     /// Without `--coverage`, each entry carries `[name, location]` (no `coverage` field).
     pub(crate) fn spec_field(&self, name: &str) -> R<Value> {
-        if self.startup.splitting_actions.get() {
-            return Err(Fault::eval("TLCGet(spec) was undefined."));
+        if self.before_checker() {
+            return Err(undefined_get("spec"));
         }
         match self.effects() {
             Effects::Run => {}
@@ -890,6 +896,7 @@ impl<'p> Machine<'p> {
                 "Real, which TLC holds as a placeholder rather than a set",
             )),
             BuiltinId::Strings => Ok(Value::Lazy(LazySet::new(Lazy::Strings))),
+            BuiltinId::Any => Ok(Value::Lazy(LazySet::new(Lazy::Any))),
             BuiltinId::Boolean => Ok(Value::set_sorted(Items::small(vec![
                 Value::FALSE,
                 Value::TRUE,
@@ -1148,20 +1155,17 @@ impl<'p> Machine<'p> {
             // exception (exit 75 in Next) rather than a module EvalException: an argument that
             // is no string or nonnegative integer, and a register never set
             BuiltinId::TlcGet => match ev(0)? {
-                Value::Str(s)
-                    if self.startup.splitting_actions.get() && s.as_str() == "duration" =>
-                {
+                Value::Str(s) if self.startup.splitting.get() && s.as_str() == "duration" => {
                     Ok(Value::Int(0))
                 }
+                // SpecProcessor computes the constants and splits Next before TLC has a checker or
+                // its own initial predicates, which every other key reads
                 Value::Str(s)
-                    if self.startup.splitting_actions.get()
-                        && !matches!(s.as_str(), "level" | "action" | "revision")
+                    if self.before_checker()
+                        && !matches!(s.as_str(), "level" | "action" | "revision" | "duration")
                         && !s.as_str().starts_with("-D") =>
                 {
-                    Err(Fault::Method(format!(
-                        "TLCGet({}) was undefined.",
-                        s.as_str()
-                    )))
+                    Err(undefined_get(s.as_str()))
                 }
                 v @ Value::Int(i) if i < 0 => Err(invalid_get_key(&v)),
                 // TLC names a register by the string itself, without quotes, when it is unset
@@ -1173,12 +1177,9 @@ impl<'p> Machine<'p> {
                         .borrow()
                         .get(&r)
                         .cloned()
-                        .ok_or_else(|| {
-                            let name = match &k {
-                                Value::Str(s) => s.as_str().to_string(),
-                                k => k.to_string(),
-                            };
-                            Fault::Method(format!("TLCGet({name}) was undefined."))
+                        .ok_or_else(|| match &k {
+                            Value::Str(s) => undefined_get(s.as_str()),
+                            k => undefined_get(&k.to_string()),
                         })
                 }
                 Value::Str(s) if s.as_str() == "level" => {
@@ -1211,20 +1212,6 @@ impl<'p> Machine<'p> {
                             Err(Fault::unsupported(why))
                         }
                     }
-                }
-                // no checker exists while SpecProcessor computes the constants, so the counters it
-                // keeps raise EvalException(2145)
-                Value::Str(s)
-                    if self.startup.at.get().is_some()
-                        && matches!(
-                            s.as_str(),
-                            "distinct" | "generated" | "queue" | "diameter"
-                        ) =>
-                {
-                    Err(Fault::Method(format!(
-                        "TLCGet({}) was undefined.",
-                        s.as_str()
-                    )))
                 }
                 // DFIDModelChecker inherits AbstractChecker's counter sentinels, even in ASSUME
                 Value::Str(s)
@@ -1260,10 +1247,7 @@ impl<'p> Machine<'p> {
                     if self.prog.simulate_mode
                         && matches!(s.as_str(), "distinct" | "generated" | "queue") =>
                 {
-                    Err(Fault::Method(format!(
-                        "TLCGet({}) was undefined.",
-                        s.as_str()
-                    )))
+                    Err(undefined_get(s.as_str()))
                 }
                 // BFS has a checker during ASSUME, before Init generates or queues any states
                 Value::Str(s)
@@ -1291,6 +1275,7 @@ impl<'p> Machine<'p> {
                         "TLCGet(\"diameter\") outside a breadth-first search",
                     )),
                 },
+                Value::Str(s) if !TLC_KEYS.contains(&s.as_str()) => Err(undefined_get(s.as_str())),
                 v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
                 v => Err(invalid_get_key(&v)),
             },
@@ -1306,10 +1291,7 @@ impl<'p> Machine<'p> {
                         Ok(Value::TRUE)
                     }
                     Value::Str(ref name) if name.as_str() == "exit" => {
-                        if matches!(v, Value::Bool(true))
-                            && self.startup.at.get().is_none()
-                            && !self.startup.splitting_actions.get()
-                        {
+                        if matches!(v, Value::Bool(true)) && !self.before_checker() {
                             use crate::eval::Queue;
                             // DFID inherits AbstractChecker.stop, which always raises
                             if self.prog.dfid.is_some() {
@@ -1342,7 +1324,7 @@ impl<'p> Machine<'p> {
                         // SpecProcessor computes definitions before a checker or simulator
                         // exists. TLCSet skips a named write then, but a numeric write needs
                         // the missing simulator and leaves the definition to run at each use
-                        if self.startup.at.get().is_some() || self.startup.splitting_actions.get() {
+                        if self.before_checker() {
                             return match r {
                                 Register::Named(_) => Ok(Value::TRUE),
                                 Register::Index(_) => Err(Fault::eval(
@@ -1432,12 +1414,7 @@ impl<'p> Machine<'p> {
                 ))
             }
             // EvaluatingValue.eval wraps every throwable from the Java override
-            BuiltinId::TlcEval => {
-                let cached = self.tlc_eval_caches(&args[0], env);
-                ev(0)
-                    .and_then(|v| tlc_eval(v, cached, self.budget()))
-                    .map_err(Fault::wrapped)
-            }
+            BuiltinId::TlcEval => self.tlc_eval(&args[0], env, cx).map_err(Fault::wrapped),
             // TLC draws anew each time it evaluates the call: once for what it computes at
             // startup, which any draw stands for as TLC seeds at random, and for each state
             // during the search, whose draws would make other states than TLC's
@@ -1470,11 +1447,9 @@ impl<'p> Machine<'p> {
                 }
                 self.record_draw(DrawCall::RandomElement(&s), value)
             }
-            BuiltinId::JavaTime | BuiltinId::RandomElement | BuiltinId::Any => {
-                Err(Fault::unsupported(format!(
-                    "{bi:?}, which TLC computes from the clock or randomness"
-                )))
-            }
+            BuiltinId::JavaTime | BuiltinId::RandomElement => Err(Fault::unsupported(format!(
+                "{bi:?}, which TLC computes from the clock or randomness"
+            ))),
             BuiltinId::Java(_) => unreachable!("dispatched above"),
             BuiltinId::FoldSet
             | BuiltinId::FoldFunction
@@ -2282,6 +2257,29 @@ fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
     )
 }
 
+/// The strings `TLCGetSet.TLCGetStringValue` gives a value, beside a named register and a Java
+/// system property. TLC raises that any other is undefined
+const TLC_KEYS: [&str; 13] = [
+    "action",
+    "all",
+    "all:named",
+    "config",
+    "diameter",
+    "distinct",
+    "duration",
+    "generated",
+    "level",
+    "queue",
+    "revision",
+    "spec",
+    "stats",
+];
+
+/// TLC's `EvalException(2145)` for a key that holds nothing where it is read
+fn undefined_get(key: &str) -> Fault {
+    Fault::Method(format!("TLCGet({key}) was undefined."))
+}
+
 /// TLC's error for a `TLCGet` argument that is no string or nonnegative integer, which its
 /// `TLCGetEval` override throws as the core `EvalException` rather than a module's
 fn invalid_get_key(v: &Value) -> Fault {
@@ -2434,54 +2432,6 @@ fn java_enumerable(set: &Value, name: &str, budget: value::Budget<'_>) -> R<Memb
             "{name} of {} {v}, which is no set",
             v.describe()
         ))),
-    }
-}
-
-/// `TLCEval(v)` as TLC forces it (`TLCEval.convert`): an unbuilt function is built, and a
-/// set is converted with `toSetEnum` ([`value::to_set_enum`]), normalized where TLC caches
-/// the call (`tlcEvalConst`)
-fn tlc_eval(v: Value, cached: bool, budget: value::Budget<'_>) -> R<Value> {
-    if let Value::LazyFun(_) = v {
-        return Ok(crate::eval::concrete_function(&v, budget)?.into_owned());
-    }
-    value::to_set_enum(v, cached, budget)
-}
-
-impl<'p> Machine<'p> {
-    /// Whether TLC caches `TLCEval(e)` here (`tlcEvalConst`): `e` is a constant expression as
-    /// SANY levels it and the call's context binds nothing (`Context.isDeepEmpty`), so TLC
-    /// normalizes the value it computes once. Every other call converts what `e` evaluates to
-    /// afresh
-    fn tlc_eval_caches(&self, e: &'p Expr, env: &Env<'p>) -> bool {
-        let level = *self
-            .tlc_cache
-            .levels
-            .borrow_mut()
-            .entry(e.id())
-            .or_insert_with(|| {
-                crate::level::expr_level(
-                    self.prog.hir.ops.defs(),
-                    e,
-                    env,
-                    crate::level::LevelSemantics::SanyLexical,
-                    crate::level::Outer::Formal,
-                )
-            });
-        if level != crate::level::Level::Constant {
-            return false;
-        }
-        // a quantifier's or operator's binding, or an expression's LET, is in TLC's context
-        let mut frame = env.as_deref();
-        while let Some(f) = frame {
-            if f.slots.iter().any(|b| match b {
-                Binding::Let(_, from, _) => from.in_tlc_context(),
-                Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) | Binding::Op(_) => true,
-            }) {
-                return false;
-            }
-            frame = f.next.as_deref();
-        }
-        true
     }
 }
 

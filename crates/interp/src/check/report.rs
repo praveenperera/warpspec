@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 use serde_json::Value as Json;
@@ -31,6 +32,9 @@ pub struct Stats {
     pub queue: u64,
     /// Widest expanded level, zero when no level width was recorded
     pub widest_level: u64,
+    /// How many workers the interpreter's own search could expand states on, one where the
+    /// spec or the check keeps it in TLC's order; none where a compiled search counted these
+    pub workers: Option<NonZeroU32>,
     pub seconds: f64,
 }
 
@@ -101,6 +105,15 @@ impl Outdegree {
     }
 }
 
+/// The conjunct of Init that TLC's simulator names on an initial state
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialAction {
+    /// The definition it names, or TLC's caption for a predicate written in place
+    pub name: String,
+    /// Its source range
+    pub at: String,
+}
+
 /// Facts recorded by the checker for the message stream, including on a passing run
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckMessages {
@@ -115,6 +128,9 @@ pub struct CheckMessages {
     pub temporal: Option<usize>,
     /// Source ranges for trace captions, absent where a name covers different actions
     pub diagnostic_actions: BTreeMap<String, Option<String>>,
+    /// The action of Init a simulated trace's first state shows, where the spec's source is
+    /// known. A search keeps no action on an initial state, so its traces have none
+    pub initial_action: Option<InitialAction>,
     /// The exception caught while replaying the failing action or successor check
     pub evaluation: Option<Box<EvaluationDiagnostic>>,
     /// The selected liveness solution requires a warning on a stuttering loop
@@ -242,11 +258,16 @@ pub struct PrintLog {
     entries: Vec<PrintEntry>,
     /// Where Init finished and Search began, including any initial-phase recovery prints
     initial_end: Option<PrintAt>,
+    /// Where each level a depth-first search started begins, in order, by the length in states
+    /// of the behaviors it explores
+    levels: Vec<(u64, PrintAt)>,
 }
 
 impl PartialEq for PrintLog {
     fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries && self.initial_end() == other.initial_end()
+        self.entries == other.entries
+            && self.initial_end() == other.initial_end()
+            && self.levels == other.levels
     }
 }
 
@@ -309,6 +330,25 @@ impl PrintLog {
         PrintAt(first_after.unwrap_or(self.entries.len()))
     }
 
+    /// Where the prints of the depth-first level that explores behaviors of `depth` states
+    /// begin, none where the interpreter searched no such level. A compiled search logs no
+    /// levels, and prints nothing in one
+    pub fn level_start(&self, depth: u64) -> Option<PrintAt> {
+        let level = self.levels.iter().find(|(d, _)| *d == depth);
+        level.map(|(_, at)| *at)
+    }
+
+    /// Every place the log marks, which moves with the prints before it
+    fn marks(&mut self) -> impl Iterator<Item = &mut PrintAt> {
+        let levels = self.levels.iter_mut().map(|(_, at)| at);
+        self.initial_end.iter_mut().chain(levels)
+    }
+
+    /// Keeps every mark within the first `n` prints, the only ones left
+    fn cut_marks(&mut self, n: usize) {
+        self.marks().for_each(|at| at.0 = at.0.min(n));
+    }
+
     /// The values startup printed
     pub(crate) fn startup(&self) -> impl Iterator<Item = &Vec<String>> {
         let startup = self.entries.iter().take_while(|e| e.phase.startup());
@@ -321,6 +361,7 @@ impl FromIterator<PrintEntry> for PrintLog {
         Self {
             entries: entries.into_iter().collect(),
             initial_end: None,
+            levels: Vec::new(),
         }
     }
 }
@@ -375,6 +416,13 @@ impl Printing {
         self.phase.replace(phase)
     }
 
+    /// Marks where a depth-first search starts exploring behaviors of `depth` states
+    pub(crate) fn start_level(&self, depth: u64) {
+        let mut log = self.log.borrow_mut();
+        let at = PrintAt(log.entries.len());
+        log.levels.push((depth, at));
+    }
+
     /// Runs `f` in `phase`, then puts back the phase it replaced
     pub(crate) fn within<T>(&self, phase: PrintPhase, f: impl FnOnce() -> T) -> T {
         let was = self.enter(phase);
@@ -387,18 +435,14 @@ impl Printing {
     pub(crate) fn truncate(&self, n: usize) {
         let mut log = self.log.borrow_mut();
         log.entries.truncate(n);
-        if let Some(end) = &mut log.initial_end {
-            end.0 = end.0.min(n);
-        }
+        log.cut_marks(n);
     }
 
     /// Takes the prints from `n` on out of the log
     pub(crate) fn split_off(&self, n: usize) -> Vec<Vec<String>> {
         let mut log = self.log.borrow_mut();
         let entries = log.entries.split_off(n);
-        if let Some(end) = &mut log.initial_end {
-            end.0 = end.0.min(n);
-        }
+        log.cut_marks(n);
         entries.into_iter().map(|e| e.values).collect()
     }
 
@@ -408,10 +452,8 @@ impl Printing {
         let start = range.start;
         let removed_end = range.end.min(log.entries.len());
         log.entries.drain(range);
-        if let Some(end) = &mut log.initial_end
-            && end.0 > start
-        {
-            end.0 = start + end.0.saturating_sub(removed_end);
+        for at in log.marks().filter(|at| at.0 > start) {
+            at.0 = start + at.0.saturating_sub(removed_end);
         }
     }
 }
@@ -548,6 +590,28 @@ mod tests {
         assert_eq!(printing.log().initial_end().index(), 2);
         printing.truncate(1);
         assert_eq!(printing.log().initial_end().index(), 1);
+    }
+
+    #[test]
+    fn a_level_starts_before_the_prints_it_makes() {
+        let printing = Printing::default();
+        printing.enter(PrintPhase::Initial);
+        printing.record(vec!["i0".into()]);
+        printing.record(vec!["i1".into()]);
+        printing.enter(PrintPhase::Search);
+        for (depth, value) in [(2, "s2"), (3, "s3")] {
+            printing.start_level(depth);
+            printing.record(vec![value.into()]);
+        }
+        let starts = |p: &Printing| [2, 3, 4].map(|d| p.log().level_start(d).map(PrintAt::index));
+        assert_eq!(starts(&printing), [Some(2), Some(3), None]);
+
+        // dropping prints moves the starts after them and keeps none past the log's end
+        printing.drain(0..1);
+        assert_eq!(starts(&printing), [Some(1), Some(2), None]);
+        assert_eq!(printing.log().values(), [["i1"], ["s2"], ["s3"]]);
+        printing.truncate(1);
+        assert_eq!(starts(&printing), [Some(1), Some(1), None]);
     }
 
     #[test]

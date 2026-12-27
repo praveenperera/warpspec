@@ -21,8 +21,9 @@ use crate::action::{
     Act, Label, NextFault, Sink, Succ, action_states, enumerate_init, enumerate_named,
 };
 use crate::check::{
-    CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind,
-    Pruner, Replay, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
+    CheckError, Cursor, InitStep, InitTotals, InitialAction, InvariantErrorAt, Limits, NextCause,
+    PropertyKind, Pruner, Replay, Stop, Trace, Verdict, mismatch, replay_matches,
+    stop_without_verdict,
 };
 use crate::check::{PrintLog, PrintPhase};
 use crate::constraints::Asked;
@@ -142,13 +143,41 @@ pub(crate) struct WalkResult {
     pub verdict: Verdict,
     pub stats: SimStats,
     pub trace: Option<Trace>,
-    pub states: Vec<List<Value>>,
+    pub walked: Walked,
 }
 
-fn rows(path: &[(Vec<Value>, Option<Label>)]) -> Vec<List<Value>> {
-    path.iter()
-        .map(|(state, _)| state.as_slice().into())
-        .collect()
+/// The states a simulation ended with, which TLC prints and gives its POSTCONDITIONs
+pub(crate) enum Walked {
+    /// No behavior failed, or Init failed before it gave a state
+    Nothing,
+    /// An initial state that fails a check before any behavior starts
+    Initial(List<Value>),
+    /// The behavior to a failure
+    Finite {
+        states: Vec<List<Value>>,
+        /// The action into each state after the first
+        actions: Vec<Option<Label>>,
+    },
+    /// A behavior that violates a temporal property
+    Lasso(crate::finalize::LassoStates),
+}
+
+impl Walked {
+    fn finite(path: &[(Vec<Value>, Option<Label>)]) -> Self {
+        Self::Finite {
+            states: (path.iter().map(|(state, _)| state.as_slice().into())).collect(),
+            actions: path.iter().skip(1).map(|(_, by)| by.clone()).collect(),
+        }
+    }
+
+    pub(crate) fn states(&self) -> &[List<Value>] {
+        match self {
+            Self::Nothing => &[],
+            Self::Initial(state) => std::slice::from_ref(state),
+            Self::Finite { states, .. } => states,
+            Self::Lasso(lasso) => &lasso.states,
+        }
+    }
 }
 
 pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begun<'p>, Stop> {
@@ -192,6 +221,16 @@ pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begu
                 .into(),
         ));
     };
+    // TLC's simulator keeps each state's action, so its traces name where the spec writes it
+    m.output.messages.borrow_mut().initial_action =
+        prog.last_init.as_ref().map(|init| InitialAction {
+            name: init.name.clone(),
+            at: init.loc.location(),
+        });
+    if let Some(actions) = m.actions.get() {
+        m.name_actions(actions);
+    }
+    crate::finalize::admit_view(m)?;
     let exec = crate::uses::ExecutionPlan::new(m, &props);
     Ok(Begun::Searching(Box::new(Started {
         init,
@@ -382,7 +421,7 @@ fn walk<'a>(
                         ..Default::default()
                     },
                     trace: None,
-                    states: Vec::new(),
+                    walked: Walked::Nothing,
                 })
             }
         };
@@ -410,7 +449,7 @@ fn walk<'a>(
             Ok(Fate::Pruned) => false,
             Ok(Fate::Seen) => unreachable!("TLC's simulator puts no state in a fingerprint set"),
             Err(fail) => {
-                let initial_rows = vec![st_vals.as_slice().into()];
+                let failed = Walked::Initial(st_vals.as_slice().into());
                 // as on a successor, only an effect-free constraint may annotate a violation
                 let pruned = matches!(
                     fail,
@@ -527,7 +566,7 @@ fn walk<'a>(
                         ..Default::default()
                     },
                     trace: Some(trace),
-                    states: initial_rows,
+                    walked: failed,
                 });
             }
         };
@@ -647,7 +686,7 @@ fn walk<'a>(
             let endpoint = witness.filter(|w| step == w.steps.len() as u64);
             let mut step_fail: Option<(Verdict, Trace)> = None;
             let mut step_emitted: u64 = 0;
-            let mut failure_rows = Vec::new();
+            let mut failed_walk = Walked::Nothing;
 
             let step_res = {
                 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -723,7 +762,7 @@ fn walk<'a>(
                                 if successor {
                                     fail_path.push((next_vals, Some(label)));
                                 }
-                                failure_rows = rows(&fail_path);
+                                failed_walk = Walked::finite(&fail_path);
                                 let (verdict, mut trace) =
                                     step_failure(prog, &props, act, fail, &fail_path)?;
                                 if pruned {
@@ -881,7 +920,7 @@ fn walk<'a>(
                                 states_per_s: rate(states_generated, secs),
                             },
                             trace: Some(trace),
-                            states:rows(&path),
+                            walked: Walked::finite(&path),
                         })
                     }
                 };
@@ -913,7 +952,7 @@ fn walk<'a>(
                         states_per_s: rate(states_generated, secs),
                     },
                     trace: Some(trace),
-                    states: failure_rows,
+                    walked: failed_walk,
                 });
             }
             if sim.refuse_draws && step_emitted > 1 {
@@ -942,7 +981,7 @@ fn walk<'a>(
                             states_per_s: rate(states_generated, secs),
                         },
                         trace: Some(trace),
-                        states: rows(&path),
+                        walked: Walked::finite(&path),
                     });
                 }
                 break;
@@ -994,7 +1033,7 @@ fn walk<'a>(
                         states_per_s: rate(states_generated, seconds),
                     },
                     trace: None,
-                    states: lasso_states.states,
+                    walked: Walked::Lasso(lasso_states),
                 });
             }
             temporal = Some(graph.plan);
@@ -1042,7 +1081,7 @@ fn walk<'a>(
             states_per_s: rate(states_generated, secs),
         },
         trace: None,
-        states: Vec::new(),
+        walked: Walked::Nothing,
     })
 }
 
@@ -1820,7 +1859,7 @@ impl Evidence {
                 .ok_or_else(invalid)?;
             let available = stats.successors().ok_or_else(invalid)?;
             if !matches
-                || found.states.len()
+                || found.walked.states().len()
                     != w.steps.len()
                         + 1
                         + usize::from(checked_first || matches!(w.end, Claimed::Invariant(_)))
@@ -1841,7 +1880,7 @@ impl Evidence {
                     ..Default::default()
                 },
                 trace: None,
-                states: Vec::new(),
+                walked: Walked::Nothing,
             }
         };
         let seconds = start.elapsed().as_secs_f64();

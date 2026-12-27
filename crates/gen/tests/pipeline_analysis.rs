@@ -13,7 +13,7 @@ use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant, LayoutPlan,
     ProbePlatform, VarLayout, VarRepr, Width,
 };
-use warpspec_interp::{Limits, Options, RunConfig, Stop, startup};
+use warpspec_interp::{ConfigError, ConfigFault, Limits, Options, RunConfig, Stop, startup};
 use warpspec_value::canon::CanonValue;
 
 const PLAIN: &str = "INIT Init\nNEXT Next\n";
@@ -472,7 +472,10 @@ fn a_check_of_no_variables_never_reaches_the_compiler() {
     let config = RunConfig::recorded(Options::default(), Limits::default());
     let err = startup(&spec, &conf, config, |_| Ok(())).expect_err("startup refuses the check");
     let why = "The initial predicate Init cannot be a constant.";
-    assert_eq!(err, Stop::Config(why.into()));
+    assert_eq!(
+        err,
+        Stop::Config(ConfigError::new(ConfigFault::IsConstant, why))
+    );
 }
 
 #[test]

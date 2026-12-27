@@ -3993,7 +3993,7 @@ V == PrintT(1)
     match r {
         Err(Stop::Startup { stop, prints, .. }) => {
             assert!(
-                matches!(&*stop, Stop::Config(m) if m.contains("view function V cannot be a constant")),
+                matches!(&*stop, Stop::Config(m) if m.message.contains("view function V cannot be a constant")),
                 "{stop:?}"
             );
             assert_eq!(prints, vec![vec!["1".to_owned()]]);

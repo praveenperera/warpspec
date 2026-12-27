@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `TLCEval(2*x) = 2*x` in an invariant fails with exit 75, as in TLC. SANY takes `2*x` for a constant, so TLC computes it once and without a state. Under a quantifier, in an operator with parameters or in an INSTANCE with substitutions it still reads the state. `--cpu-backend jit` and `rustc` refuse a check that depends on this, and the default backend uses the interpreter.
+- After `--simulate` or `--generate`, a `POSTCONDITION` runs however the behaviors ended, also after an evaluation error, and `CounterExample` holds the failing behavior. One that does not resolve exits 151, as in TLC.
+- The interpreter checks a parameterized `INSTANCE` of a module that declares variables, such as `I(y) == INSTANCE M WITH x <- y`, and computes `Any`. It refused both before.
+- A `PROPERTY` that is a state predicate but no Boolean, such as `x + 1`, exits 75 and names the conjunct, as in TLC.
+- An evaluation error on an initial state under `-dfid` exits 75 where TLC's second pass over Init meets it again. Where that pass misses it and TLC exits 0 past the error, the check stops with exit 1.
+- With several threads, an error while Init is enumerated stops the check. It could hang before.
+- Comparing `Nat`, `Int`, `STRING`, `Seq(S)` or `Any` with a set or value TLC cannot compare it with exits 75 instead of being refused. So does `EXCEPT` at a key of the wrong kind, such as `[f EXCEPT !["a"] = 0]` for a function over `1..3`. Where Init gives several states, an invariant that fails this way, or on a value tested against `Seq(S)`, reports TLC's state count.
+- An error in a function's body is reported when the domain is a named set, a constant from the cfg, or a filter, union, intersection or difference of listed sets. The interpreter refused some of these before.
+- `check --json` reports in `threads` how many threads the interpreter searched on.
+- A check that needs rustc on a machine without `cargo` stops with `error.kind: "build"` and says how to run without it.
+- `warpspec tlc -tool` gives configuration errors TLC's message codes, such as 2229 for an undefined name and 2236 for a `SPECIFICATION` or `PROPERTY` that is no formula. `-dfid` reports each level as it starts, before what the level prints.
 - Compiled checks support the `Bitwise` operators `&`, `|`, `^^`, `Not` and `shiftR` again.
 - When a constraint excludes a successor, compiled checks still report an assertion failure in an action property (exit 14) or a standard module error such as division by zero (exit 255), as TLC does.
 - `--dfid` starts each depth with fresh worker registers. When TLC repeats a step to locate an error, the first failed check on replay determines the exit code. The trace still ends at the original error.

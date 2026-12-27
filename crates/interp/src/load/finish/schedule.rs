@@ -5,12 +5,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use warpspec_sema::binding::{Binding, Meaning, Source};
+use warpspec_sema::binding::{Meaning, Source};
 use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, OpDef, OpId};
 use warpspec_sema::plan::{
-    CfgOp, ConstantSubstitution, DefinitionSite, Destination, ModuleWalk, StartupError,
-    StartupPlan, StartupStep, SubstituteFailure,
+    CfgOp, ConfigError, ConfigFault, ConstantSubstitution, DefinitionSite, Destination, ModuleWalk,
+    StartupError, StartupPlan, StartupStep, SubstituteFailure,
 };
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::AppliedParameters;
@@ -21,7 +21,7 @@ use super::super::effects::{
     is_draw_bi, op_effects, op_makes_strings, op_repeat_shows, op_unevaluated, ops_reaching,
 };
 use super::super::possible::{POSSIBLE_MODULE, PossibleChecks, ProgramCheck};
-use super::super::program::{FingerprintSource, InitSource, PropPart, SpecConstant};
+use super::super::program::{InitSource, PropPart, SpecConstant, SpecEntry};
 use super::super::{L, Loader, Options, locations, unsupported, view};
 use super::checks::Checked;
 use super::index::Substitution;
@@ -58,11 +58,11 @@ pub(super) struct Scheduled<'a> {
     pub(super) init: Option<Expr>,
     pub(super) next: Option<Expr>,
     pub(super) init_sources: Vec<InitSource>,
-    pub(super) fingerprint_source: Option<FingerprintSource>,
     pub(super) spec_checks: Vec<SpecConstant>,
     pub(super) spec_action: Option<Ast>,
     pub(super) spec_split: Option<Expr>,
     pub(super) spec_init_names: Option<Vec<String>>,
+    pub(super) last_init: Option<SpecEntry>,
     pub(super) spec_next_name: Option<String>,
     pub(super) fairness: Vec<Expr>,
     pub(super) prop_parts: Vec<PropPart>,
@@ -102,11 +102,11 @@ impl<'a> Checked<'a> {
             init,
             next,
             init_sources,
-            fingerprint_source,
             spec_checks,
             spec_action,
             spec_split,
             spec_init_names,
+            last_init,
             spec_next_name,
             fairness,
             prop_parts,
@@ -171,22 +171,6 @@ impl<'a> Checked<'a> {
                 }
             }
         }
-        for (_, d) in loader.plan.declarations().iter() {
-            let by = match d.binding() {
-                Binding::Definition(w) => loader.invocation(w),
-                Binding::Native(java) => loader.native_definition_named(java),
-                Binding::Value(_) | Binding::Table(_) => None,
-            };
-            if let Some(id) = by
-                && writes[id.index()]
-            {
-                let name = d.name();
-                let by = &loader.defs[id.index()].name;
-                return Err(unsupported(format!(
-                    "the cfg's {name} <- {by}, where {by} writes a file, which TLC does once for the substitution and again for the definition"
-                )));
-            }
-        }
         // a module-scoped `<-`, the root's own module included, computes its replacement at
         // startup in the replaced body's place too
         let mut scoped: Vec<(OpId, Meaning)> = loader
@@ -243,11 +227,11 @@ impl<'a> Checked<'a> {
             init,
             next,
             init_sources,
-            fingerprint_source,
             spec_checks,
             spec_action,
             spec_split,
             spec_init_names,
+            last_init,
             spec_next_name,
             fairness,
             prop_parts,
@@ -368,10 +352,10 @@ impl Loader<'_> {
             for c in subs {
                 let arity = self.defs[c.of.index()].params.len();
                 if arity != c.arity {
-                    walk.fail(StartupError::Config(format!(
+                    walk.fail(StartupError::Config(ConfigError::new(ConfigFault::ReplacementArity, format!(
                         "The configuration file substitutes for {} with {} of different number of arguments.",
                         c.constant, c.by
-                    )));
+                    ))));
                     return Ok(walk.finish(self.plan.clone()));
                 }
                 if arity != 0 {

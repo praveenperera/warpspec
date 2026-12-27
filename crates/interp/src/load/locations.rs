@@ -11,7 +11,7 @@ use super::SpecLoc;
 
 impl SpecLoc {
     /// The range as TLC prints a source location (`Location.toString`), as in a fingerprint
-    /// trace raised outside its call-stack tool
+    /// trace raised outside its call-stack tool, or an expression that is no literal
     pub fn location(&self) -> String {
         format!(
             "line {}, col {} to line {}, col {} of module {}",
@@ -40,6 +40,30 @@ pub(crate) struct Locations {
 }
 
 impl Locations {
+    /// Drops the ranges of the nodes around an initial predicate of the SPECIFICATION:
+    /// `SpecProcessor.processConfigSpec` keeps the body of the definition or LET it names, so
+    /// neither reaches TLC's call stack
+    pub(super) fn unwrap_predicate(&mut self, predicate: &Expr) {
+        let mut at = predicate;
+        while let ExprKind::Let(_, body) = &at.kind {
+            self.at.remove(&at.id());
+            at = body;
+        }
+        if matches!(at.kind, ExprKind::Call(..)) {
+            self.at.remove(&at.id());
+        }
+    }
+
+    /// The range of the initial predicate TLC keeps of a SPECIFICATION conjunct, once
+    /// [`Self::unwrap_predicate`] dropped the nodes around it
+    pub(super) fn predicate(&self, predicate: &Expr) -> Option<&SpecLoc> {
+        let mut at = predicate;
+        while let ExprKind::Let(_, body) = &at.kind {
+            at = body;
+        }
+        self.at.get(&at.id())
+    }
+
     /// The range of the expression `id`
     pub(crate) fn get(&self, id: &ExprId) -> Option<&SpecLoc> {
         self.at.get(id)

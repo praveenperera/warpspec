@@ -2220,9 +2220,11 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
         assert!(v["stats"].is_null(), "{v}");
     }
     // TLC computes Bitwise's shiftR in Java through a named instance, also of a module that
-    // instantiates Bitwise without a name, which the generator does not, so the check is
-    // refused rather than pass without the ASSUME or report a failure TLC decides
-    for spec in ["QualWrapper", "QualNative"] {
+    // instantiates Bitwise without a name, and shifts a negative argument unlike its definition
+    for (spec, at) in [
+        ("QualWrapper", "line 12, col 8 to line 12, col 27"),
+        ("QualNative", "line 8, col 8 to line 8, col 27"),
+    ] {
         let out = run(&[
             "check",
             &format!("specs/regress/{spec}.tla"),
@@ -2230,10 +2232,11 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
             "--cpu",
         ]);
         let text = stdout(&out);
-        assert_eq!(out.status.code(), Some(1), "{spec}: {text}");
+        assert_eq!(out.status.code(), Some(10), "{spec}: {text}");
         assert!(
-            text.contains("unsupported: the generator cannot evaluate the ASSUME")
-                && text.contains("Bitwise!shiftR is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance"),
+            text.contains(&format!(
+                "Error: Assumption {at} of module {spec} is false."
+            )),
             "{spec}: {text}"
         );
     }
@@ -2244,11 +2247,12 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
         "specs/regress/SubsetBaseCheck.cfg",
         "--cpu",
     ]);
-    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
-    assert!(
-        stdout(&out).contains("Error: Evaluating invariant Inv failed on an initial state."),
-        "{}",
-        stdout(&out)
+    // TLC names neither the invariant nor the state of an error it raised on an initial state
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(
+        stdout(&out),
+        "The second argument of \\div is 0.\n\
+         1 states generated, 1 distinct states found, 1 states left on queue.\n"
     );
 }
 
@@ -4149,7 +4153,6 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         "LiveActionStops",
         "CdotConstraintLevel",
         "SpecLevelsEnabled",
-        "SpecLevelsIgnore",
         "PropIgnoreArg",
         "CdotPrimeLateEnabled",
         "CdotSeq",
@@ -9518,7 +9521,6 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
     let left_to_the_interpreter = [
         ("InternFunDomain", unsupported),
         ("InternLazyDomain", unsupported),
-        ("InternLazyKind", unsupported),
         ("InternLazyProduct", unsupported),
         ("InternNewNames", unsupported),
         ("InternSkippedNames", unsupported),
@@ -13261,6 +13263,8 @@ fn checks_run_without_cargo_on_path() {
             .arg("--cache-dir")
             .arg(cache.path())
             .env("PATH", &path)
+            // `cargo test` names its own cargo, which a user's shell does not
+            .env_remove("CARGO")
             .env_remove("WARPSPEC_CACHE_DIR")
             .env_remove("WARPSPEC_CPU_BACKEND")
             .current_dir(repo())
@@ -16072,7 +16076,7 @@ fn any_before_a_match_stops_the_assume_as_tlc_does() {
             r#"{Any, "a"}"#,
             10,
             // the value on its own line, as TLC prints it
-            "Attempted to compare ANY with the value\n\"a\"",
+            "Attempted to compare overridden value ANY with non-overridden value:\n\"a\"",
         ),
         (r#"{"a", Any}"#, 0, "No error has been found"),
     ] {

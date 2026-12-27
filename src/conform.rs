@@ -241,6 +241,10 @@ impl From<crate::dispatch::Run> for Failure {
         match error {
             crate::dispatch::Run::Declined(why) => Self::declined(why),
             crate::dispatch::Run::Failed(why) => Self::from(Stop::Fault(why)),
+            crate::dispatch::Run::NoCargo => Self {
+                kind: StopKind::Build,
+                message: format!("{}; {}", rustc::NoCargo, rustc::NoCargo::HINT),
+            },
         }
     }
 }
@@ -273,6 +277,7 @@ impl From<Stop> for Failure {
             | Stop::MissingNext
             | Stop::ConstantCheck { .. } => StopKind::Config,
             Stop::InvariantLevel { .. } => StopKind::InvariantLevel,
+            Stop::Tautology => StopKind::Tautology,
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => StopKind::Capacity,
             Stop::Unsupported(_) | Stop::MaybeEval(_) => StopKind::Generation,
         };
@@ -669,7 +674,10 @@ impl Execution {
             let source = rustc::prepare(&package, &request)
                 .map_err(|e| Failure::from(crate::dispatch::Run::from(e)))?;
             self.backend = Some("rustc");
-            let built = |e: color_eyre::Report| Failure::runner(format!("{e:#}"));
+            let built = |e: color_eyre::Report| match e.is::<rustc::NoCargo>() {
+                true => Failure::from(crate::dispatch::Run::NoCargo),
+                false => Failure::runner(format!("{e:#}")),
+            };
             let finish = |runner: &rustc::Runner| {
                 conform_child(runner, job, text)
                     .map_err(Failure::runner)

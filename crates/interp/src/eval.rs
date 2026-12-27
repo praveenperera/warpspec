@@ -41,8 +41,11 @@ pub(crate) use call::{ActionApplication, undefined_java_operand};
 pub(crate) use closures::Handle;
 pub(crate) use context::{Control, Ctx, St};
 pub use effects::{Deferral, Effects};
-pub(crate) use env::{Binding, Closure, Env, Frame, LetFrom, bind_slots, let_frame, lookup, push};
+pub(crate) use env::{
+    Binding, Closure, Env, Frame, LetFrom, bind_slots, let_frame, lookup, push, reentered,
+};
 pub(crate) use function::{apply, concrete_function};
+pub(crate) use lazy::MemberSources;
 pub(crate) use members::Members;
 pub(crate) use memo::Memo;
 pub(crate) use node::temporal_formula_error;
@@ -51,7 +54,7 @@ pub(crate) use op_cache::{CachePlan, Fold, OpCache, RootEntry};
 pub(crate) use recursion::STACK;
 pub(crate) use recursion::stack_for;
 pub use registers::Draws;
-pub(crate) use registers::{NAMED_PREFIX, Register, Shared, TlcCacheKey};
+pub(crate) use registers::{CacheKey, NAMED_PREFIX, Register, Shared};
 pub(crate) use state::Queue;
 pub use state::Stage;
 pub(crate) use state_memo::MemoShape;

@@ -11,15 +11,17 @@ pub(crate) mod split;
 
 use std::rc::Rc;
 
+use crate::check::NonBooleanInit;
 use crate::constraints::Asked;
 use crate::diagnostic::ValueSource;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
-    ActionApplication, Binding, Closure, Control, Ctx, Defer, Env, LetFrom, Machine, Members, St,
-    let_frame, lookup, push,
+    ActionApplication, Binding, Closure, Control, Ctx, Defer, Env, LetFrom, Machine, MemberSources,
+    Members, St, let_frame, lookup, push,
 };
 use crate::list::List;
+use crate::load::InitNode;
 use crate::value::{self, Value};
 use warpspec_sema::alias::{
     self, FreshRef, Host as AliasHostTrait, Local, Order, Part, Target, UnchangedError, Why,
@@ -247,13 +249,17 @@ pub(crate) enum Fork<'f> {
     /// The coordinator's walk: it may hand the members to `Fanout`, and emits what comes
     /// before and after the choice itself
     Fan(&'f mut dyn Fanout),
-    /// A worker's walk: it takes only member `member` of the choice, ignoring every state
-    /// before the choice, and stops once that member is done, as the coordinator emits the
-    /// rest; `reached` is set once the walk reaches the choice
-    Take {
-        member: u128,
-        reached: &'f std::cell::Cell<bool>,
-    },
+    /// A worker's walk: it assigns the choice only the members the feed hands it, ignoring
+    /// every state before the choice, and stops once none is left, as the coordinator emits
+    /// the rest. It never evaluates the choice's set, which the coordinator has listed
+    Take(&'f mut dyn MemberFeed),
+}
+
+/// Where a worker's walk of Init gets the members of the first choice it takes
+pub(crate) trait MemberFeed {
+    /// The next member to walk, or `None` once this worker has no more to take. The walk of
+    /// the member before it, if any, is over
+    fn next(&mut self) -> R<Option<Value>>;
 }
 
 /// The coordinator's side of a parallel Init: what decides whether to hand a choice's members
@@ -263,9 +269,10 @@ pub(crate) trait Fanout {
     /// before `done` having been walked on this thread
     fn wants(&mut self, n: u128, done: u128) -> bool;
     /// How many members one window hands to the workers
-    fn chunk(&self) -> u128;
-    /// What the workers made of members `range`, from its first
-    fn window(&mut self, range: std::ops::Range<u128>) -> R<Window>;
+    fn chunk(&self) -> usize;
+    /// What the workers made of `members`, which follow each other in the choice, from the
+    /// first
+    fn window(&mut self, members: Vec<Value>) -> R<Window>;
     /// Says whether every invariant holds on the state emitted next, as a worker found
     fn hint(&mut self, invariants_hold: bool);
 }
@@ -545,7 +552,7 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
         failed_split: None,
         partial: None,
         early: None,
-        skipping: matches!(fork, Some(Fork::Take { .. })),
+        skipping: matches!(fork, Some(Fork::Take(_))),
         fork,
         extra_generated: 0,
         count_compose: false,
@@ -648,10 +655,14 @@ pub(crate) fn witnesses_changed<'p>(
 
 impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     /// How a LET this walk crosses enters its frame: as TLC's `enabled` takes it while
-    /// searching an ENABLED's witness, and as its walk of Init or an action otherwise
+    /// searching an ENABLED's witness, as an expression once Init has given every variable its
+    /// value, after which TLC only evaluates what is left, and as its walk of Init or an
+    /// action otherwise
     fn let_from(&self) -> LetFrom {
         if self.sink.witness() {
             LetFrom::Enabled
+        } else if self.walk.entry(self.next, Option::is_some) == Entry::BoundInit {
+            LetFrom::Expression
         } else {
             LetFrom::Action
         }
@@ -684,24 +695,43 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     /// Assigns variable `i` each member of `set` in turn, in TLC's `elements()` order, until
     /// the rest of the action asks to stop
-    fn assign_each(&mut self, i: u32, ms: Members, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+    fn assign_each(
+        &mut self,
+        i: u32,
+        ms: Members,
+        sources: &MemberSources,
+        k: Option<&Cont<'_, 'p>>,
+        act: &Act,
+    ) -> R<bool> {
         // only Init's first choice is split, which every thread reaches the same way
         match self.fork.take() {
-            None => {}
-            Some(Fork::Fan(fan)) => return self.fan_out(fan, i, &ms, k, act),
-            Some(Fork::Take { member, reached }) => {
-                reached.set(true);
-                if member < ms.len() {
-                    self.skipping = false;
-                    let x = self.m.next_member(&ms, member)?;
-                    self.assign(i, x, ValueSource::Unknown, k, act)?;
-                }
-                // the coordinator emits what follows the choice
-                self.skipping = true;
+            None => self.assign_from(i, (&ms, sources), 0, k, act),
+            Some(Fork::Fan(fan)) => self.fan_out(fan, i, &ms, k, act),
+            Some(Fork::Take(_)) => Err(Fault::Internal(
+                "a worker evaluated the set of Init's first choice".into(),
+            )),
+        }
+    }
+
+    /// Assigns variable `i` each member of Init's first choice a worker is handed, when this
+    /// walk is a worker's and has reached that choice, and says whether it was
+    fn take_members(&mut self, i: u32, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        let feed = match self.fork.take() {
+            Some(Fork::Take(feed)) => feed,
+            other => {
+                self.fork = other;
                 return Ok(false);
             }
+        };
+        self.skipping = false;
+        while let Some(x) = feed.next()? {
+            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
+                break;
+            }
         }
-        self.assign_from(i, &ms, 0, k, act)
+        // the coordinator emits what follows the choice
+        self.skipping = true;
+        Ok(true)
     }
 
     /// Assigns variable `i` members `from..` of `ms` in turn, until the rest of the action
@@ -709,7 +739,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     fn assign_from(
         &mut self,
         i: u32,
-        ms: &Members,
+        (ms, sources): (&Members, &MemberSources),
         from: u128,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
@@ -717,7 +747,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         // each member is made as it is assigned, so a limit stops the walk
         for j in from..ms.len() {
             let x = self.m.next_member(ms, j)?;
-            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
+            let source = self.m.member_source(sources, &x);
+            if !self.assign(i, x, source, k, act)? {
                 return Ok(false);
             }
         }
@@ -746,8 +777,22 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             j += 1;
         }
         while j < n {
-            let end = n.min(j.saturating_add(fan.chunk()));
-            let window = fan.window(j..end)?;
+            // a member that cannot be listed ends the window, and is met again below, where
+            // its error is the walk's own
+            let members: Vec<Value> = (j..n)
+                .take(fan.chunk())
+                .map_while(|at| ms.get(at, self.m.budget()).ok())
+                .collect();
+            if members.is_empty() {
+                return self.assign_from(
+                    i,
+                    (ms, &MemberSources::All(ValueSource::Unknown)),
+                    j,
+                    k,
+                    act,
+                );
+            }
+            let window = fan.window(members)?;
             // a window that finished no member and hands none back would never end
             if window.then == WindowEnd::HandBack || window.done.is_empty() {
                 for states in window.done {
@@ -756,7 +801,13 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                     j += 1;
                 }
-                return self.assign_from(i, ms, j, k, act);
+                return self.assign_from(
+                    i,
+                    (ms, &MemberSources::All(ValueSource::Unknown)),
+                    j,
+                    k,
+                    act,
+                );
             }
             for states in window.done {
                 if !self.emit_fanned(fan, states, act)? {
@@ -827,15 +878,15 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             if std::ptr::eq(root, e) {
                 return Some(source);
             }
-            let parts = match &root.kind {
-                ExprKind::And(xs) | ExprKind::Or(xs) => xs.as_slice(),
-                ExprKind::Quant(_, _, body) => std::slice::from_ref(body.as_ref()),
-                _ => return None,
-            };
-            parts
-                .iter()
-                .zip(&source.parts)
-                .find_map(|(x, s)| find(x, s.as_ref()?, e))
+            let within = |x: &Expr, at: usize| find(x, source.parts.get(at)?.as_ref()?, e);
+            match &root.kind {
+                ExprKind::And(xs) | ExprKind::Or(xs) => {
+                    xs.iter().enumerate().find_map(|(at, x)| within(x, at))
+                }
+                ExprKind::Quant(_, _, body) => within(body, 0),
+                ExprKind::If(_, a, b) => within(a, 0).or_else(|| within(b, 1)),
+                _ => None,
+            }
         }
         let prog = self.m.prog;
         let root = prog.plan.init.as_ref()?;
@@ -878,25 +929,31 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             && let Some(source) = self.init_source(e)
         {
             let assigned = self.walk.entry(self.next, Option::is_some) == Entry::BoundInit;
-            let nested = assigned || !source.literal;
-            let message = if nested {
-                format!(
-                    "In computing initial states, TLC expected a boolean expression,\nbut instead found {value}.\n{}",
-                    source.text
-                )
-            } else {
-                format!(
-                    "The init state relation is not a boolean expression.\n{}",
-                    source.text
-                )
+            // TLC takes a conjunct it reaches once every variable has its value only as a value
+            let form = match source.node {
+                _ if assigned => NonBooleanInit::Found,
+                InitNode::LookedUp => NonBooleanInit::Found,
+                InitNode::Applied => NonBooleanInit::Applied,
+                InitNode::Literal | InitNode::BuiltIn => NonBooleanInit::Uncoded,
             };
+            let expected = "In computing initial states, TLC expected a boolean expression,";
+            let what = match (form, source.node) {
+                (NonBooleanInit::Applied, _) => format!("{expected}\nbut didn't find one."),
+                (NonBooleanInit::Uncoded, InitNode::Literal) => {
+                    "The init state relation is not a boolean expression.".to_owned()
+                }
+                (NonBooleanInit::Uncoded | NonBooleanInit::Found, _) => {
+                    format!("{expected}\nbut instead found {value}.")
+                }
+            };
+            let message = format!("{what}\n{}", source.text);
             self.m
                 .output
                 .init_diagnostic
                 .replace(Some(crate::check::InitDiagnostic::Predicate {
                     message: message.clone(),
                     stack: Vec::new(),
-                    nested,
+                    form,
                     prints: Vec::new(),
                 }));
             return Err(Fault::eval(message));
@@ -1142,8 +1199,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let tenv = tenv.clone();
                         self.go(x, &tenv, k, act)
                     }
-                    Binding::Let(d, ..) if d.params.is_empty() => {
-                        let fenv = Some(frame.clone());
+                    Binding::Let(d, from, _) if d.params.is_empty() => {
+                        let fenv = self.m.let_env(d, *from, frame);
                         self.go(&d.body, &fenv, k, act)
                     }
                     Binding::Op(Closure::Global(id))
@@ -1266,14 +1323,17 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             ExprKind::In(lhs, set) => {
                 if let Some(i) = self.target(lhs, env)? {
-                    let (s, source) = {
+                    if self.take_members(i, k, act)? {
+                        return Ok(false);
+                    }
+                    let (s, source, sources) = {
                         let cx = self.cx();
                         let s = self.m.eval(set, env, &cx)?;
                         let source = self.m.receiver(set, &s, env, &cx);
-                        (s, source)
+                        (s, source, self.m.member_sources(set, env, &cx))
                     };
                     let members = self.m.assignment_members(set, &s, source)?;
-                    return self.assign_each(i, members, k, act);
+                    return self.assign_each(i, members, &sources, k, act);
                 }
                 self.guard(e, env, k, act)
             }
@@ -1287,12 +1347,17 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 let Some(i) = self.variable(lhs, env)? else {
                     return self.guard(e, env, k, act);
                 };
+                if self.next[i as usize].is_none() && self.take_members(i, k, act)? {
+                    return Ok(false);
+                }
                 let subsets = crate::builtins::subset_of(self.m.eval(set, env, &self.cx())?)?;
                 let source = self.m.built_at(set);
                 match self.next[i as usize].clone() {
                     None => {
                         let members = self.m.assignment_members(e, &subsets, source)?;
-                        self.assign_each(i, members, k, act)
+                        // `SubsetValue` makes each subset as it lists it
+                        let sources = MemberSources::All(ValueSource::Unsourced);
+                        self.assign_each(i, members, &sources, k, act)
                     }
                     Some(x) => {
                         let inside = self.m.member_in(&x, &subsets, source)?;
@@ -1405,7 +1470,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             return self.go(entry.body, &entry.env, k, act);
         }
         if op.params.is_empty() {
-            return self.go(&op.body, &None, k, act);
+            return self.go(&op.body, &self.m.definition_env(id, env), k, act);
         }
         if args.len() != op.params.len() {
             return Err(Fault::unsupported(format!(

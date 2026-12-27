@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Fault, R};
-use crate::eval::{Machine, Queue, Register, Shared, TlcCacheKey};
+use crate::eval::{CacheKey, Machine, Queue, Register, Shared};
 
 /// Where the run's shared state stood when a unit's evaluation started or resumed
 #[derive(Clone)]
@@ -59,8 +59,8 @@ struct Footprint {
     drew: bool,
     named: bool,
     interned: bool,
-    cache_hits: HashSet<TlcCacheKey>,
-    cache_fills: HashSet<TlcCacheKey>,
+    cache_hits: HashSet<CacheKey>,
+    cache_fills: HashSet<CacheKey>,
     queued: bool,
     file_write: bool,
     file_read: bool,
@@ -429,7 +429,7 @@ mod tests {
     fn a_cache_entry_one_unit_fills_and_another_finds_is_order_dependent() {
         use warpspec_sema::hir::{Expr, ExprKind, Literal};
         let id = Expr::new(ExprKind::Lit(Literal::Int(0))).id();
-        let key = || (id, crate::value::Value::Int(0));
+        let key = || crate::eval::CacheKey::Closure(id, crate::value::Value::Int(0));
         let fill = || {
             unit(|u| {
                 u.cache_fills.insert(key());

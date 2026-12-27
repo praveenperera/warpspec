@@ -52,9 +52,10 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
     let stop = &transcript.stop;
     let (kind, message) = (stop.tag.kind(), stop.message);
     let (result, halt) = match &stop.cause {
-        StopCause::InvariantLevel(_) => ("error", None),
+        StopCause::InvariantLevel(_) | StopCause::Tautology { .. } => ("error", None),
         StopCause::NoEngine => ("stopped", Some(Halt::Unsupported(message))),
         StopCause::Other
+        | StopCause::GeneratedModule
         | StopCause::Config { .. }
         | StopCause::Encoding { .. }
         | StopCause::RunnerEncoding(_) => ("stopped", Some(Halt::Other(message))),
@@ -68,8 +69,12 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         out["error"]["reason"] = json!(reason);
     }
     match &stop.cause {
-        StopCause::Other | StopCause::NoEngine | StopCause::Config { .. } => {}
+        StopCause::Other
+        | StopCause::NoEngine
+        | StopCause::GeneratedModule
+        | StopCause::Config { .. } => {}
         StopCause::InvariantLevel(name) => out["error"]["invariant"] = json!(name),
+        StopCause::Tautology { .. } => out["error"]["invariant"] = Value::Null,
         StopCause::Encoding { name, limit } => {
             let kind = match limit {
                 EncodingLimit::Integer { .. } => "int",

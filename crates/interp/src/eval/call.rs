@@ -47,6 +47,7 @@ impl<'p> Machine<'p> {
                     }) => {
                         let v =
                             self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
+                        self.lazy.built_early.set(true);
                         memo.put(cx, &v);
                         return Ok(v);
                     }
@@ -75,13 +76,17 @@ impl<'p> Machine<'p> {
                         }) => {
                             let v =
                                 self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
+                            // TLC evaluates one an action walks again, under the control of this use
+                            if from.keeps_values() {
+                                self.lazy.built_early.set(true);
+                            }
                             memo.put(cx, &v);
                             return Ok(v);
                         }
                         None => {}
                     }
                 }
-                let fenv = Some(frame.clone());
+                let fenv = self.let_env(d, *from, frame);
                 let v = self.eval(&d.body, &fenv, cx)?;
                 if keep {
                     memo.put(cx, &v);
@@ -130,6 +135,10 @@ impl<'p> Machine<'p> {
             } else {
                 mode
             };
+            let frames = self.definition_env(id, env);
+            if frames.is_some() {
+                return self.eval_lazy_mode(&op.body, &frames, cx, body_mode);
+            }
             // use `subst` / `state_memo` only when already cached; never force an uncached
             // function constructor eagerly under KeepLazy, as TLC evaluates only the applied entry
             if let Some(memo) = &cache.subst {
@@ -404,6 +413,11 @@ impl<'p> Machine<'p> {
             {
                 let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
                 return self.build_func_cons(binds, &sets, body, &None, state.context(cx));
+            }
+            // what TLC's context decides differs between uses, so no value is kept
+            let frames = self.definition_env(id, env);
+            if frames.is_some() {
+                return self.eval(&op.body, &frames, cx);
             }
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {

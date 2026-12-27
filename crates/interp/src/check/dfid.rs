@@ -114,7 +114,7 @@ pub(super) fn stats(claim: &claim::ExitClaim, counts: DfidCounts) -> R<Stats> {
 impl<E: Evidence> Search<'_, '_, E> {
     pub(super) fn deepen(
         &mut self,
-        _: &mut dyn FnMut(Progress),
+        publish: &mut dyn FnMut(Progress),
         initial: BudgetedVec<u32>,
         _: Option<ParPool>,
     ) -> R<(Verdict, Option<Trace>)> {
@@ -133,11 +133,14 @@ impl<E: Evidence> Search<'_, '_, E> {
             let Some((id, ())) = walk.next(&roots) else {
                 return Ok((Verdict::Passed, None));
             };
-            if walk.iteration() != before {
-                self.m.start_dfid_worker();
-            }
+            let iteration = walk.iteration();
             let depth = walk.path().len() as u64;
-            let replay = walk.iteration() + 1 < walk.bound();
+            let replay = iteration + 1 < walk.bound();
+            if iteration != before {
+                self.m.start_dfid_worker();
+                self.m.output.prints.start_level(iteration + 1);
+                publish(self.counts(iteration + 1, 0, 1));
+            }
             if let Some(result) = self.dfid_parent(node_id(id)?, depth, replay)? {
                 return Ok(result);
             }

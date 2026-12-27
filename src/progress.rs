@@ -57,6 +57,14 @@ impl Search {
     }
 }
 
+/// The counts as a depth-first search starts exploring behaviors of `depth` states
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Deepening {
+    pub depth: u64,
+    pub generated: u64,
+    pub distinct: u64,
+}
+
 /// The process's meter
 struct Meter {
     /// Where a [`Reporter`]'s thread takes notes, while one lives
@@ -69,6 +77,8 @@ struct Meter {
     latest: Option<Snapshot>,
     /// Distinct and generated initial states, once a breadth-first search started level 1
     init: Option<(u64, u64)>,
+    /// Every level a depth-first search started
+    deepened: Vec<Deepening>,
     /// Since when the search has stood still
     paused: Option<Instant>,
 }
@@ -82,6 +92,7 @@ impl Meter {
             started: None,
             latest: None,
             init: None,
+            deepened: Vec::new(),
             paused: None,
         }
     }
@@ -122,6 +133,20 @@ impl Meter {
             }
             (*init, *init_generated) = self.init.unzip();
         }
+        if let Snapshot::Dfid {
+            depth,
+            generated,
+            distinct,
+            ..
+        } = s
+            && self.deepened.last().is_none_or(|last| last.depth < depth)
+        {
+            self.deepened.push(Deepening {
+                depth,
+                generated,
+                distinct,
+            });
+        }
         self.latest = Some(s);
     }
 }
@@ -140,6 +165,11 @@ pub(crate) fn active() -> bool {
 /// Notes that `search` starts at Init, which leaves the counts before it behind
 pub(crate) fn search_starts(search: Search) {
     meter().start(search);
+}
+
+/// Takes the levels the last search started, if it deepened and a reporter took its counts
+pub(crate) fn take_deepened() -> Vec<Deepening> {
+    std::mem::take(&mut meter().deepened)
 }
 
 /// Notes that the search stands still or ended, so its counts are no progress
@@ -194,17 +224,23 @@ pub(crate) fn runner_line(line: &str) -> bool {
 /// The interpreter's search, whose counts a SIGTERM reports as it stops
 pub(crate) struct Interpreter {
     last: Option<(Instant, u64)>,
+    /// Distinct initial states, once a depth-first search started its first level
+    roots: Option<u64>,
+    deepens: bool,
     #[cfg(unix)]
     _signal: Option<interrupt::Guard>,
 }
 
 impl Interpreter {
-    /// `tlc` is `warpspec tlc`'s message form, framed under `-tool`
-    pub(crate) fn start(tlc: Option<bool>) -> Self {
+    /// `tlc` is `warpspec tlc`'s message form, framed under `-tool`, and `deepens` a
+    /// depth-first search
+    pub(crate) fn start(tlc: Option<bool>, deepens: bool) -> Self {
         #[cfg(not(unix))]
         let _ = tlc;
         Self {
             last: None,
+            roots: None,
+            deepens,
             #[cfg(unix)]
             _signal: active().then(|| interrupt::Guard::new(tlc)),
         }
@@ -219,9 +255,11 @@ impl Interpreter {
             ..
         } = counts;
         // a chain can start a new level on every step. Always retain Init's exact totals
+        // and every level of a depth-first search, which TLC reports
+        let level = self.deepens && depth > 0;
         let now = Instant::now();
         if self.last.is_some_and(|(time, previous)| {
-            !(previous == 0 && depth == 1) && now - time < Duration::from_millis(1)
+            !level && !(previous == 0 && depth == 1) && now - time < Duration::from_millis(1)
         }) {
             return;
         }
@@ -230,13 +268,22 @@ impl Interpreter {
         if let Some(signal) = &self._signal {
             signal.publish(depth, generated, distinct, queue);
         }
-        meter().record(Snapshot::Bfs {
-            depth,
-            generated,
-            distinct,
-            queue,
-            init: None,
-            init_generated: None,
+        meter().record(if level {
+            Snapshot::Dfid {
+                depth,
+                generated,
+                distinct,
+                init: *self.roots.get_or_insert(distinct),
+            }
+        } else {
+            Snapshot::Bfs {
+                depth,
+                generated,
+                distinct,
+                queue,
+                init: None,
+                init_generated: None,
+            }
         });
     }
 }

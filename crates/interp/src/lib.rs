@@ -62,6 +62,7 @@ mod simulate;
 mod snapshot;
 mod startup;
 mod tlc_bin;
+mod tlc_eval;
 mod uses;
 mod value;
 
@@ -77,10 +78,10 @@ pub use capability::{
 };
 pub use check::{
     Cancel, CheckError, CheckMessages, InitCount, InitDiagnostic, InitReported, InitStep,
-    InitTotals, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit, NextCause,
-    NumeralSite, Outdegree, POSSIBLE_REGISTER, PossibleRegisters, PrintAt, PrintEntry, PrintLog,
-    PrintPhase, Progress, PropertyKind, Pruner, RecoveredTrace, Replay, Report, Stats, Stop, Trace,
-    UnderSymmetry, Verdict,
+    InitTotals, InitialAction, InitialContext, InvariantErrorAt, Lasso, Limits, MemoryLimit,
+    NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER, PossibleRegisters,
+    PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner, RecoveredTrace,
+    Replay, Report, SpecError, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};
@@ -98,8 +99,8 @@ pub use host::CommandRunner;
 pub use java::{EffectObserver, HeldUpdate, HeldWrite, PendingWrites, StartupWrite};
 pub use load::SpecLoc;
 pub use load::{
-    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, FingerprintSource, Options, SourceDeps,
-    ViewTraceOption, WorkerChoice,
+    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, SourceDeps, ViewTraceOption,
+    WorkerChoice,
 };
 pub use render::ShownState;
 pub use run::{
@@ -114,6 +115,7 @@ pub use snapshot::{
     EffectGrant, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
 };
 use warpspec_sema::hir::IdSpace;
+pub use warpspec_sema::plan::{ConfigError, ConfigFault};
 pub use warpspec_sema::startup::PackedModel;
 pub use warpspec_sema::{IntegerPolicy, JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;

@@ -254,15 +254,67 @@ pub enum GeneratedModule {
     Refused(PlanRefusal),
 }
 
+/// Which of TLC's configuration errors a [`ConfigError`] is, each with its own message code
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigFault {
+    /// A replacement takes a different number of arguments than what it replaces
+    ReplacementArity,
+    /// A constant's replacement does not evaluate to a constant
+    NonConstantReplacement,
+    /// A field names an operator that takes arguments
+    TakesArguments,
+    /// A field names what the specification does not define
+    Undefined,
+    /// A checked name already holds a value
+    HasValue,
+    /// Nothing gives the initial predicate
+    MissingInit,
+    /// A field names a constant where TLC reads a definition
+    IsConstant,
+    /// An operator equals a value that is neither a behavior nor a property
+    NotBoolean,
+    /// A conjunct of the SPECIFICATION or a PROPERTY is FALSE
+    TriviallyFalse,
+    /// An action-level conjunct of the SPECIFICATION is not `[][A]_v`
+    ActionConjunct,
+    /// Any other error, which TLC reports without a code of its own
+    General,
+}
+
+/// A configuration error as TLC reports it (exit 151)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    /// Which error it is
+    pub fault: ConfigFault,
+    /// TLC's text for it
+    pub message: String,
+}
+
+impl ConfigError {
+    /// The error `fault` with the text `message`
+    pub fn new(fault: ConfigFault, message: impl Into<String>) -> Self {
+        Self {
+            fault,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<&str> for ConfigError {
+    fn from(message: &str) -> Self {
+        Self::new(ConfigFault::General, message)
+    }
+}
+
 /// A failure discovered during lowering, emitted only at its place in startup
 #[derive(Clone, Debug)]
 pub enum StartupError {
     /// An invalid configuration
-    Config(String),
+    Config(ConfigError),
     /// A constant check that is not TRUE
     ConstantCheck(String),
-    /// An invalid generated specification
-    Spec(String),
+    /// SANY rejects the module TLC generates, with its message
+    GeneratedModule(String),
     /// A construct with no supported execution
     Unsupported(String),
 }

@@ -119,6 +119,16 @@ pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> En
     )
 }
 
+/// `frame`, of a LET's definitions alone, as though entered as `from` says and with no value
+/// kept yet
+pub(crate) fn reentered<'p>(frame: &Frame<'p>, from: LetFrom) -> Env<'p> {
+    let slots = frame.slots.iter().filter_map(|b| match b {
+        Binding::Let(d, ..) => Some(Binding::Let(d, from, Memo::default())),
+        _ => None,
+    });
+    push(&frame.next, slots.collect())
+}
+
 /// The slots one bound binds for member `x`: the member, or a tuple's parts
 pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
     // ContextEnumerator requires a TupleValue even when a function has keys 1..n

@@ -12,8 +12,8 @@ use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup};
 use warpspec_sema::level::Level;
 use warpspec_sema::plan::{
-    BehaviorSelection, ConfigReference, DefinitionRefusal, Destination, GeneratedModule,
-    StartupError, StartupStep, SubstituteFailure,
+    BehaviorSelection, ConfigError, ConfigFault, ConfigReference, DefinitionRefusal, Destination,
+    GeneratedModule, StartupError, StartupStep, SubstituteFailure,
 };
 use warpspec_sema::startup::{
     ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope,
@@ -29,7 +29,9 @@ use warpspec_value::error::TlcException;
 
 use crate::action::LabelArgs;
 use crate::check::PrintPhase;
-use crate::check::{CheckError, Permutations, Stop, UnderSymmetry, Verdict, permutations, stop};
+use crate::check::{
+    CheckError, Permutations, SpecError, Stop, UnderSymmetry, Verdict, permutations, stop,
+};
 use crate::constraints::ActiveConstraints;
 use crate::error::Fault;
 use crate::eval::{Binding, Ctx, Deferral, Env, Machine, Queue, RootEntry, Stage};
@@ -67,6 +69,7 @@ impl From<PlanError> for StartupFail {
     fn from(error: PlanError) -> Self {
         match error {
             PlanError::Fault(f) => Self::Stop(stop(f)),
+            PlanError::Tautology => Self::Stop(Stop::Tautology),
             PlanError::Temporal { property, error } => Self::Temporal { property, error },
         }
     }
@@ -113,9 +116,9 @@ fn record_once(names: &mut Vec<String>, name: &String) {
 
 fn require_definition(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<(), Stop> {
     if m.root_written(r.op) {
-        return Err(Stop::Config(format!(
-            "The {field} {} cannot be a constant.",
-            r.name
+        return Err(Stop::Config(ConfigError::new(
+            ConfigFault::IsConstant,
+            format!("The {field} {} cannot be a constant.", r.name),
         )));
     }
     Ok(())
@@ -128,7 +131,7 @@ fn scheduled(e: &StartupError) -> Stop {
         StartupError::ConstantCheck(message) => Stop::ConstantCheck {
             message: message.clone(),
         },
-        StartupError::Spec(s) => Stop::Spec(s.clone()),
+        StartupError::GeneratedModule(s) => Stop::Spec(SpecError::Generated(s.clone())),
         StartupError::Unsupported(s) => Stop::Unsupported(s.clone()),
     }
 }
@@ -161,7 +164,11 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                             message.push_str(" - specifically: ");
                             message.push_str(f.message());
                         }
-                        return Err(Stop::Config(message).into());
+                        return Err(Stop::Config(ConfigError::new(
+                            ConfigFault::NonConstantReplacement,
+                            message,
+                        ))
+                        .into());
                     }
                 }
             }
@@ -212,9 +219,9 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                         RootEntry::Function => Some("a function".to_owned()),
                     };
                     if let Some(value) = value {
-                        return Err(Stop::Config(format!(
-                            "The value of {} is equal to {value}",
-                            r.name
+                        return Err(Stop::Config(ConfigError::new(
+                            ConfigFault::HasValue,
+                            format!("The value of {} is equal to {value}", r.name),
                         ))
                         .into());
                     }
@@ -242,10 +249,10 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 if prog.plan.init.is_none()
                     && (needs_next || !props.init_props.is_empty() || !prog.hir.vars.is_empty())
                 {
-                    return Err(Stop::Config(
-                        "The configuration file did not specify the initial state predicate."
-                            .into(),
-                    )
+                    return Err(Stop::Config(ConfigError::new(
+                        ConfigFault::MissingInit,
+                        "The configuration file did not specify the initial state predicate.",
+                    ))
                     .into());
                 }
                 if prog.plan.next.is_none() && needs_next {
@@ -341,6 +348,23 @@ fn split_actions(m: &Machine<'_>) -> Result<(), StartupFail> {
     failed.map_or(Ok(()), |message| Err(StartupFail::ActionSplit(message)))
 }
 
+/// The conjunct or definition `name` that TLC finds FALSE
+pub(crate) fn trivially_false(name: &str) -> ConfigError {
+    ConfigError::new(
+        ConfigFault::TriviallyFalse,
+        format!("The spec is trivially false because {name} is false."),
+    )
+}
+
+/// A conjunct of the SPECIFICATION that names `value`, which is no predicate
+fn not_a_spec(name: &str, value: &dyn std::fmt::Display) -> StartupFail {
+    Stop::Config(ConfigError::new(
+        ConfigFault::NotBoolean,
+        format!("The operator {name}, which equals {value},\ncannot be used as a spec"),
+    ))
+    .into()
+}
+
 fn specification(m: &Machine<'_>) -> Result<(), StartupFail> {
     let prog = m.prog;
     for c in &prog.spec_checks {
@@ -350,10 +374,7 @@ fn specification(m: &Machine<'_>) -> Result<(), StartupFail> {
                 Ok(Some(Value::Bool(true))) => continue,
                 Ok(Some(Value::Bool(false))) => n,
                 Ok(Some(v)) => {
-                    return Err(Stop::Config(format!(
-                        "The operator {n}, which equals {v},\ncannot be used as a spec"
-                    ))
-                    .into());
+                    return Err(not_a_spec(n, &v));
                 }
                 Ok(None) => {
                     return Err(Stop::Unsupported(format!(
@@ -365,16 +386,10 @@ fn specification(m: &Machine<'_>) -> Result<(), StartupFail> {
                 Err(u) => return Err(stop(u).into()),
             },
             SpecConstant::Equals(n, v) => {
-                return Err(Stop::Config(format!(
-                    "The operator {n}, which equals {v},\ncannot be used as a spec"
-                ))
-                .into());
+                return Err(not_a_spec(n, v));
             }
             SpecConstant::Declaration(n, at) => {
-                return Err(Stop::Config(format!(
-                    "The operator {n}, which equals {at},\ncannot be used as a spec"
-                ))
-                .into());
+                return Err(not_a_spec(n, at));
             }
             SpecConstant::CannotHandleFormula { spec, loc } => {
                 return Err(StartupFail::Temporal {
@@ -382,12 +397,16 @@ fn specification(m: &Machine<'_>) -> Result<(), StartupFail> {
                     error: TableauError::CannotHandleFormula(loc.clone()),
                 });
             }
+            SpecConstant::ActionConjunct(at) => {
+                return Err(Stop::Config(ConfigError::new(
+                    ConfigFault::ActionConjunct,
+                    format!("TLC cannot handle this conjunct of the spec:\n{at}"),
+                ))
+                .into());
+            }
             SpecConstant::SubscriptCycle => return Err(StartupFail::SubscriptCycle),
         };
-        return Err(Stop::Config(format!(
-            "The spec is trivially false because {name} is false."
-        ))
-        .into());
+        return Err(Stop::Config(trivially_false(name)).into());
     }
 
     Ok(())
@@ -555,6 +574,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
             });
         }
     };
+    crate::finalize::admit_view(m)?;
     let exec = crate::uses::ExecutionPlan::new(m, &props);
     Ok(Begun::Searching(Box::new(Started {
         init,
