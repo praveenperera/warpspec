@@ -1151,6 +1151,9 @@ impl<'a> Spec<'a> {
         self.stage = before;
         let check_stmts = self.close();
         let guarded = stmts_may_raise(&check_stmts);
+        // successful constant predicates disappear, so the residual tree cannot
+        // recover a raising predicate's place by counting preceding checks
+        let init_check = self.phase == EffectPhase::InitCheck && (guarded || r.is_err());
         let j = match r {
             Ok(v) => match static_bool(&v) {
                 Some(true) if guarded => self.conditional(|s| s.judge(rest, state)),
@@ -1170,7 +1173,15 @@ impl<'a> Spec<'a> {
             Err(f) => f.map(Fails::judge),
         };
         self.entries = entries;
-        j.map(|j| judge_prefix(check_stmts, j))
+        let check = judge_prefix(check_stmts, j?);
+        Ok(if init_check {
+            Judge::Constraint {
+                index: self.input.checks.constraints.len() - cs.len(),
+                check: Box::new(check),
+            }
+        } else {
+            check
+        })
     }
 }
 

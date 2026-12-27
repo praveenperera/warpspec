@@ -19,7 +19,7 @@ use crate::check::limits::Progress;
 use crate::check::liveness_step::Unrecorded;
 use crate::check::search::{Explored, Search};
 use crate::check::verdict::{NextCause, PropertyKind, Pruner, Raised, Verdict};
-use crate::check::witness::claim::{Terminal, WireReplay};
+use crate::check::witness::claim::{AdmissionFault, Terminal, WireReplay};
 use crate::check::witness::{
     ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, WitnessMismatch, check,
 };
@@ -148,7 +148,7 @@ impl Evidence for Claimed {
 
     fn generated(&mut self, split: Option<u64>) -> R<()> {
         // the VIEW's error already agreed with the claim, on the state it was computed for
-        if self.0.view_failure.is_some() {
+        if matches!(self.0.admission_fault, Some(AdmissionFault::View(_))) {
             return Ok(());
         }
         self.0.generation(split)
@@ -156,6 +156,33 @@ impl Evidence for Claimed {
 
     fn failed_view(&mut self, state: State<'_>, split: Option<u64>, error: &Fault) -> R<()> {
         self.0.failed_view(state, split, error)
+    }
+
+    fn failed_constraint(
+        &mut self,
+        m: &Machine<'_>,
+        state: State<'_>,
+        index: usize,
+        raised: Raised,
+    ) -> R<()> {
+        let mismatch = || WitnessMismatch::InitialConstraintMismatch { index };
+        let Terminal::Init(claim::InitExit {
+            failure: claim::InitFault::Check(claim::InitialCheck::Constraint { which, fault }),
+            ..
+        }) = self.0.terminal()?
+        else {
+            return Err(mismatch().into_fault());
+        };
+        let (constraints, _) = m.constraints().project(&m.prog.written_constraints);
+        check(
+            which.index as usize == index
+                && constraints.get(index).and_then(|c| c.name) == Some(which.name.as_str())
+                && raised.claimed() == Some(fault.raised),
+            mismatch,
+        )?;
+        self.0.candidate(state, None, Admission::BeforeInsertion)?;
+        self.0.admission_fault = Some(AdmissionFault::Constraint);
+        Ok(())
     }
 
     fn violation(&mut self, index: usize, name: &str) -> R<ContinueStep> {
@@ -273,9 +300,9 @@ impl Evidence for Claimed {
 
     fn initial_check(s: &Search<'_, '_, Self>, failure: Option<Failure>) -> R<()> {
         let w = &s.evidence.0;
-        if w.view_failure.is_some() {
+        if w.admission_fault.is_some() {
             check(failure.is_none(), || {
-                WitnessMismatch::UnexpectedFailureAfterViewError
+                WitnessMismatch::UnexpectedFailureAfterAdmissionError
             })?;
             return w.settle(s);
         }
@@ -494,7 +521,7 @@ impl WireReplay {
                     })
             }
             (Failure::Next(b), _, Some(X::Check(S::View { fault }))) => {
-                self.view_failure == Some(fault.raised)
+                self.admission_fault == Some(AdmissionFault::View(fault.raised))
                     && b.successor.is_none()
                     && b.raised() == fault.raised
             }

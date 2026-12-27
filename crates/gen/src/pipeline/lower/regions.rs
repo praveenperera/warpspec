@@ -382,6 +382,7 @@ impl Finder<'_> {
 
     fn judge(&mut self, j: &Judge, copies: u32) {
         match j {
+            Judge::Constraint { check, .. } => self.judge(check, copies),
             Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
             Judge::Do(stmts, rest) => {
                 self.stmts(stmts, copies);

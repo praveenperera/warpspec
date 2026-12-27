@@ -927,11 +927,12 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
 fn initial_evidence(
     meta: &mut warpspec_lir::ir::Meta,
     init: &init::InitStates,
-    gpu: bool,
+    input: &CompilerInput<'_>,
 ) -> LR<()> {
-    use warpspec_abi::wire::claim::{Fault, UnkeyedInit};
+    use warpspec_abi::wire::claim::{Check, Fault, UnkeyedInit};
     use warpspec_lir::ir::InitStop;
 
+    let gpu = input.request.target().is_gpu();
     if meta.view || !gpu {
         for p in &init.pruned {
             let state = p
@@ -942,46 +943,73 @@ fn initial_evidence(
                 .push(UnkeyedInit::Pruned { at: p.at, state });
         }
     }
-    meta.init_stop = match &init.end {
-        init::InitEnd::Complete => None,
-        init::InitEnd::View { at, state, raised } => {
-            meta.unkeyed_init.push(UnkeyedInit::View {
-                at: *at,
-                state: state.clone(),
-                fault: Fault {
-                    site: 0,
-                    raised: *raised,
-                },
-            });
-            Some(InitStop::View)
-        }
-        init::InitEnd::Fault(f) => {
-            // raised() excludes traps such as an incomplete candidate, which
-            // needs a partial state. a constraint fault needs the predicate index.
-            // the interpreter owns errors before the first emission, and devices
-            // cannot replay a generation fault after a checked prefix
-            let Some(raised) = f.fault.raised().filter(|&r| {
-                !gpu && f.stage == init::InitStage::Init
-                    && f.after != 0
-                    && r != warpspec_abi::RaisedKind::Unknown
-            }) else {
-                return Err(unsupported(format!(
-                    "an Init that stops with an error ({:?} at {}) after {} initial states",
-                    f.fault, f.label, f.after
-                ))
-                .into());
-            };
-            if u64::from(f.after) != init.generated {
-                return bug("an Init fault out of order");
+    meta.init_stop =
+        match &init.end {
+            init::InitEnd::Complete => None,
+            init::InitEnd::View { at, state, raised } => {
+                meta.unkeyed_init.push(UnkeyedInit::View {
+                    at: *at,
+                    state: state.clone(),
+                    fault: Fault {
+                        site: 0,
+                        raised: *raised,
+                    },
+                });
+                Some(InitStop::View)
             }
-            Some(InitStop::Generation {
-                fault: Fault { site: 0, raised },
-                message: format!("Evaluating Init failed: {}", f.label)
+            init::InitEnd::Fault(f) => {
+                // devices cannot replay a fault after a checked prefix, and a trap
+                // (such as an incomplete assignment) is not a TLC exception
+                let Some(raised) = f.fault.raised().filter(|&r| {
+                    !gpu && init.generated != 0 && r != warpspec_abi::RaisedKind::Unknown
+                }) else {
+                    return Err(unsupported(format!(
+                        "an Init that stops with an error ({:?} at {}) after {} initial states",
+                        f.fault, f.label, f.after
+                    ))
+                    .into());
+                };
+                let candidate = matches!(f.stage, init::InitStage::Constraint { .. });
+                if u64::from(f.after) + u64::from(candidate) != init.generated {
+                    return bug("an Init fault out of order");
+                }
+                let message = format!("Evaluating Init failed: {}", f.label)
                     .try_into()
-                    .expect("nonempty diagnostic"),
-            })
-        }
-    };
+                    .expect("nonempty diagnostic");
+                Some(match &f.stage {
+                    init::InitStage::Init => InitStop::Generation {
+                        fault: Fault { site: 0, raised },
+                        message,
+                    },
+                    init::InitStage::Constraint { index, state } => {
+                        let Some(predicate) = input.checks.constraints.get(*index) else {
+                            return bug("initial constraint outside the active checks");
+                        };
+                        let Some(name) = predicate.name else {
+                            return Err(unsupported("a raising initial _POSSIBLE tracker").into());
+                        };
+                        let which = Check {
+                            index: u32::try_from(*index)
+                                .map_err(|_| unsupported("too many initial constraints"))?,
+                            name: name
+                                .to_owned()
+                                .try_into()
+                                .map_err(|_| Stop::Bug("empty constraint name".into()))?,
+                        };
+                        meta.unkeyed_init.push(UnkeyedInit::Constraint {
+                            at: f.after,
+                            state: state.clone(),
+                            which,
+                            fault: Fault {
+                                site: u64::from(f.site.0) + 1,
+                                raised,
+                            },
+                        });
+                        InitStop::Constraint(message)
+                    }
+                })
+            }
+        };
     Ok(())
 }
 
@@ -1044,7 +1072,7 @@ fn module(
                 .collect();
         }
         meta.view = input.plan.view.is_some();
-        initial_evidence(meta, init, input.request.target().is_gpu())?;
+        initial_evidence(meta, init, input)?;
         // specialization can fold a startup register into a constant. witness
         // verification runs the original predicate and constraints, not the fold
         let facts = core.layout().program();
@@ -1226,7 +1254,7 @@ fn slot_fn(
                         Prefix::Guard(cond) => b.guard(held.hold(cx.boolean(cond))?, exhausted)?,
                     }
                 }
-                held.hold(cx.action(b, slot.body))?;
+                held.hold(cx.slot_body(b, slot.body))?;
                 exhausted(b)
             })?;
         }

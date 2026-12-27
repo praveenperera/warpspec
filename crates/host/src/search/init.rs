@@ -102,6 +102,16 @@ pub(super) fn admit<P: Spec>(
                 roots.push(Candidate { state, admission: Admission::Pruned });
                 (P::load(&padded), None, Fate::Pruned)
             }
+            ClaimRoot::Unkeyed(UnkeyedInit::Constraint { state, which, fault, .. }) => {
+                if !matches!(meta.init_error, Some(InitStop::Constraint(_)))
+                    || ordinal + 1 != meta.init_generated || state.len() != P::words()
+                {
+                    return Ok(Some(damaged("invalid initial constraint failure")));
+                }
+                roots.push(Candidate { state, admission: Admission::BeforeInsertion });
+                return exits(init_failure(take(roots), take(&mut rows.events),
+                    InitFault::Check(InitialCheck::Constraint { which, fault })));
+            }
             ClaimRoot::Unkeyed(UnkeyedInit::View { state, fault, .. }) => {
                 if !meta.view || meta.init_error != Some(InitStop::View) || ordinal + 1 != meta.init_generated {
                     return Ok(Some(damaged("invalid initial VIEW failure")));
@@ -207,6 +217,9 @@ pub(super) fn admit<P: Spec>(
         }
     }
     // a streamed Init raises only after the whole emitted prefix has passed its checks
+    if matches!(meta.init_error, Some(InitStop::Constraint(_))) {
+        return Ok(Some(damaged("missing initial constraint candidate")));
+    }
     if let Some(InitStop::Generation { fault, .. }) = meta.init_error {
         if roots.len() as u64 != meta.init_generated {
             return Ok(Some(damaged("incomplete Init prefix before generation fault")));

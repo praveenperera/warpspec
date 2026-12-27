@@ -217,6 +217,13 @@ pub(crate) enum BoundEvidence {
     Witness(Box<WireReplay>),
 }
 
+/// The candidate and the error have both matched before insertion
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AdmissionFault {
+    Constraint,
+    View(RaisedKind),
+}
+
 /// Parent links were indexed on admission
 pub(crate) struct WireReplay {
     integers: crate::IntegerPolicy,
@@ -228,8 +235,7 @@ pub(crate) struct WireReplay {
     pub(in crate::check) continued: Option<ContinueCursor>,
     pub(in crate::check) emitted: usize,
     pub(super) cursor: Cursor,
-    /// Only set at the actual failed key computation, never at a failed constraint
-    pub(in crate::check) view_failure: Option<RaisedKind>,
+    pub(super) admission_fault: Option<AdmissionFault>,
 }
 
 /// A claim whose execution contract matched before decoding any state
@@ -380,7 +386,7 @@ impl WireReplay {
             pending: RefCell::new(None),
             emitted: 0,
             cursor: Cursor::default(),
-            view_failure: None,
+            admission_fault: None,
         };
         let terminal = w.terminal()?;
         let history = match terminal {
@@ -932,7 +938,7 @@ impl WireReplay {
             },
         )?;
         self.candidate(state, split, claim::Admission::BeforeInsertion)?;
-        self.view_failure = Some(fault.raised);
+        self.admission_fault = Some(AdmissionFault::View(fault.raised));
         Ok(())
     }
 

@@ -85,6 +85,21 @@ pub(crate) enum InModel {
     NotBoolean(Pruner, CheckError),
 }
 
+/// The active predicate whose evaluation stopped admission
+pub(super) enum ConstraintError {
+    Raised(usize, Fault),
+    NotBoolean(usize, CheckError),
+}
+
+impl Checks {
+    fn asked(self) -> Asked {
+        match self {
+            Self::Temporal => Asked::Cfg,
+            Self::All => Asked::All,
+        }
+    }
+}
+
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
     /// it fails to evaluate
@@ -200,39 +215,13 @@ impl<'p> Machine<'p> {
                     )),
                 })
             };
-        // the conjuncts the enumeration asked hold, and the one after them gives its verdict
-        // as TLC's would, which the enumeration kept for this successor
-        match &known.decided {
-            Some(Decided::False) => return Ok(InModel::Pruned),
-            Some(Decided::NotBoolean(_)) => {
-                let decided = &self.constraints().conjuncts(Asked::All)[known.held];
-                let expr = decided.at.expr(self.prog);
-                return Ok(InModel::NotBoolean(
-                    Pruner::Constraint,
-                    CheckError::predicate(self.prog, expr, "CONSTRAINT"),
-                ));
-            }
-            Some(Decided::Failed(f)) => return Err((Pruner::Constraint, f.clone())),
-            None => {}
-        }
-        // the unreduced symmetry liveness pass checks only real pruners, never `_Possible!_Track`
-        let asked = match checks {
-            Checks::Temporal => Asked::Cfg,
-            Checks::All => Asked::All,
-        };
-        let conjuncts = self.constraints().conjuncts(asked);
-        self.search.level.set(level);
-        let cx = Ctx::succ(None, t);
-        for c in &conjuncts[known.held.min(conjuncts.len())..] {
-            match early::holds(self, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
-                Ok(true) => {}
-                Ok(false) => return Ok(InModel::Pruned),
-                Err(_) => {
-                    return Ok(InModel::NotBoolean(
-                        Pruner::Constraint,
-                        CheckError::predicate(self.prog, c.at.expr(self.prog), "CONSTRAINT"),
-                    ));
-                }
+        let asked = checks.asked();
+        match self.state_constraints_hold(t, level, known, checks) {
+            Ok(true) => {}
+            Ok(false) => return Ok(InModel::Pruned),
+            Err(ConstraintError::Raised(_, f)) => return Err((Pruner::Constraint, f)),
+            Err(ConstraintError::NotBoolean(_, why)) => {
+                return Ok(InModel::NotBoolean(Pruner::Constraint, why));
             }
         }
         if let Some(s) = s {
@@ -273,5 +262,52 @@ impl<'p> Machine<'p> {
             }
         }
         Ok(InModel::Kept)
+    }
+
+    /// Keep the predicate number through a split constraint so a replay can verify it
+    pub(super) fn state_constraints_hold(
+        &self,
+        t: St<'_>,
+        level: u64,
+        known: &Known,
+        checks: Checks,
+    ) -> Result<bool, ConstraintError> {
+        // the conjuncts the enumeration asked hold, and the one after them gives its verdict
+        // as TLC's would, which the enumeration kept for this successor
+        match &known.decided {
+            Some(Decided::False) => return Ok(false),
+            Some(Decided::NotBoolean(_)) => {
+                let decided = &self.constraints().conjuncts(Asked::All)[known.held];
+                let expr = decided.at.expr(self.prog);
+                return Err(ConstraintError::NotBoolean(
+                    decided.predicate,
+                    CheckError::predicate(self.prog, expr, "CONSTRAINT"),
+                ));
+            }
+            Some(Decided::Failed(f)) => {
+                let decided = &self.constraints().conjuncts(Asked::All)[known.held];
+                return Err(ConstraintError::Raised(decided.predicate, f.clone()));
+            }
+            None => {}
+        }
+        // the unreduced symmetry liveness pass checks only real pruners, never `_Possible!_Track`
+        let conjuncts = self.constraints().conjuncts(checks.asked());
+        self.search.level.set(level);
+        let cx = Ctx::succ(None, t);
+        for c in &conjuncts[known.held.min(conjuncts.len())..] {
+            match early::holds(self, c.at, &cx)
+                .map_err(|f| ConstraintError::Raised(c.predicate, f))?
+            {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(_) => {
+                    return Err(ConstraintError::NotBoolean(
+                        c.predicate,
+                        CheckError::predicate(self.prog, c.at.expr(self.prog), "CONSTRAINT"),
+                    ));
+                }
+            }
+        }
+        Ok(true)
     }
 }

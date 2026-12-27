@@ -282,6 +282,42 @@ pub const fn saturating_copies_add(acc: u32, copies: u32) -> u32 {
     acc.saturating_add(copies)
 }
 
+/// Count independent choices, keeping an empty product factor distinct from overflow
+#[inline]
+pub const fn multiply_copies(copies: u32, choices: u32) -> u32 {
+    let product = (copies as u64) * (choices as u64);
+    if product > MULT_MAX as u64 {
+        MULT_MAX + 1
+    } else {
+        product as u32
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn packed_count_preserves_outcome() {
+    let a: u32 = kani::any();
+    let b: u32 = kani::any();
+    let outcome = BuildOutcome::from_bits(kani::any());
+    let sum = u64::from(a) + u64::from(b);
+    assert_eq!(
+        u64::from(saturating_copies_add(a, b)),
+        sum.min(u64::from(u32::MAX))
+    );
+    let product = u64::from(a) * u64::from(b);
+    let count = multiply_copies(a, b);
+    assert_eq!(u64::from(count), product.min(u64::from(MULT_MAX) + 1));
+    let raw = pack_build(outcome, count);
+    assert_eq!(build_outcome(raw), outcome);
+    let enabled = outcome != BuildOutcome::Disabled;
+    let fits = product > 0 && product <= u64::from(MULT_MAX);
+    assert_eq!(build_is_fork_overflow(raw), enabled && !fits);
+    assert_eq!(
+        u64::from(build_raw_count(raw)),
+        if enabled && fits { product } else { 0 }
+    );
+}
+
 /// Typed successor event passed across the C model ABI (`EmitSuccessor`).
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -615,5 +651,24 @@ pub const fn classify_site(site: u64) -> SiteRef {
         COMPOSED_SITE => SiteRef::Composed,
         GENERATED_SITE => SiteRef::Generated,
         id => SiteRef::Table(id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_choices_saturate_before_packing() {
+        let square = multiply_copies(1024, 1024);
+        assert_eq!(square, 1 << 20);
+        assert_eq!(multiply_copies(MULT_MAX, 1), MULT_MAX);
+        assert_eq!(multiply_copies(square, 1024), MULT_MAX + 1);
+        let wide = multiply_copies(u32::MAX, u32::MAX);
+        assert_eq!(wide, MULT_MAX + 1);
+        assert_eq!(multiply_copies(wide, 0), 0);
+        assert_eq!(pack_build(BuildOutcome::Constrained, wide), CONSTRAINED);
+        assert_eq!(pack_build(BuildOutcome::Overflow, wide), OVERFLOW);
+        assert_eq!(saturating_copies_add(u32::MAX, 1), u32::MAX);
     }
 }

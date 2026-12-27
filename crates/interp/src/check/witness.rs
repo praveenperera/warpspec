@@ -24,7 +24,7 @@ use crate::check::failure::Failure;
 use crate::check::initial::InitAtomError;
 use crate::check::report::Stats;
 use crate::check::search::Search;
-use crate::check::verdict::Verdict;
+use crate::check::verdict::{Raised, Verdict};
 
 const MISMATCH_PREFIX: &str = "compiled evidence differs from the started interpreter";
 
@@ -181,12 +181,15 @@ pub(crate) enum WitnessMismatch {
     InitialIncompleteStateMismatch,
     InitialIncompleteCountOverflow,
     ExpectedInitialGenerationFault,
+    InitialConstraintMismatch {
+        index: usize,
+    },
     InitialGenerationFaultMismatch {
         site: u64,
         expected_raised: RaisedKind,
         actual_raised: Option<RaisedKind>,
     },
-    UnexpectedFailureAfterViewError,
+    UnexpectedFailureAfterAdmissionError,
     MissingInitialCheckFailure,
     ContinuedPassVerdictMismatch,
     UnconfirmedClaim,
@@ -554,6 +557,10 @@ impl fmt::Display for WitnessMismatch {
             Self::InitialIncompleteCountOverflow => {
                 write!(f, "initial incomplete generated count overflow")
             }
+            Self::InitialConstraintMismatch { index } => write!(
+                f,
+                "initial constraint {index} did not match the claimed fault"
+            ),
             Self::ExpectedInitialGenerationFault => {
                 write!(f, "expected initial generation fault terminal")
             }
@@ -565,8 +572,11 @@ impl fmt::Display for WitnessMismatch {
                 f,
                 "initial generation fault mismatch (site {site}, expected {expected_raised:?}, got {actual_raised:?})"
             ),
-            Self::UnexpectedFailureAfterViewError => {
-                write!(f, "initial check reported a failure after a view error")
+            Self::UnexpectedFailureAfterAdmissionError => {
+                write!(
+                    f,
+                    "initial check reported a failure after an admission error"
+                )
             }
             Self::MissingInitialCheckFailure => {
                 write!(f, "initial check ended without expected failure")
@@ -872,6 +882,15 @@ pub(super) trait Evidence: Sized {
     /// Checks the VIEW's `error` on the next state, as [`Evidence::candidate`]
     fn failed_view(&mut self, state: State<'_>, split: Option<u64>, error: &Fault) -> R<()>;
 
+    /// Check a constraint error on the initial candidate before admission
+    fn failed_constraint(
+        &mut self,
+        m: &Machine<'_>,
+        state: State<'_>,
+        index: usize,
+        raised: Raised,
+    ) -> R<()>;
+
     /// Checks that invariant `index` is the next one the search went past
     fn violation(&mut self, index: usize, name: &str) -> R<ContinueStep>;
 
@@ -954,6 +973,10 @@ impl Evidence for Live {
 
     #[inline]
     fn failed_view(&mut self, _: State<'_>, _: Option<u64>, _: &Fault) -> R<()> {
+        Ok(())
+    }
+
+    fn failed_constraint(&mut self, _: &Machine<'_>, _: State<'_>, _: usize, _: Raised) -> R<()> {
         Ok(())
     }
 

@@ -27,6 +27,8 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef, OpId, VarId};
 
 /// One conjunct of the active CONSTRAINTs, in the order TLC asks them
 pub(crate) struct Conjunct {
+    /// Position of the active constraint before splitting its conjunction
+    pub predicate: usize,
     pub at: ConjunctAt,
     /// The variables it reads, when it may be asked before the successor is complete
     pub early: Option<Vec<VarId>>,
@@ -79,6 +81,7 @@ pub(crate) fn ask<'p>(m: &Machine<'p>, next: &[Option<Value>], known: &mut Known
         let Some(Conjunct {
             at,
             early: Some(vars),
+            ..
         }) = conjuncts.get(known.held)
         else {
             return;
@@ -301,7 +304,7 @@ pub(crate) fn conjuncts<'e>(
         let r = reads(e, &all);
         r.vars.filter(|_| r.pure).map(|v| v.into_iter().collect())
     };
-    for (j, c) in constraints {
+    for (predicate, (j, c)) in constraints.enumerate() {
         if let ExprKind::Call(id, args) = &c.kind
             && args.is_empty()
             && let op = &ops[id.index()]
@@ -311,12 +314,14 @@ pub(crate) fn conjuncts<'e>(
         {
             for (k, x) in xs.iter().enumerate() {
                 out.push(Conjunct {
+                    predicate,
                     at: ConjunctAt::Part(*id, k),
                     early: early(x),
                 });
             }
         } else {
             out.push(Conjunct {
+                predicate,
                 at: ConjunctAt::Whole(j),
                 early: early(c),
             });

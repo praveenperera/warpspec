@@ -76,7 +76,7 @@ pub(crate) fn claim_roots<P: Spec>(mode: CheckMode) -> impl Iterator<Item = (u32
     if !others.is_empty() {
         for row in others {
             let at = match row {
-                UnkeyedInit::Pruned { at, .. } | UnkeyedInit::View { at, .. } => at,
+                UnkeyedInit::Pruned { at, .. } | UnkeyedInit::View { at, .. } | UnkeyedInit::Constraint { at, .. } => at,
             };
             roots.push((at, ClaimRoot::Unkeyed(row)));
         }

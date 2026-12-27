@@ -1172,6 +1172,7 @@ fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
 
 fn visit_judge(j: &Judge, f: &mut impl FnMut(Seen<'_>)) {
     match j {
+        Judge::Constraint { check, .. } => visit_judge(check, f),
         Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
         Judge::Do(stmts, rest) => {
             visit_stmts(stmts, f);

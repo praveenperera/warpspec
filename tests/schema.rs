@@ -151,7 +151,35 @@ fn simulation_reports_and_refusals_match_the_schema() {
 #[test]
 fn continued_reports_match_the_schema() {
     let v = validator();
-    for backend in ["interp", "jit"] {
+    let cache = tempfile::tempdir().unwrap();
+    let grid_check = |extra: &[&str]| {
+        let args = [
+            &[
+                "tests/specs/ContinueGrid.tla",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+            ][..],
+            extra,
+        ]
+        .concat();
+        check(&v, &args, 12, "violation")
+    };
+    let cold = grid_check(&[]);
+    let warm = grid_check(&[]);
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(warm["cache"]["key"], cold["cache"]["key"]);
+    let continued = grid_check(&["--continue"]);
+    assert_eq!(continued["cache"]["hit"], false, "{continued}");
+    assert_ne!(continued["cache"]["key"], warm["cache"]["key"]);
+    assert_eq!(harness::counts(&continued), (20, 32, 8));
+    let again = grid_check(&["--continue"]);
+    assert_eq!(again["cache"]["hit"], true, "{again}");
+    assert_eq!(again["violations"], continued["violations"]);
+    assert_eq!(grid_check(&[])["cache"]["key"], warm["cache"]["key"]);
+    for backend in ["auto", "interp", "jit", "rustc"] {
         let run = |spec, exit, result| {
             check(
                 &v,
@@ -161,6 +189,11 @@ fn continued_reports_match_the_schema() {
             )
         };
         let grid = run("tests/specs/ContinueGrid.tla", 12, "violation");
+        assert_eq!(harness::counts(&grid), (20, 32, 8));
+        assert_eq!(grid["violations"].as_array().unwrap().len(), 2);
+        assert_eq!(grid["violations"][0]["name"], "NotXTwo");
+        assert_eq!(grid["violations"][0]["states"], 4);
+        assert_eq!(grid["violations"][1]["name"], "SumBelowSix");
         assert_eq!(grid["violations"][1]["states"], 3);
         let deadlock = run("tests/specs/ContinueDeadlock.tla", 11, "deadlock");
         assert_eq!(

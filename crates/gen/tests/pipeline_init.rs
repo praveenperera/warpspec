@@ -512,7 +512,7 @@ fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
         let InitEnd::Fault(fault) = &init.end else {
             panic!("{target:?}: expected a fault, got {:?}", init.end)
         };
-        assert_eq!((fault.after, fault.stage), (0, InitStage::Init));
+        assert_eq!((fault.after, &fault.stage), (0, &InitStage::Init));
         assert_eq!(fault.label, "The second argument of \\div is 0.");
     }
 }
@@ -526,7 +526,13 @@ fn a_constraint_fault_counts_its_candidate_before_raising() {
             panic!("{target:?}: expected a fault, got {:?}", init.end)
         };
         assert_eq!(fault.after, 2);
-        assert_eq!(fault.stage, InitStage::Constraint);
+        assert_eq!(
+            fault.stage,
+            InitStage::Constraint {
+                index: 0,
+                state: vec![2]
+            }
+        );
         assert_eq!(
             fault.fault,
             FaultKind::ConstraintError(FaultCause::ModuleError)
@@ -543,11 +549,31 @@ fn a_constraint_fault_counts_its_candidate_before_raising() {
             ]
         );
         assert_eq!(init.distinct(), 2);
-        assert_eq!(
-            decline(package(&CONSTRAINT_FAULT, target)),
-            "an Init that stops with an error (ConstraintError(ModuleError) at The second \
-             argument of \\div is 0.) after 2 initial states"
-        );
+        if target.is_gpu() {
+            assert_eq!(
+                decline(package(&CONSTRAINT_FAULT, target)),
+                "an Init that stops with an error (ConstraintError(ModuleError) at The second \
+                 argument of \\div is 0.) after 2 initial states"
+            );
+        } else {
+            let pkg = package(&CONSTRAINT_FAULT, target).unwrap();
+            let meta = &pkg.lir().unwrap().meta;
+            let [
+                warpspec_abi::wire::claim::UnkeyedInit::Constraint {
+                    at,
+                    state,
+                    which,
+                    fault: raised,
+                },
+            ] = meta.unkeyed_init.as_slice()
+            else {
+                panic!("missing constraint evidence")
+            };
+            assert_eq!((*at, state.as_slice()), (2, &[2][..]));
+            assert_eq!((which.index, which.name.as_str()), (0, "Keep"));
+            assert_eq!(raised.raised, warpspec_abi::RaisedKind::Module);
+            assert_eq!(raised.site, u64::from(fault.site.0) + 1);
+        }
     }
 
     let printed = evidence(
@@ -576,7 +602,14 @@ fn a_constraint_fault_counts_its_candidate_before_raising() {
     let InitEnd::Fault(fault) = &printed.end else {
         panic!("expected a fault, got {:?}", printed.end)
     };
-    assert_eq!((fault.after, fault.stage), (2, InitStage::Constraint));
+    assert_eq!(fault.after, 2);
+    assert_eq!(
+        fault.stage,
+        InitStage::Constraint {
+            index: 0,
+            state: vec![2]
+        }
+    );
 }
 
 #[test]

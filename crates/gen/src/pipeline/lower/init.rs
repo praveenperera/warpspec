@@ -79,12 +79,12 @@ pub struct InitFault {
 }
 
 /// What TLC was evaluating when Init stopped
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InitStage {
     /// Init's own formula, before the state was generated
     Init,
     /// A CONSTRAINT on a state Init generated
-    Constraint,
+    Constraint { index: usize, state: Vec<u64> },
 }
 
 /// One initial state at its ordinal in Init's order
@@ -216,7 +216,17 @@ impl Packer<'_> {
                             vals: values,
                         });
                     }
-                    InitDecision::Raise(site) => self.raise(site, at, InitStage::Constraint),
+                    InitDecision::Raise { index, site } => {
+                        let state = self.pack(&values)?.map_err(|why| {
+                            DeclineReason::LayoutLimit {
+                                var: None,
+                                why: format!(
+                                    "the failing initial candidate does not fit the layout: {why}"
+                                ),
+                            }
+                        })?;
+                        self.raise(site, at, InitStage::Constraint { index, state });
+                    }
                 }
             }
         }

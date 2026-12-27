@@ -605,6 +605,11 @@ impl StartupSnapshot {
             store,
             checks,
             config: CheckerOptions {
+                expansion: if prog.continue_search.is_some() {
+                    warpspec_sema::startup::ExpansionPolicy::Continue
+                } else {
+                    warpspec_sema::startup::ExpansionPolicy::StopOnViolation
+                },
                 integers: prog.integers,
                 after_assigned: prog.after_assigned,
                 workers: prog.tlc_workers,
