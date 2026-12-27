@@ -311,24 +311,12 @@ impl<'p> Machine<'p> {
             let mut ks = String::new();
             key.write_tla(&mut ks);
             let ppr_k = crate::formats::ppr(&ks);
-            if let Ok(fv) = self.build_func_cons(binds, &sets, body, &fenv, cx) {
-                let mut fs = String::new();
-                fv.write_tla(&mut fs);
-                let ppr_f = crate::formats::ppr(&fs);
-                let fault = fv.select_fault(key,
-                    Fault::eval(format!(
-                        "In applying the function\n{ppr_f},\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
-                    )),
-                );
-                self.raised_here_formatting(&[key, &fv], &fault);
-                fault
-            } else {
-                let fault = Fault::eval(format!(
-                    "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
-                ));
-                self.raised_here_formatting(&[key], &fault);
-                fault
-            }
+            // a lambda miss is established by its bound, without visiting other keys
+            let fault = Fault::eval(format!(
+                "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
+            ));
+            self.raised_here_formatting(&[key], &fault);
+            fault
         };
         let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, domain_miss)?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
@@ -563,6 +551,27 @@ impl<'p> Machine<'p> {
         let target = match control {
             FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
             FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
+        };
+        // getNextStates walks an unlisted lambda's body even when the target
+        // came from a constant or another function. A listed graph only tests a value
+        let target = match target {
+            Callable::Val(Value::LazyFun(id), source) => {
+                let arena = self.lazy.funs.borrow();
+                let pending = &arena[id.0 as usize];
+                if let Some(graph) = pending.graph() {
+                    Callable::Val(graph.clone(), source)
+                } else {
+                    let entry = pending.entry();
+                    Callable::Lambda {
+                        binds: entry.binds,
+                        sets: entry.sets.clone(),
+                        body: entry.body,
+                        env: entry.env.clone(),
+                        state: EntryState::Use,
+                    }
+                }
+            }
+            target => target,
         };
         let Callable::Lambda {
             binds,

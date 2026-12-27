@@ -324,7 +324,7 @@ impl<'p> Machine<'p> {
             ))
         };
         if let Some(result) = stdlib::community_method(op.id(), &vals, budget) {
-            return result;
+            return result.map_err(|f| self.leaves_method(f));
         }
         let bit = |n: &i64| {
             i32::try_from(*n)

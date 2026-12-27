@@ -643,12 +643,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         fault: TlcError,
         caught: Option<EvaluationDiagnostic>,
     ) -> R<(Verdict, Option<Trace>)> {
-        // a different failure on replay can change TLC's diagnostic and exit
+        // the replay can attach a record key's source to the same comparison error
+        let message = CheckError::Raised(fault);
         match res {
             Err(f) if f.fault.is_refusal() => return Err(f.fault),
             Err(f)
                 if f.partial.is_none()
-                    && TlcError::of(&f.fault).as_ref() == Some(&fault)
+                    && TlcError::of(&f.fault)
+                        .is_some_and(|error| message.replayed_as(&CheckError::Raised(error)))
                     && pass.stop.is_none() => {}
             _ => {
                 return Err(Fault::unsupported(
@@ -689,7 +691,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         self.stats.generated = pass.generated;
         Ok((
             Verdict::InitError {
-                message: CheckError::Raised(fault),
+                message,
                 at: InitStep::Predicate,
             },
             None,

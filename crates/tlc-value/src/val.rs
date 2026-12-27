@@ -1543,6 +1543,16 @@ impl Value {
         Value::insertion_record(fs, budget)
     }
 
+    /// Mark a fresh record literal built by TLC's diagnostic pass, including one
+    /// that a later function lookup will compare as a domain key
+    pub fn diagnostic_record(fs: Vec<(Atom, Value)>, budget: Budget<'_>) -> R<Value> {
+        let record = Self::written_record(fs, budget)?;
+        if let Self::Rec(fields, RecordForm::Record) = &record {
+            fields.0.record_source().set(true);
+        }
+        Ok(record)
+    }
+
     /// The members of a set, listed under `budget` (enforcing TLC's `ValueVec` set bound, as
     /// `toSetEnum` does)
     pub fn members(&self, budget: Budget<'_>) -> R<Items<Value>> {
@@ -1778,12 +1788,21 @@ impl Value {
         Ok(s)
     }
 
+    /// Java module diagnostics use Value.toString(), not the ToString operator
+    pub(crate) fn argument_text(&self, budget: Budget<'_>) -> R<String> {
+        let mut s = String::new();
+        self.write_as(&mut s, Writing::Argument(budget))?;
+        Ok(s)
+    }
+
     fn write_as(&self, out: &mut String, mode: Writing<'_>) -> R<()> {
         // `ToString` writes a string as large as the value, so in strict writing the text
         // keeps room for the next leaf or delimiter, admitted as it grows; a message is
         // written unadmitted, as it must not fail
         let room = |out: &mut String, n: usize| match mode {
-            Writing::Strict(budget) => budget.reserve_str(out, WRITE_SLACK.saturating_add(n)),
+            Writing::Strict(budget) | Writing::Argument(budget) => {
+                budget.reserve_str(out, WRITE_SLACK.saturating_add(n))
+            }
             Writing::Diagnostic => Ok(()),
         };
         // an escaped character takes at most two bytes per byte
@@ -1857,7 +1876,7 @@ impl Value {
                     );
                 out.push(if record { '[' } else { '(' });
                 for (i, (k, v)) in self
-                    .print_entries(kv, matches!(mode, Writing::Strict(_)))?
+                    .print_entries(kv, !matches!(mode, Writing::Diagnostic))?
                     .enumerate()
                 {
                     if i > 0 {
@@ -1878,15 +1897,17 @@ impl Value {
                 out.push(if record { ']' } else { ')' });
             }
             Value::LazyFun(id) => match mode {
-                Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
-                    Ok(v) => v.write_as(out, Writing::Strict(budget))?,
-                    Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
-                    Err(_) => {
-                        return Err(Fault::unsupported(
-                            "ToString of an infinite lazy function, which TLC writes in its AST form",
-                        ));
+                Writing::Strict(budget) | Writing::Argument(budget) => {
+                    match budget.lazy_eval()?.fun_materialize(*id) {
+                        Ok(v) => v.write_as(out, mode)?,
+                        Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
+                        Err(_) => {
+                            return Err(Fault::unsupported(
+                                "ToString of an infinite lazy function, which TLC writes in its AST form",
+                            ));
+                        }
                     }
-                },
+                }
                 Writing::Diagnostic => out.push_str("<function>"),
             },
             Value::Lazy(l) => match &**l {
@@ -1911,7 +1932,9 @@ impl Value {
                     out.push(')');
                 }
                 _ => match mode {
-                    Writing::Strict(budget) => write_strict_lazy(out, l, budget)?,
+                    Writing::Strict(budget) | Writing::Argument(budget) => {
+                        write_strict_lazy(out, l, budget, mode)?
+                    }
                     // an unlisted set prints as written, since listing it fails and its
                     // failure prints the set
                     Writing::Diagnostic if let Some(expr) = l.subset_expression() => {
@@ -2864,7 +2887,7 @@ fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
 /// RecordValue converts the right operand before comparing sizes. Tuples and
 /// functions use their function graphs when tuple conversion fails
 fn check_record_conversion(a: &Value, b: &Value, operation: &str) -> R<()> {
-    if matches!(a, Value::Rec(_, RecordForm::Record)) {
+    if let Value::Rec(fields, RecordForm::Record) = a {
         let converts = match b {
             Value::Rec(..) => true,
             Value::Seq(xs, dom) => xs.is_empty() && *dom != Dom::Interval,
@@ -2874,7 +2897,12 @@ fn check_record_conversion(a: &Value, b: &Value, operation: &str) -> R<()> {
             _ => false,
         };
         if !converts {
-            return Err(clash(operation, a, b));
+            let fault = clash(operation, a, b);
+            return Err(if fields.0.record_source().get() {
+                fault.sourced()
+            } else {
+                fault
+            });
         }
     }
     Ok(())
@@ -3505,6 +3533,8 @@ fn nonempty(v: &Value) -> bool {
 enum Writing<'a> {
     /// As `ToString`, listing under the evaluation's budget
     Strict(Budget<'a>),
+    /// A module error can show a set operation whose result it cannot list
+    Argument(Budget<'a>),
     Diagnostic,
 }
 
@@ -3523,12 +3553,17 @@ pub const TLC_LISTED_SUBSET_BASE: u64 = 7;
 /// The lazy set `l`, other than an interval, `Nat`, `Int`, `STRING` or `Seq(S)`, as TLC's
 /// `ToString` writes it, with TLC's sizes deciding whether it is listed and TLC's syntax for
 /// the expression it writes otherwise
-fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<()> {
+fn write_strict_lazy(
+    out: &mut String,
+    set: &LazySet,
+    budget: Budget<'_>,
+    mode: Writing<'_>,
+) -> R<()> {
     let l = set.as_ref();
-    let listed = |out: &mut String| materialize(l, budget)?.write_as(out, Writing::Strict(budget));
+    let listed = |out: &mut String| materialize(l, budget)?.write_as(out, mode);
     // as in `Value::write_as`, the text keeps room for the delimiter after each part
     let written = |v: &Value, out: &mut String| {
-        v.write_as(out, Writing::Strict(budget))?;
+        v.write_as(out, mode)?;
         budget.reserve_str(out, WRITE_SLACK)
     };
     match l {
@@ -3556,17 +3591,44 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
         Lazy::FailedFilter(_, _, err) => Err(err.raise(budget)),
         // TLC lists a union, intersection or difference to write it, which fails when a side
         // it must list is infinite
-        Lazy::Cup(..) | Lazy::Cap(..) | Lazy::Diff(..) => {
-            if !finite(l, budget)? {
-                return Err(Fault::eval(format!(
+        Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+            let start = out.len();
+            let result = if finite(l, budget)? {
+                listed(out)
+            } else {
+                Err(Fault::eval(format!(
                     "Attempted to enumerate {}, which TLC cannot list, to compute ToString",
                     Value::Lazy(LazySet::new(l.clone()))
-                )));
+                )))
+            };
+            if !matches!(mode, Writing::Argument(_))
+                || !matches!(&result, Err(e) if e.is_tlc_error())
+            {
+                return result;
             }
-            listed(out)
+            // SetCupValue and its siblings swallow a failed expansion, not a
+            // failure to print either operand or an evaluator resource stop
+            out.truncate(start);
+            let op = match l {
+                Lazy::Cup(..) => " \\cup ",
+                Lazy::Cap(..) => " \\cap ",
+                _ => " \\ ",
+            };
+            for (prefix, operand) in [("", a), (op, b)] {
+                out.push_str(prefix);
+                let group = tlc_enumerable(operand);
+                if group {
+                    out.push('(');
+                }
+                written(operand, out)?;
+                if group {
+                    out.push(')');
+                }
+            }
+            Ok(())
         }
         Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(*id) {
-            Ok(v) => v.write_as(out, Writing::Strict(budget)),
+            Ok(v) => v.write_as(out, mode),
             Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => Err(f),
             Err(_) => Err(Fault::unsupported(
                 "ToString of an infinite lazy filter, which TLC writes in its AST form",
@@ -6850,6 +6912,20 @@ mod tests {
         assert!(l.sorted_literal().is_none());
         assert!(tlc_prints(&nat_int, B));
         assert!(l.sorted_literal().is_none());
+    }
+
+    #[test]
+    fn only_module_arguments_show_a_union_whose_expansion_fails() {
+        let one = Value::enumeration(vec![Value::Int(1)], B).unwrap();
+        let sets = Value::Lazy(LazySet::new(Lazy::Subset(one)));
+        let flags = Value::enumeration(vec![Value::TRUE], B).unwrap();
+        let cup = Value::Lazy(LazySet::new(Lazy::cup(flags, sets)));
+        let tuple = Value::tuple(B.items(vec![cup]).unwrap());
+        assert_eq!(
+            tuple.argument_text(B).unwrap(),
+            r"<<({TRUE}) \cup ({{}, {1}})>>"
+        );
+        assert!(tuple.to_tla_string(B).unwrap_err().is_tlc_error());
     }
 
     #[test]

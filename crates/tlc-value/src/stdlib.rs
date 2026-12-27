@@ -234,7 +234,7 @@ pub fn override_entries<T: Clone>(
 pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
     if !crate::tlc_enumerable(v) {
         let value = crate::formats::ppr(
-            &v.to_tla_string(b)
+            &v.argument_text(b)
                 .map_err(|f| Method::Cardinality.wrap(f))?,
         );
         return Err(Fault::module(format!(

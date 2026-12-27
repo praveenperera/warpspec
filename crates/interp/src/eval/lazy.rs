@@ -626,7 +626,12 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
         let funs = self.lazy.funs.borrow();
-        let entry = funs[id.0 as usize].entry();
+        let pending = &funs[id.0 as usize];
+        if let Some(graph) = pending.graph().cloned() {
+            drop(funs);
+            return graph.domain(self.budget());
+        }
+        let entry = pending.entry();
         if entry.sets.len() == 1 {
             Ok(entry.sets[0].clone())
         } else {
@@ -647,8 +652,11 @@ impl<'p> value::LazyEval for Machine<'p> {
 impl<'p> Machine<'p> {
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
+        if let Some(graph) = self.listed_function(id) {
+            return Ok(graph);
+        }
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        pending.materialize(|entry| {
+        let graph = pending.materialize(|entry| {
             let budget = self.budget();
             // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
             // runtime error on non-enumerable domains or 32-bit product overflow
@@ -681,6 +689,8 @@ impl<'p> Machine<'p> {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }
             Ok(built)
-        })
+        })?;
+        // publish only a completed graph, after evaluation has released the arena
+        Ok(self.lazy.funs.borrow()[id.0 as usize].remember(graph))
     }
 }
