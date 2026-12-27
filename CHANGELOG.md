@@ -8,7 +8,7 @@
 - A `PROPERTY` that is a state predicate but no Boolean, such as `x + 1`, exits 75 and names the conjunct, as in TLC.
 - An evaluation error on an initial state under `-dfid` exits 75 where TLC's second pass over Init meets it again. Where that pass misses it and TLC exits 0 past the error, the check stops with exit 1.
 - With several threads, an error while Init is enumerated stops the check. It could hang before.
-- Comparing `Nat`, `Int`, `STRING`, `Seq(S)` or `Any` with a set or value TLC cannot compare it with exits 75 instead of being refused. So does `EXCEPT` at a key of the wrong kind, such as `[f EXCEPT !["a"] = 0]` for a function over `1..3`.
+- Comparing `Nat`, `Int`, `STRING`, `Seq(S)` or `Any` with a set or value TLC cannot compare it with exits 75 instead of being refused. So does `EXCEPT` at a key of the wrong kind, such as `[f EXCEPT !["a"] = 0]` for a function over `1..3`. Where Init gives several states, an invariant that fails this way, or on a value tested against `Seq(S)`, reports TLC's state count.
 - An error in a function's body is reported when the domain is a named set, a constant from the cfg, or a filter, union, intersection or difference of listed sets. The interpreter refused some of these before.
 - `check --json` reports in `threads` how many threads the interpreter searched on.
 - A check that needs rustc on a machine without `cargo` stops with `error.kind: "build"` and says how to run without it.

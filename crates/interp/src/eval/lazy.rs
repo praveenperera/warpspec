@@ -13,7 +13,7 @@ use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
-use crate::value::{self, Items, Lazy, LazySet, Value};
+use crate::value::{self, Dom, Items, Lazy, LazySet, Value};
 
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
@@ -302,7 +302,7 @@ impl<'p> Machine<'p> {
 
     /// The expression whose value `e` passes on unchanged in `env` and `cx`, through labels, LETs,
     /// arguments and definitions, `Err` where a chain of them is too long to follow
-    fn origin<'e>(
+    pub(super) fn origin<'e>(
         &self,
         e: &'p Expr,
         env: &Env<'p>,
@@ -409,23 +409,27 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// The source an error updating `v`, the value of `f` in `env` and `cx`, at the key `k` leaves
-    /// through. A function TLC builds holds no source, and looks `k` up by asking each key of its
-    /// domain in turn whether it equals `k`, `key.equals(k)`
+    /// The source an error updating `v`, the value of `f` in `env` and `cx`, at the path `keys`
+    /// leaves through. A function TLC builds holds no source. One on an interval refuses a key of
+    /// another kind itself, and any other looks its key `k` up by asking each key of its domain in
+    /// turn whether it equals `k`, `key.equals(k)`
     pub(super) fn update_source(
         &self,
         (f, v): (&'p Expr, &Value),
-        k: &Value,
+        keys: &[Value],
         env: &Env<'p>,
         cx: &Ctx,
     ) -> ValueSource {
         let source = self.source_of(v);
-        let Value::Fun(kv, _) = v else {
-            return source;
-        };
         if !self.in_diagnostic() || self.lazy.built_early.get() {
             return source;
         }
+        if self.interval_refuses(v, keys) {
+            return ValueSource::Unsourced;
+        }
+        let (Value::Fun(kv, _), [k]) = (v, keys) else {
+            return source;
+        };
         let fails = |key: &&Value| value::eq(key, k, self.budget()).is_err();
         let mut failing = kv.iter().map(|(key, _)| key).filter(fails);
         let (Some(key), None) = (failing.next(), failing.next()) else {
@@ -441,6 +445,28 @@ impl<'p> Machine<'p> {
             }
             _ => source,
         }
+    }
+
+    /// Whether the path `keys` from `v` leads through functions on intervals alone to one its next
+    /// key is no integer for
+    fn interval_refuses(&self, v: &Value, keys: &[Value]) -> bool {
+        let mut at = v.clone();
+        for k in keys {
+            if !matches!(
+                at,
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+            ) {
+                return false;
+            }
+            if !matches!(k, Value::Int(_)) {
+                return true;
+            }
+            match at.apply(k, self.budget()) {
+                Ok(Some(next)) => at = next,
+                Ok(None) | Err(_) => return false,
+            }
+        }
+        false
     }
 
     /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
@@ -495,14 +521,14 @@ impl<'p> Machine<'p> {
 }
 
 /// An expression whose value others pass on unchanged, with where it is evaluated
-struct Origin<'p, 'e> {
-    e: &'p Expr,
-    env: Env<'p>,
-    cx: Ctx<'e>,
+pub(super) struct Origin<'p, 'e> {
+    pub(super) e: &'p Expr,
+    pub(super) env: Env<'p>,
+    pub(super) cx: Ctx<'e>,
 }
 
 /// A chain of definitions longer than [`Machine::origin`] follows
-struct ChainTooLong;
+pub(super) struct ChainTooLong;
 
 /// The sources of a set's members
 pub(crate) enum MemberSources {

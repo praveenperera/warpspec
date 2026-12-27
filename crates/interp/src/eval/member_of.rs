@@ -11,6 +11,7 @@ use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Env, Frame, LetFrom, lookup};
 use crate::eval::filter::FilterSite;
+use crate::eval::lazy::ChainTooLong;
 use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
 use crate::eval::state_memo::StateMemo;
@@ -63,6 +64,12 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let Some(written) = self.written_set(set, env, cx, budget) else {
             let s = self.eval(set, env, cx)?;
+            if let Value::Lazy(l) = &s
+                && let Lazy::Seq(range) = &**l
+            {
+                let source = self.sequences_range(set, range, env, cx);
+                return self.member_of_sequences(x, &s, (range, source));
+            }
 
             return self.member_in(x, &s, self.receiver(set, &s, env, cx));
         };
@@ -232,6 +239,54 @@ impl<'p> Machine<'p> {
             (BuiltinId::BigUnion, [s]) => self.big_union(s, env, cx).map(built),
             _ => Err(Fault::Internal("a set operation's operand count".into())),
         }))
+    }
+
+    /// The source of `range`, which `set`, evaluated in `env` and `cx`, makes sequences over
+    fn sequences_range(
+        &self,
+        set: &'p Expr,
+        range: &Value,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> ValueSource {
+        match self.origin(set, env, cx) {
+            Ok(at) => match &at.e.kind {
+                ExprKind::Builtin(BuiltinId::Seq, args) if args.len() == 1 => {
+                    self.receiver(&args[0], range, &at.env, &at.cx)
+                }
+                _ => self.source_of(range),
+            },
+            Err(ChainTooLong) => self.source_of(range),
+        }
+    }
+
+    /// Whether `x` is one of `sequences`, `Seq(range)` with `range` built at `source`. A module's
+    /// Java method makes that set, so it holds no source: it raises its own error for an `x` that
+    /// is no sequence where it is, and an error on an item leaves through `range`
+    fn member_of_sequences(
+        &self,
+        x: &Value,
+        sequences: &Value,
+        (range, source): (&Value, ValueSource),
+    ) -> R<bool> {
+        let budget = self.budget();
+        if !self.in_diagnostic() {
+            return self.member_in(x, sequences, ValueSource::Unknown);
+        }
+        // a value whose conversion to a sequence fails raises that through its own source
+        let items = x
+            .tuple_items(budget)
+            .inspect_err(|f| self.raised_on(ValueSource::Unknown, &[x], f))?;
+        let Some(items) = items else {
+            return value::member(x, sequences, budget)
+                .inspect_err(|f| self.raised_on(ValueSource::Unsourced, &[x], f));
+        };
+        for item in items.iter() {
+            if !self.member_in(item, range, source)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// TLC's `set.member(x)`, on a set built at `source`. It owns how an error leaves that call:

@@ -265,10 +265,7 @@ impl<'p> Machine<'p> {
                 .collect::<R<Vec<_>>>()?;
             // TLC applies the update through the function it changes, `takeExcept`
             v = self.except(&v, &keys, x, env, cx).inspect_err(|fault| {
-                let source = match &keys[..] {
-                    [k] => self.update_source((f, &v), k, env, cx),
-                    _ => self.source_of(&v),
-                };
+                let source = self.update_source((f, &v), &keys, env, cx);
                 self.raised_on(source, &[], fault)
             })?;
         }
@@ -294,6 +291,7 @@ impl<'p> Machine<'p> {
         let Some((k, rest)) = keys.split_first() else {
             return Ok(v.clone());
         };
+        self.tests_kind_first(v, k)?;
         let found = v.apply(k, self.budget()).map_err(|f| v.select_fault(k, f));
         let Some(old) = found? else {
             return match (v, k) {
@@ -320,6 +318,7 @@ impl<'p> Machine<'p> {
         if let Value::LazyFun(id) = v {
             return self.lazy_fun_select(*id, k);
         }
+        self.tests_kind_first(v, k)?;
         let found = v
             .apply(k, self.budget())
             .map_err(|f| v.select_fault(k, f))?;
@@ -345,50 +344,49 @@ impl<'p> Machine<'p> {
     /// machine built such a function early the answer is not known
     fn outside_domain(&self, v: &Value, k: &Value) -> R<()> {
         // the lookup compared every listed key and none matched, whatever the key's kind
-        if keys_listed(v) {
+        if keys_listed(v) || !self.lazy.built_early.get() {
             return Ok(());
         }
-        let wrong_kind = match v {
-            Value::Fun(_, Dom::Interval) | Value::Seq(..) => !matches!(k, Value::Int(_)),
-            Value::Rec(..) => !matches!(k, Value::Str(_)),
-            // an unbuilt function of several bounds fails a key that is no tuple of as many
-            Value::Fun(kv, _) => {
-                let arity = |key: &Value| match key {
-                    Value::Seq(xs, _) => Some(xs.len()),
-                    _ => None,
-                };
-                let bounds = kv.first().and_then(|(first, _)| arity(first));
-                if self.lazy.built_early.get()
-                    && bounds.is_some()
-                    && kv.iter().all(|(key, _)| arity(key) == bounds)
-                    && arity(k) < bounds
-                {
-                    return Err(Fault::unsupported(format!(
-                        "EXCEPT at the key {k}, no tuple as long as its keys, of {v}, which TLC \
-                         may hold unbuilt"
-                    )));
-                }
-                false
-            }
-            _ => false,
-        };
-        if !wrong_kind {
-            return Ok(());
-        }
-        if self.lazy.built_early.get() {
+        if refused_kind(v, k).is_some() {
             return Err(Fault::unsupported(format!(
                 "EXCEPT at the key {k}, of another kind than the keys of {v}, which TLC may hold \
                  unbuilt"
             )));
         }
-        let kind = match v {
-            Value::Rec(..) => "access record by a non-string argument:",
-            _ => "apply function with integer domain to the non-integer argument",
-        };
-        Err(Fault::eval(format!(
-            "Attempted to {kind} {}",
-            crate::formats::ppr(&k.to_tla_string(self.budget())?)
-        )))
+        // an unbuilt function of several bounds fails a key that is no tuple of as many
+        if let Value::Fun(kv, _) = v {
+            let arity = |key: &Value| match key {
+                Value::Seq(xs, _) => Some(xs.len()),
+                _ => None,
+            };
+            let bounds = kv.first().and_then(|(first, _)| arity(first));
+            if bounds.is_some()
+                && kv.iter().all(|(key, _)| arity(key) == bounds)
+                && arity(k) < bounds
+            {
+                return Err(Fault::unsupported(format!(
+                    "EXCEPT at the key {k}, no tuple as long as its keys, of {v}, which TLC \
+                     may hold unbuilt"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The error TLC raises for a key `k` of another kind than the keys of `v`, which it tests
+    /// before it looks any key up. Where this machine built a function early that is not known,
+    /// and [`Self::outside_domain`] decides after the lookup
+    fn tests_kind_first(&self, v: &Value, k: &Value) -> R<()> {
+        if self.lazy.built_early.get() {
+            return Ok(());
+        }
+        match refused_kind(v, k) {
+            Some(what) => Err(Fault::eval(format!(
+                "Attempted to {what} {}",
+                crate::formats::ppr(&k.to_tla_string(self.budget())?)
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Applies an already-evaluated `EXCEPT` update `(keys, new)` to `v` (TLC's `Value.takeExcept`)
@@ -707,6 +705,24 @@ fn keys_listed(v: &Value) -> bool {
             .is_some_and(|spec| spec.kind == FcnKind::DomainFcn)
 }
 
+/// What TLC says it attempted where `v` refuses the key `k` by its kind alone, as a tuple and a
+/// function on an interval refuse any key but an integer, and a record any but a string
+fn refused_kind(v: &Value, k: &Value) -> Option<&'static str> {
+    if keys_listed(v) {
+        return None;
+    }
+    match (v, k) {
+        (Value::Fun(_, Dom::Interval) | Value::Seq(..), Value::Int(_))
+        | (Value::Rec(..), Value::Str(_)) => None,
+        (Value::Seq(_, Dom::Tuple), _) => Some("access tuple at a non integral index:"),
+        (Value::Fun(_, Dom::Interval) | Value::Seq(..), _) => {
+            Some("apply function with integer domain to the non-integer argument")
+        }
+        (Value::Rec(..), _) => Some("access record by a non-string argument:"),
+        _ => None,
+    }
+}
+
 /// `f[k]`, an error outside the domain
 pub(crate) fn apply(f: &Value, k: &Value, budget: value::Budget<'_>) -> R<Value> {
     f.select(k, budget)
@@ -827,11 +843,12 @@ mod tests {
         let name = Value::Str(m.prog.interner.atom("a"));
         let refused = |f: &R<()>| matches!(f, Err(Fault::Unsupported(_)));
         assert!(
-            matches!(m.outside_domain(&on_interval, &name), Err(Fault::Eval(why)) if why
+            matches!(m.tests_kind_first(&on_interval, &name), Err(Fault::Eval(why)) if why
                 == "Attempted to apply function with integer domain to the non-integer argument \"a\"")
         );
 
         m.lazy.built_early.set(true);
+        assert!(m.tests_kind_first(&on_interval, &name).is_ok());
         assert!(refused(&m.outside_domain(&on_interval, &name)));
         assert!(m.outside_domain(&on_interval, &Value::Int(7)).is_ok());
     }

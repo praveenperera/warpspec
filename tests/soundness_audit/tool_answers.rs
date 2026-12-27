@@ -139,6 +139,70 @@ fn except_outside_the_domain_changes_nothing() {
     );
 }
 
+/// Whether an error stops TLC's second pass at the first initial state or TLC goes past it and
+/// counts them all depends on whether the value that raised it holds a source. A function on an
+/// interval holds none, nor does `Seq(S)`, but the set written as its `S` does
+#[test]
+fn an_error_on_an_initial_state_counts_by_what_raised_it() {
+    let refusal = "Attempted to apply function with integer domain to the non-integer argument";
+    // an error that stops the first pass is followed by the call stack, with no state between
+    let of_seq = "is an element of Seq(Nat).\nError: The error occurred when";
+    let of_nat = "is an element of Nat.\nError: The error occurred when";
+    for (inv, why, state, counted) in [
+        (
+            "[[k \\in 0..1 |-> x] EXCEPT ![A] = 2] /= <<>>",
+            refusal,
+            "x = 0",
+            1,
+        ),
+        (
+            r#"[[k \in 0..1 |-> x] EXCEPT !["a"] = 2] /= <<>>"#,
+            refusal,
+            "x = 0",
+            1,
+        ),
+        (
+            "[[k \\in 1..2 |-> x] EXCEPT ![A] = 2] /= <<>>",
+            refusal,
+            "x = 0",
+            1,
+        ),
+        (
+            "[[k \\in 0..1 |-> x] EXCEPT ![0] = 5, ![A] = 2] /= <<>>",
+            refusal,
+            "x = 0",
+            1,
+        ),
+        (
+            "[[k \\in 0..1 |-> [j \\in 0..1 |-> x]] EXCEPT ![0][A] = 2] /= <<>>",
+            refusal,
+            "x = 0",
+            1,
+        ),
+        (r"x \notin Seq(Nat)", of_seq, "", 1),
+        (r"{x} \notin Seq(Nat)", of_seq, "", 1),
+        (r#"<<x, "a">> \notin Seq(Nat)"#, of_nat, "", 1),
+        (r#"<<x>> \notin Seq({"a"})"#, "Attempted to", "x = 0", 2),
+        (
+            r#"<<"a", x>> \notin Seq({"a"})"#,
+            "Attempted to",
+            "x = 0",
+            2,
+        ),
+        (r"<<x>> \notin Seq(SUBSET {1})", "Attempted to", "x = 0", 2),
+    ] {
+        let body = invariant(r"\in 0..1", inv);
+        Answer {
+            body: &format!("CONSTANT A\n{body}"),
+            cfg: "INVARIANT Inv\nCONSTANT A = A\n",
+            args: &[],
+            exit: 75,
+            has: &[why, state, &format!("{counted} states generated")],
+        }
+        .assert_everywhere();
+    }
+}
+
 /// The body of a function TLC lists fails where it is, whether the set it is on is written
 /// there, named, given by the cfg or filtered from one of these. On a set TLC holds unlisted it
 /// computes no entry yet, which the interpreter refuses rather than report the error
