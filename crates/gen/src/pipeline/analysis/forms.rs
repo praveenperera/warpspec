@@ -1453,12 +1453,14 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::SetFilter(b, p)
                 if !b.tuple && self.class(&b.set, frames, next).reduces() == Some(false) =>
             {
-                let base = self.inspect(&b.set, effects, frames, false, next);
-                sourced(SetForm::Filter {
+                // TLC copies a filter it keeps lazy without a source, and the set under it holds
+                // its own
+                let base = self.inspect(&b.set, effects, frames, fresh, next);
+                SetForm::Filter {
                     base: Box::new(base),
                     pred: p,
                     frames: frames.clone(),
-                })
+                }
             }
             _ => value(e, frames.clone()),
         }

@@ -60,23 +60,19 @@ enum Replayed {
 /// where the replay placed it: an operation on a value the pass built raises a
 /// `FingerprintException` (which TLC's second pass over Init goes past, counting every initial
 /// state), and an error raised outside any value's source, the evaluator's own included, is
-/// raised where it is. An error the replay did not place is of unknown source
+/// raised where it is, keeping its own kind. A core error the replay did not place is of unknown
+/// source
 fn replayed(raised: Raised, thrown: Option<Thrown>) -> Replayed {
     match (raised, thrown) {
-        (Raised::Sourced, _) | (Raised::Tlc, Some(Thrown::Fingerprint)) => {
-            Replayed::Known(Raised::Sourced)
-        }
-        (Raised::Tlc, Some(Thrown::UnknownSource) | None) => Replayed::UnknownSource,
-        (Raised::Tlc, Some(Thrown::Nested)) => Replayed::Known(Raised::Runtime),
-        (
-            Raised::Method
-            | Raised::Undefined
-            | Raised::Module
-            | Raised::Overflow
-            | Raised::Assert
-            | Raised::NotBoolean
-            | Raised::Runtime,
-            _,
+        // the pass tests the value for a Boolean itself, past any operation on a value
+        (Raised::NotBoolean | Raised::Runtime, _) => Replayed::Known(raised),
+        (Raised::Sourced, _) | (_, Some(Thrown::Fingerprint)) => Replayed::Known(Raised::Sourced),
+        (_, Some(Thrown::UnknownSource)) | (Raised::Tlc, None) => Replayed::UnknownSource,
+        (Raised::Tlc | Raised::Undefined, Some(Thrown::Nested)) => Replayed::Known(Raised::Runtime),
+        (Raised::Undefined, None)
+        | (
+            Raised::Method | Raised::Module | Raised::Overflow | Raised::Assert,
+            Some(Thrown::Nested) | None,
         ) => Replayed::Known(raised),
     }
 }
@@ -459,6 +455,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let message = CheckError::raised(error.fault().clone())?;
                         let raised =
                             Raised::of(error.fault()).ok_or_else(|| error.fault().clone())?;
+                        // an error of unknown source keeps its kind, whose totals are then unknown
+                        let raised = match replayed(raised, self.m.thrown()) {
+                            Replayed::Known(placed) => placed,
+                            Replayed::UnknownSource => raised,
+                        };
                         let stop = Pass2::AtomError {
                             atom,
                             message,

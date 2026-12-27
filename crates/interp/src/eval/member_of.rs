@@ -5,13 +5,16 @@ use std::rc::Rc;
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef};
 
+use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Env, Frame, LetFrom, lookup};
+use crate::eval::filter::FilterSite;
 use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
-use crate::value::{self, Value};
+use crate::eval::state_memo::StateMemo;
+use crate::value::{self, Lazy, Value};
 
 /// A set enumeration a membership test reads as TLC holds it
 enum Written<'p, 'e> {
@@ -19,6 +22,21 @@ enum Written<'p, 'e> {
     Kept(Value),
     /// The members to evaluate, where, and what keeps the set once it is built
     Members(&'p [Expr], Env<'p>, Ctx<'e>, Option<Keep<'e, 'p>>),
+}
+
+/// The set an expression evaluates to as TLC holds it where a member is tested, which decides
+/// whether an error belongs to building the set or to the test. A filter TLC lists is a value
+/// here, so its predicate has run on every member before the test
+enum Held<'e, 'p> {
+    /// The value, and what built it
+    Value(Value, ValueSource),
+    /// What built `A \ B`, and its operands, kept as they are
+    Minus(ValueSource, Value, Value),
+    /// What built `A \cap B`, and its operands, kept as they are
+    Cap(ValueSource, Value, Value),
+    /// A filter over a set TLC keeps lazy, which tests a member against that set and then the
+    /// predicate
+    Filter(FilterSite<'e, 'p>, Box<Self>),
 }
 
 /// What keeps a set enumeration's value once it is built
@@ -39,64 +57,17 @@ impl<'p> Machine<'p> {
     /// (`SpecProcessor.evalConstantDefn`'s `deepNormalize`), evaluating it again at each use
     /// otherwise
     pub(super) fn member_of(&self, x: &Value, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
-        if let ExprKind::Call(id, _) = &set.kind {
-            self.settle(*id)?;
-        }
-        if let Some(filter) = self.fresh_filter(set, env, cx) {
-            return filter.member(self, x);
+        if let Some(held) = self.held_set(set, env, cx)? {
+            return self.member_of_held(x, &held);
         }
         let budget = self.budget();
-        // TLC keeps `A \ B` (when `A` is not Reducible), `A \cap B` (when neither is
-        // Reducible), and `UNION S` (when `S` is not a set enumeration of set enumerations)
-        // lazy, testing membership directly against their operands without materializing
-        // potentially millions of elements.
-        match &set.kind {
-            ExprKind::Builtin(BuiltinId::SetMinus, args) if args.len() == 2 => {
-                let a = self.eval(&args[0], env, cx)?;
-                let b = self.eval(&args[1], env, cx)?;
-                if !value::is_reducible(&a) {
-                    let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
-                    return Ok(in_a && !value::member(x, &b, budget).map_err(Fault::demote_module)?);
-                }
-                let s = self.builtin_set_minus_vals(a, b)?;
-                return value::member(x, &s, budget);
-            }
-            ExprKind::Builtin(BuiltinId::Intersect, args) if args.len() == 2 => {
-                let a = self.eval(&args[0], env, cx)?;
-                let b = self.eval(&args[1], env, cx)?;
-                if !value::is_reducible(&a) && !value::is_reducible(&b) {
-                    let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
-                    return Ok(in_a && value::member(x, &b, budget).map_err(Fault::demote_module)?);
-                }
-                let s = self.builtin_intersect_vals(a, b)?;
-                return value::member(x, &s, budget);
-            }
-            ExprKind::Builtin(BuiltinId::BigUnion, args) if args.len() == 1 => {
-                let s = self.eval(&args[0], env, cx)?;
-                let u = self.builtin_big_union_val(s)?;
-                return value::member(x, &u, budget);
-            }
-            _ => {}
-        }
         let Some(written) = self.written_set(set, env, cx, budget) else {
             let s = self.eval(set, env, cx)?;
-            return value::member(x, &s, budget).inspect_err(|f| {
-                // these native operators supply values without a source in TLC's diagnostic pass
-                if matches!(
-                    set.kind,
-                    ExprKind::Builtin(
-                        BuiltinId::Range | BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings,
-                        _
-                    )
-                ) {
-                    self.raised_here_formatting(&[x], f);
-                } else {
-                    self.raised_on_with(&s, &[x], f);
-                }
-            });
+
+            return self.member_in(x, &s, self.receiver(set, &s, env, cx));
         };
         let (xs, xenv, xcx, keeps) = match written {
-            Written::Kept(v) => return value::member(x, &v, budget),
+            Written::Kept(v) => return self.member_in(x, &v, self.receiver(set, &v, env, cx)),
             Written::Members(xs, xenv, xcx, keeps) => (xs, xenv, xcx, keeps),
         };
         // an effect that ran evaluating a set TLC keeps, but which is kept here only once it
@@ -132,7 +103,7 @@ impl<'p> Machine<'p> {
                         Keep::Let(memo) => memo.put(&xcx, &v),
                     }
                     if sorted {
-                        return value::member(x, &v, budget);
+                        return self.member_in(x, &v, ValueSource::Unknown);
                     }
                 }
                 Err(Fault::MaybeEval(why)) if ran(self) => return Err(Fault::MaybeEval(why)),
@@ -142,7 +113,148 @@ impl<'p> Machine<'p> {
             }
         }
         // the set was built here, which TLC's replay of Init builds with its source
-        Self::scan(x, members.iter(), budget).map_err(Fault::sourced)
+        Self::scan(x, members.iter(), budget)
+            .inspect_err(|f| self.raised_on(self.built_by(set, env, cx), &[x], f))
+            .map_err(budget.on_source(Fault::sourced))
+    }
+
+    /// The set `set` evaluates to where it is a filter built at this use or a set operation,
+    /// which TLC may keep lazy
+    fn held_set<'e>(
+        &self,
+        set: &'p Expr,
+        env: &'e Env<'p>,
+        cx: &'e Ctx<'e>,
+    ) -> R<Option<Held<'e, 'p>>> {
+        if let ExprKind::Call(id, _) = &set.kind {
+            self.settle(*id)?;
+        }
+        if let Some(filter) = self.fresh_filter(set, env, cx) {
+            let held = self.frame(set, || match &set.kind {
+                ExprKind::Call(id, _) => self.frame(&self.prog.hir.ops[*id].body, || {
+                    self.held_filter(filter, self.prog.cache(*id).state_memo.as_ref())
+                }),
+                _ => self.held_filter(filter, None),
+            });
+            return held.map(Some);
+        }
+        self.set_operation(set, env, cx).transpose()
+    }
+
+    /// The filter `filter` over its base as TLC holds it: listed where TLC lists the base, on
+    /// whose every member the predicate then runs, and kept lazy otherwise. `memo` keeps the
+    /// value of the definition the filter is the body of
+    fn held_filter<'e>(
+        &self,
+        filter: FilterSite<'e, 'p>,
+        memo: Option<&StateMemo>,
+    ) -> R<Held<'e, 'p>> {
+        let _depth = self.enter()?;
+        let expr = &filter.bind.set;
+        let base = match self.held_set(expr, filter.env, filter.cx)? {
+            Some(held) => held,
+            None => {
+                let v = self.eval(expr, filter.env, filter.cx)?;
+                let source = self.receiver(expr, &v, filter.env, filter.cx);
+                Held::Value(v, source)
+            }
+        };
+        let listed = match &base {
+            Held::Value(v, _) if value::is_reducible(v) => v.clone(),
+            _ => return Ok(Held::Filter(filter, Box::new(base))),
+        };
+        let list = || filter.eval(self, listed, None);
+        let v = match memo {
+            Some(memo) => memo.keep(filter.cx, list)?,
+            None => list()?,
+        };
+        Ok(Held::Value(v, ValueSource::Unknown))
+    }
+
+    /// Whether `x` is a member of `held`, testing it against each set TLC keeps lazy without
+    /// listing any
+    fn member_of_held(&self, x: &Value, held: &Held<'_, 'p>) -> R<bool> {
+        let (source, a, b, in_b) = match held {
+            Held::Value(s, source) => return self.member_in(x, s, *source),
+            Held::Filter(filter, base) => {
+                let inside = self.member_of_held(x, base);
+                return filter.member(self, x, inside, || match &**base {
+                    Held::Value(v, _) => Ok(v.clone()),
+                    // the message prints a base this test never built. TLC built it before the
+                    // test, so building it for the message leaves the frozen stack alone
+                    Held::Minus(..) | Held::Cap(..) | Held::Filter(..) => {
+                        self.off_stack(|| self.eval(&filter.bind.set, filter.env, filter.cx))
+                    }
+                });
+            }
+            Held::Minus(source, a, b) => (*source, a, b, false),
+            Held::Cap(source, a, b) => (*source, a, b, true),
+        };
+        self.member_in(x, a, ValueSource::Unknown)
+            .and_then(|in_a| Ok(in_a && self.member_in(x, b, ValueSource::Unknown)? == in_b))
+            .map_err(self.budget().on_source(Fault::demote_module))
+            .inspect_err(|f| self.raised_on(source, &[x], f))
+    }
+
+    /// The set `set` evaluates to where it is a set operation TLC may keep as its operands,
+    /// testing a member against each without listing either: `A \ B` when `A` is not
+    /// Reducible, and `A \cap B` when neither is
+    fn set_operation<'e>(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> Option<R<Held<'e, 'p>>> {
+        let ExprKind::Builtin(
+            op @ (BuiltinId::SetMinus | BuiltinId::Intersect | BuiltinId::BigUnion),
+            args,
+        ) = &set.kind
+        else {
+            return None;
+        };
+        let source = self.built_at(set);
+        let built = |v| Held::Value(v, source);
+        Some(self.frame(set, || match (op, args.as_slice()) {
+            (BuiltinId::SetMinus, [ea, eb]) => {
+                let (a, b) = (self.eval(ea, env, cx)?, self.eval(eb, env, cx)?);
+                if !value::is_reducible(&a) {
+                    return Ok(Held::Minus(source, a, b));
+                }
+                let from = self.receiver(ea, &a, env, cx);
+                self.builtin_set_minus_vals(a, b, from).map(built)
+            }
+            (BuiltinId::Intersect, [ea, eb]) => {
+                let (a, b) = (self.eval(ea, env, cx)?, self.eval(eb, env, cx)?);
+                if !value::is_reducible(&a) && !value::is_reducible(&b) {
+                    return Ok(Held::Cap(source, a, b));
+                }
+                let sources = [
+                    self.receiver(ea, &a, env, cx),
+                    self.receiver(eb, &b, env, cx),
+                ];
+                self.builtin_intersect_vals(a, b, sources).map(built)
+            }
+            (BuiltinId::BigUnion, [s]) => self.big_union(s, env, cx).map(built),
+            _ => Err(Fault::Internal("a set operation's operand count".into())),
+        }))
+    }
+
+    /// TLC's `set.member(x)`, on a set built at `source`. It owns how an error leaves that call:
+    /// a filter TLC keeps lazy tests `x` in the evaluator with no value's handler between, and
+    /// any other set may wrap the error on its way out
+    pub(crate) fn member_in(&self, x: &Value, set: &Value, source: ValueSource) -> R<bool> {
+        let source = match set {
+            Value::Lazy(l) => match **l {
+                Lazy::Filter(id) => return self.filter_test(id, x),
+                // these look only at the kind of `x`
+                Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => source,
+                _ => source.with_operand(self.source_of(x)),
+            },
+            _ => source.with_operand(self.source_of(x)),
+        };
+        value::member(x, set, self.budget()).inspect_err(|f| self.raised_on(source, &[x], f))
+    }
+
+    /// Whether the lazy filter `id` holds `x`
+    pub(super) fn filter_test(&self, id: value::LazyFilterId, x: &Value) -> R<bool> {
+        let _g = self.enter()?;
+        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
+        entry.member(self, x)
     }
 
     /// Whether `x` equals a member of `members`, compared in their order as TLC's unsorted
@@ -153,7 +265,7 @@ impl<'p> Machine<'p> {
         budget: value::Budget<'_>,
     ) -> R<bool> {
         for m in members {
-            if value::eq(m, x, budget).map_err(Fault::wrapped)? {
+            if value::eq(m, x, budget).map_err(budget.on_source(Fault::wrapped))? {
                 return Ok(true);
             }
         }

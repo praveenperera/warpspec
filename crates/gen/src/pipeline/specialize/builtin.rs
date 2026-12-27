@@ -365,7 +365,7 @@ impl<'a> Spec<'a> {
         // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
-        let result = self.raising(self.raising.tlc_eval(), |s| s.value(operand, env, st));
+        let result = self.raising(self.raising.caught(), |s| s.value(operand, env, st));
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches
         let wraps = |site: &FaultSite| {
@@ -716,7 +716,7 @@ impl<'a> Spec<'a> {
             &step.outer,
             step.method.arguments(Bound::Val(acc), Bound::Val(item)),
         );
-        self.unfold(|s| s.value(step.body, &inner, st))
+        self.callback(|s| s.unfold(|s| s.value(step.body, &inner, st)))
     }
 
     /// A fold whose body `f` runs per member of `source`. The body is specialized on wider

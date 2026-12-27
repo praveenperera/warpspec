@@ -1,8 +1,9 @@
 //! Operator results that depend on the TLC class, order or forcing boundary
 use warpspec_tlc_value::order::settle_listed;
 use warpspec_tlc_value::{
-    Budget, Dom, Interner, Items, Lazy, Normalization, Origin, RuntimeClass as Class, SetSource,
-    Value, Value::Int, bags, cmp, eq, formats, member, module_argument, stdlib, tlc_ext,
+    Budget, Dom, FilterFailure, Interner, Items, Lazy, Normalization, Origin,
+    RuntimeClass as Class, SetSource, Value, Value::Int, bags, cmp, eq, formats, member,
+    module_argument, stdlib, tlc_ext,
 };
 use warpspec_value::{Fault, FaultClass};
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -532,7 +533,7 @@ fn module_errors_preserve_printing_faults_and_overflow() {
     let filter = lazy(Lazy::FailedFilter(
         lazy(Lazy::Interval(1, 3)),
         Items::empty(),
-        TlcError::Module("division".into()),
+        FilterFailure::new(TlcError::Module("division".into())),
     ));
     assert_eq!(
         bags::bag_cardinality(&filter, B),

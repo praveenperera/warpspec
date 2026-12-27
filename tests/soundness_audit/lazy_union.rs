@@ -2307,19 +2307,14 @@ fn a_powerset_test_walks_an_unbuilt_union_in_tlcs_raw_order() {
     ];
     for (name, sets, inv, tlc) in cases {
         // the constant form's compiled backends give TLC's answer where the startup
-        // evaluation settles the invariant, and the state form's refuse
-        for (form, v, compiled) in [
-            (
-                "Const",
-                "0",
-                if matches!(tlc, Ends::Passes(..)) {
-                    tlc
-                } else {
-                    Ends::Stops
-                },
-            ),
-            ("State", "x", Ends::Stops),
-        ] {
+        // evaluation settles the invariant, and the state form's refuse. Both leave an error
+        // in the initial state to the interpreter, which answers it
+        let (constant, state) = match tlc {
+            Ends::Passes(..) => (tlc, Ends::Stops),
+            Ends::Raises(..) => (tlc, tlc),
+            Ends::Fails { .. } | Ends::Violates | Ends::Stops => (Ends::Stops, Ends::Stops),
+        };
+        for (form, v, compiled) in [("Const", "0", constant), ("State", "x", state)] {
             let name = format!("{name}{form}");
             let defs = format!(
                 "{}{inv}\nInit == x = 0\nNext == UNCHANGED x",

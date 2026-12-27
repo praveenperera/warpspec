@@ -3025,11 +3025,6 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
         // (1 generated); the interpreter tracks neither member's source
         (members(r"x \in {<<1>>, <<2>>}"), 2),
         (members(r"x \in S"), 1),
-        // TLC compares through the left value, a tuple its pass built
-        (
-            "VARIABLE x\nInit == x \\in {0, 1}\nNext == x' = x\nInv == <<1>> = {1}".to_owned(),
-            2,
-        ),
         // SpecProcessor fails to compute the definition, so the pass builds the tuple whose
         // EXCEPT fails, where the interpreter does not place the failure
         (
@@ -3075,6 +3070,13 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
     assert_eq!(out.status.code(), Some(75), "{text}");
     assert!(text.contains("@!@!@STARTMSG 2102:1 @!@!@\n"), "{text}");
     assert_totals(&text, 1, 1, 1, 1);
+    // TLC compares through the left value, a tuple its pass built, so the source is known
+    let spec = fixture(
+        dir.path(),
+        "VARIABLE x\nInit == x \\in {0, 1}\nNext == x' = x\nInv == <<1>> = {1}",
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    placed_failure(&spec, "2147:1", (2, 1, 1));
 }
 
 #[test]
@@ -3581,6 +3583,8 @@ fn an_initial_view_failure_counts_the_states_after_it_by_its_source() {
     let symmetry = "INIT Init NEXT Next VIEW V SYMMETRY S CONSTANTS a = a b = b";
     for (body, cfg, stack, generated) in [
         (body("<<1>>", "y[2]"), cfg, "2147:1", 2),
+        // TLC compares through the left value, the tuple Init built
+        (body("<<1>>", "y = 1"), cfg, "2147:1", 2),
         // the VIEW builds the tuple it applies, whatever it holds
         (body("<<1>>", "<<x, y>>[3]"), cfg, "2103:1", 1),
         // a number never has a source, and the VIEW reads no other value
@@ -3596,7 +3600,6 @@ fn an_initial_view_failure_counts_the_states_after_it_by_its_source() {
     }
     for body in [
         body("[a |-> <<1>>]", "y.a[2]"),
-        body("<<1>>", "y = 1"),
         body("<<1>>", "{y, 1}"),
         // a register keeps the source of the value Init wrote
         body(r"0 /\ TLCSet(1, <<1>>)", "TLCGet(1)[2]"),

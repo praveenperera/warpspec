@@ -16,8 +16,8 @@ use crate::diagnostic::ValueSource;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
-    ActionApplication, Binding, Closure, Ctx, Defer, Env, LetFrom, Machine, Members, St, let_frame,
-    lookup, push,
+    ActionApplication, Binding, Closure, Control, Ctx, Defer, Env, LetFrom, Machine, Members, St,
+    let_frame, lookup, push,
 };
 use crate::list::List;
 use crate::value::{self, Value};
@@ -28,7 +28,6 @@ use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
 use warpspec_sema::hir::{
     BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops,
 };
-use warpspec_sema::messages::subscript_unassigned;
 
 /// TLC prints operator arguments as part of the call but they are not state values
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,9 +313,6 @@ enum Cont<'c, 'p> {
         sub: &'p Expr,
         env: Env<'p>,
         next: Option<&'c Cont<'c, 'p>>,
-        /// When true (fairness `ENABLED <<A>>_v`), refuse runtime faults reading `sub` on a
-        /// partial state where TLC reports `TLC_STATE_NOT_COMPLETELY_SPECIFIED_LIVE`
-        refuse_partial: bool,
     },
 }
 
@@ -643,7 +639,6 @@ pub(crate) fn witnesses_changed<'p>(
         sub,
         env: env.clone(),
         next: None,
-        refuse_partial: true,
     };
     m.with_levels(m.search.level.get(), Some(1), || {
         e.go(a, env, Some(&cont), &Act::new("Next"))
@@ -676,22 +671,20 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 cur: St::Partial(self.next),
                 next: St::None,
                 primed: false,
-                enabled: false,
+                control: Control::Clear,
             };
         }
         Ctx {
             cur: self.s,
             next: St::Partial(self.next),
             primed: false,
-            enabled: self.sink.witness(),
+            control: Control::action(self.sink.witness()),
         }
     }
 
     /// Assigns variable `i` each member of `set` in turn, in TLC's `elements()` order, until
     /// the rest of the action asks to stop
     fn assign_each(&mut self, i: u32, ms: Members, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
-        // each member is made as it is assigned, so a limit stops the walk
-        let budget = self.m.budget();
         // only Init's first choice is split, which every thread reaches the same way
         match self.fork.take() {
             None => {}
@@ -700,7 +693,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 reached.set(true);
                 if member < ms.len() {
                     self.skipping = false;
-                    let x = ms.get(member, budget)?;
+                    let x = self.m.next_member(&ms, member)?;
                     self.assign(i, x, ValueSource::Unknown, k, act)?;
                 }
                 // the coordinator emits what follows the choice
@@ -721,9 +714,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        let budget = self.m.budget();
+        // each member is made as it is assigned, so a limit stops the walk
         for j in from..ms.len() {
-            let x = ms.get(j, budget)?;
+            let x = self.m.next_member(ms, j)?;
             if !self.assign(i, x, ValueSource::Unknown, k, act)? {
                 return Ok(false);
             }
@@ -743,11 +736,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        let budget = self.m.budget();
         let n = ms.len();
         let mut j = 0;
         while j < n && !fan.wants(n, j) {
-            let x = ms.get(j, budget)?;
+            let x = self.m.next_member(ms, j)?;
             if !self.assign(i, x, ValueSource::Unknown, k, act)? {
                 return Ok(false);
             }
@@ -800,23 +792,27 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         Ok(true)
     }
 
+    /// The slot of the variable `lhs` names that this walk has yet to assign
     fn target(&self, lhs: &'p Expr, env: &Env<'p>) -> R<Option<u32>> {
+        let slot = self.variable(lhs, env)?;
+        Ok(slot.filter(|&i| self.next[i as usize].is_none()))
+    }
+
+    /// The slot of the variable `lhs` names, which an assignment sets and a later conjunct tests
+    fn variable(&self, lhs: &'p Expr, env: &Env<'p>) -> R<Option<u32>> {
         let init = self.walk == Walk::Init;
         let mut host = AliasHost(self);
-        let i = match alias::target(&mut host, lhs, init, env.clone())? {
-            Target::Variable(v) => v.slot(),
-            Target::Apart(f, _) => f.slot,
-            Target::Argument | Target::NotAVariable => return Ok(None),
-            Target::Unresolved(Why::Depth) => {
-                return Err(Fault::unsupported(
-                    "evaluation exceeded the recursion depth limit",
-                ));
-            }
+        match alias::target(&mut host, lhs, init, env.clone())? {
+            Target::Variable(v) => Ok(Some(v.slot())),
+            Target::Apart(f, _) => Ok(Some(f.slot)),
+            Target::Argument | Target::NotAVariable => Ok(None),
+            Target::Unresolved(Why::Depth) => Err(Fault::unsupported(
+                "evaluation exceeded the recursion depth limit",
+            )),
             Target::Unresolved(Why::NestedPrime) => {
-                return Err(Fault::unsupported("a primed expression inside a prime"));
+                Err(Fault::unsupported("a primed expression inside a prime"))
             }
-        };
-        Ok(self.next[i as usize].is_none().then_some(i))
+        }
     }
 
     /// Whether `v` is a variable this walk primes apart: it searches an ENABLED's witness,
@@ -978,65 +974,22 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
                 self.proceed(*next, act)
             }
-            Some(Cont::Changed {
-                sub,
-                env,
-                next,
-                refuse_partial,
-            }) => {
-                let enabled = self.sink.witness();
-                let next_lvl = self.m.next_state_level();
+            Some(Cont::Changed { sub, env, next }) => {
                 // Tool.enabled reads each state separately before comparing the two values
-                let map_partial = |state: St<'_>, f: Fault| match f {
-                    Fault::Eval(why)
-                    | Fault::Method(why)
-                    | Fault::Sourced(why)
-                    | Fault::Undefined(why)
-                    | Fault::Module(why)
-                    | Fault::Arithmetic(_, why)
-                    | Fault::EmptySequence(why)
-                    | Fault::Overflow(why)
-                    | Fault::Assert(why)
-                        if *refuse_partial
-                            && matches!(state, St::Partial(p) if p.iter().any(Option::is_none)) =>
-                    {
-                        Fault::unsupported(format!(
-                            "ENABLED <<A>>_v of a successor A leaves partly unassigned, where reading v fails ({why}), which TLC reports in words the interpreter does not give"
-                        ))
-                    }
-                    other => other,
-                };
                 let cx0 = Ctx {
                     cur: self.s,
-                    next: St::None,
-                    primed: false,
-                    enabled,
+                    control: Control::action(self.sink.witness()),
+                    ..Ctx::CONSTANT
                 };
-                self.m.search.unassigned.set(None);
-                let v0 = self.m.eval(sub, env, &cx0).map_err(|f| {
-                    // TLC reads v in the state before the step without naming the operator
-                    if enabled && self.m.search.unassigned.get().is_some() {
-                        f
-                    } else {
-                        map_partial(cx0.cur, f)
-                    }
-                })?;
                 let cx1 = Ctx {
                     cur: St::Partial(self.next),
-                    next: St::None,
-                    primed: false,
-                    enabled,
+                    control: cx0.control.comparison(),
+                    ..cx0
                 };
-                self.m.search.unassigned.set(None);
-                let v1 = self
-                    .m
-                    .with_levels(next_lvl, None, || self.m.eval(sub, env, &cx1))
-                    .map_err(|f| match (f, self.m.search.unassigned.get()) {
-                        (Fault::Undefined(_), Some(v)) if enabled => {
-                            Fault::Eval(subscript_unassigned(&self.m.prog.hir.vars[v.index()]))
-                        }
-                        (f, _) => map_partial(cx1.cur, f),
-                    })?;
+                let v0 = self.m.eval(sub, env, &cx0)?;
+                let v1 = self.m.with_levels(self.m.next_state_level(), None, || {
+                    self.m.eval(sub, env, &cx1)
+                })?;
                 if value::eq(&v0, &v1, self.m.budget())? {
                     Ok(true)
                 } else {
@@ -1313,30 +1266,39 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             ExprKind::In(lhs, set) => {
                 if let Some(i) = self.target(lhs, env)? {
-                    let s = {
+                    let (s, source) = {
                         let cx = self.cx();
-                        self.m.eval(set, env, &cx)?
+                        let s = self.m.eval(set, env, &cx)?;
+                        let source = self.m.receiver(set, &s, env, &cx);
+                        (s, source)
                     };
-                    return self.assign_each(i, self.m.assignment_members(set, &s)?, k, act);
+                    let members = self.m.assignment_members(set, &s, source)?;
+                    return self.assign_each(i, members, k, act);
                 }
                 self.guard(e, env, k, act)
             }
             // TLC assigns an unassigned `x \subseteq S` (`x' \subseteq S` in Next or ENABLED)
             // each member of `SUBSET S` as it does `x \in SUBSET S`, and tests an assigned
-            // one as a guard
+            // one for membership there, through a `SubsetValue` it builds at `S` either way
             ExprKind::Builtin(BuiltinId::Subseteq, xs) => {
                 let [lhs, set] = &xs[..] else {
                     unreachable!("\\subseteq has two operands")
                 };
-                if let Some(i) = self.target(lhs, env)? {
-                    let s = {
-                        let cx = self.cx();
-                        self.m.eval(set, env, &cx)?
-                    };
-                    let subsets = crate::builtins::subset_of(s)?;
-                    return self.assign_each(i, self.m.assignment_members(e, &subsets)?, k, act);
+                let Some(i) = self.variable(lhs, env)? else {
+                    return self.guard(e, env, k, act);
+                };
+                let subsets = crate::builtins::subset_of(self.m.eval(set, env, &self.cx())?)?;
+                let source = self.m.built_at(set);
+                match self.next[i as usize].clone() {
+                    None => {
+                        let members = self.m.assignment_members(e, &subsets, source)?;
+                        self.assign_each(i, members, k, act)
+                    }
+                    Some(x) => {
+                        let inside = self.m.member_in(&x, &subsets, source)?;
+                        self.guard_value(e, Value::Bool(inside), k, act)
+                    }
                 }
-                self.guard(e, env, k, act)
             }
             ExprKind::Unchanged(x) => {
                 let parts = self.unchanged_parts(x, env)?;
@@ -1359,7 +1321,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     sub: v,
                     env: env.clone(),
                     next: k,
-                    refuse_partial: false,
                 };
                 self.go(a, env, Some(&node), act)
             }
@@ -1495,8 +1456,18 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Part::Whole(x, env) => {
                 let same = {
                     let cx = self.cx();
-                    let now = self.m.eval(x, env, &cx)?;
-                    let pcx = cx.primed();
+                    let now = self.m.eval(
+                        x,
+                        env,
+                        &Ctx {
+                            next: St::None,
+                            ..cx
+                        },
+                    )?;
+                    let pcx = Ctx {
+                        control: cx.control.comparison(),
+                        ..cx.primed()
+                    };
                     let then = self.m.eval(x, env, &pcx)?;
                     value::eq(&now, &then, self.m.budget())?
                 };
@@ -1532,7 +1503,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             &Part::Variable(i) => {
                 // TLC evaluates the variable before it looks at the successor, so one Init
                 // has not assigned is an error whether or not the action primed it
-                let now = self.m.var(self.s, i)?;
+                let now = self
+                    .m
+                    .var(self.s, i, Control::action(self.sink.witness()))?;
                 match &self.next[i.index()] {
                     None => {
                         // the state the step leaves holds the value, with no source

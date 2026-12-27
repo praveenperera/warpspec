@@ -1,7 +1,11 @@
 //! Typed fault provenance: every `Fault` variant's TLC exception class, the TLC-error /
 //! refusal partition, and `TlcError` round trips.
 
-use warpspec_value::{Fault, FaultClass, Refusal, TlcError, TlcException, undefined_identifier};
+use warpspec_tlc_value::val::ValueSources;
+use warpspec_tlc_value::{Budget, FilterFailure, Items, Lazy, LazySet, Value};
+use warpspec_value::{
+    ArithmeticFault, Fault, FaultClass, Refusal, TlcError, TlcException, undefined_identifier,
+};
 
 /// One fault of each class, with a message naming it.
 fn every_fault() -> Vec<Fault> {
@@ -126,7 +130,35 @@ fn deferred_faults_round_trip_and_refusals_keep_their_message() {
 }
 
 #[test]
+fn filter_membership_catches_only_eval_exceptions() {
+    for fault in [
+        Fault::module("module"),
+        Fault::Arithmetic(ArithmeticFault::DivisionByZero, "division".into()),
+        Fault::empty_sequence("Head"),
+        Fault::overflow("overflow"),
+        Fault::assert("assert"),
+    ] {
+        let expected = Fault::eval(fault.message());
+        assert_eq!(fault.demote_eval(), expected);
+    }
+    for fault in [
+        Fault::undefined("undefined"),
+        Fault::Sourced("source".into()),
+        Fault::Method("method".into()),
+        Fault::unsupported("unsupported"),
+    ] {
+        assert_eq!(fault.clone().demote_eval(), fault);
+    }
+}
+
+#[test]
 fn demote_module_and_sourced_keep_the_message() {
+    let undefined = Fault::undefined("missing");
+    assert_eq!(undefined.clone().wrapped(), Fault::eval("missing"));
+    assert_eq!(
+        undefined.wrapped().sourced(),
+        Fault::Sourced("missing".into())
+    );
     let demoted: Vec<FaultClass> = every_fault()
         .into_iter()
         .map(|f| {
@@ -210,5 +242,39 @@ fn integer_overflow_uses_tlc_message_and_overflow_class() {
     assert_eq!(
         TlcError::of(&f),
         Some(TlcError::Overflow("Overflow when computing 2^40".into()))
+    );
+}
+
+/// `CallStackTool` copies a `SetPredValue` without its source, so an operation on a filter
+/// raises an error as it is where one on another set built there wraps it
+#[test]
+fn a_filter_never_holds_a_source() {
+    let budget = Budget::TLC32_TEST;
+    let error = TlcError::Module("division".into());
+    let base = Value::Lazy(LazySet::new(Lazy::Interval(1, 2)));
+    let filter = LazySet::new(Lazy::FailedFilter(
+        base.clone(),
+        Items::empty(),
+        FilterFailure::new(error.clone()),
+    ));
+    let cup = LazySet::new(Lazy::cup(base, Value::Lazy(filter.clone())));
+    assert_eq!(filter.caught(error.to_fault(), budget), error.to_fault());
+    assert_eq!(
+        cup.caught(error.to_fault(), budget),
+        error.to_fault().demote_module().sourced()
+    );
+    // the liveness check's tool sets no source on any value
+    let fast = budget.with_sources(ValueSources::None);
+    assert_eq!(cup.caught(error.to_fault(), fast), error.to_fault());
+    // a VIEW may read a set the state built, whose source decides only between exits that differ
+    let view = budget.with_sources(ValueSources::Inherited);
+    assert_eq!(filter.caught(error.to_fault(), view), error.to_fault());
+    assert_eq!(
+        cup.caught(error.to_fault(), view).class(),
+        FaultClass::Unsupported
+    );
+    assert_eq!(
+        cup.caught(Fault::eval("e"), view),
+        Fault::Sourced("e".into())
     );
 }

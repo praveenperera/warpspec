@@ -593,11 +593,6 @@ fn check_membership((name, expr, bfs_exit): (&str, &str, i32)) {
         ("dfid", "jit", dfid_args(), 255),
     ] {
         let (code, v) = check(&p, &f, backend, &extra);
-        if name == "MemFilterAssert" && label == "interp" {
-            assert_eq!(code, Some(1), "{name} on {label}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} on {label}: {v}");
-            continue;
-        }
         assert_eq!(code, Some(want), "{name} on {label}: {v}");
         assert_eq!(v["result"], "error", "{name} on {label}: {v}");
         assert_eq!(

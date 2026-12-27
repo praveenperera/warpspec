@@ -202,6 +202,19 @@ impl StateMemo {
         }
     }
 
+    /// The value kept for `cx`'s state, or the one `evaluate` gives, kept for the next use
+    pub(super) fn keep(&self, cx: &Ctx, evaluate: impl FnOnce() -> R<Value>) -> R<Value> {
+        let Some(key) = MemoKey::capture(self, cx) else {
+            return evaluate();
+        };
+        if let Some(StateResult::Value(v)) = self.lookup(&key) {
+            return Ok(v);
+        }
+        let v = evaluate()?;
+        self.put(key, &v);
+        Ok(v)
+    }
+
     /// Keeps `val`, evaluated in the state `key` was captured from
     pub(crate) fn put(&self, key: MemoKey, val: &Value) {
         if value::can_reuse(val) && !val.needs_fingerprint_norm() && key.unchanged() {

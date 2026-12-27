@@ -3,9 +3,9 @@
 
 pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
-    Budget, Cancel, Cutoff, Dom, Items, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet, Listed,
-    Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
-    definitely_non_enumerable, eq, failed_filter_error, fingerprinted, fun_sorted,
+    Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Lazy, LazyEval, LazyFilterId, LazyFunId,
+    LazySet, Listed, Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
+    definitely_non_enumerable, eq, failed_filter_error, filter_failure, fingerprinted, fun_sorted,
     holds_unlisted_union, is_empty_reducible, is_reducible, is_unlisted, lazy_len, member,
     model_type, same, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_prints, tlc_size,
     to_set_enum, union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error, walkable,
@@ -164,7 +164,7 @@ pub(crate) fn clear_inline_sources(v: &Value) {
     }
 }
 
-use crate::error::{R, TlcError};
+use crate::error::R;
 use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site, Unmet};
 
 /// A lazy function and the work TLC postpones until it converts the whole function
@@ -212,17 +212,19 @@ impl<T> PendingFunction<T> {
 pub(crate) struct FilterPrefix {
     site: Site,
     passed: Carried<Items<Value>>,
+    failure: FilterFailure,
 }
 
 impl FilterPrefix {
-    pub(crate) fn new(passed: Items<Value>, fault: TlcError) -> Self {
+    pub(crate) fn new(passed: Items<Value>, failure: FilterFailure) -> Self {
         let site = Site::new("lazy filter predicate");
         Self {
             passed: Carried::pure(passed).with_obligation(Obligation::Deferred {
                 site: site.clone(),
-                fault,
+                fault: failure.error().clone(),
             }),
             site,
+            failure,
         }
     }
 
@@ -230,22 +232,27 @@ impl FilterPrefix {
         self.passed.value().len()
     }
 
-    pub(crate) fn get(&self, index: usize) -> R<Value> {
+    pub(crate) fn get(&self, index: usize, budget: Budget<'_>) -> R<Value> {
         if let Some(v) = self.passed.value().get(index) {
             return Ok(v.clone());
         }
-        Err(self
+        let deferred = self
             .passed
             .obligations()
             .clone()
             .force(&self.site)
-            .expect_err("a filter prefix ends at its deferred fault"))
+            .expect_err("a filter prefix ends at its deferred fault");
+        Err(match self.failure.filter() {
+            Some(_) => self.failure.raise(budget),
+            None => deferred,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::TlcError;
 
     #[test]
     fn a_filter_reuses_only_a_stable_literal_walk_and_concrete_output() {
@@ -290,9 +297,11 @@ mod tests {
         ));
 
         let fault = TlcError::Assert("reached the second member".into());
-        let prefix = FilterPrefix::new(Items::small(vec![Value::Int(7)]), fault.clone());
-        assert!(matches!(prefix.get(0), Ok(Value::Int(7))));
-        let Err(error) = prefix.clone().get(1) else {
+        let failure = FilterFailure::new(fault.clone());
+        let prefix = FilterPrefix::new(Items::small(vec![Value::Int(7)]), failure);
+        let budget = Budget::TLC32_TEST;
+        assert!(matches!(prefix.get(0, budget), Ok(Value::Int(7))));
+        let Err(error) = prefix.clone().get(1, budget) else {
             panic!("predicate must fail")
         };
         assert_eq!(TlcError::of(&error), Some(fault));

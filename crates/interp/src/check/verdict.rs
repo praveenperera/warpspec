@@ -28,10 +28,12 @@ pub enum CheckError {
 }
 
 impl CheckError {
-    // the call-stack tool can attach the source of a value to the same evaluation error
+    /// Whether `replay` is this error raised again by the call-stack tool. Values hold sources
+    /// there and a failing filter stays lazy, so the same evaluation error may pass a handler it
+    /// did not meet before and change its class, but never its message
     pub(super) fn replayed_as(&self, replay: &Self) -> bool {
         self == replay
-            || matches!((self, replay), (Self::Raised(TlcError::Eval(a)), Self::Raised(TlcError::Sourced(b))) if a == b)
+            || matches!((self, replay), (Self::Raised(a), Self::Raised(b)) if a.message() == b.message())
     }
 
     /// The exception TLC catches on replay, absent for an incomplete assignment

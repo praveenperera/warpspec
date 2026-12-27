@@ -277,6 +277,9 @@ fn a_fairness_witness_over_an_interned_set_compares_the_subscript() {
                     "--cpu",
                     "--cpu-backend",
                     b,
+                    // Each record can hold 2^30 + 1 in b
+                    "--int-bits",
+                    "32",
                     "--json",
                 ];
                 args.extend(extra);
@@ -658,6 +661,98 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
     }
 }
 
+/// An atom failing on the first initial state, the states TLC counts and whether the compiled
+/// backends take it
+struct InitAtomCase {
+    atom: &'static str,
+    generated: u64,
+    compiled: bool,
+}
+
+const fn init_atom(atom: &'static str, generated: u64) -> InitAtomCase {
+    InitAtomCase {
+        atom,
+        generated,
+        compiled: true,
+    }
+}
+
+fn check_init_atom(case: InitAtomCase) {
+    let InitAtomCase {
+        atom,
+        generated,
+        compiled,
+    } = case;
+    let text = format!(
+        r"---- MODULE InitAtom ----
+EXTENDS Integers, FiniteSets
+VARIABLES x, y
+Init == x \in 0..4 /\ y = 0
+Next == UNCHANGED <<x, y>>
+Spec == Init /\ [][Next]_<<x, y>>
+F == {{k \in Nat : 1 \div y = k}}
+L == <>({atom})
+====
+"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "InitAtom",
+        &text,
+        "SPECIFICATION Spec\nPROPERTY L\n",
+    );
+    for b in BACKENDS.iter().copied().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("{atom} {b}: {v}");
+        if left_to_interpreter(&at, (b, &[]), !compiled, out.status.code(), &v) {
+            continue;
+        }
+        assert_eq!(out.status.code(), Some(75), "{at}");
+        assert_eq!(v["error"]["kind"], "property_evaluation", "{at}");
+        let s = stop_totals(&v);
+        let got = ["generated", "distinct", "queue", "depth"]
+            .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+        assert_eq!(got, [generated, 2, 2, 1], "{at}");
+    }
+}
+
+crate::support::case_tests! {
+    /// An atom that fails on the first initial state fails again on the second, in TLC's second
+    /// pass over Init. That pass goes past the error, counting all five initial states, only
+    /// where the operation that failed was on a value holding a source, which a lazy filter
+    /// never does
+    an_initial_atom_error_counts_the_states_its_source_decides, check_init_atom;
+    member => init_atom(r"1 \in F", 2),
+    not_member => init_atom(r"1 \notin F", 2),
+    member_in_exists => init_atom(r"\E i \in {1} : i \in F", 2),
+    // no compiler lists an infinite set
+    cardinality => InitAtomCase { compiled: false, ..init_atom(r"Cardinality(F) = 1", 2) },
+    division => init_atom(r"1 \div y = 1", 2),
+    enabled_member => init_atom(r"ENABLED (x' = 1 /\ 1 \in F)", 2),
+    intersection => init_atom(r"1 \in (F \cap {1})", 5),
+    difference => init_atom(r"1 \in (F \ {2})", 5),
+    difference_from_listed => init_atom(r"1 \in ({1} \ F)", 5),
+    union => init_atom(r"1 \in UNION {F}", 5),
+    subset => init_atom(r"{1} \subseteq F", 5),
+    listed_strings => init_atom(r#"x \in {"a", "b"}"#, 5),
+    enabled_intersection => init_atom(r"ENABLED (x' = 1 /\ 1 \in (F \cap {1}))", 5),
+    // the error the second pass meets decides, not the one before it
+    sourced_on_the_second_state => init_atom(r"IF x = 1 THEN 1 \in (F \cap {1}) ELSE 1 \in F", 5),
+    unsourced_on_the_second_state => init_atom(r"IF x = 1 THEN 1 \in F ELSE 1 \in (F \cap {1})", 2),
+}
+
 /// Initial-state liveness atom errors replay `Init` as TLC does and report TLC's exact
 /// `(generated, distinct, queue, depth)` totals at the stop, with the initial state the replay
 /// finds failing an invariant as TLC prints it, and initial-state property / invariant
@@ -879,12 +974,6 @@ Inv == x \div x = 1
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{} {b} {extra:?}: {v}", c.name);
-                // Prop is an invariant that raises on every state, which no compiled search
-                // tells apart by its error
-                let raises = ["LiveTautologyError", "InitInvErrSecond"].contains(&c.name);
-                if left_to_interpreter(&at, (b, extra), raises, out.status.code(), &v) {
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(c.exit), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], c.kind, "{at}");
@@ -927,10 +1016,6 @@ Inv == x \div x = 1
                 .output()
                 .expect("run warpspec tlc");
             let text = crate::harness::stdout(&out);
-            if c.name == "LiveTautologyError" && ["jit", "rustc"].contains(&b) {
-                assert_eq!(out.status.code(), Some(1), "{} {b}: {text}", c.name);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(75), "{} {b}: {text}", c.name);
             assert!(
                 text.contains(
@@ -1734,10 +1819,6 @@ P == [][f[{n}]' \\in 0..6]_q
             ]);
             let v = json(&out);
             let at = format!("{name} {b}: {v}");
-            // no measure is proven to fall on every call past the interval's end
-            if left_to_interpreter(&at, (b, &[]), true, out.status.code(), &v) {
-                continue;
-            }
             assert_eq!(out.status.code(), Some(exit), "{at}");
             if exit == 0 {
                 assert_eq!(v["result"], "ok", "{at}");
@@ -1745,10 +1826,164 @@ P == [][f[{n}]' \\in 0..6]_q
             } else {
                 assert_eq!(v["result"], "error", "{at}");
                 let t = stop_totals(&v);
-                let got = (&t["distinct"], &t["generated"], &t["depth"]);
-                assert_eq!(got, (&2.into(), &2.into(), &2.into()), "{at}");
+                assert_eq!(v["error"]["kind"], "action_property_evaluation", "{at}");
+                let got = ["generated", "distinct", "queue", "depth"].map(|k| t[k].as_u64());
+                assert_eq!(got, [Some(2), Some(2), Some(0), Some(2)], "{at}");
             }
         }
+    }
+}
+
+/// TLC's primed witness-comparison error can occur while initializing the tableau or while
+/// expanding the behavior graph. The other atoms distinguish those checks from the invariant
+/// and action-property paths that SpecProcessor selects for the direct forms of `[]`
+#[test]
+fn witness_comparison_errors_follow_the_liveness_check_order() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("L.tla"),
+        "---- MODULE L ----\nVARIABLE v\nvars == <<v>>\n====\n",
+    )
+    .unwrap();
+    let cases = [
+        (
+            r"[](ENABLED (UNCHANGED (x + y)) ~> x = 1)",
+            "temporal_evaluation",
+            255,
+            [1, 1, 1, 1],
+        ),
+        (
+            r"[](ENABLED (UNCHANGED I!vars) ~> x = 1)",
+            "temporal_evaluation",
+            255,
+            [1, 1, 1, 1],
+        ),
+        (
+            r"[](ENABLED (x' = 1 \div 0) ~> x = 1)",
+            "temporal_evaluation",
+            255,
+            [1, 1, 1, 1],
+        ),
+        (
+            r"[]((x = 1 \div 0) ~> x = 1)",
+            "temporal_evaluation",
+            255,
+            [1, 1, 1, 1],
+        ),
+        (
+            r"<>(x = 1 \div 0)",
+            "temporal_evaluation",
+            255,
+            [1, 1, 1, 1],
+        ),
+        (r"[](x = 1 \div 0)", "evaluation", 75, [1, 1, 1, 1]),
+        (
+            r"[][x' = 1 \div 0]_x",
+            "action_property_evaluation",
+            255,
+            [2, 2, 0, 2],
+        ),
+        (
+            r"<>[][x' = 1 \div 0]_x",
+            "liveness_evaluation",
+            255,
+            [2, 2, 1, 2],
+        ),
+        (
+            "WF_x(UNCHANGED (x + y))",
+            "liveness_evaluation",
+            255,
+            [2, 2, 1, 2],
+        ),
+        (
+            "SF_x(UNCHANGED (x + y))",
+            "liveness_evaluation",
+            255,
+            [2, 2, 1, 2],
+        ),
+        (
+            "[]<>(ENABLED (UNCHANGED (x + y)))",
+            "liveness_evaluation",
+            255,
+            [2, 2, 1, 2],
+        ),
+    ];
+    for (property, kind, exit, totals) in cases {
+        let tla = format!(
+            r"---- MODULE WitnessComparison ----
+EXTENDS Integers
+VARIABLES x, y
+I == INSTANCE L WITH v <- x
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = y
+Prop == {property}
+====
+"
+        );
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "WitnessComparison",
+            &tla,
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+        );
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let (code, v) =
+                crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
+            let at = format!("{property} on {backend}: {v}");
+            assert_eq!(code, Some(exit), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], kind, "{at}");
+            assert!(v["violation"].is_null(), "{at}");
+            let t = stop_totals(&v);
+            let got = ["generated", "distinct", "queue", "depth"].map(|k| t[k].as_u64());
+            assert_eq!(got, totals.map(Some), "{at}");
+        }
+    }
+}
+
+/// TLC classifies the missing primed slot of an instantiated variable like a missing
+/// state variable in a witness comparison (exit 255, one initial state still queued)
+#[test]
+fn instantiated_enabled_reports_unassigned_witness_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Leaf.tla"),
+        r"---- MODULE Leaf ----
+EXTENDS Integers
+VARIABLE v
+Can == ENABLED (UNCHANGED (v + 1))
+====
+",
+    )
+    .unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "InstanceEnabled",
+        r"---- MODULE InstanceEnabled ----
+EXTENDS Integers
+VARIABLE x
+I == INSTANCE Leaf WITH v <- x
+Init == x = 0
+Next == x' = 1 - x
+Prop == [](I!Can ~> x = 1)
+====
+",
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let (code, v) =
+            crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
+        let at = format!("{backend}: {v}");
+        assert_eq!(code, Some(255), "{at}");
+        assert_eq!(v["result"], "error", "{at}");
+        assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+        assert!(v["violation"].is_null(), "{at}");
+        let totals = stop_totals(&v);
+        let got = ["generated", "distinct", "queue", "depth"].map(|k| totals[k].as_u64());
+        assert_eq!(got, [Some(1); 4], "{at}");
+        let trace = v["trace"].as_array().unwrap_or_else(|| panic!("{at}"));
+        assert_eq!(trace.len(), 1, "{at}");
+        assert_eq!(trace[0]["vars"], serde_json::json!({"x": 0}), "{at}");
     }
 }
 
@@ -1771,19 +2006,9 @@ fn init_liveness_undefined_prime_exits_151() {
         assert_eq!(code, Some(151), "{at}");
         assert_eq!(v["result"], "error", "{at}");
         assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
-        if b == crate::harness::AUTO_COLD || b == "interp" {
-            let t = stop_totals(&v);
-            assert_eq!(
-                (
-                    t["generated"].as_u64(),
-                    t["distinct"].as_u64(),
-                    t["queue"].as_u64(),
-                    t["depth"].as_u64()
-                ),
-                (Some(1), Some(1), Some(1), Some(1)),
-                "{at}"
-            );
-        }
+        let t = stop_totals(&v);
+        let got = ["generated", "distinct", "queue", "depth"].map(|k| t[k].as_u64());
+        assert_eq!(got, [Some(1); 4], "{at}");
     }
 }
 
@@ -1873,8 +2098,7 @@ const SUBSCRIPT_ERRORS: [Subscript; 5] = [
 ];
 
 /// `Mix` turns y from 0 to a string, which TLC cannot compare. It compares tuples member by
-/// member and stops at the first difference, so x before y hides that error. The compilers
-/// decline a variable of two types, and the interpreter answers
+/// member and stops at the first difference, so x before y hides that error
 const SUBSCRIPT_CYCLES: [Subscript; 3] = [
     Subscript {
         name: "SubscriptPlain",
@@ -1894,7 +2118,7 @@ const SUBSCRIPT_CYCLES: [Subscript; 3] = [
 ];
 
 /// The exit and report of the subscript `case` on the interpreter and on each backend in every
-/// storage mode, but for the compiled runs that decline `Mix`
+/// storage mode
 fn subscript_runs(case: &Subscript) -> Vec<(String, Option<i32>, serde_json::Value)> {
     let Subscript { name, step, prop } = case;
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1927,9 +2151,7 @@ Prop == {prop}
             let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
             let (code, v) = crate::support::check(&spec, &conf, b, &args);
             let at = format!("{name} {b} {extra:?}: {v}");
-            if !left_to_interpreter(&at, (b, extra), *step == "Mix", code, &v) {
-                out.push((at, code, v));
-            }
+            out.push((at, code, v));
         }
     }
     let (code, v) = crate::support::check(&spec, &conf, "interp", &[]);
@@ -1973,6 +2195,408 @@ fn a_tuple_subscript_is_compared_up_to_its_first_difference() {
             assert_eq!(v["violation"]["kind"], "temporal", "{at}");
             assert_eq!(v["violation"]["property"], "Prop", "{at}");
             assert_eq!(counts(&v), (2, 3, 2), "{at}");
+        }
+    }
+}
+
+/// A deferred filter uses the control of the operand that captured it. Nested ENABLED
+/// starts a fresh witness search, even when a filter evaluated earlier tried a different
+/// unassigned variable. TLC stops in Init for each case
+#[test]
+fn lazy_witness_comparisons_preserve_evaluation_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let lazy = r"{k \in SUBSET {1} : k = {x}}";
+    let nested = r"IF x = 0 THEN <<{}, FALSE>>
+        ELSE <<{a \in {k \in SUBSET {1} : k = {y}} : TRUE}, ENABLED (z' > z)>>";
+    let cases = [
+        (format!("UNCHANGED ({lazy})"), 255, None),
+        (format!("<<TRUE>>_({lazy})"), 255, None),
+        (format!("[FALSE]_({lazy})"), 255, None),
+        (
+            r"x' = 1 /\ UNCHANGED (IF x = 0 THEN 0 ELSE
+                ENABLED (y' = 0 /\ UNCHANGED ({k \in SUBSET {1} : k = {y}})))"
+                .into(),
+            151,
+            Some("y"),
+        ),
+        (format!(r"x' = 1 /\ UNCHANGED ({nested})"), 151, Some("z")),
+        (format!("<<x' = 1>>_({nested})"), 151, Some("z")),
+    ];
+    for (action, exit, undefined) in cases {
+        let tla = format!(
+            r"---- MODULE LazyWitnessControl ----
+EXTENDS Integers
+VARIABLES x, y, z
+Init == x = 0 /\ y = 0 /\ z = 0
+Next == x' = 1 - x /\ y' = y /\ z' = z
+Prop == [](ENABLED ({action}) ~> x = 1)
+====
+"
+        );
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "LazyWitnessControl",
+            &tla,
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) =
+                crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
+            let at = format!("{action} on {backend}: {v}");
+            // Compiled checks decline filters with uncertain fault order and ENABLED
+            // on a partially assigned witness. Cold auto must answer either case
+            if left_to_interpreter(&at, (backend, &[]), true, code, &v) {
+                continue;
+            }
+            assert_eq!(code, Some(exit), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+            assert!(v["violation"].is_null(), "{at}");
+            let totals = stop_totals(&v);
+            let got = ["generated", "distinct", "queue", "depth"].map(|k| totals[k].as_u64());
+            assert_eq!(got, [Some(1); 4], "{at}");
+            if let Some(name) = undefined {
+                let message = v["error"]["message"].as_str().unwrap();
+                assert_eq!(
+                    message.lines().next().unwrap(),
+                    format!(
+                        "In evaluation, the identifier {name} is either undefined or not an operator."
+                    ),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+/// TLC reports the initial state on a runtime error, but omits it for a module error
+#[derive(Clone, Copy)]
+enum DeferredAtom {
+    Undefined,
+    Incomplete,
+    Membership,
+    Runtime,
+    Module,
+    Successor,
+    Pass,
+}
+
+fn check_deferred_atom(init: &str, next: &str, action: &str, goal: &str, want: DeferredAtom) {
+    check_witness_atom(init, next, action, goal, want, AtomSupport::Interpreter);
+}
+
+enum AtomSupport {
+    Interpreter,
+    All,
+}
+
+fn check_witness_atom(
+    init: &str,
+    next: &str,
+    action: &str,
+    goal: &str,
+    want: DeferredAtom,
+    support: AtomSupport,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (update, guard, kind, totals) = match want {
+        DeferredAtom::Successor => ("1 - y", r"y = 1 /\ ", "liveness_evaluation", [2, 2, 1, 2]),
+        _ => ("y", "", "temporal_evaluation", [1; 4]),
+    };
+    let tla = format!(
+        r"---- MODULE DeferredWitness ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES x, y
+Init == x = {init} /\ y = 0
+Next == x' = {next} /\ y' = {update}
+Prop == [](({guard}ENABLED ({action})) ~> {goal})
+====
+"
+    );
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "DeferredWitness",
+        &tla,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) =
+            crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
+        let at = format!("{action} on {backend}: {v}");
+        let deferred = matches!(support, AtomSupport::Interpreter);
+        if left_to_interpreter(&at, (backend, &[]), deferred, code, &v) {
+            continue;
+        }
+        assert!(v["violation"].is_null(), "{at}");
+        let (exit, first_line) = match want {
+            DeferredAtom::Pass => {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(counts(&v), (1, 2, 1), "{at}");
+                continue;
+            }
+            DeferredAtom::Undefined => (
+                151,
+                Some("In evaluation, the identifier y is either undefined or not an operator."),
+            ),
+            DeferredAtom::Incomplete => (
+                255,
+                Some(
+                    "The action formula A appearing in a WF_v(A) or SF_v(A) operator does not \
+                     specify the primed value of the variable y occurring in the state formula v.",
+                ),
+            ),
+            DeferredAtom::Membership => (255, Some("Cannot decide if element:")),
+            DeferredAtom::Module | DeferredAtom::Runtime | DeferredAtom::Successor => (255, None),
+        };
+        assert_eq!(code, Some(exit), "{at}");
+        assert_eq!(v["result"], "error", "{at}");
+        assert_eq!(v["error"]["kind"], kind, "{at}");
+        let t = stop_totals(&v);
+        let got = ["generated", "distinct", "queue", "depth"].map(|k| t[k].as_u64());
+        assert_eq!(got, totals.map(Some), "{at}");
+        if matches!(want, DeferredAtom::Module) {
+            assert!(v["trace"].is_null(), "{at}");
+            continue;
+        }
+        if let Some(line) = first_line {
+            let message = v["error"]["message"].as_str().unwrap();
+            assert_eq!(message.lines().next(), Some(line), "{at}");
+        }
+        let trace = v["trace"].as_array().unwrap();
+        assert_eq!(trace.len(), 1, "{at}");
+        let x = if init == FUNCTION { "<<0>>" } else { init };
+        assert_eq!(
+            trace[0]["tla"],
+            serde_json::json!({"x": x, "y": "0"}),
+            "{at}"
+        );
+    }
+}
+
+const FUNCTION: &str = r"[k \in {1} |-> 0]";
+
+/// UNION passes through module errors, while filter membership raises a runtime error
+#[test]
+fn deferred_filter_errors_depend_on_the_operation() {
+    let filters = r"{{k \in SUBSET {1} : 1 \div 0 = 1}}";
+    for set in [r"{s \in SUBSET {1} : 1 \div 0 = 1}", filters] {
+        let action = format!(r"[{{1}} -> UNION {set}] = {{}}");
+        check_deferred_atom("0", "1 - x", &action, "x = 1", DeferredAtom::Module);
+    }
+    for body in [r"1 \div 0 = 1", r#"Assert(FALSE, "boom")"#] {
+        let action = format!(r"\E s \in {filters} : {{j \in SUBSET {{1}} : {body}}} \in s");
+        check_deferred_atom("0", "1 - x", &action, "x = 1", DeferredAtom::Runtime);
+    }
+}
+
+/// The initial check keeps FastTool's exception since replay skips a known state
+/// A later check reports the predecessor for both runtime and module errors
+#[test]
+fn deferred_values_in_the_initial_state_and_successor() {
+    use DeferredAtom::{Module, Successor, Undefined};
+
+    let check = |init, action: &str, initial| {
+        check_deferred_atom(init, "x", action, "y = 1", initial);
+        check_deferred_atom(init, "x", action, "y = 0", Successor);
+    };
+    for (init, read) in [
+        (FUNCTION, r"UNCHANGED (x = [k \in {1} |-> 0])"),
+        ("<<0>>", "UNCHANGED (Head(x))"),
+        (FUNCTION, r"x' = [k \in {1} |-> 0]"),
+    ] {
+        check(
+            init,
+            &format!(r"x' = [k \in {{1}} |-> y'] /\ {read}"),
+            Undefined,
+        );
+    }
+    check(
+        "0",
+        r"\E f \in {[k \in {1, 2} |-> 1 \div 0]} : f[1] = 0",
+        Module,
+    );
+
+    // the outer set can be built before the witness is read or inside UNCHANGED
+    let filter = r"{k \in Nat : k = y'}";
+    for (key, outer) in [
+        ("1", r"$ \ {2}"),
+        ("1", r"$ \cap Nat"),
+        ("1", r"$ \cup {2}"),
+        ("1", "UNION {$}"),
+        ("{1}", "SUBSET ($)"),
+        ("<<1,1>>", r"($) \X Nat"),
+        ("[a |-> 1]", "[a : $]"),
+        ("<<1>>", "[{1} -> $]"),
+    ] {
+        let stored = outer.replace('$', filter);
+        let inline = outer.replace('$', "x");
+        check(
+            "{}",
+            &format!(r"x' = ({stored}) /\ UNCHANGED ({key} \in x)"),
+            Undefined,
+        );
+        check(
+            "{}",
+            &format!(r"x' = {filter} /\ UNCHANGED ({key} \in ({inline}))"),
+            Undefined,
+        );
+    }
+}
+
+/// Application takes the caller's control, while EXCEPT and filter membership keep
+/// the captured control. The witness has no y even when the caller's state has one
+#[test]
+fn deferred_witness_reads_use_the_control_of_the_operation() {
+    use DeferredAtom::{Incomplete, Undefined};
+
+    check_deferred_atom(
+        "0",
+        "1 - x",
+        r"x' = 1 /\ UNCHANGED (IF x = 0 THEN FALSE ELSE
+            \E f \in {[k \in Nat |-> y]} : ENABLED (f[1] = 0))",
+        "x = 1",
+        Undefined,
+    );
+    for (read, want) in [
+        ("UNCHANGED (x[1])", Incomplete),
+        ("UNCHANGED ([x EXCEPT ![1] = @ + 1][1])", Undefined),
+        ("x'[1] = 0", Undefined),
+    ] {
+        let action = format!(r"x' = [k \in Nat |-> y'] /\ {read}");
+        check_deferred_atom(FUNCTION, "x", &action, "y = 1", want);
+    }
+    check_deferred_atom(
+        "{}",
+        "x",
+        r"x' = {k \in Nat : k = y'} /\ UNCHANGED (1 \in x)",
+        "y = 1",
+        Undefined,
+    );
+    check_deferred_atom(
+        "0",
+        "x",
+        r"\E s \in {{k \in Nat : k = y'}} : 1 \in {i \in s : TRUE}",
+        "y = 0",
+        Undefined,
+    );
+}
+
+#[test]
+fn deferred_witness_module_errors_keep_their_source() {
+    use DeferredAtom::{Membership, Module, Pass, Runtime};
+
+    // a composite set passes through the module error from Nat under FastTool
+    for action in [
+        r#""a" \in (Nat \ {2})"#,
+        r#""a" \in (Nat \cap Nat)"#,
+        r#""a" \in UNION {Nat}"#,
+    ] {
+        check_witness_atom("{}", "x", action, "y = 1", Module, AtomSupport::All);
+    }
+    // SetPredValue catches errors from either test, including nested composite sets
+    for action in [
+        r"1 \in {k \in Nat : 1 \div 0 = k}",
+        r#"1 \in {k \in Nat : "a" \in (Nat \ {2})}"#,
+        r#""a" \in {k \in Nat : TRUE}"#,
+    ] {
+        check_witness_atom("{}", "x", action, "y = 1", Membership, AtomSupport::All);
+    }
+    check_witness_atom(
+        "{}",
+        "x",
+        r#""a" \in {k \in (Nat \ {2}) : TRUE}"#,
+        "y = 1",
+        Runtime,
+        AtomSupport::All,
+    );
+    for action in [
+        r#"x' = (Nat \ {2}) /\ UNCHANGED ("a" \in x)"#,
+        r#"x' = SUBSET Nat /\ UNCHANGED ({"a"} \in x)"#,
+    ] {
+        check_deferred_atom("{}", "x", action, "y = 1", Module);
+    }
+
+    for (body, application, membership) in [
+        (r"1 \div 0 = k", Module, Membership),
+        (r#"1 < "a""#, Module, Membership),
+        (r"1 \div k = 1", Pass, Pass),
+    ] {
+        let apply = format!(r"\E f \in {{[k \in Nat |-> {body}]}} : f[1] = TRUE");
+        let member = format!(r"\E s \in {{{{k \in Nat : {body}}}}} : 1 \in s");
+        check_deferred_atom("0", "x", &apply, "y = 0", application);
+        check_deferred_atom("0", "x", &member, "y = 0", membership);
+    }
+}
+
+/// A module's Java calls its operator argument under `EvalControl.Clear`, so a variable an
+/// ENABLED witness leaves unassigned is an undefined identifier there even inside UNCHANGED,
+/// and `MethodValue.eval` raises its own error for it, which exits 255 where the bare error
+/// exits 151
+#[test]
+fn java_callbacks_in_a_witness_read_unassigned_variables_as_undefined() {
+    let undefined = "In evaluation, the identifier y is either undefined or not an operator";
+    let subscript = "does not specify the primed value of the variable y";
+    for (action, want) in [
+        (
+            r"UNCHANGED (SelectSeq(<<1, 2>>, LAMBDA q : q = y))",
+            Some(undefined),
+        ),
+        (
+            r"UNCHANGED (SortSeq(<<1, 2>>, LAMBDA a, b : a < b + y))",
+            Some(undefined),
+        ),
+        (
+            r"SelectSeq(<<1, 2>>, LAMBDA q : q = y') = <<>>",
+            Some(undefined),
+        ),
+        (
+            r"SortSeq(<<1, 2>>, LAMBDA a, b : a < y') = <<>>",
+            Some(undefined),
+        ),
+        // the same read outside the callback is TLC's error for an unassigned subscript
+        (r"UNCHANGED {k \in {1} : k = y}", Some(subscript)),
+        (r"UNCHANGED (SelectSeq(<<1, 2>>, LAMBDA q : q = 1))", None),
+        (r"UNCHANGED (SortSeq(<<2, 1>>, LAMBDA a, b : a < b))", None),
+    ] {
+        let tla = format!(
+            r"---- MODULE Callback ----
+EXTENDS Integers, Sequences, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = y
+Spec == Init /\ [][Next]_<<x, y>> /\ WF_<<x, y>>(Next)
+P == [](ENABLED (x' = 1 /\ {action}) ~> x = 1)
+====
+"
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "Callback",
+            &tla,
+            "SPECIFICATION Spec\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) =
+                crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
+            let at = format!("{action} on {backend}: {v}");
+            // explicit compiled backends have no operand plan for this Java method
+            if left_to_interpreter(&at, (backend, &[]), action.contains("SortSeq"), code, &v) {
+                continue;
+            }
+            let Some(message) = want else {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(counts(&v), (2, 3, 2), "{at}");
+                continue;
+            };
+            assert_eq!(code, Some(255), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            let said = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(said.contains(message), "{at}");
+            let t = stop_totals(&v);
+            let got = ["generated", "distinct"].map(|k| t[k].as_u64());
+            assert_eq!(got, [1, 1].map(Some), "{at}");
         }
     }
 }

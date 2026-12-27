@@ -12,6 +12,7 @@ use warpspec_tlc_value::{RecordForm, fun_sorted};
 use warpspec_value::integer::Division;
 
 use crate::check::POSSIBLE_REGISTER;
+use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup, undefined_java_operand,
@@ -81,14 +82,10 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     })
 }
 
-/// `r`, a listing of an intersection or difference, or the lazy set TLC holds unlisted (`lazy`)
-/// when listing failed with [`Fault::MaybeEval`], deferring the error to whichever later
-/// operation actually forces the set
-fn listed_or_kept(r: R<Value>, lazy: Option<Lazy>) -> R<Value> {
-    match (r, lazy) {
-        (Err(Fault::MaybeEval(_)), Some(lazy)) => Ok(Value::Lazy(LazySet::new(lazy))),
-        (r, _) => r,
-    }
+/// Whether a set operation keeps the lazy operand `v` for a later use to list: one with no
+/// members to list, or a filter whose predicate fails on a member
+fn listed_when_asked(v: &Value) -> bool {
+    matches!(v, Value::Lazy(l) if is_unlisted(l)) || value::filter_failure(v).is_some()
 }
 
 use warpspec_tlc_value::tlc_enumerable;
@@ -919,7 +916,8 @@ impl<'p> Machine<'p> {
                     ev(1)?
                 };
                 if bi == BuiltinId::SetMinus {
-                    return self.builtin_set_minus_vals(a, b);
+                    let source = self.receiver(&args[0], &a, env, cx);
+                    return self.builtin_set_minus_vals(a, b, source);
                 }
                 // TLC's SetEnumValue.cup lists the other side's members with elements(), which
                 // sorts an unsorted enumeration and fails where its members do not compare, and
@@ -956,7 +954,9 @@ impl<'p> Machine<'p> {
                         let x = mb.get(i, budget)?;
                         // TLC's Reducible.cup checks `!this.member(elem)` before adding,
                         // raising cross-kind comparison errors when both sides are nonempty
-                        if !value::member(&x, &a, budget).map_err(Fault::demote_module)? {
+                        if !value::member(&x, &a, budget)
+                            .map_err(budget.on_source(Fault::demote_module))?
+                        {
                             budget.push(&mut xs, x)?;
                             budget.check_set_size(xs.len() as u64)?;
                         }
@@ -979,17 +979,18 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
-                self.builtin_intersect_vals(a, b)
+                let sources =
+                    [(&args[0], &a), (&args[1], &b)].map(|(e, v)| self.receiver(e, v, env, cx));
+                self.builtin_intersect_vals(a, b, sources)
             }
             BuiltinId::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);
-                Ok(Value::Bool(value::subseteq(&a, &b, self.budget())?))
+                let sources =
+                    [(&args[0], &a), (&args[1], &b)].map(|(e, v)| self.receiver(e, v, env, cx));
+                self.builtin_subseteq_vals(&a, &b, sources).map(Value::Bool)
             }
             BuiltinId::Subset => subset_of(ev(0)?),
-            BuiltinId::BigUnion => {
-                let s = ev(0)?;
-                self.builtin_big_union_val(s)
-            }
+            BuiltinId::BigUnion => self.big_union(&args[0], env, cx),
             BuiltinId::Domain => self.eval_domain(&args[0], env, cx),
             BuiltinId::Seq => {
                 // TLC checks that the base is a set only when an operation inspects it
@@ -1112,10 +1113,15 @@ impl<'p> Machine<'p> {
                 Ok(Value::tuple(budget.items(out)?))
             }
             BuiltinId::IsFiniteSet => {
-                warpspec_tlc_value::stdlib::is_finite_set(&ev(0)?, self.budget()).map(Value::Bool)
+                let s = ev(0)?;
+                warpspec_tlc_value::stdlib::is_finite_set(&s, self.budget())
+                    .map_err(|f| self.leaves_method(f))
+                    .map(Value::Bool)
             }
             BuiltinId::Cardinality => {
-                warpspec_tlc_value::stdlib::cardinality(&ev(0)?, self.budget())
+                let s = ev(0)?;
+                warpspec_tlc_value::stdlib::cardinality(&s, self.budget())
+                    .map_err(|f| self.leaves_method(f))
             }
             BuiltinId::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
@@ -1949,38 +1955,48 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `S \cap T` on evaluated operands `a` and `b`
-    pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
+    /// `r`, a listing of an intersection or difference, or the lazy set TLC holds unlisted
+    /// (`lazy`) when listing failed with [`Fault::MaybeEval`], deferring the error to whichever
+    /// later operation actually forces the set
+    fn listed_or_kept(&self, r: R<Value>, lazy: Option<Lazy>) -> R<Value> {
+        match (r, lazy) {
+            (Err(Fault::MaybeEval(_)), Some(lazy)) => {
+                self.caught_failure();
+                Ok(Value::Lazy(LazySet::new(lazy)))
+            }
+            (r, _) => r,
+        }
+    }
+
+    /// `S \cap T` on evaluated operands `a` and `b`, built at `sources`
+    pub(crate) fn builtin_intersect_vals(
+        &self,
+        a: Value,
+        b: Value,
+        sources: [ValueSource; 2],
+    ) -> R<Value> {
         let lazy = (!is_reducible(&a)
             && !is_reducible(&b)
             && (self.in_fold()
                 || (!warpspec_tlc_value::contains_failed_filter(&a)
                     && !warpspec_tlc_value::contains_failed_filter(&b))))
         .then(|| Lazy::Cap(a.clone(), b.clone()));
-        listed_or_kept(self.list_intersect(a, b), lazy)
+        self.listed_or_kept(self.list_intersect(a, b, sources), lazy)
     }
 
-    fn list_intersect(&self, a: Value, b: Value) -> R<Value> {
-        let a_unlisted = matches!(&a, Value::Lazy(l) if is_unlisted(l));
-        let b_unlisted = matches!(&b, Value::Lazy(l) if is_unlisted(l));
+    fn list_intersect(&self, a: Value, b: Value, [sa, sb]: [ValueSource; 2]) -> R<Value> {
         let reducible = is_reducible(&a) || is_reducible(&b);
-        if !reducible
-            && (a_unlisted
-                || b_unlisted
-                || value::failed_filter_error(&a).is_some()
-                || value::failed_filter_error(&b).is_some())
-        {
+        if !reducible && (listed_when_asked(&a) || listed_when_asked(&b)) {
             return Ok(Value::Lazy(LazySet::new(Lazy::Cap(a, b))));
         }
         let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
-        let (small, other) = if is_reducible(&a) {
-            (a, b)
-        } else if is_reducible(&b) {
-            (b, a)
-        } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
-            (a, b)
+        // the side listed is the receiver of TLC's `cap`, which tests the other for each member
+        let ((small, receiver), (other, tested)) = if is_reducible(&a)
+            || !is_reducible(&b) && (tlc_enumerable(&a) || !tlc_enumerable(&b))
+        {
+            ((a, sa), (b, sb))
         } else {
-            (b, a)
+            ((b, sb), (a, sa))
         };
         let budget = self.budget();
         let written = value::unsorted_enum(&small).cloned();
@@ -1997,7 +2013,10 @@ impl<'p> Machine<'p> {
         for i in 0..ms.len() {
             budget.tick()?;
             let x = listing(ms.get(i, budget), reducible, "S \\cap T")?;
-            let r = value::member(&x, &other, budget).map_err(Fault::demote_module);
+            let r = self
+                .member_in(&x, &other, tested)
+                .map_err(budget.on_source(Fault::demote_module))
+                .inspect_err(|f| self.raised_on(receiver, &[], f));
             if listing(r, reducible, "S \\cap T")? {
                 budget.push(&mut out, x)?;
                 if reducible {
@@ -2012,18 +2031,21 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `S \ T` on evaluated operands `a` and `b`
-    pub(crate) fn builtin_set_minus_vals(&self, a: Value, b: Value) -> R<Value> {
+    /// `S \ T` on evaluated operands `a`, built at `receiver`, and `b`
+    pub(crate) fn builtin_set_minus_vals(
+        &self,
+        a: Value,
+        b: Value,
+        receiver: ValueSource,
+    ) -> R<Value> {
         let lazy = (!is_reducible(&a)
             && (self.in_fold() || !warpspec_tlc_value::contains_failed_filter(&a)))
         .then(|| Lazy::Diff(a.clone(), b.clone()));
-        listed_or_kept(self.list_minus(a, b), lazy)
+        self.listed_or_kept(self.list_minus(a, b, receiver), lazy)
     }
 
-    fn list_minus(&self, a: Value, b: Value) -> R<Value> {
-        if matches!(&a, Value::Lazy(l) if is_unlisted(l))
-            || value::failed_filter_error(&a).is_some()
-        {
+    fn list_minus(&self, a: Value, b: Value, receiver: ValueSource) -> R<Value> {
+        if listed_when_asked(&a) {
             return Ok(Value::Lazy(LazySet::new(Lazy::Diff(a, b))));
         }
         let written = value::unsorted_enum(&a).cloned();
@@ -2037,7 +2059,10 @@ impl<'p> Machine<'p> {
         for i in 0..ma.len() {
             budget.tick()?;
             let x = listing(ma.get(i, budget), reducible, "S \\ T")?;
-            let r = value::member(&x, &b, budget).map_err(Fault::demote_module);
+            let r = self
+                .member_in(&x, &b, ValueSource::Unknown)
+                .map_err(budget.on_source(Fault::demote_module))
+                .inspect_err(|f| self.raised_on(receiver, &[], f));
             if !listing(r, reducible, "S \\ T")? {
                 budget.push(&mut out, x)?;
                 if reducible {
@@ -2054,9 +2079,48 @@ impl<'p> Machine<'p> {
         ma.unreduced(out, Origin::Diff(a, b), budget)
     }
 
-    /// `UNION s` on evaluated operand `s`
-    pub(crate) fn builtin_big_union_val(&self, s: Value) -> R<Value> {
-        warpspec_tlc_value::stdlib::union(s, self.budget())
+    /// `S \subseteq T` on evaluated operands `a` and `b`, built at `sources`
+    fn builtin_subseteq_vals(&self, a: &Value, b: &Value, [sa, sb]: [ValueSource; 2]) -> R<bool> {
+        // a set TLC holds listed raises nothing itself, only asking `b` for each member
+        let listed = match a {
+            Value::Set(_) => true,
+            Value::Lazy(l) => matches!(**l, Lazy::Interval(..)),
+            _ => false,
+        };
+        let source = || match (listed, sa) {
+            (true, ValueSource::Unsourced) => sb,
+            _ => self.between(sa, sb),
+        };
+        let filter = matches!(b, Value::Lazy(l) if matches!(**l, Lazy::Filter(_)));
+        let budget = self.budget();
+        if !(listed && filter) {
+            return value::subseteq(a, b, budget).inspect_err(|f| self.raised_on(source(), &[], f));
+        }
+        // a filter asked here runs with no value's handler but `a`'s between
+        let within = || {
+            let members = Members::of(a, budget)?;
+            for i in 0..members.len() {
+                budget.tick()?;
+                if !self.member_in(&members.get(i, budget)?, b, sb)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        within()
+            .map_err(|f| match a {
+                Value::Lazy(l) => l.caught(f, budget),
+                _ => budget.on_source(Fault::wrapped)(f),
+            })
+            .inspect_err(|f| self.raised_on(source(), &[], f))
+    }
+
+    /// `UNION S` for the operand `s`
+    pub(crate) fn big_union(&self, s: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let v = self.eval(s, env, cx)?;
+        let source = self.receiver(s, &v, env, cx);
+        warpspec_tlc_value::stdlib::union(v, self.budget())
+            .inspect_err(|f| self.raised_on(source, &[], f))
     }
 
     /// TLC's `foldFunctionOnSet`: `op(fun[k], acc)` for each key `k` of `keys` in turn, each
@@ -2461,7 +2525,7 @@ mod tests {
             let p = Value::Lazy(Lazy::Perms(base).into());
             assert!(warpspec_tlc_value::is_set_enum(&p));
             assert!(warpspec_tlc_value::set_enum_items(&p).is_none());
-            m.builtin_big_union_val(Value::set_sorted(Items::small(vec![p])))
+            warpspec_tlc_value::stdlib::union(Value::set_sorted(Items::small(vec![p])), m.budget())
         };
         assert_eq!(union(2).unwrap().to_string(), "{<<1, 2>>, <<2, 1>>}");
         assert!(

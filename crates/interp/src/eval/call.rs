@@ -255,7 +255,7 @@ impl<'p> Machine<'p> {
                 let k = self.function_key(args, env, cx)?;
                 if let Value::LazyFun(id) = fv {
                     return self
-                        .lazy_fun_apply(id, &k)
+                        .lazy_fun_apply(id, &k, cx.control)
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
                 return fv
@@ -269,14 +269,15 @@ impl<'p> Machine<'p> {
                         match source {
                             ValueSource::Built(at) => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Sourced(reason.clone())),
-                                Some(at),
+                                Some(at.expr()),
                                 formatted,
                             ),
-                            ValueSource::Unsourced => self.freeze_formatting(
-                                crate::CheckError::Raised(TlcError::Eval(reason.clone())),
-                                None,
-                                formatted,
-                            ),
+                            ValueSource::Unsourced | ValueSource::Closure(_) => self
+                                .freeze_formatting(
+                                    crate::CheckError::Raised(TlcError::Eval(reason.clone())),
+                                    None,
+                                    formatted,
+                                ),
                             // only tuple and record misses reach this callback; the expression
                             // frame keeps their source unknown unless we can place it above
                             ValueSource::Unknown => {}
@@ -487,8 +488,18 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Calls an operator value on argument values
+    /// Calls an operator value on argument values, as the Java of a module override does
+    /// (`OpValue.eval` or `apply` under `EvalControl.Clear`)
     pub(crate) fn apply_closure(&self, c: &Closure<'p>, args: Vec<Value>, cx: &Ctx) -> R<Value> {
+        let cx = &Ctx {
+            control: cx.control.java_callback(),
+            ..*cx
+        };
+        self.call_operator(c, args, cx)
+            .map_err(|f| self.leaves_method(f))
+    }
+
+    fn call_operator(&self, c: &Closure<'p>, args: Vec<Value>, cx: &Ctx) -> R<Value> {
         let _g = self.enter()?;
         let slots: Vec<Binding<'p>> = args.into_iter().map(Binding::Val).collect();
         match c {

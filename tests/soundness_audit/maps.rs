@@ -872,7 +872,9 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
             Unanswered,
         ),
         // SelectSeq and operator call memoization must distinguish structurally equal values
-        // with different TLC runtime classes ([i \in {1} |-> 0] vs <<0>>)
+        // with different TLC runtime classes ([i \in {1} |-> 0] vs <<0>>). The first
+        // compares 1 with the model value inside SelectSeq, whose Java raises its own error in
+        // place of any other, so TLC counts one initial state
         (
             "SelectSeqDistinctRuntimeClass",
             r"---- MODULE SelectSeqDistinctRuntimeClass ----
@@ -888,7 +890,7 @@ Inv == SelectSeq(<< [i \in {1} |-> 0], <<0>> >>, Check)
 "
             .to_string(),
             cfg_const_inv,
-            Unanswered,
+            refuse_err("evaluation"),
         ),
         // runtime-image out-of-order merge compared for equality must refuse rather than skip norm
         (

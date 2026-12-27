@@ -2,6 +2,7 @@
 
 use warpspec_sema::hir::{Bind, Expr};
 
+use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
@@ -48,8 +49,8 @@ pub(crate) enum Members {
     /// Members in TLC's `elements()` order, unsorted and with repeats, as a filter,
     /// intersection or difference built over a lazy union meets them
     Walk(Items<Value>),
-    /// A lazy filter's prefix of passing members before the element whose predicate raised
-    /// `fault`: yields `passed` on demand and raises `fault` only if walked past `passed`
+    /// A lazy filter's prefix of passing members before the element whose predicate raised a
+    /// fault: yields the prefix on demand and raises the fault only if walked past it
     PrefixFault(value::FilterPrefix),
 }
 
@@ -145,7 +146,9 @@ impl Members {
                 Lazy::Subset(s) => {
                     // `SubsetValue.elementsNormalized` lists its base with `toSetEnum`, whose
                     // growing vector -maxSetSize bounds
-                    let base = s.normalized_members(budget).map_err(|f| l.caught(f))?;
+                    let base = s
+                        .normalized_members(budget)
+                        .map_err(|f| l.caught(f, budget))?;
                     if base.len() < 63 {
                         let len = 1u128 << base.len();
                         return Ok(Self::Subset(base, len));
@@ -303,10 +306,10 @@ impl Members {
                         return Ok(Self::Listed(xs));
                     }
                 }
-                Lazy::FailedFilter(_, passed, err) => {
+                Lazy::FailedFilter(_, passed, failure) => {
                     return Ok(Self::PrefixFault(value::FilterPrefix::new(
                         passed.clone(),
-                        err.clone(),
+                        failure.clone(),
                     )));
                 }
                 _ => {}
@@ -332,14 +335,14 @@ impl Members {
         machine: Option<&Machine<'_>>,
     ) -> Walked<Self> {
         if value_is_empty(&Value::Lazy(product.clone()), budget, machine)
-            .map_err(|f| f.map(|f| product.caught(f)))?
+            .map_err(|f| f.map(|f| product.caught(f, budget)))?
         {
             return Ok(Self::Listed(Items::small(Vec::new())));
         }
         let mut sets = Vec::with_capacity(ss.len());
         for s in ss {
             let m = Self::walk_in(s, budget, false, machine)
-                .map_err(|f| f.map(|f| product.caught(f)))?;
+                .map_err(|f| f.map(|f| product.caught(f, budget)))?;
             if m.len() == 0 {
                 return Ok(Self::Listed(Items::small(Vec::new())));
             }
@@ -586,17 +589,32 @@ impl Members {
                 }
             }
             Self::Listed(xs) | Self::Walk(xs) => xs[i as usize].clone(),
-            Self::PrefixFault(prefix) => prefix.get(i as usize)?,
+            Self::PrefixFault(prefix) => prefix.get(i as usize, budget)?,
         })
     }
 }
 
 impl<'p> Machine<'p> {
-    /// Assignment walks a fresh UNION before TLC can convert it to a set enumeration
-    pub(crate) fn assignment_members(&self, expr: &Expr, set: &Value) -> R<Members> {
+    /// Assignment walks a fresh UNION before TLC can convert it to a set enumeration. The
+    /// `elements()` call on the set, built at `source`, wraps what opening the walk raises, but
+    /// nothing wraps what a later member raises
+    pub(crate) fn assignment_members(
+        &self,
+        expr: &Expr,
+        set: &Value,
+        source: ValueSource,
+    ) -> R<Members> {
         self.walk_shared(set)?;
         Members::walk_in(set, self.budget(), self.fresh_unions(expr, 32), Some(self))
             .map_err(WalkFault::into_fault)
+            .inspect_err(|f| self.raised_on(source, &[], f))
+    }
+
+    /// Member `i` of the walk [`Self::assignment_members`] opened
+    pub(crate) fn next_member(&self, members: &Members, i: u128) -> R<Value> {
+        members
+            .get(i, self.budget())
+            .inspect_err(|f| self.leaves_enumerator(f))
     }
 
     /// The sets of each bound, evaluated in the scope around the binder once per set written:
@@ -629,7 +647,10 @@ impl<'p> Machine<'p> {
         let dims: Vec<Members> = sets
             .iter()
             // a set lists its own members, `elements()`, so its failure is raised through it
-            .map(|s| Members::normalized(s, budget).inspect_err(|f| self.raised_on(s, f)))
+            .map(|s| {
+                Members::normalized(s, budget)
+                    .inspect_err(|f| self.raised_on(self.source_of(s), &[], f))
+            })
             .collect::<R<_>>()?;
         if dims.iter().any(|d| d.len() == 0) {
             return Ok(true);
@@ -676,7 +697,10 @@ impl<'p> Machine<'p> {
         // Even a domain past an empty one must sort, and must sort only once
         let domains = sets
             .iter()
-            .map(|s| Members::normalized(s, self.budget()))
+            .map(|s| {
+                Members::normalized(s, self.budget())
+                    .inspect_err(|f| self.raised_on(self.source_of(s), &[], f))
+            })
             .collect::<R<Vec<_>>>()?;
         self.each_domain_key(binds, &domains, env, keys, f)
     }
@@ -819,7 +843,7 @@ mod tests {
         let filter = Value::Lazy(LazySet::new(Lazy::FailedFilter(
             Value::Lazy(LazySet::new(Lazy::Interval(1, 2))),
             Items::small(vec![Value::Int(1)]),
-            fault.clone(),
+            value::FilterFailure::new(fault.clone()),
         )));
         let union = Value::Lazy(LazySet::new(Lazy::cup(filter, Value::empty_set())));
         let walk = Members::of(&union, budget).unwrap();

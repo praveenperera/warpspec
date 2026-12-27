@@ -1541,7 +1541,8 @@ impl<'a> Spec<'a> {
         self.sequence_walk(len, cap, id, |s, i, acc| {
             let x = s.apply(value.clone(), i, id)?;
             let inner = s.push_env(&outer, vec![Bound::Val(x.clone())]);
-            let keep = s.unfold(|s| s.truth(body, &inner, st, "a sequence predicate"))?;
+            let keep =
+                s.callback(|s| s.unfold(|s| s.truth(body, &inner, st, "a sequence predicate")))?;
             s.cond(
                 keep,
                 |s| s.extend(true, acc.clone(), x, id),
