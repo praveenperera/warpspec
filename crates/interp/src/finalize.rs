@@ -30,7 +30,7 @@ use warpspec_abi::check_order::{CheckMode, ContinueExitPolicy};
 
 use crate::action::Label;
 use crate::check::{CheckError, Ending, InitStep, PrintAt, PrintPhase, Stats, Stop, Verdict, stop};
-use crate::diag::{ContinueFailure, ContinueKind, TraceDump};
+use crate::diag::{ContinueFailure, ContinueKind, TraceDump, TraceFormat};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
@@ -666,11 +666,19 @@ impl Finalizers {
                                 written.push(dump.clone());
                                 None
                             }
-                            Ok(DumpWrite::Conversion(message)) => Some((
-                                CheckKind::Postcondition,
-                                PostconditionHeld::Failed { message },
-                                Held::Raised,
-                            )),
+                            Ok(DumpWrite::Conversion(message)) => {
+                                // JsonSerialize raises, but IOUtils!Serialize catches
+                                // argument errors and returns a nonzero exitValue
+                                let (outcome, end) = match dump.format {
+                                    TraceFormat::Json => {
+                                        (PostconditionHeld::Failed { message }, Held::Raised)
+                                    }
+                                    TraceFormat::Tla { .. } => {
+                                        (PostconditionHeld::False, Held::False)
+                                    }
+                                };
+                                Some((CheckKind::Postcondition, outcome, end))
+                            }
                             Ok(DumpWrite::False) => {
                                 Some((CheckKind::TraceDump, PostconditionHeld::False, Held::False))
                             }
@@ -808,7 +816,7 @@ pub(crate) enum DumpWrite {
     /// TLC writes no file for this counterexample
     Nothing,
     Written,
-    /// Evaluating the dump expression failed before the writer ran
+    /// Converting the counterexample failed, not the file operation
     Conversion(CheckError),
     /// The POSTCONDITION that writes it is false, as Java could not write the file
     False,

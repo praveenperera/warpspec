@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 
 use crate::gen_error_class::{Answer, Decline, forced};
-use crate::harness::{counts, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 const SPEC: &str = r##"---- MODULE SparseHostile ----
@@ -1223,6 +1223,62 @@ fn unlisted_sets_do_not_become_json_strings() {
             }
             assert!(
                 !dest.exists() || std::fs::metadata(dest).unwrap().len() == 0,
+                "{b}: {v}"
+            );
+        }
+    }
+}
+
+/// JSON opens the destination before conversion, but the TLA writer first
+/// evaluates ToString and catches its failure in Serialize
+#[test]
+fn failed_dump_conversion_preserves_the_violation_and_file_order() {
+    let dir = tempdir().unwrap();
+    for (format, value, name, outcome, contents) in [
+        ("json", "Nat", "_JsonTrace", "failed", ""),
+        (
+            "tla",
+            r"(SUBSET {1}) \cup {TRUE}",
+            "_TLAPlusCounterExample",
+            "false",
+            "old trace",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nView == 0\nInit == x = {value}\nNext == UNCHANGED x\nInv == FALSE /\\ x = x\n====\n"
+        );
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "M",
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW View\n",
+        );
+        let dest = dir.path().join(format!("Trace.{format}"));
+        for b in [AUTO_COLD, "interp"] {
+            std::fs::write(&dest, "old trace").unwrap();
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                &format!("--dump-trace-{format}"),
+                arg(&dest),
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{b}: {v}");
+            assert!(v.get("trace_dumps").is_none(), "{b}: {v}");
+            let check = &v["postcondition"]["checked"][0];
+            assert_eq!(check["name"], name, "{b}: {v}");
+            assert_eq!(check["kind"], "postcondition", "{b}: {v}");
+            assert_eq!(check["outcome"], outcome, "{b}: {v}");
+            assert_eq!(
+                std::fs::read_to_string(&dest).unwrap(),
+                contents,
                 "{b}: {v}"
             );
         }

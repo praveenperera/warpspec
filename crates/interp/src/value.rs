@@ -164,8 +164,6 @@ pub(crate) fn clear_inline_sources(v: &Value) {
     }
 }
 
-use std::cell::OnceCell;
-
 use crate::error::R;
 use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site, Unmet};
 
@@ -174,7 +172,6 @@ use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site, Unmet};
 pub(crate) struct PendingFunction<T> {
     site: Site,
     entry: Carried<T>,
-    graph: OnceCell<Value>,
 }
 
 impl<T> PendingFunction<T> {
@@ -183,7 +180,6 @@ impl<T> PendingFunction<T> {
         Self {
             entry: Carried::new(entry, ObligationSet::one(Obligation::Forced(site.clone()))),
             site,
-            graph: OnceCell::new(),
         }
     }
 
@@ -192,18 +188,9 @@ impl<T> PendingFunction<T> {
         self.entry.value()
     }
 
-    pub(crate) fn graph(&self) -> Option<&Value> {
-        self.graph.get()
-    }
-
-    pub(crate) fn remember(&self, graph: Value) -> Value {
-        self.graph.get_or_init(|| graph).clone()
-    }
-
     pub(crate) fn update(self, f: impl FnOnce(&mut T)) -> Self {
         Self {
             site: self.site,
-            graph: OnceCell::new(),
             entry: self.entry.map(|mut entry| {
                 f(&mut entry);
                 entry

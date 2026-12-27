@@ -219,10 +219,7 @@ impl<'p> Machine<'p> {
         if keys.is_empty() {
             return Ok(v.clone());
         }
-        if let Value::LazyFun(id) = v {
-            if let Some(graph) = self.listed_function(*id) {
-                return self.except(&graph, keys, x, env, cx);
-            }
+        if matches!(v, Value::LazyFun(_)) {
             let mut cur = v.clone();
             for k in keys {
                 let Some(next) = self.select_for_except(&cur, k)? else {
@@ -342,9 +339,6 @@ impl<'p> Machine<'p> {
         };
         if let Value::LazyFun(id) = v {
             let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-            if let Some(graph) = pending.graph() {
-                return self.take_except_val(graph, keys, new);
-            }
             return self.alloc_lazy_fun(pending.update(|entry| {
                 entry.excepts.push(LazyExcept {
                     path: keys.to_vec(),
@@ -467,11 +461,21 @@ impl<'p> Machine<'p> {
     ) -> R<Option<Value>> {
         let _g = self.enter()?;
         let budget = self.budget();
+        let member = |part: &Value, set: &Value| {
+            let found = value::member(part, set, budget);
+            // a bound can reject a model value that a listed graph simply
+            // skips. EXCEPT must not depend on an earlier conversion
+            if matches!(access, LazyAccess::Select) && matches!(part, Value::Model(_)) {
+                self.lazily(found, "selecting a model value from a lazy function")
+            } else {
+                found
+            }
+        };
         let mut inner = entry.env.clone();
         let materialized;
         let mut k = k;
         if entry.binds.len() == 1 {
-            if !value::member(k, &entry.sets[0], budget)? {
+            if !member(k, &entry.sets[0])? {
                 return Ok(None);
             }
             let b = &entry.binds[0];
@@ -494,6 +498,7 @@ impl<'p> Machine<'p> {
                     "In applying a function, the argument list {k} does not match its formal parameter."
                 )));
             };
+            check_key_width(entry.binds, xs.len())?;
             if xs.len() < entry.binds.len() {
                 return Err(Fault::eval(format!(
                     "Index {} out of bounds for length {}",
@@ -502,7 +507,7 @@ impl<'p> Machine<'p> {
                 )));
             }
             for ((b, part), set) in entry.binds.iter().zip(xs.iter()).zip(&entry.sets) {
-                if !value::member(part, set, budget)? {
+                if !member(part, set)? {
                     return Ok(None);
                 }
                 let arg = self.argument_tuple(part, b.tuple)?;
@@ -534,19 +539,12 @@ impl<'p> Machine<'p> {
         self.eval(body, &inner, &cx).map(Some)
     }
 
-    pub(super) fn listed_function(&self, id: value::LazyFunId) -> Option<Value> {
-        self.lazy.funs.borrow()[id.0 as usize].graph().cloned()
-    }
-
     fn lazy_fun_lookup(
         &self,
         id: value::LazyFunId,
         k: &Value,
         access: LazyAccess,
     ) -> R<Option<Value>> {
-        if let Some(graph) = self.listed_function(id) {
-            return graph.apply(k, self.budget());
-        }
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         let entry = pending.entry();
         let matched = self.match_excepts(&entry.excepts, k)?;
@@ -575,15 +573,27 @@ impl<'p> Machine<'p> {
         k: &Value,
         control: Control,
     ) -> R<Value> {
-        self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))?.ok_or_else(|| {
-            let mut ks = String::new();
-            k.write_tla(&mut ks);
-            let ppr_k = crate::formats::ppr(&ks);
-            // TLC raises a function's miss where it is, even for one its replay built
-            self.evaluator_fault_formatting(&[k], format!(
-                "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
-            ))
-        })
+        self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))?
+            .ok_or_else(|| self.lambda_miss(Ok(Value::LazyFun(id)), k))
+    }
+
+    /// TLC formats the whole function on a miss. Never skip an effect or an
+    /// entry error to produce a shorter diagnostic
+    pub(super) fn lambda_miss(&self, function: R<Value>, key: &Value) -> Fault {
+        let rendered = function.and_then(|f| {
+            let text = f.to_tla_string(self.budget())?;
+            let arg = key.to_tla_string(self.budget())?;
+            Ok((f, crate::formats::ppr(&text), crate::formats::ppr(&arg)))
+        });
+        match rendered {
+            Ok((f, text, arg)) => self.evaluator_fault_formatting(&[key, &f], format!(
+                "In applying the function\n{text},\nthe first argument is:\n{arg}\nwhich is not in its domain.\n"
+            )),
+            Err(f) if f.is_tlc_error() => Fault::unsupported(format!(
+                "formatting a function outside its domain raised {}", f.message()
+            )),
+            Err(f) => f,
+        }
     }
 
     /// Function keys are eager, in order, unlike operator arguments
@@ -599,7 +609,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Bind one key component per bound, ignoring any suffix as FcnLambdaValue does
+    /// Bind one key component per bound, or the whole key for a single bound
     pub(super) fn bind_lambda_key(
         &self,
         binds: &'p [Bind],
@@ -611,7 +621,10 @@ impl<'p> Machine<'p> {
         let key = self.argument_tuple(key, binds.len() > 1)?;
         let parts = match (binds.len(), key.as_ref()) {
             (1, k) => std::slice::from_ref(k),
-            (n, Value::Seq(xs, _)) if xs.len() >= n => &xs[..n],
+            (n, Value::Seq(xs, _)) if xs.len() >= n => {
+                check_key_width(binds, xs.len())?;
+                xs.as_ref()
+            }
             _ => return Err(domain_miss(&key)),
         };
         let mut inner = fenv.clone();
@@ -626,6 +639,18 @@ impl<'p> Machine<'p> {
         }
         Ok((key.into_owned(), inner))
     }
+}
+
+/// A lambda binds a prefix, but its converted graph compares the whole key.
+/// The result must not depend on whether another use converted the function
+fn check_key_width(binds: &[Bind], width: usize) -> R<()> {
+    if width > binds.len() {
+        return Err(Fault::unsupported(format!(
+            "applying a function of {} bounds at a tuple of length {width}",
+            binds.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `v`, stored as a tuple or a record, is a function TLC built on listed keys: its lookup

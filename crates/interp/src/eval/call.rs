@@ -307,18 +307,9 @@ impl<'p> Machine<'p> {
         let use_cx = cx;
         let cx = state.context(cx);
         let _domain = self.early_domain(body, &sets);
-        let domain_miss = |key: &Value| -> Fault {
-            let mut ks = String::new();
-            key.write_tla(&mut ks);
-            let ppr_k = crate::formats::ppr(&ks);
-            // a lambda miss is established by its bound, without visiting other keys
-            let fault = Fault::eval(format!(
-                "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
-            ));
-            self.raised_here_formatting(&[key], &fault);
-            fault
-        };
-        let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, domain_miss)?;
+        let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, |k| {
+            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), k)
+        })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
         if let Some(mode) = result_mode {
             self.eval_entry(body, &inner, state, use_cx, mode)
@@ -552,27 +543,6 @@ impl<'p> Machine<'p> {
             FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
             FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
         };
-        // getNextStates walks an unlisted lambda's body even when the target
-        // came from a constant or another function. A listed graph only tests a value
-        let target = match target {
-            Callable::Val(Value::LazyFun(id), source) => {
-                let arena = self.lazy.funs.borrow();
-                let pending = &arena[id.0 as usize];
-                if let Some(graph) = pending.graph() {
-                    Callable::Val(graph.clone(), source)
-                } else {
-                    let entry = pending.entry();
-                    Callable::Lambda {
-                        binds: entry.binds,
-                        sets: entry.sets.clone(),
-                        body: entry.body,
-                        env: entry.env.clone(),
-                        state: EntryState::Use,
-                    }
-                }
-            }
-            target => target,
-        };
         let Callable::Lambda {
             binds,
             sets,
@@ -597,9 +567,7 @@ impl<'p> Machine<'p> {
         };
         let arg = self.function_key(args, env, cx)?;
         let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
-            Fault::eval(format!(
-                "In applying a function, the argument {k} is not in its domain"
-            ))
+            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), k)
         })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))
