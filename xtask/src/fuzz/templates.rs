@@ -63,6 +63,19 @@
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
 //!   enumerated in the same step or kept out of a `VIEW`
+//! - `continued-deadlock`: an invariant fails before or at a deadlock under continuation
+//! - `community-io`: file effects and errors in CommunityModules operators
+//! - `statement-cache`: repeated reads of a definition that writes a CSV row
+//! - `mixed-failures`: competing violations and evaluation errors during continuation
+//! - `simulation-order`: successor order, random draws and traces in seeded walks
+//! - `bitwise`: signed bit operations, masked shift distances and invalid arguments
+//! - `bag-queries`: Java bag scans and lookups on valid bags, bad counts and non-functions
+//! - `query-overflow`: Bitwise operands and bag totals at and just past TLC's integer limit
+//! - `init-order`: late `Init` errors, checks on pruned states and `TLCEval` in `VIEW` and checks
+//! - `pruned-action`: action property violations, false assertions and module errors on
+//!   steps pruned by a state or action constraint
+//! - `filter-fault`: nested filters forced by set operations and sequence callbacks,
+//!   including a fault on a member other than the one queried
 //!
 //! Each case is one module named [`MODULE`] and its cfg; a seed names one case on every platform
 
@@ -1141,6 +1154,18 @@ pub enum Template {
     MixedFailures,
     SimulationOrder,
     SetQuantifier,
+    /// Signed Bitwise operands, masked shift distances and argument errors
+    Bitwise,
+    /// Java bag scans and lookups on valid and invalid function graphs
+    BagQueries,
+    /// Bitwise operands and bag totals at the limit of TLC's integer range
+    QueryOverflow,
+    /// Late Init branches and checks on pruned states, with TLCEval and VIEW
+    InitOrder,
+    /// Action properties on steps rejected by state or action constraints
+    PrunedAction,
+    /// Faults forced by lazy sets and sequence callbacks
+    FilterFault,
 }
 
 /// Why a template skips a check before running it
@@ -1152,7 +1177,7 @@ pub struct SkipReason {
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 18] = [
+    pub const ADVERSARIAL: [Template; 24] = [
         Template::Override,
         Template::ModuleOverrides,
         Template::Symmetry,
@@ -1171,6 +1196,12 @@ impl Template {
         Template::MixedFailures,
         Template::SimulationOrder,
         Template::SetQuantifier,
+        Template::Bitwise,
+        Template::BagQueries,
+        Template::QueryOverflow,
+        Template::InitOrder,
+        Template::PrunedAction,
+        Template::FilterFault,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1195,6 +1226,12 @@ impl Template {
             Template::TlcgetKey => "tlcget-key",
             Template::RuntimeClassSet => "runtime-class-set",
             Template::SetQuantifier => "set-quantifier",
+            Template::Bitwise => "bitwise",
+            Template::BagQueries => "bag-queries",
+            Template::QueryOverflow => "query-overflow",
+            Template::InitOrder => "init-order",
+            Template::PrunedAction => "pruned-action",
+            Template::FilterFault => "filter-fault",
         }
     }
 
@@ -1224,6 +1261,12 @@ impl Template {
             | Template::MixedFailures
             | Template::SimulationOrder
             | Template::SetQuantifier
+            | Template::Bitwise
+            | Template::BagQueries
+            | Template::QueryOverflow
+            | Template::InitOrder
+            | Template::PrunedAction
+            | Template::FilterFault
             | Template::RuntimeClassSet => &[],
         }
     }
@@ -1247,10 +1290,6 @@ impl Template {
                         detail: "warpspec --continue requires --skip-liveness for temporal properties, and TLC's -continue throws on safety-temporal properties",
                     })
                 }
-                Check::Compact | Check::Spill => Some(SkipReason {
-                    why: "unsupported_liveness_mode",
-                    detail: "warpspec's liveness pass requires its full state graph and refuses --compact/--spill without --skip-liveness",
-                }),
                 _ => None,
             }
         } else {
@@ -1263,6 +1302,10 @@ impl Template {
         use Check::*;
         match self {
             Self::SimulationOrder => vec![Simulate, Generate],
+            // only the compatibility CLI checks arithmetic at TLC's signed 32-bit limit
+            Self::QueryOverflow => vec![ContinueTlc],
+            Self::InitOrder => vec![Bfs, Jit, Interp, ColdAuto, Threads],
+            Self::PrunedAction => vec![Bfs, Jit, Interp, ColdAuto, Threads, Compact, Spill],
             Self::ContinuedDeadlock => {
                 vec![Bfs, Jit, Interp, ColdAuto, ContinueDeadlock, ContinueTlc]
             }
@@ -1299,6 +1342,12 @@ impl Template {
             Template::TlcgetKey => tlcget_key_spec(&mut rng),
             Template::RuntimeClassSet => runtime_class_set_spec(&mut rng),
             Template::SetQuantifier => set_quantifier_spec(&mut rng),
+            Template::Bitwise => bitwise(&mut rng),
+            Template::BagQueries => bag_queries(&mut rng),
+            Template::QueryOverflow => query_overflow(&mut rng),
+            Template::InitOrder => init_order(&mut rng),
+            Template::PrunedAction => pruned_action(&mut rng),
+            Template::FilterFault => filter_fault(&mut rng),
         })
     }
 }
@@ -1370,6 +1419,274 @@ fn small_case(
         cfg: cfg(&[], &[], extra, deadlock),
         features: BTreeSet::from([feature]),
     }
+}
+
+fn bitwise(rng: &mut Rng) -> TextSpec {
+    let mask = rng.range(2, 63);
+    let (feature, next) = match rng.below(6) {
+        0 => ("infix_error", "x & FALSE"),
+        1 => ("shift_error", "shiftR(x, TRUE)"),
+        2 => ("not_error", "Not(x = 0)"),
+        _ => ("signed_bits", "(x | 1) ^^ Mask"),
+    };
+    small_case(
+        ", Bitwise",
+        format!(
+            r"Mask == {mask}
+Min == -2147483647 - 1
+Init == x = 2 * Mask
+Next == x' = {next}
+Keep == (x & 1) = 0
+Inv == /\ ((Min + x) ^^ 2147483647) = -x - 1
+       /\ (x & 7) = x % 8 /\ ((-1) | x) = -1
+       /\ Not(-x) = 0 /\ Not(x & 3) = <<0,0,1,0>>[(x % 4) + 1]
+       /\ shiftR(x, 32) = x /\ shiftR(Min + x, -1) = 1
+       /\ shiftR(Min + x, 33) = 1073741824 + (x \div 2)"
+        ),
+        "CONSTRAINT Keep\nINVARIANT Inv\n",
+        false,
+        feature,
+    )
+}
+
+fn bag_queries(rng: &mut Rng) -> TextSpec {
+    let n = rng.range(2, 12);
+    let (feature, next, check) = match rng.below(6) {
+        0 => ("bad_total", "BagCardinality(<<N, x>>)", "~IsABag(<<N, x>>)"),
+        1 => (
+            "bad_count",
+            "CopiesIn(2, <<x, FALSE>>)",
+            "~IsABag(<<x, FALSE>>)",
+        ),
+        2 => ("non_function", "x + 1", "BagIn(1, x)"),
+        3 => ("bad_member", "x + 1", "BagIn(x+1, <<1, FALSE>>)"),
+        _ => (
+            "bag_lookup",
+            "CopiesIn(1, B)",
+            r"BagIn(1, B) /\ CopiesIn(3, B) = 0",
+        ),
+    };
+    small_case(
+        ", Bags",
+        format!(
+            r"N == {n}
+B == <<x + 1, N>>
+Init == x = 0
+Next == x < N /\ x' = {next}
+Keep == IsABag(B) /\ BagCardinality(B) <= 2 * N
+Inv == /\ {check}
+       /\ ~IsABag(x) /\ ~IsABag(<<0, N>>) /\ IsABag(<<x>>) = (x > 0)
+       /\ CopiesIn(1, <<x-1, FALSE>>) = x-1
+       /\ BagIn(1, <<x-1, FALSE>>) = (x > 1)
+       /\ BagCardinality(<<2147483647 - N, N>>) = 2147483647"
+        ),
+        "CONSTRAINT Keep\nINVARIANT Inv\n",
+        false,
+        feature,
+    )
+}
+
+/// The same step reaches the largest signed integer or goes one past it
+fn query_overflow(rng: &mut Rng) -> TextSpec {
+    let n = rng.range(1, 63);
+    let (module, feature, expr) = if rng.chance(1, 2) {
+        (", Bags", "bag_boundary", "BagCardinality(<<room, x>>)")
+    } else {
+        (", Bitwise", "bitwise_boundary", "(room + x) & 1")
+    };
+    let overflow = rng.chance(1, 2);
+    let start = n + i64::from(overflow);
+    let mut spec = small_case(
+        module,
+        format!(
+            r"room == 2147483647 - {n}
+Init == x = {start}
+Next == ({expr}) > 0 /\ UNCHANGED x"
+        ),
+        "",
+        // otherwise TLC -continue reports a deadlock after the overflow instead of exit 255
+        false,
+        feature,
+    );
+    spec.features
+        .insert(if overflow { "overflow" } else { "exact_fit" });
+    spec
+}
+
+fn init_order(rng: &mut Rng) -> TextSpec {
+    let n = rng.range(2, 12);
+    let (feature, init, check, config) = match rng.below(8) {
+        0 => (
+            "late_init",
+            r"x \in 0..N \/ x = 1 \div 0",
+            "x <= N",
+            "INVARIANT Test",
+        ),
+        1 => (
+            "eval_init",
+            r"x \in 0..N \/ x = TLCEval(1 \div 0)",
+            "x <= N",
+            "INVARIANT Test",
+        ),
+        2 => (
+            "pruned_invariant",
+            r"x \in 0..N \/ x = 1 \div 0",
+            r"TLCEval(1 \div (N-x)) >= 0",
+            "INVARIANT Test",
+        ),
+        3 => (
+            "pruned_property",
+            r"x \in 0..N",
+            r"1 \div (N-x) >= 0",
+            "PROPERTY Test",
+        ),
+        4 => (
+            "eval_invariant",
+            r"x \in 0..N",
+            r"TLCEval(1 \div (N-x)) >= 0",
+            "INVARIANT Test",
+        ),
+        5 => (
+            "pruned_before_late",
+            r"x \in 0..N \/ x = 1 \div 0",
+            "x < N",
+            "INVARIANT Test",
+        ),
+        6 => (
+            "eval_view_init",
+            r"x \in 0..N",
+            r"<<x, TLCEval(1 \div (N-1-x))>>",
+            "VIEW Test",
+        ),
+        _ => (
+            "eval_view_next",
+            "x = 0",
+            r"<<x, TLCEval(1 \div (N-1-x))>>",
+            "VIEW Test",
+        ),
+    };
+    small_case(
+        "",
+        format!(
+            r"N == {n}
+Init == {init}
+Keep == x < N
+Next == x' = x + 1
+Test == {check}"
+        ),
+        &format!("CONSTRAINT Keep\n{config}\n"),
+        false,
+        feature,
+    )
+}
+
+fn pruned_action(rng: &mut Rng) -> TextSpec {
+    let n = rng.range(1, 12);
+    let (constraint, keep) = if rng.chance(1, 2) {
+        ("CONSTRAINT", "x < N")
+    } else {
+        ("ACTION_CONSTRAINT", "x' < N")
+    };
+    let (feature, action) = rng.pick(&[
+        ("pruned_assert", r#"Assert(x' < N, "pruned step")"#),
+        ("pruned_module", r"1 \div (N-x') >= 0"),
+        ("pruned_violation", "x' < N"),
+    ]);
+    small_case(
+        "",
+        format!(
+            r"N == {n}
+Init == x = 0
+Next == x' = x + 1
+Keep == {keep}
+A == {action}
+Prop == [][A]_x"
+        ),
+        &format!("{constraint} Keep\nPROPERTY Prop\n"),
+        false,
+        feature,
+    )
+}
+
+/// Compare the fault of a callback with the same fault inside a filter it forces
+fn filter_fault(rng: &mut Rng) -> TextSpec {
+    let n = rng.range(1, 24);
+    let (cause, predicate) = rng.pick(&[
+        ("filter_assert", r#"Assert(i = x, "second element")"#),
+        ("filter_module", r"1 \div (x+1-i) >= 0"),
+    ]);
+    // the JIT declines SortSeq and lazy products, so favor their comparable alternatives
+    if rng.chance(1, 3) {
+        let (feature, call) = if rng.chance(3, 4) {
+            ("direct_select", "SelectSeq(<<x,x+1>>, Accept)")
+        } else {
+            (
+                "direct_sort",
+                "SortSeq(<<x+1,x>>, LAMBDA a,b : Accept(a+b-x))",
+            )
+        };
+        let mut spec = small_case(
+            ", Sequences",
+            format!(
+                r"Init == x = {n}
+Accept(i) == {predicate}
+Next == Len({call}) > 0 /\ UNCHANGED x"
+            ),
+            "",
+            true,
+            feature,
+        );
+        spec.features.insert(cause);
+        return spec;
+    }
+    let (source, pairs) = if rng.chance(1, 4) {
+        ("lazy_product", r"(x..(x+1)) \X {x}")
+    } else {
+        ("built_pairs", "{<<x,x>>, <<x+1,x>>}")
+    };
+    let (feature, force) = match rng.below(7) {
+        // TLC builds both filters over a listed set before it tests membership of 1
+        0 if rng.chance(1, 2) => {
+            return small_case(
+                "",
+                format!(
+                    r"Init == x = {n}
+S == {{1, x + 5}}
+Next == (1 \in {{p \in {{t \in S : t < 100}} : 1 \div (p - x - 5) < 9}}) /\ UNCHANGED x"
+                ),
+                "",
+                true,
+                "other_member_fault",
+            );
+        }
+        0 => ("nested_filter", "Cardinality(Outer) > 0"),
+        1 => ("filter_union", "Cardinality(UNION {Outer}) > 0"),
+        2 => ("filter_cap", r"Cardinality(Outer \cap Pairs) > 0"),
+        3 => ("filter_diff", r"Cardinality(Outer \ {<<x, x>>}) > 0"),
+        4 => ("filter_select", "Len(SelectSeq(<<x,x+1>>, Test)) > 0"),
+        5 => (
+            "filter_sort",
+            "Len(SortSeq(<<x+1,x>>, LAMBDA a,b : Test(a+b-x))) > 0",
+        ),
+        _ => ("filter_short_circuit", r"\E p \in Outer : p[1] = x"),
+    };
+    let mut spec = small_case(
+        ", FiniteSets, Sequences",
+        format!(
+            r"Init == x = {n}
+Pairs == {pairs}
+Accept(i) == {predicate}
+Inner == {{t \in Pairs : Accept(t[1])}}
+Outer == {{p \in Inner : p[2] = x}}
+Test(i) == <<i,x>> \in Outer
+Next == ({force}) /\ UNCHANGED x"
+        ),
+        "",
+        true,
+        feature,
+    );
+    spec.features.extend([*cause, source]);
+    spec
 }
 
 fn continued_deadlock(rng: &mut Rng) -> TextSpec {
@@ -5189,6 +5506,25 @@ mod tests {
     }
 
     #[test]
+    fn adversarial_campaigns_include_each_named_family_once() {
+        let mut families = BTreeSet::new();
+        for template in Template::ADVERSARIAL {
+            assert!(families.insert(template), "duplicate {template:?}");
+            assert_eq!(Template::from_str(template.label(), false), Ok(template));
+        }
+        let expected = Template::value_variants()
+            .iter()
+            .copied()
+            .filter(|t| !matches!(t, Template::Random | Template::Community))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(families, expected);
+        assert_eq!(
+            Template::QueryOverflow.default_checks(),
+            [Check::ContinueTlc]
+        );
+    }
+
+    #[test]
     fn a_seed_names_one_case_per_template() {
         for t in Template::ADVERSARIAL
             .into_iter()
@@ -5454,6 +5790,60 @@ mod tests {
             assert!(m.contains(f), "multiplicity never reaches {f}");
         }
         let cases = [
+            (
+                Template::Bitwise,
+                &["signed_bits", "infix_error", "shift_error", "not_error"][..],
+            ),
+            (
+                Template::BagQueries,
+                &[
+                    "bag_lookup",
+                    "bad_count",
+                    "bad_total",
+                    "bad_member",
+                    "non_function",
+                ][..],
+            ),
+            (
+                Template::QueryOverflow,
+                &["bitwise_boundary", "bag_boundary", "overflow", "exact_fit"][..],
+            ),
+            (
+                Template::InitOrder,
+                &[
+                    "late_init",
+                    "eval_init",
+                    "pruned_invariant",
+                    "pruned_property",
+                    "eval_invariant",
+                    "pruned_before_late",
+                    "eval_view_init",
+                    "eval_view_next",
+                ][..],
+            ),
+            (
+                Template::PrunedAction,
+                &["pruned_assert", "pruned_module", "pruned_violation"][..],
+            ),
+            (
+                Template::FilterFault,
+                &[
+                    "filter_assert",
+                    "filter_module",
+                    "direct_select",
+                    "direct_sort",
+                    "lazy_product",
+                    "built_pairs",
+                    "filter_cap",
+                    "filter_union",
+                    "filter_diff",
+                    "filter_select",
+                    "filter_sort",
+                    "nested_filter",
+                    "other_member_fault",
+                    "filter_short_circuit",
+                ][..],
+            ),
             (Template::ContinuedDeadlock, &["continued_deadlock"][..]),
             (
                 Template::CommunityIo,
@@ -5860,7 +6250,13 @@ mod tests {
 
     #[test]
     fn temporal_skips_only_unsupported_liveness_modes() {
-        for check in [Check::Bfs, Check::Threads, Check::Jit] {
+        for check in [
+            Check::Bfs,
+            Check::Threads,
+            Check::Jit,
+            Check::Compact,
+            Check::Spill,
+        ] {
             assert_eq!(
                 Template::Temporal.skip_reason(check),
                 None,
@@ -5868,7 +6264,7 @@ mod tests {
                 check.label()
             );
         }
-        for check in [Check::Compact, Check::Spill, Check::Continue, Check::Dfid] {
+        for check in [Check::Continue, Check::Dfid] {
             let reason = Template::Temporal
                 .skip_reason(check)
                 .unwrap_or_else(|| panic!("expected skip for {}", check.label()));

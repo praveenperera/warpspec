@@ -69,9 +69,11 @@ Classify every TLC difference before changing code or test expectations:
 - A soundness fix in one engine or storage mode lands in every sibling, with a test on
   each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the rustc
   runner, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
-- Keep packed build results, fault codes and invariant codes consistent with the shared
-  trace walk in `crates/lir/src/traced.rs`. The Cranelift and PTX adapters in
-  `crates/cranelift/src/traced.rs` and `crates/ptx/src/trace.rs` consume that walk, as do
+- Keep the packed build results and fault codes in `crates/gen/src/pipeline/lower/walk.rs`
+  and the `build`, `fault` and invariant functions in `crates/gen/src/pipeline/lower.rs`
+  consistent with the shared trace walks in `crates/lir/src/traced.rs`.
+  `crates/lir/src/verify.rs` installs the walks. The Cranelift and PTX adapters in
+  `crates/cranelift/src/traced.rs` and `crates/ptx/src/trace.rs` consume their events, as do
   the MSL and CUDA trace functors. Do not decode results or walk slots in a backend.
   Add a fixture in `crates/ptx/fixtures/` for trace-kernel parity.
 - `SYMMETRY` with an asymmetric invariant must agree under `--compact` and `--spill` too.
