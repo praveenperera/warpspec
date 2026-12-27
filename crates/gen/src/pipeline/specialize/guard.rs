@@ -64,7 +64,7 @@ impl<'a> Spec<'a> {
         // failed after it, so an error in one shows only then
         ends(search) > 1
             && !action_needs_runtime(search)
-            && (one_path(search) || self.searching && !action_raises(search))
+            && (one_path(search) || self.witness.is_some() && !action_raises(search))
     }
 
     /// Whether `e` reads no part of a successor, so it assigns no variable: false also where

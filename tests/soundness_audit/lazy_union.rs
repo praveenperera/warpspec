@@ -38,13 +38,13 @@ fn verify_storage(
     let name = tla.file_stem().unwrap().to_str().unwrap();
     for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
         for (i, mode) in modes(tla.parent().unwrap(), name).iter().enumerate() {
-            if i > 0 && !forces_compiled(backend) {
+            if i > 0 && backend == "interp" {
                 continue;
             }
             let (code, v) = check(tla, cfg, backend, mode);
             let at = format!("{name} mode {i} {backend}");
             let why = if mode.is_empty() { exact } else { compact };
-            if let Some(stop) = why.filter(|_| forces_compiled(backend)) {
+            if let Some(stop) = why.filter(|_| i > 0 || forces_compiled(backend)) {
                 assert_declined(&at, code, &v, stop);
             } else {
                 assert_answer(&at, code, &v, &want);
@@ -708,10 +708,161 @@ fn enabled_lists_a_newly_assigned_union_in_operand_order() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
         verify(&tla, &cfg, None, want);
-        for mode in &modes(dir.path(), name)[1..] {
-            let (code, v) = check(&tla, &cfg, AUTO_COLD, mode);
-            assert_answer(&format!("{name} auto {mode:?}"), code, &v, &want);
+    }
+}
+
+fn witness_spec(
+    dir: &std::path::Path,
+    name: &str,
+    action: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let defs = format!(
+        r"Init == x = <<0,0>> /\ y = <<0,0>> /\ s = {{}}
+Next == UNCHANGED <<x,y,s>>
+U == {{<<5,5>>}} \cup ((0..0) \X (0..0))
+Inv == ENABLED (/\ {action} /\ IF y' = <<0,0>> THEN TRUE ELSE <<TRUE>>[5])"
+    );
+    write_spec(
+        dir,
+        name,
+        &spec(name, "x, y, s", &defs),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+}
+
+const NESTED_WITNESSES: [(&str, &str); 4] = [
+    ("WitnessRecord", r"s' = [a |-> U] /\ y' \in s'.a"),
+    ("WitnessTuple", r"s' = <<U>> /\ y' \in s'[1]"),
+    ("WitnessMember", r"s' \in {U} /\ y' \in s'"),
+    ("WitnessPrimed", r"s' = [a |-> U] /\ y' \in (s.a)'"),
+];
+
+/// TLC reaches the bad pair first. The interpreter refuses unions retained inside
+/// another value, and no compiled mode may report success by sorting that value
+#[test]
+fn nested_witnesses_do_not_sort_lazy_unions() {
+    const KEPT: &str = "the union {<<0, 0>>, <<5, 5>>} kept inside a value or state, which TLC \
+                        walks as written and with repeats until it converts it in place";
+    let dir = tempfile::tempdir().unwrap();
+    for (name, action) in NESTED_WITNESSES {
+        let (tla, cfg) = witness_spec(dir.path(), name, action);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for mode in modes(dir.path(), name) {
+                if backend == "interp" && !mode.is_empty() {
+                    continue;
+                }
+                let (code, v) = check(&tla, &cfg, backend, &mode);
+                let why = match backend {
+                    "interp" => Decline::Runner(KEPT),
+                    AUTO_COLD if mode.is_empty() => Decline::Generation(KEPT),
+                    _ => UNBUILT,
+                };
+                assert_declined(&format!("{name} {backend} {mode:?}"), code, &v, why);
+            }
         }
+    }
+}
+
+/// ENABLED may give a variable a different shape from its stored value. Sorting the
+/// witness would try the successful pair first and hide the out-of-bounds lookup
+#[test]
+fn enabled_uses_the_forms_assigned_on_its_own_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = [json!({"s":"{}", "x":"<<0, 0>>", "y":"<<0, 0>>"})];
+    let error = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+    for (name, action, why, want) in [
+        (
+            "WitnessCopy",
+            r"s' = U /\ x' = s' /\ y' \in x'",
+            Some(UNBUILT),
+            error,
+        ),
+        (
+            "WitnessFilter",
+            r"s' = U /\ y' \in {t \in s' : TRUE}",
+            Some(Decline::Identity(
+                "an assignment from a set TLC may or may not keep lazily",
+            )),
+            error,
+        ),
+        (
+            "WitnessUnion",
+            r"s' = U /\ y' \in (s' \cup {<<7,7>>})",
+            Some(LAZY_UNION),
+            error,
+        ),
+        (
+            "WitnessConditional",
+            r"s' = (IF x = <<0,0>> THEN U ELSE {}) /\ y' \in s'",
+            Some(UNBUILT),
+            error,
+        ),
+        (
+            "WitnessDifference",
+            r"s' = U \ {<<9,9>>} /\ y' \in s'",
+            Some(UNBUILT),
+            error,
+        ),
+        (
+            "WitnessCase",
+            r"s' = (CASE x = <<0,0>> -> U [] OTHER -> {}) /\ y' \in s'",
+            Some(UNBUILT),
+            error,
+        ),
+        (
+            "WitnessChained",
+            r"s' = U /\ x' = s' \cup {<<9,9>>} /\ y' \in x'",
+            Some(UNBUILT),
+            error,
+        ),
+        (
+            "WitnessObserved",
+            r"s' = {<<5,5>>} \cup ((0..0) \X (0..0)) /\ x' \in s' /\ y' \in s'",
+            Some(Decline::Generation(
+                "enumerating a lazy union after another use of the witness",
+            )),
+            error,
+        ),
+        (
+            "WitnessMembership",
+            r"s' = U /\ <<5,5>> \in s' /\ y' \in s'",
+            Some(Decline::Identity(
+                "membership in a set whose lazy TLC form the syntax does not tell",
+            )),
+            error,
+        ),
+        (
+            "WitnessMembershipPrimed",
+            r"s' = U /\ (<<5,5>> \in s)' /\ y' \in s'",
+            Some(Decline::Identity(
+                "membership in a set whose lazy TLC form the syntax does not tell",
+            )),
+            error,
+        ),
+        ("WitnessDirect", r"s' = U /\ y' \in s'", None, error),
+        (
+            "WitnessShared",
+            r"s' = U /\ U # {} /\ y' \in s'",
+            Some(SHARED),
+            Answer::passed((1, 2, 1)),
+        ),
+        (
+            "WitnessCompared",
+            r"s' = U /\ s' # {} /\ y' \in s'",
+            Some(Decline::Generation(
+                "enumerating a lazy union after another use of the witness",
+            )),
+            Answer::passed((1, 2, 1)),
+        ),
+        (
+            "WitnessBuilt",
+            r"s' = [a |-> {<<5,5>>, <<0,0>>}] /\ y' \in s'.a",
+            None,
+            Answer::passed((1, 2, 1)),
+        ),
+    ] {
+        let (tla, cfg) = witness_spec(dir.path(), name, action);
+        verify(&tla, &cfg, why, want);
     }
 }
 

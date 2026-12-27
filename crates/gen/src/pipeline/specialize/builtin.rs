@@ -571,7 +571,7 @@ impl<'a> Spec<'a> {
         if let (FoldMethod::Bag, [_, bag]) = (method, rest)
             && !over_interval(
                 self.input,
-                &self.facts.forms,
+                self.form_scope(),
                 self.active_frozen(),
                 bag,
                 env,

@@ -20,7 +20,7 @@
 use std::rc::Rc;
 
 use crate::pipeline::analysis::{
-    Application, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
+    Application, Given, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
 };
 use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::alias::{
@@ -37,8 +37,8 @@ use super::env::{Bound, Callable, Env, FrameAlloc, Scoped, let_frame, lookup, pu
 use super::sets::Stream;
 use super::value::static_domains;
 use super::{
-    Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, judge_prefix, prefix, sorts, static_bool,
-    too_large, unsupported,
+    Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, Witness, WitnessUnion, WitnessValue, judge_prefix,
+    prefix, sorts, static_bool, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
@@ -250,15 +250,13 @@ impl<'a> Spec<'a> {
             primed: vec![None; self.vars() + self.input.program.fresh.len()],
         };
         let after = std::mem::replace(&mut self.after_assigned, AfterAssigned::Walk);
-        let searching = std::mem::replace(&mut self.searching, true);
+        let outer = self.witness.replace(Witness::default());
         let changing = std::mem::replace(&mut self.changing, false);
         let primed_reads = std::mem::take(&mut self.primed_reads);
-        let assigned_unions = std::mem::take(&mut self.assigned_unions);
         let search = self.region(|s| s.act(act, env, k, st));
-        self.assigned_unions = assigned_unions;
+        self.witness = outer;
         self.primed_reads = primed_reads;
         self.after_assigned = after;
-        self.searching = searching;
         self.changing = changing;
         search
     }
@@ -449,27 +447,24 @@ impl<'a> Spec<'a> {
             ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
                     let x = self.value(rhs, env, &st)?;
-                    if !self.searching || self.form(rhs, env) != SetClass::Lazy(LazyForm::Union) {
-                        return self.assign(v, x, k, st);
-                    }
-                    // the canonical value is enough for storage, but a later assignment
-                    // on this path still sees the union's original enumeration
-                    let source = Scoped {
-                        expr: rhs,
-                        env: env.clone(),
-                    };
-                    self.assigned_unions
-                        .insert(v, super::WitnessUnion::Fresh(source, st.clone()));
-                    let result = self.assign(v, x, k, st);
-                    self.assigned_unions.remove(&v);
-                    result
+                    self.with_assignment(
+                        v,
+                        st,
+                        |sp, st| sp.witness_value(Given::Value, rhs, env, st),
+                        |s, st| s.assign(v, x, k, st),
+                    )
                 }
                 Some(_) | None => self.guard_value(e, env, k, st),
             },
             ExprKind::In(lhs, set) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
                     let s = self.stream(set, env, &st)?;
-                    self.assign_in(v, s, k, st)
+                    self.with_assignment(
+                        v,
+                        st,
+                        |sp, st| sp.witness_value(Given::Part, set, env, st),
+                        |sp, st| sp.assign_in(v, s, k, st),
+                    )
                 }
                 Some(_) | None => self.guard_value(e, env, k, st),
             },
@@ -478,7 +473,12 @@ impl<'a> Spec<'a> {
                 match self.target(&args[0], env, &st)? {
                     Some(v) if st.primed[v.index()].is_none() => {
                         let s = self.subsets(&args[1], env, &st, id)?;
-                        self.assign_in(v, s, k, st)
+                        self.with_assignment(
+                            v,
+                            st,
+                            |sp, st| sp.witness_value(Given::Part, &args[1], env, st),
+                            |sp, st| sp.assign_in(v, s, k, st),
+                        )
                     }
                     Some(_) | None => self.guard_value(e, env, k, st),
                 }
@@ -633,6 +633,52 @@ impl<'a> Spec<'a> {
     ) -> A {
         let at = st.clone();
         self.called(c, args, env, &at, |s, body, env| s.act(body, env, k, st))
+    }
+
+    fn witness_value(
+        &self,
+        given: Given,
+        rhs: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> WitnessValue<'a> {
+        let form = self
+            .form_scope()
+            .assignment(self.input, self.active_frozen(), given, rhs, env);
+        let union = (matches!(given, Given::Value)
+            && self.form(rhs, env) == SetClass::Lazy(LazyForm::Union))
+        .then(|| {
+            WitnessUnion::Fresh(
+                Scoped {
+                    expr: rhs,
+                    env: env.clone(),
+                },
+                st.clone(),
+            )
+        });
+        WitnessValue { form, union }
+    }
+
+    /// The continuation alone sees this binding. A sibling alternative starts unassigned
+    fn with_assignment(
+        &mut self,
+        v: VarId,
+        st: St,
+        source: impl FnOnce(&Self, &St) -> WitnessValue<'a>,
+        f: impl FnOnce(&mut Self, St) -> A,
+    ) -> A {
+        if self.witness.is_none() {
+            return f(self, st);
+        }
+        let value = source(self, &st);
+        if let Some(w) = &mut self.witness {
+            w.slots.insert(v, value);
+        }
+        let result = f(self, st);
+        if let Some(w) = &mut self.witness {
+            w.slots.remove(&v);
+        }
+        result
     }
 
     fn assign(&mut self, v: VarId, x: CoreVal, k: Rc<Cont<'a>>, mut st: St) -> A {
@@ -897,7 +943,7 @@ impl<'a> Spec<'a> {
     /// witness, `Order::Next` otherwise): each variable, and each other expression, which TLC
     /// compares with its primed value
     fn unchanged_parts(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<Rc<[Same<'a>]>> {
-        let order = if self.searching {
+        let order = if self.witness.is_some() {
             Order::Enabled
         } else {
             Order::Next
@@ -930,7 +976,7 @@ impl<'a> Spec<'a> {
     /// An ENABLED witness comparison reads its successor with TLC's Primed control.
     /// Missing assignments there raise TLC_STATE_NOT_COMPLETELY_SPECIFIED_LIVE
     fn action_comparison(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        let changing = std::mem::replace(&mut self.changing, self.searching);
+        let changing = std::mem::replace(&mut self.changing, self.witness.is_some());
         let same = self.unchanged_value(x, env, st);
         self.changing = changing;
         same
@@ -967,10 +1013,29 @@ impl<'a> Spec<'a> {
                 }
             };
             match st.primed[slot.index()].clone() {
+                None if self.witness.is_some() => {
+                    return self.with_assignment(
+                        slot,
+                        st,
+                        |s, st| match part {
+                            Same::Var(v) => WitnessValue {
+                                form: s.facts.forms.current(*v),
+                                union: None,
+                            },
+                            Same::Apart(_, sub, env) => s.witness_value(Given::Value, sub, env, st),
+                            Same::Whole(..) => unreachable!(),
+                        },
+                        |s, mut st| {
+                            st.primed[slot.index()] = Some(now);
+                            s.unchanged(parts.clone(), i + 1, e, k, st)
+                        },
+                    );
+                }
                 None => st.primed[slot.index()] = Some(now),
                 // a variable assigned earlier on the path compares its value with the
                 // current one
                 Some(x) => {
+                    self.observe_witness(slot);
                     let same = self.eq(x, now, Some(e.id()))?;
                     let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
                     return self.guarded(same, k, st);

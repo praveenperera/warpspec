@@ -34,12 +34,14 @@ use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
 use warpspec_value::canon::CanonValue;
 
+pub(super) use self::callgraph::private_union;
 use self::callgraph::{CallGraph, kept};
 pub(crate) use self::effects::EffectFacts;
 pub(crate) use self::forms::{
-    ExceptUpdate, FrozenVars, FuncKind, LazyForm, Origin, SetClass, SetForm, ShapeFrames,
-    UnionOrder, VarForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
-    lists_tuples, member_func_kind, over_interval, set_form, unwrap_set,
+    ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, LazyForm, Origin, SetClass, SetForm,
+    ShapeFrames, UnionOrder, ValueForm, VarForms, WitnessForms, computed, enumerates_distinct,
+    func_kind, func_kind_at, inspect_set, lists_tuples, member_func_kind, over_interval, set_form,
+    unwrap_set,
 };
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;

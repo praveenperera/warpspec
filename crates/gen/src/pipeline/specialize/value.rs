@@ -241,7 +241,7 @@ impl<'a> Spec<'a> {
             ExprKind::Primed(v) => self.read_primed(*v, st, e)?,
             ExprKind::Prime(x) => {
                 let next = st.successor()?;
-                return self.value_by(x, env, &next, d);
+                return self.in_successor(|s| s.value_by(x, env, &next, d));
             }
             ExprKind::And(xs) => self.junction(true, xs, env, st)?,
             ExprKind::Or(xs) => self.junction(false, xs, env, st)?,
@@ -536,12 +536,31 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
-    fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
-        // a previous use may have built the union in place
-        if let Some(source) = self.assigned_unions.get_mut(&v) {
+    fn in_successor<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let Some(w) = &mut self.witness else {
+            return f(self);
+        };
+        let previous = std::mem::replace(&mut w.primed, true);
+        let result = f(self);
+        if let Some(w) = &mut self.witness {
+            w.primed = previous;
+        }
+        result
+    }
+
+    /// A prior use may have built the union in place
+    pub(super) fn observe_witness(&mut self, v: VarId) {
+        if let Some(w) = &mut self.witness
+            && let Some(value) = w.slots.get_mut(&v)
+            && let Some(source) = &mut value.union
+        {
             *source = super::WitnessUnion::Observed;
         }
+    }
+
+    /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
+    fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+        self.observe_witness(v);
         if let Some(reads) = self.primed_reads.last_mut() {
             reads.record_slot(v.index());
             if matches!(st.primed.get(v.index()), Some(None) | None) {
@@ -695,7 +714,7 @@ impl<'a> Spec<'a> {
         let mut parts = Vec::new();
         self.tuple_parts(x, env, &mut parts)?;
         let now = self.part_values(&parts, st)?;
-        let then = self.part_values(&parts, &next)?;
+        let then = self.in_successor(|s| s.part_values(&parts, &next))?;
         let mut same = self.bool(true);
         for ((now, then), (part, _)) in now.into_iter().zip(then).zip(&parts) {
             let id = Some(part.id());
