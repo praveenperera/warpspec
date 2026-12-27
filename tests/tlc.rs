@@ -7063,22 +7063,11 @@ fn tier0_closes_a_failure_with_tlcs_totals_where_it_stopped() {
         };
         let got_init = [2190, 2191].into_iter().find_map(|c| {
             msg(c).map(|t| {
-                let t = t
-                    .strip_prefix("Finished computing initial states: ")
-                    .unwrap();
-                let counts = t.split(" at ").next().unwrap_or(t).trim_end_matches('.');
-                // the count and frame matter, not the plural of "state"
-                (
-                    c,
-                    counts.replace("1 states generated,", "1 state generated,"),
-                )
+                let t = t.trim_start_matches("Finished computing initial states: ");
+                (c, t.split(" at ").next().unwrap_or(t).trim_end_matches('.'))
             })
         });
-        assert_eq!(
-            got_init.as_ref().map(|(c, t)| (*c, t.as_str())),
-            init,
-            "{module}: {text}"
-        );
+        assert_eq!(got_init, init, "{module}: {text}");
         assert_eq!(msg(2199).zip(msg(2194)), closing, "{module}: {text}");
     }
 }
@@ -7506,8 +7495,7 @@ fn an_initial_state_s_possible_failure_comes_before_its_checks() {
         assert!(
             tool_text.contains("@!@!@STARTMSG 2200:0 @!@!@\nProgress(1) at ")
                 && tool_text.contains("1 states generated (")
-                && tool_text.contains("0 distinct states found (")
-                && tool_text.contains("0 states left on queue.")
+                && tool_text.contains(" s/min), 0 distinct states found (0 ds/min), 0 states left on queue.")
                 && tool_text.contains("@!@!@STARTMSG 2199:0 @!@!@\n1 states generated, 0 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2199 @!@!@")
                 && tool_text.contains("@!@!@STARTMSG 2194:0 @!@!@\nThe depth of the complete state graph search is 1.\n@!@!@ENDMSG 2194 @!@!@"),
             "{backend} tool: {tool_text}"
@@ -8909,6 +8897,45 @@ Inv == x = 410
         assert!(
             text.contains("RandomElement") && !text.contains("\n731\n"),
             "{text}"
+        );
+    }
+}
+
+#[test]
+fn tool_nests_an_invalid_initial_predicate_after_assignment() {
+    for (body, cause) in [
+        (
+            "1 /\\ Init",
+            "The init state relation is not a boolean expression.\n1",
+        ),
+        (
+            "Init /\\ 1",
+            "@!@!@STARTMSG 2247:0 @!@!@\nIn computing initial states, TLC expected a boolean expression,\nbut instead found 1.\n1\n@!@!@ENDMSG 2247 @!@!@",
+        ),
+    ] {
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nC == 1\nSpec == {body} /\\ [][Next]_x\n====\n"
+        );
+        startup_case(
+            &module,
+            "SPECIFICATION Spec\n",
+            &["-tool", "M"],
+            75,
+            |text| {
+                let text = text.replace("\r\n", "\n");
+                assert!(
+                    text.contains(&format!(
+                        "@!@!@STARTMSG 1000:1 @!@!@\n{cause}\n@!@!@ENDMSG 1000 @!@!@"
+                    )),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("@!@!@STARTMSG 2200:0 @!@!@\nProgress(1) at "),
+                    "{text}"
+                );
+                assert!(text.contains(": 0 states generated (0 s/min), 0 distinct states found (0 ds/min), 0 states left on queue.\n@!@!@ENDMSG 2200 @!@!@"), "{text}");
+                assert!(text.contains("@!@!@STARTMSG 2194:0 @!@!@\nThe depth of the complete state graph search is 0.\n@!@!@ENDMSG 2194 @!@!@"), "{text}");
+            },
         );
     }
 }
