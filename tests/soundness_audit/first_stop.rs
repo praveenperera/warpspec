@@ -13,7 +13,7 @@
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
+use crate::evaluation_order::{Answer, assert_answer, forces_compiled};
 use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -179,7 +179,8 @@ Post == PrintT(_Counts)
 ";
 
 /// TLC (2026.12.05): P raises an Assert on the initial state x = 0 BEFORE the search ever
-/// reaches x = 1 (which violates I and fails rebuilding the step): exit 75
+/// reaches x = 1 (which violates I and fails rebuilding the step): exit 75, 1 / 0 / 0 at
+/// depth 1
 const WITNESS_INIT_BEFORE_REBUILD: &str = "---- MODULE WitnessInitBeforeRebuild ----
 EXTENDS Naturals, TLC, _Possible
 VARIABLE x
@@ -206,8 +207,25 @@ Post == PrintT(_Counts)
 ====
 ";
 
-/// The Java method that counts a `_POSSIBLE` predicate's witnesses
-const WITNESS_COUNTER: Decline = Decline::JavaMethod("TLCExt!TLCGetOrDefault");
+/// Asserts the run `at` stopped before any search, because no compiled search counts a
+/// `_POSSIBLE` predicate's witnesses, with no part of an answer
+fn assert_counter_declined(at: &str, code: Option<i32>, v: &Value) {
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+    assert_eq!(v["prints"], json!([]), "{at}: {v}");
+    for answer in [
+        "stats",
+        "stopped_bfs",
+        "compiled_bfs",
+        "violation",
+        "trace",
+        "postcondition",
+    ] {
+        assert!(v[answer].is_null(), "{answer} at {at}: {v}");
+    }
+}
 
 /// The exit code and report of checking `tla` with `cfg` on `backend`, one thread
 fn check(
@@ -271,7 +289,7 @@ fn a_witness_search_reports_the_failure_tlc_meets_first() {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE Seen Never\n";
         let (code, v) = check(dir.path(), "InvBeforeDeadlock", INV_BEFORE_DEADLOCK, cfg, b);
         if forces_compiled(b) {
-            assert_declined(b, code, &v, WITNESS_COUNTER);
+            assert_counter_declined(b, code, &v);
         } else {
             let trace = [json!({"x": "0"}), json!({"x": "2"})];
             let want =
@@ -287,7 +305,7 @@ fn a_witness_search_reports_the_failure_tlc_meets_first() {
         let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\n_POSSIBLE Seen Late\n";
         let (code, v) = check(dir.path(), "InvOrder", INV_ORDER, cfg, b);
         if forces_compiled(b) {
-            assert_declined(b, code, &v, WITNESS_COUNTER);
+            assert_counter_declined(b, code, &v);
             continue;
         }
         let trace = [json!({"x": "0"}), json!({"x": "1"})];
@@ -310,7 +328,7 @@ fn a_witness_search_stops_where_tlc_does_with_its_totals() {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT I\nPROPERTY A\n_POSSIBLE Seen Late\n";
         let (code, v) = check(dir.path(), "ActionFirst", ACTION_FIRST, cfg, b);
         if forces_compiled(b) {
-            assert_declined(b, code, &v, WITNESS_COUNTER);
+            assert_counter_declined(b, code, &v);
         } else {
             assert_eq!(code, Some(13), "{b}: {v}");
             assert_eq!(
@@ -336,7 +354,7 @@ fn a_witness_search_stops_where_tlc_does_with_its_totals() {
             b,
         );
         if forces_compiled(b) {
-            assert_declined(b, code, &v, WITNESS_COUNTER);
+            assert_counter_declined(b, code, &v);
         } else {
             assert_eq!(code, Some(12), "{b}: {v}");
             assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
@@ -347,7 +365,7 @@ fn a_witness_search_stops_where_tlc_does_with_its_totals() {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Small\n_POSSIBLE Seen Never\n";
         let (code, v) = check(dir.path(), "LaterAction", LATER_ACTION, cfg, b);
         if forces_compiled(b) {
-            assert_declined(b, code, &v, WITNESS_COUNTER);
+            assert_counter_declined(b, code, &v);
         } else {
             assert_eq!(code, Some(12), "{b}: {v}");
             assert_eq!(v["violation"]["property"], "Small", "{b}: {v}");
@@ -385,7 +403,7 @@ fn a_witness_search_stops_where_tlc_does_with_its_totals() {
                 b,
                 mode,
             );
-            assert_declined(&format!("{b} {mode:?}"), code, &v, WITNESS_COUNTER);
+            assert_counter_declined(&format!("{b} {mode:?}"), code, &v);
         }
     }
 }
@@ -408,7 +426,7 @@ fn a_stop_only_tlc_can_place_is_refused() {
                 "{b}: {v}"
             );
         } else {
-            assert_declined(b, code, &v, WITNESS_COUNTER);
+            assert_counter_declined(b, code, &v);
         }
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n";
@@ -423,12 +441,12 @@ fn a_stop_only_tlc_can_place_is_refused() {
                 "{b} UnknownInitStop: {v}"
             );
         } else {
-            assert_declined(&format!("{b} UnknownInitStop"), code, &v, WITNESS_COUNTER);
+            assert_counter_declined(&format!("{b} UnknownInitStop"), code, &v);
         }
 
         let (code, v) = check(dir.path(), "OrderInitStop", ORDER_INIT_STOP, cfg, b);
         if forces_compiled(b) {
-            assert_declined(&format!("{b} OrderInitStop"), code, &v, WITNESS_COUNTER);
+            assert_counter_declined(&format!("{b} OrderInitStop"), code, &v);
             continue;
         }
         let want = Answer::violated_initially("Inv", &one).printing(&["[P |-> 0]"]);
@@ -450,7 +468,7 @@ fn an_error_in_next_counts_where_tlc_meets_it() {
         let cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\n";
         let (code, v) = check(d, "WitnessHeadFault", HEAD_FAULT, cfg, b);
         if forces_compiled(b) {
-            assert_declined(b, code, &v, WITNESS_COUNTER);
+            assert_counter_declined(b, code, &v);
         } else {
             let trace = [json!({"x": "0"})];
             let want = Answer::error(255, "next_evaluation", (2, 2, 1), &trace);
@@ -461,7 +479,7 @@ fn an_error_in_next_counts_where_tlc_meets_it() {
         let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n_POSSIBLE Seen\nPOSTCONDITION Post\n";
         let (code, v) = check(d, "WitnessCursorGap", CURSOR_GAP, cfg, b);
         if forces_compiled(b) {
-            assert_declined(b, code, &v, WITNESS_COUNTER);
+            assert_counter_declined(b, code, &v);
             continue;
         }
         let trace = [json!({"x": "2", "n": "3"}), json!({"x": "0", "n": "3"})];
@@ -495,7 +513,7 @@ fn same_action_fault_stops_before_printing_the_last_step() {
         for b in BACKENDS {
             let (code, v) = check(d, name, tla, cfg, b);
             if forces_compiled(b) {
-                assert_declined(&format!("{b} {name}"), code, &v, WITNESS_COUNTER);
+                assert_counter_declined(&format!("{b} {name}"), code, &v);
             } else {
                 assert_eq!(code, Some(12), "{b} {name}: {v}");
                 assert_eq!(v["violation"]["property"], "I", "{b} {name}: {v}");
@@ -553,12 +571,7 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
                 "{b} WitnessBeforeRebuild: {v}"
             );
         } else {
-            assert_declined(
-                &format!("{b} WitnessBeforeRebuild"),
-                code,
-                &v,
-                WITNESS_COUNTER,
-            );
+            assert_counter_declined(&format!("{b} WitnessBeforeRebuild"), code, &v);
         }
 
         let dump = d.join(format!("WitnessBeforeRebuild.{b}.trace.json"));
@@ -607,7 +620,12 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
         } else {
             assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild: {v}");
             assert_eq!(
-                v["error"]["kind"], "possible_evaluation",
+                v["error"]["kind"], "init_evaluation",
+                "{b} WitnessInitBeforeRebuild: {v}"
+            );
+            assert_eq!(
+                stopped(&v),
+                json!([1, 0, 0, 1]),
                 "{b} WitnessInitBeforeRebuild: {v}"
             );
             assert_eq!(
@@ -1410,7 +1428,9 @@ fn step_integer_overflow_keeps_the_module_exit_counts_and_trace() {
     }
 }
 
-/// TLC stops during Init with two states on the queue after reporting both failures
+/// TLC (2026.11.28) stops during Init with two states on the queue after an invariant raises,
+/// and prints 2 / 2 / 2 at depth 1. It prints no totals where a property fails on an initial
+/// state. Init never finished either way, so no report counts the initial states
 #[test]
 fn interrupted_init_counts_only_the_states_reached() {
     let dir = tempfile::tempdir().unwrap();
@@ -1447,18 +1467,20 @@ Prop == x = 0
             let out = run(&args);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
-            let totals = crate::harness::closing(&v);
-            assert_eq!(totals["init_generated"], 2, "{backend}: {v}");
-            assert_eq!(totals["distinct"], 2, "{backend}: {v}");
-            assert_eq!(totals["init"], 2, "{backend}: {v}");
-            assert_eq!(totals["generated"], 2, "{backend}: {v}");
-            assert_eq!(totals["queue"], 2, "{backend}: {v}");
-            assert_eq!(totals["depth"], 1, "{backend}: {v}");
+            assert!(v["stats"].is_null(), "{backend}: {v}");
             if exit == 75 {
+                assert_eq!(
+                    crate::harness::closing(&v),
+                    &json!({"generated": 2, "distinct": 2, "queue": 2, "depth": 1, "init": null}),
+                    "{backend}: {v}"
+                );
                 assert_eq!(v["violations"].as_array().unwrap().len(), 2, "{v}");
                 assert_eq!(v["violations"][0]["trace"][0]["vars"]["x"], 0);
                 assert_eq!(v["violations"][1]["trace"][0]["vars"]["x"], 1);
             } else {
+                for totals in ["stopped_bfs", "compiled_bfs"] {
+                    assert!(v[totals].is_null(), "{backend} {totals}: {v}");
+                }
                 assert_eq!(v["violation"]["property"], "Prop");
                 assert_eq!(v["trace"][0]["vars"]["x"], 1, "{v}");
             }
