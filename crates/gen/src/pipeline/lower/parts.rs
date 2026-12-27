@@ -1,20 +1,23 @@
 //! State reads and updates that need no register: a comparison with a constant tests the
-//! packed bits, an entry at a constant key reads that entry alone, and a successor that
+//! packed bits, an entry at a known key reads that entry alone, and a successor that
 //! changes one entry of a variable copies the rest as it is packed
 //!
 //! A temporary that is only used in these ways is never decoded whole
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use warpspec_lir::build::state::{Leaf, read, write};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
 use warpspec_sema::hir::VarId;
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, Node};
 
-use super::rep::{Rep, Seen, Universes, visit_program};
+use super::live::{self, Edit};
+use super::rep::{Keys, Kind, Rep, Seen, Universes, visit_program};
 use super::state::{Entry, Field};
 use super::walk::u64v;
-use crate::pipeline::core_ir::{CoreBinOp, CoreExpr, CoreProgram, CoreVal, TempId};
+use crate::pipeline::core_ir::{
+    Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, End, Sort, Stmt, TempId,
+};
 
 /// What a temporary is of a state variable
 #[derive(Debug)]
@@ -25,13 +28,13 @@ pub enum Part {
     Update {
         var: VarId,
         base: TempId,
-        key: CanonValue,
+        key: CoreVal,
         value: CoreVal,
     },
 }
 
 impl Part {
-    fn var(&self) -> VarId {
+    pub fn var(&self) -> VarId {
         match self {
             Part::Read { var, .. } | Part::Update { var, .. } => *var,
         }
@@ -44,6 +47,140 @@ pub struct Parts {
     defs: HashMap<TempId, Part>,
     /// Those some use needs in a register
     whole: HashSet<TempId>,
+    pub(super) edits: HashMap<TempId, Edit>,
+    /// Rows whose uses all select or replace the very same column
+    columns: HashMap<TempId, CanonValue>,
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    root: TempId,
+    base: TempId,
+    index: TempId,
+}
+
+/// A family starts at a packed row read and follows writes back to the same address.
+/// Count every use against the ones that can work on the single cell instead. Any other
+/// use, including another column or a write to another address, keeps the whole family
+fn columns(p: &CoreProgram, vars: Vars<'_>, parts: &Parts) -> HashMap<TempId, CanonValue> {
+    let mut rows = HashMap::<TempId, Row>::new();
+    let mut writes = HashMap::<TempId, Row>::new();
+    let mut forwarded = HashMap::<TempId, Row>::new();
+    let mut keys = HashMap::new();
+    let mut needed = HashMap::<_, i64>::new();
+    visit_program(p, &mut |seen| match seen {
+        Seen::Val(CoreVal::Dynamic(t, _), _) => {
+            if let Some(row) = rows.get(t).or_else(|| writes.get(t)) {
+                *needed.entry(row.root).or_default() += 1;
+            }
+        }
+        Seen::Let(
+            dst,
+            sort,
+            CoreExpr::Binary(
+                CoreBinOp::Apply,
+                CoreVal::Dynamic(base, _),
+                k @ CoreVal::Dynamic(index, _),
+            ),
+        ) => {
+            let Some(part) = parts.def(*base) else { return };
+            let Some((_, range @ Rep::Fun(..))) = vars.fixed(part.var(), k) else {
+                return;
+            };
+            if !Rep::of(sort, vars.u).is_ok_and(|r| r == *range) {
+                return;
+            }
+            if matches!(part, Part::Read { .. }) {
+                rows.insert(
+                    dst,
+                    Row {
+                        root: dst,
+                        base: *base,
+                        index: *index,
+                    },
+                );
+            } else if let Some(row) = forwarded.get(base)
+                && row.index == *index
+            {
+                rows.insert(
+                    dst,
+                    Row {
+                        base: *base,
+                        ..*row
+                    },
+                );
+            }
+        }
+        Seen::Let(
+            dst,
+            sort,
+            e @ (CoreExpr::Binary(
+                CoreBinOp::Apply,
+                CoreVal::Dynamic(r, row_sort),
+                CoreVal::Static(col),
+            )
+            | CoreExpr::Except {
+                base: CoreVal::Dynamic(r, row_sort),
+                key: CoreVal::Static(col),
+                ..
+            }),
+        ) => {
+            let Some(row) = rows.get(r) else { return };
+            if keys.entry(row.root).or_insert_with(|| col.clone()) != col {
+                return;
+            }
+            let Sort::Function { range, .. } = row_sort else {
+                return;
+            };
+            if matches!(e, CoreExpr::Except { .. }) {
+                if sort != row_sort {
+                    return;
+                }
+                writes.insert(dst, *row);
+            } else if sort != range.as_ref() {
+                return;
+            }
+            *needed.entry(row.root).or_default() -= 1;
+        }
+        Seen::Let(
+            dst,
+            _,
+            CoreExpr::Except {
+                base: CoreVal::Dynamic(base, _),
+                key: CoreVal::Dynamic(index, _),
+                value: CoreVal::Dynamic(v, _),
+            },
+        ) => {
+            if let Some(row) = writes.get(v)
+                && row.base == *base
+                && row.index == *index
+                && parts.stays_packed(dst)
+            {
+                forwarded.insert(dst, *row);
+                *needed.entry(row.root).or_default() -= 1;
+            }
+        }
+        _ => {}
+    });
+    keys.retain(|root, col| {
+        let row = rows[root];
+        let Some(Part::Read { var, .. }) = parts.def(row.base) else {
+            return false;
+        };
+        let (Field::Fun { range, .. }, Rep::Fun(_, rep)) =
+            (&vars.fields[var.index()], &vars.reps[var.index()])
+        else {
+            return false;
+        };
+        needed.get(root) == Some(&0)
+            && range
+                .iter()
+                .all(|f| matches!(f, Field::Fun { .. }) && f.entry(rep, col).is_some())
+    });
+    rows.into_iter()
+        .chain(writes)
+        .filter_map(|(id, row)| Some((id, keys.get(&row.root)?.clone())))
+        .collect()
 }
 
 /// The bits of one state word a value of a variable is packed in
@@ -77,6 +214,37 @@ pub struct Vars<'m> {
 }
 
 impl<'m> Vars<'m> {
+    /// A small fixed domain whose scalar keys can be selected without a function register
+    pub fn fixed(&self, var: VarId, key: &CoreVal) -> Option<(&'m [CanonValue], &'m Rep)> {
+        let CoreVal::Dynamic(_, sort) = key else {
+            return None;
+        };
+        let field = self.fields.get(var.index())?;
+        let Field::Fun { keys, .. } = field else {
+            return None;
+        };
+        let Rep::Fun(Keys::Scalar(kind), range) = self.reps.get(var.index())? else {
+            return None;
+        };
+        // dispatch pays for itself on widened rows and bit masks, not on scalar arrays.
+        // bound the work duplicated at each use instead of in a shared reader
+        (Kind::of(sort) == Some(*kind)
+            && !keys.is_empty()
+            && keys.len() < self.u.keys(Keys::Scalar(*kind)).len()
+            && matches!(**range, Rep::Fun(..) | Rep::Set(_))
+            && keys.len() <= 8
+            && field.leaves() <= 24)
+            .then_some((keys, range))
+    }
+
+    /// Register form of one entry the walk can access without decoding the variable
+    fn range(&self, var: VarId, key: &CoreVal) -> Option<&'m Rep> {
+        match key {
+            CoreVal::Static(k) => Some(self.entry(var, k)?.rep),
+            CoreVal::Dynamic(..) => Some(self.fixed(var, key)?.1),
+        }
+    }
+
     /// The packed entry of `var` at the constant `key` with its register form
     pub fn entry(&self, var: VarId, key: &CanonValue) -> Option<Entry<'m>> {
         self.fields
@@ -103,27 +271,118 @@ impl<'m> Vars<'m> {
 }
 
 impl Parts {
+    /// Collapse the short-circuit chain of an UNCHANGED tuple to one mask per word.
+    /// No check, effect or other statement may intervene in the chain
+    pub fn unchanged<'a>(
+        &self,
+        vars: Vars<'_>,
+        block: &'a Block,
+    ) -> Option<(Option<&'a CoreVal>, Compared)> {
+        let mut first = None;
+        let mut last = None;
+        let mut words = BTreeMap::new();
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let {
+                    dst,
+                    def: Def::Expr(CoreExpr::Binary(CoreBinOp::Eq, x, y)),
+                    ..
+                } if last.is_none() => {
+                    let Compared::Edge(bits) = self.compared(vars, x, y)? else {
+                        return None;
+                    };
+                    words.extend(bits);
+                    last = Some(*dst);
+                }
+                Stmt::If {
+                    cond,
+                    join,
+                    then,
+                    els,
+                    ..
+                } if is_false(els) => {
+                    let [
+                        Stmt::Let {
+                            dst,
+                            def: Def::Expr(CoreExpr::Binary(CoreBinOp::Eq, x, y)),
+                            ..
+                        },
+                    ] = then.stmts.as_slice()
+                    else {
+                        return None;
+                    };
+                    if !yields(then, *dst) {
+                        return None;
+                    }
+                    let Compared::Edge(bits) = self.compared(vars, x, y)? else {
+                        return None;
+                    };
+                    for (w, mask) in bits {
+                        *words.entry(w).or_insert(0u64) |= mask;
+                    }
+                    if let Some(previous) = last {
+                        if !matches!(cond, CoreVal::Dynamic(t, Sort::Bool) if *t == previous) {
+                            return None;
+                        }
+                    } else {
+                        first = Some(cond);
+                    }
+                    last = Some(*join);
+                }
+                Stmt::Let {
+                    dst,
+                    def:
+                        Def::Expr(CoreExpr::Select {
+                            cond: CoreVal::Dynamic(t, Sort::Bool),
+                            then_val: CoreVal::Static(yes),
+                            else_val: CoreVal::Static(no),
+                        }),
+                    ..
+                } if last == Some(*t)
+                    && matches!(yes.node(), Node::Bool(true))
+                    && matches!(no.node(), Node::Bool(false)) =>
+                {
+                    last = Some(*dst);
+                }
+                _ => return None,
+            }
+        }
+        yields(block, last?).then_some((first, Compared::Edge(words.into_iter().collect())))
+    }
+
     /// The variable reads and updates of `p`, and which of them a register has to hold
     pub fn of(p: &CoreProgram, vars: Vars<'_>) -> Self {
         let mut defs: HashMap<TempId, Part> = HashMap::new();
         let mut updates: Vec<TempId> = Vec::new();
         visit_program(p, &mut |seen| {
-            let Seen::Let(dst, _, e) = seen else { return };
+            let Seen::Let(dst, sort, e) = seen else {
+                return;
+            };
             match e {
                 CoreExpr::ReadVar(var) | CoreExpr::ReadPrime(var) => {
                     let next = matches!(e, CoreExpr::ReadPrime(_));
                     defs.insert(dst, Part::Read { var: *var, next });
                 }
                 CoreExpr::Except {
-                    base: CoreVal::Dynamic(base, _),
-                    key: CoreVal::Static(key),
+                    base: CoreVal::Dynamic(base, base_sort),
+                    key,
                     value,
                 } => {
+                    if matches!(key, CoreVal::Dynamic(..)) && sort != base_sort {
+                        return;
+                    }
                     let var = match defs.get(base) {
                         Some(Part::Read { next: true, .. }) | None => return,
+                        Some(Part::Update { key: previous, .. })
+                            if key != previous
+                                && (matches!(key, CoreVal::Dynamic(..))
+                                    || matches!(previous, CoreVal::Dynamic(..))) =>
+                        {
+                            return;
+                        }
                         Some(part) => part.var(),
                     };
-                    if vars.entry(var, key).is_some() {
+                    if vars.range(var, key).is_some() {
                         let part = Part::Update {
                             var,
                             base: *base,
@@ -154,12 +413,26 @@ impl Parts {
                         if defs.get(t).is_some_and(|d| d.var().index() == i && !d.is_next()));
                     [same.then_some(v), None]
                 }
-                Seen::Let(_, sort, CoreExpr::Binary(CoreBinOp::Apply, f, CoreVal::Static(k))) => {
-                    let fits = |t: &TempId| match defs.get(t) {
-                        Some(Part::Read { var, .. }) => vars.entry(*var, k).is_some_and(|entry| {
-                            Rep::of(sort, vars.u).is_ok_and(|want| want == *entry.rep)
-                        }),
-                        Some(Part::Update { .. }) | None => false,
+                Seen::Let(_, _, CoreExpr::Unary(CoreUnOp::Domain, f)) => {
+                    let direct = matches!(f, CoreVal::Dynamic(t, _)
+                        if matches!(defs.get(t), Some(Part::Read { var, .. })
+                            if matches!(vars.fields[var.index()], Field::Seq { .. })
+                              && matches!(vars.reps[var.index()], Rep::Seq(..))));
+                    [direct.then_some(f), None]
+                }
+                Seen::Let(_, sort, CoreExpr::Binary(CoreBinOp::Apply, f, k)) => {
+                    let fits = |t: &TempId| {
+                        let var = match defs.get(t) {
+                            Some(Part::Read { var, .. }) => *var,
+                            Some(Part::Update { var, key, .. })
+                                if key == k && matches!(k, CoreVal::Dynamic(..)) =>
+                            {
+                                *var
+                            }
+                            Some(Part::Update { .. }) | None => return false,
+                        };
+                        vars.range(var, k)
+                            .is_some_and(|r| Rep::of(sort, vars.u).is_ok_and(|want| want == *r))
                     };
                     let direct = matches!(f, CoreVal::Dynamic(t, _) if fits(t));
                     [direct.then_some(f), None]
@@ -182,6 +455,15 @@ impl Parts {
                 }
             }
         });
+        let edits = live::edits(p, &defs, vars);
+        for (id, edit) in &edits {
+            *uses.entry(edit.read).or_default() -= 1;
+            *uses.entry(edit.update).or_default() -= 1;
+            if *id != edit.update {
+                // the other arm yields the unchanged sequence
+                *uses.entry(edit.base).or_default() -= 1;
+            }
+        }
         // an update no register holds reads its base as it is packed
         for t in updates.iter().rev() {
             if uses.get(t).copied().unwrap_or(0) == 0
@@ -193,12 +475,36 @@ impl Parts {
         let whole = (defs.keys().copied())
             .filter(|t| uses.get(t).is_some_and(|n| *n != 0))
             .collect();
-        Parts { defs, whole }
+        let mut parts = Parts {
+            defs,
+            whole,
+            edits,
+            ..Self::default()
+        };
+        if parts.defs.values().any(|d| {
+            matches!(
+                d,
+                Part::Update {
+                    key: CoreVal::Dynamic(..),
+                    ..
+                }
+            )
+        }) {
+            parts.columns = columns(p, vars, &parts);
+        }
+        parts
     }
 
     /// Whether the temporary `t` stays packed in its state, so nothing reads a register of it
     pub fn stays_packed(&self, t: TempId) -> bool {
-        self.defs.contains_key(&t) && !self.whole.contains(&t)
+        self.columns.contains_key(&t)
+            || self.edits.contains_key(&t)
+            || self.defs.contains_key(&t) && !self.whole.contains(&t)
+    }
+
+    /// The column that replaces a whole row in the walk
+    pub fn column(&self, id: TempId) -> Option<&CanonValue> {
+        self.columns.get(&id)
     }
 
     /// What the operand `v` is of a variable
@@ -218,6 +524,15 @@ impl Parts {
     pub fn compared(&self, vars: Vars<'_>, x: &CoreVal, y: &CoreVal) -> Option<Compared> {
         compared(&self.defs, vars, x, y)
     }
+}
+
+fn yields(block: &Block, id: TempId) -> bool {
+    matches!(&block.end, End::Yield(CoreVal::Dynamic(t, Sort::Bool)) if *t == id)
+}
+
+pub(super) fn is_false(block: &Block) -> bool {
+    block.stmts.is_empty()
+        && matches!(&block.end, End::Yield(CoreVal::Static(v)) if matches!(v.node(), Node::Bool(false)))
 }
 
 impl Part {
@@ -252,7 +567,10 @@ fn compared(
         }
         (CoreVal::Dynamic(a, _), CoreVal::Dynamic(b, _)) => {
             let ((v, i), (w, j)) = (read(a)?, read(b)?);
-            (v == w && i != j).then_some(())?;
+            (v == w && !(i && j)).then_some(())?;
+            if i == j {
+                return Some(Compared::Edge(Vec::new()));
+            }
             Some(Compared::Edge(vars.fields.get(v.index())?.masks().ok()?))
         }
         (CoreVal::Static(_), CoreVal::Static(_)) => None,
@@ -290,6 +608,9 @@ impl Compared {
                 }
             }
             Compared::Edge(masks) => {
+                if masks.is_empty() {
+                    return Ok(Some(StagedVal::bool(true)));
+                }
                 let Some(t) = t else { return Ok(None) };
                 for (w, mask) in masks {
                     let moved = whole(s, w)?.bit_xor(whole(t, w)?)?.bit_and(u64v(mask))?;

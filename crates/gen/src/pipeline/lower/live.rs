@@ -16,7 +16,7 @@
 //! `ENABLED` or a step of Next walks the whole of its action
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use warpspec_lir::build::{
@@ -24,12 +24,123 @@ use warpspec_lir::build::{
 };
 use warpspec_lir::ir::Table::{self, Bool, Int, List, Str};
 use warpspec_lir::ir::{Pass, Ty};
+use warpspec_sema::hir::VarId;
 use warpspec_sema::startup::{Compound, TemporalSchedule, TemporalSolution};
+use warpspec_value::canon::CanonValue;
 
+use super::parts::{Part, Vars};
+use super::rep::{Rep, Seen, visit_program};
 use super::stop::{LR, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role};
 use super::{U32, words_ty};
-use crate::pipeline::core_ir::{Block, LiveProgram, StateValue};
+use crate::pipeline::core_ir::{
+    Block, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, End, LiveProgram, Sort, StateValue,
+    Stmt, TempId, each_block_stmt,
+};
+
+/// A sequence used only to compare a single replacement with the current or next state
+pub(super) struct Edit {
+    pub var: VarId,
+    pub key: CanonValue,
+    pub value: CoreVal,
+    pub next: bool,
+    pub update: TempId,
+    pub read: TempId,
+    pub base: TempId,
+}
+
+/// Find direct updates and guarded updates of the form IF p THEN [s EXCEPT ...] ELSE s.
+/// Only the yielded value changes form; both arms still execute all their statements
+pub(super) fn edits(
+    p: &CoreProgram,
+    defs: &HashMap<TempId, Part>,
+    vars: Vars<'_>,
+) -> HashMap<TempId, Edit> {
+    let Some(live) = &p.live else {
+        return HashMap::new();
+    };
+    let mut uses = HashMap::<_, usize>::new();
+    visit_program(p, &mut |seen| {
+        if let Seen::Val(CoreVal::Dynamic(id, Sort::Seq(_)), _) = seen {
+            *uses.entry(*id).or_default() += 1;
+        }
+    });
+    let mut joins = HashMap::new();
+    let mut edits = HashMap::new();
+    for block in live.blocks() {
+        each_block_stmt(block, &mut |s| {
+            if let Stmt::If {
+                join,
+                sort: sort @ Sort::Seq(_),
+                then,
+                els,
+                ..
+            } = s
+                && let End::Yield(CoreVal::Dynamic(t, then_sort)) = &then.end
+                && sort == then_sort
+                && let Some(Stmt::Let { dst, .. }) = then.stmts.last()
+                && dst == t
+                && let Some(Part::Update { base, .. }) = defs.get(t)
+                && let End::Yield(CoreVal::Dynamic(old, else_sort)) = &els.end
+                && sort == else_sort
+                && old == base
+            {
+                joins.insert(*join, *t);
+            }
+            let Stmt::Let {
+                def:
+                    Def::Expr(CoreExpr::Binary(
+                        CoreBinOp::Eq | CoreBinOp::Ne,
+                        CoreVal::Dynamic(a, left @ Sort::Seq(_)),
+                        CoreVal::Dynamic(b, right @ Sort::Seq(_)),
+                    )),
+                ..
+            } = s
+            else {
+                return;
+            };
+            for (id, read) in [(*a, *b), (*b, *a)] {
+                let update = joins.get(&id).copied().unwrap_or(id);
+                if uses.get(&id) != Some(&1) || uses.get(&update) != Some(&1) {
+                    continue;
+                }
+                let Some(Part::Update {
+                    var,
+                    base,
+                    key: CoreVal::Static(key),
+                    value,
+                }) = defs.get(&update)
+                else {
+                    continue;
+                };
+                let Some(Part::Read { var: other, next }) = defs.get(&read) else {
+                    continue;
+                };
+                if var == other
+                    && left == right
+                    && Rep::of(left, vars.u).is_ok_and(|r| r == vars.reps[var.index()])
+                    && matches!(defs.get(base), Some(Part::Read { next: false, .. }))
+                    && let Some(entry) = vars.entry(*var, key)
+                    && matches!(entry.rep, Rep::Int | Rep::Bool | Rep::Atom(_))
+                {
+                    edits.insert(
+                        id,
+                        Edit {
+                            var: *var,
+                            key: key.clone(),
+                            value: value.clone(),
+                            next: *next,
+                            update,
+                            read,
+                            base: *base,
+                        },
+                    );
+                }
+            }
+        });
+    }
+    edits
+}
 
 /// One evaluation of `live_state` that can stop it
 enum Step<'a> {

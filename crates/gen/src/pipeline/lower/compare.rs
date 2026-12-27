@@ -6,12 +6,53 @@ use warpspec_lir::build::{StagedLocal, StagedVal};
 use warpspec_lir::ir::Ty;
 
 use super::Repeats;
+use super::live::Edit;
 use super::mask::Bits;
+use super::parts::{self, Vars};
 use super::rep::{Rep, Seen, Universes, index, visit_program};
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, bitmask_less, u64v};
 use crate::pipeline::core_ir::CoreProgram;
 use crate::pipeline::types::Sort;
+
+impl Edit {
+    /// Compare the unchanged bits (including the length) and just the replaced scalar.
+    /// A value outside the slot's encoding is unequal, not an encoding fault
+    pub(super) fn equal(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        vars: Vars<'_>,
+        s: StagedVal,
+        other: StagedVal,
+        replacement: StagedVal,
+    ) -> LR<StagedVal> {
+        let Some(entry) = vars.entry(self.var, &self.key) else {
+            return bug("missing sequence entry");
+        };
+        let actual = entry.field.read(b, &other, entry.rep, vars.u)?;
+        let mut same = actual.eq(replacement)?;
+        if let Some(held) = entry.held(&s)? {
+            same = held.logical_not()?.or(same)?;
+        }
+        if self.next {
+            let mut rest = vars.fields[self.var.index()].masks()?;
+            for (word, bits) in entry.field.masks()? {
+                for (w, mask) in &mut rest {
+                    if *w == word {
+                        *mask &= !bits;
+                    }
+                }
+            }
+            let Some(unchanged) =
+                parts::Compared::Edge(rest).emit(b, &s, Some(&other), vars.words as u64)?
+            else {
+                return bug("an edge comparison without a successor");
+            };
+            same = same.and(unchanged)?;
+        }
+        Ok(same)
+    }
+}
 
 /// The forms of many parts a program's values have
 #[derive(Default)]

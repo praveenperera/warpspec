@@ -31,6 +31,7 @@ use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::{pack_build, saturating_add_u32};
+use warpspec_lir::build::state::read;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal, TypedLocal,
     TypedVal,
@@ -64,6 +65,34 @@ use crate::pipeline::core_ir::{
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::DeclineReason;
+
+/// A false first test must short-circuit every subsequent statement and yield false
+fn leading_conjunct(body: &Block) -> Option<(&[Stmt], TempId)> {
+    let [_, test, rest @ ..] = body.stmts.as_slice() else {
+        return None;
+    };
+    let Stmt::Let { dst, .. } = test else {
+        return None;
+    };
+    let mut result = *dst;
+    for stmt in rest {
+        let Stmt::If {
+            cond: CoreVal::Dynamic(t, Sort::Bool),
+            join,
+            els,
+            ..
+        } = stmt
+        else {
+            return None;
+        };
+        if *t != result || !super::parts::is_false(els) {
+            return None;
+        }
+        result = *join;
+    }
+    matches!(&body.end, End::Yield(CoreVal::Dynamic(t, Sort::Bool)) if *t == result)
+        .then_some((&body.stmts[..2], *dst))
+}
 
 /// The packed result of a build that made one successor with `outcome`
 pub fn one(outcome: u32) -> u32 {
@@ -476,6 +505,29 @@ impl<'m> Ctx<'m> {
 
     fn stmt(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<()> {
         self.l.control.tick()?;
+        if let Stmt::If {
+            cond,
+            join,
+            then,
+            els,
+            ..
+        } = s
+            && super::parts::is_false(els)
+            && let Some((first, bits)) = self.l.parts.unchanged(self.l.vars(), then)
+            && let Some(same) = bits.emit(
+                b,
+                &self.state()?.get(),
+                self.t.as_ref().map(StagedLocal::get).as_ref(),
+                self.l.words,
+            )?
+        {
+            let mut same = self.boolean(cond)?.and(same)?;
+            if let Some(first) = first {
+                same = same.and(self.boolean(first)?)?;
+            }
+            let value = b.let_val("unchanged", same)?;
+            return self.bind(*join, value, Rep::Bool);
+        }
         match self.shared(b, s)? {
             true => Ok(()),
             false => self.in_place(b, s),
@@ -486,6 +538,23 @@ impl<'m> Ctx<'m> {
     pub(super) fn in_place(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<()> {
         match s {
             Stmt::Let { dst, sort, def } => {
+                if let Some(col) = self.l.parts.column(*dst) {
+                    let Rep::Fun(_, rep) = Rep::of(sort, self.u())? else {
+                        return bug("a projected row without a column type");
+                    };
+                    let cell = match def {
+                        Def::Expr(CoreExpr::Binary(CoreBinOp::Apply, f, k)) => {
+                            self.selected_read(b, f, k, &rep, Some(col))?
+                        }
+                        Def::Expr(CoreExpr::Except { value, .. }) => {
+                            self.operand_in(b, value, &rep)?
+                        }
+                        Def::Expr(_) | Def::ReadRegister { .. } => {
+                            return bug("an unknown projected row");
+                        }
+                    };
+                    return self.bind(*dst, b.let_val("cell", cell)?, *rep);
+                }
                 if let Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, f)) = def
                     && self.l.tested.contains(dst)
                     && self.tests_keys(f)?
@@ -545,6 +614,29 @@ impl<'m> Ctx<'m> {
                 then,
                 els,
             } => {
+                if let Some(edit) = self.l.parts.edits.get(join) {
+                    let Some(entry) = self.l.vars().entry(edit.var, &edit.key) else {
+                        return bug("missing guarded sequence entry");
+                    };
+                    let old = entry
+                        .field
+                        .read(b, &self.state()?.get(), entry.rep, self.u())?;
+                    let scalar = b.let_val("replacement", old)?;
+                    let mut yes = self.clone();
+                    let mut no = self.clone();
+                    carry(|k| {
+                        b.if_else(
+                            k.hold(self.boolean(cond))?,
+                            |b| {
+                                k.hold(yes.stmts(b, &then.stmts))?;
+                                let v = k.hold(yes.operand_in(b, &edit.value, entry.rep))?;
+                                b.assign_local(&scalar, v)
+                            },
+                            |b| k.hold(no.stmts(b, &els.stmts)),
+                        )
+                    })?;
+                    return self.bind(*join, scalar, entry.rep.clone());
+                }
                 let rep = Rep::of(sort, self.u())?;
                 let c = self.boolean(cond)?;
                 // LIR declares a local with a value; every path past the `If` went through an
@@ -581,12 +673,20 @@ impl<'m> Ctx<'m> {
                             acc: &local,
                             open: *forall,
                         };
-                        self.plan(b, &plan.bounds, Some(until), &|cx, b| {
+                        let step = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>| {
                             let open = local.get().eq(StagedVal::bool(*forall))?;
                             carry(|k| {
                                 b.if_then(open, |b| k.hold(cx.fold_step(b, body, &local, &rep)))
                             })
-                        })
+                        };
+                        if !forall
+                            && let Some(domain) =
+                                self.tagged_domain(b, plan, leading_conjunct(body))?
+                        {
+                            self.nest(b, &[domain], Some(until), &step)
+                        } else {
+                            self.plan(b, &plan.bounds, Some(until), &step)
+                        }
                     }
                     FoldPlan::Value { source, .. } => match source {
                         FoldSource::Members(plan) => self.plan(b, &plan.bounds, None, &|cx, b| {
@@ -1040,6 +1140,88 @@ impl<'m> Ctx<'m> {
         })
     }
 
+    /// Restrict a loop only when its first operation is a total string projection and
+    /// an unequal tag contributes nothing. Keep bit positions and the entire body so
+    /// later checks, witnesses and uses of both temporaries stay in order
+    fn tagged_domain(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        plan: &IterPlan,
+        guard: Option<(&[Stmt], TempId)>,
+    ) -> LR<Option<(TempId, Walked)>> {
+        let Some((stmts, guard)) = guard else {
+            return Ok(None);
+        };
+        let [
+            Bound {
+                elem,
+                domain: Domain::Set(set),
+                ..
+            },
+        ] = plan.bounds.as_slice()
+        else {
+            return Ok(None);
+        };
+
+        let [
+            Stmt::Let {
+                dst: field,
+                sort: Sort::Str,
+                def:
+                    Def::Expr(CoreExpr::Binary(
+                        CoreBinOp::Apply,
+                        CoreVal::Dynamic(row, _),
+                        CoreVal::Static(key),
+                    )),
+            },
+            Stmt::Let {
+                dst: test,
+                sort: Sort::Bool,
+                def:
+                    Def::Expr(CoreExpr::Binary(
+                        CoreBinOp::Eq,
+                        CoreVal::Dynamic(tag, Sort::Str),
+                        CoreVal::Static(value),
+                    )),
+            },
+        ] = stmts
+        else {
+            return Ok(None);
+        };
+        if row != elem || field != tag || *test != guard {
+            return Ok(None);
+        }
+        let (Node::Str(name), Node::Str(want)) = (key.node(), value.node()) else {
+            return Ok(None);
+        };
+        let rep = self.rep_of(set)?;
+        let Rep::Mask(id) = rep else { return Ok(None) };
+        let rows = self.u().universe(id).values();
+        let mut hits = Vec::new();
+        for (i, member) in rows.iter().enumerate() {
+            let Node::Rec(fields) = member.node() else {
+                return Ok(None);
+            };
+            let Some((_, v)) = fields.iter().find(|(n, _)| n == name) else {
+                return Ok(None);
+            };
+            let Node::Str(actual) = v.node() else {
+                return Ok(None);
+            };
+            if actual == want {
+                hits.push(i);
+            }
+        }
+        let domain = b.share("domain", self.operand(set, &rep)?)?;
+        let selected = mask::positions(hits.into_iter(), mask::words(rows.len()))
+            .into_iter()
+            .enumerate()
+            .map(|(i, bits)| domain.clone().index(u64v(i as u64))?.bit_and(u64v(bits)))
+            .collect::<BuildResult<_>>()?;
+        let mask = b.let_val("candidates", StagedVal::array(Ty::Int(Int::U64), selected)?)?;
+        Ok(Some((*elem, Walked::Set(rep, mask))))
+    }
+
     /// Lowers the action region `a`
     pub fn action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
         match a {
@@ -1068,10 +1250,28 @@ impl<'m> Ctx<'m> {
                     )
                 })
             }
-            Action::ForEach { plan, body } => self.plan(b, &plan.bounds, None, &|cx, b| {
-                let mut inner = cx.clone();
-                cx.searching(b, &mut |b| inner.action(b, body))
-            }),
+            Action::ForEach { plan, body } => {
+                let step = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>| {
+                    let mut inner = cx.clone();
+                    cx.searching(b, &mut |b| inner.action(b, body))
+                };
+                let guard = if let Action::Do(stmts, rest) = body.as_ref()
+                    && let Action::If {
+                        cond: CoreVal::Dynamic(id, Sort::Bool),
+                        els,
+                        ..
+                    } = rest.as_ref()
+                    && **els == Action::Disabled
+                {
+                    Some((stmts.as_slice(), *id))
+                } else {
+                    None
+                };
+                match self.tagged_domain(b, plan, guard)? {
+                    Some(domain) => self.nest(b, &[domain], None, &step),
+                    None => self.plan(b, &plan.bounds, None, &step),
+                }
+            }
             Action::Found => match &self.found {
                 Some(Witnesses::Any(found)) => Ok(b.assign_typed(found, TypedVal::lit(true))?),
                 Some(Witnesses::Count(n)) => {
@@ -1154,6 +1354,26 @@ impl<'m> Ctx<'m> {
         (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
     }
 
+    /// Visit just the selected packed slot. An absent key selects none; the Core check
+    /// before an application rules that out, while EXCEPT then leaves the base alone
+    fn selected(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        key: &CoreVal,
+        keys: &[CanonValue],
+        mut visit: impl FnMut(&mut BlockBuilder<'_, '_>, &CanonValue) -> LR<()>,
+    ) -> LR<()> {
+        let r = self.rep_of(key)?;
+        let at = b.share("key", self.operand(key, &r)?)?;
+        for k in keys {
+            let Some(c) = r.konst(k, self.u())? else {
+                return bug("a fixed key outside its scalar universe");
+            };
+            carry(|held| b.if_then(at.clone().eq(c)?, |b| held.hold(visit(b, k))))?;
+        }
+        Ok(())
+    }
+
     /// Writes variable `i` of the successor `t` where the temporary `v` is that variable as it
     /// was, whose bits need no check, or with some entries replaced, which alone are checked
     fn updated(
@@ -1174,6 +1394,32 @@ impl<'m> Ctx<'m> {
                 key,
                 value,
             }) if var.index() == i => {
+                if let Some((keys, _)) = self.l.vars().fixed(*var, key) {
+                    // every preceding update in this chain replaced this same entry. Its
+                    // RHS ran at the original statement, but only the final value must fit
+                    self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
+                    self.selected(b, key, keys, |b, k| {
+                        let Some(entry) = self.l.vars().entry(*var, k) else {
+                            return bug("missing fixed entry");
+                        };
+                        if let CoreVal::Dynamic(id, _) = value
+                            && let Some(col) = self.l.parts.column(*id)
+                        {
+                            let Some(cell) = entry.field.entry(entry.rep, col) else {
+                                return bug("missing fixed column");
+                            };
+                            let x = self.operand(value, cell.rep)?;
+                            let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
+                            self.guard_fail(b, fits, None)?;
+                            return cell.field.store(b, &t.place(), x, cell.rep, self.u());
+                        }
+                        self.assign(b, t, (*var, Some(k)), (entry.field, entry.rep), value)
+                    })?;
+                    return Ok(true);
+                }
+                let CoreVal::Static(key) = key else {
+                    return bug("a dynamic update without its fixed domain");
+                };
                 let Some(entry) = self.l.vars().entry(*var, key) else {
                     return bug("an update of an entry its variable does not pack");
                 };
@@ -1575,6 +1821,9 @@ impl<'m> Ctx<'m> {
         match v {
             CoreVal::Dynamic(t, _) => match self.temps.get(t) {
                 Some(held) => Ok(held.rep.clone()),
+                None if let Some(Part::Read { var, .. }) = self.l.parts.def(*t) => {
+                    Ok(self.l.var_reps[var.index()].clone())
+                }
                 None => bug("a temporary read before it is bound"),
             },
             CoreVal::Static(c) => Ok(Rep::of(&sorts::of_value(c), self.u())?),
@@ -2085,16 +2334,33 @@ impl<'m> Ctx<'m> {
         Ok(self.rep_of(f)?.tests_keys())
     }
 
+    /// The sequence domain needs only its length, even when no element is read
+    fn sequence_len(&self, f: &CoreVal, rep: &Rep) -> LR<StagedVal> {
+        if let Some(Part::Read { var, next }) = self.l.parts.part(f)
+            && let Field::Seq { len, .. } = &self.l.fields[var.index()]
+        {
+            let state = match (next, &self.t) {
+                (true, Some(t)) => t,
+                (true, None) => return bug("a primed length outside an edge"),
+                (false, _) => self.state()?,
+            };
+            return Ok(match len {
+                Some(leaf) => read(state.get(), *leaf)?,
+                None => u64v(0),
+            });
+        }
+        Ok(self.operand(f, rep)?.field(0)?)
+    }
+
     /// Whether `x` is a key of `f`, which [`Self::tests_keys`] allowed
     fn has_key(&self, b: &mut BlockBuilder<'_, '_>, f: &CoreVal, x: &CoreVal) -> LR<StagedVal> {
         let rep = self.rep_of(f)?;
         if let Rep::Variants(rows) = &rep {
             return self.has_field(b, f, rows, x);
         }
-        let held = self.operand(f, &rep)?;
         if let Rep::Seq(..) = rep {
             let i = self.int(x)?;
-            let len = held.field(0)?.cast(Int::I64)?;
+            let len = self.sequence_len(f, &rep)?.cast(Int::I64)?;
             return Ok(i.clone().ge(StagedVal::i64(1))?.and(i.le(len)?)?);
         }
         if let Rep::Tuple(xs) = &rep {
@@ -2107,7 +2373,7 @@ impl<'m> Ctx<'m> {
         let Rep::Fun(keys, _) = rep else {
             return bug("the keys of a value that is no represented function");
         };
-        let held = held.field(0)?;
+        let held = self.operand(f, &rep)?.field(0)?;
         let (found, at) = self.key_position(b, x, keys)?;
         Ok(found.and(held.shift_right(at)?.bit_and(u64v(1))?.ne(u64v(0))?)?)
     }
@@ -2275,7 +2541,7 @@ impl<'m> Ctx<'m> {
                         }
                     }
                     ref r @ Rep::Seq(_, cap) => {
-                        let n = b.share("len", self.operand(v, r)?.field(0)?)?;
+                        let n = b.share("len", self.sequence_len(v, r)?)?;
                         if let Rep::Members(e, size) = rep {
                             let out = b.let_val("domain", rep.zero(u)?)?;
                             if *size < cap || **e != Rep::Int {
@@ -2963,6 +3229,32 @@ impl<'m> Ctx<'m> {
         use CoreBinOp as O;
         match op {
             O::Eq | O::Ne => {
+                for operand in [x, y] {
+                    if let CoreVal::Dynamic(id, _) = operand
+                        && let Some(edit) = self.l.parts.edits.get(id)
+                    {
+                        let Some(entry) = self.l.vars().entry(edit.var, &edit.key) else {
+                            return bug("missing compared sequence entry");
+                        };
+                        let value = if *id == edit.update {
+                            self.operand_in(b, &edit.value, entry.rep)?
+                        } else {
+                            self.operand(operand, entry.rep)?
+                        };
+                        let s = self.state()?.get();
+                        let other = match (edit.next, &self.t) {
+                            (true, Some(t)) => t.get(),
+                            (true, None) => return bug("an edge comparison without a successor"),
+                            (false, _) => s.clone(),
+                        };
+                        let same = edit.equal(b, self.l.vars(), s, other, value)?;
+                        return Ok(if op == O::Eq {
+                            same
+                        } else {
+                            same.logical_not()?
+                        });
+                    }
+                }
                 // both sides in one form, or declined: a constant with no form there is no
                 // proof that the values differ
                 let packed = match self.l.parts.compared(self.l.vars(), x, y) {
@@ -3168,6 +3460,47 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    fn selected_read(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        f: &CoreVal,
+        k: &CoreVal,
+        rep: &Rep,
+        column: Option<&CanonValue>,
+    ) -> LR<StagedVal> {
+        let Some(part) = self.l.parts.part(f) else {
+            return bug("missing fixed source");
+        };
+        let (var, next) = match part {
+            Part::Update { value, .. } => return self.operand_in(b, value, rep),
+            Part::Read { var, next } => (*var, *next),
+        };
+        let Some((keys, _)) = self.l.vars().fixed(var, k) else {
+            return bug("missing fixed domain");
+        };
+        let state = match (next, &self.t) {
+            (true, Some(t)) => t,
+            (true, None) => return bug("a primed read outside an edge"),
+            (false, _) => self.state()?,
+        };
+        let x = b.let_val("selected", rep.zero(self.u())?)?;
+        self.selected(b, k, keys, |b, key| {
+            let Some(entry) = self.l.vars().entry(var, key) else {
+                return bug("missing fixed entry");
+            };
+            let entry = match column {
+                Some(col) => match entry.field.entry(entry.rep, col) {
+                    Some(cell) => cell,
+                    None => return bug("missing fixed column"),
+                },
+                None => entry,
+            };
+            let v = entry.field.read(b, &state.get(), rep, self.u())?;
+            Ok(b.assign_local(&x, v)?)
+        })?;
+        Ok(x.get())
+    }
+
     fn apply(
         &self,
         b: &mut BlockBuilder<'_, '_>,
@@ -3176,6 +3509,20 @@ impl<'m> Ctx<'m> {
         rep: &Rep,
     ) -> LR<StagedVal> {
         let u = self.u();
+        if let CoreVal::Dynamic(id, _) = f
+            && self.l.parts.column(*id).is_some()
+        {
+            return self.operand(f, rep);
+        }
+        if let Some(part) = self.l.parts.part(f)
+            && let Some((_, range)) = self.l.vars().fixed(part.var(), k)
+            && range == rep
+            && (matches!(part, Part::Read { .. })
+                || matches!(part, Part::Update { key, .. }
+                if key == k && matches!(f, CoreVal::Dynamic(id, _) if self.l.parts.stays_packed(*id))))
+        {
+            return self.selected_read(b, f, k, rep, None);
+        }
         if let (Some(Part::Read { var, next }), CoreVal::Static(key)) = (self.l.parts.part(f), k)
             && let Some(entry) = self.l.vars().entry(*var, key)
             && entry.rep == rep
