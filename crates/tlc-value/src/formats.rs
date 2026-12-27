@@ -550,6 +550,11 @@ fn write_json(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
         }
         Value::Str(s) | Value::Model(s) => json_string(o, s.as_str(), budget)?,
         Value::Seq(xs, _) => write_json_array(o, xs, budget)?,
+        Value::Lazy(_) if !crate::tlc_enumerable(v) => {
+            return Err(Fault::eval(
+                "Cannot convert value: unsupported value type tlc2.value.impl.UserValue",
+            ));
+        }
         Value::Set(_) | Value::Lazy(_) => write_json_array(o, &v.members(budget)?, budget)?,
         Value::Rec(..) | Value::Fun(..) => write_json_object(o, v, budget)?,
         Value::LazyFun(id) => {

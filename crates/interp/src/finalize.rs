@@ -666,20 +666,31 @@ impl Finalizers {
                                 written.push(dump.clone());
                                 None
                             }
-                            Ok(DumpWrite::False) => Some((PostconditionHeld::False, Held::False)),
+                            Ok(DumpWrite::Conversion(message)) => Some((
+                                CheckKind::Postcondition,
+                                PostconditionHeld::Failed { message },
+                                Held::Raised,
+                            )),
+                            Ok(DumpWrite::False) => {
+                                Some((CheckKind::TraceDump, PostconditionHeld::False, Held::False))
+                            }
                             Err(f @ Fault::Internal(_)) => return Err(f),
                             Err(f) if f.is_refusal() => return Err(f),
                             Err(f) => {
                                 let message = CheckError::raised(f)?;
-                                Some((PostconditionHeld::Failed { message }, Held::Raised))
+                                Some((
+                                    CheckKind::TraceDump,
+                                    PostconditionHeld::Failed { message },
+                                    Held::Raised,
+                                ))
                             }
                         };
                         let held = match held {
                             None => Held::True,
-                            Some((held, end)) => {
+                            Some((kind, held, end)) => {
                                 let (name, at) = dump.format.postcondition();
                                 out.push(PostconditionOutcome {
-                                    kind: CheckKind::TraceDump,
+                                    kind,
                                     name: name.into(),
                                     at: at.into(),
                                     held,
@@ -797,6 +808,8 @@ pub(crate) enum DumpWrite {
     /// TLC writes no file for this counterexample
     Nothing,
     Written,
+    /// Evaluating the dump expression failed before the writer ran
+    Conversion(CheckError),
     /// The POSTCONDITION that writes it is false, as Java could not write the file
     False,
 }

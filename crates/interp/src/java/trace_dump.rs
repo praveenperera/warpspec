@@ -6,6 +6,7 @@ use warpspec_tlc_value::order::fields_in_tlc_order;
 
 use super::{JavaNative, StepAction, unnamed_action};
 use crate::action::LabelArgs;
+use crate::check::CheckError;
 use crate::diag::{TraceDump, TraceFormat};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
@@ -70,7 +71,12 @@ impl Machine<'_> {
                     (i.atom("vars"), Value::set(names, budget, true)?),
                 ];
                 let value = Value::insertion_record(fields, budget)?;
-                let text = warpspec_tlc_value::formats::json_file_text(&value, budget)?;
+                // conversion evaluates _JsonTrace before any file operation. A TLC
+                // evaluation error here does not mean the output device failed
+                let text = match warpspec_tlc_value::formats::json_file_text(&value, budget) {
+                    Ok(text) => text,
+                    Err(f) => return Ok(DumpWrite::Conversion(CheckError::raised(f)?)),
+                };
                 if self.leads_through_a_file(&dump.path)? {
                     let why = FileWriter::Json.unopened(&dump.path, Unopened::NotDirectory);
                     return Err(Fault::eval(why));

@@ -1160,7 +1160,8 @@ fn search_records_keep_field_order_in_finalizers() {
     }
 }
 
-/// The report can describe a set in text, but a TLC JSON trace needs a list
+/// TLC lists the entire powerset in a JSON dump even when the report uses a
+/// description. A user set such as Nat fails the dump, not the invariant check
 #[test]
 fn unlisted_sets_do_not_become_json_strings() {
     let dir = tempdir().unwrap();
@@ -1193,7 +1194,32 @@ fn unlisted_sets_do_not_become_json_strings() {
             } else {
                 assert_eq!(out.status.code(), Some(12), "{b}: {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
-                assert!(v["trace_dumps"][0]["error"].is_string(), "{b}: {v}");
+                if view.is_empty() {
+                    assert_eq!(v["trace_dumps"][0]["format"], "json", "{b}: {v}");
+                    let dump: Value =
+                        serde_json::from_slice(&std::fs::read(&dest).unwrap()).unwrap();
+                    let subsets = dump["counterexample"]["state"][0][1]["x"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(subsets.len(), 8192, "{b}");
+                    let mut expected = (0..8192)
+                        .map(|mask| {
+                            (1..=13)
+                                .filter(|n| mask & (1 << (n - 1)) != 0)
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>();
+                    expected.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+                    for (subset, members) in subsets.iter().zip(expected) {
+                        assert_eq!(subset, &json!(members), "{b}");
+                    }
+                    continue;
+                }
+                assert!(v.get("trace_dumps").is_none(), "{b}: {v}");
+                let check = &v["postcondition"]["checked"][0];
+                assert_eq!(check["name"], "_JsonTrace", "{b}: {v}");
+                assert_eq!(check["kind"], "postcondition", "{b}: {v}");
+                assert_eq!(check["outcome"], "failed", "{b}: {v}");
             }
             assert!(
                 !dest.exists() || std::fs::metadata(dest).unwrap().len() == 0,
