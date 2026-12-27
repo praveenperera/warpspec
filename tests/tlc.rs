@@ -5742,6 +5742,21 @@ fn ignores_tlc_tuning_and_refuses_what_it_cannot_honour() {
     assert!(stdout(&help).contains("Usage: warpspec tlc [-option] SPEC[.tla]"));
 }
 
+#[test]
+fn help_separates_the_options_it_runs_from_those_it_refuses() {
+    let help = tlc(&["-help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help = stdout(&help);
+    let (supported, refused) = help
+        .split_once("Recognized but not available:")
+        .expect("the options it refuses");
+    for option in ["-checkpoint MIN", "-metadir DIR", "-recover DIR"] {
+        assert!(supported.contains(option), "{option}: {help}");
+        assert!(!refused.contains(option), "{option}: {help}");
+    }
+    assert_eq!(refused.trim(), "-lncheck off", "{help}");
+}
+
 /// TLC (2026.11.28) names an action by the definition it came from, or `UnnamedAction` for a
 /// disjunct the SPECIFICATION writes out, and only where Next split. It lists the variables
 /// left unassigned by name. Exit 75, one state distinct
