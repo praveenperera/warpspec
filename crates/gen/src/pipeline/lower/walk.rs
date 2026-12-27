@@ -4,8 +4,9 @@
 //! event: a kept successor, a pruned one, and a stop. Every stop returns from the function
 //! with the count so far, so a fault in any slot ends the expansion and no later slot runs.
 //! The slots are lowered again for the walk `build` and `fault` read the end of, which the
-//! trace walks replay one successor at a time, walking the same paths in the same order: each emission (a
-//! kept or a pruned successor) has an ordinal in walk order, and a call with cursor `c` returns
+//! trace walks replay in order. A whole slot of independent identical successes can return
+//! one counted build with a finished cursor. Otherwise each kept or pruned successor
+//! has an ordinal in walk order, and a call with cursor `c` returns
 //! at emission `c`, leaving `c + 1` in the cursor, or reports that none is left with cursor 0.
 //! Checks before emission `c` passed on earlier calls, so the first failing check a call meets
 //! is the first TLC meets. Invariants and the VIEW lower through the same block walk, a
@@ -29,7 +30,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
-use warpspec_lir::build::abi::saturating_add_u32;
+use warpspec_lir::build::abi::{pack_build, saturating_add_u32};
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal, TypedLocal,
     TypedVal,
@@ -371,6 +372,21 @@ enum Witnesses {
     Any(TypedLocal<bool>),
     /// How many, up to [`MANY`]
     Count(StagedLocal),
+}
+
+/// One independent factor of a slot whose only result is a repeated kept state
+struct Factor<'a> {
+    bound: &'a Bound,
+    stmt: &'a Stmt,
+    cond: &'a CoreVal,
+}
+
+/// A Cartesian product of total filters, with one identical emission per success
+struct Repeated<'a> {
+    copies: u32,
+    reads: Vec<&'a Stmt>,
+    factors: Vec<Factor<'a>>,
+    state: &'a [CoreVal],
 }
 
 /// One walk's view of the function it lowers into
@@ -839,7 +855,7 @@ impl<'m> Ctx<'m> {
         body: &Action,
     ) -> LR<()> {
         match prefix.split_first() {
-            None => self.action(b, body),
+            None => self.slot_body(b, body),
             Some((super::Prefix::Statements(stmts), rest)) => {
                 self.stmts(b, stmts)?;
                 self.slot(b, rest, body)
@@ -849,6 +865,166 @@ impl<'m> Ctx<'m> {
                 carry(|k| b.if_then(c, |b| k.hold(self.slot(b, rest, body))))
             }
         }
+    }
+
+    /// Only collapse a whole slot. Each filter may read its own integer and values
+    /// bound before the product, never an earlier factor. No effect, check or other
+    /// emission can intervene, and no factor can change the state or its admission
+    fn repeated<'a>(&self, mut body: &'a Action) -> Option<Repeated<'a>> {
+        if !matches!(body, Action::ForEach { .. })
+            || self.l.view.is_some()
+            || self.u().has_arena()
+            || self.l.var_reps.iter().any(|rep| *rep != Rep::Int)
+        {
+            return None;
+        }
+        let mut reads = Vec::new();
+        let mut loaded = HashSet::new();
+        let outer = |v: &CoreVal, loaded: &HashSet<TempId>| match v {
+            CoreVal::Static(_) => true,
+            CoreVal::Dynamic(id, _) => self.temps.contains_key(id) || loaded.contains(id),
+        };
+        let mut copies = 1;
+        let mut factors = Vec::new();
+        while let Action::ForEach { plan, body: inner } = body {
+            let [bound] = plan.bounds.as_slice() else {
+                return None;
+            };
+            let Domain::Set(CoreVal::Static(set)) = &bound.domain else {
+                return None;
+            };
+            let Node::Set(members) = set.node() else {
+                return None;
+            };
+            if bound.sort != Sort::Int || !members.iter().all(|x| matches!(x.node(), Node::Int(_)))
+            {
+                return None;
+            }
+            body = inner;
+            let size = u32::try_from(members.len()).ok()?;
+            if let Action::Do(stmts, rest) = body {
+                let (stmt, before) = stmts.split_last()?;
+                let Stmt::Let {
+                    dst,
+                    def: Def::Expr(CoreExpr::Binary(op, left, right)),
+                    ..
+                } = stmt
+                else {
+                    return None;
+                };
+                if !matches!(
+                    op,
+                    CoreBinOp::Lt
+                        | CoreBinOp::Le
+                        | CoreBinOp::Gt
+                        | CoreBinOp::Ge
+                        | CoreBinOp::Eq
+                        | CoreBinOp::Ne
+                ) {
+                    return None;
+                }
+                for read in before {
+                    let Stmt::Let {
+                        dst,
+                        sort: Sort::Int,
+                        def: Def::Expr(CoreExpr::ReadVar(_)),
+                    } = read
+                    else {
+                        return None;
+                    };
+                    loaded.insert(*dst);
+                    reads.push(read);
+                }
+                let integer = |v: &CoreVal| match v {
+                    CoreVal::Static(c) => matches!(c.node(), Node::Int(_)),
+                    CoreVal::Dynamic(id, sort) => {
+                        *sort == Sort::Int && (*id == bound.elem || outer(v, &loaded))
+                    }
+                };
+                let Action::If { cond, then, els } = rest.as_ref() else {
+                    return None;
+                };
+                if !integer(left)
+                    || !integer(right)
+                    || **els != Action::Disabled
+                    || !matches!(cond, CoreVal::Dynamic(id, Sort::Bool) if id == dst)
+                {
+                    return None;
+                }
+                body = then;
+                factors.push(Factor { bound, stmt, cond });
+            } else {
+                copies = warpspec_abi::packed::multiply_copies(copies, size);
+            }
+        }
+        let Action::Generate(Generated::Complete {
+            state,
+            judge: Judge::Keep,
+        }) = body
+        else {
+            return None;
+        };
+        state.iter().all(|v| outer(v, &loaded)).then_some(Repeated {
+            copies,
+            reads,
+            factors,
+            state,
+        })
+    }
+
+    /// Count each axis once instead of walking a product from its start for every copy
+    pub(super) fn slot_body(&mut self, b: &mut BlockBuilder<'_, '_>, body: &Action) -> LR<()> {
+        let Some(repeat) = self.repeated(body) else {
+            return self.action(b, body);
+        };
+        for read in repeat.reads {
+            self.stmt(b, read)?;
+        }
+        let cap = TypedVal::lit(u64::from(warpspec_abi::MULT_MAX) + 1);
+        let mut copies = TypedVal::lit(u64::from(repeat.copies));
+        for Factor { bound, stmt, cond } in repeat.factors {
+            let count = b.let_typed("matches", TypedVal::lit(0u64))?;
+            self.plan(b, std::slice::from_ref(bound), None, &|cx, b| {
+                cx.stmt(b, stmt)?;
+                let yes = TypedVal::<bool>::from_val(cx.boolean(cond)?)?;
+                b.assign_typed(
+                    &count,
+                    count
+                        .get()
+                        .wrapping_add(yes.select(TypedVal::lit(1u64), TypedVal::lit(0u64))),
+                )?;
+                Ok(())
+            })?;
+            // at most 2^30 times a u32. a later empty factor still makes zero
+            let product = b.let_typed("product", copies.wrapping_mul(count.get()))?;
+            copies = product
+                .get()
+                .gt(cap.clone())
+                .select(cap.clone(), product.get());
+        }
+        let copies = b.let_typed("copies", copies.cast::<u32>())?;
+        carry(|k| {
+            b.if_then(copies.get().ne(TypedVal::lit(0u32)).into_val(), |b| {
+                if let Some(cursor) = &self.cursor {
+                    // the whole slot is one build, with no next ordinal
+                    b.assign(cursor.it.place().index(u64v(0))?, u64v(0))?;
+                    k.hold(self.complete(b, repeat.state))?;
+                    let packed = pack_build(b, TypedVal::lit(warpspec_abi::BUILT), copies.get())?;
+                    return k.hold(self.ret_build(b, packed.cast::<u64>().into_val()));
+                }
+                // the streaming sink receives individual copies. the sentinel stands
+                // for one generated successor followed by a stop, as in the trace walk
+                let wide = copies.get().gt(TypedVal::lit(warpspec_abi::MULT_MAX));
+                let end = wide.clone().select(TypedVal::lit(1u32), copies.get());
+                b.for_range("copy", TypedVal::lit(0u32), end, |b, _| {
+                    k.hold(self.complete(b, repeat.state))?;
+                    k.hold(self.emission(b, warpspec_abi::BUILT))
+                })?;
+                b.if_then(wide.into_val(), |b| {
+                    k.hold(self.fail_kind(b, FaultKind::EncodingLimit))
+                })
+            })
+        })
     }
 
     /// Lowers the action region `a`
@@ -1008,6 +1184,7 @@ impl<'m> Ctx<'m> {
     /// The constraints on a generated successor
     fn judge(&mut self, b: &mut BlockBuilder<'_, '_>, j: &Judge) -> LR<()> {
         match j {
+            Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
             Judge::Keep => self.emission(b, warpspec_abi::BUILT),
             Judge::Prune => self.emission(b, warpspec_abi::CONSTRAINED),
             Judge::Raise(site) => self.fail(b, Some(*site)),

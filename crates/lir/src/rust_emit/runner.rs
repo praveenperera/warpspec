@@ -362,12 +362,21 @@ fn meta(m: &Module, layout: &Layout, o: &mut String) -> R<()> {
     const ROWS: &[(u32, State)] = &[
 "#,
         );
-        let mut view = None;
+        let mut terminal = None;
         for row in &m.meta.unkeyed_init {
             let (at, state) = match row {
                 UnkeyedInit::Pruned { at, state } => (at, state),
                 UnkeyedInit::View { at, state, fault } => {
-                    view = Some((at, fault));
+                    terminal = Some((at, fault, None));
+                    (at, state)
+                }
+                UnkeyedInit::Constraint {
+                    at,
+                    state,
+                    which,
+                    fault,
+                } => {
+                    terminal = Some((at, fault, Some(which)));
                     (at, state)
                 }
             };
@@ -379,14 +388,21 @@ fn meta(m: &Module, layout: &Layout, o: &mut String) -> R<()> {
         let state = words.to_vec();
 "#,
         );
-        // only the terminal ordinal can have a VIEW fault
-        if let Some((at, fault)) = view {
+        if let Some((at, fault, which)) = terminal {
+            let row = match which {
+                None => "View { at, state, fault }".to_owned(),
+                Some(which) => format!(
+                    "Constraint {{ at, state, fault, which: warpspec_abi::wire::claim::Check {{ index: {}, name: {}.to_owned().try_into().unwrap() }} }}",
+                    which.index,
+                    rust_str_lit(which.name.as_str())
+                ),
+            };
             writeln!(
                 o,
                 "        if at == {at} {{
             use warpspec_abi::{{RaisedKind, wire::claim::Fault}};
             let fault = Fault {{ site: {}, raised: RaisedKind::{:?} }};
-            return UnkeyedInit::View {{ at, state, fault }};
+            return UnkeyedInit::{row};
         }}",
                 fault.site, fault.raised
             )

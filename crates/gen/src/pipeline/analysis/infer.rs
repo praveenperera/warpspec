@@ -14,7 +14,7 @@ use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, Lambda, LetDef, LetGroup, Literal,
     LocalSlot, OpId, Ops, PathEl, VarId,
 };
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{CompilerInput, ExpansionPolicy, ModelPurpose};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::callgraph::kept;
@@ -315,8 +315,7 @@ impl<'a> Infer<'a, '_> {
         made
     }
 
-    /// The states of `made` the search goes on from: the constraints keep them, and no
-    /// invariant stops at them
+    /// Only checks that prevent expansion can narrow the next round's inputs
     fn kept(&mut self, made: ShapeId, from: ShapeId) -> ShapeId {
         let checks = &self.input.checks;
         let mut cx = Cx {
@@ -326,7 +325,13 @@ impl<'a> Infer<'a, '_> {
             init: true,
         };
         let kept = checks.constraints.iter().map(|c| c.expr);
-        for e in kept.chain(checks.invariants.iter().map(|c| c.expr)) {
+        let stopping = match (self.input.config.expansion, self.input.request.purpose()) {
+            (ExpansionPolicy::StopOnViolation, ModelPurpose::VerdictReady) => {
+                checks.invariants.as_slice()
+            }
+            (ExpansionPolicy::Continue, _) | (_, ModelPurpose::Probe) => &[],
+        };
+        for e in kept.chain(stopping.iter().map(|c| c.expr)) {
             match self.assume(e, true, cx, 0) {
                 Some(within) => cx = within,
                 None => return made,

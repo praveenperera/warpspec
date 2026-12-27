@@ -2,6 +2,7 @@
 
 - [Compact sets and GPU counters](compact-set/) checks fingerprint recovery, slot packing and buffer limits.
 - [Compiler expression growth](lir-growth/) checks local sharing and expansion limits.
+- [Compiler soundness](compiler-soundness/) checks expansion bounds, ordered witnesses and packed family counts.
 - [GPU initial-state evidence](tla/gpu-init-fallback/) checks CPU fallback, counts and failure order after pruning.
 - [GPU protocols](tla/gpu-protocols/) checks symmetry retries, split fingerprints and ordered failure replay.
 - [Parallel search](tla/parallel-search/) checks CPU work order, fingerprint publication and GPU capacity handling.

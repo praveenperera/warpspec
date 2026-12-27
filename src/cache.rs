@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use warpspec_abi::wire::claim::{ArtifactId, ExitClaim, UnkeyedInit};
+use warpspec_abi::wire::claim::{ArtifactId, ExitClaim, StartupId, UnkeyedInit};
 use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_cranelift::{
     LiveImage, ModelImage,
@@ -777,7 +777,13 @@ impl Store {
             return None;
         }
         let key = sources.input_key(input, flags).ok()?;
-        Some(InputKey { store: self, key })
+        // feed_compiler_input hashes CheckerOptions, including expansion policy
+        // bind this lookup to that snapshot, not another run of the same sources
+        Some(InputKey {
+            store: self,
+            key,
+            startup: input.identity.id,
+        })
     }
 
     /// This check's entry for `package`, none when its key cannot be computed or when any source
@@ -971,6 +977,7 @@ pub(crate) enum SourceDigest {
 pub(crate) struct InputKey<'s> {
     store: &'s Store,
     key: Key,
+    startup: StartupId,
 }
 
 /// Outcome of probing the warm JIT cache for an input key
@@ -1046,7 +1053,9 @@ impl<'s> InputKey<'s> {
         if !self.store.limits.keeps_images() || opts.max_code_bytes.is_some() {
             return WarmLookup::Miss;
         }
-        if input.request != CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)) {
+        if input.identity.id != self.startup
+            || input.request != CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied))
+        {
             return WarmLookup::Miss;
         }
         let Ok(_lock) = lock(&self.store.root, false) else {
@@ -1071,7 +1080,7 @@ impl<'s> InputKey<'s> {
     where
         's: 'p,
     {
-        if package.startup() != input.identity {
+        if input.identity.id != self.startup || package.startup() != input.identity {
             return None;
         }
         let module = package.lir()?;

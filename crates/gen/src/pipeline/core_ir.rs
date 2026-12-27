@@ -283,6 +283,11 @@ pub enum Generated {
 /// The constraints on a complete candidate, in order
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Judge {
+    /// An initial constraint that can raise, numbered before constant folding
+    Constraint {
+        index: usize,
+        check: Box<Judge>,
+    },
     /// Every constraint holds
     Keep,
     /// A constraint is false: the candidate is generated and dropped
@@ -315,7 +320,7 @@ pub(crate) enum InitEvent {
 pub(crate) enum InitDecision {
     Keep,
     Prune,
-    Raise(FaultSiteId),
+    Raise { index: usize, site: FaultSiteId },
 }
 
 type Temps = HashMap<TempId, CanonValue>;
@@ -402,17 +407,26 @@ fn init_judge(
     p: &mut Temps,
     checks: &mut Vec<InitAction>,
 ) -> Result<InitDecision, DeclineReason> {
+    let mut current = None;
+    let raised = |index: Option<usize>, site| InitDecision::Raise {
+        index: index.expect("verified initial constraint has a predicate index"),
+        site,
+    };
     loop {
         judge = match judge {
+            Judge::Constraint { index, check } => {
+                current = Some(*index);
+                check
+            }
             Judge::Keep => return Ok(InitDecision::Keep),
             Judge::Prune => return Ok(InitDecision::Prune),
-            Judge::Raise(site) => return Ok(InitDecision::Raise(*site)),
+            Judge::Raise(site) => return Ok(raised(current, *site)),
             Judge::Do(stmts, rest) => {
                 if let ControlFlow::Break(site) = init_stmts(stmts, p, |e| {
                     checks.push(e);
                     Ok(())
                 })? {
-                    return Ok(InitDecision::Raise(site));
+                    return Ok(raised(current, site));
                 }
                 rest
             }
@@ -494,7 +508,7 @@ fn walk_init(
         event,
         InitEvent::Raise(_)
             | InitEvent::Generated {
-                decision: InitDecision::Raise(_),
+                decision: InitDecision::Raise { .. },
                 ..
             }
     );
@@ -1136,6 +1150,7 @@ pub fn each_action_stmt<'a>(a: &'a Action, f: &mut dyn FnMut(&'a Stmt)) {
 /// Calls `f` on every statement of a judge, in walk order
 pub fn each_judge_stmt<'a>(j: &'a Judge, f: &mut dyn FnMut(&'a Stmt)) {
     match j {
+        Judge::Constraint { check, .. } => each_judge_stmt(check, f),
         Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
         Judge::Do(stmts, rest) => {
             each_stmt(stmts, f);
@@ -1152,6 +1167,7 @@ pub fn each_judge_stmt<'a>(j: &'a Judge, f: &mut dyn FnMut(&'a Stmt)) {
 pub fn prunes(a: &Action) -> bool {
     fn judge(j: &Judge) -> bool {
         match j {
+            Judge::Constraint { check, .. } => judge(check),
             Judge::Prune => true,
             Judge::Keep | Judge::Raise(_) => false,
             Judge::Do(_, rest) => judge(rest),

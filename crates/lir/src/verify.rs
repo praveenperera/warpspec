@@ -385,7 +385,8 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
     {
         return Err(err("invalid Init generation fault".into()));
     }
-    if !m.meta.unkeyed_init.is_empty() {
+    let constraint_stop = matches!(m.meta.init_stop, Some(crate::ir::InitStop::Constraint(_)));
+    if !m.meta.unkeyed_init.is_empty() || constraint_stop {
         use warpspec_abi::wire::claim::UnkeyedInit;
         let mut places = m
             .meta
@@ -399,9 +400,31 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
             places.extend(0..kept as u64);
         }
         let mut stopped = false;
+        let mut constraint = false;
         for row in &m.meta.unkeyed_init {
             let (at, state) = match row {
                 UnkeyedInit::Pruned { at, state } => (u64::from(*at), state),
+                UnkeyedInit::Constraint {
+                    at, state, fault, ..
+                } => {
+                    let site = fault
+                        .site
+                        .checked_sub(1)
+                        .and_then(|id| usize::try_from(id).ok())
+                        .and_then(|id| m.meta.sites.get(id));
+                    if u64::from(*at) + 1 != m.meta.init_generated
+                        || fault.raised == warpspec_abi::RaisedKind::Unknown
+                        || !site.is_some_and(|s| {
+                            u64::from(s.id) + 1 == fault.site
+                                && s.fault.stage() == warpspec_abi::FaultStage::Constraint
+                                && s.fault.raised() == Some(fault.raised)
+                        })
+                    {
+                        return Err(err("invalid initial constraint fault".into()));
+                    }
+                    constraint = true;
+                    (u64::from(*at), state)
+                }
                 UnkeyedInit::View { at, state, fault } => {
                     if !m.meta.view
                         || u64::from(*at) + 1 != m.meta.init_generated
@@ -420,7 +443,10 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
             places.push(at);
         }
         places.sort_unstable();
-        if stopped != m.meta.view_init_error() || places.into_iter().ne(0..m.meta.init_generated) {
+        if constraint != constraint_stop
+            || stopped != m.meta.view_init_error()
+            || places.into_iter().ne(0..m.meta.init_generated)
+        {
             return Err(err("incomplete initial states".into()));
         }
     }
@@ -698,11 +724,9 @@ impl<P: Purpose> TryFrom<Verified<P>> for GpuModule<P> {
     fn try_from(m: Verified<P>) -> Result<Self, Blocker> {
         if matches!(
             m.meta.init_stop,
-            Some(crate::ir::InitStop::Generation { .. })
+            Some(crate::ir::InitStop::Generation { .. } | crate::ir::InitStop::Constraint(_))
         ) {
-            return Err(runtime(
-                "the model requires replay of an Init generation fault",
-            ));
+            return Err(runtime("the model requires replay of an Init fault"));
         }
         if m.intern.is_some() {
             return Err(interned("the model's values are interned handles"));

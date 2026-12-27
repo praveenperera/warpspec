@@ -1869,6 +1869,13 @@ pub mod claim {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
     pub enum UnkeyedInit {
+        /// The last generated row, where a constraint raised before insertion
+        Constraint {
+            at: u32,
+            state: Vec<u64>,
+            which: Check,
+            fault: Fault,
+        },
         /// The constraint discarded this row before the projection
         Pruned { at: u32, state: Vec<u64> },
         /// The last generated row, where projection stopped Init

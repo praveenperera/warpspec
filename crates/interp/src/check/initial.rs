@@ -23,7 +23,7 @@ use crate::value::{self, Value};
 
 use crate::check::dfid;
 use crate::check::failure::{At, Failure};
-use crate::check::judge::{Breach, Checks, InModel};
+use crate::check::judge::{Breach, Checks, ConstraintError};
 use crate::check::limits::{Limits, Progress};
 use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::init::InitReplay;
@@ -498,8 +498,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does; an unsorted set in a state variable fails both
         // `fingerPrint()` and `errState.toString()`, throwing uncaught (exit 255)
-        let kept = match self.in_model(None, St::Full(&t), 1, &Known::NONE)? {
-            InModel::Kept => {
+        let kept = match self
+            .m
+            .state_constraints_hold(St::Full(&t), 1, &Known::NONE, self.checks)
+        {
+            Ok(true) => {
                 for v in t.iter() {
                     if let Some(err) = value::unprintable_initial(v, self.m.budget()) {
                         return Ok(Initial::Unprintable(err.to_string()));
@@ -521,9 +524,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 }
             }
-            InModel::Pruned => None,
-            InModel::NotBoolean(_, why) => {
-                return Ok(Initial::Raised(why, Raised::NotBoolean));
+            Ok(false) => None,
+            Err(error) => {
+                let (index, why, raised) = match error {
+                    ConstraintError::NotBoolean(i, why) => (i, why, Raised::NotBoolean),
+                    ConstraintError::Raised(i, f) => {
+                        let Some(raised) = Raised::of(&f) else {
+                            return Err(f);
+                        };
+                        (i, CheckError::raised(f)?, raised)
+                    }
+                };
+                self.evidence
+                    .failed_constraint(self.m, State::Built(&t), index, raised)?;
+                return Ok(Initial::Raised(why, raised));
             }
         };
         if kept.is_none() {

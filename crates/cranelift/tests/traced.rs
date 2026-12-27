@@ -185,9 +185,12 @@ fn a_wide_fork_has_a_nonzero_next_fault() {
             slot: 0,
             fault: warpspec_abi::FaultKind::EncodingLimit,
             site: warpspec_abi::FORK_SITE,
-            it: Vec::new(),
+            it: vec![0],
         })
     );
+    let mut seen = Outcomes::default();
+    assert_eq!(compare_ordered("fork", &m, vec![vec![0]], 1, &mut seen), 1);
+    assert_eq!(seen.fork, 1);
 }
 
 /// A saturated slot ABI fixture still reports a nonzero encoding-limit fault on `FORK_SITE`
@@ -309,11 +312,84 @@ fn compare_ordered(
     compared
 }
 
+fn family(next: &str) -> VerifiedModule {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Family.tla");
+    std::fs::write(&path, format!("---- MODULE Family ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0 \\/ x = 1024\nNext == {next}\n====\n")).unwrap();
+    std::fs::write(
+        path.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    source::compile(
+        path.to_str().unwrap(),
+        None,
+        source::VERDICT,
+        Default::default(),
+    )
+    .unwrap()
+    .lir()
+    .unwrap()
+    .clone()
+}
+
+fn families() {
+    // only three members pass on each axis. no successful binding changes the state
+    let m = family(r"(\E a \in 1..1024 : a > x) /\ (\E b \in 1..1024 : b > x) /\ x' = 1");
+    let traced = TracedModel::compile(&m).unwrap();
+    let mut all = Vec::new();
+    traced.traced_successors(&[1021], &mut |slot, t| all.push((slot, t.to_vec())));
+    assert_eq!(all, vec![(0, vec![1]); 9]);
+    let mut prefix = Vec::new();
+    let count = traced.walk(TraceWalk::Builds, &[0], &mut |event| {
+        let Event::Kept {
+            slot,
+            copies,
+            state,
+        } = event
+        else {
+            panic!("{event:?}")
+        };
+        prefix.push((slot, copies, state.to_vec()));
+        ControlFlow::Break(())
+    });
+    assert_eq!(count, 1 << 20);
+    assert_eq!(prefix, [(0, 1 << 20, vec![1])]);
+
+    let mut seen = Outcomes::default();
+    assert_eq!(
+        compare_ordered(
+            "family",
+            &m,
+            vec![vec![1021], vec![1024], vec![0]],
+            3,
+            &mut seen
+        ),
+        3
+    );
+    assert_eq!(seen.kept, 2);
+
+    // a bound variable used by the successor prevents collapsing this product
+    let m = family(r"\E a \in 1..1024 : a > x /\ x' = a");
+    let traced = TracedModel::compile(&m).unwrap();
+    let mut states = Vec::new();
+    traced.traced_successors(&[1021], &mut |_, state| states.push(state[0]));
+    assert_eq!(states, [1022, 1023, 1024]);
+
+    // identical outputs alone are not enough: the inner count depends on the outer binding
+    let m = family(r"\E a \in 1..8 : a > x /\ (\E b \in 1..8 : b > a) /\ x' = 1");
+    let traced = TracedModel::compile(&m).unwrap();
+    let mut states = Vec::new();
+    traced.traced_successors(&[5], &mut |_, state| states.push(state[0]));
+    assert_eq!(states, [1, 1, 1]);
+}
+
 /// The ordered walk Cranelift compiles reports the interpreter's builds, in its order, on
 /// every reachable state: kept successors and their copies, pruned ones passing and failing
 /// their checks, a raising build, a fork past `MULT_MAX`, and family cursors
 #[test]
 fn ordered_walk_matches_the_interpreter() {
+    families();
     let mut seen = Outcomes::default();
     let mut states = 0;
     for name in ["ordered_trace", "trace_constraint_fault"] {

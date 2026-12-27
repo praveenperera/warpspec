@@ -154,7 +154,7 @@ impl VerifiedProgram {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Region {
     InitBody,
-    InitJudge,
+    InitJudge(Option<usize>),
     NextBody,
     NextJudge,
     State,
@@ -168,7 +168,7 @@ impl Region {
     fn phase(self) -> EffectPhase {
         match self {
             Region::InitBody => EffectPhase::Init,
-            Region::InitJudge => EffectPhase::InitCheck,
+            Region::InitJudge(_) => EffectPhase::InitCheck,
             Region::NextBody | Region::NextJudge => EffectPhase::Successor,
             Region::State | Region::Edge | Region::Witness => EffectPhase::State,
         }
@@ -181,7 +181,7 @@ impl Region {
             | Region::State
             | Region::Edge
             | Region::Witness => stage == FaultStage::Next,
-            Region::InitJudge => stage == FaultStage::Constraint,
+            Region::InitJudge(index) => index.is_some() && stage == FaultStage::Constraint,
             Region::NextJudge => {
                 matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
             }
@@ -190,7 +190,7 @@ impl Region {
 
     fn reads_state(self) -> bool {
         match self {
-            Region::InitBody | Region::InitJudge => false,
+            Region::InitBody | Region::InitJudge(_) => false,
             Region::NextBody
             | Region::NextJudge
             | Region::State
@@ -201,7 +201,7 @@ impl Region {
 
     fn judge(self) -> Region {
         match self {
-            Region::InitBody | Region::InitJudge => Region::InitJudge,
+            Region::InitBody | Region::InitJudge(_) => Region::InitJudge(None),
             Region::NextBody
             | Region::NextJudge
             | Region::State
@@ -1185,6 +1185,13 @@ impl Verifier<'_> {
 
     fn judge(&mut self, j: &Judge, r: Region) -> V {
         match j {
+            Judge::Constraint { index, check } => {
+                if !matches!(r, Region::InitJudge(previous) if previous.is_none_or(|p| p < *index))
+                {
+                    return Err(CoreVerifyError::CheckPlan(*index));
+                }
+                self.judge(check, Region::InitJudge(Some(*index)))
+            }
             Judge::Keep | Judge::Prune => Ok(()),
             Judge::Raise(site) => self.site(*site, r),
             Judge::Do(stmts, rest) => {
