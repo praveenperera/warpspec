@@ -34,22 +34,38 @@ fn a_listed_member_is_asked_whether_it_equals_the_value() {
 #[test]
 fn membership_errors_as_tlc_does() {
     for inv in [
-        // nested sets TLC normalizes to compare
         "<<{1, TRUE}>> \\in {<<{1, TRUE}>>}",
         "<<{1, TRUE}>> \\notin {<<{1}>>}",
-        "<<Seq({1})>> \\notin {<<Seq({TRUE})>>}",
-        // a typed model value against a set of numbers or strings
-        "a_A \\notin Nat",
-        "a_A \\notin Int",
-        "a_A \\notin STRING",
-        // a domain whose members TLC sorts to enumerate it
         "\\A s \\in {{0, TRUE}, {0, FALSE}} : 0 \\in s",
         "\\A s \\in {{0, TRUE}, {0, TRUE}} : 0 \\in s",
         "\\E s \\in {{0, TRUE}, {1, TRUE}} : x \\in s",
     ] {
+        initial_error(inv, &spec(inv), CFG, Decline::Incomparable);
+    }
+    let inv = "<<Seq({1})>> \\notin {<<Seq({TRUE})>>}";
+    initial_error(inv, &spec(inv), CFG, Decline::InfiniteSet);
+    for inv in [
+        // a typed model value against a set of numbers or strings
+        "a_A \\notin Nat",
+        "a_A \\notin Int",
+        "a_A \\notin STRING",
+    ] {
         assert_verdict(inv, &spec(inv), CFG, &[], Verdict::Error(75));
     }
 }
+
+fn initial_error(name: &str, tla: &str, cfg: &str, why: Decline) {
+    assert_verdict_declined(
+        name,
+        tla,
+        cfg,
+        why,
+        Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x":"0"})]),
+    );
+}
+
+const NON_SEQUENCE: Decline =
+    Decline::Generation("a Seq membership test on a value without a sequence sort");
 
 /// TLC tests set membership by asking `member.equals(query)` even inside aggregates:
 /// `Any.equals(a_A)` is FALSE while `a_A.equals(Any)` stops with exit 75
@@ -154,12 +170,12 @@ fn packed_sequence_membership_tests_only_reached_elements() {
     assert_verdict("empty sequence in Seq", empty, cfg, &[], Verdict::Ok(2, 4));
     let model = "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES s\nCONSTANTS a_A, u\nInit == s = <<u>>\nNext == s' = IF Len(s) = 1 THEN Append(s, a_A) ELSE s\nInv == s \\notin Seq(Nat)\n====\n";
     let model_cfg = "INIT Init\nNEXT Next\nCONSTANTS a_A = a_A u = u\nINVARIANT Inv\n";
-    assert_verdict(
+    assert_verdict_declined(
         "untyped model value first in Seq(Nat)",
         model,
         model_cfg,
-        &[],
-        Verdict::Ok(2, 3),
+        Decline::Runner("unsupported construct in compiled model"),
+        Answer::passed((2, 3, 2)),
     );
 }
 
@@ -180,6 +196,16 @@ fn function_set_membership_converts_values_as_tlc_does() {
     for inv in [
         "[i \\in {2} |-> x] \\notin Seq({0})",
         "[field |-> x] \\notin Seq({0})",
+    ] {
+        assert_verdict_declined(
+            inv,
+            &one(inv),
+            cfg,
+            NON_SEQUENCE,
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
+        );
+    }
+    for inv in [
         "[a |-> x, b |-> x] \\notin ({0} \\X {0})",
         "[i \\in {\"a\", \"b\"} |-> x] \\notin ({0} \\X {0})",
         "[a |-> x, b |-> x] \\notin ({x} \\X {x})",
@@ -222,6 +248,58 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
     for inv in [
+        "[a |-> 0] # [i \\in 2..1 |-> x]",
+        "[a |-> 0] # <<0, 1>>",
+        "[i \\in 2..1 |-> x] \\notin {[a |-> 0]}",
+        "{[a |-> 0]} # {[i \\in 2..1 |-> 0]}",
+    ] {
+        initial_error(inv, &two(inv), cfg, Decline::Receiver("check equality of"));
+    }
+    let inv = "[i \\in 2..3 |-> x] \\notin Seq({0})";
+    assert_verdict_declined(
+        inv,
+        &two(inv),
+        cfg,
+        NON_SEQUENCE,
+        Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
+    );
+    for inv in [
+        "[i \\in 2..1 |-> x] # [a |-> 0]",
+        "[a |-> 0] # <<>>",
+        "<<0, 1>> # [a |-> 0]",
+    ] {
+        assert_verdict_declined(
+            inv,
+            &two(inv),
+            cfg,
+            Decline::Receiver("check equality of"),
+            Answer::passed((2, 3, 2)),
+        );
+    }
+    let inv = "[i \\in 2..3 |-> x] \\notin ({0} \\X {0})";
+    assert_verdict_declined(
+        inv,
+        &two(inv),
+        cfg,
+        Decline::Generation("membership of a function or dynamic value in a Cartesian product"),
+        Answer::passed((2, 3, 2)),
+    );
+    for inv in [
+        "<<>> \\notin [a: {0}]",
+        "[i \\in {} |-> x] \\notin [a: {0}]",
+        "[i \\in 2..1 |-> x] \\notin ({0} \\X {0})",
+        "[i \\in 2..1 |-> x] \\in Seq({0})",
+        "[i \\in (2..1) \\cup {} |-> x] \\notin [a: {0}]",
+        "[i \\in DOMAIN [j \\in {} |-> 0] |-> x] \\notin [a: {0}]",
+        "[i \\in 2..1, j \\in {1} |-> x] \\notin [a: {0}]",
+        "([i \\in 2..1 |-> x] @@ <<>>) \\notin [a: {0}]",
+        "(CHOOSE f \\in [{} -> {0}] : TRUE) \\notin [a: {0}]",
+        "[i \\in 2..1 |-> x] = <<>>",
+    ] {
+        assert_verdict(inv, &two(inv), cfg, &[], Verdict::Ok(2, 3));
+    }
+
+    for inv in [
         "[i \\in 2..1 |-> x] \\notin [a: {0}]",
         "[i \\in 1..0 |-> x] \\notin [a: {0}]",
         "[i \\in 2..1 |-> 0] \\notin [a: {0}]",
@@ -234,34 +312,10 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
         "[i \\in DOMAIN [j \\in 2..1 |-> 0] |-> x] \\notin [a: {0}]",
         "[[i \\in 2..1 |-> x] EXCEPT ![1] = 0] \\notin [a: {0}]",
         "(CHOOSE f \\in [2..1 -> {0}] : TRUE) \\notin [a: {0}]",
-        "[a |-> 0] # [i \\in 2..1 |-> x]",
-        "[a |-> 0] # <<0, 1>>",
-        "[i \\in 2..1 |-> x] \\notin {[a |-> 0]}",
         "{[i \\in 2..1 |-> 0]} \\notin SUBSET [a: {0}]",
         "[r |-> [i \\in 2..1 |-> 0]] \\notin [r: [a: {0}]]",
-        "{[a |-> 0]} # {[i \\in 2..1 |-> 0]}",
-        "[i \\in 2..3 |-> x] \\notin Seq({0})",
     ] {
         assert_verdict(inv, &two(inv), cfg, &[], Verdict::Error(75));
-    }
-
-    for inv in [
-        "<<>> \\notin [a: {0}]",
-        "[i \\in {} |-> x] \\notin [a: {0}]",
-        "[i \\in 2..1 |-> x] \\notin ({0} \\X {0})",
-        "[i \\in 2..1 |-> x] \\in Seq({0})",
-        "[i \\in (2..1) \\cup {} |-> x] \\notin [a: {0}]",
-        "[i \\in DOMAIN [j \\in {} |-> 0] |-> x] \\notin [a: {0}]",
-        "[i \\in 2..1, j \\in {1} |-> x] \\notin [a: {0}]",
-        "([i \\in 2..1 |-> x] @@ <<>>) \\notin [a: {0}]",
-        "(CHOOSE f \\in [{} -> {0}] : TRUE) \\notin [a: {0}]",
-        "[i \\in 2..1 |-> x] # [a |-> 0]",
-        "[a |-> 0] # <<>>",
-        "<<0, 1>> # [a |-> 0]",
-        "[i \\in 2..1 |-> x] = <<>>",
-        "[i \\in 2..3 |-> x] \\notin ({0} \\X {0})",
-    ] {
-        assert_verdict(inv, &two(inv), cfg, &[], Verdict::Ok(2, 3));
     }
 
     // Holds on x = 0 (`{}` has `domain != null`), stops on successor x = 1 (`2..1` has `intv != null`)
@@ -295,15 +349,14 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
         assert_verdict(name, tla, cfg, &[], Verdict::Error(75));
     }
 
-    // Ambiguous state variable holding both `<<>>` and `[i \in 2..1 |-> 0]` is refused rather
-    // than answering differently from TLC on `toRcd()`
+    // the successor holds an interval function, so its record conversion fails
     let mixed = "---- MODULE M ----\nEXTENDS Integers\nVARIABLES f, s\nInit == f = <<>> /\\ s = 0\nNext == f' = [i \\in 2..1 |-> 0] /\\ s' = 1\nInv == f \\notin [a: {0}]\n====\n";
     assert_verdict(
         "mixed empty tuple and empty interval var",
         mixed,
         cfg,
         &[],
-        Verdict::Refused,
+        Verdict::ErrorTrace(76, "s", &["0", "1"]),
     );
 }
 
@@ -357,30 +410,32 @@ fn set_filter_normalization_and_union_membership_match_tlc() {
             "---- MODULE M ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\n{extra}\nInv == {inv}\n====\n"
         )
     };
-    for (what, extra, inv, want) in [
+    for (what, inv) in [
         (
             "lazy_subset_true",
-            "",
             r"{0} \subseteq {i \in {0, TRUE} : x = x}",
-            Verdict::Error(75),
         ),
         (
             "subset_filter_product_empty",
-            "",
             r"{} \subseteq ({i \in {0, TRUE} : x = x} \X {})",
-            Verdict::Error(75),
         ),
+    ] {
+        initial_error(what, &model("", inv), cfg, Decline::Incomparable);
+    }
+    let inv = r"{} \in {i \in SUBSET {0, TRUE} : x = x}";
+    assert_verdict_declined(
+        "filter_over_lazy_subset_stays_lazy",
+        &model("", inv),
+        cfg,
+        Decline::Incomparable,
+        Answer::passed((2, 3, 2)),
+    );
+    for (what, extra, inv, want) in [
         (
             "assume_lazy_filter",
             r"ASSUME {} \in SUBSET {i \in {1, TRUE} : FALSE}",
             "TRUE",
             Verdict::Error(10),
-        ),
-        (
-            "filter_over_lazy_subset_stays_lazy",
-            "",
-            r"{} \in {i \in SUBSET {0, TRUE} : x = x}",
-            Verdict::Ok(2, 3),
         ),
         (
             "filter_tests_only_the_requested_family",
@@ -462,12 +517,12 @@ fn a_union_through_an_operator_or_name_stays_lazy() {
             r"(x = x) /\ (TRUE \in (S \cup {TRUE}))",
         ),
     ] {
-        assert_verdict_declined(
+        assert_verdict(
             what,
             &r20_model(extra, inv),
             R20_CFG,
-            Decline::Receiver(r"\cup"),
-            Answer::passed((2, 3, 2)),
+            &[],
+            Verdict::Ok(2, 3),
         );
     }
 }
@@ -482,6 +537,30 @@ fn a_union_through_an_operator_or_name_stays_lazy() {
 #[test]
 fn a_union_through_a_conditional_let_or_name_stays_lazy() {
     let ok = Verdict::Ok(2, 3);
+    let lazy =
+        Decline::Identity("membership in a set whose lazy TLC form the syntax does not tell");
+    for (what, extra, inv) in [
+        (
+            "union_if_either",
+            "",
+            r"TRUE \in ((IF x = 0 THEN SUBSET {2} ELSE {TRUE}) \cup {TRUE})",
+        ),
+        (
+            "union_if_either_named",
+            r"S(c) == IF c THEN SUBSET {2} ELSE {TRUE}",
+            r"TRUE \in (LET T == S(x = 0) IN T \cup {TRUE})",
+        ),
+    ] {
+        assert_verdict_declined(
+            what,
+            &r20_model(extra, inv),
+            R20_CFG,
+            lazy,
+            Answer::passed((2, 3, 2)),
+        );
+    }
+    let inv = r"3 \notin ((IF x = 0 THEN SUBSET {2} ELSE {1, 2}) \cup {4})";
+    initial_error("union_if_either_miss", &r20_model("", inv), R20_CFG, lazy);
     for (what, extra, inv, want) in [
         (
             "union_if",
@@ -531,24 +610,6 @@ fn a_union_through_a_conditional_let_or_name_stays_lazy() {
             r"(x = x) /\ (TRUE \in (((SUBSET {2}) \cap (SUBSET {3})) \cup {TRUE}))",
             ok,
         ),
-        (
-            "union_if_either",
-            "",
-            r"TRUE \in ((IF x = 0 THEN SUBSET {2} ELSE {TRUE}) \cup {TRUE})",
-            ok,
-        ),
-        (
-            "union_if_either_named",
-            r"S(c) == IF c THEN SUBSET {2} ELSE {TRUE}",
-            r"TRUE \in (LET T == S(x = 0) IN T \cup {TRUE})",
-            ok,
-        ),
-        (
-            "union_if_either_miss",
-            "",
-            r"3 \notin ((IF x = 0 THEN SUBSET {2} ELSE {1, 2}) \cup {4})",
-            Verdict::ErrorTrace(75, "x", &["0"]),
-        ),
     ] {
         assert_verdict(what, &r20_model(extra, inv), R20_CFG, &[], want);
     }
@@ -560,18 +621,19 @@ fn a_union_through_a_conditional_let_or_name_stays_lazy() {
 /// states. Each confirmed with TLC 2026.11.28
 #[test]
 fn membership_in_a_constant_set_of_one_shape_matches_tlc() {
+    let inv = r"(x = x) /\ ([a |-> TRUE] \notin T)";
+    initial_error(
+        "record_wrong_kind",
+        &r20_model("T == {[a |-> 1], [a |-> 2]}", inv),
+        R20_CFG,
+        Decline::SetOrder,
+    );
     for (what, extra, inv, want) in [
         (
             "tuple_pairs",
             "T == { <<i, 0>> : i \\in 1..4096 }\nASSUME \\A i \\in 1..4096 : <<i, 0>> \\in T",
             r"(x = x) /\ (<<4097, 0>> \notin T)",
             Verdict::Ok(2, 3),
-        ),
-        (
-            "record_wrong_kind",
-            "T == {[a |-> 1], [a |-> 2]}",
-            r"(x = x) /\ ([a |-> TRUE] \notin T)",
-            Verdict::ErrorTrace(75, "x", &["0"]),
         ),
         (
             "tuple_vs_string",

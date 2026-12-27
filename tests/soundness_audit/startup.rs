@@ -8,7 +8,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, assert_verdict_declined, forced};
+use crate::evaluation_order::{self as audit, Decline as Stop};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, check_modes, write_spec,
@@ -148,13 +149,29 @@ fn subseteq_stops_at_the_first_missing_element() {
         )
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS m = m t = a_1\n";
-    for b in BACKENDS {
-        assert_ok(check(&spec("{{m}, {m,t}}"), cfg, None, b), 2, 5, b);
-        let (code, v) = check(&spec("{{m}, {t}, {m,t}}"), cfg, None, b);
-        assert_eq!(code, Some(76), "{b}: {v}");
-        assert_eq!(v["result"], "error", "{b}: {v}");
-        assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{b}: {v}");
-    }
+    let why = Stop::Runner("unsupported construct in compiled model");
+    audit::assert_verdict_declined(
+        "missing",
+        &spec("{{m}, {m,t}}"),
+        cfg,
+        why,
+        audit::Answer::passed((2, 5, 2)),
+    );
+    audit::assert_verdict_declined(
+        "typed",
+        &spec("{{m}, {t}, {m,t}}"),
+        cfg,
+        why,
+        audit::Answer::invariant_error(
+            76,
+            "Inv",
+            (3, 3, 2),
+            &[
+                serde_json::json!({"s":"{m, a_1}"}),
+                serde_json::json!({"s":"{a_1}"}),
+            ],
+        ),
+    );
 }
 
 /// TLC refuses a conjunct `<><<A>>_v` under no `[]`, whatever its subscript, as it
@@ -401,14 +418,13 @@ fn a_substitution_of_an_overridden_definition_is_refused() {
     );
 }
 
-/// TLC checks the cfg's INVARIANT, POSTCONDITION and the like by the definition's written
 /// TLC checks a cfg-named invariant or postcondition by its own written body, past a
 /// module-scoped override of it: `Inv <-[M] Other` keeps `Inv`'s written body and fails on
 /// the initial state (exit 12), `K <-[Helper] Step` keeps `K == 0` and stops evaluating
-/// invariant `K` on the initial state (exit 75), and `PC <-[M] R` is still refused (exit 1,
-/// since POSTCONDITION does not keep a separate written body)
+/// invariant `K` on the initial state (exit 75), and `PC <-[M] R` still checks
+/// the false postcondition (exit 10)
 #[test]
-fn a_cfg_name_with_a_scoped_override_is_refused() {
+fn cfg_names_keep_their_written_bodies_past_scoped_overrides() {
     let tla = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nOther == TRUE\nInv == x = 1\nPC == TLCGet(\"distinct\") = 2\nR == TRUE\n====\n";
     let cfg_inv = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Inv <-[M] Other\n";
     for b in BACKENDS {
@@ -419,17 +435,50 @@ fn a_cfg_name_with_a_scoped_override_is_refused() {
         }
     }
     let cfg_pc = "INIT Init\nNEXT Next\nPOSTCONDITION PC\nCONSTANT PC <-[M] R\n";
-    assert_stops(tla, cfg_pc, &[], 1);
+    for b in EVERY_BACKEND {
+        for (at, (code, v)) in check_modes(tla, cfg_pc, &[], b) {
+            assert_eq!(code, Some(10), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["violation"]["kind"], "postcondition", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "PC", "{at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
     let helper = "---- MODULE Helper ----\nK == 0\n====\n";
     let tla = "---- MODULE M ----\nEXTENDS Naturals, Helper\nVARIABLE x\nInit == x = 0\nNext == x' = x\nStep == x' = x\n====\n";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT K\nCONSTANT K <-[Helper] Step\n";
-    assert_verdict(
-        "scoped override on non-boolean constant invariant",
-        tla,
-        cfg,
-        &[("Helper", helper)],
-        Verdict::ErrorTrace(75, "x", &["0"]),
-    );
+    check_non_boolean_invariant(tla, cfg, &[("Helper", helper)], "K");
+}
+
+// the packed invariant bit cannot represent the non-boolean replay error
+fn check_non_boolean_invariant(tla: &str, cfg: &str, others: &[(&str, &str)], name: &str) {
+    for b in EVERY_BACKEND {
+        for (at, (code, v)) in check_modes(tla, cfg, others, b) {
+            if forced(b) {
+                audit::assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    Stop::Generation(
+                        "unsupported feature: an invariant that evaluates to a non-boolean value",
+                    ),
+                );
+            } else {
+                audit::assert_answer(
+                    &at,
+                    code,
+                    &v,
+                    &audit::Answer::invariant_error(
+                        75,
+                        name,
+                        (1, 1, 1),
+                        &[serde_json::json!({"x":"0"})],
+                    ),
+                );
+            }
+        }
+    }
 }
 
 /// TLC refuses each of these as it reads the cfg (exit 151): an INVARIANT substituted by a
@@ -499,16 +548,11 @@ fn subseteq_compares_a_lone_left_element_only_where_the_right_side_does() {
         )
     };
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\nINVARIANT Inv\n";
-    let passes = (Verdict::Ok(2, 3), Answer::new(0, (2, 3, 2)));
-    let at_first = (
-        Verdict::Error(75),
-        Answer::new(75, (1, 1, 1)).trace(&["x = 0"]),
-    );
-    let at_step = (
-        Verdict::ErrorTrace(76, "x", &["0", "1"]),
-        Answer::new(76, (2, 2, 2)).trace(&["x = 0", "x = 1"]),
-    );
-    for (guard, of, (want, answer)) in [
+    let passes = audit::Answer::passed((2, 3, 2));
+    let trace = [serde_json::json!({"x":"0"}), serde_json::json!({"x":"1"})];
+    let at_first = audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &trace[..1]);
+    let at_step = audit::Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+    for (guard, of, answer) in [
         ("x = 0", "{}", passes),
         ("x = 1", "{}", passes),
         ("x = 0", "{m}", passes),
@@ -518,8 +562,7 @@ fn subseteq_compares_a_lone_left_element_only_where_the_right_side_does() {
         ("x = 0", "{{0, 2, 3}}", at_step),
     ] {
         let what = format!("{guard} / {of}");
-        let why = Decline::MixedSet;
-        assert_verdict_declined(&what, &spec(guard, of), cfg, &[], why, want, &answer);
+        audit::assert_verdict_declined(&what, &spec(guard, of), cfg, Stop::SetOrder, answer);
     }
 }
 
@@ -885,12 +928,16 @@ fn record_membership_compares_fields_in_tlc_order() {
     };
     let plain = "INIT Init\nNEXT Next\n";
     let checked = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    for b in BACKENDS {
+    audit::assert_verdict_declined(
+        "record comparison",
+        &inv(differs),
+        checked,
+        Stop::Receiver("check equality of"),
+        audit::Answer::passed((1, 2, 1)),
+    );
+    for b in EVERY_BACKEND {
         for (at, r) in check_modes(&assume(differs), plain, &[], b) {
             assert_ok(r, 1, 2, &format!("ASSUME {at}"));
-        }
-        for (at, r) in check_modes(&inv(differs), checked, &[], b) {
-            assert_ok(r, 1, 2, &format!("invariant {at}"));
         }
         for (at, (code, v)) in check_modes(&assume(stops), plain, &[], b) {
             assert_eq!(code, Some(10), "ASSUME {at}: {v}");
@@ -1084,12 +1131,8 @@ fn substituted_invariant_definition_evaluates_on_states() {
     let builtin_cfg =
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT Other <- FALSE\nINVARIANT Other\n";
     let valued_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT K = 1\nCONSTANT Other <- K\nINVARIANT Other\n";
-    for b in BACKENDS {
-        for (at, (code, v)) in check_modes(&num_tla, subst_cfg, &[], b) {
-            assert_eq!(code, Some(75), "num_subst {at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Other", "num_subst {at}: {v}");
-            assert_eq!(xs(&v), [0], "num_subst {at}: {v}");
-        }
+    check_non_boolean_invariant(&num_tla, subst_cfg, &[], "Other");
+    for b in EVERY_BACKEND {
         for (label, tla) in [
             ("false_subst", &false_tla),
             ("comp_false_subst", &comp_false_tla),
@@ -1112,8 +1155,7 @@ fn substituted_invariant_definition_evaluates_on_states() {
 /// failing `<>(1 \div 0 = 0)` is never evaluated and the safety check passes (exit 0, 2
 /// distinct, 3 generated), while a temporal PROPERTY makes TLC stop on it building the
 /// tableau (exit 255). Each confirmed with TLC 2026.11.28. Under `--skip-liveness` (compact
-/// and spill) no tableau is checked, and the run stops on the SPECIFICATION's `<>`, which
-/// it cannot check otherwise (exit 1)
+/// and spill) only safety is checked (exit 0, 2 distinct, 3 generated)
 #[test]
 fn a_specification_temporal_conjunct_is_evaluated_only_with_a_tableau() {
     let tla = "---- MODULE M ----\nEXTENDS Naturals, Sequences, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nSpec == Init /\\ [][Next]_x /\\ <> (1 \\div 0 = 0)\nInv == x \\in {0, 1}\nP1 == <> (x = 1)\nP2 == [][x' >= x]_x\nP3 == x = 0\nP4 == [](x \\in {0, 1})\n====\n";
@@ -1133,7 +1175,7 @@ fn a_specification_temporal_conjunct_is_evaluated_only_with_a_tableau() {
         &format!("{head}PROPERTY P1\n"),
         &[],
         Verdict::Error(255),
-        Verdict::Error(1),
+        Verdict::Ok(2, 3),
     );
 }
 
@@ -1164,7 +1206,12 @@ fn a_constant_named_like_a_state_reading_operator_stays_constant() {
         for (at, (code, v)) in check_modes(&level, cfg, &[], b) {
             let at = format!("level {at}");
             if forced(b) {
-                Decline::RegisterOrder.assert(&at, code, &v);
+                audit::assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    Stop::Generation(r#"unsupported effect: the named TLC register "level""#),
+                );
                 continue;
             }
             Answer::new(0, (3, 6, 1))

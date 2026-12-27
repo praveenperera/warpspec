@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{self as audit, Decline as Stop};
 use crate::gen_error_class::{Answer, Decline, check_every_mode, forced_run};
 use crate::harness::{counts, json, run};
 use crate::support::{
@@ -40,10 +41,48 @@ fn first(v: &Value) -> Value {
     v["trace"][0]["tla"]["v"].clone()
 }
 
+const UNBUILT: Stop = Stop::Runner("unsupported construct in compiled model");
+const MIXED: Stop =
+    Stop::Runner("comparison of mixed value kinds depends on TLC's Java class order");
+
+fn declined(dir: &Path, name: &str, tla: &str, cfg: &str, why: Stop, want: audit::Answer) {
+    check_every_mode(dir, name, tla, cfg, |at, code, v| {
+        if forced_run(at) {
+            audit::assert_declined(at, code, v, why);
+        } else {
+            audit::assert_answer(at, code, v, &want);
+        }
+    });
+}
+
 /// TLC 2.19 stops (exit 75) on the first initial state, which it names
 #[test]
 fn membership_tlc_cannot_compare_is_its_error() {
     let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(
+            dir.path(),
+            "NotSet",
+            r"v \in 0..1",
+            r"<<v>> \notin SUBSET {1}",
+            b,
+        );
+        if audit::forces_compiled(b) {
+            audit::assert_declined(
+                b,
+                code,
+                &v,
+                Stop::Generation("membership in a powerset of a value that may be no set"),
+            );
+        } else {
+            audit::assert_answer(
+                b,
+                code,
+                &v,
+                &audit::Answer::invariant_error(75, "Inv", (1, 2, 1), &[json!({"v":"0"})]),
+            );
+        }
+    }
     let cases = [
         // the five cases of issue #52
         ("RecCmp", r"v \in 0..1", r#"[a |-> v] /= [a |-> TRUE]"#, "0"),
@@ -109,7 +148,6 @@ fn membership_tlc_cannot_compare_is_its_error() {
         ),
         ("NotSeq", r"v \in 0..1", r"v \notin Seq(Nat)", "0"),
         ("NotRecord", r"v \in 0..1", r"<<v>> \notin [a : Nat]", "0"),
-        ("NotSet", r"v \in 0..1", r"<<v>> \notin SUBSET {1}", "0"),
         // a sequence's domain 1..1 against a domain of strings
         (
             "SeqDomain",
@@ -135,26 +173,28 @@ fn membership_tlc_cannot_compare_is_its_error() {
     }
 }
 
-/// The same errors in an invariant of constants alone, which TLC raises before it reports
-/// any state, as the generator does folding it
+/// TLC shows the initial state for a fingerprint error and omits it for a module error
 #[test]
 fn membership_tlc_cannot_compare_constants_is_its_error() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
-        ("ConstNested", r#"<<1, 2>> \notin {<<1, "a">>}"#),
-        ("ConstNotSeq", r"1 \notin Seq(Nat)"),
-        ("ConstNotRecord", r"<<1>> \notin [a : Nat]"),
-        ("ConstNotSet", r"<<1>> \notin SUBSET {1}"),
-        ("ConstNotString", r"1 \notin STRING"),
+        ("ConstNested", r#"<<1, 2>> \notin {<<1, "a">>}"#, true),
+        ("ConstNotSeq", r"1 \notin Seq(Nat)", false),
+        ("ConstNotRecord", r"<<1>> \notin [a : Nat]", true),
+        ("ConstNotSet", r"<<1>> \notin SUBSET {1}", true),
+        ("ConstNotString", r"1 \notin STRING", false),
     ];
-    for b in BACKENDS {
-        for (name, inv) in cases {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (name, inv, shown) in cases {
             let (code, v) = check(dir.path(), name, "v = 0", inv, b);
-            assert_eq!(code, Some(75), "{name} {b}: {v}");
-            assert_eq!(v["result"], "error", "{name} {b}: {v}");
-            assert_eq!(v["trace"], Value::Null, "{name} {b}: {v}");
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(msg.contains("raises TLC's error"), "{name} {b}: {v}");
+            let state = [json!({"v":"0"})];
+            let want = audit::Answer::invariant_error(
+                75,
+                "Inv",
+                (1, 1, 1),
+                if shown { &state } else { &[] },
+            );
+            audit::assert_answer(&format!("{name} {b}"), code, &v, &want);
         }
     }
 }
@@ -268,7 +308,12 @@ fn membership_tlc_decides_by_its_order_stops_the_run() {
         let (code, v) = check(dir.path(), "MixedModel", "v = 0", r#""a" \notin {1, M}"#, b);
         assert_eq!(code, Some(75), "MixedModel {b}: {v}");
         assert_eq!(v["result"], "error", "MixedModel {b}: {v}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "MixedModel {b}: {v}");
+        audit::assert_answer(
+            b,
+            code,
+            &v,
+            &audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"v":"0"})]),
+        );
 
         // TLC stops on the initial state v = (0 :> 1 @@ 1 :> 1) with exit 75
         let (code, v) = check(
@@ -449,6 +494,113 @@ fn stops_or_declines(dir: &Path, cases: &[(&str, &str, &str, &str, &str)], why: 
     }
 }
 
+#[test]
+fn initial_membership_preserves_the_failing_state_and_counts() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, defs, init, inv, state, why, totals) in [
+        (
+            "RecShapeVariant",
+            "Unused == [a |-> 0, z |-> 0]",
+            r"v \in {[a |-> 0, z |-> 1], [b |-> 0]}",
+            r"~(v \in [a : {FALSE}, b : {1}])",
+            "[a |-> 0, z |-> 1]",
+            UNBUILT,
+            (2, 2, 1),
+        ),
+        (
+            "RuntimeSubsetOrder",
+            "",
+            "v = 1",
+            r"~({<<v, 1>>, <<0, 2>>} \subseteq {<<0, TRUE>>})",
+            "1",
+            Stop::Receiver("test inclusion of"),
+            (1, 1, 1),
+        ),
+        (
+            "RuntimeSubsetOrderRev",
+            "",
+            "v = 1",
+            r"~({<<0, 2>>, <<v, 1>>} \subseteq {<<0, TRUE>>})",
+            "1",
+            Stop::Receiver("test inclusion of"),
+            (1, 1, 1),
+        ),
+        (
+            "RuntimePowerOrder",
+            "",
+            "v = 1",
+            r"~({<<v, 1>>, <<0, 2>>} \in SUBSET {<<0, TRUE>>})",
+            "1",
+            Stop::Receiver("test inclusion of"),
+            (1, 1, 1),
+        ),
+        (
+            "ConstPowerOrder",
+            "",
+            "v = 1",
+            r"v = 1 /\ ~({<<1, 1>>, <<0, 2>>} \in SUBSET {<<0, TRUE>>})",
+            "1",
+            Stop::Receiver("test inclusion of"),
+            (1, 1, 1),
+        ),
+        (
+            "ConstPowerUnsorted",
+            "",
+            "v = 1",
+            r#"v = 1 /\ ~({100, "a"} \in SUBSET (0..15))"#,
+            "1",
+            Stop::Incomparable,
+            (1, 1, 1),
+        ),
+        (
+            "RuntimePowerUnsorted",
+            "",
+            "v = 100",
+            r#"~({v, "a"} \in SUBSET (0..15))"#,
+            "100",
+            Stop::Incomparable,
+            (1, 1, 1),
+        ),
+        (
+            "BitsetPowerUnsorted",
+            "",
+            r"v \in {1, 2}",
+            r#"~({100, IF v = 2 THEN "a" ELSE 100} \in SUBSET (0..15))"#,
+            "2",
+            Stop::RuntimeSort,
+            (2, 2, 1),
+        ),
+        (
+            "ExceptEmptyTuple",
+            "",
+            "v = 1",
+            r"[<<>> EXCEPT ![M] = 3] = <<>> /\ v = 1",
+            "1",
+            Stop::Identity("an EXCEPT at a non-integer key of a tuple"),
+            (1, 1, 1),
+        ),
+        (
+            "ExceptRecordModel",
+            "",
+            "v = 1",
+            r"[[a |-> 2] EXCEPT ![M] = 3] = [a |-> 2] /\ v = 1",
+            "1",
+            Stop::Identity("an EXCEPT at a non-string key of a record"),
+            (1, 1, 1),
+        ),
+    ] {
+        let (tla, cfg) = spec(name, defs, init, inv);
+        declined(
+            dir.path(),
+            name,
+            &tla,
+            &cfg,
+            why,
+            audit::Answer::invariant_error(75, "Inv", totals, &[json!({"v":state})]),
+        );
+    }
+}
+
 /// A run's distinct, generated and depth counts
 type Counts = (u64, u64, u64);
 
@@ -561,13 +713,6 @@ fn record_set_membership_follows_tlc_field_order() {
                 r"v = 0 /\ ~([a |-> 0, z |-> 1] \in [a : {FALSE}, b : {1}])",
                 "0",
             ),
-            (
-                "RecShapeVariant",
-                first_a,
-                r"v \in {[a |-> 0, z |-> 1], [b |-> 0]}",
-                r"~(v \in [a : {FALSE}, b : {1}])",
-                "[a |-> 0, z |-> 1]",
-            ),
         ],
     );
 }
@@ -660,87 +805,37 @@ fn except_sees_domains_through_definitions() {
 #[test]
 fn subset_and_powerset_follow_tlc_order_and_sort() {
     let dir = tempfile::tempdir().expect("temp dir");
-    stops_everywhere(
-        dir.path(),
-        &[
-            (
-                "RuntimeSubsetOrder",
-                "",
-                "v = 1",
-                r"~({<<v, 1>>, <<0, 2>>} \subseteq {<<0, TRUE>>})",
-                "1",
-            ),
-            (
-                "RuntimeSubsetOrderRev",
-                "",
-                "v = 1",
-                r"~({<<0, 2>>, <<v, 1>>} \subseteq {<<0, TRUE>>})",
-                "1",
-            ),
-            (
-                "RuntimePowerOrder",
-                "",
-                "v = 1",
-                r"~({<<v, 1>>, <<0, 2>>} \in SUBSET {<<0, TRUE>>})",
-                "1",
-            ),
-            (
-                "ConstPowerOrder",
-                "",
-                "v = 1",
-                r"v = 1 /\ ~({<<1, 1>>, <<0, 2>>} \in SUBSET {<<0, TRUE>>})",
-                "1",
-            ),
-            (
-                "ConstPowerUnsorted",
-                "",
-                "v = 1",
-                r#"v = 1 /\ ~({100, "a"} \in SUBSET (0..15))"#,
-                "1",
-            ),
-            (
-                "RuntimePowerUnsorted",
-                "",
-                "v = 100",
-                r#"~({v, "a"} \in SUBSET (0..15))"#,
-                "100",
-            ),
-            (
-                // a state holding `{100, "a"}` stops TLC's fingerprint before any invariant
-                "BitsetPowerUnsorted",
-                "",
-                r"v \in {1, 2}",
-                r#"~({100, IF v = 2 THEN "a" ELSE 100} \in SUBSET (0..15))"#,
-                "2",
-            ),
-        ],
-    );
-    passes_everywhere(
-        dir.path(),
-        &[
-            (
-                "RuntimeSubsetOrderBefore",
-                "",
-                "v = 0",
-                r"~({<<v, 1>>, <<1, 2>>} \subseteq {<<1, TRUE>>})",
-                (1, 2, 1),
-            ),
-            (
-                "RuntimePowerOrderBefore",
-                "",
-                "v = 0",
-                r"~({<<v, 1>>, <<1, 2>>} \in SUBSET {<<1, TRUE>>})",
-                (1, 2, 1),
-            ),
-            (
-                "LiteralSetOfSets",
-                "",
-                "v = 1",
-                r"~({<<v, 1>>, <<0, 2>>} \in {{}, {<<0, TRUE>>}})",
-                (1, 2, 1),
-            ),
-        ],
-    );
+
+    for (name, init, inv, operation) in [
+        (
+            "RuntimeSubsetOrderBefore",
+            "v = 0",
+            r"~({<<v, 1>>, <<1, 2>>} \subseteq {<<1, TRUE>>})",
+            "test inclusion of",
+        ),
+        (
+            "RuntimePowerOrderBefore",
+            "v = 0",
+            r"~({<<v, 1>>, <<1, 2>>} \in SUBSET {<<1, TRUE>>})",
+            "test inclusion of",
+        ),
+        (
+            "LiteralSetOfSets",
+            "v = 1",
+            r"~({<<v, 1>>, <<0, 2>>} \in {{}, {<<0, TRUE>>}})",
+            "check equality of",
+        ),
+    ] {
+        let (tla, cfg) = spec(name, "", init, inv);
+        declined(
+            dir.path(),
+            name,
+            &tla,
+            &cfg,
+            Stop::Receiver(operation),
+            audit::Answer::passed((1, 2, 1)),
+        );
+    }
 }
 
 /// TLC represents `[i \in {1} |-> 2]`, `[i \in {1, 2} |-> 2]`, `[i \in {"a"} |-> 2]`, and
@@ -805,20 +900,6 @@ fn except_listed_domains_and_nested_intervals() {
                 "F == [j \\in {0} |-> [i \\in {} |-> 2]]",
                 "v = 1",
                 r"[[F EXCEPT ![0] = [i \in 1..0 |-> 2]] EXCEPT ![0][M] = 3] = [F EXCEPT ![0] = [i \in 1..0 |-> 2]] /\ v = 1",
-                "1",
-            ),
-            (
-                "ExceptEmptyTuple",
-                "",
-                "v = 1",
-                r"[<<>> EXCEPT ![M] = 3] = <<>> /\ v = 1",
-                "1",
-            ),
-            (
-                "ExceptRecordModel",
-                "",
-                "v = 1",
-                r"[[a |-> 2] EXCEPT ![M] = 3] = [a |-> 2] /\ v = 1",
                 "1",
             ),
             (
@@ -887,7 +968,47 @@ fn union_with_infinite_set_preserves_tlc_order() {
     );
 }
 
-/// TLC's counts where a [`Step`] holds: both states, three generated, depth 2
+/// Check a step whose compiled execution must stop before producing an answer
+pub(crate) fn declined_step(dir: &Path, case: Step, why: Stop, trace: &[Value]) {
+    let Step {
+        name,
+        defs,
+        inv,
+        f,
+        want,
+    } = case;
+    let (vars, init, next) = match f {
+        None => ("v", String::new(), String::new()),
+        Some((first, second)) => (
+            "v, f",
+            format!(" /\\ f = {first}"),
+            format!(" /\\ f' = {second}"),
+        ),
+    };
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS m, n, t\nVARIABLES {vars}\n{defs}\nInit == v = 0{init}\nNext == v' = 1{next}\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS m = m n = n t = A_t\n";
+    let answer = match want {
+        Tlc::Holds(n) => audit::Answer::passed(n),
+        Tlc::Errs | Tlc::StopsUnsure => audit::Answer::invariant_error(76, "Inv", (2, 2, 2), trace),
+    };
+    declined(dir, name, &tla, cfg, why, answer);
+}
+
+#[test]
+fn a_lazy_interval_misses_an_untyped_model_key_before_application() {
+    let dir = tempfile::tempdir().unwrap();
+    steps_follow_tlc(
+        dir.path(),
+        &[Step::new(
+            "ExceptUnionEmptyRT",
+            r"[[i \in {} \cup 1..v |-> i] EXCEPT ![m] = 3][1] = 1",
+            STEP,
+        )],
+    );
+}
+
 const STEP: Tlc = Tlc::Holds((2, 3, 2));
 
 /// TLC's `OPCODE_cup` builds a reducible operand's union on that operand: `{} \cup S` is S
@@ -1005,21 +1126,6 @@ fn function_sets_and_products_follow_tlc_key_order() {
                 r"~([i \in {2, 3} |-> 1] \in (Nat \X Nat))",
                 STEP,
             ),
-            Step::new(
-                "MembershipProductKeyRt",
-                r"~([i \in {2, 3} |-> v] \in (Nat \X Nat))",
-                STEP,
-            ),
-            Step::new(
-                "MembershipProductMvKeyRt",
-                r"~([i \in {m, 1} |-> v] \in (Nat \X Nat))",
-                Tlc::Errs,
-            ),
-            Step::new(
-                "MembershipSeqKeyRt",
-                r"~([i \in {2} |-> v] \in Seq(Nat))",
-                Tlc::Errs,
-            ),
         ],
     );
 }
@@ -1060,28 +1166,10 @@ fn except_follows_tlc_domain_kind() {
                 Tlc::Errs,
             ),
             Step::new(
-                "ExceptUnionEmptyRT",
-                r"[[i \in {} \cup 1..v |-> i] EXCEPT ![m] = 3][1] = 1",
-                STEP,
-            ),
-            Step::new(
-                "ExceptIf",
-                r"[[i \in IF v = 1 THEN 1..2 ELSE {1, 2} |-> i] EXCEPT ![m] = 3][1] = 1",
-                STEP,
-            ),
-            Step::new(
                 "ExceptModelAbsentRhs",
                 r"[[i \in {1} |-> i] EXCEPT ![m] = 1 \div (1-v)][1] = 1",
                 STEP,
             ),
-            Step {
-                f: Some(("<<>>", "f")),
-                ..Step::new(
-                    "ExceptStateEmpty",
-                    r"DOMAIN [f EXCEPT ![m] = 3] = {}",
-                    Tlc::Errs,
-                )
-            },
         ],
     );
 }
@@ -1163,24 +1251,12 @@ fn set_and_function_representations_follow_tlc() {
                 ..Step::new("PackedPower", r"n \notin f", Tlc::Errs)
             },
             Step {
-                f: Some(("{}", "SUBSET {1}")),
-                ..Step::new("SavedPower", r"n \notin f", Tlc::Errs)
-            },
-            Step {
                 f: Some(("{{}, {1}}", "f")),
                 ..Step::new("ListedPower", r"n \notin f", STEP)
             },
             Step {
-                f: Some(("{{}, {1}}", "SUBSET {1}")),
-                ..Step::new("MixedPowerState", r"n \notin f", Tlc::StopsUnsure)
-            },
-            Step {
                 f: Some(("({m} \\cup SUBSET {1})", "f")),
                 ..Step::new("StoredCup", r"n \notin f", Tlc::Errs)
-            },
-            Step {
-                f: Some(("((SUBSET {1}) \\ {{}, {1}})", "f")),
-                ..Step::new("StoredDiff", r"m \notin f", Tlc::Errs)
             },
             Step {
                 f: Some(("1..2", "f")),
@@ -1191,16 +1267,6 @@ fn set_and_function_representations_follow_tlc() {
                 )
             },
             // intersection and difference enforce TLC membership checks and lazy forms
-            Step::new(
-                "MixedIntervalCap",
-                r#"v \notin ((1..2) \cap {"a"})"#,
-                Tlc::Errs,
-            ),
-            Step::new(
-                "SetDiffIncomparable",
-                r#"n \notin ({1, "s"} \ {"s"})"#,
-                Tlc::Errs,
-            ),
             Step::new(
                 "IntersectBoolError",
                 r"n \notin ({TRUE} \cap {v})",
@@ -1217,8 +1283,6 @@ fn set_and_function_representations_follow_tlc() {
                 r"m \notin ((SUBSET {1}) \cap (SUBSET {2}))",
                 Tlc::Errs,
             ),
-            Step::new("CapOrder1", r#"1 \in ({1, "a"} \cap {1})"#, Tlc::Errs),
-            Step::new("CapOrder2", r#"1 \in ({1} \cap {1, "a"})"#, STEP),
             Step::new(
                 "FilterLazyPower",
                 r"m \notin {q \in (SUBSET {1}) : TRUE}",
@@ -1230,14 +1294,6 @@ fn set_and_function_representations_follow_tlc() {
                 ..Step::new("LazyExceptPower", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
             },
             Step {
-                defs: r"F == [i \in SUBSET {1} |-> v]",
-                ..Step::new(
-                    "LazyExceptPowerApplied",
-                    r"[F EXCEPT ![m] = 2][{}] = v",
-                    Tlc::Errs,
-                )
-            },
-            Step {
                 defs: r"F == [i \in SUBSET {1} |-> 0]",
                 f: Some(("F", "f")),
                 ..Step::new("LazyExceptPowerStored", r"[f EXCEPT ![m] = 2] = f", STEP)
@@ -1246,23 +1302,13 @@ fn set_and_function_representations_follow_tlc() {
                 defs: r"F == [i \in SUBSET {1}, j \in {1} |-> v]",
                 ..Step::new("LazyExceptMulti", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
             },
-            Step {
-                defs: r"F == [i \in {1}, j \in {1} |-> v]",
-                ..Step::new(
-                    "ExceptMultiApp",
-                    r"[F EXCEPT ![m] = 2][<<1, 1>>] = v",
-                    Tlc::Errs,
-                )
-            },
             // listed membership follows written order and does not guess powersets from contents
             Step::new("MixedListedOrder", r#"v \in {v, "a"}"#, STEP),
-            Step::new("TypedConstMembership", r#"t \in {t, "a"}"#, STEP),
             Step::new(
                 "RuntimeSetBeforeOrder",
                 r#"1 \in {1, IF v = 1 THEN "a" ELSE "b"}"#,
                 STEP,
             ),
-            Step::new("MixedTypedUnion", r#"t \in ({t, "a"} \cup {t})"#, STEP),
             Step::new("InitSubsetOrder", r"m \notin {{1}, {}}", STEP),
         ],
     );
@@ -1319,6 +1365,183 @@ Inv == msgs \subseteq Msg";
         },
     );
 }
+#[test]
+fn product_and_sequence_keys_use_their_runtime_kind() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    declined_step(
+        dir.path(),
+        Step::new(
+            "MembershipProductKeyRt",
+            r"~([i \in {2, 3} |-> v] \in (Nat \X Nat))",
+            STEP,
+        ),
+        UNBUILT,
+        &[],
+    );
+    declined_step(
+        dir.path(),
+        Step::new(
+            "MembershipProductMvKeyRt",
+            r"~([i \in {m, 1} |-> v] \in (Nat \X Nat))",
+            Tlc::Errs,
+        ),
+        UNBUILT,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
+    declined_step(
+        dir.path(),
+        Step::new(
+            "MembershipSeqKeyRt",
+            r"~([i \in {2} |-> v] \in Seq(Nat))",
+            Tlc::Errs,
+        ),
+        UNBUILT,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
+}
+
+#[test]
+fn except_observes_the_selected_domain() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    declined_step(
+        dir.path(),
+        Step::new(
+            "ExceptIf",
+            r"[[i \in IF v = 1 THEN 1..2 ELSE {1, 2} |-> i] EXCEPT ![m] = 3][1] = 1",
+            STEP,
+        ),
+        Stop::SetOrder,
+        &[],
+    );
+    declined_step(
+        dir.path(),
+        Step {
+            f: Some(("<<>>", "f")),
+            ..Step::new(
+                "ExceptStateEmpty",
+                r"DOMAIN [f EXCEPT ![m] = 3] = {}",
+                Tlc::Errs,
+            )
+        },
+        MIXED,
+        &[json!({"f":"<<>>","v":"0"}), json!({"f":"<<>>","v":"1"})],
+    );
+}
+
+#[test]
+fn membership_keeps_set_representation_and_comparison_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    declined_step(
+        dir.path(),
+        Step {
+            f: Some(("{}", "SUBSET {1}")),
+            ..Step::new("SavedPower", r"n \notin f", Tlc::Errs)
+        },
+        MIXED,
+        &[json!({"f":"{}","v":"0"}), json!({"f":"{{}, {1}}","v":"1"})],
+    );
+    declined_step(
+        dir.path(),
+        Step {
+            f: Some(("{{}, {1}}", "SUBSET {1}")),
+            ..Step::new("MixedPowerState", r"n \notin f", Tlc::StopsUnsure)
+        },
+        MIXED,
+        &[
+            json!({"f":"{{}, {1}}","v":"0"}),
+            json!({"f":"{{}, {1}}","v":"1"}),
+        ],
+    );
+    declined_step(
+        dir.path(),
+        Step {
+            f: Some(("((SUBSET {1}) \\ {{}, {1}})", "f")),
+            ..Step::new("StoredDiff", r"m \notin f", Tlc::Errs)
+        },
+        MIXED,
+        &[json!({"f":"{}","v":"0"}), json!({"f":"{}","v":"1"})],
+    );
+    declined_step(
+        dir.path(),
+        Step::new(
+            "MixedIntervalCap",
+            r#"v \notin ((1..2) \cap {"a"})"#,
+            Tlc::Errs,
+        ),
+        Stop::SetOrder,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
+    declined_step(
+        dir.path(),
+        Step::new(
+            "SetDiffIncomparable",
+            r#"n \notin ({1, "s"} \ {"s"})"#,
+            Tlc::Errs,
+        ),
+        Stop::SetOrder,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
+    declined_step(
+        dir.path(),
+        Step::new("CapOrder1", r#"1 \in ({1, "a"} \cap {1})"#, Tlc::Errs),
+        Stop::SetOrder,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
+    declined_step(
+        dir.path(),
+        Step::new("CapOrder2", r#"1 \in ({1} \cap {1, "a"})"#, STEP),
+        Stop::SetOrder,
+        &[],
+    );
+}
+
+#[test]
+fn lazy_except_uses_the_application_key() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    declined_step(
+        dir.path(),
+        Step {
+            defs: r"F == [i \in SUBSET {1} |-> v]",
+            ..Step::new(
+                "LazyExceptPowerApplied",
+                r"[F EXCEPT ![m] = 2][{}] = v",
+                Tlc::Errs,
+            )
+        },
+        MIXED,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
+    declined_step(
+        dir.path(),
+        Step {
+            defs: r"F == [i \in {1}, j \in {1} |-> v]",
+            ..Step::new(
+                "ExceptMultiApp",
+                r"[F EXCEPT ![m] = 2][<<1, 1>>] = v",
+                Tlc::Errs,
+            )
+        },
+        MIXED,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
+}
+
+#[test]
+fn typed_membership_observes_receiver_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    declined_step(
+        dir.path(),
+        Step::new("TypedConstMembership", r#"t \in {t, "a"}"#, STEP),
+        Stop::SetOrder,
+        &[],
+    );
+    declined_step(
+        dir.path(),
+        Step::new("MixedTypedUnion", r#"t \in ({t, "a"} \cup {t})"#, STEP),
+        Stop::SetOrder,
+        &[],
+    );
+}
 
 /// TLC searches a set it has just built, a literal or `Permutations` of a nonempty set,
 /// member by member, asking each member whether it equals `x`, and a normalized one, such
@@ -1336,18 +1559,44 @@ fn a_set_as_built_is_searched_member_by_member() {
     def.defs = "P == Permutations(1..2)";
     let mut stored_set = Step::new("PermStoredSet", r"[a |-> 1] \notin f", Tlc::StopsUnsure);
     stored_set.f = Some(("Permutations(1..2)", "Permutations(1..2)"));
-    steps_follow_tlc(
+    declined_step(
         dir.path(),
+        Step::new("PermRec", r"[a |-> 1] \notin Permutations(1..2)", holds),
+        UNBUILT,
+        &[],
+    );
+    declined_step(dir.path(), stored_rec, UNBUILT, &[]);
+    declined_step(
+        dir.path(),
+        Step::new("LitTupRec", r"[a |-> 1] \notin {<<1, 2>>, <<2, 1>>}", holds),
+        Stop::SetOrder,
+        &[],
+    );
+    declined_step(
+        dir.path(),
+        Step::new("LitRecTup", r"<<1, 2>> \in {[a |-> 1]}", Tlc::Errs),
+        Stop::SetOrder,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
+    declined_step(
+        dir.path(),
+        Step::new("PermEmptyRec", r"[a |-> 1] \notin Permutations({})", holds),
+        Stop::SetOrder,
+        &[],
+    );
+    declined_step(
+        dir.path(),
+        def,
+        UNBUILT,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
+    declined_step(
+        dir.path(),
+        stored_set,
+        Stop::Generation("the module operator Permutations"),
         &[
-            Step::new("PermRec", r"[a |-> 1] \notin Permutations(1..2)", holds),
-            stored_rec,
-            Step::new("LitTupRec", r"[a |-> 1] \notin {<<1, 2>>, <<2, 1>>}", holds),
-            // the record asked stops TLC whichever way it searches
-            Step::new("LitRecTup", r"<<1, 2>> \in {[a |-> 1]}", Tlc::Errs),
-            // TLC builds `Permutations({})` normalized
-            Step::new("PermEmptyRec", r"[a |-> 1] \notin Permutations({})", holds),
-            def,
-            stored_set,
+            json!({"f":"{<<1, 2>>, <<2, 1>>}","v":"0"}),
+            json!({"f":"{<<1, 2>>, <<2, 1>>}","v":"1"}),
         ],
     );
 }

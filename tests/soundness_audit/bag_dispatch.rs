@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Answer, assert_answer, forces_compiled};
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, repo};
 use crate::support::{BACKENDS, Tlc, assert_report, check, modes, write_module, write_spec};
 
@@ -296,13 +296,19 @@ Inv == x = 0 \/ (<<1>>[2] = 0)
 
 #[test]
 fn subbags_and_interleaved_bag_counts_match_tlc() {
-    verify(
-        "EXTENDS Integers, Bags, FiniteSets",
-        r#"Cardinality(SubBag([a \in {"S"} |-> 2])) = 3
-        /\ ([a \in {1,3} |-> 1] (+) [a \in {2,3} |-> 2]) = <<1,2,3>>"#,
-        &[],
-        Tlc::Passed((1, 2, 1)),
-    );
+    let imports = "EXTENDS Integers, Bags, FiniteSets";
+    let sum = r"([a \in {1,3} |-> 1] (+) [a \in {2,3} |-> 2]) = <<1,2,3>>";
+    verify(imports, sum, &[], Tlc::Passed((1, 2, 1)));
+
+    // SubBag mixes an empty tuple and records when it builds the set of bags
+    let inv = format!(r#"Cardinality(SubBag([a \in {{"S"}} |-> 2])) = 3 /\ {sum}"#);
+    for (at, backend, code, v) in runs(imports, &inv, &[]) {
+        if forces_compiled(backend) {
+            assert_declined(&at, code, &v, Decline::Incomparable);
+        } else {
+            assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
+        }
+    }
 }
 
 #[test]

@@ -16,6 +16,31 @@ use crate::support::{
     steps_follow_tlc, write_spec,
 };
 
+const UNBUILT: Decline = Decline::Runner("unsupported construct in compiled model");
+const FAILING_ENTRY: Decline = Decline::Generation(
+    r"unsupported feature: a function entry that fails, which TLC may never build: The second argument of \div is 0.",
+);
+
+fn check_steps<'a>(dir: &Path, cases: impl IntoIterator<Item = Step<'a>>) {
+    for case in cases {
+        let reason = match case.name {
+            "ApplyExceptOnSet"
+            | "ApplyExceptOnInterval"
+            | "ApplyNestedReturned"
+            | "FailedNestedExcept"
+            | "ApplyLazyRecordFcnKey"
+            | "NestedExceptDiscarded"
+            | "NestedExceptAtOneKey" => UNBUILT,
+            "ApplyLazyMultiComparability" => Decline::RuntimeSort,
+            _ => {
+                steps_follow_tlc(dir, &[case]);
+                continue;
+            }
+        };
+        crate::membership::declined_step(dir, case, reason, &[json!({"v":"0"}), json!({"v":"1"})]);
+    }
+}
+
 fn compiled_refusal(interpreted: bool, code: Option<i32>, v: &Value, case: &str) -> bool {
     if interpreted || code != Some(1) {
         return false;
@@ -204,20 +229,13 @@ Next == x /= {{}} /\ x' = IF {predicate} THEN {{}} ELSE {{}}
 ====
 "
         );
-        for backend in BACKENDS.into_iter().chain(["interp"]) {
-            for (at, (code, v)) in crate::support::check_modes(&spec, cfg, &[], backend) {
-                let case = format!("{at}, {predicate}: {v}");
-                if matches!(backend, "jit" | "rustc") && code == Some(1) {
-                    assert_eq!(v["result"], "stopped", "{case}");
-                    assert_eq!(v["error"]["kind"], "generation", "{case}");
-                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
-                    continue;
-                }
-                assert_eq!(code, Some(75), "{case}");
-                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
-                assert_eq!(v["trace"][0]["tla"]["x"], "{m1, m2}", "{case}");
-            }
-        }
+        crate::evaluation_order::assert_verdict_declined(
+            predicate,
+            &spec,
+            cfg,
+            UNBUILT,
+            Answer::error(75, "next_evaluation", (1, 1, 1), &[json!({"x":"{m1, m2}"})]),
+        );
     }
 }
 
@@ -276,22 +294,13 @@ Next == x = 0 /\ x' = Cardinality({{{prefix}, F}})
 ====
 "
         );
-        for backend in BACKENDS.into_iter().chain(["interp"]) {
-            for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], backend) {
-                let case = format!("{at}, {n} models: {v}");
-                // compiled engines can refuse an infinite domain during generation
-                if matches!(backend, "jit" | "rustc") && code == Some(1) {
-                    assert_eq!(v["result"], "stopped", "{case}");
-                    assert_eq!(v["error"]["kind"], "generation", "{case}");
-                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
-                    continue;
-                }
-                assert_eq!(code, Some(75), "{case}");
-                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
-                assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{case}");
-                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
-            }
-        }
+        crate::evaluation_order::assert_verdict_declined(
+            &format!("{n} models"),
+            &tla,
+            &cfg,
+            UNBUILT,
+            Answer::error(75, "next_evaluation", (1, 1, 1), &[json!({"x":"0"})]),
+        );
     }
 }
 
@@ -512,12 +521,14 @@ fn a_constructor_chosen_or_with_several_bounds_is_applied_at_the_key() {
             (2, 4, 1),
         ),
     ];
-    for b in BACKENDS {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
         for (name, init, defs, want) in cases {
             let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
-            assert_eq!(code, Some(0), "{name} {b}: {v}");
-            assert_eq!(v["result"], "ok", "{name} {b}: {v}");
-            assert_eq!(counts(&v), want, "{name} {b}: {v}");
+            if matches!(name, "ByIf" | "ByCase") && forces_compiled(b) {
+                assert_declined(name, code, &v, UNBUILT);
+            } else {
+                assert_answer(name, code, &v, &Answer::passed(want));
+            }
         }
     }
 }
@@ -541,12 +552,29 @@ fn an_error_at_the_applied_key_is_still_raised() {
             "0",
         ),
     ];
-    for b in BACKENDS {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
         for (name, init, defs, state) in cases {
             let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
-            assert_eq!(code, Some(75), "{name} {b}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{name} {b}: {v}");
-            assert_eq!(v["trace"][0]["tla"]["v"], json!(state), "{name} {b}: {v}");
+            if name == "TakenArm" {
+                if forces_compiled(b) {
+                    assert_declined(name, code, &v, UNBUILT);
+                } else {
+                    // division fails before TLC attaches the initial state
+                    assert_answer(
+                        name,
+                        code,
+                        &v,
+                        &Answer::invariant_error(75, "Inv", (2, 2, 1), &[]),
+                    );
+                }
+            } else {
+                assert_answer(
+                    name,
+                    code,
+                    &v,
+                    &Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"v":state})]),
+                );
+            }
         }
     }
 }
@@ -572,12 +600,21 @@ fn a_key_and_a_body_run_their_effects_once() {
             (101, 202, 1),
         ),
     ];
-    for b in BACKENDS {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
         for (name, init, next, defs, want) in cases {
             let (code, v) = check(dir.path(), name, init, next, defs, b);
-            assert_eq!(code, Some(0), "{name} {b}: {v}");
-            assert_eq!(v["result"], "ok", "{name} {b}: {v}");
-            assert_eq!(counts(&v), want, "{name} {b}: {v}");
+            if forces_compiled(b) {
+                let why = if name == "KeyOnce" {
+                    Decline::Effects
+                } else {
+                    Decline::Generation(
+                        "unsupported feature: TLCSet in an invariant, a PROPERTY or the VIEW",
+                    )
+                };
+                assert_declined(name, code, &v, why);
+            } else {
+                assert_answer(name, code, &v, &Answer::passed(want));
+            }
         }
     }
 }
@@ -610,6 +647,17 @@ fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
         ),
     ];
     for (name, defs) in &passing {
+        if *name == "WideIf" {
+            check_all_modes_declined(
+                dir.path(),
+                name,
+                &module(name, defs),
+                cfg,
+                FAILING_ENTRY,
+                Answer::passed((1, 2, 1)),
+            );
+            continue;
+        }
         check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(v["result"], "ok", "{at}: {v}");
@@ -627,6 +675,17 @@ fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
         ),
     ];
     for (name, defs) in &outside {
+        if *name == "WideIfOutside" {
+            check_all_modes_declined(
+                dir.path(),
+                name,
+                &module(name, defs),
+                cfg,
+                FAILING_ENTRY,
+                Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
+            );
+            continue;
+        }
         check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
             assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
@@ -672,9 +731,9 @@ fn lazy_apply_mixed_domain_follows_written_order() {
 fn applications_through_except_and_nesting_stay_lazy() {
     let dir = tempfile::tempdir().expect("temp dir");
     let holds = Tlc::Holds((2, 3, 2));
-    steps_follow_tlc(
+    check_steps(
         dir.path(),
-        &[
+        [
             Step::new(
                 "ApplyExceptOnSet",
                 r"[[i \in {1, 2} |-> 1 \div (2 - i)] EXCEPT ![m] = 0][v] = 1",
@@ -703,11 +762,6 @@ fn applications_through_except_and_nesting_stay_lazy() {
                 Tlc::Errs,
             ),
             Step::new(
-                "ApplyLazyListDomainWrongLength",
-                r"[i \in {1}, j \in {2} |-> 1][<<1,2,v>>] = 1",
-                holds,
-            ),
-            Step::new(
                 "ApplyLazyRecordFcnKey",
                 r"[i \in {1}, j \in {2} |-> 1][[a |-> v, b |-> v+1]] = 1",
                 Tlc::Errs,
@@ -723,6 +777,18 @@ fn applications_through_except_and_nesting_stay_lazy() {
                 Tlc::Errs,
             ),
         ],
+    );
+}
+#[test]
+fn a_long_tuple_applies_the_first_keys_of_a_lazy_function() {
+    let dir = tempfile::tempdir().unwrap();
+    steps_follow_tlc(
+        dir.path(),
+        &[Step::new(
+            "ApplyLazyListDomainWrongLength",
+            r"[i \in {1}, j \in {2} |-> 1][<<1,2,v>>] = 1",
+            Tlc::Holds((2, 3, 2)),
+        )],
     );
 }
 
@@ -803,7 +869,7 @@ Inv == v \in {0, 1}",
     for case in cases {
         let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.body);
         let (spec, conf) = crate::support::write_spec(dir.path(), case.name, &tla, cfg);
-        for backend in crate::support::BACKENDS {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
             let out = crate::harness::run(&[
                 "check",
                 crate::support::arg(&spec),
@@ -817,17 +883,15 @@ Inv == v \in {0, 1}",
             ]);
             let v = crate::harness::json(&out);
             let at = format!("{} {backend}", case.name);
-            assert_eq!(out.status.code(), Some(0), "{at}: {v}");
-            assert_eq!(v["result"], "ok", "{at}: {v}");
-            assert_eq!(crate::harness::counts(&v), case.want, "{at}: {v}");
-            if let Some(expected) = case.prints {
-                let prints: Vec<&str> = v["prints"]
-                    .as_array()
-                    .expect("prints array")
-                    .iter()
-                    .map(|s| s.as_str().expect("string print"))
-                    .collect();
-                assert_eq!(prints, expected, "{at}: {v}");
+            if forces_compiled(backend) {
+                assert_declined(&at, out.status.code(), &v, Decline::Effects);
+            } else {
+                assert_answer(
+                    &at,
+                    out.status.code(),
+                    &v,
+                    &Answer::passed(case.want).printing(case.prints.unwrap_or_default()),
+                );
             }
         }
     }
@@ -1068,10 +1132,10 @@ fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
 /// A state's fingerprint normalizes what it stores only once the action that built it and
 /// the CONSTRAINT on it finished, so a conjunct after the store, or the CONSTRAINT, still
 /// applies the lazy `F`, while a later state or branch of the same run sees it normalized.
-/// Which of those a use sees depends on TLC's order across states, so the generator stops
-/// (exit 1) rather than answer; TLC 2.19 gives exit 0, 75 or 255 on these
+/// The first application must see the original domain even if the same function is stored
 #[test]
-fn a_use_before_the_fingerprint_of_a_store_is_refused() {
+fn a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain() {
+    use crate::gen_error_class::Answer as Expected;
     let dir = tempfile::tempdir().expect("temp dir");
     let module = |name: &str, defs: &str, init: &str, next: &str| {
         format!(
@@ -1126,21 +1190,20 @@ fn a_use_before_the_fingerprint_of_a_store_is_refused() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n{extra}"
         );
         let (spec, conf) = write_spec(dir.path(), name, &module(name, &defs, init, next), &cfg);
-        for b in BACKENDS {
-            let out = run(&[
-                "check",
-                arg(&spec),
-                arg(&conf),
-                "--cpu",
-                "--cpu-backend",
-                b,
-                "--json",
-            ]);
-            let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{name} {b}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} {b}: {v}");
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(msg.contains("constant function F"), "{name} {b}: {v}");
+        let expected = match name {
+            "PreFingerprintInit" | "PreFingerprintNext" => Expected::new(0, (2, 2, 2)),
+            "ExceptBeforeFingerprint" => Expected::new(75, (0, 0, 0)),
+            "ExceptBeforeNextFingerprint" => {
+                Expected::new(75, (1, 1, 1)).trace(&["f = <<>>, v = 0"])
+            }
+            "ExceptBeforeConstraintFingerprint" => {
+                Expected::new(255, (1, 1, 1)).trace(&["f = ({} :> 0 @@ {1} :> 0), v = 0"])
+            }
+            _ => unreachable!(),
+        };
+        for backend in ["interp", crate::harness::AUTO_COLD, "jit", "rustc"] {
+            let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
+            expected.assert(&format!("{name} {backend}"), code, &v);
         }
     }
 }
@@ -1366,10 +1429,17 @@ Next == Print({1, "a"}, PrintT("first")) /\ x' = x
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         let (code, v) =
             crate::support::check(&spec, &config, backend, &["--threads".into(), "1".into()]);
-        assert_eq!(code, Some(75), "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "next_evaluation");
-        assert_eq!(v["prints"], json!(["\"first\"", "\"first\""]));
-        assert_eq!(v["trace"][0]["vars"]["x"], 0);
+        if forces_compiled(backend) {
+            assert_declined(backend, code, &v, Decline::Incomparable);
+        } else {
+            assert_answer(
+                backend,
+                code,
+                &v,
+                &Answer::error(75, "next_evaluation", (1, 1, 1), &[json!({"x":"0"})])
+                    .printing(&["\"first\"", "\"first\""]),
+            );
+        }
     }
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
     let module = |name: &str, f: &str, inv: &str| {
@@ -1512,7 +1582,7 @@ fn an_overwritten_except_value_is_evaluated_only_where_at_reads_it() {
         .iter()
         .map(|(name, inv)| Step::new(name, inv, holds))
         .collect();
-    steps_follow_tlc(dir.path(), &steps);
+    check_steps(dir.path(), steps);
 }
 
 /// An overwritten EXCEPT value that writes a register runs only where a later update reads
@@ -1573,7 +1643,7 @@ Inv == {inv}
     ];
     for (name, later, inv, want) in cases {
         let (spec, conf) = write_spec(dir.path(), name, &spec(name, later, inv), cfg);
-        for backend in BACKENDS {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
             let out = run(&[
                 "check",
                 arg(&spec),
@@ -1587,10 +1657,23 @@ Inv == {inv}
             ]);
             let v = json(&out);
             let at = format!("{name} {backend}");
+            if forces_compiled(backend) {
+                assert_declined(&at, out.status.code(), &v, Decline::Effects);
+                continue;
+            }
             match want {
                 Want::Violates(trace) => {
                     assert_eq!(out.status.code(), Some(12), "{at}: {v}");
-                    assert_eq!(v["result"], "violation", "{at}: {v}");
+                    assert_answer(
+                        &at,
+                        out.status.code(),
+                        &v,
+                        &Answer::violated(
+                            "Inv",
+                            (2, 2, 2),
+                            &trace.map(|i| json!({"v":i.to_string()})),
+                        ),
+                    );
                     assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
                     let vs: Vec<i64> = v["trace"]
                         .as_array()
@@ -1713,17 +1796,22 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
 fn mixed_domains_stay_lazy_until_a_function_is_listed() {
     // equality forces both domains before it checks their sizes, then visits
     // corresponding compound keys only until the first difference
-    for (inv, exit) in [
-        (r#"~((<<1>> :> 1) = (<<"a">> :> 1))"#, 75),
-        (r#"~(([a |-> 1] :> 1) = ([a |-> "x"] :> 1))"#, 75),
-        (r#"~(({1} :> 1) = ({"a"} :> 1))"#, 75),
-        (r#"~((<<1>> :> x) = (<<"a">> :> 1))"#, 75),
-        ("~(f = (1 :> x))", 75),
-        (r"~(f \in {1 :> x})", 75),
-        (r"~(f = [i \in {} |-> 1])", 75),
-        (r"~(f = [i \in {j \in {1, 2}: j <= x} |-> 0])", 75),
-        ("PrintT(([a |-> 1] :> x) @@ (<<1, 2>> :> 1))", 75),
-        (r#"~((<<1, 2>> :> x) = (<<2, "a">> :> 1))"#, 0),
+    let merge = Some(Decline::Receiver("merge the domains of"));
+    for (inv, exit, decline) in [
+        (r#"~((<<1>> :> 1) = (<<"a">> :> 1))"#, 75, None),
+        (r#"~(([a |-> 1] :> 1) = ([a |-> "x"] :> 1))"#, 75, None),
+        (r#"~(({1} :> 1) = ({"a"} :> 1))"#, 75, None),
+        (r#"~((<<1>> :> x) = (<<"a">> :> 1))"#, 75, None),
+        ("~(f = (1 :> x))", 75, merge),
+        (r"~(f \in {1 :> x})", 75, merge),
+        (r"~(f = [i \in {} |-> 1])", 75, merge),
+        (r"~(f = [i \in {j \in {1, 2}: j <= x} |-> 0])", 75, merge),
+        ("PrintT(([a |-> 1] :> x) @@ (<<1, 2>> :> 1))", 75, merge),
+        (
+            r#"~((<<1, 2>> :> x) = (<<2, "a">> :> 1))"#,
+            0,
+            Some(Decline::Receiver("check equality of")),
+        ),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Naturals\nVARIABLE x\nf == ([a |-> 1] :> 2) @@ (<<1, 2>> :> 1)\nInit == x = 1\nNext == x' = x\nInv == {inv}\n===="
@@ -1731,6 +1819,22 @@ fn mixed_domains_stay_lazy_until_a_function_is_listed() {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
         for (run, code, v) in crate::support::check_every_run(&tla, cfg, &[], &[]) {
             let at = format!("{inv} {run:?}");
+            use crate::support::Run;
+            if let Some(why) = decline {
+                if matches!(run, Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc) {
+                    assert_declined(&at, code, &v, why);
+                } else if exit == 75 {
+                    assert_answer(
+                        &at,
+                        code,
+                        &v,
+                        &Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x":"1"})]),
+                    );
+                } else {
+                    assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
+                }
+                continue;
+            }
             assert_eq!(code, Some(exit), "{at}: {v}");
             assert_eq!(v["prints"], json!([]), "{at}");
             if exit == 75 {
@@ -1812,7 +1916,12 @@ Inv ==
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
             if forces_compiled(b) {
-                assert_declined(&at, code, &v, Decline::Incomparable);
+                assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    Decline::Identity("a shared record selected with a lazy function target"),
+                );
                 continue;
             }
             assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
@@ -1957,7 +2066,7 @@ Inv ==
             crate::support::check_modes(tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
         {
             if forces_compiled(b) {
-                assert_declined(&at, code, &v, Decline::UnnamedJavaMethod);
+                assert_declined(&at, code, &v, Decline::Effects);
                 continue;
             }
             let want = Answer::passed((1, 2, 1)).printing(&["3  3"]);
@@ -2016,11 +2125,11 @@ fn initial_invariant_error(at: &str, v: &Value) {
 /// A tuple needs every entry on 1..n, even when the caller reads only the appended value
 #[test]
 fn lazy_tuple_conversion_checks_the_domain_and_each_selected_body() {
-    for f in [
-        r"[i \in 2..3 |-> i]",
-        r"[i \in Nat |-> i]",
-        r"[i \in 1..2 |-> 1 \div (2-i)]",
-        r"[i \in 2..3 |-> 1 \div 0]",
+    for (f, decline) in [
+        (r"[i \in 2..3 |-> i]", None),
+        (r"[i \in Nat |-> i]", Some(Decline::InfiniteSet)),
+        (r"[i \in 1..2 |-> 1 \div (2-i)]", Some(FAILING_ENTRY)),
+        (r"[i \in 2..3 |-> 1 \div 0]", Some(FAILING_ENTRY)),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Append({f}, 3)[3] = 3\n====\n"
@@ -2029,16 +2138,22 @@ fn lazy_tuple_conversion_checks_the_domain_and_each_selected_body() {
             for (at, (code, v)) in
                 crate::support::check_modes(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
             {
-                if matches!(b, "jit" | "rustc") && code == Some(1) {
-                    assert_eq!(v["result"], "stopped", "{at}: {v}");
-                    assert!(
-                        v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null(),
-                        "{at}: {v}"
+                if let Some(why) = decline.filter(|_| forces_compiled(b)) {
+                    assert_declined(&at, code, &v, why);
+                } else {
+                    let state = [json!({"x":"0"})];
+                    let trace = if matches!(decline, Some(Decline::InfiniteSet)) {
+                        &state[..]
+                    } else {
+                        &[]
+                    };
+                    assert_answer(
+                        &at,
+                        code,
+                        &v,
+                        &Answer::invariant_error(75, "Inv", (1, 1, 1), trace),
                     );
-                    continue;
                 }
-                assert_eq!(code, Some(75), "{f} on {at}: {v}");
-                initial_invariant_error(&at, &v);
             }
         }
     }
@@ -2169,18 +2284,15 @@ Inv == Wrap(Pass([i \in 0..1 |-> v \div (1 - i)]))[{key}] = v"
                 &defs,
                 backend,
             );
-            if matches!(backend, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{backend} {key}: {report}");
-                assert_eq!(report["result"], "stopped");
-                assert_eq!(report["error"]["kind"], "generation");
-                assert!(report["stats"].is_null() && report["trace"].is_null());
-            } else if key == 0 {
-                assert_eq!(code, Some(0), "{backend}: {report}");
-                assert_eq!(counts(&report), (1, 2, 1));
+            if forces_compiled(backend) {
+                assert_declined(backend, code, &report, FAILING_ENTRY);
             } else {
-                assert_eq!(code, Some(75), "{backend}: {report}");
-                assert_eq!(report["error"]["kind"], "evaluation");
-                assert_eq!(report["trace"][0]["vars"], json!({"v": 1}));
+                let want = if key == 0 {
+                    Answer::passed((1, 2, 1))
+                } else {
+                    Answer::invariant_error(75, "Inv", (1, 1, 1), &[])
+                };
+                assert_answer(backend, code, &report, &want);
             }
         }
     }
@@ -2264,17 +2376,27 @@ Next == UNCHANGED x
             let code = out.status.code();
             let v = json(&out);
             let case = format!("{name} on {backend}");
-            if compiled_refusal(!matches!(backend, "jit" | "rustc"), code, &v, &case) {
+            if forces_compiled(backend) {
+                let why = match name {
+                    "OpArgAct" => Decline::SetOrder,
+                    "InitArg" => Decline::Generation(
+                        "unsupported effect: an argument with effects, which TLC evaluates at each use",
+                    ),
+                    _ => Decline::Identity(
+                        "an action applies a function TLC may or may not have built",
+                    ),
+                };
+                assert_declined(&case, code, &v, why);
                 continue;
             }
+            assert!(v["trace"].is_null(), "{case}: {v}");
             assert_eq!(code, Some(0), "{case}: {v}");
             assert_eq!(counts(&v), expected_counts, "{case}: {v}");
             assert_eq!(v["prints"], expected_prints, "{case}: {v}");
         }
     }
 
-    // Stored and nested unbuilt constant functions over non-reducible domains must match TLC's
-    // exact fork counts or stop cleanly without reporting a wrong count
+    // a stored or nested constructor must keep all the action's alternatives
     let stored_unbuilt_cases = [
         (
             "NestedUnbuilt",
@@ -2305,42 +2427,14 @@ Next == x = 0 /\ F[{1}] /\ x' = 1
     ];
     for (name, tla, cfg, expected_counts) in stored_unbuilt_cases {
         let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
-        for backend in BACKENDS.into_iter().chain(["interp"]) {
-            let out = run(&[
-                "check",
-                arg(&spec),
-                arg(&conf),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ]);
-            let code = out.status.code();
-            let v = json(&out);
-            let case = format!("{name} on {backend}");
-            if code == Some(0) {
-                assert_eq!(counts(&v), expected_counts, "{case}: {v}");
-            } else {
-                assert_eq!(
-                    code,
-                    Some(1),
-                    "{case}: expected exit 1 clean refusal, got {code:?}: {v}"
-                );
-                assert_eq!(
-                    v["result"], "stopped",
-                    "{case}: expected stopped report, got {v}"
-                );
-                assert!(v.get("totals").is_none(), "{case}: unexpected totals: {v}");
-                assert!(v.get("trace").is_none(), "{case}: unexpected trace: {v}");
-                assert!(
-                    v.get("violation").is_none(),
-                    "{case}: unexpected violation: {v}"
-                );
-                assert!(
-                    v.get("prints").is_none() || v["prints"] == serde_json::json!([]),
-                    "{case}: unexpected search prints: {v}"
-                );
-            }
+        for backend in ["interp", crate::harness::AUTO_COLD, "jit", "rustc"] {
+            let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
+            assert_answer(
+                &format!("{name} on {backend}"),
+                code,
+                &v,
+                &Answer::passed(expected_counts),
+            );
         }
     }
 }
