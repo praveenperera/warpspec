@@ -1,4 +1,4 @@
-//! Finite tuple domains and the action of a symmetry on their keys and values
+//! Finite tuple domains, symmetry and bounded loops in the search
 #[path = "support/parity.rs"]
 mod parity;
 
@@ -6,6 +6,23 @@ use std::collections::HashSet;
 
 use parity::{Case, Decline, End, invariant_error};
 use warpspec_gen::pipeline::VarRepr;
+
+#[test]
+fn bounded_search_loops_keep_initial_constraints_concrete() {
+    // expanding the nested invariant exceeds the node budget, but the initial
+    // constraint still needs its full quantifier to decide which states to keep
+    Case::new(
+        "Retry",
+        r"EXTENDS Naturals
+VARIABLE x
+Init == x \in 0..2
+Next == x' = (x + 2) % 6
+Bound == \A i \in 1..20 : x < i + 5
+Inv == \A i \in 1..32 : \A j \in 1..32 : \A k \in 1..32 : x < i + j + k + 3",
+        "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT Inv\n",
+    )
+    .compiles(End::Pass, (6, 9, 3));
+}
 
 fn pairs(body: &str) -> Case {
     Case::new(

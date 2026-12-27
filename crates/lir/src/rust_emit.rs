@@ -1220,7 +1220,7 @@ fn pruned_decoders(
     trace_reserved.insert("Visit".to_string());
     trace_reserved.insert("init_pruned_var".to_string());
     for f in &pt.funcs {
-        let valid_decoder = matches!(f.name.as_str(), "pruned_var" | "pruned_build")
+        let valid_decoder = f.name == "pruned_var"
             || f.name
                 .strip_prefix('u')
                 .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
