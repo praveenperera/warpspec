@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-- Errors inside a filter TLC keeps lazy, such as `F == {k \in Nat : 1 \div y = k}`, count the initial states and choose the `Fingerprint Stack Trace:` heading as TLC does. `{1, 2} \cap F` counts every initial state and prints it, while `1 \in F`, `(1..2) \cap F` and `Cardinality(G)` over a failing filter `G` stop at the failing state. Some of these counted only the failing state before. A comparison through a tuple or set the check built, such as `<<1>> = {1}`, is answered the same way instead of stopping. Where the interpreter cannot tell which applies, the check stops with exit 1 as before.
+- Compiled checks support the `Bitwise` operators `&`, `|`, `^^`, `Not` and `shiftR` again.
+- When a constraint excludes a successor, compiled checks still report an assertion failure in an action property (exit 14) or a standard module error such as division by zero (exit 255), as TLC does.
+- `--dfid` starts each depth with fresh worker registers. When TLC repeats a step to locate an error, the first failed check on replay determines the exit code. The trace still ends at the original error.
+- On Unix, an interrupted check tries to remove its temporary spill directories before it exits on SIGINT, SIGTERM, SIGHUP or SIGQUIT.
+- `warpspec tlc -tool` reports the worker’s level separately from graph depth. The closing message for breadth-first search includes generated and distinct states per minute. `-dfid` progress and the message before liveness checking give counts without rates.
+- Errors inside a filter TLC keeps lazy, such as `F == {k \in Nat : 1 \div y = k}`, count the initial states and choose the `Fingerprint Stack Trace:` heading as TLC does. `{1, 2} \cap F` counts every initial state and prints it, while `1 \in F`, `(1..2) \cap F` and `Cardinality(G)` over a failing filter `G` stop at the failing state. Nested filters now show where the failing predicate ran in TLC’s call stack. A comparison through a tuple or set the check built, such as `<<1>> = {1}`, is answered the same way instead of stopping. Where the interpreter cannot tell which applies, the check stops with exit 1 as before.
 - `x \in {p \in S : P}` where `S` is itself a filter, `\`, `\cap` or `UNION` of listed sets runs `P` on every member, as TLC does. The interpreter ran it only on `x`, so an error on another member went unreported and the check could pass. An error building the inner filter in a step also keeps its own exit, such as 255 for a division by zero, instead of exiting 75.
 - Compiled checks answer a filter operand of `\cap`, `\` or `\subseteq` that reads a variable the step has yet to assign, as the interpreter does, instead of stopping over a mismatch between the two.
 - Liveness checks exit 255 when an `ENABLED` witness comparison reads a variable the action has yet to assign, matching TLC. `SelectSeq` and `SortSeq` callbacks report the variable as undefined, as TLC does.
@@ -13,7 +18,7 @@
 - `--compact` under a `VIEW` is refused before the search.
 - `--trace-limit N` works without `--continue` again. A trace longer than N states is left out, and the report says so.
 - An unwitnessed `_POSSIBLE` predicate has TLC's message and its code 2780 under `warpspec tlc -tool`, instead of the text of a false `POSTCONDITION`.
-- `warpspec tlc -userFile` leaves the file as it was when the check is refused. It was emptied before.
+- `warpspec tlc -userFile` clears the log before the model first writes to it or starts a process at startup, even if the check is later refused. A refusal before any startup write, print or process leaves the log untouched. Later prints overwrite bytes from the start without cutting off the rest.
 - Live progress shows the interpreter's counts soon after the compiler declines a spec. The search could run to its end with no progress before.
 - `check --json` names in `trace_rebuild` the error TLC meets when it rebuilds the last step, also under `--no-trace`.
 - When Init fails, `prints` and `warpspec tlc` include what Init prints as TLC evaluates it again to place the error.

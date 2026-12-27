@@ -95,7 +95,7 @@
           "required": ["key", "inputs_hit", "hit", "dir"],
           "properties": {
             "key": { "type": "string" },
-            "inputs_hit": { "type": "boolean" },
+            "inputs_hit": { "type": "boolean", "description": "Always false, even when a warm manifest lets the check skip startup. Use hit to detect compiled code reuse." },
             "hit": { "type": "boolean" },
             "dir": { "type": ["string", "null"] }
           }
