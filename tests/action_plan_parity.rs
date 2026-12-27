@@ -36,6 +36,8 @@ fn check(case: &Case<'_>, backend: &str, expected_backend: &str) -> Vec<Value> {
             "--no-deadlock",
             "--json",
         ])
+        // tier 0 can answer these small models before `auto` has compiled them
+        .env("WARPSPEC_TIER0", "off")
         .env_remove("WARPSPEC_CPU_BACKEND")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CACHE_MAX")
@@ -67,16 +69,21 @@ fn check(case: &Case<'_>, backend: &str, expected_backend: &str) -> Vec<Value> {
         report["violation"]["property"], case.invariant,
         "{name} ({backend}): {report}"
     );
+    // a failure stops the search, so the report has the counts there and no final statistics
+    assert!(report["stats"].is_null(), "{name} ({backend}): {report}");
+    let (stopped, absent) = match expected_backend {
+        "interp" => ("stopped_bfs", "compiled_bfs"),
+        _ => ("compiled_bfs", "stopped_bfs"),
+    };
+    assert!(report[absent].is_null(), "{name} ({backend}): {report}");
+    let counts = &report[stopped];
     assert_eq!(
-        report["stats"]["generated"], case.generated,
-        "{name} ({backend}): {report}"
-    );
-    assert_eq!(
-        report["stats"]["distinct"], case.distinct,
-        "{name} ({backend}): {report}"
-    );
-    assert_eq!(
-        report["stats"]["depth"], case.depth,
+        (&counts["generated"], &counts["distinct"], &counts["depth"]),
+        (
+            &json!(case.generated),
+            &json!(case.distinct),
+            &json!(case.depth)
+        ),
         "{name} ({backend}): {report}"
     );
     let trace = report["trace"]
