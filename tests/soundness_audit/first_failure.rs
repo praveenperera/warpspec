@@ -977,3 +977,202 @@ Bound == x # 3
         }
     }
 }
+
+/// TLC's diagnostic worker shares fingerprints and the queue, but not its generation count.
+/// A compiled witness can omit discoveries outside the path to the failing row
+mod invariant_error {
+    use super::*;
+    use crate::support::{self, modes, tlc};
+
+    enum Keys {
+        State,
+        View,
+        Orbit,
+    }
+
+    fn verify(
+        name: &str,
+        tla: &str,
+        cfg: &str,
+        keys: Keys,
+        exit: i32,
+        totals: [u64; 4],
+        states: &[Value],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = match keys {
+            Keys::State => cfg,
+            Keys::View => &format!("{cfg}VIEW Key\n"),
+            Keys::Orbit => &format!("{cfg}SYMMETRY Sym\n"),
+        };
+        let (spec, config) = write_spec(dir.path(), name, tla, cfg);
+        let [generated, distinct, queue, depth] = totals;
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let storage = match (&keys, backend) {
+                (_, "interp") => vec![vec![]],
+                // VIEW requires exact keys even when the table spills
+                (Keys::View, _) => vec![
+                    vec![],
+                    vec![
+                        "--spill".into(),
+                        arg(&dir.path().join(backend)).into(),
+                        "--spill-ram".into(),
+                        "0".into(),
+                    ],
+                ],
+                _ => modes(dir.path(), backend).into(),
+            };
+            for mut flags in storage {
+                // settle parallel rows in the same order as the one-worker TLC run
+                flags.extend(["--threads".into(), "4".into()]);
+                let (code, v) = support::check(&spec, &config, backend, &flags);
+                let at = format!("{name} {backend} {flags:?}: {v}");
+                assert_eq!(code, Some(exit), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+                let t = closing(&v);
+                assert_eq!(
+                    ["generated", "distinct", "queue", "depth"].map(|k| t[k].as_u64()),
+                    totals.map(Some),
+                    "{at}"
+                );
+                if states.is_empty() {
+                    assert!(v["trace"].is_null(), "{at}");
+                } else {
+                    let trace: Vec<_> = v["trace"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| &s["tla"])
+                        .collect();
+                    assert_eq!(trace, states.iter().collect::<Vec<_>>(), "{at}");
+                }
+            }
+            let (code, text) = tlc(dir.path(), backend, &[name]);
+            assert_eq!(code, Some(exit), "{name} {backend}: {text}");
+            assert!(text.contains(&format!("{generated} states generated, {distinct} distinct states found, {queue} states left on queue.")), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "The depth of the complete state graph search is {depth}."
+                )),
+                "{text}"
+            );
+            let lines: Vec<_> = text
+                .lines()
+                .filter(|l| l.starts_with("/\\ ") || l.starts_with("x = "))
+                .collect();
+            let expected: Vec<_> = states
+                .iter()
+                .flat_map(|s| {
+                    let vars = s.as_object().unwrap();
+                    let prefix = if vars.len() > 1 { "/\\ " } else { "" };
+                    vars.iter()
+                        .map(move |(k, v)| format!("{prefix}{k} = {}", v.as_str().unwrap()))
+                })
+                .collect();
+            assert_eq!(lines, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn replay_preserves_discoveries_outside_the_trace() {
+        let tla = r"---- MODULE ReplayMap ----
+EXTENDS FiniteSets, Naturals
+CONSTANTS a, b, c
+VARIABLES f, p
+Init == f = [k \in {a,c} |-> {a}] /\ p = a
+Next == (\E i \in {a,b,c} : /\ f' = [f EXCEPT ![i] = @ \cup {i}, ![i] = @ \cup {i}] /\ p' = i /\ a \notin f'[a])
+     \/ (\E i \in {a,b,c} : /\ i \in DOMAIN f /\ f' = [f EXCEPT ![a] = {z \in f[i] : z # i}, ![p] = @ \cup {i}] /\ p' = i)
+Inv == Cardinality(f[p]) < 3
+====
+";
+        verify(
+            "ReplayMap",
+            tla,
+            "CONSTANT a = a b = b c = c\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+            Keys::State,
+            76,
+            [6, 7, 3, 4],
+            &[
+                json!({"f":"(a :> {a} @@ c :> {a})","p":"a"}),
+                json!({"f":"(a :> {a, c} @@ c :> {a})","p":"c"}),
+                json!({"f":"(a :> {c} @@ c :> {a})","p":"a"}),
+                json!({"f":"(a :> {c} @@ c :> {a})","p":"b"}),
+            ],
+        );
+    }
+
+    const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    const MODEL: &str = r"---- MODULE Replay ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in {0,1}
+Next == x' \in {2,3,4,5}
+Inv == x # 2 \/ (1 \div (x - 2) = 0)
+Key == IF x = 4 THEN 3 ELSE x
+Keep == x # 5
+====
+";
+
+    #[test]
+    fn replay_counts_only_new_kept_view_keys() {
+        verify(
+            "Replay",
+            MODEL,
+            &format!("{CFG}CONSTRAINT Keep\n"),
+            Keys::View,
+            76,
+            [3, 4, 2, 2],
+            &[json!({"x":"0"}), json!({"x":"2"})],
+        );
+    }
+
+    #[test]
+    fn replay_counts_only_new_orbits() {
+        let tla = r"---- MODULE SymReplay ----
+EXTENDS Naturals, TLC
+CONSTANTS A,B
+VARIABLES x,y
+Init == x \in {0,1} /\ y = A
+Next == x' \in {2,3} /\ y' \in {A,B}
+Inv == x # 2 \/ (1 \div (x - 2) = 0)
+Sym == Permutations({A,B})
+====
+";
+        verify(
+            "SymReplay",
+            tla,
+            &format!("CONSTANTS A = a B = b\n{CFG}"),
+            Keys::Orbit,
+            76,
+            [3, 4, 2, 2],
+            &[json!({"x":"0","y":"a"}), json!({"x":"2","y":"a"})],
+        );
+    }
+
+    #[test]
+    fn pruned_successor_never_enters_the_queue_or_visited_set() {
+        verify(
+            "Replay",
+            &MODEL.replace("x # 5", "x # 2"),
+            &format!("{CFG}CONSTRAINT Keep\n"),
+            Keys::State,
+            255,
+            [3, 2, 1, 1],
+            &[json!({"x":"0"}), json!({"x":"2"})],
+        );
+    }
+
+    #[test]
+    fn init_queues_the_state_before_checking_it() {
+        verify(
+            "Replay",
+            &MODEL.replace("{0,1}", "{0,2,3}"),
+            CFG,
+            Keys::State,
+            75,
+            [2, 2, 2, 1],
+            &[],
+        );
+    }
+}

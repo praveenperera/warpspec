@@ -422,7 +422,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// Stops the search past its limits
     pub(super) fn within_limits(&mut self) -> R<()> {
         let why = match self.limits.max_distinct {
-            Some(n) if self.nodes.len() as u64 > n => format!("more than {n} distinct states"),
+            Some(n) if self.stats.distinct > n => format!("more than {n} distinct states"),
             _ if self.out_of_time() => self.limits.passed(),
             _ => return Ok(()),
         };

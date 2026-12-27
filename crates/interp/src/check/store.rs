@@ -243,7 +243,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let index = self.nodes.len();
         if let Some(bound) = self.prog.slots
             && self.props.bounded_by_slots()
-            && index as u64 >= bound.max
+            && self.stats.distinct >= bound.max
         {
             // the table the search by orbits filled no further is the compiled checker's,
             // whose liveness pass keeps the states of every orbit apart from it
@@ -260,8 +260,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         let id = node_id(index)?;
         let node_level = node.level;
+        // a compiled witness retains only its path and final row. Diagnostic replay adds
+        // discoveries to the whole search, including states outside that path
+        self.stats.distinct = self
+            .stats
+            .distinct
+            .checked_add(1)
+            .ok_or_else(|| Fault::unsupported("distinct state count overflow"))?;
         self.nodes.push_within_capacity(node);
-        self.stats.distinct = self.nodes.len() as u64;
         if self.checks == Checks::All {
             self.m.search.distinct.set(Some(self.stats.distinct));
             let d = self.m.search.diameter.get().unwrap_or(1).max(node_level);
