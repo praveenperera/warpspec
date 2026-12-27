@@ -1305,10 +1305,16 @@ fn all_sub_seqs_rejects_a_record_in_the_initial_invariant() {
 #[test]
 fn arena_singleton_shape_preserves_runtime_invariant_errors() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let empty_trace = [json!({"s": "<<>>"})];
     let apply_trace = [json!({"s": "<<5>>"})];
     let head_trace = [json!({"s": "<<5>>"}), json!({"s": "<<>>"})];
     let first_trace = [json!({"s": "{5}"}), json!({"s": "{}"})];
     let cases = [
+        (
+            "ArenaTwoInit",
+            "---- MODULE M ----\nVARIABLE s\nInit == s \\in {<<>>, <<5>>}\nNext == s' = s\nInv == s[\"a\"] = 5\n====\n",
+            Answer::invariant_error(75, "Inv", (1, 2, 1), &empty_trace),
+        ),
         (
             "ArenaBindApply",
             "---- MODULE M ----\nVARIABLE s\nInit == s = <<5>>\nNext == s' = <<>>\nInv == s[\"a\"] = 5\n====\n",
@@ -1329,42 +1335,6 @@ fn arena_singleton_shape_preserves_runtime_invariant_errors() {
         for backend in BACKENDS.into_iter().chain(["interp"]) {
             for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
                 assert_answer(&format!("{name} {mode}"), code, &v, &want);
-            }
-        }
-    }
-    // multi-initial-state form (TLC exits 75 with 2 generated / 1 distinct on s = <<>>):
-    // warpspec intentionally refuses when an earlier initial state faults on an untracked value
-    // source, so every backend must match interp's exact refusal rather than falsely passing
-    let two_init = "---- MODULE M ----\nVARIABLE s\nInit == s \\in {<<>>, <<5>>}\nNext == s' = s\nInv == s[\"a\"] = 5\n====\n";
-    let interp = check_modes(two_init, cfg, &[], "interp");
-    let (interp_code, interp_v) = &interp[0].1;
-    assert_eq!(*interp_code, Some(1), "two-init interp: {interp_v}");
-    assert_eq!(interp_v["result"], "stopped", "two-init interp: {interp_v}");
-    assert_eq!(
-        interp_v["error"]["kind"], "runner",
-        "two-init interp: {interp_v}"
-    );
-    assert_eq!(
-        interp_v["error"]["reason"], "unsupported",
-        "two-init interp: {interp_v}"
-    );
-    for backend in BACKENDS {
-        for (mode, (code, v)) in check_modes(two_init, cfg, &[], backend) {
-            assert_eq!(code, *interp_code, "two-init {mode}: {v}");
-            assert_eq!(v["result"], interp_v["result"], "two-init {mode}: {v}");
-            assert_eq!(
-                v["error"]["kind"], interp_v["error"]["kind"],
-                "two-init {mode}: {v}"
-            );
-            assert_eq!(
-                v["error"]["reason"], interp_v["error"]["reason"],
-                "two-init {mode}: {v}"
-            );
-            for answer in ["stats", "violation", "trace"] {
-                assert!(
-                    v[answer].is_null(),
-                    "{answer} is part of an answer: two-init {mode}: {v}"
-                );
             }
         }
     }

@@ -708,6 +708,10 @@ fn enabled_lists_a_newly_assigned_union_in_operand_order() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
         verify(&tla, &cfg, None, want);
+        for mode in &modes(dir.path(), name)[1..] {
+            let (code, v) = check(&tla, &cfg, AUTO_COLD, mode);
+            assert_answer(&format!("{name} auto {mode:?}"), code, &v, &want);
+        }
     }
 }
 
@@ -2461,7 +2465,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
                 "LET k == 2 IN x' = TLCEval((SUBSET {{1, k}}) \\cup (SUBSET {{1, k}})) \\cup {three}"
             ),
             Answer::passed((2, 3, 2)),
-            Some(size_limit),
+            Some(Decline::Generation("TLC computes a TLCEval of the check once and without a state")),
         ),
         (
             "LetState",
@@ -2489,7 +2493,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             format!("x = LET k == 2 IN TLCEval({union}) \\cup {three}"),
             "UNCHANGED x".into(),
             init_error,
-            Some(size_limit),
+            None,
         ),
         (
             "EnabledLet",

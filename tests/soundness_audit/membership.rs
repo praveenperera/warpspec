@@ -83,6 +83,17 @@ fn membership_tlc_cannot_compare_is_its_error() {
             );
         }
     }
+    // Seq raises a module error before TLC can print the initial state
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(dir.path(), "NotSeq", r"v \in 0..1", r"v \notin Seq(Nat)", b);
+        audit::assert_answer(
+            b,
+            code,
+            &v,
+            &audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
+        );
+        assert!(v["trace"].is_null(), "NotSeq {b}: {v}");
+    }
     let cases = [
         // the five cases of issue #52
         ("RecCmp", r"v \in 0..1", r#"[a |-> v] /= [a |-> TRUE]"#, "0"),
@@ -146,7 +157,6 @@ fn membership_tlc_cannot_compare_is_its_error() {
             r#"<<v>> \notin Seq({"a"})"#,
             "0",
         ),
-        ("NotSeq", r"v \in 0..1", r"v \notin Seq(Nat)", "0"),
         ("NotRecord", r"v \in 0..1", r"<<v>> \notin [a : Nat]", "0"),
         // a sequence's domain 1..1 against a domain of strings
         (
@@ -314,23 +324,22 @@ fn membership_tlc_decides_by_its_order_stops_the_run() {
             &v,
             &audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"v":"0"})]),
         );
-
-        // TLC stops on the initial state v = (0 :> 1 @@ 1 :> 1) with exit 75
-        let (code, v) = check(
-            dir.path(),
-            "ExcVariable",
-            r"v \in {[k \in 0..1 |-> 1], [k \in 0..1 |-> 2]}",
-            r"[v EXCEPT ![M] = 2] = v",
-            b,
-        );
-        assert_eq!(code, Some(75), "ExcVariable {b}: {v}");
-        assert_eq!(v["result"], "error", "ExcVariable {b}: {v}");
-        assert_eq!(
-            first(&v),
-            json!("(0 :> 1 @@ 1 :> 1)"),
-            "ExcVariable {b}: {v}"
-        );
     }
+    let name = "ExcVariable";
+    let (tla, cfg) = spec(
+        name,
+        "",
+        r"v \in {[k \in 0..1 |-> 1], [k \in 0..1 |-> 2]}",
+        r"[v EXCEPT ![M] = 2] = v",
+    );
+    declined(
+        dir.path(),
+        name,
+        &tla,
+        &cfg,
+        Stop::Identity("an EXCEPT whose key's kind TLC answers by the function's form"),
+        audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"v":"(0 :> 1 @@ 1 :> 1)"})]),
+    );
 }
 
 /// TLC has no untyped-model-value exemption for `SUBSET`: testing `M` against a runtime
@@ -569,6 +578,17 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             "2",
             Stop::RuntimeSort,
             (2, 2, 1),
+        ),
+        (
+            "ExceptTwoStepInterval",
+            "F == [j \\in {0} |-> [i \\in {} |-> 2]]",
+            "v = 1",
+            r"[[F EXCEPT ![0] = [i \in 1..0 |-> 2]] EXCEPT ![0][M] = 3] = [F EXCEPT ![0] = [i \in 1..0 |-> 2]] /\ v = 1",
+            "1",
+            Stop::Identity(
+                "TLC holds this value in a form that matters: [<<>> EXCEPT ![M] = ...] fails on a tuple or record but not on a function",
+            ),
+            (1, 1, 1),
         ),
         (
             "ExceptEmptyTuple",
@@ -893,13 +913,6 @@ fn except_listed_domains_and_nested_intervals() {
                 "F == [j \\in {0} |-> [i \\in 1..0 |-> 2]]",
                 "v = 1",
                 r"[F EXCEPT ![0][M] = 3] = F /\ v = 1",
-                "1",
-            ),
-            (
-                "ExceptTwoStepInterval",
-                "F == [j \\in {0} |-> [i \\in {} |-> 2]]",
-                "v = 1",
-                r"[[F EXCEPT ![0] = [i \in 1..0 |-> 2]] EXCEPT ![0][M] = 3] = [F EXCEPT ![0] = [i \in 1..0 |-> 2]] /\ v = 1",
                 "1",
             ),
             (

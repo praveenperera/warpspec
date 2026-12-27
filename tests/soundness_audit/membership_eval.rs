@@ -17,16 +17,18 @@ fn spec(inv: &str) -> String {
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS a_A = a_A u = u\n";
 
-/// TLC: `Any` listed first equals `a_A` as the member asks it, so the membership holds
+const ANY: Decline = Decline::Generation("unsupported feature: the operator Any");
+
+/// TLC compares Any with the query before it finds the matching model value
 /// (exit 0, 1 distinct, 2 generated)
 #[test]
 fn a_listed_member_is_asked_whether_it_equals_the_value() {
-    assert_verdict(
+    assert_verdict_declined(
         "Any first",
         &spec("<<a_A>> \\in {<<Any>>, <<a_A>>, 0}"),
         CFG,
-        &[],
-        Verdict::Ok(1, 2),
+        ANY,
+        Answer::passed((1, 2, 1)),
     );
 }
 
@@ -82,21 +84,28 @@ fn membership_uses_member_as_left_operand_in_aggregates() {
         "[f |-> y] \\notin {[f |-> Any]}",
         "{y} \\notin {{Any}}",
     ] {
-        assert_verdict(inv, &vary(inv), cfg, &[], Verdict::Ok(2, 3));
+        assert_verdict_declined(inv, &vary(inv), cfg, ANY, Answer::passed((2, 3, 2)));
     }
-    assert_verdict(
+    let trace = [json!({"x":"0", "y":"a_A"})];
+    assert_verdict_declined(
         "member Any then matching y violates",
         &vary("<<a_A>> \\notin {<<Any>>, <<y>>}"),
         cfg,
-        &[],
-        Verdict::Violated(12, "Inv"),
+        ANY,
+        Answer::violated_initially("Inv", &trace),
     );
     for inv in [
         "<<Any>> \\notin {<<y>>}",
         "[f |-> Any] \\notin {[f |-> y]}",
         "{Any} \\notin {{y}}",
     ] {
-        assert_verdict(inv, &vary(inv), cfg, &[], Verdict::Error(75));
+        assert_verdict_declined(
+            inv,
+            &vary(inv),
+            cfg,
+            ANY,
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
+        );
     }
 }
 

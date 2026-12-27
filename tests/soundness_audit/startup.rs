@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::evaluation_order::{self as audit, Decline as Stop};
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
@@ -209,19 +209,20 @@ fn a_set_holding_any_still_finds_its_member() {
     let constant = "---- MODULE M ----\nEXTENDS TLC\nCONSTANT U\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == x = 0 \\/ U \\notin {Any, U}\n====\n";
     let state = "---- MODULE M ----\nEXTENDS TLC\nCONSTANT U\nVARIABLES x, y\nInit == x = 0 /\\ y = U\nNext == x' = 1 /\\ y' = U\nInv == x = 0 \\/ y \\notin {Any, U}\n====\n";
     let cfg = |u: &str| format!("INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT U = {u}\n");
-    for b in BACKENDS {
-        for (tla, u) in [(constant, "u"), (constant, "a_u"), (state, "u")] {
-            let (code, v) = check(tla, &cfg(u), None, b);
-            assert_eq!(code, Some(12), "{u} on {b}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{u} on {b}: {v}");
-            let xs: Vec<Value> = v["trace"]
-                .as_array()
-                .unwrap_or_else(|| panic!("a trace: {v}"))
-                .iter()
-                .map(|s| s["vars"]["x"].clone())
-                .collect();
-            assert_eq!(xs, [0, 1], "{u} on {b}: {v}");
-        }
+    let x = [json!({"x":"0"}), json!({"x":"1"})];
+    let xy = [json!({"x":"0","y":"u"}), json!({"x":"1","y":"u"})];
+    for (tla, u, trace) in [
+        (constant, "u", &x),
+        (constant, "a_u", &x),
+        (state, "u", &xy),
+    ] {
+        audit::assert_verdict_declined(
+            u,
+            tla,
+            &cfg(u),
+            Stop::Runner("unsupported construct in compiled model"),
+            audit::Answer::violated("Inv", (2, 2, 2), trace),
+        );
     }
 }
 
