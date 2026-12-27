@@ -5,7 +5,7 @@
 //! argument known only at run time can need: the unfolding ends at that depth with a trap,
 //! so a plan that is wrong stops a run and never answers for it
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use warpspec_sema::hir::{
     BuiltinId, Expr, ExprId, ExprKind, LetDef, LetGroup, Literal, LocalSlot, OpId,
@@ -64,12 +64,16 @@ pub(crate) struct RecursionPlans {
     ops: HashMap<OpId, RecursionPlan>,
     /// By the body of the LET definition
     lets: HashMap<ExprId, RecursionPlan>,
+    functions: HashSet<ExprId>,
 }
 
 impl RecursionPlans {
     pub fn of(input: &CompilerInput<'_>) -> Self {
         let mut plans = Self::default();
         for (id, op) in input.program.ops.iter() {
+            if op.rec_fn {
+                plans.functions.insert(op.body.id());
+            }
             if op.recursive || op.rec_dom_owner.is_some() {
                 let plan = classify(Itself::Op(id), &op.body, op.params.len());
                 plans.ops.insert(id, plan);
@@ -79,10 +83,27 @@ impl RecursionPlans {
         plans
     }
 
+    /// Whether TLC leaves this constructor unbuilt even on reducible domains
+    pub fn recursive_function(&self, id: ExprId) -> bool {
+        self.functions.contains(&id) || self.lets.contains_key(&id)
+    }
+
     fn lets_in(&mut self, e: &Expr) {
         if let ExprKind::Let(g, _) = &e.kind {
-            for (idx, d) in g.defs.iter().enumerate().filter(|(_, d)| d.recursive) {
-                self.lets.insert(d.body.id(), local(idx, d));
+            for (idx, d) in g.defs.iter().enumerate() {
+                if d.recursive {
+                    self.lets.insert(d.body.id(), local(idx, d));
+                }
+                // the lowered constructor calls a sibling helper which owns the recursion
+                if let ExprKind::FuncCons(binds, body) = &d.body.kind
+                    && let ExprKind::CallLocal(slot, _) = &body.kind
+                    && slot.depth as usize == binds.len()
+                    && let Some(helper) = g.defs.get(slot.idx as usize)
+                    && helper.recursive
+                    && helper.body.function_result().is_some()
+                {
+                    self.functions.insert(d.body.id());
+                }
             }
         }
         e.each_child(&mut |c| self.lets_in(c));

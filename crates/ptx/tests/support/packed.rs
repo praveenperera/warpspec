@@ -463,7 +463,7 @@ fn catalog() -> &'static Catalog {
     &MODELS
 }
 
-const EXPECTED_VERDICT_DECLINED: [&str; 17] = [
+const EXPECTED_VERDICT_DECLINED: [&str; 14] = [
     "init_prop_error_pruned",
     "live_ewd998_atd",
     "live_init_prune_div",
@@ -472,9 +472,6 @@ const EXPECTED_VERDICT_DECLINED: [&str; 17] = [
     "lm_n4c5",
     "membership_guards",
     "normalized_fn",
-    "pc_a4",
-    "pc_r2",
-    "pc_r3",
     "pruned_seq_guard_elem",
     "pruned_seq_guard_fold",
     "pruned_seq_guard_fork",
@@ -483,12 +480,9 @@ const EXPECTED_VERDICT_DECLINED: [&str; 17] = [
     "varying_domain",
 ];
 
-const EXPECTED_PROBE_DECLINED: [&str; 7] = [
+const EXPECTED_PROBE_DECLINED: [&str; 4] = [
     "membership_guards",
     "normalized_fn",
-    "pc_a4",
-    "pc_r2",
-    "pc_r3",
     "variant_msgs",
     "varying_domain",
 ];

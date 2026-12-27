@@ -37,6 +37,7 @@ mod builtin;
 mod env;
 mod guard;
 mod kinds;
+mod lexical;
 mod sets;
 pub(crate) mod sorts;
 mod steps;
@@ -49,7 +50,7 @@ use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
-use warpspec_sema::evaluation::AfterAssigned;
+use warpspec_sema::evaluation::{AfterAssigned, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, StartupRegister, TemporalAtom, TemporalTest,
@@ -66,7 +67,7 @@ use super::control::{self, ControlledError, Polling};
 use super::core_ir::{
     Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End,
     Invariant, Judge, LiveProgram, Mark, SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt,
-    TempId, needs_runtime,
+    TempId, action_raises, needs_runtime,
 };
 use super::schema::Layout;
 use super::types::{
@@ -364,9 +365,13 @@ pub(crate) struct Doubt {
 impl Doubt {
     /// Whether deferring this decision could change which operand error comes first
     fn needs_order(&self) -> bool {
+        self.trap.is_some_and(Self::order_sensitive)
+    }
+
+    fn order_sensitive(reason: TrapReason) -> bool {
         matches!(
-            self.trap,
-            Some(TrapReason::Unsupported | TrapReason::SetOrder | TrapReason::MixedKinds)
+            reason,
+            TrapReason::Unsupported | TrapReason::SetOrder | TrapReason::MixedKinds
         )
     }
 
@@ -601,6 +606,8 @@ pub(crate) struct Spec<'a> {
     /// How many conditions known only at run time guard the current point
     guards: u32,
     order: OperandOrder,
+    /// TLC leaves constructors in the target of a function application lazy
+    target: FunctionTarget,
     /// How many run-time loops enclose the current point, inside which an effect has no
     /// number
     loops: u32,
@@ -675,6 +682,7 @@ impl<'a> Spec<'a> {
             entries: 0,
             guards: 0,
             order: OperandOrder::OnDemand,
+            target: FunctionTarget::Reduce,
             effects: input.request.target().effects(),
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
@@ -774,8 +782,15 @@ impl<'a> Spec<'a> {
     fn ordered_operand<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let outer = self.order;
         self.order = OperandOrder::BeforeCall;
+        let first = self.b.sites().len();
         let mut result = f(self);
         self.order = outer;
+        // some operations install conditional traps directly, without returning a Doubt
+        if matches!(result, Ok(_) | Err(Halt::Fails(_))) && self.b.sites()[first..].iter().any(|site| {
+            matches!(site.cause, SiteCause::Trap { reason, .. } if Doubt::order_sensitive(reason))
+        }) {
+            result = unsupported("a Java operand with an unresolved evaluation order");
+        }
         if let Err(Halt::Decline(doubt)) = &mut result
             && doubt.needs_order()
         {
@@ -902,6 +917,7 @@ impl<'a> Spec<'a> {
     ) -> Result<Vec<Slot>, ControlledError> {
         self.phase = EffectPhase::Successor;
         let mut slots = Vec::with_capacity(search.actions.len());
+        let mut can_raise = false;
         for action in &search.actions {
             let a = action.root;
             let tlc_action_id = u32::try_from(a.split).map_err(|_| DeclineReason::LayoutLimit {
@@ -913,6 +929,16 @@ impl<'a> Spec<'a> {
                 primed: vec![None; self.vars()],
             };
             let env = self.environment(&action.frames);
+            let body = if !can_expand {
+                Action::Disabled
+            } else if can_raise {
+                // a fault in an earlier action prevents this one from running
+                self.conditional(|s| s.action_root(a.expr, &env, st))
+                    .map_err(refused)?
+            } else {
+                self.action_root(a.expr, &env, st).map_err(refused)?
+            };
+            can_raise |= action_raises(&body);
             slots.push(Slot {
                 tlc_action_id,
                 split: a.split,
@@ -920,11 +946,7 @@ impl<'a> Spec<'a> {
                 name: a.name.clone(),
                 args: a.args.clone(),
                 scope: a.scope.clone(),
-                body: if can_expand {
-                    self.action_root(a.expr, &env, st).map_err(refused)?
-                } else {
-                    Action::Disabled
-                },
+                body,
             });
         }
         Ok(slots)
@@ -1163,6 +1185,7 @@ impl<'a> Spec<'a> {
     ) -> R<()> {
         match static_bool(&ok) {
             Some(true) => Ok(()),
+            Some(false) if reason == TrapReason::Unsupported => unsupported(label),
             Some(false) => Err(Halt::Decline(Doubt::new(
                 reason,
                 DeclineReason::ResourceLimit {

@@ -501,7 +501,11 @@ impl<'a> Spec<'a> {
 
     /// Unwraps transparent definitions around `e` for streaming enumeration, registering any
     /// untracked frames created along the way
-    fn unwrap_set_tracked(&mut self, e: &'a Expr, env: &Env<'a>) -> Option<(&'a Expr, Env<'a>)> {
+    pub(super) fn unwrap_set_tracked(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+    ) -> Option<(&'a Expr, Env<'a>)> {
         let (expr, env) = unwrap_set(self.input, &self.facts.effects, e, env)?;
         track_env(&mut self.frames, &env);
         Some((expr, env))
@@ -1565,6 +1569,23 @@ impl<'a> Spec<'a> {
         form.for_each_frame(&mut |f| track_env(&mut self.frames, f));
         let x_kind = self.func_kind(x, env);
         let xv = self.value(x, env, st)?;
+        // a fresh enumeration has not been normalized. TLC evaluates all
+        // elements, then tests them left to right until the first hit
+        if let ExprKind::SetEnum(items) = &s.kind
+            && items.len() <= MAX_UNROLL
+            && !super::value::contains_model(&sorts::of(&xv))
+            && !self.may_be_unlisted(x, env, &xv)
+        {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(self.comparison_value(item, env, st)?);
+            }
+            let mut found = self.bool(false);
+            for item in values {
+                found = self.short(false, found, |s| s.compare_value(xv.clone(), item, id))?;
+            }
+            return Ok(found);
+        }
         let known = !form.tests_subsets() || self.computed_val(x, env, &xv);
         let sv = self.form_val(form, st)?;
         let unlisted = self.may_be_unlisted(x, env, &xv);
@@ -1901,7 +1922,21 @@ impl<'a> Spec<'a> {
                     // a model value or string is no sequence, which TLC answers in ways of its own
                     return self.raising(self.raising.entry(), |s| s.whole_seq(x, base, st, id));
                 }
-                if !matches!(sorts::of(&x), Sort::Seq(_)) {
+                let sort = sorts::of(&x);
+                if sort == Sort::Model {
+                    return match model_member(&x, self.types.typed()) {
+                        Some(false) => Ok(self.bool(false)),
+                        Some(true) | None => self.model_fault(&x, id),
+                    };
+                }
+                if matches!(sort, Sort::Bool | Sort::Int | Sort::Str | Sort::Set(_)) {
+                    return self.fail(
+                        FaultCause::ModuleError,
+                        "Expected a sequence in Seq membership".into(),
+                        id,
+                    );
+                }
+                if !matches!(sort, Sort::Seq(_) | Sort::Tuple(_)) {
                     return unsupported("a Seq membership test on a value without a sequence sort");
                 }
                 let domain = self.domain(x.clone(), id)?;
@@ -2548,6 +2583,106 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Specialize the predicate once and run its pure operations over the initial members.
+    /// No context, code or fault site for an individual member escapes this trial
+    fn filter_initial(
+        &mut self,
+        members: &[CanonValue],
+        bind: &'a Bind,
+        pred: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Vec<CanonValue>> {
+        let id = Some(pred.id());
+        let sort = sorts::join_all(members.iter().map(sorts::of_value));
+        let first = self.b.fresh_temp(sort.clone());
+        let member = CoreVal::Dynamic(first, sort);
+        let test = self.block(|s| {
+            let inner = s.bind_members(std::slice::from_ref(bind), vec![member], env, id)?;
+            s.truth(pred, &inner, st, "a set filter's predicate")
+        })?;
+        let End::Yield(result) = test.end else {
+            return unsupported("a large initial filter that may fail");
+        };
+        let mut kept = Vec::new();
+        let mut values = std::collections::HashMap::with_capacity(test.stmts.len() + 1);
+        for member in members {
+            self.control.tick()?;
+            values.clear();
+            values.insert(first, CoreVal::Static(member.clone()));
+            for stmt in &test.stmts {
+                let read = |v: &CoreVal| -> R<CoreVal> {
+                    match v {
+                        CoreVal::Static(_) => Ok(v.clone()),
+                        CoreVal::Dynamic(t, _) => match values.get(t) {
+                            Some(v) => Ok(v.clone()),
+                            None => unsupported("a large initial filter with a free temporary"),
+                        },
+                    }
+                };
+                if let Stmt::Check { cond, .. } = stmt {
+                    if static_bool(&read(cond)?) != Some(true) {
+                        return unsupported("a failed check in a large initial filter");
+                    }
+                    continue;
+                }
+                if let Stmt::Let {
+                    dst,
+                    def: Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, f)),
+                    ..
+                } = stmt
+                {
+                    let domain = self.domain(read(f)?, id)?;
+                    values.insert(*dst, domain);
+                    continue;
+                }
+                let Stmt::Let {
+                    dst,
+                    def: Def::Expr(CoreExpr::Binary(op, a, b)),
+                    ..
+                } = stmt
+                else {
+                    return unsupported("a large initial filter with non-scalar work");
+                };
+                let (a, b) = (read(a)?, read(b)?);
+                use CoreBinOp as Op;
+                let v = match op {
+                    Op::Apply => self.apply(a, b, id)?,
+                    Op::Add | Op::Sub | Op::Mul => self.arith(*op, a, b, id)?,
+                    Op::Eq => self.eq(a, b, id)?,
+                    Op::Lt | Op::Le | Op::Gt | Op::Ge => self.compare(*op, a, b, id)?,
+                    Op::And | Op::Or => self.connect(*op == Op::And, a, b),
+                    Op::In => self.contains(a, b, id)?,
+                    Op::Ne
+                    | Op::Bit(_)
+                    | Op::Div
+                    | Op::Mod
+                    | Op::Pow
+                    | Op::Range
+                    | Op::SubsetEq
+                    | Op::Append
+                    | Op::Concat => {
+                        return unsupported("a large initial filter with an unsupported operation");
+                    }
+                };
+                if !matches!(v, CoreVal::Static(_)) {
+                    return unsupported("a large initial filter with runtime work");
+                }
+                values.insert(*dst, v);
+            }
+            let keep = match &result {
+                CoreVal::Static(_) => static_bool(&result),
+                CoreVal::Dynamic(t, _) => values.get(t).and_then(static_bool),
+            };
+            match keep {
+                Some(true) => kept.push(member.clone()),
+                Some(false) => {}
+                None => return unsupported("a large initial filter with no Boolean result"),
+            }
+        }
+        Ok(kept)
+    }
+
     /// The value of a filter `{x \in S : P}` computed whole, over a set known at compile
     /// time: every member's predicate evaluated in order
     pub(super) fn filter(
@@ -2575,6 +2710,15 @@ impl<'a> Spec<'a> {
                 id,
             );
         };
+        let members = self.set_members(&set, id)?;
+        if members.len() > MAX_UNROLL && st.mode == super::Mode::Init {
+            // trial discards its fault sites, so no failure can refer back to one
+            let kept = match self.trial(|s| s.filter_initial(members, b, p, env, st)) {
+                Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
+                result => result?,
+            };
+            return self.op(self.tree.set(kept), id).map(CoreVal::Static);
+        }
         let ctxs = self.contexts(std::slice::from_ref(&set))?;
         let mut kept: Vec<CanonValue> = Vec::new();
         let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();

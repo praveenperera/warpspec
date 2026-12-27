@@ -355,6 +355,63 @@ V == LET a == 12 \div x IN <<{pair}>>"
 }
 
 #[test]
+fn tlc_eval_declines_a_replacement_that_reads_an_ignored_argument() {
+    let case = Case {
+        name: "EvalOverride",
+        body: r"VARIABLE x
+Hidden(y) == 0
+Read(y) == y
+Init == x = 0
+Next == x' = 0 /\ TLCEval(Hidden(x)) = x",
+        cfg: "INIT Init\nNEXT Next\nCONSTANT Hidden <- Read",
+    };
+    for target in TARGETS {
+        assert!(matches!(
+            package(&case, target),
+            Err(LowerError::Declined(
+                DeclineReason::UnsupportedFeature { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn tlc_eval_keeps_lexical_constants_apart_from_bound_values() {
+    for (expr, declined) in [
+        ("TLCEval(2*x) < 100", true),
+        (r"TLCEval([i \in 0..3 |-> i*x])[1] = x", true),
+        ("TLCEval(2+x) < 100", false),
+        (r"\A i \in {2} : TLCEval(i*x) < 100", false),
+    ] {
+        let case = Case {
+            name: "EvalLevel",
+            body: &format!("VARIABLE x\nInit == x \\in 0..3\nNext == x' = (x+1)%4\nInv == {expr}"),
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv",
+        };
+        for target in TARGETS {
+            let result = package(&case, target);
+            if declined {
+                assert!(
+                    matches!(
+                        result,
+                        Err(LowerError::Declined(
+                            DeclineReason::UnsupportedFeature { .. }
+                        ))
+                    ),
+                    "{expr}"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap().lir().unwrap().meta.init_generated,
+                    4,
+                    "{expr}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn tlc_eval_does_not_expose_a_conditional_undefined_site() {
     let case = Case {
         name: "ConditionalRaise",

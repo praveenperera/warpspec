@@ -14,13 +14,14 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::evaluation::{Entry, OperatorSource};
+use warpspec_sema::evaluation::{Constructor, Entry, FunctionTarget, OperatorSource};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
 };
 use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
+use super::apply::Constructor as Lambda;
 use super::env::{Bound, Callable, Env, LookupCtx, Named, NamedKey, Scoped, Source, lookup};
 use super::sets::member_frames;
 use super::stored::Compared;
@@ -190,7 +191,7 @@ impl<'a> Spec<'a> {
             | ExprKind::App(..)
             | ExprKind::Builtin(..) => match application(self.input, e, Entry::Value)? {
                 Application::Kept(v) => CoreVal::Static(v.clone()),
-                Application::Function(f, args) => match self.constructor(f, env) {
+                Application::Function(f, args) => match self.selected_constructor(f, env, st)? {
                     Some(c) => {
                         let entry = self.entry(c, args, env, st, id)?;
                         return self
@@ -385,6 +386,7 @@ impl<'a> Spec<'a> {
             return self.demand(v, d, None);
         }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
+            _ if self.target == FunctionTarget::KeepLazy => None,
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment, _) | (_, None) => None,
@@ -1074,6 +1076,49 @@ impl<'a> Spec<'a> {
 
     // equality and membership
 
+    /// A module set can participate in a comparison without being enumerated
+    pub(super) fn comparison_value(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Comparison> {
+        if module_set(e) {
+            self.set_val(e, env, st)?;
+            return Ok(Comparison::ModuleSet);
+        }
+        let value = self.value(e, env, st)?;
+        if self.may_be_unlisted(e, env, &value) {
+            return unsupported("a comparison with an unlisted set");
+        }
+        Ok(Comparison::Value(value))
+    }
+
+    pub(super) fn compare_value(
+        &mut self,
+        x: CoreVal,
+        item: Comparison,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match item {
+            Comparison::Value(y) => self.eq(x, y, id),
+            Comparison::ModuleSet
+                if sorts::of(&x) == Sort::Model
+                    && model_member(&x, self.types.typed()) == Some(false) =>
+            {
+                Ok(self.bool(false))
+            }
+            Comparison::ModuleSet if sorts::of(&x) == Sort::Dynamic => {
+                unsupported("a module set compared with a value of varying kind")
+            }
+            Comparison::ModuleSet => self.fail(
+                FaultCause::EvalError,
+                "Attempted to compare a module set with a non-overridden value".into(),
+                id,
+            ),
+        }
+    }
+
     /// Whether the values of `a` and `b` are equal
     fn equal(
         &mut self,
@@ -1082,8 +1127,38 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let x = self.value(a, env, st)?;
-        let y = self.value(b, env, st)?;
+        if module_set(b) && !module_set(a) {
+            let x = self.value(a, env, st)?;
+            let item = self.comparison_value(b, env, st)?;
+            return self.compare_value(x, item, id);
+        }
+        // TLC evaluates both operands before equality forces a lazy function.
+        // forcing happens outside the eager constructor's source wrapper
+        let (x, y) = if let Some(c) = self.constructor(a, env)
+            && (c.recursive || self.target == FunctionTarget::KeepLazy)
+        {
+            let sets = self.bind_sets(c.binds, &c.env, st, id)?;
+            let y = self.value(b, env, st)?;
+            if !sorts::of(&y).is_function() {
+                return unsupported("a lazy function compared to a possible non-function");
+            }
+            let Some(keys) = all_static(&sets) else {
+                return unsupported("lazy function equality with varying domains");
+            };
+            let x = self.function_entries(c.binds, c.body, &c.env, st, &keys, self.raising)?;
+            (x, y)
+        } else {
+            let x = self.value(a, env, st)?;
+            if sorts::of(&x) == Sort::Model
+                && model_member(&x, self.types.typed()) == Some(false)
+                && let Some(c) = self.constructor(b, env)
+                && (c.recursive || self.target == FunctionTarget::KeepLazy)
+            {
+                self.bind_sets(c.binds, &c.env, st, id)?;
+                return Ok(self.bool(false));
+            }
+            (x, self.value(b, env, st)?)
+        };
         self.compared(&sorts::of(&x), &sorts::of(&y), id, |s| {
             s.may_be_unlisted(a, env, &x) || s.may_be_unlisted(b, env, &y)
         })?;
@@ -1467,6 +1542,62 @@ impl<'a> Spec<'a> {
         Ok(self.bind(CoreExpr::Binary(CoreBinOp::Apply, f, k), sort))
     }
 
+    /// TLC passes KeepLazy through a bracket's target, but not its key
+    fn lazy_target<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let outer = std::mem::replace(&mut self.target, FunctionTarget::KeepLazy);
+        let result = f(self);
+        self.target = outer;
+        result
+    }
+
+    /// An unselected constructor still evaluates its bounds in order
+    fn discarded(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<()> {
+        if let Some(c) = self.constructor(e, env) {
+            self.bind_sets(c.binds, &c.env, st, Some(e.id()))?;
+        } else {
+            self.value(e, env, st)?;
+        }
+        Ok(())
+    }
+
+    /// A literal selection can leave a constructor unbuilt. Only defer its
+    /// domain to the consumer when nothing else is evaluated in between
+    pub(super) fn selected_constructor(
+        &mut self,
+        f: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<Lambda<'a>>> {
+        if let ExprKind::Field(record, name) = &f.kind
+            && let Some((row, inner)) = self.unwrap_set_tracked(record, env)
+            && let ExprKind::Record(fields) = &row.kind
+            && let [(field, value)] = fields.as_slice()
+            && name == field
+        {
+            let selected = self.constructor(value, &inner);
+            // a shared record can be reused by a later eager read. whether TLC
+            // then forces the entries depends on which access populated its cache
+            if record.id() != row.id() && selected.as_ref().is_some_and(|c| !c.recursive) {
+                return Err(Halt::from(DeclineReason::IdentitySensitive {
+                    op: None,
+                    expr: Some(record.id()),
+                    why: "a shared record selected with a lazy function target".into(),
+                }));
+            }
+            return Ok(selected);
+        }
+        if let ExprKind::App(container, args) = &f.kind
+            && let Some((items, at)) = selection(container, args)
+            && at + 1 == items.len()
+            && let Some(c) = self.constructor(items[at], env)
+            && c.binds.len() == 1
+        {
+            self.lazy_target(|s| items[..at].iter().try_for_each(|e| s.discarded(e, env, st)))?;
+            return Ok(Some(c));
+        }
+        Ok(self.constructor(f, env))
+    }
+
     /// `f[args]` for a function TLC has built
     fn applied(
         &mut self,
@@ -1476,7 +1607,19 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let fv = self.value(f, env, st)?;
+        if let Some((items, at)) = selection(f, args) {
+            return self.lazy_target(|s| {
+                for e in &items[..at] {
+                    s.discarded(e, env, st)?;
+                }
+                let selected = s.value(items[at], env, st)?;
+                for e in &items[at + 1..] {
+                    s.discarded(e, env, st)?;
+                }
+                Ok(selected)
+            });
+        }
+        let fv = self.lazy_target(|s| s.value(f, env, st))?;
         let fs = sorts::of(&fv);
         if !fs.is_function() && fs != Sort::Dynamic {
             return unsupported("an application of a value whose sort is no function");
@@ -1541,8 +1684,28 @@ impl<'a> Spec<'a> {
         self.sequence_walk(len, cap, id, |s, i, acc| {
             let x = s.apply(value.clone(), i, id)?;
             let inner = s.push_env(&outer, vec![Bound::Val(x.clone())]);
-            let keep =
-                s.callback(|s| s.unfold(|s| s.truth(body, &inner, st, "a sequence predicate")))?;
+            let keep = s.callback(|s| s.unfold(|s| s.value(body, &inner, st)))?;
+            // the module checks the return type after the callback has returned
+            let error = (
+                FaultCause::ModuleError,
+                "SelectSeq expected a Boolean result".into(),
+            );
+            let keep = match sorts::of(&keep) {
+                Sort::Bool => keep,
+                Sort::Dynamic if s.has_arena() => s.of_kind(keep, Sort::Bool, error, id),
+                Sort::Dynamic | Sort::Bottom => {
+                    return unsupported("an unknown SelectSeq predicate result");
+                }
+                Sort::Int
+                | Sort::Str
+                | Sort::Model
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. } => return s.fail(error.0, error.1, id),
+            };
             s.cond(
                 keep,
                 |s| s.extend(true, acc.clone(), x, id),
@@ -1696,13 +1859,19 @@ impl<'a> Spec<'a> {
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };
+        if matches!(f_kind, FuncKind::Interval)
+            && !matches!(sorts::of(k), Sort::Int | Sort::Dynamic | Sort::Bottom)
+        {
+            return self.fail(
+                FaultCause::EvalError,
+                "EXCEPT on a function with integer domain requires an integer key".into(),
+                id,
+            );
+        }
         if let (CoreVal::Static(g), CoreVal::Static(key)) = (&f, k) {
             match f_kind {
-                FuncKind::Tuple | FuncKind::Interval if !matches!(key.node(), Node::Int(_)) => {
-                    return mixed(
-                        id,
-                        "an EXCEPT at a non-integer key of a tuple or interval function".into(),
-                    );
+                FuncKind::Tuple if !matches!(key.node(), Node::Int(_)) => {
+                    return mixed(id, "an EXCEPT at a non-integer key of a tuple".into());
                 }
                 FuncKind::Record if !matches!(key.node(), Node::Str(_)) => {
                     return mixed(id, "an EXCEPT at a non-string key of a record".into());
@@ -2017,7 +2186,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Keep evaluation in source order and normalize the keys only after the last result
-    fn make_function(
+    pub(super) fn make_function(
         &mut self,
         keyed: Vec<(CanonValue, CoreVal)>,
         id: Option<ExprId>,
@@ -2285,6 +2454,17 @@ impl<'a> Spec<'a> {
         if binds.len() > 1 && binds.iter().any(|b| b.tuple) {
             return unsupported("a function constructor mixing a tuple bound with others");
         }
+        let constructor = Constructor::of(
+            self.facts.recursion.recursive_function(e.id()),
+            binds
+                .iter()
+                .map(|b| self.form(&b.set, env).reduces() == Some(true)),
+        );
+        let raising = if constructor.builds(self.target) {
+            self.raising.source_demoted()
+        } else {
+            self.raising.entry()
+        };
         if let [bind] = binds
             && !bind.tuple
             && !self.kept_domains.contains_key(&bind.set.id())
@@ -2305,7 +2485,7 @@ impl<'a> Spec<'a> {
                 for j in 1..=n {
                     let inner =
                         self.push_env(env, vec![Bound::Val(CoreVal::Static(self.tree.int(j)))]);
-                    xs.push(self.built_entry(body, &inner, st)?);
+                    xs.push(self.raising(raising, |s| s.value(body, &inner, st))?);
                 }
                 return self.make_seq(xs, id);
             } else {
@@ -2314,7 +2494,7 @@ impl<'a> Spec<'a> {
                 });
                 return self.sequence_walk(upper, Some(most), id, |s, i, acc| {
                     let inner = s.push_env(env, vec![Bound::Val(i)]);
-                    let x = s.built_entry(body, &inner, st)?;
+                    let x = s.raising(raising, |s| s.value(body, &inner, st))?;
                     s.extend(true, acc, x, id)
                 });
             }
@@ -2326,15 +2506,28 @@ impl<'a> Spec<'a> {
             };
             return self.varying_cons(binds, domain.clone(), body, env, st, e.id());
         };
+        self.function_entries(binds, body, env, st, &statics, raising)
+    }
+
+    fn function_entries(
+        &mut self,
+        binds: &'a [Bind],
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        statics: &[CanonValue],
+        raising: super::Raising,
+    ) -> R<CoreVal> {
+        let id = Some(body.id());
         let mut keyed: Vec<(CanonValue, CoreVal)> = Vec::new();
-        for ctx in self.contexts(&statics)? {
+        for ctx in self.contexts(statics)? {
             let benv = self.bind_context(binds, &ctx, env, id)?;
             let key = match <[CanonValue; 1]>::try_from(ctx) {
                 Ok([k]) => k,
                 // several bounds key the function by the tuple of their members
                 Err(ks) => self.op(self.tree.seq(ks), id)?,
             };
-            let v = self.built_entry(body, &benv, st)?;
+            let v = self.raising(raising, |s| s.value(body, &benv, st))?;
             keyed.push((key, v));
         }
         self.make_function(keyed, id)
@@ -2804,6 +2997,37 @@ fn disjoint_value_class(s: &Sort) -> Option<u8> {
 pub(super) fn comparable(a: &Sort, b: &Sort, types: ModelTypes) -> bool {
     let j = sorts::join(a, b);
     !sorts::has_dynamic(&j) && !(types.clash() && contains_model(&j))
+}
+
+pub(super) enum Comparison {
+    ModuleSet,
+    Value(CoreVal),
+}
+
+fn module_set(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Builtin(
+            BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings | BuiltinId::Seq,
+            _
+        )
+    )
+}
+
+/// The elements and selected index of a literal tuple or record projection
+fn selection<'a>(f: &'a Expr, args: &[Expr]) -> Option<(Vec<&'a Expr>, usize)> {
+    let [arg] = args else { return None };
+    match (&f.kind, &arg.kind) {
+        (ExprKind::Tuple(items), ExprKind::Lit(Literal::Int(i))) => {
+            let at = usize::try_from(*i).ok()?.checked_sub(1)?;
+            (at < items.len()).then(|| (items.iter().collect(), at))
+        }
+        (ExprKind::Record(fields), ExprKind::Lit(Literal::Str(name))) => {
+            let at = fields.iter().position(|(field, _)| field == name)?;
+            Some((fields.iter().map(|(_, value)| value).collect(), at))
+        }
+        _ => None,
+    }
 }
 
 /// Whether a sort holds model values anywhere

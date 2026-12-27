@@ -4,7 +4,7 @@
 use super::{MAX_SET_BITS, Row, Shape, ShapeId, Shapes, Span, joined, text};
 use crate::pipeline::analysis::BitCall;
 use crate::pipeline::types::BitOp;
-use warpspec_sema::hir::BuiltinId;
+use warpspec_sema::hir::{BuiltinId, JavaNative};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 impl Shapes<'_> {
@@ -238,6 +238,14 @@ impl Shapes<'_> {
                     1 => self.function(keys, vec![*v]),
                     _ => self.map(keys, *v),
                 }
+            }
+            (B::Java(JavaNative::BagCup), [a, b]) => {
+                let (Some(l), Some(r)) = (self.graph(*a), self.graph(*b)) else {
+                    return Shapes::DYNAMIC;
+                };
+                let keys = joined(l.keys.clone(), &r.keys);
+                let count = self.int(Span::new(1, i32::MAX.into()));
+                self.map(keys, count)
             }
             // the left function gives the value at a key both have
             (B::AtAt, [f, g]) => {

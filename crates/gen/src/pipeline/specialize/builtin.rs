@@ -10,7 +10,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, JavaNative, LocalSlot};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::Reader;
@@ -18,6 +18,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, OpErrorClass, ops, to_tlc
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
+use super::bags::Combine;
 use super::env::{Bound, Env};
 use super::value::{SEQ_ROOM, all_static};
 use crate::pipeline::analysis::{
@@ -72,11 +73,20 @@ impl<'a> Spec<'a> {
         if let (B::BagMethod(check), [operand, body]) = (b, args) {
             return self.bag_method(check, operand, body, env, st, id);
         }
+        if let (B::Java(JavaNative::BagCup), [a, b]) = (b, args) {
+            return self.combine_bags(Combine::Sum, [a, b], env, st, id);
+        }
+        if let (B::BagMethod(BagCheck::Difference), [a, b, _]) = (b, args) {
+            return self.combine_bags(Combine::Difference, [a, b], env, st, id);
+        }
         if let Some(call) = BagCall::of(b, args) {
             return self.bag_query(call, env, st, id);
         }
         if let (B::TlcEval, [operand]) = (b, args) {
             return self.tlc_eval(operand, env, st);
+        }
+        if let (B::Domain, [operand]) = (b, args) {
+            return self.function_domain(operand, env, st, id);
         }
         if let (B::Permutations, [set]) = (b, args) {
             let v = self.value(set, env, st)?;
@@ -361,6 +371,13 @@ impl<'a> Spec<'a> {
 
     /// TLC's EvaluatingValue wraps errors evaluating the operand as core evaluator errors
     fn tlc_eval(&mut self, operand: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        // TLCEval evaluates a lexical constant in an empty context without a state.
+        // a bound name gives TLC a real context even when its actual value is constant
+        let bound = std::iter::successors(env.as_deref(), |f| f.next.as_deref())
+            .any(|f| f.slots.iter().any(|slot| matches!(slot, Bound::Val(_))));
+        if !bound && self.hidden_state(operand, env)? {
+            return unsupported("a TLCEval override that can hide a state read from SANY");
+        }
         // keep fingerprint mode for VIEW keys (including symmetry and forced
         // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
@@ -390,6 +407,33 @@ impl<'a> Spec<'a> {
             }
         }
         result
+    }
+
+    /// DOMAIN reads a recursive constructor's bound without forcing any entry
+    fn function_domain(
+        &mut self,
+        f: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let Some(c) = self.selected_constructor(f, env, st)?
+            && (c.recursive || matches!(f.kind, ExprKind::App(..)))
+            && c.binds.len() == 1
+        {
+            let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
+            return Ok(sets.remove(0));
+        }
+        if let ExprKind::If(test, yes, no) = &f.kind {
+            let cond = self.truth(test, env, st, "an IF condition")?;
+            return self.cond(
+                cond,
+                |s| s.function_domain(yes, env, st, id),
+                |s| s.function_domain(no, env, st, id),
+            );
+        }
+        let value = self.value(f, env, st)?;
+        self.domain(value, id)
     }
 
     /// `SetToBag(S)` and `BagToSet(B)`: TLC converts the operand in Java, failing on a value
@@ -1032,7 +1076,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn set_op(
+    pub(super) fn set_op(
         &mut self,
         op: SetOp,
         a: CoreVal,

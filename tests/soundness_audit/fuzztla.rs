@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
+use crate::evaluation_order::{Answer, assert_answer, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, tlc, write_spec,
@@ -109,6 +109,36 @@ fn lambda_functions_fail_only_where_tlc_forces_them() {
             Verdict::ErrorTrace(75, "x", &["0", "1", "2"]),
         ),
     ]);
+}
+
+#[derive(Clone, Copy)]
+enum Decline {
+    Registers,
+    PrintedText,
+}
+
+fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
+    let (kind, reason, message) = match why {
+        Decline::Registers => (
+            "generation",
+            "unsupported",
+            "unsupported effect: the compilation is granted no effects",
+        ),
+        Decline::PrintedText => (
+            "runner",
+            "unsettled",
+            "result depends on TLC's Java set enumeration order",
+        ),
+    };
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+    assert_eq!(v["error"]["reason"], reason, "{at}: {v}");
+    assert_eq!(v["error"]["message"], message, "{at}: {v}");
+    for answer in ["stats", "violation", "trace", "lasso_trace"] {
+        assert!(v[answer].is_null(), "{at}: {v}");
+    }
+    assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
 }
 
 struct PickedCase {

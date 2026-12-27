@@ -1130,3 +1130,72 @@ Next == /\ UNCHANGED <<x, d>>
     let (code, report) = check(&spec, &cfg, "interp", &[]);
     assert_report("interp", code, report, &Tlc::Passed((2, 4, 1)));
 }
+
+/// TLC evaluates these constant-level operands with no state. Each fails
+/// on x in the first state, before any print or register write
+#[test]
+fn tlc_eval_declines_state_reads_hidden_from_sany() {
+    for inv in [
+        "LET F(q) == 2*q IN TLCEval(F(x)) < 4",
+        "LET F(q) == 2*q IN TLCEval(F(x)) = TLCEval(F(x))",
+        "LET F(q) == 2*x IN TLCEval(F(1)) = 0",
+        "LET F(q) == q*q IN TLCEval({F(x)}) # {}",
+        "LET F(q) == 2*q IN LET G(r) == F(r) IN TLCEval(G(x)) < 4",
+        "TLCEval(Assert(TRUE, x))",
+        "TLCEval(Print(x, TRUE))",
+        "TLCEval(PrintT(x))",
+        "TLCEval(TLCSet(0, x))",
+        "TLCEval(TLCGet(x)) = 0",
+        "TLCEval(LET F(q) == q*q IN F(x)) < 5",
+        "LET F(q) == 2*x IN LET G(r) == F(r) IN TLCEval(G(1)) < 4",
+    ] {
+        check_tlc_eval("TRUE", inv, &Tlc::Refused);
+    }
+    check_tlc_eval("TLCEval(Assert(TRUE, x))", "TRUE", &Tlc::Refused);
+}
+
+/// A visible state read keeps the state available to the entire operand
+#[test]
+fn tlc_eval_preserves_visible_state_reads() {
+    for inv in [
+        "LET F(q) == 2+q IN TLCEval(F(x)) < 5",
+        "LET F(q) == 2*q IN TLCEval(x+1) < 4",
+        "TLCEval(Assert(x < 3, 0))",
+        "LET F(q) == 2*q IN TLCEval(F(x) + x) < 7",
+        "LET F(q) == q + x IN TLCEval(F(1)) < 4",
+    ] {
+        check_tlc_eval("TRUE", inv, &Tlc::Passed((3, 4, 3)));
+    }
+}
+
+fn check_tlc_eval(guard: &str, inv: &str, expected: &Tlc<'_>) {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = format!(
+        r"---- MODULE EvalLevel ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = (x+1)%3 /\ {guard}
+Inv == {inv}
+===="
+    );
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "EvalLevel",
+        &spec,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for backend in ["jit", "rustc"] {
+        let (code, report) = check(&tla, &cfg, backend, &[]);
+        let at = format!("{backend} {guard} {inv}");
+        let report = crate::support::assert_report(&at, code, report, expected);
+        if matches!(expected, Tlc::Refused) {
+            assert_eq!(report["result"], "stopped", "{at}: {report}");
+            assert_eq!(report["error"]["kind"], "generation", "{at}: {report}");
+            for part in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+                assert!(report[part].is_null(), "{at}: {part}: {report}");
+            }
+            assert_eq!(report["prints"], serde_json::json!([]), "{at}: {report}");
+        }
+    }
+}
