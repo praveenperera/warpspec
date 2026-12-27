@@ -544,6 +544,12 @@ impl St {
     }
 }
 
+/// Whether a witness variable still has a provable enumeration order
+enum WitnessUnion<'a> {
+    Fresh(env::Scoped<'a>, St),
+    Observed,
+}
+
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
 pub(crate) struct Spec<'a> {
@@ -576,6 +582,8 @@ pub(crate) struct Spec<'a> {
     frames: env::FrameAlloc,
     /// Stack of active dynamic primed-read recorders for nested cached local evaluations
     primed_reads: Vec<env::PrimedReads>,
+    /// Lazy union sources for the first enumeration of a witness variable
+    assigned_unions: HashMap<VarId, WitnessUnion<'a>>,
     /// The values names were given in each open scope of the builder
     names: Vec<Vec<env::Named>>,
     /// The recursive definitions being unfolded, innermost last
@@ -675,6 +683,7 @@ impl<'a> Spec<'a> {
             fixed: HashMap::new(),
             frames: env::FrameAlloc::default(),
             primed_reads: Vec::new(),
+            assigned_unions: HashMap::new(),
             names: vec![Vec::new()],
             joined: 0,
             kept_domains: kept_domains(input),

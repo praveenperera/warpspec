@@ -19,7 +19,9 @@
 
 use std::rc::Rc;
 
-use crate::pipeline::analysis::{Application, OperatorCall, ShapeFrames, application};
+use crate::pipeline::analysis::{
+    Application, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
+};
 use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::alias::{
     self, Host as AliasHost, Local, Order, Part, Target, UnchangedError, Why,
@@ -251,7 +253,9 @@ impl<'a> Spec<'a> {
         let searching = std::mem::replace(&mut self.searching, true);
         let changing = std::mem::replace(&mut self.changing, false);
         let primed_reads = std::mem::take(&mut self.primed_reads);
+        let assigned_unions = std::mem::take(&mut self.assigned_unions);
         let search = self.region(|s| s.act(act, env, k, st));
+        self.assigned_unions = assigned_unions;
         self.primed_reads = primed_reads;
         self.after_assigned = after;
         self.searching = searching;
@@ -445,7 +449,20 @@ impl<'a> Spec<'a> {
             ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
                     let x = self.value(rhs, env, &st)?;
-                    self.assign(v, x, k, st)
+                    if !self.searching || self.form(rhs, env) != SetClass::Lazy(LazyForm::Union) {
+                        return self.assign(v, x, k, st);
+                    }
+                    // the canonical value is enough for storage, but a later assignment
+                    // on this path still sees the union's original enumeration
+                    let source = Scoped {
+                        expr: rhs,
+                        env: env.clone(),
+                    };
+                    self.assigned_unions
+                        .insert(v, super::WitnessUnion::Fresh(source, st.clone()));
+                    let result = self.assign(v, x, k, st);
+                    self.assigned_unions.remove(&v);
+                    result
                 }
                 Some(_) | None => self.guard_value(e, env, k, st),
             },

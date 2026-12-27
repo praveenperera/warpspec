@@ -573,6 +573,22 @@ impl<'a> Spec<'a> {
     /// The members `x' \in e` assigns, in TLC's order
     pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
         self.charge(1)?;
+        if !self.assigned_unions.is_empty()
+            && let Some(v) = self.target(e, env, st)?
+            && st.primed[v.index()].is_some()
+            && let Some(origin) = self.assigned_unions.get_mut(&v)
+        {
+            let super::WitnessUnion::Fresh(source, before) =
+                std::mem::replace(origin, super::WitnessUnion::Observed)
+            else {
+                return unsupported("enumerating a lazy union after another use of the witness");
+            };
+            // only reuse a pure source. Replaying an effect would run it twice
+            if self.facts.effects.at(source.expr.id()).any() {
+                return unsupported("enumerating a previously assigned union with effects");
+            }
+            return self.stream(source.expr, &source.env, &before);
+        }
         if let Some(op) = self.shared_repeats(e, env, 32)? {
             return Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: Some(op),
@@ -1689,7 +1705,7 @@ impl<'a> Spec<'a> {
                     let name = self.ranked_name(self.input.program.names.text(n))?;
                     out.push((name, self.form_val(s, st)?));
                 }
-                ranked_set(out)
+                ranked_fields(out).map(SetVal::RecordSet)
             }
             SetForm::Product(parts) => {
                 let mut out = Vec::with_capacity(parts.len());
@@ -2754,9 +2770,11 @@ fn union<'a>(order: Option<UnionOrder>, parts: Vec<SetVal<'a>>) -> SetVal<'a> {
 }
 
 /// Field sets ranked as TLC's record product ranks them
-fn ranked_set<'a>(fields: Vec<(warpspec_value::canon::Name, SetVal<'a>)>) -> R<SetVal<'a>> {
+pub(super) fn ranked_fields<T>(
+    fields: Vec<(warpspec_value::canon::Name, T)>,
+) -> R<RankedFields<T>> {
     match RankedFields::new(fields) {
-        Ok(fields) => Ok(SetVal::RecordSet(fields)),
+        Ok(fields) => Ok(fields),
         Err(e) => unsupported(format!(
             "a record product whose fields TLC cannot rank: {e:?}"
         )),

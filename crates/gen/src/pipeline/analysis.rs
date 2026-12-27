@@ -285,6 +285,11 @@ pub(crate) fn application<'p>(
                     Some(Some(Err(_))) => return gap("a definition startup did not admit"),
                     Some(None) | None => {}
                 }
+                // startup can leave a constant definition for its first use. TLC tests its
+                // value once, even when the body would fork the current action walk
+                if !entry.evaluates_value() && op.startup.keeps_value() && !op.startup_reads_state {
+                    return Ok(Application::Predicate);
+                }
             }
             if let Some(owner) = ops.saved_domain_owner(*id) {
                 let (Some(body), [key]) = (op.body.function_result(), args.as_slice()) else {
