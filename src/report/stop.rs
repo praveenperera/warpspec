@@ -313,10 +313,39 @@ fn shown<'a>(
 }
 
 pub(crate) struct Overflow {
-    pub(super) name: String,
-    pub(super) reason: Option<warpspec_abi::TrapReason>,
-    pub(super) stats: warpspec_interp::Stats,
+    pub(super) cause: OverflowCause,
     pub(super) path: warpspec_trace::Rendered,
+}
+
+pub(super) enum OverflowCause {
+    Invariant {
+        name: String,
+        reason: Option<warpspec_abi::TrapReason>,
+        stats: warpspec_interp::Stats,
+    },
+    Fork,
+}
+
+/// The reached parent path, without a successor or a search result
+pub(crate) fn fork_overflow(
+    layout: &warpspec_trace::Layout,
+    resolve: &dyn Fn(u32) -> Option<warpspec_trace::Val>,
+    path: &warpspec_abi::wire::claim::Path,
+) -> Result<super::Completion, Stop> {
+    use warpspec_trace::{End, Failure, Path, render::render_with};
+    let path = Path {
+        states: std::iter::once(path.initial.state.clone())
+            .chain(path.steps.iter().map(|s| s.state.clone()))
+            .collect(),
+        slots: path.steps.iter().map(|s| s.occurrence.slot).collect(),
+        end: End::Last,
+    };
+    let path =
+        render_with(layout, &path, &Failure::Overflow, None, Some(resolve)).map_err(Stop::Fault)?;
+    Ok(super::Completion::Overflow(Overflow {
+        cause: OverflowCause::Fork,
+        path,
+    }))
 }
 
 /// The path to a state whose invariant left the compiled encoding, as the runner's claim
@@ -376,21 +405,23 @@ pub(crate) fn overflow(
     let rendered = render_with(layout, &path, &failure, values.as_deref(), Some(&resolve))
         .map_err(Stop::Fault)?;
     Ok(super::Completion::Overflow(Overflow {
-        name,
-        reason,
-        stats,
+        cause: OverflowCause::Invariant {
+            name,
+            reason,
+            stats,
+        },
         path: rendered,
     }))
 }
 
 impl Overflow {
     pub(super) fn publish(&self, output: &Output, startup: &[Vec<String>]) -> ExitCode {
-        let message = match self.reason {
-            Some(trap) => format!(
-                "Encoding overflow evaluating invariant {} ({trap})",
-                self.name
-            ),
-            None => format!("Encoding overflow evaluating invariant {}", self.name),
+        let message = match &self.cause {
+            OverflowCause::Fork => "Successor multiplicity exceeds the compiled encoding".into(),
+            OverflowCause::Invariant { name, reason, .. } => match reason {
+                Some(trap) => format!("Encoding overflow evaluating invariant {name} ({trap})"),
+                None => format!("Encoding overflow evaluating invariant {name}"),
+            },
         };
         let stop = StopNotice {
             tag: StopTag::Kind(StopKind::EncodingOverflow),
@@ -437,9 +468,11 @@ mod tests {
                     reason: None,
                 }),
                 Ok(Completion::Overflow(Overflow {
-                    name: "Inv".into(),
-                    reason: Some(warpspec_abi::TrapReason::Capacity),
-                    stats: Default::default(),
+                    cause: OverflowCause::Invariant {
+                        name: "Inv".into(),
+                        reason: Some(warpspec_abi::TrapReason::Capacity),
+                        stats: Default::default(),
+                    },
                     path: warpspec_trace::Rendered {
                         text: String::new(),
                         json: json!({"trace":[]}),
@@ -524,9 +557,11 @@ mod tests {
                 ..Default::default()
             };
             let run = Ok(Completion::Overflow(Overflow {
-                name: "Inv".into(),
-                reason: None,
-                stats: Default::default(),
+                cause: OverflowCause::Invariant {
+                    name: "Inv".into(),
+                    reason: None,
+                    stats: Default::default(),
+                },
                 path: warpspec_trace::Rendered {
                     text: String::new(),
                     json: json!({"trace":[state(1), state(2)]}),

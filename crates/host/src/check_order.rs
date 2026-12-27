@@ -3202,6 +3202,7 @@ mod tests {
         fn encoding(exit: &SearchExit) -> u64 {
             match exit {
                 SearchExit::Stopped(EngineStop { reason: Stop::Encoding { site, .. }, .. }) => site.get(),
+                SearchExit::Stopped(EngineStop { reason: Stop::Fork { .. }, .. }) => warpspec_abi::FORK_SITE,
                 other => panic!("{other:?}"),
             }
         }

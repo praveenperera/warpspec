@@ -888,7 +888,7 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 2;
+pub const HOST_VERSION: u64 = 3;
 
 /// Register evidence at the original stop, before any diagnostic evaluation
 #[derive(Debug, PartialEq, Eq)]

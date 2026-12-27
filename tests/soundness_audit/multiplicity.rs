@@ -68,7 +68,10 @@ fn a_wide_fork_that_violates_an_invariant_fails_with_its_trace() {
             let (code, v) = check(&tla, &cfg, backend);
             assert_eq!(code, Some(12), "{name} {backend}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{name} {backend}: {v}");
-            assert_eq!(xs(&v), [0, 1], "{name} {backend}: {v}");
+            assert_eq!(v["result"], "violation", "{name} {backend}: {v}");
+            assert_eq!(xs(&v), [0], "{name} {backend}: {v}");
+            assert_eq!(v["trace_rebuild"], "too_many_next_states", "{v}");
+            assert_full_path(&tla, &cfg, backend);
             let counts = v["compiled_bfs"]
                 .as_object()
                 .or_else(|| v["stopped_bfs"].as_object())
@@ -76,6 +79,7 @@ fn a_wide_fork_that_violates_an_invariant_fails_with_its_trace() {
             assert_eq!(counts["generated"], 2, "{v}");
             assert_eq!(counts["distinct"], 2, "{v}");
             assert_eq!(counts["queue"], 0, "{v}");
+            assert_eq!(counts["depth"], 2, "{v}");
             let (code, text) =
                 crate::support::tlc(dir.path(), backend, &["-maxSetSize", "1024", name]);
             assert_eq!(code, Some(12), "{name} {backend}: {text}");
@@ -108,20 +112,83 @@ fn a_wide_fork_whose_invariants_hold_stops_as_an_overflow() {
             &forking(name, forks, "x \\in {0, 1}"),
             CFG,
         );
-        // a default check hands the overflow to tier 0, which counts each of the 2^30 copies
-        // as TLC does and passes, for minutes; the widest packed fork below checks counting
-        for backend in BACKENDS.into_iter().filter(|b| *b != AUTO_COLD) {
-            let (code, v) = check(&tla, &cfg, backend);
-            assert_eq!(code, Some(1), "{name} {backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
-            assert_eq!(
-                v["error"]["kind"], "encoding_overflow",
-                "{name} {backend}: {v}"
-            );
-            assert_eq!(xs(&v), [0], "{name} {backend}: {v}");
-            // no check failed, so the overflow names the fork, which no wider layout counts
-            assert_eq!(v["error"]["cause"]["kind"], "fork", "{name} {backend}: {v}");
-            assert!(v["auto_widen"].is_null(), "{name} {backend}: {v}");
+        // without a storage requirement auto hands the overflow to tier 0, which enumerates
+        // every copy. With one it must preserve the compiled stop
+        for backend in BACKENDS {
+            for flags in crate::support::modes(dir.path(), backend) {
+                if backend == AUTO_COLD && flags.is_empty() {
+                    continue;
+                }
+                let (code, v) = crate::support::check(&tla, &cfg, backend, &flags);
+                assert_eq!(code, Some(1), "{name} {backend}: {v}");
+                assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
+                assert_eq!(
+                    v["error"]["kind"], "encoding_overflow",
+                    "{name} {backend}: {v}"
+                );
+                assert_eq!(xs(&v), [0], "{name} {backend}: {v}");
+                // no check failed, so the overflow names the fork, which no wider layout counts
+                assert_eq!(
+                    v["error"]["cause"],
+                    json!({"kind":"fork"}),
+                    "{name} {backend}: {v}"
+                );
+                assert!(v["stats"].is_null() && v["violation"].is_null(), "{v}");
+                assert!(v["auto_widen"].is_null(), "{name} {backend}: {v}");
+            }
+        }
+    }
+}
+
+/// A product below the limit still runs the continuation once per successful choice
+#[test]
+fn nested_choices_count_only_enabled_alternatives() {
+    let dir = tempfile::tempdir().unwrap();
+    let forks = "    /\\ \\A i \\in 1..3 : (TRUE \\/ FALSE \\/ TRUE)\n";
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "TinyProduct",
+        &forking("TinyProduct", forks, "TRUE"),
+        CFG,
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 9, "{v}");
+        assert_eq!(v["stats"]["distinct"], 2, "{v}");
+    }
+}
+
+/// Neither a replayed path nor a recorded graph includes the uncountable successor
+#[test]
+fn fork_overflow_keeps_the_path_to_the_expanded_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "DeepFork",
+        "---- MODULE DeepFork ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \\/ x = 0 /\\ x' = 1
+        \\/ /\\ x = 1
+           /\\ \\A i \\in 1..31 : (TRUE \\/ TRUE)
+           /\\ x' = 2
+Inv == x \\in {0, 1, 2}
+====
+",
+        CFG,
+    );
+    for backend in ["jit", "rustc"] {
+        for args in [
+            vec![],
+            vec!["--dump-states".into(), arg(&dir.path().join("dump")).into()],
+        ] {
+            let (code, v) = crate::support::check(&tla, &cfg, backend, &args);
+            assert_eq!(code, Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{v}");
+            assert_eq!(v["error"]["cause"], json!({"kind":"fork"}), "{v}");
+            assert_eq!(xs(&v), [0, 1], "{v}");
         }
     }
 }
@@ -498,24 +565,28 @@ fn the_first_violation_precedes_fork_overflow() {
         assert_eq!(xs(&v), [0], "{backend}: {v}");
         assert_eq!(v["trace_rebuild"], "too_many_next_states", "{backend}: {v}");
 
-        // check the full path separately so the plain cold check still runs with tier 0
-        let states = dir.path().join(format!("{backend}.states"));
-        let out = run(&[
-            "check",
-            arg(&tla),
-            arg(&cfg),
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--dump-states",
-            arg(&states),
-            "--json",
-        ]);
-        assert_eq!(out.status.code(), Some(12), "{backend}: {}", json(&out));
-        assert_eq!(
-            std::fs::read_to_string(states).unwrap(),
-            "State 1:\nx = 0\n\nState 2:\nx = 1\n\n",
-            "{backend}"
-        );
+        assert_full_path(&tla, &cfg, backend);
     }
+}
+
+/// Check the full path separately so the plain cold check still runs with tier 0
+fn assert_full_path(tla: &std::path::Path, cfg: &std::path::Path, backend: &str) {
+    let states = tla.with_extension(format!("{backend}.states"));
+    let out = run(&[
+        "check",
+        arg(tla),
+        arg(cfg),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--dump-states",
+        arg(&states),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(12), "{backend}: {}", json(&out));
+    assert_eq!(
+        std::fs::read_to_string(states).unwrap(),
+        "State 1:\nx = 0\n\nState 2:\nx = 1\n\n",
+        "{backend}"
+    );
 }

@@ -811,6 +811,10 @@ fn classify_claim_stop<T>(reason: &ClaimStop) -> Attempt<T> {
             Kind::Capacity,
             format!("GPU search reached its {} capacity limit", limit.as_wire()),
         )),
+        ClaimStop::Fork { .. } => Attempt::Declined(cpu_blocker(
+            Kind::UnsupportedConstruct,
+            "GPU successor multiplicity overflow",
+        )),
         ClaimStop::Encoding { site, reason } => Attempt::Declined(cpu_blocker(
             Kind::UnsupportedConstruct,
             match reason {

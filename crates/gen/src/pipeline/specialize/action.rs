@@ -856,6 +856,21 @@ impl<'a> Spec<'a> {
         let Some((first, rest)) = envs.split_first() else {
             return self.next_conj(k, st);
         };
+        if let Some(factors) = self.guard_factors(body, first, rest, &st)? {
+            // share the continuation instead of cloning it once per combination. Keep
+            // the factors separate so the slot walk owns packed multiplicity and overflow
+            let mut action = self.looped(|s| s.region(|s| s.next_conj(k, st)))?;
+            for n in factors.into_iter().rev() {
+                let ordinals = (0..n).map(|i| self.tree.int(i)).collect();
+                let set = self.op(self.tree.set(ordinals), id)?;
+                let (plan, _) = self.plan(vec![Domain::Set(CoreVal::Static(set))]);
+                action = Action::ForEach {
+                    plan,
+                    body: Box::new(action),
+                };
+            }
+            return Ok(action);
+        }
         // consing the others in enumeration order leaves the last innermost-first
         let k = rest
             .iter()

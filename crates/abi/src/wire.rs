@@ -1812,6 +1812,8 @@ pub mod claim {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             reason: Option<TrapReason>,
         },
+        /// A successor's multiplicity exceeded the encoding while expanding the last state
+        Fork { path: Path },
         /// The engine failed
         Internal { message: NonEmpty },
         /// The engine cannot establish the result
@@ -2813,15 +2815,7 @@ pub mod claim {
     }
 
     /// One step along the path from an initial state to the row that stopped a search
-    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct PathStep {
-        /// Which build produced this state
-        #[serde(deserialize_with = "object")]
-        pub occurrence: Occurrence,
-        /// State words in model layout order
-        pub state: Vec<u64>,
-    }
+    pub type PathStep = Step;
 
     /// The path from an initial state to the row that stopped a breadth-first search, without
     /// carrying the earlier rows of the search
@@ -4243,8 +4237,8 @@ pub mod claim {
             }
         }
 
-        fn walk(&mut self, path: &Path, stats: WalkStats) -> ResultOf<u64> {
-            counts(path.initial.ordinal < stats.initial)?;
+        fn walk(&mut self, path: &Path, initial: u64) -> ResultOf<u64> {
+            counts(path.initial.ordinal < initial)?;
             self.state(&path.initial.state)?;
             let mut needed = 0u64;
             for step in &path.steps {
@@ -4334,12 +4328,12 @@ pub mod claim {
                             require(self.request.liveness)?;
                             self.name(List::Temporal, property)?;
                             fault.admit(FaultContext::TemporalAction)?;
-                            self.walk(path, stats)?
+                            self.walk(path, stats.initial)?
                         }
                         WalkEnd::SafetyTemporal { path, property } => {
                             require(self.request.liveness)?;
                             self.name(List::Temporal, property)?;
-                            self.walk(path, stats)?
+                            self.walk(path, stats.initial)?
                         }
                         WalkEnd::Failure {
                             path,
@@ -4392,7 +4386,7 @@ pub mod claim {
                             if stats.completed_walks == 0 && path.steps.is_empty() {
                                 counts(generated == available)?
                             }
-                            self.walk(path, stats)?
+                            self.walk(path, stats.initial)?
                                 .checked_add(generated)
                                 .ok_or(ClaimError::Counts)?
                         }
@@ -4421,6 +4415,18 @@ pub mod claim {
                     Ok(ClosingTotals::Unavailable)
                 }
                 SearchExit::Stopped(s) => {
+                    if let Stop::Fork { path } = &s.reason {
+                        let Progress::WorkerStop(at) = s.progress else {
+                            return Err(ClaimError::Counts);
+                        };
+                        let depth = size(&path.steps) + 1;
+                        let needed = self.walk(path, at.initial)?;
+                        counts(
+                            needed <= at.generated.saturating_sub(at.initial)
+                                && (depth..=depth + 1).contains(&at.diameter)
+                                && depth <= at.distinct.saturating_sub(at.queue),
+                        )?;
+                    }
                     if let Stop::Encoding { site, reason } = s.reason {
                         require(matches!(
                             classify_site(site.get()),
