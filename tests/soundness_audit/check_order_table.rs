@@ -97,7 +97,7 @@ struct Case {
     /// TLC's generated and distinct counts in BFS, where it prints them
     bfs_counts: Option<(u64, u64)>,
     /// For each of [`MODES`], one letter per backend of [`BACKENDS`]: `T` gives TLC's
-    /// answer, `R` refuses the run and `-` takes no such mode
+    /// answer and `R` refuses the run
     runs: [&'static str; 5],
 }
 
@@ -117,7 +117,7 @@ const INIT_SCAN: Case = Case {
         Tlc::Exit(75),
     ],
     bfs_counts: None,
-    runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+    runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
 };
 
 crate::support::case_tests! {
@@ -139,7 +139,7 @@ crate::support::case_tests! {
             Tlc::Exit(75),
         ],
         bfs_counts: None,
-        runs: ["TTTT", "-TTT", "TTRR", "-RRR", "TTTT"],
+        runs: ["TTTT", "TTTT", "TTRR", "TTRR", "TTTT"],
     },
     init_scan => INIT_SCAN,
     // successor: CONSTRAINT before ACTION_CONSTRAINT in every mode
@@ -153,14 +153,14 @@ crate::support::case_tests! {
         ),
         cfg: "CONSTRAINT C\nACTION_CONSTRAINT A\n",
         tlc: [
-            Tlc::Error(14, "the CONSTRAINT", &[0, 1]),
-            Tlc::Error(255, "the CONSTRAINT", &[0, 1]),
-            Tlc::Error(255, "the CONSTRAINT", &[0]),
-            Tlc::Error(255, "the CONSTRAINT", &[0]),
+            Tlc::Error(14, "\"C-ERR\"", &[0, 1]),
+            Tlc::Error(255, "\"C-ERR\"", &[0, 1]),
+            Tlc::Error(255, "\"C-ERR\"", &[0]),
+            Tlc::Error(255, "\"C-ERR\"", &[0]),
             Tlc::Exit(14),
         ],
         bfs_counts: None,
-        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
     },
     // successor: a pruned successor skips its ACTION_CONSTRAINT
     pruned_action => Case {
@@ -171,7 +171,7 @@ crate::support::case_tests! {
         cfg: "CONSTRAINT C\nACTION_CONSTRAINT A\n",
         tlc: [Tlc::Ok; 5],
         bfs_counts: Some((2, 1)),
-        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
     },
     // successor: ACTION_CONSTRAINT before the seen test, so a seen successor raises it
     seen_action => Case {
@@ -181,14 +181,14 @@ crate::support::case_tests! {
         defs: "A == Assert(FALSE, \"A-ERR\")",
         cfg: "ACTION_CONSTRAINT A\n",
         tlc: [
-            Tlc::Error(14, "the ACTION_CONSTRAINT", &[0, 0]),
-            Tlc::Error(255, "the ACTION_CONSTRAINT", &[0, 0]),
-            Tlc::Error(255, "the ACTION_CONSTRAINT", &[0]),
-            Tlc::Error(255, "the ACTION_CONSTRAINT", &[0]),
+            Tlc::Error(14, "\"A-ERR\"", &[0, 0]),
+            Tlc::Error(255, "\"A-ERR\"", &[0, 0]),
+            Tlc::Error(255, "\"A-ERR\"", &[0]),
+            Tlc::Error(255, "\"A-ERR\"", &[0]),
             Tlc::Exit(14),
         ],
         bfs_counts: None,
-        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
     },
     // successor: a pruned successor's invariants are still checked
     pruned_inv => Case {
@@ -205,7 +205,7 @@ crate::support::case_tests! {
             Tlc::Ok,
         ],
         bfs_counts: Some((2, 1)),
-        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
     },
     // successor: a seen successor's step is still checked against the action property
     seen_prop => Case {
@@ -222,7 +222,7 @@ crate::support::case_tests! {
             Tlc::Ok,
         ],
         bfs_counts: Some((3, 2)),
-        runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
+        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "RRRR"],
     },
     // successor: invariants before action properties in every mode
     inv_prop => Case {
@@ -239,7 +239,7 @@ crate::support::case_tests! {
             Tlc::Ok,
         ],
         bfs_counts: None,
-        runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
+        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "RRRR"],
     },
     // successor: CONSTRAINT before the invariants in the search, after them in simulation
     inv_constraint => Case {
@@ -252,14 +252,14 @@ crate::support::case_tests! {
         ),
         cfg: "INVARIANT Inv\nCONSTRAINT C\n",
         tlc: [
-            Tlc::Error(14, "the CONSTRAINT", &[0, 1]),
-            Tlc::Error(255, "the CONSTRAINT", &[0, 1]),
+            Tlc::Error(14, "\"C-ERR\"", &[0, 1]),
+            Tlc::Error(255, "\"C-ERR\"", &[0, 1]),
             Tlc::Violated(12, "Inv", &[0, 1]),
             Tlc::Violated(12, "Inv", &[0, 1]),
             Tlc::Exit(14),
         ],
         bfs_counts: None,
-        runs: ["TTTT", "-TTT", "TRRR", "-RRR", "TTTT"],
+        runs: ["TTTT", "TTTT", "TTTT", "TTRR", "TTTT"],
     },
     // successor: CONSTRAINT before the action properties in the search, after them in
     // simulation
@@ -273,14 +273,14 @@ crate::support::case_tests! {
         ),
         cfg: "PROPERTY Prop\nCONSTRAINT C\n",
         tlc: [
-            Tlc::Error(14, "the CONSTRAINT", &[0, 1]),
-            Tlc::Error(255, "the CONSTRAINT", &[0, 1]),
+            Tlc::Error(14, "\"C-ERR\"", &[0, 1]),
+            Tlc::Error(255, "\"C-ERR\"", &[0, 1]),
             Tlc::Violated(13, "Prop", &[0, 1]),
             Tlc::Violated(13, "Prop", &[0, 1]),
             Tlc::Exit(14),
         ],
         bfs_counts: None,
-        runs: ["TTTT", "-RRR", "TRRR", "-RRR", "RRRR"],
+        runs: ["TTTT", "TTRR", "TTRR", "TTRR", "RRRR"],
     },
     // successor: an action property's error is the property's failure in simulation (exit
     // 13), traced through the step
@@ -291,14 +291,14 @@ crate::support::case_tests! {
         defs: "Prop == [][IF x' = 1 THEN Assert(FALSE, \"P-ERR\") ELSE TRUE]_x",
         cfg: "PROPERTY Prop\n",
         tlc: [
-            Tlc::Error(14, "action property Prop", &[0, 1]),
-            Tlc::Error(13, "action property Prop", &[0, 1]),
-            Tlc::Error(13, "action property Prop", &[0, 1]),
-            Tlc::Error(13, "action property Prop", &[0, 1]),
+            Tlc::Error(14, "\"P-ERR\"", &[0, 1]),
+            Tlc::Error(13, "\"P-ERR\"", &[0, 1]),
+            Tlc::Error(13, "\"P-ERR\"", &[0, 1]),
+            Tlc::Error(13, "\"P-ERR\"", &[0, 1]),
             Tlc::Exit(14),
         ],
         bfs_counts: Some((2, 2)),
-        runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
+        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "RRRR"],
     },
     // successor: an action property's error before a CONSTRAINT's in simulation, after it in
     // the search
@@ -312,14 +312,14 @@ crate::support::case_tests! {
         ),
         cfg: "PROPERTY Prop\nCONSTRAINT C\n",
         tlc: [
-            Tlc::Error(14, "the CONSTRAINT", &[0, 1]),
-            Tlc::Error(255, "the CONSTRAINT", &[0, 1]),
-            Tlc::Error(13, "action property Prop", &[0, 1]),
-            Tlc::Error(13, "action property Prop", &[0, 1]),
+            Tlc::Error(14, "\"C-ERR\"", &[0, 1]),
+            Tlc::Error(255, "\"C-ERR\"", &[0, 1]),
+            Tlc::Error(13, "\"P-ERR\"", &[0, 1]),
+            Tlc::Error(13, "\"P-ERR\"", &[0, 1]),
             Tlc::Exit(14),
         ],
         bfs_counts: None,
-        runs: ["TTTT", "-RRR", "TRRR", "-RRR", "RRRR"],
+        runs: ["TTTT", "TTRR", "TTRR", "TTRR", "RRRR"],
     },
     // initial state: TLC's -continue reports the false invariant and then the false initial
     // PROPERTY predicate on one state (exit 13), which every engine refuses rather than
@@ -338,7 +338,7 @@ crate::support::case_tests! {
             Tlc::Exit(13),
         ],
         bfs_counts: None,
-        runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
+        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "RRRR"],
     },
 }
 
@@ -560,14 +560,10 @@ fn check_case(case: Case) {
             let (code, v) = check(&p, &c, backend, &extra);
             match run {
                 b'T' => assert_tlc(&at, mode, case.tlc[m], case.bfs_counts, code, &v),
-                b'R' => {
+                _ => {
                     assert_eq!(code, Some(1), "{at}: {v}");
                     assert!(v["error"]["message"].is_string(), "{at}: {v}");
                     assert_ne!(v["error"]["kind"], "usage", "{at}: {v}");
-                }
-                _ => {
-                    assert_eq!(code, Some(1), "{at}: {v}");
-                    assert_eq!(v["error"]["kind"], "usage", "{at}: {v}");
                 }
             }
         }
