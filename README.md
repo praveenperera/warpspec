@@ -61,10 +61,8 @@ warpspec check skills/warpspec/examples/Lock.tla
 ```
 
 ```
-warpspec 0.5.0: checking Lock.tla with Lock.cfg on the CPU (1 thread) with the interpreter
-Model checking completed. No error has been found.
+No error has been found.
 49 states generated, 20 distinct states found, 0 states left on queue.
-The depth of the complete state graph search is 5.
 ```
 
 `warpspec check` picks up a matching `.cfg` beside the spec. A small spec finishes on the interpreter; a larger one runs on the GPU when the model fits there, and on the Cranelift JIT otherwise. `Bags`, `CommunityModules`, `TLCExt`, and `Randomization` are built in. For example, `Cardinality(SubBag([a \in {"S"} |-> 2]))` gives 3, one subbag for each possible count from 0 to 2. A nested module with the same name uses its own definitions.
