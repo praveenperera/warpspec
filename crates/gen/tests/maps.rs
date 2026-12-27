@@ -421,8 +421,7 @@ TypeOK == a \subseteq Nodes /\ b \subseteq Nodes",
     .compiles(End::Pass, (16, 52, 1));
 }
 
-/// Varying-domain maps compile under SYMMETRY behind interned handles, while a fixed-domain
-/// function on compound keys holding model values declines
+/// SYMMETRY uses handles for varying domains and permutes each fixed tuple key as a whole
 #[test]
 fn varying_maps_under_symmetry() {
     let non_model = Case::new(
@@ -502,5 +501,5 @@ Next == \E p \in P : f' = [f EXCEPT ![<<p, 1>>] = 1 - @]
 Sym == Permutations(P)",
         "CONSTANTS p1 = p1 p2 = p2\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
     )
-    .declines(End::Pass, (3, 7, 3), Decline::Feature);
+    .compiles(End::Pass, (3, 7, 3));
 }

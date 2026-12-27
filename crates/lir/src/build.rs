@@ -2558,6 +2558,25 @@ impl ModuleBuilder {
         Ok(())
     }
 
+    /// Builds the trace decoder against the model's signatures without making it a search entry
+    pub fn pruned_var(
+        &mut self,
+        build: impl FnOnce(&mut FnBuilder<'_>) -> BuildResult<()>,
+    ) -> BuildResult<Func> {
+        let mut f = FnBuilder::new(
+            &mut self.budget,
+            self.mod_id,
+            self.meta.words,
+            "pruned_var".into(),
+            Ty::Unit,
+            false,
+            &self.const_tys,
+            &self.func_sigs,
+        )?;
+        build(&mut f)?;
+        f.finish()
+    }
+
     /// Defines a function using a closure that receives a [`FnBuilder`].
     pub fn func<F>(
         &mut self,

@@ -3,7 +3,7 @@
 mod pipeline;
 
 use pipeline::{CompileError, Fixture};
-use warpspec_cranelift::{CompiledModel, StateBuf};
+use warpspec_cranelift::{CompiledModel, StateBuf, bfs};
 use warpspec_gen::pipeline::{
     CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
     lower::LowerError,
@@ -249,11 +249,9 @@ V == {v}"
     compile(&view("<<x, DOMAIN f>>"), "VIEW V\n", CPU).unwrap();
 }
 
-/// Under SYMMETRY a varying-domain map is interned behind a handle (permuted by the arena on CPU
-/// and declined on GPU), while a fixed-domain function on compound keys holding model values
-/// declines in symmetry lowering
+/// SYMMETRY uses handles for varying domains and packed positions for fixed tuple keys
 #[test]
-fn symmetry_interns_a_map_and_declines_model_compound_keys() {
+fn symmetry_interns_a_map_and_permutes_fixed_tuple_keys() {
     let non_model_body = r"CONSTANT P
 VARIABLE f
 Init == f = [i \in {5} |-> 0]
@@ -294,19 +292,25 @@ Sym == Permutations(P)",
     assert!(model_keys.lir().unwrap().meta.symmetry);
     assert!(model_keys.lir().unwrap().intern.is_some());
 
-    assert_eq!(
-        declined(
-            r"CONSTANTS p1, p2
+    let pairs = compile(
+        r"CONSTANTS p1, p2
 P == {p1, p2}
 VARIABLE f
 Init == f = [k \in {<<p1, 1>>, <<p2, 1>>} |-> 0]
 Next == \E p \in P : f' = [f EXCEPT ![<<p, 1>>] = 1 - @]
 Sym == Permutations(P)",
-            "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\n",
-            CPU,
-        ),
-        DeclineReason::UnsupportedFeature {
-            why: "a function on compound keys holding model values under SYMMETRY".into()
+        "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\n",
+        CPU,
+    )
+    .unwrap();
+    let jit = CompiledModel::compile(pairs.lir().unwrap()).unwrap();
+    assert_eq!(
+        bfs::search(&jit),
+        bfs::Counts {
+            generated: 7,
+            distinct: 3,
+            depth: 3,
+            stop: None
         }
     );
 }

@@ -103,9 +103,7 @@ fn holds_model(rep: &Rep, u: &Universes) -> bool {
         | Rep::Atom(Kind::Model)
         | Rep::Set(Kind::Model)
         | Rep::Fun(Keys::Scalar(Kind::Model), _) => true,
-        Rep::Fun(Keys::Compound(c), e) => {
-            u.keys(Keys::Compound(*c)).iter().any(value_holds_model) || holds_model(e, u)
-        }
+        Rep::Fun(Keys::Compound(c), e) => Positions::compound(*c, u).is_some() || holds_model(e, u),
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => false,
         Rep::Mask(id) => holds_model(u.universe(*id).rep(), u),
         Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_model(e, u),
@@ -114,14 +112,36 @@ fn holds_model(rep: &Rep, u: &Universes) -> bool {
     }
 }
 
-/// Adds each listed universe a form of `rep` draws the members of a set from whose values some
-/// member may move
-fn universes(rep: &Rep, u: &Universes, out: &mut Vec<UniverseId>) {
+/// Positions in a register whose indices move with their values
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Positions {
+    Mask(UniverseId),
+    Keys(usize),
+}
+
+impl Positions {
+    fn compound(c: usize, u: &Universes) -> Option<Self> {
+        u.keys(Keys::Compound(c))
+            .iter()
+            .any(value_holds_model)
+            .then_some(Self::Keys(c))
+    }
+}
+
+fn universes(rep: &Rep, u: &Universes, out: &mut Vec<Positions>) {
     if !holds_model(rep, u) {
         return;
     }
     match rep {
-        Rep::Mask(id) if !out.contains(id) => out.push(*id),
+        Rep::Mask(id) if !out.contains(&Positions::Mask(*id)) => out.push(Positions::Mask(*id)),
+        Rep::Fun(Keys::Compound(c), e) => {
+            if let Some(positions) = Positions::compound(*c, u)
+                && !out.contains(&positions)
+            {
+                out.push(positions);
+            }
+            universes(e, u, out);
+        }
         Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => universes(e, u, out),
         Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().for_each(|x| universes(x, u, out)),
         Rep::Record(fs) => fs.iter().for_each(|(_, x)| universes(x, u, out)),
@@ -320,12 +340,26 @@ pub(super) fn canon(
         for &i in &moving {
             universes(&l.var_reps[i], l.u, &mut listed);
         }
-        let mut masks = Vec::with_capacity(listed.len());
+        let mut positions = Vec::with_capacity(listed.len());
         for id in listed {
-            let values = l.u.universe(id).values();
-            let name = format!("{IMAGES}_{}", masks.len());
-            let table = out.add_u32_table(&name, &group.table(values, l.tree)?)?;
-            masks.push((id, table));
+            let values = match id {
+                Positions::Mask(id) => l.u.universe(id).values(),
+                Positions::Keys(c) => l.u.keys(Keys::Compound(c)),
+            };
+            let name = format!("{IMAGES}_{}", positions.len());
+            let table = group.table(values, l.tree)?;
+            if let Positions::Keys(_) = id {
+                let mut seen = vec![false; values.len()];
+                for row in table.chunks_exact(values.len()) {
+                    seen.fill(false);
+                    for &j in row {
+                        if std::mem::replace(&mut seen[j as usize], true) {
+                            return bug("a SYMMETRY image repeats a function key");
+                        }
+                    }
+                }
+            }
+            positions.push((id, out.add_u32_table(&name, &table)?));
         }
         let models = l.u.values(Kind::Model);
         let table = group.table(models, l.tree)?;
@@ -340,7 +374,7 @@ pub(super) fn canon(
             table: out.add_u32_table(IMAGES, &table)?,
             inv_table,
             models: models.len() as u64,
-            masks,
+            positions,
         })
     };
     let members = group.len() as u64;
@@ -400,10 +434,17 @@ struct Images<'a> {
     /// The model values each member's row of the table has
     models: u64,
     /// The table of each listed universe whose values some member may move
-    masks: Vec<(UniverseId, ConstRef)>,
+    positions: Vec<(Positions, ConstRef)>,
 }
 
 impl Images<'_> {
+    fn positions(&self, id: Positions) -> LR<&ConstRef> {
+        let Some((_, table)) = self.positions.iter().find(|(held, _)| *held == id) else {
+            return bug("a moving universe without a table of images");
+        };
+        Ok(table)
+    }
+
     /// Takes the image under member `k` for the least where it is smaller, its first variable
     /// that differs deciding. Once one is greater no later image is built
     fn keep_least(&self, b: &mut BlockBuilder<'_, '_>, vars: &[Moving<'_>], k: V) -> LR<()> {
@@ -514,23 +555,24 @@ impl Images<'_> {
                 Ok(to.get())
             }
             Rep::Fun(kind, r) => {
-                if let Keys::Compound(c) = *kind
-                    && u.keys(Keys::Compound(c)).iter().any(value_holds_model)
-                {
-                    return self
-                        .l
-                        .no("a function on compound keys holding model values under SYMMETRY");
-                }
+                let moved = match *kind {
+                    Keys::Scalar(Kind::Model) => Some(&self.table),
+                    Keys::Compound(c) => Positions::compound(c, u)
+                        .map(|id| self.positions(id))
+                        .transpose()?,
+                    Keys::Scalar(_) => None,
+                };
                 let from = b.let_val("function", x.clone())?;
                 let to = b.let_val("moved", rep.zero(u)?)?;
                 let keys = u64v(u.keys(*kind).len() as u64);
                 carry(|held| {
-                    b.for_range_val("key", u64v(0), keys, |b, i| {
+                    b.for_range_val("key", u64v(0), keys.clone(), |b, i| {
                         b.if_then(has(&from.get().field(0)?, &i)?, |b| {
                             let value = from.get().field(1)?.index(i.clone())?;
                             let value = held.hold(self.image(b, r, &value, k))?;
-                            let j = if *kind == Keys::Scalar(Kind::Model) {
-                                self.atom(k, i)?.cast(Int::U64)?
+                            let j = if let Some(table) = moved {
+                                let row = k.clone().wrapping_mul(keys.clone())?;
+                                table.val().index(row.wrapping_add(i)?)?.cast(Int::U64)?
                             } else {
                                 i
                             };
@@ -577,9 +619,7 @@ impl Images<'_> {
                 Ok(to.get())
             }
             Rep::Mask(id) => {
-                let Some((_, table)) = self.masks.iter().find(|(held, _)| held == id) else {
-                    return bug("a listed universe without a table of images");
-                };
+                let table = self.positions(Positions::Mask(*id))?;
                 let from = b.share("members", x.clone())?;
                 let Some(bits) = Bits::of(rep, &from, u)? else {
                     return bug("a set of bits without words");
