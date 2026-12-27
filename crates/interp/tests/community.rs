@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use warpspec_interp::{
-    CapturedInputs, Limits, Options, Recorded, Report, RunConfig, RunGrant, Stop, Verdict,
-    check_with,
+    CapturedInputs, ConfigError, ConfigFault, Limits, Options, Recorded, Report, RunConfig,
+    RunGrant, Stop, Verdict, check_with,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -546,7 +546,10 @@ Next == UNCHANGED x",
     model.compare_tlc((151, expected), (151, expected));
     assert_eq!(
         model.check(Recorded::default()),
-        Err(Stop::Config(expected.into()))
+        Err(Stop::Config(ConfigError::new(
+            ConfigFault::NonConstantReplacement,
+            expected
+        )))
     );
 
     model.write(
@@ -560,7 +563,10 @@ Next == UNCHANGED x",
     model.compare_tlc((151, expected), (151, expected));
     assert_eq!(
         model.check(Recorded::default()),
-        Err(Stop::Config(expected.into()))
+        Err(Stop::Config(ConfigError::new(
+            ConfigFault::NonConstantReplacement,
+            expected
+        )))
     );
 
     // SpecProcessor suppresses the cause of a Java EvalException
@@ -576,7 +582,10 @@ Next == UNCHANGED x"#,
     model.compare_tlc((151, expected), (151, expected));
     assert_eq!(
         model.check(Recorded::default()),
-        Err(Stop::Config(expected.into()))
+        Err(Stop::Config(ConfigError::new(
+            ConfigFault::NonConstantReplacement,
+            expected
+        )))
     );
 
     model.write(

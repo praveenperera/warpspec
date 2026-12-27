@@ -248,12 +248,10 @@ pub(crate) const DEFERRED_ERROR: Answer<'static> = Answer::Error {
     exit: 75,
     trace: &["0"],
 };
-const NO_LAYOUT: &str =
+pub(crate) const NO_LAYOUT: &str =
     "unsupported feature: no state the search generates gives variable x a value";
-pub(crate) const NO_VALUES: Answer<'static> = Answer::ForcedDecline(NO_LAYOUT, &Answer::Ok(0, 0));
-
-pub(crate) const NO_EFFECTS: &str = "unsupported effect: the compilation is granted no effects";
 pub(crate) const JAVA: &str = "a Java method without a proven operand plan";
+pub(crate) const NO_VALUES: Answer<'static> = Answer::ForcedDecline(NO_LAYOUT, &Answer::Ok(0, 0));
 
 /// TLC's answer to a check of a model whose one variable is `x` and that prints nothing, as
 /// [`assert_tlc_or_stop`] compares a run with it
@@ -328,9 +326,8 @@ pub(crate) fn assert_refused_everywhere(what: &str, tla: &str, cfg: &str, others
     }
 }
 
-/// What TLC's run shows beside its [`Answer`]: the lines it printed in one evaluation (warpspec
-/// leaves out those TLC prints again re-evaluating a state to locate an error) and, for an
-/// error, its message
+/// What TLC's run shows beside its [`Answer`]: the lines it printed, those it prints again
+/// re-evaluating a state to locate an error included, and, for an error, its message
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Shown<'a> {
     pub(crate) prints: &'a [&'a str],

@@ -13,9 +13,9 @@ use warpspec_abi::check_order::ReplayCheck;
 mod effects;
 
 use warpspec_interp::{
-    AfterAssigned, Cancel, InitCount, InitStep, InitTotals, IntegerPolicy, InvariantErrorAt,
-    Limits, NextCause, Options, PossibleRegisters, PropertyKind, Pruner, Replay, Report, Stop,
-    Verdict, check,
+    AfterAssigned, Cancel, ConfigError, ConfigFault, InitCount, InitStep, InitTotals,
+    IntegerPolicy, InvariantErrorAt, Limits, NextCause, Options, PossibleRegisters, PropertyKind,
+    Pruner, Replay, Report, SpecError, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -53,9 +53,15 @@ fn violated(r: Result<Report, Stop>) -> String {
     }
 }
 
+fn config(fault: ConfigFault, message: &str) -> Stop {
+    Stop::Config(ConfigError::new(fault, message))
+}
+
 fn config_error(r: Result<Report, Stop>) -> String {
     match r {
-        Err(Stop::Config(m) | Stop::ConstantCheck { message: m, .. }) => m,
+        Err(
+            Stop::Config(ConfigError { message: m, .. }) | Stop::ConstantCheck { message: m, .. },
+        ) => m,
         other => panic!("expected a cfg error, got {other:?}"),
     }
 }
@@ -1217,10 +1223,10 @@ fn seq_empty_stays_non_enumerable_while_keeping_membership_and_finiteness() {
         r.verdict
     );
     assert_eq!(totals(&r), (None, 0, 0, 0, 0));
-    let got = run("SeqEmptyEq");
-    assert!(
-        matches!(got, Err(Stop::MaybeEval(_))),
-        "SeqEmptyEq: expected MaybeEval, got {got:?}"
+    // TLC compares a set it describes with no set of another kind
+    assert_eq!(
+        inv_error_on_init("SeqEmptyEq"),
+        "Attempted to compare overridden value Seq({}) with non-overridden value:\n{<<>>}"
     );
     // Cardinality is TLC's size(), which fails on Seq({}) whatever its members
     let message = inv_error_on_init("SeqEmptyCard");
@@ -2278,7 +2284,7 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
         &[],
     );
     assert!(
-        matches!(&r, Err(Stop::Config(message)) if message.contains("trivially false")),
+        matches!(&r, Err(Stop::Config(e)) if e.fault == ConfigFault::TriviallyFalse && e.message.contains("trivially false")),
         "expected trivially false config error, got {r:?}"
     );
 
@@ -4086,25 +4092,107 @@ fn ordered_startup_keeps_the_first_error_and_one_print_in_every_mode() {
     };
     let violation =
         "The invariant Act is not a state predicate (one with no primes or temporal operators).";
-    for (cfg,expected) in [
-        ("INVARIANT Bad _POSSIBLE H",Stop::ConstantCheck { message: invariant.into() }),
-        ("INVARIANT Bad VIEW Missing",Stop::ConstantCheck { message: invariant.into() }),
-        ("PROPERTY Bad VIEW Missing",Stop::ConstantCheck { message: "The property of Bad is equal to FALSE".into() }),
-        ("PROPERTY Act Missing",Stop::Config("The formula Act is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES.".into())),
-        ("SPECIFICATION S PROPERTY F",Stop::Config("The spec is trivially false because FALSE is false.".into())),
-        ("CONSTRAINT Missing",Stop::Config(missing("constraint"))),
-        ("_RL_REWARD Missing _POSSIBLE H",Stop::Config(missing("rlreward"))),
-        ("_POSSIBLE H Missing",Stop::Config(missing("possible"))),
-        ("_POSSIBLE Good",Stop::Config("The possible Good cannot be a constant.".into())),
-        ("VIEW Good",Stop::Config("The view function Good cannot be a constant.".into())),
-        ("INVARIANT Act",Stop::InvariantLevel { name: "Act".into(), message: violation.into() }),
-        ("INVARIANT Bad _PERIODIC Missing",Stop::ConstantCheck { message: invariant.into() }),
-        ("_PERIODIC Missing",Stop::Config(missing("periodic"))),
-        ("_POSSIBLE H",Stop::Spec(warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED.into())),
+    for (cfg, expected) in [
+        (
+            "INVARIANT Bad _POSSIBLE H",
+            Stop::ConstantCheck {
+                message: invariant.into(),
+            },
+        ),
+        (
+            "INVARIANT Bad VIEW Missing",
+            Stop::ConstantCheck {
+                message: invariant.into(),
+            },
+        ),
+        (
+            "PROPERTY Bad VIEW Missing",
+            Stop::ConstantCheck {
+                message: "The property of Bad is equal to FALSE".into(),
+            },
+        ),
+        (
+            "PROPERTY Act Missing",
+            config(
+                ConfigFault::General,
+                "The formula Act is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES.",
+            ),
+        ),
+        (
+            "SPECIFICATION S PROPERTY F",
+            config(
+                ConfigFault::TriviallyFalse,
+                "The spec is trivially false because FALSE is false.",
+            ),
+        ),
+        (
+            "CONSTRAINT Missing",
+            config(ConfigFault::Undefined, &missing("constraint")),
+        ),
+        (
+            "_RL_REWARD Missing _POSSIBLE H",
+            config(ConfigFault::Undefined, &missing("rlreward")),
+        ),
+        (
+            "_POSSIBLE H Missing",
+            config(ConfigFault::Undefined, &missing("possible")),
+        ),
+        (
+            "_POSSIBLE Good",
+            config(
+                ConfigFault::IsConstant,
+                "The possible Good cannot be a constant.",
+            ),
+        ),
+        (
+            "VIEW Good",
+            config(
+                ConfigFault::IsConstant,
+                "The view function Good cannot be a constant.",
+            ),
+        ),
+        (
+            "INVARIANT Act",
+            Stop::InvariantLevel {
+                name: "Act".into(),
+                message: violation.into(),
+            },
+        ),
+        (
+            "INVARIANT Bad _PERIODIC Missing",
+            Stop::ConstantCheck {
+                message: invariant.into(),
+            },
+        ),
+        (
+            "_PERIODIC Missing",
+            config(ConfigFault::Undefined, &missing("periodic")),
+        ),
+        (
+            "_POSSIBLE H",
+            Stop::Spec(SpecError::Generated(
+                warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED.into(),
+            )),
+        ),
     ] {
-        let cfg = if cfg.starts_with("SPECIFICATION") {cfg.to_owned()} else {format!("INIT Init NEXT Next {cfg}")};
-        for (mode,actual) in startup_stops("ordered",STARTUP_MODEL,&cfg,&Options::default()).into_iter().enumerate(){
-            assert_eq!(actual,Err(Stop::Startup{stop:Box::new(expected.clone()),warned:vec![],prints:vec![vec!["\"boot\"".into()]]}),"{cfg} mode {mode}");
+        let cfg = if cfg.starts_with("SPECIFICATION") {
+            cfg.to_owned()
+        } else {
+            format!("INIT Init NEXT Next {cfg}")
+        };
+        for (mode, actual) in startup_stops("ordered", STARTUP_MODEL, &cfg, &Options::default())
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                actual,
+                Err(Stop::Startup {
+                    stop: Box::new(expected.clone()),
+                    warned: vec![],
+                    prints: vec![vec!["\"boot\"".into()]]
+                }),
+                "{cfg} mode {mode}"
+            );
         }
     }
 }
@@ -4209,7 +4297,7 @@ fn ordered_startup_tracks_the_selected_level_and_exported_scope() {
         (1, 2)
     );
     assert!(
-        matches!(run_texts("exported",m,&z,"INIT Init NEXT Next INVARIANT H _POSSIBLE H",&opts),Err(Stop::Spec(m)) if m==warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED)
+        matches!(run_texts("exported",m,&z,"INIT Init NEXT Next INVARIANT H _POSSIBLE H",&opts),Err(Stop::Spec(SpecError::Generated(m))) if m==warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED)
     );
     let replay = "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE x\nZero(i) == 0\nInit == x = Len(<<1>>)\nNext == x' = x\nP == x = 0\n====\n";
     let entry = "INIT Init NEXT Next CONSTANT Len <-[Sequences] Zero INVARIANT P";
@@ -4388,9 +4476,9 @@ fn ordered_startup_requires_only_the_effective_behavior() {
         run_texts("arity", m, &z, "INIT Init NEXT Next CONSTANT C <- F", &opts).unwrap_err(),
         Stop::Startup {
             warned: vec![],
-            stop: Box::new(Stop::Config(
+            stop: Box::new(config(
+                ConfigFault::ReplacementArity,
                 "The configuration file substitutes for C with F of different number of arguments."
-                    .into()
             )),
             prints: vec![vec!["\"dep\"".into()]]
         }

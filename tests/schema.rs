@@ -518,11 +518,10 @@ fn every_kind_of_report_matches_the_schema() {
             &format!("{tlc}/Tautology.cfg"),
             "--cpu",
         ],
-        1,
-        "stopped",
+        77,
+        "error",
     );
-    assert_closed_stop(&tautology, 0);
-    assert_eq!(tautology["error"]["reason"], "unsupported");
+    assert_eq!(tautology["error"]["kind"], "tautology");
     let temporal = check(
         &v,
         &[

@@ -186,10 +186,6 @@ fn a_liveness_atom_error_exits_255_with_tlcs_totals() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                let pruned = name == "LiveInitPruneDiv";
-                if left_to_interpreter(&at, (b, extra), pruned, out.status.code(), &v) {
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(v["error"]["kind"], kind, "{at}");

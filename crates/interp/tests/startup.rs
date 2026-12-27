@@ -4,8 +4,9 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use warpspec_interp::{
-    CompileRequest, CompileTarget, EffectGrant, InitStep, Limits, Options, PossibleRegisters,
-    Postconditions, Recorded, Report, RunConfig, StartupOutcome, Stop, Verdict, check, startup,
+    CompileRequest, CompileTarget, ConfigError, ConfigFault, EffectGrant, InitStep, Limits,
+    Options, PossibleRegisters, Postconditions, Recorded, Report, RunConfig, StartupOutcome, Stop,
+    Verdict, check, startup,
 };
 
 fn model(body: &str, z: &str, binding: &str) -> Result<Report, Stop> {
@@ -635,7 +636,7 @@ fn checks_over_no_variables_need_an_initial_predicate() {
     ] {
         assert_eq!(
             stopped(conjunct, fields),
-            Stop::Config(missing.into()),
+            Stop::Config(ConfigError::new(ConfigFault::MissingInit, missing)),
             "{fields}"
         );
     }

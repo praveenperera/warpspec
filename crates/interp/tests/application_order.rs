@@ -2,8 +2,8 @@
 
 use std::fs;
 use warpspec_interp::{
-    AfterAssigned, InitDiagnostic, InitStep, Limits, NextCause, Options, PrintPhase, Report, Stop,
-    Verdict, check,
+    AfterAssigned, InitDiagnostic, InitStep, Limits, NextCause, NonBooleanInit, Options,
+    PrintPhase, Report, Stop, Verdict, check,
 };
 
 fn run(body: &str, after_assigned: AfterAssigned) -> Report {
@@ -302,7 +302,10 @@ Next == UNCHANGED x",
     assert_eq!((r.stats.generated, r.stats.distinct), (0, 0));
     assert!(matches!(
         r.init_diagnostic,
-        Some(InitDiagnostic::Predicate { nested: true, .. })
+        Some(InitDiagnostic::Predicate {
+            form: NonBooleanInit::Applied,
+            ..
+        })
     ));
 }
 

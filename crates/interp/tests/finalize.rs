@@ -1148,21 +1148,24 @@ fn postcondition_stats_record_and_initial_match_tlc() {
         ]
     );
 
-    // direct `TLCGet("initial")` is not a TLC key (only `TLCGet("stats").initial` is),
-    // so `finalizer_total` must not expose it and `TLCGet` must refuse rather than pass
+    // direct `TLCGet("initial")` is not a TLC key (only `TLCGet("stats").initial` is), so TLC
+    // fails the predicate (exit 10)
     let undef = check(
         "DirectGetInitial",
         "Init == x = 1\nNext == x' = x\nPost == TLCGet(\"initial\") = 1",
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     )
-    .expect("direct TLCGet(\"initial\") refuses cleanly");
-    assert!(
-        matches!(
-            ran(&undef).as_slice(),
-            [("Post", PostconditionHeld::Refused(why))] if why.contains("TLCGet(\"initial\")")
-        ),
-        "{:?}",
-        ran(&undef)
+    .expect("direct TLCGet(\"initial\") fails the predicate");
+    assert_eq!(
+        ran(&undef),
+        [(
+            "Post",
+            &PostconditionHeld::Failed {
+                message: CheckError::Raised(TlcError::Method(
+                    "TLCGet(initial) was undefined.".into()
+                )),
+            }
+        )]
     );
 }
 

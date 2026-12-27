@@ -552,12 +552,9 @@ fn copied_references_keep_their_declarations() {
             Outcome::ConfigError => {
                 assert!(matches!(result, Err(Stop::Config(_))), "{case}: {result:?}")
             }
-            Outcome::Pass
-            | Outcome::PassJava
-            | Outcome::InitialViolation
-            | Outcome::InfiniteArgument => {
+            Outcome::Pass | Outcome::InitialViolation | Outcome::InfiniteArgument => {
                 let r = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
-                if matches!(want, Outcome::Pass | Outcome::PassJava) {
+                if matches!(want, Outcome::Pass) {
                     assert_eq!(r.verdict, Verdict::Passed, "{case}");
                     assert_eq!(counts(&r), (1, 2, 1), "{case}");
                     assert!(r.trace.is_none(), "{case}");

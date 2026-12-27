@@ -3949,7 +3949,7 @@ fn tlcfp_is_tlcs_under_the_runs_polynomial() {
         assert_eq!(code, Some(10), "{backend} -fp 0: {text}");
         assert!(
             text.contains(
-                "Error: Assumption line 6, col 8 to line 6, col 45 of module TlcfpValues is false\n"
+                "Error: Assumption line 6, col 8 to line 6, col 45 of module TlcfpValues is false.\n"
             ),
             "{backend} -fp 0: {text}"
         );
@@ -7168,7 +7168,8 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
         "{f:#?}"
     );
     // -maxSetSize 2: TLC's ValueVec starts at capacity 10 so 8-element comprehensions and
-    // 4-element unions pass. The JIT declines the 11-element comprehension
+    // 4-element unions pass. Init itself lists the 11-element comprehension, so the original
+    // Init walk settles it with TLC's error under the JIT as well
     for (spec_path, want_code, decline, want_stats) in [
         (
             "crates/interp/tests/specs/WideSetsMap8",
@@ -7185,7 +7186,7 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
         (
             "crates/interp/tests/specs/WideSetsMap11",
             75,
-            Some("set size: building 11 entries may pass TLC's limit of 10"),
+            None,
             "0 states generated, 0 distinct states found, 0 states left on queue.",
         ),
     ] {
@@ -7266,14 +7267,15 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
     // and raises its evaluation error (exit 75, x = 0), fingerprints the same product kept
     // in a state only after generating it, and walks (1..12) and (1..1000001) member by
     // member for \subseteq Nat (exit 0). The compiled model cannot tell how TLC built a set,
-    // so it refuses the listings (exit 1) rather than answer differently
+    // so the original Init walk settles a listing an initial state makes, and the compiled
+    // backends refuse one that only a later state makes (exit 1) rather than answer differently
     let ok = "2 states generated, 1 distinct states found, 0 states left on queue.";
     let invariant = "1 states generated, 1 distinct states found, 1 states left on queue.";
     for (spec_path, code, decline, stats) in [
         (
             "crates/interp/tests/specs/EvalProductBound",
             75,
-            Some("set size: building 16 entries may pass TLC's limit of 11"),
+            None,
             invariant,
         ),
         (
@@ -7286,7 +7288,7 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/StateProductBound",
             75,
-            Some("set size: building 16 entries may pass TLC's limit of 11"),
+            None,
             "1 states generated, 0 distinct states found, 0 states left on queue.",
         ),
         ("crates/interp/tests/specs/RangeBound", 0, None, ok),
@@ -7344,6 +7346,34 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                     "{spec_path} ({backend}): {f:#?}"
                 );
             }
+        }
+    }
+    // Next lists the product only where the state admits it, so Init settles nothing
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = Cardinality(TLCEval((1..4) \\X (1..4)))\n====\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &["-tool", "-workers", "1", "-maxSetSize", "11", "M"],
+        );
+        if BACKENDS.contains(&backend) {
+            assert_tool_decline(
+                &out,
+                "set size: building 16 entries may pass TLC's limit of 11",
+            );
+        } else {
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
+            assert!(
+                text.contains("Attempted to construct a set with too many elements (>11)."),
+                "{backend}: {text}"
+            );
         }
     }
 }

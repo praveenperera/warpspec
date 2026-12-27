@@ -526,11 +526,8 @@ fn an_action_form_that_folding_keeps_is_an_error() {
         (sure, "StepSpec"),
     ] {
         let config = format!("SPECIFICATION {spec}\nCHECK_DEADLOCK FALSE");
-        let r = Model::configured(formula, "x = 0", r"x < 2 /\ x' = x + 1", &config).run(1);
-        assert!(
-            matches!(&r, Err(Stop::Unsupported(why)) if why.contains("tautology")),
-            "{formula} with {spec}: {r:?}"
-        );
+        let r = Model::configured(formula, "x = 0", r"x < 2 /\ x' = x + 1", &config).run(77);
+        assert_eq!(r.unwrap_err(), Stop::Tautology, "{formula} with {spec}");
     }
 }
 
