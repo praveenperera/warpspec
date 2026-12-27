@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LetDef};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef};
 
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
@@ -30,10 +30,10 @@ enum Written<'p, 'e> {
 enum Held<'e, 'p> {
     /// The value, and what built it
     Value(Value, ValueSource),
-    /// The operands of `A \ B` written at the expression, kept as they are
-    Minus(ExprId, Value, Value),
-    /// The operands of `A \cap B` written at the expression, kept as they are
-    Cap(ExprId, Value, Value),
+    /// What built `A \ B`, and its operands, kept as they are
+    Minus(ValueSource, Value, Value),
+    /// What built `A \cap B`, and its operands, kept as they are
+    Cap(ValueSource, Value, Value),
     /// A filter over a set TLC keeps lazy, which tests a member against that set and then the
     /// predicate
     Filter(FilterSite<'e, 'p>, Box<Self>),
@@ -174,7 +174,7 @@ impl<'p> Machine<'p> {
     /// Whether `x` is a member of `held`, testing it against each set TLC keeps lazy without
     /// listing any
     fn member_of_held(&self, x: &Value, held: &Held<'_, 'p>) -> R<bool> {
-        let (at, a, b, in_b) = match held {
+        let (source, a, b, in_b) = match held {
             Held::Value(s, source) => return self.member_in(x, s, *source),
             Held::Filter(filter, base) => {
                 let inside = self.member_of_held(x, base);
@@ -187,13 +187,13 @@ impl<'p> Machine<'p> {
                     }
                 });
             }
-            Held::Minus(at, a, b) => (*at, a, b, false),
-            Held::Cap(at, a, b) => (*at, a, b, true),
+            Held::Minus(source, a, b) => (*source, a, b, false),
+            Held::Cap(source, a, b) => (*source, a, b, true),
         };
         self.member_in(x, a, ValueSource::Unknown)
             .and_then(|in_a| Ok(in_a && self.member_in(x, b, ValueSource::Unknown)? == in_b))
             .map_err(self.budget().on_source(Fault::demote_module))
-            .inspect_err(|f| self.raised_on(ValueSource::Built(at), &[x], f))
+            .inspect_err(|f| self.raised_on(source, &[x], f))
     }
 
     /// The set `set` evaluates to where it is a set operation TLC may keep as its operands,
@@ -207,21 +207,21 @@ impl<'p> Machine<'p> {
         else {
             return None;
         };
-        let at = set.id();
-        let built = |v| Held::Value(v, ValueSource::Built(at));
+        let source = self.built_at(set);
+        let built = |v| Held::Value(v, source);
         Some(self.frame(set, || match (op, args.as_slice()) {
             (BuiltinId::SetMinus, [ea, eb]) => {
                 let (a, b) = (self.eval(ea, env, cx)?, self.eval(eb, env, cx)?);
                 if !value::is_reducible(&a) {
-                    return Ok(Held::Minus(at, a, b));
+                    return Ok(Held::Minus(source, a, b));
                 }
-                let source = self.receiver(ea, &a, env, cx);
-                self.builtin_set_minus_vals(a, b, source).map(built)
+                let from = self.receiver(ea, &a, env, cx);
+                self.builtin_set_minus_vals(a, b, from).map(built)
             }
             (BuiltinId::Intersect, [ea, eb]) => {
                 let (a, b) = (self.eval(ea, env, cx)?, self.eval(eb, env, cx)?);
                 if !value::is_reducible(&a) && !value::is_reducible(&b) {
-                    return Ok(Held::Cap(at, a, b));
+                    return Ok(Held::Cap(source, a, b));
                 }
                 let sources = [
                     self.receiver(ea, &a, env, cx),

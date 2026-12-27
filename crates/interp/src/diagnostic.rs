@@ -1,8 +1,8 @@
 //! Expression frames belong to one diagnostic evaluation on one machine
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, VarId};
+use std::collections::{HashMap, HashSet};
+use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpId, VarId};
 use warpspec_tlc_value::val::ValueSources;
 
 use crate::{
@@ -190,7 +190,7 @@ pub(crate) enum DiagnosticPass {
 pub(crate) enum ValueSource {
     /// The pass built it at this expression (`Tool.evalAppl` sets its source): the
     /// operation's error is a `FingerprintException` naming the expression
-    Built(ExprId),
+    Built(BuildSite),
     /// TLC holds it with no source, as a constant computed at startup or a value of the state
     /// a step leaves: the operation's error is raised where the operation is
     Unsourced,
@@ -198,6 +198,17 @@ pub(crate) enum ValueSource {
     Closure(Handle),
     /// The interpreter cannot tell which ([`Thrown::UnknownSource`])
     Unknown,
+}
+
+/// The expression TLC's call-stack tool built a value at. Only [`Machine::built_at`], which knows
+/// whether that tool is the one running, makes one
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BuildSite(ExprId);
+
+impl BuildSite {
+    pub(crate) fn expr(self) -> ExprId {
+        self.0
+    }
 }
 
 /// What an expression reads that the evaluation before it may have given a source
@@ -209,16 +220,27 @@ enum SourcedReads {
 }
 
 impl SourcedReads {
-    /// Whether a value read from state `t` may hold a source
-    fn may_hold_source(&self, t: St<'_>) -> bool {
-        match (self, t) {
-            (Self::Anything, _) => true,
-            (Self::Variables(_), St::None) => false,
-            (Self::Variables(vars), St::Full(t)) => vars.iter().any(|v| !is_scalar(&t[v.index()])),
-            (Self::Variables(vars), St::Partial(t)) => vars
+    /// Whether a value it reads may hold a source, where the variables of the state that may
+    /// are `held`
+    fn may_hold_source(&self, held: &[bool]) -> bool {
+        match self {
+            Self::Anything => true,
+            Self::Variables(vars) => vars
                 .iter()
-                .any(|v| t[v.index()].as_ref().is_some_and(|v| !is_scalar(v))),
+                .any(|v| held.get(v.index()).copied().unwrap_or(false)),
         }
+    }
+}
+
+/// Whether each variable's value in state `t` may hold a source
+fn may_hold_sources(t: St<'_>) -> Vec<bool> {
+    match t {
+        St::None => Vec::new(),
+        St::Full(t) => t.iter().map(|v| !is_scalar(v)).collect(),
+        St::Partial(t) => t
+            .iter()
+            .map(|v| v.as_ref().is_some_and(|v| !is_scalar(v)))
+            .collect(),
     }
 }
 
@@ -228,6 +250,11 @@ pub(crate) struct CallStack {
     sources: Cell<ValueSources>,
     /// What the cfg's VIEW reads, computed at its first evaluation
     view: OnceCell<SourcedReads>,
+    /// What each part of the VIEW that no operator, bound or LET around it gives a value reads,
+    /// computed when a diagnostic pass first evaluates the VIEW
+    view_parts: OnceCell<HashMap<ExprId, SourcedReads>>,
+    /// Whether each variable of the state the VIEW now reads may hold a source
+    held: RefCell<Vec<bool>>,
     frames: RefCell<Vec<ExprId>>,
     failure: RefCell<Option<Frozen>>,
     /// The source of each variable's value in the state the pass builds: Init's state, or
@@ -401,10 +428,19 @@ impl Machine<'_> {
         run: impl FnOnce() -> R<T>,
     ) -> R<T> {
         let reads = self.calls.view.get_or_init(|| self.reads_sourced(view));
-        let sources = match reads.may_hold_source(t) {
+        let held = may_hold_sources(t);
+        let sources = match reads.may_hold_source(&held) {
             true => ValueSources::Inherited,
             false => ValueSources::None,
         };
+        if sources == ValueSources::Inherited && self.in_diagnostic() {
+            self.calls.view_parts.get_or_init(|| {
+                let mut parts = HashMap::new();
+                self.parts_into(view, &mut parts);
+                parts
+            });
+        }
+        self.calls.held.replace(held);
         self.with_sources(sources, run).map_err(|fault| {
             let route = self
                 .thrown()
@@ -448,6 +484,79 @@ impl Machine<'_> {
         match self.reads_into(e, &mut vars, &mut seen) {
             true => SourcedReads::Anything,
             false => SourcedReads::Variables(vars.into_iter().collect()),
+        }
+    }
+
+    /// Adds to `parts` what `e` and each part of it evaluated in no environment of its own read
+    fn parts_into(&self, e: &Expr, parts: &mut HashMap<ExprId, SourcedReads>) {
+        if parts.contains_key(&e.id()) {
+            return;
+        }
+        parts.insert(e.id(), self.reads_sourced(e));
+        let bounds = |bs: &[Bind], parts: &mut _| {
+            // a later bound may read the variables of the ones before it
+            if let Some(first) = bs.first() {
+                self.parts_into(&first.set, parts);
+            }
+        };
+        match &e.kind {
+            ExprKind::Let(..) | ExprKind::Lambda(_) | ExprKind::Fresh(_) | ExprKind::Except(..) => {
+            }
+            ExprKind::Quant(_, bs, _) | ExprKind::FuncCons(bs, _) | ExprKind::SetMap(_, bs) => {
+                bounds(bs, parts);
+            }
+            ExprKind::Choose(b, _) | ExprKind::SetFilter(b, _) => {
+                bounds(std::slice::from_ref(&**b), parts);
+            }
+            kind => {
+                kind.each_child(&mut |c| self.parts_into(c, parts));
+                if let ExprKind::Call(id, args) = kind
+                    && args.is_empty()
+                {
+                    let op = &self.prog.hir.ops[*id];
+                    if op.params.is_empty() && !op.rec_fn {
+                        self.parts_into(&op.body, parts);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `e` is a part of the VIEW now evaluated in a diagnostic pass that reads no value
+    /// of the state that may hold a source, so none of what it works on does
+    fn reads_no_source(&self, e: &Expr) -> bool {
+        self.value_sources() == ValueSources::Inherited
+            && self
+                .calls
+                .view_parts
+                .get()
+                .and_then(|parts| parts.get(&e.id()))
+                .is_some_and(|reads| !reads.may_hold_source(&self.calls.held.borrow()))
+    }
+
+    /// Runs `run`, part of a VIEW, on values that hold no source, so its error is raised where
+    /// it is
+    fn unsourced<T>(&self, run: impl FnOnce() -> R<T>) -> R<T> {
+        self.with_sources(ValueSources::None, run).map_err(|fault| {
+            let fault = match fault {
+                Fault::Sourced(why) => Fault::Eval(why),
+                fault => fault,
+            };
+            if let Ok(raised) = CheckError::raised(fault.clone()) {
+                self.freeze(raised, None);
+            }
+            fault
+        })
+    }
+
+    /// The source `Tool.setSource` gives a value TLC builds at `e`, which only its call-stack tool
+    /// does. A VIEW gives what it builds none, but a part of that value may be one the state
+    /// holds, whose own source an error can leave through
+    pub(crate) fn built_at(&self, e: &Expr) -> ValueSource {
+        match self.value_sources() {
+            ValueSources::Tracked => ValueSource::Built(BuildSite(e.id())),
+            ValueSources::Inherited => ValueSource::Unknown,
+            ValueSources::None => ValueSource::Unsourced,
         }
     }
 
@@ -500,8 +609,14 @@ impl Machine<'_> {
     }
 
     pub(crate) fn frame<T>(&self, e: &Expr, run: impl FnOnce() -> R<T>) -> R<T> {
-        if self.calls.pass.get().is_none() || self.untraced() {
+        if self.calls.pass.get().is_none() {
             return run();
+        }
+        if self.untraced() {
+            return match self.reads_no_source(e) {
+                true => self.unsourced(run),
+                false => run(),
+            };
         }
         if let Some(g) = self.calls.gone_on.borrow_mut().as_mut()
             && g.pushed.last().or(g.top.as_ref()) != Some(&e.id())
@@ -684,12 +799,19 @@ impl Machine<'_> {
             return;
         };
         let receiver = match (source, fault) {
-            (ValueSource::Built(id), _) => Receiver::Sourced(self.prog.locations.get(&id)),
-            // the value itself knew it holds a source
+            (ValueSource::Built(site), _) => {
+                Receiver::Sourced(self.prog.locations.get(&site.expr()))
+            }
             (
                 ValueSource::Unsourced | ValueSource::Closure(_) | ValueSource::Unknown,
                 Fault::Sourced(_),
-            ) => Receiver::Sourced(None),
+            ) => match self.value_sources() {
+                // the value itself knew it holds a source
+                ValueSources::Tracked => Receiver::Sourced(None),
+                // a value raises as if it held one here, built by the VIEW or read from the state
+                ValueSources::Inherited => Receiver::Unknown,
+                ValueSources::None => Receiver::Unsourced,
+            },
             (ValueSource::Unsourced, _) => Receiver::Unsourced,
             (ValueSource::Closure(id), _) => Receiver::Closure(id),
             (ValueSource::Unknown, _) => Receiver::Unknown,
@@ -698,7 +820,7 @@ impl Machine<'_> {
             // printing may evaluate, so it runs before the failure is held
             let doubt = self.prints(matches!(receiver, Receiver::Sourced(_)), formatted);
             let built = match source {
-                ValueSource::Built(id) => Some(id),
+                ValueSource::Built(site) => Some(site.expr()),
                 ValueSource::Unsourced | ValueSource::Closure(_) | ValueSource::Unknown => None,
             };
             self.calls
@@ -708,8 +830,8 @@ impl Machine<'_> {
         let mut failure = self.calls.failure.borrow_mut();
         let held = failure.as_mut().expect("the failure just held");
         held.leaves(receiver, self.untraced());
-        if let (ValueSource::Built(id), false) = (source, held.unwound) {
-            held.top = Some(id);
+        if let (ValueSource::Built(site), false) = (source, held.unwound) {
+            held.top = Some(site.expr());
         }
     }
 

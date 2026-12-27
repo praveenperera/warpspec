@@ -1127,6 +1127,102 @@ fn a_view_wraps_a_filters_error_only_through_the_state() {
     }
 }
 
+/// Which engines answer a check rather than stop
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answered {
+    Every,
+    /// No compiler walks an infinite set
+    Interpreter,
+    /// Only part of the value the operation works on is the state's, whose source the check does
+    /// not track
+    Never,
+}
+
+/// A test in a `VIEW` that fails on the first of three initial states, with the value of `s` in
+/// each and the states TLC counts: one where nothing the operation works on holds a source, and
+/// all three where it leaves through a value the state holds
+struct ViewCase {
+    s: &'static str,
+    test: &'static str,
+    generated: u64,
+    answered: Answered,
+}
+
+const fn view_case(s: &'static str, test: &'static str, generated: u64) -> ViewCase {
+    ViewCase {
+        s,
+        test,
+        generated,
+        answered: Answered::Every,
+    }
+}
+
+const fn untracked(s: &'static str, test: &'static str, generated: u64) -> ViewCase {
+    ViewCase {
+        answered: Answered::Never,
+        ..view_case(s, test, generated)
+    }
+}
+
+fn check_view(case: ViewCase) {
+    let ViewCase {
+        s,
+        test,
+        generated,
+        answered,
+    } = case;
+    let tla = format!(
+        "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y, s\n\
+         Init == x \\in 0..2 /\\ y = 0 /\\ s = {s}\nNext == UNCHANGED <<x, y, s>>\n\
+         F == {{k \\in Nat : 1 \\div y = k}}\nView == <<x, s = s, {test}>>\n====\n"
+    );
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, cfg) = write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\nVIEW View\n");
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        let at = format!("{test} on {backend}, where TLC counts {generated}: {v}");
+        let answers = match answered {
+            Answered::Every => true,
+            Answered::Interpreter => !matches!(backend, "jit" | "rustc"),
+            Answered::Never => false,
+        };
+        if answers {
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(stopped_counts(&v).1, generated, "{at}");
+        } else {
+            assert_eq!(code, Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert!(v["stats"].is_null() && v["stopped_bfs"].is_null(), "{at}");
+        }
+    }
+}
+
+crate::support::case_tests! {
+    /// TLC evaluates a `VIEW` with its plain tool, even computing Init again after an error, so
+    /// what the `VIEW` builds holds no source and only the failing state is counted. The check
+    /// gave such a value one and counted every initial state. A value the state holds keeps its
+    /// source, which counts them all. Exits and counts are TLC 2026.11.28's
+    a_view_counts_the_states_a_source_it_reads_decides, check_view;
+    difference => view_case("{}", r"1 \in (Nat \ F)", 1),
+    intersection => view_case("{}", r"1 \in (Nat \cap F)", 1),
+    difference_from_filter => view_case("{}", r"1 \in (F \ {2})", 1),
+    let_difference => view_case("{}", r"LET H == Nat \ F IN 1 \in H", 1),
+    union => view_case("{}", r"1 \in (F \cup {2})", 1),
+    product => view_case("{}", r#"<<1, 1>> \in ({"a"} \X {1})"#, 1),
+    enumeration => ViewCase {
+        answered: Answered::Interpreter,
+        ..view_case("{}", r"\E i \in (Nat \cup {1}) : i < 0", 1)
+    },
+    state_member => view_case("{1}", r#""a" \in s"#, 3),
+    state_member_through_let => view_case("{1}", r#"LET t == s IN "a" \in t"#, 3),
+    state_subset => view_case("{1}", r#"s \subseteq {"a"}"#, 3),
+    tuple_around_state => untracked("{1}", r#"<<s>> = <<{"a"}>>"#, 3),
+    set_around_state => untracked("{1}", r#"{s} = {{"a"}}"#, 3),
+    union_of_state => untracked("{1}", r#""a" \in UNION {s}"#, 1),
+    union_with_state => untracked("{1}", r"\E i \in (Nat \cup s) : i < 0", 1),
+    intersection_with_state => untracked("{1}", r#"1 \in (Nat \cap ({"a"} \cup s))"#, 1),
+}
+
 /// Testing a member of a filter over another filter or a set operation runs the predicate on
 /// every member where TLC lists the base, so an error on a member never asked about still fails
 /// the check, with its own exit in a step. The interpreter tested only the member asked about and

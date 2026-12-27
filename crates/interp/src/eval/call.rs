@@ -269,7 +269,7 @@ impl<'p> Machine<'p> {
                         match source {
                             ValueSource::Built(at) => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Sourced(reason.clone())),
-                                Some(at),
+                                Some(at.expr()),
                                 formatted,
                             ),
                             ValueSource::Unsourced | ValueSource::Closure(_) => self

@@ -323,15 +323,6 @@ impl<'p> Machine<'p> {
         ValueSource::Unknown
     }
 
-    /// The source `Tool.setSource` gives a value TLC builds at `e`, which only its call-stack tool
-    /// does
-    pub(crate) fn built_at(&self, e: &Expr) -> ValueSource {
-        match self.untraced() {
-            true => ValueSource::Unsourced,
-            false => ValueSource::Built(e.id()),
-        }
-    }
-
     /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
     /// tells of it, else what the expression does ([`Self::built_by`])
     pub(crate) fn receiver(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
