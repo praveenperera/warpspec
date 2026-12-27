@@ -63,6 +63,19 @@
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
 //!   enumerated in the same step or kept out of a `VIEW`
+//! - `continued-deadlock`: an invariant fails before or at a deadlock under continuation
+//! - `community-io`: file effects and errors in CommunityModules operators
+//! - `statement-cache`: repeated reads of a definition that writes a CSV row
+//! - `mixed-failures`: competing violations and evaluation errors during continuation
+//! - `simulation-order`: successor order, random draws and traces in seeded walks
+//! - `bitwise`: signed bit operations, masked shift distances and invalid arguments
+//! - `bag-queries`: Java bag scans and lookups on valid bags, bad counts and non-functions
+//! - `query-overflow`: Bitwise operands and bag totals at and just past TLC's integer limit
+//! - `init-order`: late `Init` errors, checks on pruned states and `TLCEval` in `VIEW` and checks
+//! - `pruned-action`: action property violations, false assertions and module errors on
+//!   steps pruned by a state or action constraint
+//! - `filter-fault`: nested filters forced by set operations and sequence callbacks,
+//!   including a fault on a member other than the one queried
 //!
 //! Each case is one module named [`MODULE`] and its cfg; a seed names one case on every platform
 
@@ -1602,14 +1615,16 @@ fn filter_fault(rng: &mut Rng) -> TextSpec {
         ("filter_assert", r#"Assert(i = x, "second element")"#),
         ("filter_module", r"1 \div (x+1-i) >= 0"),
     ]);
+    // the JIT declines SortSeq and lazy products, so favor their comparable alternatives
     if rng.chance(1, 3) {
-        let (feature, call) = rng.pick(&[
-            ("direct_select", "SelectSeq(<<x,x+1>>, Accept)"),
+        let (feature, call) = if rng.chance(3, 4) {
+            ("direct_select", "SelectSeq(<<x,x+1>>, Accept)")
+        } else {
             (
                 "direct_sort",
                 "SortSeq(<<x+1,x>>, LAMBDA a,b : Accept(a+b-x))",
-            ),
-        ]);
+            )
+        };
         let mut spec = small_case(
             ", Sequences",
             format!(
@@ -1624,10 +1639,11 @@ Next == Len({call}) > 0 /\ UNCHANGED x"
         spec.features.insert(cause);
         return spec;
     }
-    let (source, pairs) = rng.pick(&[
-        ("lazy_product", r"(x..(x+1)) \X {x}"),
-        ("built_pairs", "{<<x,x>>, <<x+1,x>>}"),
-    ]);
+    let (source, pairs) = if rng.chance(1, 4) {
+        ("lazy_product", r"(x..(x+1)) \X {x}")
+    } else {
+        ("built_pairs", "{<<x,x>>, <<x+1,x>>}")
+    };
     let (feature, force) = match rng.below(7) {
         // TLC builds both filters over a listed set before it tests membership of 1
         0 if rng.chance(1, 2) => {
@@ -1669,7 +1685,7 @@ Next == ({force}) /\ UNCHANGED x"
         true,
         feature,
     );
-    spec.features.extend([*cause, *source]);
+    spec.features.extend([*cause, source]);
     spec
 }
 

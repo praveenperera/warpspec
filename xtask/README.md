@@ -271,7 +271,8 @@ CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversaria
 (`override`, `module-overrides`, `symmetry`, `hostile-text`, `multiplicity`, `runtime-set-tuple`, `set-quantifier`,
 `lazy-function`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
 `runtime-class-set`, `continued-deadlock`, `mixed-failures`, `community-io`,
-`statement-cache`, `simulation-order`). The checks compare TLC with the interpreter,
+`statement-cache`, `simulation-order`, `bitwise`, `bag-queries`, `query-overflow`,
+`init-order`, `pruned-action`, `filter-fault`). The checks compare TLC with the interpreter,
 cold default, Cranelift and rustc searches, continuation, DFID and seeded walks. The
 thread and storage checks compare against rustc. Every mismatch is minimized into a module, cfg and `repro.json` under
 `<out>/mismatches/`, and the command exits 1 when there is any. `cargo xtask fuzz minimize`
@@ -280,6 +281,11 @@ shrinks any module and cfg on which a check fails. Both commands require the pin
 `WARPSPEC_BIN`). `xtask/tests/fuzz_diff.rs` holds the TLC-backed tests, which PR CI leaves
 out and `.github/workflows/fuzztla-nightly.yml` runs each night before a 300-spec campaign.
 See [docs/fuzzing.md](../docs/fuzzing.md#generated-campaigns-fuzz-diff).
+
+By default, `query-overflow` uses only `continue-tlc` to check TLC's signed 32-bit
+integer limit. `init-order` runs `bfs,jit,interp,cold-auto,threads`. `pruned-action`
+adds `compact,spill` to those five checks. `bitwise`, `bag-queries` and `filter-fault`
+also run `continue,dfid`. See [the checks](../docs/fuzzing.md#the-checks) for all defaults.
 
 The default minimum coverage is 50% per check. For `infinite-compare`, the
 interpreter requires 20% because seven of ten expression forms can require
@@ -469,7 +475,8 @@ mkdir -p "$inputs/fuzz"
 cargo xtask release-evidence "$inputs" --run tlc-suite
 for family in random override module-overrides symmetry hostile-text multiplicity runtime-set-tuple \
   lazy-function infinite-compare subseq temporal tlcget-key set-quantifier runtime-class-set \
-  continued-deadlock community-io statement-cache mixed-failures simulation-order
+  continued-deadlock community-io statement-cache mixed-failures simulation-order \
+  bitwise bag-queries query-overflow init-order pruned-action filter-fault
 do
   cargo xtask release-evidence "$inputs/fuzz" --run "$family"
 done

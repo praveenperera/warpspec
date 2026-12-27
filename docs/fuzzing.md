@@ -204,6 +204,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `lazy-function` | `[t \in S \|-> body]` whose body fails, held in a tuple, a record, `DOMAIN` or an operator argument that TLC never forces, or applied only where it is safe, beside a record `.a` read and a late `IF` that do force it, in actions and invariants |
 | `infinite-compare` | runtime sets of integers or sequences compared with `Nat`, `Int` or `Seq(Nat)` by `=`, `#`, `\in` and `\notin` an enumerated set holding the infinite set first or last, which TLC fails on unless it decides first, sometimes under a guard, a `TypeOK` or in `Next` |
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
+| `temporal` | Temporal formulas with labels, nested operators, constant folds, fairness conditions and failing predicates. This family skips `dfid` and all continuation checks |
 | `community` | Sequence folds over valid and invalid index domains and ALIAS traces with nested SVG elements. The differential runner checks verdicts and trace length; the ALIAS regression tests also compare the text. |
 | `tlcget-key` | `TLCGet` of an argument that is no string or nonnegative integer, a constant (`TRUE`, `<<1>>`, `-1`, `{}`) or a value drawn from the state (`x = 1`, `{x}`, `[a \|-> x]`), read in an invariant on a kept or a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on with its core error |
 | `runtime-class-set` | empty-domain functions tested against record sets, tuple and record membership in newly built sets, and a filter over a state variable's set of pairs (`{p \in s : P}`), joined by `\cup`, `\cap` and `\` with built sets and products, under an `IF` that a cfg constant or the state decides, and assigned back to the variable. TLC builds the filter where the variable holds a built set and keeps it lazy where it holds an unbuilt one (an initial `{<<0, 0>>} \cup ({1} \X (0..1))` or a product), and merges a union or keeps its repeats the same way, so the predicate is pure, fails or prints, and the new set is enumerated, mapped or counted in the same step or left out of a `VIEW`. Other cases test cached filters over powersets and products, unions with an empty set on either side, and successful and failed membership tests through bindings and projections |
@@ -212,6 +213,12 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `community-io` | `JsonSerialize`, `CSVWrite`, `CSVWriteRecord`, `CBORSerialize`, `FromCBOR` with mixed sets and nested function domains, CSV keys with record fields in their original order, IOUtils text output, `IOExec` and `IOEnvExec` with values that fail to print |
 | `statement-cache` | A definition writes a CSV row at startup. Repeated reads in `ASSUME`, `Init` and `Next` test memoization and write order |
 | `simulation-order` | Ordered successors, seeded `RandomElement`, bounded walks, finite traces and a deadlock with a liveness property |
+| `bitwise` | Signed `&`, `\|`, `^^`, `Not` and `shiftR` in constraints, invariants and actions, including masked shift distances and invalid arguments |
+| `bag-queries` | `IsABag`, `BagCardinality`, `BagIn` and `CopiesIn` on valid bags, invalid counts, missing keys and non-functions |
+| `query-overflow` | A Bitwise operand or bag total reaches the largest signed 32-bit integer or exceeds it by one |
+| `init-order` | A late `Init` branch fails after earlier states, checks fail on pruned initial states, or `TLCEval` raises in `Init`, an invariant or `VIEW` |
+| `pruned-action` | A `[][A]_x` property returns false, fails an `Assert` or divides by zero on a step that `CONSTRAINT` or `ACTION_CONSTRAINT` prunes |
+| `filter-fault` | Nested filters over listed pairs or lazy products, forced by membership, set operations, `SelectSeq` or `SortSeq`. A predicate can fail on a member other than the one queried |
 
 For `community-io` and `statement-cache`, each run starts with a separate copy of the spec and cfg. The comparison includes the names and bytes of the files the templates write.
 
@@ -243,7 +250,18 @@ When the checker cannot determine which error TLC encounters first, it stops wit
 
 Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed varies the spec. A walk that cannot reproduce TLC's random draws counts as a refusal. A model that needs an unsupported operation counts as unsupported.
 
-Use `--checks` to select checks. By default, `simulation-order` runs both walks. The other four new families run `bfs,jit,interp,cold-auto`. Both failure families also run `continue-tlc`, and `continued-deadlock` adds `continue-deadlock`. The remaining families run the four backend checks plus `threads,compact,spill,continue,dfid`, subject to template skips.
+Use `--checks` to select checks. The four backend checks are `bfs,jit,interp,cold-auto`. Each family has these defaults, subject to template skips:
+
+| Family | Default checks |
+|---|---|
+| `simulation-order` | `simulate,generate` |
+| `query-overflow` | Only `continue-tlc`, so arithmetic uses TLC's signed 32-bit range |
+| `community-io`, `statement-cache` | Four backend checks |
+| `mixed-failures` | Four backend checks plus `continue-tlc` |
+| `continued-deadlock` | Four backend checks plus `continue-deadlock,continue-tlc` |
+| `init-order` | Four backend checks plus `threads` |
+| `pruned-action` | Four backend checks plus `threads,compact,spill` |
+| All others, including `bitwise`, `bag-queries` and `filter-fault` | Four backend checks plus `threads,compact,spill,continue,dfid` |
 
 A report that names a different backend from the one requested is a fault. The cache counts come from the JSON report's `cache.hit`. The `warpspec tlc` commands use a private cache and one worker. Their text output omits the backend and cache status, so both are `unreported`. A miss can occur in an existing directory when a different backend compiles the model. Only new model directories under `<cache>/v1/models/` are removed after the spec. Ctrl-C (SIGINT, SIGTERM or SIGHUP) stops the TLC and warpspec processes running at the time along with the campaign. Each process group gets SIGTERM first, so warpspec can stop the compilers it started, and SIGKILL 500 ms later. A run past its time limit is stopped the same way.
 
@@ -262,7 +280,7 @@ Every selected check that the template does not skip is mandatory unless `--opti
 
 - it compared no spec, whatever it attempted, so 40 `bfs` matches beside 40 `continue` timeouts fail;
 - it compared fewer than `--min-compared` specs (default 1);
-- it compared under `--min-coverage` percent of the specs it attempted (default 50, or 25 only for `continue-tlc` on `mixed-failures` because continuation cannot run action properties or `_POSSIBLE`).
+- it compared under `--min-coverage` percent of the specs it attempted. The default is 50%, except for `continue-tlc` on `mixed-failures` (25%) and `interp` on `infinite-compare` (20%).
 
 The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing its threshold. A campaign with zero comparisons still fails.
 
