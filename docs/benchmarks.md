@@ -283,7 +283,11 @@ A time fails only outside the spread of the runs: neither median may lie in the 
 
 `cargo xtask bench jit-coverage --baseline v0.4.0/warpspec` runs the regression manifest with both binaries, compares verdicts, exit codes, violations and counts across answered runs (`DIFF`), flags models where the candidate lost a baseline answer (`ANSWER_LOST`) or timed out/faulted after a baseline stop (`FAULTED`), highlights models the baseline stopped on that the candidate now answers (`NEWLY_ANSWERED`, which `--fail-on-newly-answered` turns into a gate failure), and lists models that left the JIT (`LOST`).
 
-Use `--corpus` instead of `--manifest` to check every model in the manifests under `corpus/examples/specifications`. The command pairs each module with the exact configurations listed for it. For example, `--filter MCNanoSmall` selects `MCNano.tla` with `MCNanoSmall.cfg`. Corpus checks ignore all `[[jit_exception]]` entries. With `--gate`, any model that leaves the JIT fails the check.
+Use `--corpus` instead of `--manifest` to check every model in the manifests under `corpus/examples/specifications`. The command pairs each module with the exact configurations listed for it. For example, `--filter MCNanoSmall` selects `MCNano.tla` with `MCNanoSmall.cfg`. Corpus checks ignore all `[[jit_exception]]` entries. Each invocation of either binary gets a new temporary working directory. Files the model writes there are removed after the check.
+
+With `--gate`, an unexcused JIT loss, a changed or lost answer, a fault, an unknown result or a timing regression above the specified limit fails the check. A candidate timeout always fails if the baseline gave an answer or stopped without one. A baseline fault, or a baseline timeout followed by a candidate stop or fault, is `UNKNOWN` and fails the check.
+
+If both checks time out (`MUTUAL_TIMEOUT`), or only the baseline times out and the candidate answers (`BASELINE_TIMEOUT`), the command reports the model separately. These results fail the default and `--manifest` checks with `--gate`, but do not fail `--corpus --gate`. Neither result counts as matching answers or provides a timing comparison. Use `--timeout` to raise the default 60-second limit per check.
 
 ```sh
 cargo xtask bench jit-coverage --baseline v0.4.0/warpspec \
