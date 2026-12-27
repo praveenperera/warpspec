@@ -388,7 +388,7 @@ impl<'p> Machine<'p> {
         while let Some(id) = live.pending.pop() {
             match id {
                 Handle::Function(id) => {
-                    let f = funs[id.0 as usize].entry();
+                    let f = funs[id.0 as usize].gc_entry();
                     live.values(&f.sets)?;
                     for update in &f.excepts {
                         live.values(&update.path)?;

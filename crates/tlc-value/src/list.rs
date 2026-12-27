@@ -59,6 +59,8 @@ struct Header {
     model: Cell<Flag>,
     /// Whether any part holds an unlisted lazy value or lazy function, once computed.
     needs_fp: Cell<Flag>,
+    // a record literal made by the call-stack tool can be a key deep inside a function
+    record_source: Cell<bool>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -122,6 +124,7 @@ impl<T> List<T> {
                 len,
                 model: Cell::new(Flag::Unknown),
                 needs_fp: Cell::new(Flag::Unknown),
+                record_source: Cell::new(false),
             });
         }
         Some(ptr)
@@ -468,6 +471,10 @@ impl Hasher for Prehashed {
     }
 }
 impl<T> List<T> {
+    pub(crate) fn record_source(&self) -> &Cell<bool> {
+        &self.header().record_source
+    }
+
     /// The order TLC holds the parts in
     pub(crate) fn order(&self) -> &crate::order::Order {
         self.header().order.get()

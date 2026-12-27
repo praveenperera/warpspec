@@ -30,7 +30,7 @@ use warpspec_abi::check_order::{CheckMode, ContinueExitPolicy};
 
 use crate::action::Label;
 use crate::check::{CheckError, Ending, InitStep, PrintAt, PrintPhase, Stats, Stop, Verdict, stop};
-use crate::diag::{ContinueFailure, ContinueKind, TraceDump};
+use crate::diag::{ContinueFailure, ContinueKind, TraceDump, TraceFormat};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
@@ -666,20 +666,39 @@ impl Finalizers {
                                 written.push(dump.clone());
                                 None
                             }
-                            Ok(DumpWrite::False) => Some((PostconditionHeld::False, Held::False)),
+                            Ok(DumpWrite::Conversion(message)) => {
+                                // JsonSerialize raises, but IOUtils!Serialize catches
+                                // argument errors and returns a nonzero exitValue
+                                let (outcome, end) = match dump.format {
+                                    TraceFormat::Json => {
+                                        (PostconditionHeld::Failed { message }, Held::Raised)
+                                    }
+                                    TraceFormat::Tla { .. } => {
+                                        (PostconditionHeld::False, Held::False)
+                                    }
+                                };
+                                Some((CheckKind::Postcondition, outcome, end))
+                            }
+                            Ok(DumpWrite::False) => {
+                                Some((CheckKind::TraceDump, PostconditionHeld::False, Held::False))
+                            }
                             Err(f @ Fault::Internal(_)) => return Err(f),
                             Err(f) if f.is_refusal() => return Err(f),
                             Err(f) => {
                                 let message = CheckError::raised(f)?;
-                                Some((PostconditionHeld::Failed { message }, Held::Raised))
+                                Some((
+                                    CheckKind::TraceDump,
+                                    PostconditionHeld::Failed { message },
+                                    Held::Raised,
+                                ))
                             }
                         };
                         let held = match held {
                             None => Held::True,
-                            Some((held, end)) => {
+                            Some((kind, held, end)) => {
                                 let (name, at) = dump.format.postcondition();
                                 out.push(PostconditionOutcome {
-                                    kind: CheckKind::TraceDump,
+                                    kind,
                                     name: name.into(),
                                     at: at.into(),
                                     held,
@@ -797,6 +816,8 @@ pub(crate) enum DumpWrite {
     /// TLC writes no file for this counterexample
     Nothing,
     Written,
+    /// Converting the counterexample failed, not the file operation
+    Conversion(CheckError),
     /// The POSTCONDITION that writes it is false, as Java could not write the file
     False,
 }

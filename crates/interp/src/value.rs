@@ -1,6 +1,8 @@
 //! Canonical TLC value representation, ordering, equality, membership, and lazy sets
 //! re-exported from [`warpspec_value`] and [`warpspec_sema`].
 
+use std::cell::Cell;
+
 pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
     Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Lazy, LazyEval, LazyFilterId, LazyFunId,
@@ -164,7 +166,7 @@ pub(crate) fn clear_inline_sources(v: &Value) {
     }
 }
 
-use crate::error::R;
+use crate::error::{Fault, R};
 use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site, Unmet};
 
 /// A lazy function and the work TLC postpones until it converts the whole function
@@ -172,6 +174,8 @@ use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site, Unmet};
 pub(crate) struct PendingFunction<T> {
     site: Site,
     entry: Carried<T>,
+    // a conversion can require a refusal, but never supplies a later answer
+    materialized: Cell<bool>,
 }
 
 impl<T> PendingFunction<T> {
@@ -180,22 +184,40 @@ impl<T> PendingFunction<T> {
         Self {
             entry: Carried::new(entry, ObligationSet::one(Obligation::Forced(site.clone()))),
             site,
+            materialized: Cell::new(false),
         }
     }
 
-    /// Selection can read one entry without forcing unrelated keys
-    pub(crate) fn entry(&self) -> &T {
+    /// Once TLC can use the graph, the original bounds and body no longer
+    /// determine how it selects keys or represents the domain
+    pub(crate) fn unconverted(&self, what: &str) -> R<&T> {
+        if self.materialized.get() {
+            return Err(Fault::unsupported(format!(
+                "{what} after the function was converted to a graph"
+            )));
+        }
+        Ok(self.entry.value())
+    }
+
+    /// GC must retain the captures for repeated whole-function conversions
+    pub(crate) fn gc_entry(&self) -> &T {
         self.entry.value()
     }
 
-    pub(crate) fn update(self, f: impl FnOnce(&mut T)) -> Self {
-        Self {
+    pub(crate) fn mark_materialized(&self) {
+        self.materialized.set(true);
+    }
+
+    pub(crate) fn update(self, what: &str, f: impl FnOnce(&mut T)) -> R<Self> {
+        self.unconverted(what)?;
+        Ok(Self {
             site: self.site,
+            materialized: self.materialized,
             entry: self.entry.map(|mut entry| {
                 f(&mut entry);
                 entry
             }),
-        }
+        })
     }
 
     pub(crate) fn materialize(self, build: impl FnOnce(T) -> R<Value>) -> R<Value> {
@@ -284,9 +306,23 @@ mod tests {
     }
 
     #[test]
+    fn conversion_blocks_lazy_updates_but_not_another_full_build() {
+        let function = PendingFunction::new(41);
+        function.mark_materialized();
+        assert!(matches!(
+            function.clone().update("EXCEPT", |x| *x += 1),
+            Err(Fault::Unsupported(_))
+        ));
+        assert!(matches!(
+            function.materialize(|x| Ok(Value::Int(x))),
+            Ok(Value::Int(41))
+        ));
+    }
+
+    #[test]
     fn forcing_a_copy_preserves_the_original_site_and_fault() {
         let function = PendingFunction::new(41);
-        let updated = function.clone().update(|x| *x += 1);
+        let updated = function.clone().update("EXCEPT", |x| *x += 1).unwrap();
         assert!(matches!(
             updated.materialize(|x| Ok(Value::Int(x))),
             Ok(Value::Int(42))

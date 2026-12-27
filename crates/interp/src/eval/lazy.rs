@@ -44,7 +44,7 @@ impl<'p> Machine<'p> {
         &self,
         pending: value::PendingFunction<LazyFunEntry<'p>>,
     ) -> R<Value> {
-        let entry = pending.entry();
+        let entry = pending.unconverted("allocating a lazy function")?;
         let extra = Self::snap_bytes(&entry.ctx.cur)
             .saturating_add(Self::snap_bytes(&entry.ctx.next))
             .saturating_add((entry.sets.len() * std::mem::size_of::<Value>()) as u64)
@@ -626,12 +626,11 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
         let funs = self.lazy.funs.borrow();
-        let entry = funs[id.0 as usize].entry();
-        if entry.sets.len() == 1 {
-            Ok(entry.sets[0].clone())
-        } else {
-            Ok(Value::Lazy(LazySet::new(Lazy::Product(entry.sets.clone()))))
-        }
+        let entry = funs[id.0 as usize].unconverted("DOMAIN")?;
+        Ok(match entry.sets.as_slice() {
+            [set] => set.clone(),
+            sets => Value::Lazy(LazySet::new(Lazy::Product(sets.to_vec()))),
+        })
     }
 
     fn fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
@@ -648,7 +647,7 @@ impl<'p> Machine<'p> {
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        pending.materialize(|entry| {
+        let built = pending.materialize(|entry| {
             let budget = self.budget();
             // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
             // runtime error on non-enumerable domains or 32-bit product overflow
@@ -681,6 +680,8 @@ impl<'p> Machine<'p> {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }
             Ok(built)
-        })
+        })?;
+        self.lazy.funs.borrow()[id.0 as usize].mark_materialized();
+        Ok(built)
     }
 }

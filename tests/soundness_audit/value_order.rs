@@ -3,8 +3,10 @@
 use crate::evaluation_order::{
     Answer, Decline, assert_answer, assert_declined, assert_verdict_declined,
 };
+use crate::harness::{AUTO_COLD, counts};
 use crate::support::{
-    Expect, Run, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check_every_run,
+    Expect, Run, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check,
+    check_every_run, write_spec,
 };
 use serde_json::{Value, json};
 
@@ -58,6 +60,163 @@ fn verify_declined(body: &str, config: &str, want: Answer, why: Decline) {
     }
 }
 
+/// A forced compiler must stop without an answer at the expected boundary
+#[derive(Clone, Copy)]
+enum DeclinedAt {
+    Generation,
+    Runner,
+}
+
+fn fallback(tla: &str, cfg: &str, want: Answer, stage: DeclinedAt) {
+    for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        let at = format!("{run:?} {tla}");
+        match run {
+            Run::Interp | Run::AutoCold | Run::AutoWarm => assert_answer(&at, code, &v, &want),
+            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                let (kind, reason) = match stage {
+                    DeclinedAt::Generation => ("generation", "unsupported"),
+                    DeclinedAt::Runner => ("runner", "unsettled"),
+                };
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+                assert_eq!(v["error"]["reason"], reason, "{at}: {v}");
+                for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
+                    assert!(v[field].is_null(), "{field}: {at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn initial_function_graphs_replay_on_a_compiled_violation() {
+    for (domain, graph) in [
+        (
+            r"S \X S",
+            json!([[[0, 0], 0], [[0, 1], 0], [[1, 0], 0], [[1, 1], 0]]),
+        ),
+        (
+            "SUBSET S",
+            json!([[[], 0], [[0], 0], [[1], 0], [[0, 1], 0]]),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "M",
+            &format!(
+                r"---- MODULE M ----
+VARIABLES x, f
+S == {{0,1}}
+Init == x = 0 /\ f = [s \in {domain} |-> 0]
+Next == x' = 1 /\ UNCHANGED f
+Inv == x = 0
+===="
+            ),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let trace = [0, 1].map(|x| json!({"x":x,"f":graph}));
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            let v = assert_report(backend, code, v, &Tlc::Violated("Inv", &trace));
+            assert_eq!(counts(&v), (2, 2, 2));
+            if backend == "jit" {
+                assert_eq!(v["cpu_backend"], "jit");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_alias_can_show_a_function_on_a_product() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "M",
+        r"---- MODULE M ----
+VARIABLE x
+S == {0,1}
+Init == x = 0
+Next == x' = 1
+Inv == x = 0
+A == [edges |-> [s \in S \X S |-> x]]
+====",
+        "INIT Init NEXT Next INVARIANT Inv ALIAS A",
+    );
+    let trace = [0, 1].map(|x| json!({"edges":[[[0,0],x],[[0,1],x],[[1,0],x],[[1,1],x]]}));
+    for backend in ["interp", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        let v = assert_report(backend, code, v, &Tlc::Violated("Inv", &trace));
+        assert_eq!(counts(&v), (2, 2, 2));
+        for x in 0..=1 {
+            assert_eq!(v["trace"][x]["unaliased"]["vars"], json!({"x":x}));
+        }
+    }
+}
+
+#[test]
+fn a_domain_miss_does_not_require_a_printable_function() {
+    let source = [json!({"x":0})];
+    let successor = [json!({"x":0}), json!({"x":1})];
+    let next_error = Tlc::Successor(75, "next_evaluation", &source);
+    for (body, extra, expected, key, totals) in [
+        (
+            r"F == [n \in Nat |-> n + 1]
+Next == x' = F[x - 1]",
+            "",
+            next_error,
+            "-1",
+            (1, 1, 1),
+        ),
+        (
+            r"Next == [i, j \in {1,2} |-> x' = i + j][1,3]",
+            "",
+            next_error,
+            "<<1, 3>>",
+            (1, 1, 1),
+        ),
+        (
+            r"f[n \in Nat] == IF n = 0 THEN 1 ELSE n * f[n-1]
+Next == x' = 1
+Inv == f[-x] = 1",
+            "INVARIANT Inv",
+            Tlc::InvEvaluation(&successor),
+            "-1",
+            (2, 2, 2),
+        ),
+        (
+            r"Next == x' = x
+Inv == [i \in 0..2 |-> 10 \div (i - 1)][x+3] = 0",
+            "INVARIANT Inv",
+            Tlc::Evaluation,
+            "3",
+            (1, 1, 1),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "M",
+            &format!(
+                "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\n{body}\n===="
+            ),
+            &format!("INIT Init NEXT Next {extra}"),
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            let v = assert_report(backend, code, v, &expected);
+            assert_eq!(counts(&v), totals);
+            assert_eq!(
+                v["error"]["message"],
+                format!(
+                    "In applying the function,\nthe first argument is:\n{key}\nwhich is not in its domain.\n"
+                )
+            );
+        }
+    }
+}
+
 #[test]
 fn one_set_in_two_forms_cannot_get_two_slots() {
     for inv in ["", "INVARIANT Inv"] {
@@ -71,7 +230,7 @@ Next == s' = s \cup {S2}
 Inv == Cardinality(s) = 1",
             inv,
             Tlc::Passed((1, 2, 1)),
-            Tlc::Refused,
+            Tlc::Passed((1, 2, 1)),
         );
     }
 }
@@ -83,17 +242,19 @@ fn a_smaller_described_set_precedes_a_larger_interval() {
         json!({"s": "{{[a |-> 1, b |-> 1], [a |-> 1, b |-> 2]}, 1..3}"}),
     ];
     let want = Answer::violated("Inv", (2, 2, 2), &trace);
-    verify_declined(
-        r"FiniteSets
+    fallback(
+        r"---- MODULE M ----
+EXTENDS Naturals, TLC, FiniteSets
 VARIABLE s
 S1 == [a : {1}, b : {1, 2}]
 S2 == 1..3
 Init == s = {S1}
 Next == s' = s \cup {S2}
-Inv == Cardinality(s) = 1",
-        "INVARIANT Inv",
+Inv == Cardinality(s) = 1
+====",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n",
         want,
-        Decline::Identity("a comparison with a record product"),
+        DeclinedAt::Runner,
     );
 }
 
@@ -160,7 +321,7 @@ Inv == TRUE
     ]);
     for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
         let at = format!("{run:?}");
-        answer_or_declined(&at, run, code, &v, Decline::PrintedText, &printing);
+        answer_or_declined(&at, run, code, &v, Decline::Effects, &printing);
     }
     for init in [
         r"PrintT(f) /\ x = 0",
@@ -178,16 +339,18 @@ Inv == TRUE
             answer_or_declined(&at, run, code, &v, why, &want);
         }
     }
-    verify_declined(
-        r#"FiniteSets
+    fallback(
+        r#"---- MODULE M ----
+EXTENDS Naturals, TLC, FiniteSets
 VARIABLE x
 C == << (<<2>> :> 1) @@ (<<1>> :> 2), {1, "a"} >>
 Init == x = ToString(C[1])
 Next == x' = x
-Inv == x = "(<<2>> :> 1 @@ <<1>> :> 2)""#,
-        "INVARIANT Inv",
+Inv == x = "(<<2>> :> 1 @@ <<1>> :> 2)"
+===="#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n",
         want,
-        Decline::Incomparable,
+        DeclinedAt::Generation,
     );
 }
 
@@ -228,6 +391,10 @@ Inv == x = <<>>
 ===="#;
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
     for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        if matches!(run, Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc) {
+            assert_report(&format!("{run:?}"), code, v, &Tlc::Unsupported);
+            continue;
+        }
         let trace = [json!({"x":{"0":1,"1":2}})];
         let report = assert_report(&format!("{run:?}"), code, v, &Tlc::Violated("Inv", &trace));
         assert_eq!(
@@ -261,13 +428,11 @@ Inv == x # 0 \/ {inv}
         "H[<<x + 5, 0, 0>>] = 0",
         "H[(5 :> 3 @@ 6 :> 0)] = 1",
     ] {
-        // building `S` joins sets of tuples and functions
-        assert_verdict_declined(
-            inv,
+        fallback(
             &module(inv),
             cfg,
-            Decline::Receiver(r"\cup"),
             Answer::violated_initially("Inv", &[json!({"x": "0"})]),
+            DeclinedAt::Runner,
         );
     }
 }
@@ -298,9 +463,13 @@ Inv == {inv}
         r"[i \in {0, 1} |-> IF i = 0 THEN Bad ELSE Good][x][<<1>>]",
     ] {
         // only the state that selects Bad fails
-        for (skip, verdict) in [(0, Verdict::Ok(2, 4)), (1, Verdict::Error(75))] {
+        let trace = [json!({"x":"0"})];
+        for (skip, want) in [
+            (0, Answer::passed((2, 4, 1))),
+            (1, Answer::invariant_error(75, "Inv", (1, 2, 1), &trace)),
+        ] {
             let inv = format!("x = {skip} \\/ {lookup} = 0");
-            assert_verdict(&inv, &module(&inv), cfg, &[], verdict);
+            fallback(&module(&inv), cfg, want, DeclinedAt::Runner);
         }
     }
 }
@@ -321,11 +490,21 @@ fn a_set_sort_follows_the_order_it_holds_members_in() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for (inv, verdict) in [
         ("{[a |-> 0], <<0, 0>>} # {}", Verdict::Ok(1, 2)),
-        ("{<<0, 0>>, [a |-> 0]} # {}", Verdict::Error(75)),
-        ("{<<0, 0>>, [a |-> 0], <<1, 1>>} # {}", Verdict::Error(75)),
         ("{[a |-> 0], <<0, 0>>, <<1, 1>>} # {}", Verdict::Ok(1, 2)),
     ] {
         assert_verdict(inv, &module("x = 0", inv), cfg, &[], verdict);
+    }
+    let trace = [json!({"x":"0"})];
+    for inv in [
+        "{<<0, 0>>, [a |-> 0]} # {}",
+        "{<<0, 0>>, [a |-> 0], <<1, 1>>} # {}",
+    ] {
+        fallback(
+            &module("x = 0", inv),
+            cfg,
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
+            DeclinedAt::Generation,
+        );
     }
     for (inv, tier0) in [
         ("{[a |-> x], <<x, 0>>} # {}", Verdict::Ok(2, 4)),
@@ -336,12 +515,11 @@ fn a_set_sort_follows_the_order_it_holds_members_in() {
         assert_verdict_past(inv, &tla, cfg, &[], Verdict::Refused, tier0);
     }
     let inv = "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}";
-    assert_verdict(
-        inv,
+    fallback(
         &module(r"x \in {0, 1}", inv),
         cfg,
-        &[],
-        Verdict::ErrorTrace(75, "x", &["0"]),
+        Answer::invariant_error(75, "Inv", (1, 2, 1), &trace),
+        DeclinedAt::Runner,
     );
 }
 
@@ -368,13 +546,20 @@ Inv == {inv}
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let pick = r"(CHOOSE f \in (IF x = 0 THEN {Bad} ELSE {Good}) : TRUE)[<<1>>] = 0";
     let every = r"\A f \in (IF x = 0 THEN {Bad} ELSE {Good}) : f[<<1>>] = 0";
-    for (inv, verdict) in [
-        (format!("x = 1 => {pick}"), Verdict::Ok(2, 4)),
-        (format!("x = 0 => {pick}"), Verdict::Error(75)),
-        (format!("x = 1 => {every}"), Verdict::Ok(2, 4)),
-        (format!("x = 0 => {every}"), Verdict::Error(75)),
-    ] {
-        assert_verdict(&inv, &module(&inv), cfg, &[], verdict);
+    let trace = [json!({"x":"0"})];
+    for expr in [pick, every] {
+        fallback(
+            &module(&format!("x = 1 => {expr}")),
+            cfg,
+            Answer::passed((2, 4, 1)),
+            DeclinedAt::Generation,
+        );
+        fallback(
+            &module(&format!("x = 0 => {expr}")),
+            cfg,
+            Answer::invariant_error(75, "Inv", (1, 2, 1), &trace),
+            DeclinedAt::Generation,
+        );
     }
 }
 
@@ -399,38 +584,40 @@ Inv == {inv}
         )
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    for (inv, verdict) in [
-        (
-            r"x = 0 => (CHOOSE f \in {Bad} : TRUE)[<<1>>] = z",
-            Verdict::Error(75),
-        ),
-        (
-            r"x = 0 => \A f \in {Bad} : f[<<1>>] = z",
-            Verdict::Error(75),
-        ),
-        (
-            r"x = 1 \/ (CHOOSE f \in (IF x = 0 THEN {Bad} ELSE {0}) : TRUE)[<<1>>] = z",
-            Verdict::Error(75),
-        ),
-        (r"x = 0 => Good[<<1>>] = z", Verdict::Ok(2, 4)),
+    let first = [json!({"x":"0"})];
+    let second = [json!({"x":"1"})];
+    let failed = Answer::invariant_error(75, "Inv", (1, 2, 1), &first);
+    for inv in [
+        r"x = 0 => (CHOOSE f \in {Bad} : TRUE)[<<1>>] = z",
+        r"x = 0 => \A f \in {Bad} : f[<<1>>] = z",
+        r"x = 1 \/ (CHOOSE f \in (IF x = 0 THEN {Bad} ELSE {0}) : TRUE)[<<1>>] = z",
     ] {
-        assert_verdict(inv, &module(inv), cfg, &[], verdict);
+        fallback(&module(inv), cfg, failed, DeclinedAt::Runner);
     }
+    fallback(
+        &module("x = 0 => Good[<<1>>] = z"),
+        cfg,
+        Answer::passed((2, 4, 1)),
+        DeclinedAt::Generation,
+    );
+    fallback(
+        &module("Append(<<0>>, IF x = 0 THEN Bad ELSE Good)[2][<<1>>] = 0"),
+        cfg,
+        failed,
+        DeclinedAt::Generation,
+    );
     // the arms differ in how TLC holds them, so the generator selects between whole values,
     // which it cannot list here
     for inv in [
         r"Append(<<0>>, IF x = 0 THEN Good ELSE Bad)[2][<<1>>] = 0",
-        r"Append(<<0>>, IF x = 0 THEN Bad ELSE Good)[2][<<1>>] = 0",
         r"[<<0, 0>> EXCEPT ![2] = IF x = 0 THEN Good ELSE Bad][2][<<1>>] = 0",
         r"(<<0>> \o <<IF x = 0 THEN Good ELSE Bad>>)[2][<<1>>] = 0",
     ] {
-        assert_verdict_past(
-            inv,
+        fallback(
             &module(inv),
             cfg,
-            &[],
-            Verdict::Refused,
-            Verdict::Error(75),
+            Answer::invariant_error(75, "Inv", (2, 2, 1), &second),
+            DeclinedAt::Generation,
         );
     }
 }
@@ -568,47 +755,44 @@ Inv == {inv}
 #[test]
 fn a_comparison_tlc_never_makes_keeps_its_verdict() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    let passed = Tlc::Passed((6, 6, 3));
+    let passed = Answer::passed((6, 6, 3));
     let trace = [json!({"n": 0, "s": []}), json!({"n": 1, "s": [{"2": 1}]})];
-    let cases = [
+    // both nested layouts exceed the compiler's checked bit width
+    for tla in [
         // `n` is never 1, so TLC never compares `s` with the domain key's `0`
-        (
-            r"---- MODULE M ----
+        r"---- MODULE M ----
 EXTENDS Naturals, TLC
 VARIABLE n, s, m
 Init == n \in {0, 2} /\ m = 0 /\ s = {}
 Next == m < 2 /\ m' = m + 1 /\ n' = (IF n = 0 THEN 2 ELSE 0) /\ s' = {s}
 Inv == [(<<1, 0>> :> 5) EXCEPT ![<<n, s>>] = 6] = (<<1, 0>> :> 5)
 ====",
-            passed,
-        ),
         // where `b` holds, `0` is no key of `f`, so TLC never compares `"a"` with it
-        (
-            r#"---- MODULE M ----
+        r#"---- MODULE M ----
 EXTENDS Naturals, TLC
 VARIABLE b, f, s, m
 Init == b \in {TRUE, FALSE} /\ f = (IF b THEN ("a" :> 1) ELSE (0 :> 1)) /\ m = 0 /\ s = {}
 Next == m < 2 /\ m' = m + 1 /\ b' = b /\ f' = f /\ s' = s \cup {("a" :> s)}
 Inv == b => \A g \in s : \A k \in DOMAIN g : [f EXCEPT ![k] = 3]["a"] = 3
 ===="#,
-            passed,
-        ),
-        // a function against a string fails whichever is the receiver
-        (
-            r#"---- MODULE M ----
+    ] {
+        fallback(tla, cfg, passed, DeclinedAt::Generation);
+    }
+    // a function against a string fails whichever is the receiver
+    let tla = r#"---- MODULE M ----
 EXTENDS Naturals, TLC
 VARIABLE s, n
 Init == s = {} /\ n = 0
 Next == n < 2 /\ n' = n + 1 /\ s' = s \cup {((n + 2) :> 1)}
 Inv == \A f \in s : f # "a"
-===="#,
-            Tlc::InvEvaluation(&trace),
-        ),
-    ];
-    for (tla, want) in &cases {
-        for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
-            assert_report(&format!("{run:?} {tla}"), code, v, want);
-        }
+===="#;
+    for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
+        assert_report(
+            &format!("{run:?} {tla}"),
+            code,
+            v,
+            &Tlc::InvEvaluation(&trace),
+        );
     }
 }
 
@@ -641,7 +825,7 @@ T == <<x, 2>>";
             &format!("{defs}\nInv == {inv}"),
             "INVARIANT Inv",
             tlc,
-            Decline::Receiver("test membership of"),
+            Decline::Receiver("check equality of"),
         );
     }
     for (inv, tlc, compiled) in [
@@ -679,22 +863,22 @@ fn probes_never_pair_member_sort_with_container_value() {
     for (inv, why, want) in [
         (
             r#"x = 1 \/ ({1, 2} \in {{"a"}, {"b"}})"#,
-            Decline::Receiver("test membership of"),
+            Decline::Receiver("check equality of"),
             violated,
         ),
         (
             r#"x = 1 \/ ({{1}, {2}} \in {{{"a"}}})"#,
-            Decline::Receiver("test membership of"),
+            Decline::Receiver("check equality of"),
             violated,
         ),
         (
             r#"x = 1 \/ ({1, 2} \in {{}, {"a"}})"#,
-            Decline::Receiver("test membership of"),
+            Decline::Receiver("check equality of"),
             violated,
         ),
         (
             r#"x = 1 \/ ((0 :> "a") \in {(1 :> 2)})"#,
-            Decline::Receiver("test membership of"),
+            Decline::Receiver("check equality of"),
             violated,
         ),
         (

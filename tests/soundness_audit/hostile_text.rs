@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 
 use crate::gen_error_class::{Answer, Decline, forced};
-use crate::harness::{counts, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 const SPEC: &str = r##"---- MODULE SparseHostile ----
@@ -1160,7 +1160,8 @@ fn search_records_keep_field_order_in_finalizers() {
     }
 }
 
-/// The report can describe a set in text, but a TLC JSON trace needs a list
+/// TLC lists the entire powerset in a JSON dump even when the report uses a
+/// description. A user set such as Nat fails the dump, not the invariant check
 #[test]
 fn unlisted_sets_do_not_become_json_strings() {
     let dir = tempdir().unwrap();
@@ -1193,10 +1194,91 @@ fn unlisted_sets_do_not_become_json_strings() {
             } else {
                 assert_eq!(out.status.code(), Some(12), "{b}: {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
-                assert!(v["trace_dumps"][0]["error"].is_string(), "{b}: {v}");
+                if view.is_empty() {
+                    assert_eq!(v["trace_dumps"][0]["format"], "json", "{b}: {v}");
+                    let dump: Value =
+                        serde_json::from_slice(&std::fs::read(&dest).unwrap()).unwrap();
+                    let subsets = dump["counterexample"]["state"][0][1]["x"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(subsets.len(), 8192, "{b}");
+                    let mut expected = (0..8192)
+                        .map(|mask| {
+                            (1..=13)
+                                .filter(|n| mask & (1 << (n - 1)) != 0)
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>();
+                    expected.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+                    for (subset, members) in subsets.iter().zip(expected) {
+                        assert_eq!(subset, &json!(members), "{b}");
+                    }
+                    continue;
+                }
+                assert!(v.get("trace_dumps").is_none(), "{b}: {v}");
+                let check = &v["postcondition"]["checked"][0];
+                assert_eq!(check["name"], "_JsonTrace", "{b}: {v}");
+                assert_eq!(check["kind"], "postcondition", "{b}: {v}");
+                assert_eq!(check["outcome"], "failed", "{b}: {v}");
             }
             assert!(
                 !dest.exists() || std::fs::metadata(dest).unwrap().len() == 0,
+                "{b}: {v}"
+            );
+        }
+    }
+}
+
+/// JSON opens the destination before conversion, but the TLA writer first
+/// evaluates ToString and catches its failure in Serialize
+#[test]
+fn failed_dump_conversion_preserves_the_violation_and_file_order() {
+    let dir = tempdir().unwrap();
+    for (format, value, name, outcome, contents) in [
+        ("json", "Nat", "_JsonTrace", "failed", ""),
+        (
+            "tla",
+            r"(SUBSET {1}) \cup {TRUE}",
+            "_TLAPlusCounterExample",
+            "false",
+            "old trace",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nView == 0\nInit == x = {value}\nNext == UNCHANGED x\nInv == FALSE /\\ x = x\n====\n"
+        );
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "M",
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW View\n",
+        );
+        let dest = dir.path().join(format!("Trace.{format}"));
+        for b in [AUTO_COLD, "interp"] {
+            std::fs::write(&dest, "old trace").unwrap();
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                &format!("--dump-trace-{format}"),
+                arg(&dest),
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{b}: {v}");
+            assert!(v.get("trace_dumps").is_none(), "{b}: {v}");
+            let check = &v["postcondition"]["checked"][0];
+            assert_eq!(check["name"], name, "{b}: {v}");
+            assert_eq!(check["kind"], "postcondition", "{b}: {v}");
+            assert_eq!(check["outcome"], outcome, "{b}: {v}");
+            assert_eq!(
+                std::fs::read_to_string(&dest).unwrap(),
+                contents,
                 "{b}: {v}"
             );
         }

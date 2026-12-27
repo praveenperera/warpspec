@@ -58,8 +58,31 @@ pub(crate) struct LazyFunEntry<'p> {
 }
 
 impl<'p> Machine<'p> {
+    /// A stored graph is safe for a finite bound only when listing it preserves
+    /// the walk. A product or record can inherit repetitions from a component
+    fn keep_lazy_bound(&self, set: &Value) -> R<bool> {
+        if !set.is_set() || value::is_reducible(set) {
+            return Ok(false);
+        }
+        if matches!(set, Value::Lazy(l) if value::is_unlisted(l)) {
+            return Ok(true);
+        }
+        let mut may_reorder = false;
+        value::visit_lazy_values(set, &mut |l| {
+            may_reorder |= matches!(&**l, Lazy::Cup(..) | Lazy::Union(_) | Lazy::Unreduced(..));
+        });
+        if may_reorder {
+            return Ok(true);
+        }
+        match Members::normalized(set, self.budget()) {
+            Ok(_) => Ok(false),
+            Err(e) if self.expired() || self.limits.memory.stopped().is_some() => Err(e),
+            Err(_) => Ok(true),
+        }
+    }
+
     /// Materializes a function constructor `[binds |-> body]` from already-evaluated bound sets
-    /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` when a bound cannot be listed
+    /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` until TLC needs to list its bounds
     pub(super) fn build_func_cons(
         &self,
         binds: &'p [Bind],
@@ -68,35 +91,18 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        if !sets.iter().all(value::is_reducible) {
-            let budget = self.budget();
-            let mut keep_lazy = false;
-            for s in sets {
-                if !s.is_set() {
-                    continue;
-                }
-                if matches!(s, Value::Lazy(l) if value::is_unlisted(l)) {
-                    keep_lazy = true;
-                    break;
-                }
-                if let Err(e) = Members::normalized(s, budget) {
-                    if self.expired() || self.limits.memory.stopped().is_some() {
-                        return Err(e);
-                    }
-                    keep_lazy = true;
-                    break;
-                }
+        for set in sets {
+            if !self.keep_lazy_bound(set)? {
+                continue;
             }
-            if keep_lazy {
-                return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
-                    binds,
-                    sets: sets.to_vec(),
-                    body,
-                    env: env.clone(),
-                    ctx: SnapCtx::from_ctx(cx),
-                    excepts: Vec::new(),
-                }));
-            }
+            return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
+                binds,
+                sets: sets.to_vec(),
+                body,
+                env: env.clone(),
+                ctx: SnapCtx::from_ctx(cx),
+                excepts: Vec::new(),
+            }));
         }
         self.build_func_cons_eager(
             binds,
@@ -120,8 +126,9 @@ impl<'p> Machine<'p> {
     ) -> R<Value> {
         let mut kv = Vec::new();
         let single = binds.len() == 1;
+        let speculative =
+            matches!(build, FunctionBuild::Construct(_)) && !sets.iter().all(value::is_reducible);
         let mut keys: Vec<Value> = Vec::new();
-        let eager = sets.iter().all(value::is_reducible);
         let _domain = self.early_domain(body, sets);
         let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |env, keys| {
             let k = if single {
@@ -142,9 +149,12 @@ impl<'p> Machine<'p> {
             // Tool.eval leaves recursive functions lazy. A failed speculative entry
             // becomes observable only when the caller actually forces the function
             let v = match v {
+                Err(f) if speculative && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) => {
+                    self.caught_failure();
+                    return Ok(false);
+                }
                 Err(f)
-                    if eager
-                        && matches!(build, FunctionBuild::Construct(_))
+                    if matches!(build, FunctionBuild::Construct(_))
                         && TlcError::of(&f).is_some() =>
                 {
                     let recursive = self
@@ -170,55 +180,20 @@ impl<'p> Machine<'p> {
             self.budget().push(&mut kv, entry)?;
             Ok(true)
         });
-        let unbuilt = || {
-            self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
+        if !walked? {
+            return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
                 binds,
                 sets: sets.to_vec(),
                 body,
                 env: env.clone(),
                 ctx: SnapCtx::from_ctx(cx),
                 excepts: Vec::new(),
-            }))
-        };
-        match walked {
-            Ok(false) => return unbuilt(),
-            Ok(true) => {}
-            // TLC builds no entry of a function on a set it holds lazily until it must. In a
-            // fold the error is dropped unless TLC meets it there, so the function has to
-            // stay unbuilt to tell whether the definition keeps a value
-            Err(f)
-                if !eager
-                    && self.in_fold()
-                    && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) =>
-            {
-                return match build {
-                    FunctionBuild::Construct(_) => unbuilt(),
-                    FunctionBuild::Force => Err(f),
-                };
-            }
-            Err(
-                Fault::Eval(why)
-                | Fault::Method(why)
-                | Fault::Sourced(why)
-                | Fault::Undefined(why)
-                | Fault::Module(why)
-                | Fault::Arithmetic(_, why)
-                | Fault::EmptySequence(why)
-                | Fault::Overflow(why)
-                | Fault::Assert(why)
-                | Fault::MaybeEval(why),
-            ) if !eager => {
-                return Err(Fault::unsupported(format!(
-                    "a function TLC keeps lazy over a domain it lists only where it must: {why}"
-                )));
-            }
-            Err(f) => return Err(f),
+            }));
         }
-        // TLC keeps the domain it built the function on: one interval as written, and
-        // the keys listed for any other set or for several bounds, and holds it unbuilt
-        // where a bound is neither a set enumeration nor an interval
+        // a graph built before TLC needs it must still guard ambiguous misses
+        // and action calls. Only a forced conversion establishes listed keys
         let dom = match sets {
-            _ if !eager => Dom::Unbuilt,
+            _ if speculative => Dom::Unbuilt,
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
@@ -396,12 +371,12 @@ impl<'p> Machine<'p> {
         };
         if let Value::LazyFun(id) = v {
             let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-            return self.alloc_lazy_fun(pending.update(|entry| {
+            return self.alloc_lazy_fun(pending.update("EXCEPT", |entry| {
                 entry.excepts.push(LazyExcept {
                     path: keys.to_vec(),
                     value: new,
                 })
-            }));
+            })?);
         }
         let Some(old) = self.select_for_except(v, k)? else {
             return Ok(v.clone());
@@ -466,9 +441,11 @@ impl<'p> Machine<'p> {
             Value::LazyFun(id) => *id,
             _ => return Ok(None),
         };
+        let arena = self.lazy.funs.borrow();
+        let entry = arena[id.0 as usize].unconverted("tuple conversion")?;
+        let body = entry.body;
         // TLC can evaluate the whole body again while printing the rejected argument
         let rejected = || {
-            let body = self.lazy.funs.borrow()[id.0 as usize].entry().body;
             if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
                 Err(Fault::unsupported(
                     "effects in a function TLC prints in a sequence error",
@@ -477,13 +454,11 @@ impl<'p> Machine<'p> {
                 Ok(None)
             }
         };
-        let domain = {
-            let arena = self.lazy.funs.borrow();
-            let [set] = arena[id.0 as usize].entry().sets.as_slice() else {
-                return rejected();
-            };
-            set.clone()
+        let [set] = entry.sets.as_slice() else {
+            return rejected();
         };
+        let domain = set.clone();
+        drop(arena);
         let budget = self.budget();
         if matches!(&domain, Value::Lazy(l) if matches!(&**l, Lazy::Interval(..))) {
             value::tlc_size(&domain, budget)?;
@@ -518,16 +493,21 @@ impl<'p> Machine<'p> {
     ) -> R<Option<Value>> {
         let _g = self.enter()?;
         let budget = self.budget();
-        let names: usize = entry
-            .binds
-            .iter()
-            .map(|b| if b.tuple { 1 } else { b.n as usize })
-            .sum();
+        let member = |part: &Value, set: &Value| {
+            let found = value::member(part, set, budget);
+            // a bound can reject a model value that a listed graph simply
+            // skips. EXCEPT must not depend on an earlier conversion
+            if matches!(access, LazyAccess::Select) && matches!(part, Value::Model(_)) {
+                self.lazily(found, "selecting a model value from a lazy function")
+            } else {
+                found
+            }
+        };
         let mut inner = entry.env.clone();
         let materialized;
         let mut k = k;
         if entry.binds.len() == 1 {
-            if !value::member(k, &entry.sets[0], budget)? {
+            if !member(k, &entry.sets[0])? {
                 return Ok(None);
             }
             let b = &entry.binds[0];
@@ -550,12 +530,7 @@ impl<'p> Machine<'p> {
                     "In applying a function, the argument list {k} does not match its formal parameter."
                 )));
             };
-            if xs.len() > names {
-                return Err(Fault::unsupported(format!(
-                    "applying a function constructor of {names} bounds at the longer tuple \
-                     {k}, whose first components TLC binds"
-                )));
-            }
+            check_key_width(entry.binds, xs.len())?;
             if xs.len() < entry.binds.len() {
                 return Err(Fault::eval(format!(
                     "Index {} out of bounds for length {}",
@@ -564,7 +539,7 @@ impl<'p> Machine<'p> {
                 )));
             }
             for ((b, part), set) in entry.binds.iter().zip(xs.iter()).zip(&entry.sets) {
-                if !value::member(part, set, budget)? {
+                if !member(part, set)? {
                     return Ok(None);
                 }
                 let arg = self.argument_tuple(part, b.tuple)?;
@@ -602,12 +577,13 @@ impl<'p> Machine<'p> {
         k: &Value,
         access: LazyAccess,
     ) -> R<Option<Value>> {
-        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        let entry = pending.entry();
+        let entry = self.lazy.funs.borrow()[id.0 as usize]
+            .unconverted("key lookup")?
+            .clone();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
-            None => match self.eval_lazy_fun_base(entry, k, access)? {
+            None => match self.eval_lazy_fun_base(&entry, k, access)? {
                 Some(v) => v,
                 None => return Ok(None),
             },
@@ -630,15 +606,44 @@ impl<'p> Machine<'p> {
         k: &Value,
         control: Control,
     ) -> R<Value> {
-        self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))?.ok_or_else(|| {
-            let mut ks = String::new();
-            k.write_tla(&mut ks);
-            let ppr_k = crate::formats::ppr(&ks);
-            // TLC raises a function's miss where it is, even for one its replay built
-            self.evaluator_fault_formatting(&[k], format!(
-                "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
-            ))
-        })
+        if let Some(value) = self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))? {
+            return Ok(value);
+        }
+        let body = self.lazy.funs.borrow()[id.0 as usize]
+            .unconverted("key lookup")?
+            .body;
+        Err(self.lambda_miss(Ok(Value::LazyFun(id)), body, k))
+    }
+
+    /// TLC falls back to the constructor source when it cannot print a graph.
+    /// An unrelated entry error must not replace the domain error
+    pub(super) fn lambda_miss(&self, function: R<Value>, body: &Expr, key: &Value) -> Fault {
+        let rendered = match function {
+            Err(f) if f.is_refusal() => return f,
+            Err(f) => Err(f),
+            Ok(f) => f
+                .to_tla_string(self.budget())
+                .map(|text| (f, crate::formats::ppr(&text))),
+        };
+        let mut ks = String::new();
+        key.write_tla(&mut ks);
+        let arg = crate::formats::ppr(&ks);
+        match rendered {
+            Ok((f, text)) => self.evaluator_fault_formatting(&[key, &f], format!(
+                "In applying the function\n{text},\nthe first argument is:\n{arg}\nwhich is not in its domain.\n"
+            )),
+            Err(f) if self.expired() || self.limits.memory.stopped().is_some()
+                || matches!(f, Fault::Internal(_) | Fault::EffectRequired | Fault::MaybeEval(_)) => f,
+            Err(_) => {
+                if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
+                    return Fault::unsupported("effects while printing a function outside its domain");
+                }
+                self.caught_failure();
+                self.evaluator_fault_formatting(&[key], format!(
+                    "In applying the function,\nthe first argument is:\n{arg}\nwhich is not in its domain.\n"
+                ))
+            }
+        }
     }
 
     /// Function keys are eager, in order, unlike operator arguments
@@ -654,8 +659,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Match a function key against a lambda constructor's bounds, refusing over-long tuple keys
-    /// whose prefix TLC binds silently
+    /// Bind one key component per bound, or the whole key for a single bound
     pub(super) fn bind_lambda_key(
         &self,
         binds: &'p [Bind],
@@ -664,26 +668,17 @@ impl<'p> Machine<'p> {
         key: &Value,
         domain_miss: impl FnOnce(&Value) -> Fault,
     ) -> R<(Value, Env<'p>)> {
-        // the key's part for each bound: the key itself for one, else its components
-        // TLC takes one component of the key for each name, or tuple, it binds
-        let names: usize = binds
-            .iter()
-            .map(|b| if b.tuple { 1 } else { b.n as usize })
-            .sum();
-        let key = self.argument_tuple(key, names > 1)?;
-        let parts: Vec<Value> = match (binds.len(), key.as_ref()) {
-            (_, Value::Seq(xs, _)) if names > 1 && xs.len() > names => {
-                return Err(Fault::unsupported(format!(
-                    "applying a function constructor of {names} bounds at the longer tuple \
-                     {key}, whose first components TLC binds"
-                )));
+        let key = self.argument_tuple(key, binds.len() > 1)?;
+        let parts = match (binds.len(), key.as_ref()) {
+            (1, k) => std::slice::from_ref(k),
+            (n, Value::Seq(xs, _)) if xs.len() >= n => {
+                check_key_width(binds, xs.len())?;
+                xs.as_ref()
             }
-            (1, k) => vec![k.clone()],
-            (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
             _ => return Err(domain_miss(&key)),
         };
         let mut inner = fenv.clone();
-        for ((b, part), set) in binds.iter().zip(&parts).zip(sets) {
+        for ((b, part), set) in binds.iter().zip(parts).zip(sets) {
             if !value::member(part, set, self.budget())? {
                 return Err(domain_miss(&key));
             }
@@ -694,6 +689,18 @@ impl<'p> Machine<'p> {
         }
         Ok((key.into_owned(), inner))
     }
+}
+
+/// A lambda binds a prefix, but its converted graph compares the whole key.
+/// The result must not depend on whether another use converted the function
+fn check_key_width(binds: &[Bind], width: usize) -> R<()> {
+    if width > binds.len() {
+        return Err(Fault::unsupported(format!(
+            "applying a function of {} bounds at a tuple of length {width}",
+            binds.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `v`, stored as a tuple or a record, is a function TLC built on listed keys: its lookup

@@ -866,7 +866,7 @@ Late == x # 4
 "#,
     )
     .unwrap();
-    let stopped = |config: &str, flags: &[&str]| {
+    let stopped = |config: &str, flags: &[&str], backend: Option<&str>| {
         std::fs::write(&cfg, config).unwrap();
         let mut args = vec![
             spec.to_str().unwrap(),
@@ -882,7 +882,13 @@ Late == x # 4
         // the forced compiler declines before it can publish a search or ordered failures
         assert_closed_stop(&report, 0);
         assert_eq!(report["error"]["reason"], "unsupported", "{report}");
-        assert!(report["cpu_backend"].is_null());
+        assert_eq!(report["cpu_backend"], serde_json::json!(backend));
+        let kind = if backend.is_some() {
+            "runner"
+        } else {
+            "generation"
+        };
+        assert_eq!(report["error"]["kind"], kind);
         assert!(report["compiled_bfs"].is_null());
         assert!(report.get("invariants_before_stop").is_none());
     };
@@ -893,10 +899,10 @@ Late == x # 4
         &["--continue", "--no-trace"],
         &["--continue", "--trace-limit", "1"],
     ] {
-        stopped(continued, flags);
+        stopped(continued, flags, None);
     }
-    stopped("INIT Init\nNEXT Exit\n", &[]);
-    stopped("INIT Init\nNEXT Next\nINVARIANT Quit\n", &[]);
+    stopped("INIT Init\nNEXT Exit\n", &[], None);
+    stopped("INIT Init\nNEXT Next\nINVARIANT Quit\n", &[], Some("jit"));
 }
 
 #[test]

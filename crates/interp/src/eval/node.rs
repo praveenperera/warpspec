@@ -330,7 +330,11 @@ impl<'p> Machine<'p> {
                     .iter()
                     .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.eval(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
-                Value::written_record(fs, self.budget())
+                if self.in_diagnostic() && !self.untraced() && !self.in_fold() {
+                    Value::diagnostic_record(fs, self.budget())
+                } else {
+                    Value::written_record(fs, self.budget())
+                }
             }
             ExprKind::RecordSet(fs) => {
                 // keep written field order and defer set checks, as TLC's SetOfRcdsValue does

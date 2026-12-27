@@ -324,7 +324,7 @@ impl<'p> Machine<'p> {
             ))
         };
         if let Some(result) = stdlib::community_method(op.id(), &vals, budget) {
-            return result;
+            return result.map_err(|f| self.leaves_method(f));
         }
         let bit = |n: &i64| {
             i32::try_from(*n)
@@ -1453,15 +1453,39 @@ impl<'p> Machine<'p> {
         {
             return Ok(());
         }
-        self.write_with(op, &p, path, |granted| {
-            self.check_open(granted.host(), writer, &p, path)?;
+        self.write_opened(op, writer, path, &p, || (data, ()))
+    }
+
+    /// Check the open before encoding. The writer can truncate a file even
+    /// when encoding fails, so the conversion result travels with the bytes
+    fn write_opened<T, B: AsRef<[u8]>>(
+        &self,
+        op: JavaNative,
+        writer: FileWriter,
+        path: &str,
+        p: &Path,
+        encode: impl Fn() -> (B, T),
+    ) -> R<T> {
+        self.write_with(op, p, path, |granted| {
+            self.check_open(granted.host(), writer, p, path)?;
             let reads = granted.host().reads();
-            if !writer.creates_parents() && self.parent_of(op, reads, &p, path)? == Parent::Missing
-            {
+            if !writer.creates_parents() && self.parent_of(op, reads, p, path)? == Parent::Missing {
                 return Err(Fault::eval(writer.unopened(path, Unopened::NoParent)));
             }
-            let r = granted.write_bytes(&p, data, write_mode(writer), writer.creates_parents());
-            r.map_err(|e| Fault::Internal(format!("{short}: {}: {e}", p.display())))
+            let (data, result) = encode();
+            granted
+                .write_bytes(
+                    p,
+                    data.as_ref(),
+                    write_mode(writer),
+                    writer.creates_parents(),
+                )
+                .map_err(|e| {
+                    let name = op.name();
+                    let short = name.rsplit('!').next().unwrap_or(&name);
+                    Fault::Internal(format!("{short}: {}: {e}", p.display()))
+                })?;
+            Ok(result)
         })
     }
 }

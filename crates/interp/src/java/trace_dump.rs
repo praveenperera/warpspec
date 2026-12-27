@@ -6,6 +6,7 @@ use warpspec_tlc_value::order::fields_in_tlc_order;
 
 use super::{JavaNative, StepAction, unnamed_action};
 use crate::action::LabelArgs;
+use crate::check::CheckError;
 use crate::diag::{TraceDump, TraceFormat};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
@@ -50,7 +51,6 @@ impl Machine<'_> {
         let i = &self.prog.interner;
         // the command line's POSTCONDITIONs run before the one that writes the spec
         let trace = self.recorded(behavior, false, |action| self.dumped_action(action))?;
-        let path = i.atom(&dump.path);
         let written = match &dump.format {
             TraceFormat::Json => {
                 let mut names = Vec::new();
@@ -70,21 +70,40 @@ impl Machine<'_> {
                     (i.atom("vars"), Value::set(names, budget, true)?),
                 ];
                 let value = Value::insertion_record(fields, budget)?;
-                let text = warpspec_tlc_value::formats::json_file_text(&value, budget)?;
                 if self.leads_through_a_file(&dump.path)? {
                     let why = FileWriter::Json.unopened(&dump.path, Unopened::NotDirectory);
                     return Err(Fault::eval(why));
                 }
-                self.holding_trace_dump(|| {
-                    self.write_file(JavaNative::JsonSerialize, &path, text.into_bytes())
-                })
-                .map_err(|f| unwritten(&dump.path, f))?;
+                // Json.serialize opens FileWriter before getNode. Hold the empty
+                // replacement on conversion failure just like a successful dump
+                let path = self.path(&dump.path, "JsonSerialize")?;
+                let converted = self
+                    .holding_trace_dump(|| {
+                        self.write_opened(
+                            JavaNative::JsonSerialize,
+                            FileWriter::Json,
+                            &dump.path,
+                            &path,
+                            || match warpspec_tlc_value::formats::json_file_text(&value, budget) {
+                                Ok(text) => (text, Ok(())),
+                                Err(f) => (String::new(), Err(f)),
+                            },
+                        )
+                    })
+                    .map_err(|f| unwritten(&dump.path, f))?;
+                if let Err(f) = converted {
+                    return Ok(DumpWrite::Conversion(CheckError::raised(f)?));
+                }
                 true
             }
             TraceFormat::Tla { module } => {
+                // Serialize evaluates its text argument before opening the file
+                let body = match trace.to_tla_string(budget) {
+                    Ok(body) => body,
+                    Err(f) => return Ok(DumpWrite::Conversion(CheckError::raised(f)?)),
+                };
                 let text = format!(
-                    "---- MODULE {module} ----\nLOCAL INSTANCE TLC\n\nCounterExample == \n\t{}\n\n====",
-                    trace.to_tla_string(budget)?
+                    "---- MODULE {module} ----\nLOCAL INSTANCE TLC\n\nCounterExample == \n\t{body}\n\n===="
                 );
                 self.holding_trace_dump(|| self.serialize_module(&dump.path, &text))?
             }

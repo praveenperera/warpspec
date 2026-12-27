@@ -307,30 +307,9 @@ impl<'p> Machine<'p> {
         let use_cx = cx;
         let cx = state.context(cx);
         let _domain = self.early_domain(body, &sets);
-        let domain_miss = |key: &Value| -> Fault {
-            let mut ks = String::new();
-            key.write_tla(&mut ks);
-            let ppr_k = crate::formats::ppr(&ks);
-            if let Ok(fv) = self.build_func_cons(binds, &sets, body, &fenv, cx) {
-                let mut fs = String::new();
-                fv.write_tla(&mut fs);
-                let ppr_f = crate::formats::ppr(&fs);
-                let fault = fv.select_fault(key,
-                    Fault::eval(format!(
-                        "In applying the function\n{ppr_f},\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
-                    )),
-                );
-                self.raised_here_formatting(&[key, &fv], &fault);
-                fault
-            } else {
-                let fault = Fault::eval(format!(
-                    "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
-                ));
-                self.raised_here_formatting(&[key], &fault);
-                fault
-            }
-        };
-        let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, domain_miss)?;
+        let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, |k| {
+            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)
+        })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
         if let Some(mode) = result_mode {
             self.eval_entry(body, &inner, state, use_cx, mode)
@@ -588,9 +567,7 @@ impl<'p> Machine<'p> {
         };
         let arg = self.function_key(args, env, cx)?;
         let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
-            Fault::eval(format!(
-                "In applying a function, the argument {k} is not in its domain"
-            ))
+            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)
         })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))

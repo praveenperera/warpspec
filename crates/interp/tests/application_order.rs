@@ -2,8 +2,8 @@
 
 use std::fs;
 use warpspec_interp::{
-    AfterAssigned, InitDiagnostic, InitStep, Limits, NextCause, NonBooleanInit, Options,
-    PrintPhase, Report, Stop, Verdict, check,
+    AfterAssigned, InitDiagnostic, InitStep, InitialContext, InvariantErrorAt, Limits, NextCause,
+    NonBooleanInit, Options, PrintPhase, Report, Stop, Verdict, check,
 };
 
 fn run(body: &str, after_assigned: AfterAssigned) -> Report {
@@ -11,6 +11,10 @@ fn run(body: &str, after_assigned: AfterAssigned) -> Report {
 }
 
 fn run_configured(body: &str, after_assigned: AfterAssigned, config: &str) -> Report {
+    try_run(body, after_assigned, config).unwrap()
+}
+
+fn try_run(body: &str, after_assigned: AfterAssigned, config: &str) -> Result<Report, Stop> {
     let dir = std::env::temp_dir().join(format!(
         "warpspec_order_{}_{}",
         std::process::id(),
@@ -22,7 +26,7 @@ fn run_configured(body: &str, after_assigned: AfterAssigned, config: &str) -> Re
     fs::write(
         &spec,
         format!(
-            "---- MODULE Order ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\n{body}\n====\n"
+            "---- MODULE Order ----\nEXTENDS Integers, TLC, Sequences, FiniteSets, Bags\nVARIABLE x\n{body}\n====\n"
         ),
     )
     .unwrap();
@@ -33,7 +37,12 @@ fn run_configured(body: &str, after_assigned: AfterAssigned, config: &str) -> Re
     };
     let result = check(&spec, &cfg, &opts, Limits::default());
     fs::remove_dir_all(dir).unwrap();
-    result.unwrap()
+    result
+}
+
+fn refuses(body: &str, config: &str) {
+    let err = try_run(body, AfterAssigned::Test, config).expect_err(body);
+    assert!(matches!(err, Stop::Unsupported(_)), "{body}: {err:?}");
 }
 
 /// How many prints startup made
@@ -309,29 +318,6 @@ Next == UNCHANGED x",
     ));
 }
 
-fn check_raw(body: &str) -> Result<Report, Stop> {
-    let dir = std::env::temp_dir().join(format!(
-        "warpspec_order_raw_{}_{}",
-        std::process::id(),
-        std::thread::current().name().unwrap()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let spec = dir.join("Order.tla");
-    let cfg = spec.with_extension("cfg");
-    fs::write(
-        &spec,
-        format!(
-            "---- MODULE Order ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\n{body}\n====\n"
-        ),
-    )
-    .unwrap();
-    fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
-    let result = check(&spec, &cfg, &Options::default(), Limits::default());
-    fs::remove_dir_all(dir).unwrap();
-    result
-}
-
 #[test]
 fn stored_unbuilt_functions_refuse_in_actions_instead_of_dropping_forks() {
     for body in [
@@ -346,20 +332,28 @@ Init == x = 0
 Next == F[[a |-> 0]] /\ x' = 0",
         r"Init == TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]) /\ x = 0
 Next == TLCGet(0)[{}] /\ x' = 0",
+        r"G == [s \in 1..2 |-> [t \in SUBSET {1} |-> TRUE \/ TRUE]]
+Init == x = 0
+Next == G[1][{}] /\ x' = x",
+        r"F == [s \in SUBSET {1} |-> TRUE \/ TRUE]
+Init == x = 0 /\ F = F
+Next == F[{}] /\ x' = x",
     ] {
-        let err = check_raw(body).expect_err(body);
-        assert!(matches!(err, Stop::Unsupported(_)), "{body}: {err:?}");
+        refuses(body, "");
     }
 }
 
 #[test]
 fn overlong_tuple_key_on_action_lambda_refuses_instead_of_domain_error() {
-    let err = check_raw(
+    refuses(
         r"Init == x = 0
 Next == [i, j \in {0, 1} |-> x' = i + j][<<0, 1, 2>>]",
-    )
-    .expect_err("over-long tuple key must refuse rather than raise a false domain error");
-    assert!(matches!(err, Stop::Unsupported(_)), "{err:?}");
+        "",
+    );
+    passed(
+        r"Init == x = 1
+Next == [i, j \in {0, 1} |-> x' = i + j][<<0, 1>>]",
+    );
 }
 
 #[test]
@@ -382,4 +376,368 @@ Next == UNCHANGED x"#,
         report.prints.in_phase(PrintPhase::Initial),
         vec![vec!["\"after\""]]
     );
+}
+
+#[test]
+fn module_arguments_can_print_a_nested_union_that_cannot_be_sorted() {
+    for expr in [
+        r"BagCardinality(1 :> ((SUBSET {1}) \cup {TRUE}))",
+        r"Cardinality(<<((SUBSET {1}) \cup {TRUE})>>)",
+    ] {
+        module_error(&format!("Init == x = 1\nNext == x' = {expr}"));
+    }
+}
+
+#[test]
+fn except_preserves_the_unlisted_domain_and_its_repeated_keys() {
+    for (domain, key) in [(r"P \cup P", "{}"), (r"(P \cup P) \X {0}", "<<{},0>>")] {
+        let r = run(
+            &format!(
+                r"P == SUBSET {{1,2}}
+Init == x = {key}
+Next == x' \in DOMAIN [[t \in {domain} |-> 1] EXCEPT ![{key}] = 2]"
+            ),
+            AfterAssigned::Test,
+        );
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (33, 4, 2)
+        );
+    }
+}
+
+#[test]
+fn conversion_refuses_a_domain_with_repeated_or_reordered_keys() {
+    let spec = r"P == SUBSET {1, 2}
+F == [s \in (P \cup P) \ {{1, 2}} |-> 1]
+Init == x = {}
+Next == F = F /\ x' \in DOMAIN";
+    for domain in ["F", "[F EXCEPT ![{}] = 2]"] {
+        refuses(&format!("{spec} {domain}"), "");
+    }
+    // both walks have four keys, but the first violation moves from {3} to {}
+    refuses(
+        r"P == SUBSET {1, 2}
+F == [s \in ({{3}} \cup P) \ {{1, 2}} |-> 1]
+Init == x = {2}
+Next == F = F /\ x' \in DOMAIN F
+Inv == x = {2}",
+        "INVARIANT Inv",
+    );
+}
+
+#[test]
+fn conversion_refuses_an_except_miss_or_bound_error() {
+    refuses(
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 1]
+Init == x = 0
+Next == F = F /\ ([F EXCEPT ![1] = 2] = F) /\ x' = 1",
+        "",
+    );
+    refuses(
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
+Init == x = 0
+Next == F = F /\ [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
+        "",
+    );
+    passed(
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
+Init == x = 0
+Next == [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
+    );
+}
+
+#[test]
+fn conversion_refuses_domain_membership_and_short_keys_before_testing_the_bounds() {
+    refuses(
+        r"CONSTANT m
+P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
+Init == x = 0
+Next == F = F /\ m \notin DOMAIN F /\ x' = x",
+        "CONSTANT m = m",
+    );
+    refuses(
+        r"P == SUBSET {1}
+F == [s \in P \cup P, t \in {0} |-> 0]
+Init == x = 0
+Next == F = F /\ [F EXCEPT ![<<{}>>] = 1] = F /\ x' = x",
+        "",
+    );
+}
+
+#[test]
+fn conversion_allows_whole_function_reuse_but_not_lazy_lookup_or_tuple_conversion() {
+    passed(
+        r"P == SUBSET {1, 2}
+F == [s \in P \cup P |-> 0]
+Init == x = F
+Next == x' = F",
+    );
+    passed(
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
+Init == x = 0
+Next == F = F /\ F = F /\ x' = x",
+    );
+    for step in [r"F[{}] = 0 /\ x' = x", "x' = Len(F)"] {
+        refuses(
+            &format!(
+                r"P == SUBSET {{1}}
+F == [s \in P \cup P |-> 0]
+Init == x = 0
+Next == F = F /\ {step}"
+            ),
+            "",
+        );
+    }
+}
+
+#[test]
+fn a_shared_finite_function_and_its_state_copy_have_the_same_domain() {
+    for target in ["F", "f"] {
+        let r = run(
+            &format!(
+                r"VARIABLE f
+F == [s \in SUBSET {{1, 2}} |-> 0]
+Init == x = {{}} /\ f = F
+Next == x' \in DOMAIN {target} /\ f' = [{target} EXCEPT ![{{}}] = 1]"
+            ),
+            AfterAssigned::Test,
+        );
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (21, 5, 2)
+        );
+    }
+    refuses(
+        r"VARIABLE f
+P == SUBSET {1, 2}
+F == [s \in P \cup P |-> 0]
+Init == x = {} /\ f = F
+Next == x' \in DOMAIN F /\ f' = [F EXCEPT ![{}] = 1]",
+        "",
+    );
+}
+
+#[test]
+fn finite_graphs_support_domain_membership_and_lookup_after_comparison() {
+    for (body, config) in [
+        (
+            r"F == [s \in [{1} -> {0,1}] |-> 0]
+Init == x = 0
+Next == F = F /\ F[<<0>>] = 0 /\ x' = x",
+            "",
+        ),
+        (
+            r"F == [s \in [a : {0,1}] |-> 0]
+Init == x = 0
+Next == F = F /\ F[[a |-> 0]] = 0 /\ x' = x",
+            "",
+        ),
+        (
+            r"CONSTANT m
+F == [s \in SUBSET {1} |-> 0]
+Init == x = 0
+Next == F = F /\ m \notin DOMAIN F /\ x' = x",
+            "CONSTANT m = m",
+        ),
+        (
+            r"Init == x = 0
+Next == x' = x
+Inv == LET F == [s \in SUBSET {0,1,2} |-> Cardinality(s)] IN F = F /\ F[{0}] = 1",
+            "INVARIANT Inv",
+        ),
+    ] {
+        let r = run_configured(body, AfterAssigned::Test, config);
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (2, 1, 1)
+        );
+    }
+}
+
+#[test]
+fn a_constant_function_can_supply_the_same_keys_for_each_vote() {
+    let r = run_configured(
+        r"VARIABLE votes
+Q == {1,2}
+Zero == [q \in SUBSET Q |-> 0]
+Init == x = 0 /\ votes = Zero
+Next == /\ x' = x
+        /\ (UNCHANGED votes \/ \E q \in DOMAIN Zero : votes[q] = 0 /\ votes' = [votes EXCEPT ![q] = 1])
+Inv == \E s \in DOMAIN Zero : TRUE",
+        AfterAssigned::Test,
+        "INVARIANT Inv",
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (49, 16, 5)
+    );
+}
+
+#[test]
+fn a_printed_relation_keeps_its_product_keys() {
+    let r = passed(
+        r"R == [e \in {0,1} \X {0,1} |-> e[1] # e[2]]
+Init == PrintT(R) /\ x = 0
+Next == R = R /\ R[<<0,1>>] = TRUE /\ x' = x",
+    );
+    assert_eq!(
+        r.prints.values(),
+        [vec![
+            "(<<0, 0>> :> FALSE @@ <<0, 1>> :> TRUE @@ <<1, 0>> :> TRUE @@ <<1, 1>> :> FALSE)"
+        ]]
+    );
+}
+
+#[test]
+fn conversion_must_not_choose_how_to_apply_an_overlong_key() {
+    refuses(
+        r"Init == x = 0
+Next == (LET F == [s \in SUBSET {1}, j \in {1} |-> TRUE] IN F = F /\ F[<<{},1,2>>]) /\ x' = x",
+        "",
+    );
+    refuses(
+        r"Init == x = 0
+Next == UNCHANGED x
+Inv == LET F == [s \in SUBSET {1}, j \in {1} |-> 0] IN F = F /\ F[<<{},1,2>>] = 0",
+        "INVARIANT Inv",
+    );
+    for prefix in ["", r"F = F /\"] {
+        refuses(
+            &format!(
+                r"F == [i \in SUBSET {{1}}, j \in {{1}} |-> 0]
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({prefix} F[<<{{}},1,2>>] = 0)"
+            ),
+            "INVARIANT Inv CHECK_DEADLOCK FALSE",
+        );
+    }
+}
+
+#[test]
+fn a_domain_miss_shows_the_function_or_refuses_its_effects() {
+    let r = run(
+        r"Init == x = 0
+Next == x' = [i \in 1..2 |-> i + 10][x + 5]",
+        AfterAssigned::Test,
+    );
+    let Verdict::NextError {
+        cause: NextCause::Eval,
+        message,
+        ..
+    } = r.verdict
+    else {
+        panic!("{:?}", r.verdict);
+    };
+    assert_eq!(
+        message.to_string(),
+        "In applying the function\n<<11, 12>>,\nthe first argument is:\n5\nwhich is not in its domain.\n"
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (1, 1));
+
+    for body in [
+        r#"F == [s \in SUBSET {1} |-> PrintT(<<"b", s>>)]
+Init == x = 0
+Next == F[{2}] /\ x' = x"#,
+        r#"Init == x = 0
+Next == x' = [s \in SUBSET {1} |-> PrintT(<<"b", s>>)][{2}]"#,
+        r#"Init == x = 0
+Next == [s \in SUBSET {1} |-> PrintT(<<"b", s>>)][{2}] /\ x' = x"#,
+    ] {
+        refuses(body, "");
+    }
+}
+
+#[test]
+fn an_unlisted_lambda_rejects_a_key_outside_its_bound() {
+    let r = run(
+        r"Init == x = 0
+Next == x' = [i \in SUBSET {1} |-> 0][{2}]",
+        AfterAssigned::Test,
+    );
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::NextError {
+                cause: NextCause::Eval,
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.generated, r.stats.distinct), (1, 1));
+    assert_eq!(r.trace.unwrap().json["trace"][0]["vars"]["x"], 0);
+}
+
+#[test]
+fn a_model_key_rejected_only_by_the_unlisted_bound_refuses() {
+    let config = "INVARIANT Inv CHECK_DEADLOCK FALSE CONSTANT m = m";
+    let spec = |prefix: &str, key: &str| {
+        format!(
+            r"CONSTANT m
+P == SUBSET {{1}}
+F == [i \in P \cup P |-> 0]
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == x = 0 \/ ({prefix} [F EXCEPT ![{key}] = 1][{{}}] = 0)"
+        )
+    };
+    for prefix in ["", r"F = F /\"] {
+        refuses(&spec(prefix, "m"), config);
+    }
+    refuses(&spec(r"F = F /\", "{2}"), config);
+    let r = run_configured(&spec("", "{2}"), AfterAssigned::Test, config);
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (2, 2, 2)
+    );
+}
+
+#[test]
+fn projection_through_a_call_and_record_update_forces_only_the_selected_key() {
+    for key in [0, 1] {
+        let r = run_configured(
+            &format!(
+                r"Init == x = 1
+Next == UNCHANGED x
+Pass(a) == a
+Wrap(a) == LET r == [keep |-> a, n |-> 0] IN [r EXCEPT !.n = @ + 1].keep
+Inv == Wrap(Pass([i \in 0..1 |-> x \div (1 - i)]))[{key}] = x"
+            ),
+            AfterAssigned::Test,
+            "INVARIANT Inv",
+        );
+        if key == 0 {
+            assert_eq!(r.verdict, Verdict::Passed);
+            assert_eq!((r.stats.generated, r.stats.distinct), (2, 1));
+        } else {
+            assert!(
+                matches!(
+                    r.verdict,
+                    Verdict::InvariantError {
+                        at: InvariantErrorAt::Initial(_),
+                        ..
+                    }
+                ),
+                "{:?}",
+                r.verdict
+            );
+            assert_eq!((r.stats.generated, r.stats.distinct), (1, 1));
+            assert!(
+                matches!(r.init_diagnostic, Some(InitDiagnostic::Evaluation {context, ..}) if *context == InitialContext::Predicate)
+            );
+        }
+    }
 }
