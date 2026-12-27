@@ -206,6 +206,36 @@ impl SecondPass {
         Ok(())
     }
 
+    /// Places `fault`, which the first pass met, where a pass that skips its state met an error
+    /// on a later one, which may be another. An error of unknown source is raised there too, as
+    /// `--dfid` stops its second pass at any error
+    fn place_later(&mut self, m: &Machine<'_>, first: &CheckError) -> R<()> {
+        self.unknown_source = false;
+        let fault = match &self.stop {
+            None => return Ok(()),
+            Some(
+                Pass2::InitError(message, _)
+                | Pass2::InvError { message, .. }
+                | Pass2::InitPropError { message, .. },
+            ) => message,
+            Some(Pass2::Unprintable(_) | Pass2::AtomError { .. }) => {
+                return Err(Fault::unsupported(
+                    "an initial state under --dfid that TLC fails to print on its second pass",
+                ));
+            }
+        };
+        // `DFIDModelChecker` catches a `FingerprintException` as any other error
+        let stack = match m.diagnostic_at(fault).stack {
+            DiagnosticStack::Fingerprint { frames, .. } => DiagnosticStack::Nested(frames),
+            stack @ (DiagnosticStack::Nested(_) | DiagnosticStack::State { .. }) => stack,
+        };
+        self.placed.get_or_insert(EvaluationDiagnostic {
+            fault: first.clone(),
+            stack,
+        });
+        Ok(())
+    }
+
     /// TLC goes past an error of unknown source, counting every initial state after it, only
     /// when the pass built the value it applied to, so its totals are known only where Init
     /// gives no state after it
@@ -266,21 +296,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         level: &mut BudgetedVec<u32>,
     ) -> R<(Verdict, Option<Trace>)> {
         let batch = self.deepens();
-        if batch
-            && matches!(
-                cause,
-                InitReplay::Check {
-                    site: InitialSite::Invariant(_) | InitialSite::Property(_),
-                    stored: true,
-                    ..
-                }
-            )
-        {
-            return Err(Fault::unsupported(
-                "evaluating an initial invariant or property failed on a kept state under --dfid, \
-                 where TLC's second pass skips already-seen initial states and exits 0",
-            ));
-        }
         let prior_level = level.len() as u64;
         let m = self.m;
         let mut pass = SecondPass::new(batch, m.output.prints.len());
@@ -297,6 +312,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         };
         pass.settle_unknown_source(res.is_err())?;
         let live = match cause {
+            InitReplay::Check {
+                site,
+                stored: true,
+                fault,
+                context,
+            } if batch => {
+                if let Err(f) = res {
+                    return Err(f.fault);
+                }
+                return self.settle_skipped(&mut pass, site, fault, context);
+            }
             InitReplay::Check { context, .. } => {
                 if let Err(f) = res {
                     return Err(f.fault);
@@ -405,8 +431,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         let going_on = self.recheck_initial(pass, &t, level);
         // a callback stops enumeration with Ok(false), while Init's frames are still active
-        if let InitReplay::Check { site, fault, .. } = cause {
-            pass.place(self.m, *site, fault)?;
+        if let InitReplay::Check {
+            site,
+            stored,
+            fault,
+            ..
+        } = cause
+        {
+            if pass.batch && *stored {
+                pass.place_later(self.m, fault)?;
+            } else {
+                pass.place(self.m, *site, fault)?;
+            }
         }
         if self.prog.uses_trace {
             *self.m.search.trace_prefix.borrow_mut() = None;
@@ -442,10 +478,26 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Err(f) if Raised::of(&f).is_some() && t.iter().any(value::holds_unlisted_union) => {
                     return Ok(pass.stop_at(Pass2::Unprintable(f.to_string())));
                 }
-                Err(f) => return pass.init_error(self.m, f),
+                Err(f) => {
+                    // `CallStackTool` handles neither exception this can be, so the pass goes on
+                    if self.prog.plan.view.is_none()
+                        && self.prog.plan.symmetry.is_none()
+                        && self.m.unlisted_variable(t, &f)
+                    {
+                        let raised = Raised::Sourced;
+                        let stop = Pass2::InitError(CheckError::raised(f)?, raised);
+                        return Ok(pass.raise(raised, stop));
+                    }
+                    return pass.init_error(self.m, f);
+                }
             };
             self.room(Some(level))?;
             let admitted = self.admit(State::Built(t), derived, None, || None, 1)?;
+            // `DFIDModelChecker.doInit` checks a kept state only where its fingerprint is new,
+            // on its second pass too
+            if pass.batch && !matches!(admitted, Admitted::New(_)) {
+                return Ok(true);
+            }
             if let Admitted::New(id) = admitted {
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
@@ -470,8 +522,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
             }
         }
-        // the second pass runs with `forceChecks = true`, checking invariants and impliedInits
-        // on every state (seen or new, kept or pruned)
+        // the breadth-first second pass runs with `forceChecks = true`, checking invariants and
+        // impliedInits on every state (seen or new, kept or pruned)
         if self.checks != Checks::Temporal {
             if let Some((k, breach)) = self.replay_initial_invariants(t, !kept)? {
                 return Ok(match breach {
@@ -507,6 +559,53 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         self.within_limits()?;
         Ok(true)
+    }
+
+    /// The verdict of a check that failed on a kept initial state under `--dfid`, whose second
+    /// pass skips every state the first one kept. TLC exits as for an error only where a later
+    /// initial state raises one on that pass, and with 0 otherwise
+    fn settle_skipped(
+        &mut self,
+        pass: &mut SecondPass,
+        site: InitialSite,
+        fault: CheckError,
+        context: Box<InitialContext>,
+    ) -> R<(Verdict, Option<Trace>)> {
+        let Some(diagnostic) = pass.placed.take() else {
+            return Err(Fault::unsupported(
+                "evaluating an initial check failed on a kept state under --dfid, where TLC's \
+                 second pass skips the initial states already seen, meets no other error, and \
+                 exits 0",
+            ));
+        };
+        self.m
+            .output
+            .init_diagnostic
+            .replace(Some(InitDiagnostic::Evaluation {
+                context,
+                diagnostic,
+                prints: self.m.output.prints.split_off(pass.prints_before),
+            }));
+        self.stats.generated = pass.generated;
+        self.stats.queue = 0;
+        let totals = InitTotals::SoFar;
+        let verdict = match site {
+            InitialSite::Admission => Verdict::InitError {
+                message: fault,
+                at: InitStep::State(totals),
+            },
+            InitialSite::Invariant(k) => Verdict::InvariantError {
+                invariant: self.props.invariants[k].name.clone(),
+                message: fault,
+                at: InvariantErrorAt::Initial(totals),
+            },
+            InitialSite::Property(k) => Verdict::InitPropertyError {
+                atom: self.props.init_props[k].atom(),
+                message: fault,
+                totals,
+            },
+        };
+        Ok((verdict, None))
     }
 
     /// Records how the second pass placed a failed initial check, whose counts it repeats
@@ -573,7 +672,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         prints: Vec::new(),
                     })
                 }
-                _ => {}
+                Some(InitDiagnostic::Evaluation { .. }) => {}
             }
         }
         match diagnostic.as_mut() {
@@ -581,9 +680,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 InitDiagnostic::Predicate { prints: lines, .. }
                 | InitDiagnostic::Evaluation { prints: lines, .. },
             ) => *lines = prints,
-            None | Some(InitDiagnostic::Fingerprint { .. }) => {
+            None => {
                 return Err(Fault::unsupported(
-                    "a fingerprint error while replaying Init",
+                    "an error evaluating Init that its replay did not place",
                 ));
             }
         }

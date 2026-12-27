@@ -7,6 +7,7 @@ use warpspec_sema::hir::VarId;
 use crate::eval::context::Ctx;
 use crate::eval::memo::Kept;
 use crate::eval::state_memo::{MemoShape, StateMemo};
+use crate::tlc_eval::ContextUse;
 use crate::value::{self, Value};
 
 /// Which values a machine keeps of one global operator between evaluations, as the load
@@ -17,6 +18,8 @@ pub(crate) struct CachePlan {
     pub(crate) subst: bool,
     /// The state variables a state-level definition's kept value is keyed by ([`StateMemo`])
     pub(crate) state_memo: Option<(Vec<VarId>, MemoShape)>,
+    /// What the definition's body needs to know of TLC's `Context` where it is used
+    pub(crate) context: ContextUse,
 }
 
 /// What TLC's `SpecProcessor` holds of a definition it computes at startup. TLC computes each
@@ -79,6 +82,15 @@ pub(crate) struct OpCache {
     pub(crate) state_memo: Option<StateMemo>,
     /// The domain sets of a recursive function definition TLC computes at startup
     pub(crate) rec_dom: RefCell<Fold<Vec<Value>>>,
+}
+
+impl OpCache {
+    /// Whether every use reads a value startup computed whole, so none evaluates any part of
+    /// the definition again
+    pub(crate) fn holds_value(&self) -> bool {
+        (self.memo.borrow().value())
+            .is_some_and(|v| !warpspec_tlc_value::order::stamp(v).holds_lazy())
+    }
 }
 
 /// A definition's entry in TLC's root table (`defns`), which the cfg's fields read by name. The

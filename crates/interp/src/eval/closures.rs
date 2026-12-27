@@ -5,6 +5,7 @@ use crate::eval::Machine;
 use crate::eval::context::{SnapCtx, SnapSt};
 use crate::eval::env::{Binding, Closure, Env};
 use crate::eval::memo::{Cached, CachedEnv, Memo};
+use crate::eval::registers::CacheKey;
 use crate::eval::state_memo::StateResult;
 use crate::live::ResolvedProps;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
@@ -340,8 +341,11 @@ impl<'p> Machine<'p> {
         if let Some(regs) = self.registers.after_init.borrow().as_ref() {
             live.values(regs.values())?;
         }
-        for ((_, key), v) in self.tlc_cache.values.borrow().iter() {
-            live.values([key, v])?;
+        for (key, v) in self.tlc_cache.values.borrow().iter() {
+            match key {
+                CacheKey::Closure(_, closure) => live.values([closure, v])?,
+                CacheKey::Eval(_) => live.value(v)?,
+            }
         }
         live.values(self.seen_states.borrow().iter().flatten())?;
         live.values(self.search.trace_prefix.borrow().iter().flatten())?;

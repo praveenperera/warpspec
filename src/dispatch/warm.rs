@@ -183,6 +183,7 @@ pub(super) fn try_run(
                 depth: totals.diameter,
                 queue: totals.queue,
                 widest_level: 0,
+                workers: None,
                 seconds: elapsed,
             };
             build_report(&warm, stats, None)

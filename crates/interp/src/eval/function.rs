@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, PathEl};
+use warpspec_sema::hir::{Bind, Expr, PathEl};
 use warpspec_tlc_value::FcnKind;
 
 use crate::error::{Fault, R, TlcError};
@@ -153,14 +153,9 @@ impl<'p> Machine<'p> {
                     if recursive || self.lazy.keep.get() {
                         return Ok(false);
                     }
-                    // an indirect domain can have lost its lazy form during materialization
-                    if !binds.iter().all(|b| {
-                        matches!(
-                            b.set.kind,
-                            ExprKind::SetEnum(_)
-                                | ExprKind::Builtin(BuiltinId::Boolean | BuiltinId::Range, _)
-                        )
-                    }) {
+                    // the interpreter may have listed a domain TLC holds unlisted, on which it
+                    // builds no entry yet
+                    if !binds.iter().all(|b| self.lists_members(&b.set, env, cx)) {
                         return self.lazily(Err(f), "a function over an indirect domain");
                     }
                     // a function built outside the call-stack tool has no source to wrap with
@@ -227,6 +222,14 @@ impl<'p> Machine<'p> {
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
+        // TLC holds a recursive function unbuilt under every control
+        if matches!(build, FunctionBuild::Construct(_))
+            && self
+                .function_helper(body, env, binds.len())
+                .is_some_and(|helper| helper.recursive)
+        {
+            self.lazy.built_early.set(true);
+        }
         if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
             Value::on_normalized_domain(kv, dom, self.budget())
         } else {
@@ -261,9 +264,13 @@ impl<'p> Machine<'p> {
                 })
                 .collect::<R<Vec<_>>>()?;
             // TLC applies the update through the function it changes, `takeExcept`
-            v = self
-                .except(&v, &keys, x, env, cx)
-                .inspect_err(|f| self.raised_on(self.source_of(&v), &[], f))?;
+            v = self.except(&v, &keys, x, env, cx).inspect_err(|fault| {
+                let source = match &keys[..] {
+                    [k] => self.update_source((f, &v), k, env, cx),
+                    _ => self.source_of(&v),
+                };
+                self.raised_on(source, &[], fault)
+            })?;
         }
         Ok(v)
     }
@@ -291,47 +298,11 @@ impl<'p> Machine<'p> {
         let Some(old) = found? else {
             return match (v, k) {
                 (v, k) if v.unbuilt() => Err(v.select_fault(k, Fault::eval(""))),
-                // the lookup compared every listed key and none matched, whatever the key's
-                // kind; only a tuple, a record or an interval tests the kind itself
-                (v, _) if keys_listed(v) => Ok(v.clone()),
-                (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
-                    format!("EXCEPT at the key {k}, which is not an integer, of {v}"),
-                )),
-                (Value::Rec(..), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(
-                    format!("EXCEPT at the key {k}, which is not a string, of {v}"),
-                )),
-                // TLC fails a function it holds on an interval at a key that is no integer,
-                // but keeps one it applies lazily, which only tests the key against the
-                // interval; the interpreter does not tell the two apart
-                (Value::Fun(_, Dom::Interval), k) if !matches!(k, Value::Int(_)) => {
-                    Err(Fault::unsupported(format!(
-                        "EXCEPT at the key {k}, which is not an integer, of the function on an interval {v}"
-                    )))
-                }
-                _ if !v.is_fcn() => Err(Fault::eval(format!(
+                (v, k) if v.is_fcn() => self.outside_domain(v, k).map(|()| v.clone()),
+                _ => Err(Fault::eval(format!(
                     "Attempted to apply EXCEPT to {} {v}, which is not a function",
                     v.describe()
                 ))),
-                // TLC holds a function of several bounds unbuilt where it applies it
-                // (`[F EXCEPT ![k] = e][a]`), and its select fails a key that is no tuple
-                // as long as the bounds where the built one compares it as any other key; the
-                // interpreter does not tell the two apart
-                (Value::Fun(kv, _), k)
-                    if kv.first().is_some_and(|(first, _)| {
-                        let Value::Seq(names, _) = first else {
-                            return false;
-                        };
-                        kv.iter().all(
-                            |(key, _)| matches!(key, Value::Seq(xs, _) if xs.len() == names.len()),
-                        ) && !matches!(k, Value::Seq(xs, _) if xs.len() >= names.len())
-                    }) =>
-                {
-                    Err(Fault::unsupported(format!(
-                        "EXCEPT at the key {k}, no tuple as long as its keys, of the function on tuples {v}"
-                    )))
-                }
-                // TLC leaves a function unchanged at a key outside its domain
-                _ => Ok(v.clone()),
             };
         };
         let new = if rest.is_empty() {
@@ -357,24 +328,67 @@ impl<'p> Machine<'p> {
         }
         match (v, k) {
             (v, k) if v.unbuilt() => Err(v.select_fault(k, Fault::eval(""))),
-            (v, _) if keys_listed(v) => Ok(None),
-            (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(format!(
-                "EXCEPT at the key {k}, which is not an integer, of {v}"
-            ))),
-            (Value::Rec(..), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(format!(
-                "EXCEPT at the key {k}, which is not a string, of {v}"
-            ))),
-            (Value::Fun(_, Dom::Interval), k) if !matches!(k, Value::Int(_)) => {
-                Err(Fault::unsupported(format!(
-                    "EXCEPT at the key {k}, which is not an integer, of the function on an interval {v}"
-                )))
-            }
-            _ if !v.is_fcn() => Err(Fault::eval(format!(
+            (v, k) if v.is_fcn() => self.outside_domain(v, k).map(|()| None),
+            _ => Err(Fault::eval(format!(
                 "Attempted to apply EXCEPT to {} {v}, which is not a function",
                 v.describe()
             ))),
-            _ => Ok(None),
         }
+    }
+
+    /// What TLC's `EXCEPT` makes of the key `k`, which `v`, a function the interpreter holds
+    /// built, does not have: nothing for a key of the kind `v`'s domain compares, which leaves
+    /// `v` unchanged, and an error for any other.
+    ///
+    /// TLC tests the kind only in a function it built (`FcnRcdValue.select`). One it still
+    /// holds unbuilt (`FcnLambdaValue.select`) tests the key against its bounds, so where this
+    /// machine built such a function early the answer is not known
+    fn outside_domain(&self, v: &Value, k: &Value) -> R<()> {
+        // the lookup compared every listed key and none matched, whatever the key's kind
+        if keys_listed(v) {
+            return Ok(());
+        }
+        let wrong_kind = match v {
+            Value::Fun(_, Dom::Interval) | Value::Seq(..) => !matches!(k, Value::Int(_)),
+            Value::Rec(..) => !matches!(k, Value::Str(_)),
+            // an unbuilt function of several bounds fails a key that is no tuple of as many
+            Value::Fun(kv, _) => {
+                let arity = |key: &Value| match key {
+                    Value::Seq(xs, _) => Some(xs.len()),
+                    _ => None,
+                };
+                let bounds = kv.first().and_then(|(first, _)| arity(first));
+                if self.lazy.built_early.get()
+                    && bounds.is_some()
+                    && kv.iter().all(|(key, _)| arity(key) == bounds)
+                    && arity(k) < bounds
+                {
+                    return Err(Fault::unsupported(format!(
+                        "EXCEPT at the key {k}, no tuple as long as its keys, of {v}, which TLC \
+                         may hold unbuilt"
+                    )));
+                }
+                false
+            }
+            _ => false,
+        };
+        if !wrong_kind {
+            return Ok(());
+        }
+        if self.lazy.built_early.get() {
+            return Err(Fault::unsupported(format!(
+                "EXCEPT at the key {k}, of another kind than the keys of {v}, which TLC may hold \
+                 unbuilt"
+            )));
+        }
+        let kind = match v {
+            Value::Rec(..) => "access record by a non-string argument:",
+            _ => "apply function with integer domain to the non-integer argument",
+        };
+        Err(Fault::eval(format!(
+            "Attempted to {kind} {}",
+            crate::formats::ppr(&k.to_tla_string(self.budget())?)
+        )))
     }
 
     /// Applies an already-evaluated `EXCEPT` update `(keys, new)` to `v` (TLC's `Value.takeExcept`)
@@ -735,6 +749,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::{LoadMode, Options, load};
 
     #[test]
     fn except_preserves_insertion_order_without_sharing_normalization() {
@@ -778,5 +793,46 @@ mod tests {
         .unwrap();
         let updated = replace_at(&f, &key, Value::Int(1), budget).unwrap();
         assert_eq!(updated.to_string(), r#"("" :> 1 @@ "$x" :> 0)"#);
+    }
+
+    /// A function the interpreter built early may still be unbuilt in TLC, which tests an
+    /// `EXCEPT` key against its bounds rather than its kind, so only a key of the kind has a
+    /// known answer
+    #[test]
+    fn a_function_built_early_refuses_an_except_key_of_another_kind() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SimClosures");
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &Options::default(),
+            LoadMode::Bfs,
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            crate::eval::stack_for(None),
+        );
+        let on_interval = Value::fun(
+            vec![
+                (Value::Int(0), Value::Int(5)),
+                (Value::Int(1), Value::Int(6)),
+            ],
+            Dom::Interval,
+            m.budget(),
+        )
+        .unwrap();
+        let name = Value::Str(m.prog.interner.atom("a"));
+        let refused = |f: &R<()>| matches!(f, Err(Fault::Unsupported(_)));
+        assert!(
+            matches!(m.outside_domain(&on_interval, &name), Err(Fault::Eval(why)) if why
+                == "Attempted to apply function with integer domain to the non-integer argument \"a\"")
+        );
+
+        m.lazy.built_early.set(true);
+        assert!(refused(&m.outside_domain(&on_interval, &name)));
+        assert!(m.outside_domain(&on_interval, &Value::Int(7)).is_ok());
     }
 }

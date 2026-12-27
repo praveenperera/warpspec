@@ -54,6 +54,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use warpspec_abi::effect_gate::EffectCount;
+use warpspec_sema::hir::OpId;
 use warpspec_sema::jvm::EnumerableRandom;
 pub use warpspec_sema::startup::{
     CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
@@ -68,9 +69,10 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
 use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
-use crate::load::FrozenProgram;
+use crate::load::{FrozenProgram, PropPart};
 use crate::par::{decode_value, encode_value, value_holds_opaque};
 use crate::startup::{FrozenChecks, Started, program_nodes};
+use crate::tlc_eval::{ContextUse, Detached};
 use crate::value::{self, Budget, Value, visit_lazy_values};
 
 /// Why startup's state cannot leave the machine that computed it, so nothing but that machine
@@ -85,9 +87,12 @@ pub enum CompileDecline {
     /// A register holds an unbuilt union a constant definition shares, whose sharing a copy
     /// would lose
     SharedUnionInRegister,
-    /// Startup filled `TLCExt!TLCCache`, whose entries are keyed by one loaded program's
-    /// expressions
+    /// Startup kept a value of `TLCExt!TLCCache` or `TLCEval` for the run, whose entries are
+    /// keyed by one loaded program's expressions
     CacheFilled,
+    /// The check may reach a `TLCEval` that TLC computes once and without a state although its
+    /// argument reads one or the run, which a compiled runner computes in each state
+    DetachedEval,
     /// An ASSUME stopped the queue before the first dequeue
     QueueStopped,
     /// A compiled continuation requested effects the original machine cannot perform
@@ -115,7 +120,11 @@ impl std::fmt::Display for CompileDecline {
                  machine"
             }
             Self::CacheFilled => {
-                "startup filled TLCExt!TLCCache, whose entries live in one machine"
+                "startup kept a value of TLCExt!TLCCache or TLCEval, which lives in one machine"
+            }
+            Self::DetachedEval => {
+                "TLC computes a TLCEval of the check once and without a state, as SANY takes its \
+                 argument for a constant although it reads the state or the run"
             }
             Self::QueueStopped => "startup stopped the search queue before the first dequeue",
             Self::RuntimeEffectsDenied => "an effect-free startup cannot grant runtime effects",
@@ -176,6 +185,8 @@ pub(crate) struct FrozenSemanticStore {
     rng: u64,
     enumerable: EnumerableRandom,
     environment_loaded: bool,
+    /// Whether startup built a function TLC still holds unbuilt
+    built_early: bool,
     /// Whether startup printed, held a write, left a register set, changed the world, loaded
     /// IOUtils' environment or drew a random value, which a fresh evaluator cannot repeat
     /// silently
@@ -316,6 +327,7 @@ impl FrozenSemanticStore {
             rng: m.rng_state(),
             enumerable: m.random.enumerable.get(),
             environment_loaded: m.io_utils_initialized(),
+            built_early: m.lazy.built_early.get(),
             had_effects,
         })
     }
@@ -435,6 +447,7 @@ impl FrozenSemanticStore {
         m.set_rng_state(self.rng);
         m.random.enumerable.set(self.enumerable);
         m.thaw_io_utils(self.environment_loaded);
+        m.lazy.built_early.set(self.built_early);
         Ok(())
     }
 
@@ -548,6 +561,17 @@ const _: () = {
     shared_across_threads::<StartupSnapshot>();
 };
 
+/// Whether what the check evaluates may reach a `TLCEval` TLC computes apart from the state
+/// it is written for ([`crate::tlc_eval`])
+fn reaches_detached_eval(m: &Machine<'_>) -> bool {
+    let prog = m.prog;
+    let parts = prog.prop_parts.iter().map(PropPart::expr);
+    let roots: Vec<_> = m.checked_exprs().chain(parts).collect();
+    let substituted = |id: OpId| prog.cache_plan[id.index()].context == ContextUse::Substituted;
+    Detached::new(prog.hir.ops.defs(), &roots, substituted)
+        .is_some_and(|detached| roots.iter().any(|e| detached.expr(e)))
+}
+
 impl StartupSnapshot {
     /// The snapshot of `m` once startup ended, borrowing only the completed decisions
     pub(crate) fn freeze(
@@ -562,6 +586,9 @@ impl StartupSnapshot {
             return Err(CompileDecline::QueueStopped);
         }
         let prog = m.prog;
+        if reaches_detached_eval(m) {
+            return Err(CompileDecline::DetachedEval);
+        }
         let store = FrozenSemanticStore::freeze(m)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
         let permutations = started

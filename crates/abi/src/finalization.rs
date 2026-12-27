@@ -272,7 +272,9 @@ impl Totals {
             StopCounts::NotCounted => return Totals::Unavailable(TotalsUnavailable::NotCounted),
         };
         let determinate = match executor {
-            Executor::Main(MainEnd::Finished | MainEnd::InitialFailure) => true,
+            Executor::Main(MainEnd::Finished | MainEnd::InitialFailure | MainEnd::Simulated) => {
+                true
+            }
             Executor::Worker | Executor::Liveness => tlc_workers.get() == 1,
         };
         match determinate {
@@ -351,10 +353,11 @@ impl CheckEnd {
     /// Whether the worker whose finalizers run on this end is the one that reported the
     /// failure, which TLC's `CounterExample` records as no `console` field: a worker whose
     /// expansion raised runs them from its deadlock check, after the error stopped the
-    /// search (`ModelChecker.done`), so its counterexample has `console |-> FALSE`
-    pub const fn counterexample_on_console(self) -> bool {
+    /// search (`ModelChecker.done`), so its counterexample has `console |-> FALSE`. The
+    /// simulator runs them itself, once its workers have stopped, and never records the field
+    pub const fn counterexample_on_console(self, mode: CheckMode) -> bool {
         match self {
-            CheckEnd::Raised { .. } => false,
+            CheckEnd::Raised { .. } => mode.simulates(),
             CheckEnd::Answered
             | CheckEnd::InitIncomplete
             | CheckEnd::LivenessViolated
@@ -364,7 +367,12 @@ impl CheckEnd {
 }
 
 /// Whether TLC runs its post-search finalizers once a check in `mode` ends with `end`.
-/// `-continue` reads this for the failure it stops at, as it would without `-continue`
+/// `-continue` reads this for the failure it stops at, as it would without `-continue`.
+///
+/// The simulator (`Simulator.simulate`) runs them after its first behavior starts however the
+/// behaviors end, a raised error included, with that error's trace as the counterexample.
+/// An error on an initial state returns before any behavior starts, so a caller asks only of a
+/// simulation that got past them
 pub fn finalizers_follow(mode: CheckMode, end: CheckEnd) -> bool {
     let exhaustive = match mode {
         CheckMode::Bfs | CheckMode::Continue => true,
@@ -382,12 +390,10 @@ pub fn finalizers_follow(mode: CheckMode, end: CheckEnd) -> bool {
         CheckEnd::Raised {
             before_deadlock,
             then_deadlocked,
-        } => exhaustive && before_deadlock && then_deadlocked,
+        } => mode.simulates() || exhaustive && before_deadlock && then_deadlocked,
         // the simulator checks them after each behavior's liveness, and the breadth-first
         // search once its liveness check fails; TLC's depth-first one is not known to
-        CheckEnd::LivenessViolated => {
-            exhaustive || matches!(mode, CheckMode::Simulate | CheckMode::Generate)
-        }
+        CheckEnd::LivenessViolated => exhaustive || mode.simulates(),
         CheckEnd::Unanswered => false,
     }
 }
@@ -1629,6 +1635,8 @@ pub enum MainEnd {
     Finished,
     /// An initial state failed (`ModelChecker.doInit`)
     InitialFailure,
+    /// The behaviors of a simulation ended, with a failure or without (`Simulator.simulate`)
+    Simulated,
 }
 
 /// Which workers' slots a named register write in a finalizer lands in, which only the
@@ -1725,7 +1733,8 @@ pub enum Disposition {
     /// The worker's handler catches it and reports nothing: the check keeps its verdict and
     /// no POSTCONDITION is evaluated
     Swallow,
-    /// `ModelChecker.doInit` reports it while working on the initial state, and TLC exits 151
+    /// `ModelChecker.doInit` reports it while working on the initial state, or it leaves
+    /// `Simulator.simulate`, and TLC exits 151
     Exit151,
     /// The liveness checker reports it as an unexpected exception, and TLC exits 1 with no
     /// totals
@@ -1739,7 +1748,7 @@ impl Executor {
     pub const fn on_resolution_failure(self) -> Disposition {
         match self {
             Executor::Main(MainEnd::Finished) => Disposition::Exit255,
-            Executor::Main(MainEnd::InitialFailure) => Disposition::Exit151,
+            Executor::Main(MainEnd::InitialFailure | MainEnd::Simulated) => Disposition::Exit151,
             Executor::Worker => Disposition::Swallow,
             Executor::Liveness => Disposition::Exit1,
         }
@@ -1748,9 +1757,7 @@ impl Executor {
     /// Which workers' slots a named register write in a finalizer lands in
     pub const fn register_slots(self) -> Slots {
         match self {
-            Executor::Main(MainEnd::Finished | MainEnd::InitialFailure) | Executor::Liveness => {
-                Slots(SlotWriter::All)
-            }
+            Executor::Main(_) | Executor::Liveness => Slots(SlotWriter::All),
             Executor::Worker => Slots(SlotWriter::CallerOnly),
         }
     }
@@ -1809,7 +1816,17 @@ impl<'r> Postconditions<'r, NoValues> {
     /// The POSTCONDITIONs after a search that found no failure, which read an empty
     /// counterexample and its `counts`, on the main thread
     pub fn after_success(tlc_workers: NonZeroU32, counts: StopCounts) -> Self {
-        let executor = Executor::Main(MainEnd::Finished);
+        Self::on_main(MainEnd::Finished, tlc_workers, counts)
+    }
+
+    /// The POSTCONDITIONs after a simulation whose behaviors ended with `counts`, on the main
+    /// thread whatever ended them
+    pub fn after_simulation(tlc_workers: NonZeroU32, counts: StopCounts) -> Self {
+        Self::on_main(MainEnd::Simulated, tlc_workers, counts)
+    }
+
+    fn on_main(end: MainEnd, tlc_workers: NonZeroU32, counts: StopCounts) -> Self {
+        let executor = Executor::Main(end);
         let totals = Totals::of_stop(tlc_workers, executor, counts);
         Postconditions {
             counterexample: Counterexample {
@@ -2002,6 +2019,49 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+
+    #[test]
+    fn a_raised_error_finalizes_a_simulation_and_not_a_search() {
+        let raised = |before_deadlock, then_deadlocked| CheckEnd::Raised {
+            before_deadlock,
+            then_deadlocked,
+        };
+        let follows = |end| {
+            [
+                CheckMode::Bfs,
+                CheckMode::Continue,
+                CheckMode::Dfid,
+                CheckMode::Simulate,
+                CheckMode::Generate,
+                CheckMode::Conform,
+            ]
+            .map(|mode| {
+                (
+                    finalizers_follow(mode, end),
+                    end.counterexample_on_console(mode),
+                )
+            })
+        };
+        let (runs, skips) = ((true, true), (false, true));
+        // the search records `console |-> FALSE` for the worker that raised
+        let (apart, never) = ((true, false), (false, false));
+        assert_eq!(
+            follows(raised(false, false)),
+            [never, never, never, runs, runs, never]
+        );
+        assert_eq!(
+            follows(raised(true, true)),
+            [apart, apart, never, runs, runs, never]
+        );
+        assert_eq!(
+            follows(CheckEnd::InitIncomplete),
+            [runs, runs, skips, skips, skips, skips]
+        );
+        assert_eq!(
+            follows(CheckEnd::LivenessViolated),
+            [runs, runs, skips, runs, runs, skips]
+        );
+    }
 
     #[derive(Default)]
     struct Rows(Vec<(usize, usize, Option<usize>)>);
@@ -2306,6 +2366,13 @@ mod tests {
             )),
             Some((1, ResolutionFailure::Constant, Disposition::Exit255))
         );
+        assert_eq!(
+            disposition(Postconditions::after_simulation(
+                one,
+                StopCounts::AtStop(counts)
+            )),
+            Some((1, ResolutionFailure::Constant, Disposition::Exit151))
+        );
         // an initial state's failure, on the main thread
         let (_, end) = InitialFailure::new(false, true).show().shown(());
         let WitnessEnd::Ready(cx) = end else {
@@ -2433,7 +2500,11 @@ mod tests {
                 Some(TotalsUnavailable::ParallelStop)
             );
         }
-        for end in [MainEnd::Finished, MainEnd::InitialFailure] {
+        for end in [
+            MainEnd::Finished,
+            MainEnd::InitialFailure,
+            MainEnd::Simulated,
+        ] {
             assert!(
                 Totals::of_stop(four, Executor::Main(end), StopCounts::AtStop(counts))
                     .exact()
@@ -2460,6 +2531,7 @@ mod tests {
             Executor::Liveness,
             Executor::Main(MainEnd::Finished),
             Executor::Main(MainEnd::InitialFailure),
+            Executor::Main(MainEnd::Simulated),
         ];
         for workers in [one, four] {
             for executor in executors {

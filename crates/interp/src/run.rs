@@ -1374,10 +1374,10 @@ mod tests {
         assert!(snap.compiler_input(request).is_ok());
         assert_eq!(position(), before);
 
-        m.tlc_cache
-            .values
-            .borrow_mut()
-            .insert((started.init.id(), Value::Int(1)), Value::Int(2));
+        m.tlc_cache.values.borrow_mut().insert(
+            crate::eval::CacheKey::Closure(started.init.id(), Value::Int(1)),
+            Value::Int(2),
+        );
         assert_eq!(
             StartupSnapshot::freeze(&m, &started, output).err(),
             Some(CompileDecline::CacheFilled)

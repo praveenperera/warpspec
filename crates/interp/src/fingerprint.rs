@@ -20,6 +20,7 @@ use crate::error::R;
 use crate::eval::{Ctx, Machine, St};
 use crate::list::List;
 use crate::load::Program;
+use crate::uses::{Analysis, Uses};
 use crate::value::{self, Budget, Items, Value};
 
 /// A state the search checks: one it built, or a successor where the enumeration holds it,
@@ -229,6 +230,12 @@ pub(crate) fn kept_tuple(state: &List<Value>, budget: Budget<'_>) -> R<Value> {
 /// aliased records
 pub(crate) fn settle_counterexample(rec: Value, budget: Budget<'_>) -> R<Value> {
     order::settle(rec, budget).map(Settled::into_value)
+}
+
+/// What evaluating the cfg's VIEW may read or do once startup has run, or `None` without one
+pub(crate) fn view_uses(prog: &Program) -> Option<Uses> {
+    let view = prog.plan.view.as_ref();
+    view.map(|e| Analysis::after_startup(prog).expr(e))
 }
 
 /// The cfg's VIEW of a whole state, as `-view` prints it, or `None` without one

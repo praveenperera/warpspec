@@ -270,18 +270,25 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                     def: src.display(def),
                     params: &d.params,
                     body: body(d, d.is_wrapped()),
-                    env: SplitEnv::top(),
+                    env: SplitEnv {
+                        eval: self.m.definition_env(*id, &env.eval),
+                        ..SplitEnv::top()
+                    },
                 })
             }
             Some(ExprKind::Local(s) | ExprKind::CallLocal(s, _)) => {
                 let (b, frame) = lookup(&env.eval, *s);
-                let Binding::Let(l, ..) = b else {
+                let Binding::Let(l, from, _) = b else {
                     return Lookup::Opaque(Written::NotDefinition);
                 };
                 let d = self.sites.locals[&l.body.id()];
                 let found = env.find_let(Rc::as_ptr(frame) as usize);
                 let callee_env = SplitEnv {
-                    eval: Some(frame.clone()),
+                    eval: if l.params.is_empty() {
+                        self.m.let_env(l, *from, frame)
+                    } else {
+                        Some(frame.clone())
+                    },
                     lex: found
                         .as_ref()
                         .map_or_else(|| LexScope::new(()), |n| n.lex.for_let_def(d)),
@@ -429,6 +436,36 @@ pub(crate) enum SplitFailure {
 }
 
 impl<'p> Machine<'p> {
+    /// Runs `split` as SpecProcessor and `Tool.getActions` do, before any checker exists
+    pub(crate) fn splitting<T>(&self, split: impl FnOnce() -> T) -> T {
+        let outer = self.startup.splitting.replace(true);
+        let out = split();
+        self.startup.splitting.set(outer);
+        out
+    }
+
+    /// Records where the spec writes each action for the captions of a trace, or that one name
+    /// covers different actions
+    pub(crate) fn name_actions(&self, actions: &[Planned<'_>]) {
+        let mut messages = self.output.messages.borrow_mut();
+        for action in actions {
+            let at = self
+                .prog
+                .locations
+                .get(&action.predicate().0.id())
+                .map(crate::load::SpecLoc::location);
+            messages
+                .diagnostic_actions
+                .entry(action.act.name.to_string())
+                .and_modify(|previous| {
+                    if *previous != at {
+                        *previous = None
+                    }
+                })
+                .or_insert(at);
+        }
+    }
+
     pub(crate) fn next_actions(&self) -> std::result::Result<&[Planned<'p>], SplitFailure> {
         if let Some(actions) = self.actions.get() {
             return Ok(actions);
@@ -454,10 +491,10 @@ impl<'p> Machine<'p> {
             _ => return Ok(self.actions.get_or_init(Vec::new)),
         };
         let mut host = Host { m: self, sites };
-        self.startup.splitting_actions.set(true);
         let top = SplitEnv::top();
-        let actions = self.with_levels(1, None, || actions::split(&mut host, root, &top, name));
-        self.startup.splitting_actions.set(false);
+        let actions = self.splitting(|| {
+            self.with_levels(1, None, || actions::split(&mut host, root, &top, name))
+        });
         let actions = actions.map_err(|e| match e {
             actions::SplitError::Throws(t) => match t {
                 actions::Thrown::NotDefinition { name } => SplitFailure::Refused(

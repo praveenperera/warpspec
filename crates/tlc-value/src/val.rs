@@ -2610,6 +2610,15 @@ fn clash(op: &str, a: &Value, b: &Value) -> Fault {
     ))
 }
 
+/// The error `UserValue.compareTo` raises for `b`, no `UserValue` like `a` and no model value
+fn non_overridden(a: &Value, b: &Value, budget: Budget<'_>) -> R<Fault> {
+    Ok(Fault::eval(format!(
+        "Attempted to compare overridden value {} with non-overridden value:\n{}",
+        crate::formats::ppr(&a.to_tla_string(budget)?),
+        crate::formats::ppr(&b.to_tla_string(budget)?)
+    )))
+}
+
 /// Whether TLC's `equals` and `compareTo` on `l` convert `l` before checking for a right-hand
 /// `ModelValue`
 fn left_lazy_converts_before_model(l: &Lazy) -> bool {
@@ -3004,6 +3013,7 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             }
             Ok(true)
         }
+        _ if is_user_value(a) => Err(non_overridden(a, b, budget)?),
         _ => Err(clash("check equality of", a, b)),
     }
 }
@@ -3069,42 +3079,34 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
     };
     let cannot_list = unlisted(a)? || unlisted(b)?;
     match (a, b) {
-        (Value::Lazy(x), Value::Lazy(y)) if cannot_list => match (&**x, &**y) {
-            (Lazy::Nat, Lazy::Nat) | (Lazy::Int, Lazy::Int) | (Lazy::Strings, Lazy::Strings) => {
-                Ok(true)
+        (Value::Lazy(x), Value::Lazy(y)) if is_user_value(a) && is_user_value(b) => {
+            match (&**x, &**y) {
+                (Lazy::Nat, Lazy::Nat)
+                | (Lazy::Int, Lazy::Int)
+                | (Lazy::Strings, Lazy::Strings) => Ok(true),
+                (Lazy::Nat, Lazy::Int) | (Lazy::Int, Lazy::Nat) => Ok(false),
+                (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t, budget),
+                // each module's `compareTo` refuses a set of another module, and `ANY` one of its own
+                _ => Err(Fault::module(format!(
+                    "Attempted to compare {a} with the value\n{}",
+                    crate::formats::ppr(&b.to_tla_string(budget)?)
+                ))),
             }
-            (Lazy::Nat, Lazy::Int) | (Lazy::Int, Lazy::Nat) => Ok(false),
-            (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t, budget),
-            (Lazy::Any, Lazy::Any) => Err(Fault::module(format!(
-                "Attempted to compare {a} with the value\n{}",
-                crate::formats::ppr(&b.to_tla_string(budget)?)
-            ))),
-            _ => Err(unlisted_eq(a, b)),
-        },
-        (Value::Set(_), Value::Lazy(y))
-            if matches!(
-                &**y,
-                Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
-            ) =>
-        {
+        }
+        // TLC lists the left set, then fails to list the other
+        (a, b) if is_user_value(b) && !unlisted(a)? => {
+            let a = match a {
+                Value::Lazy(_) if !is_set_enum(a) => &Value::Set(a.members(budget)?),
+                _ => a,
+            };
             Err(Fault::eval(format!(
                 "Attempted to check equality of the set {} with the value:\n{}",
                 crate::formats::ppr(&a.to_tla_string(budget)?),
                 crate::formats::ppr(&b.to_tla_string(budget)?)
             )))
         }
-        (Value::Lazy(x), Value::Set(_))
-            if matches!(
-                &**x,
-                Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
-            ) =>
-        {
-            Err(Fault::eval(format!(
-                "Attempted to compare overridden value {} with non-overridden value:\n{}",
-                crate::formats::ppr(&a.to_tla_string(budget)?),
-                crate::formats::ppr(&b.to_tla_string(budget)?)
-            )))
-        }
+        // `UserValue.compareTo` refuses every set that is not one, without listing it
+        (a, b) if is_user_value(a) && !is_user_value(b) => Err(non_overridden(a, b, budget)?),
         _ if cannot_list => Err(unlisted_eq(a, b)),
         _ => {
             let (x, y) = (a.members(budget)?, b.members(budget)?);
@@ -3213,17 +3215,21 @@ pub fn is_empty_reducible(v: &Value) -> bool {
     }
 }
 
-/// Whether TLC's class for `v` implements `Enumerable`: every set except `ANY`, `Nat`, `Int`,
-/// `STRING`, and `Seq(S)` (which TLC holds as `UserValue`s)
-pub fn tlc_enumerable(v: &Value) -> bool {
-    match v {
-        Value::Set(_) => true,
-        Value::Lazy(l) => !matches!(
+/// Whether TLC holds the set `v` as a `UserValue`: `ANY`, `Nat`, `Int`, `STRING` or `Seq(S)`
+fn is_user_value(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Lazy(l) if matches!(
             **l,
             Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
-        ),
-        _ => false,
-    }
+        )
+    )
+}
+
+/// Whether TLC's class for `v` implements `Enumerable`: every set except those TLC holds as
+/// `UserValue`s
+pub fn tlc_enumerable(v: &Value) -> bool {
+    v.is_set() && !is_user_value(v)
 }
 
 /// Whether TLC holds `v` as a `SetEnumValue` (sorted or unsorted)

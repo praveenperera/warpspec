@@ -29,19 +29,43 @@ use crate::action::Label;
 use crate::capability::{HeldBy, ProcessGrant, WriteGrant};
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
-    let_frame, lookup, push,
+    Binding, CacheKey, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage,
+    concrete_function, let_frame, lookup, push,
 };
 use crate::execution::{Behavior, Context, Counterexample, Final, TraceBinding};
+use crate::finalize::ClosingAction;
 use crate::host::{CommandRunner, GrantedWrite, HostReads, HostServices, WriteMode};
 use crate::level::{self, Level, LevelSemantics, Outer};
+use crate::load::{SpecEntry, SpecLoc};
 use crate::value::{Atom, Budget, Dom, Value, fun_sorted};
 use crate::{cbor, formats};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, LocalSlot, PathEl};
 
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
 use warpspec_tlc_value::file::{self, FileWas, FileWriter, Unopened, Update};
-use warpspec_tlc_value::memory::admit_hashmap_insert;
+
+/// The action a counterexample records for one step
+#[derive(Clone, Copy)]
+enum StepAction<'a> {
+    /// The one that took it, none where the search did not keep it
+    Taken(Option<&'a Label>),
+    /// TLC's `Action.UNKNOWN`
+    Unnamed,
+}
+
+/// TLC's `Action.UNKNOWN`, which it records for a step no action took
+fn unnamed_action() -> SpecEntry {
+    SpecEntry {
+        name: "UnnamedAction".into(),
+        loc: SpecLoc {
+            module: "--TLA+ BUILTINS--".into(),
+            begin_line: 0,
+            begin_col: 0,
+            end_line: 0,
+            end_col: 0,
+        },
+    }
+}
 
 /// Whether a file operation still needs permission to change the world
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -729,7 +753,7 @@ impl<'p> Machine<'p> {
         &self,
         behavior: &Behavior,
         spec_te: bool,
-        record: impl Fn(&Option<Label>) -> R<Value>,
+        record: impl Fn(StepAction<'_>) -> R<Value>,
     ) -> R<Value> {
         let i = &self.prog.interner;
         let budget = self.budget();
@@ -746,12 +770,16 @@ impl<'p> Machine<'p> {
         }
         let mut steps = Vec::new();
         let taken = behavior.steps().iter().enumerate();
-        let taken = taken.map(|(k, label)| (k, label, k + 1));
-        let close = behavior
-            .close()
-            .map(|c| (states.len() - 1, &c.action, c.to));
-        for (from, label, to) in taken.chain(close) {
-            let step = budget.items(vec![numbered(from)?, record(label)?, numbered(to)?])?;
+        let taken = taken.map(|(k, label)| (k, StepAction::Taken(label.as_ref()), k + 1));
+        let close = behavior.close().map(|c| {
+            let action = match &c.action {
+                ClosingAction::Taken(label) => StepAction::Taken(label.as_ref()),
+                ClosingAction::Unnamed => StepAction::Unnamed,
+            };
+            (states.len() - 1, action, c.to)
+        });
+        for (from, action, to) in taken.chain(close) {
+            let step = budget.items(vec![numbered(from)?, record(action)?, numbered(to)?])?;
             budget.push(&mut steps, Value::tuple(step))?;
         }
         // TLC constructs CounterExample unnormalized as [action, state] (+ console when
@@ -787,12 +815,15 @@ impl<'p> Machine<'p> {
     /// TLC's record of the action a counterexample's step took, `RecordValue(Action)`: its
     /// name and where its definition is, from TLC's split of Next where the interpreter
     /// knows it
-    fn action_record(&self, label: &Option<Label>) -> R<Value> {
+    fn action_record(&self, action: StepAction<'_>) -> R<Value> {
         let refuse =
             |why: &str| Fault::unsupported(format!("TLCExt!CounterExample's action record {why}"));
-        let label = label
-            .as_ref()
-            .ok_or_else(|| refuse("of a step whose action the search did not keep"))?;
+        let label = match action {
+            StepAction::Unnamed => return self.spec_entry_record(&unnamed_action()),
+            StepAction::Taken(label) => {
+                label.ok_or_else(|| refuse("of a step whose action the search did not keep"))?
+            }
+        };
         // TLC adds the context and parameters of an action that has them
         if label.args.is_some() {
             return Err(refuse(&format!("of {}, which has parameters", label.name)));
@@ -2360,23 +2391,9 @@ impl<'p> Machine<'p> {
         }
         if expr_lvl == Level::Constant {
             let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
-            let cache_key = (key_expr, closure);
-            if let Some(hit) = self.tlc_cache.values.borrow().get(&cache_key) {
-                self.log_shared(|| crate::eval::Shared::CacheHit(cache_key.clone()));
-                return Ok(hit.clone());
-            }
-            let val = self.eval(&args[0], env, cx)?;
-            self.log_shared(|| crate::eval::Shared::CacheFill(cache_key.clone()));
-            let mut cache = self.tlc_cache.values.borrow_mut();
-            let next_len = cache.len() + 1;
-            admit_hashmap_insert(
-                &mut cache,
-                cache_key,
-                val.clone(),
-                &self.limits.memory,
-                || format!("TLCCache holding {next_len} constant entries"),
-            )?;
-            return Ok(val);
+            return self.once_per_run(CacheKey::Closure(key_expr, closure), || {
+                self.eval(&args[0], env, cx)
+            });
         }
         // State-level: TLC evaluates the closure against the current state only (no next state),
         // then calls `s0.setCached(key, tool.eval(expr, ...))` which returns `null` on default

@@ -1,5 +1,6 @@
 //! The search itself: its state, how far it may go, and how it starts and ends
 
+use std::num::NonZeroU32;
 use std::time::Instant;
 
 use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
@@ -12,6 +13,7 @@ use crate::finalize::LassoStates;
 use crate::live::{self, Recorder, ResolvedProps};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
+use crate::par;
 use crate::startup::Started;
 use crate::value::Cancel;
 
@@ -246,7 +248,9 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         evidence,
         dfid,
     };
-    if !E::LIVE {
+    if E::LIVE {
+        s.stats.workers = NonZeroU32::new(if s.parallel() { prog.workers } else { 1 });
+    } else {
         // verification cannot publish a search effect
         m.set_effects(Effects::Deferred(Deferral::Verification));
     }
@@ -278,22 +282,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     if prog.plan.alias.is_some()
         && let Some(actions) = m.actions.get()
     {
-        let mut messages = m.output.messages.borrow_mut();
-        for action in actions {
-            let at = prog
-                .locations
-                .get(&action.predicate().0.id())
-                .map(crate::load::SpecLoc::location);
-            messages
-                .diagnostic_actions
-                .entry(action.act.name.to_string())
-                .and_modify(|previous| {
-                    if *previous != at {
-                        *previous = None
-                    }
-                })
-                .or_insert(at);
-        }
+        m.name_actions(actions);
     } else if (matches!(
         trace.as_ref().and_then(Trace::failure),
         Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
@@ -380,6 +369,16 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    /// Whether workers may expand this search's states, as `Limits` and the spec allow
+    pub(super) fn parallel(&self) -> bool {
+        E::LIVE
+            && !self.deepens()
+            && self.checks == Checks::All
+            && self.graph.is_none()
+            && self.cont.is_none()
+            && par::can_parallelize(self.m, &self.limits, self.live.as_ref())
+    }
+
     pub(super) fn install_counts(&self) {
         self.m.search.distinct.set(Some(self.stats.distinct));
         self.m.search.diameter.set(Some(self.stats.depth));

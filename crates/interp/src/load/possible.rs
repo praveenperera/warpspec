@@ -8,7 +8,7 @@ use warpspec_sema::resolve::Target;
 use warpspec_syntax::lower;
 
 use super::{L, Loader, bindings, unsupported};
-use crate::check::Stop;
+use crate::check::{SpecError, Stop};
 use crate::constraints::WrittenConstraints;
 
 /// TLC's module of the `_POSSIBLE` operators, which it loads beside the root module when the
@@ -189,9 +189,9 @@ impl Loader<'_> {
             if possible[..i].iter().any(|p| p.name == *n)
                 || self.plan.lookup(LookupSite::Generated(n)).meaning == Meaning::Absent
             {
-                return Err(Stop::Spec(
+                return Err(Stop::Spec(SpecError::Generated(
                     warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED.into(),
-                ));
+                )));
             }
             let pred = self.generated(n, id)?;
             let literal = self.names.name(&self.interner, n);

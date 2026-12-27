@@ -6,6 +6,7 @@
 //! has a [`StopTranscript`] instead, which can hold only what a stop may show
 use super::answer::{Answer, Resolved, Rows, covers_trace};
 use super::stop::{StopExtras, StopNotice};
+use crate::progress::Deepening;
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use warpspec_abi::check_order::{ContinueExitPolicy, KeepCallStack};
@@ -36,6 +37,8 @@ pub(crate) enum Item<'a> {
     Ending(TraceEnding<'a>),
     /// The initial states are done
     InitDone(InitCount),
+    /// A depth-first search starts a level
+    Deepening(Deepening),
     Check(&'a PostconditionOutcome),
     Coverage(&'a CoverageReport),
     /// The closing totals
@@ -58,13 +61,20 @@ pub(crate) enum Behavior {
 pub(crate) struct TraceRow<'a> {
     pub(crate) number: u64,
     pub(crate) action: &'a str,
-    /// Where the spec writes the action
-    pub(crate) source: Option<&'a str>,
+    /// The action as TLC's own caption names it, where the spec's source is known
+    pub(crate) source: Option<ActionSource<'a>>,
     pub(crate) variables: String,
     /// Whether the failure's own message already shows this state, so no list repeats it
     pub(crate) in_header: bool,
     /// Whether it follows [`Behavior::ErrorState`]
     pub(crate) alone: bool,
+}
+
+/// An action as TLC captions it: its name and where the spec writes it
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActionSource<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) at: &'a str,
 }
 
 /// How a counterexample's cycle closes
@@ -79,6 +89,8 @@ pub(crate) enum TraceEnding<'a> {
     BackTo {
         state: u64,
         action: &'a str,
+        /// Where the spec writes the action
+        source: Option<&'a str>,
     },
 }
 
@@ -124,6 +136,8 @@ pub(crate) struct Walked<'a> {
     pub(crate) code: u8,
     /// Whether a behavior violated a temporal property
     pub(crate) lasso: bool,
+    /// Whether a POSTCONDITION TLC could not resolve ended the run before its last progress
+    pub(crate) unresolved: bool,
 }
 
 /// Why a check failed
@@ -391,7 +405,7 @@ struct Builder<'a> {
     /// Whether each print of the log has its place among the items
     placed: Vec<bool>,
     simulation: Option<&'a Simulation>,
-    /// Where the checks after the search begin
+    /// Where what follows a failure's trace begins, which a simulation closes before
     checks_at: Option<usize>,
 }
 
@@ -400,6 +414,8 @@ struct Recorded<'a> {
     verdict: &'a Verdict,
     message: &'a str,
     trace: Option<&'a Trace>,
+    /// Where the spec writes the action that closes the trace's cycle
+    loop_source: Option<&'a str>,
     init: Option<&'a InitDiagnostic>,
     warn_stuttering: bool,
     checks: &'a [PostconditionOutcome],
@@ -520,6 +536,7 @@ impl<'a> Builder<'a> {
             verdict,
             message: &resolved.message,
             trace: report.trace.as_ref(),
+            loop_source: loop_source(messages, verdict),
             init,
             warn_stuttering: messages.warn_stuttering && self.simulation.is_none(),
             checks: a.checks(),
@@ -598,6 +615,8 @@ impl<'a> Builder<'a> {
                 if let Some(init) = report.stats.init {
                     self.items.push(Item::InitDone(init));
                 }
+                self.items
+                    .extend(resolved.deepened.iter().copied().map(Item::Deepening));
                 let search_phases: &[PrintPhase] = if unscheduled {
                     &[PrintPhase::Search]
                 } else {
@@ -627,7 +646,7 @@ impl<'a> Builder<'a> {
             self.message(Message::Unresolved(why));
         }
         if let Some(sim) = self.simulation {
-            self.walked(sim, verdict, resolved.code);
+            self.walked(sim, verdict, resolved);
             return Ok(());
         }
         if matches!(verdict, Verdict::LivenessViolated { .. }) {
@@ -662,7 +681,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Closes a simulation, which TLC does before the checks where a behavior failed
-    fn walked(&mut self, simulation: &'a Simulation, verdict: &Verdict, code: u8) {
+    fn walked(&mut self, simulation: &'a Simulation, verdict: &Verdict, resolved: &Resolved<'_>) {
         let stats = &simulation.stats;
         if stats.initial.is_none() && matches!(verdict, Verdict::Violated { .. }) {
             return;
@@ -673,8 +692,9 @@ impl<'a> Builder<'a> {
             .map(|at| self.items.split_off(at));
         self.message(Message::Walked(Walked {
             simulation,
-            code,
+            code: resolved.code,
             lasso: matches!(verdict, Verdict::LivenessViolated { .. }),
+            unresolved: resolved.resolution_error().is_some(),
         }));
         self.items.extend(checks.into_iter().flatten());
     }
@@ -836,6 +856,7 @@ impl<'a> Builder<'a> {
                 verdict: answer.verdict(),
                 message: "",
                 trace: f.trace.as_ref(),
+                loop_source: None,
                 init,
                 warn_stuttering: false,
                 checks: &[],
@@ -866,6 +887,7 @@ impl<'a> Builder<'a> {
             verdict,
             message,
             trace,
+            loop_source,
             init,
             warn_stuttering,
             checks,
@@ -922,7 +944,10 @@ impl<'a> Builder<'a> {
                         }));
                     }
                     if last && let Verdict::LivenessViolated { lasso, .. } = verdict {
-                        self.close_loop(lasso, warn_stuttering)?;
+                        self.close_loop(lasso, loop_source, warn_stuttering)?;
+                    }
+                    if last {
+                        self.checks_at = Some(self.items.len());
                     }
                 }
                 OutputEvent::Interrupted => {
@@ -945,7 +970,7 @@ impl<'a> Builder<'a> {
                     rows.by_ref().for_each(drop);
                 }
                 OutputEvent::Checking => {
-                    self.checks_at = Some(self.items.len());
+                    self.checks_at.get_or_insert(self.items.len());
                     if pending.replace(checks.iter()).is_some() {
                         return Err(TranscriptError::MissingCheck);
                     }
@@ -984,7 +1009,12 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn close_loop(&mut self, lasso: &'a Lasso, warn: bool) -> Result<(), TranscriptError> {
+    fn close_loop(
+        &mut self,
+        lasso: &'a Lasso,
+        source: Option<&'a str>,
+        warn: bool,
+    ) -> Result<(), TranscriptError> {
         let invalid = TranscriptError::MissingLoopTarget;
         let state = lasso.stem.checked_add(1).ok_or(invalid)?;
         if lasso.cycle == 0 || lasso.json["back_to"]["state"].as_u64() != Some(state) {
@@ -997,7 +1027,11 @@ impl<'a> Builder<'a> {
                 warn,
             }
         } else {
-            TraceEnding::BackTo { state, action }
+            TraceEnding::BackTo {
+                state,
+                action,
+                source,
+            }
         }));
         Ok(())
     }
@@ -1151,7 +1185,7 @@ impl<'a> Builder<'a> {
         let of_init = || match init {
             Some(InitDiagnostic::Evaluation { diagnostic, .. }) => Stack::Caught(diagnostic),
             Some(InitDiagnostic::Predicate { stack, .. }) => Stack::Frames(stack),
-            Some(InitDiagnostic::Fingerprint { .. }) | None => Stack::Unknown,
+            None => Stack::Unknown,
         };
         let stack = match verdict {
             Verdict::InvariantError {
@@ -1227,12 +1261,7 @@ fn init_replay<'a>(verdict: &Verdict, diagnostic: Option<&'a InitDiagnostic>) ->
         Some(
             InitDiagnostic::Predicate { prints, .. } | InitDiagnostic::Evaluation { prints, .. },
         ) if raised => prints,
-        Some(
-            InitDiagnostic::Predicate { .. }
-            | InitDiagnostic::Evaluation { .. }
-            | InitDiagnostic::Fingerprint { .. },
-        )
-        | None => &[],
+        Some(InitDiagnostic::Predicate { .. } | InitDiagnostic::Evaluation { .. }) | None => &[],
     }
 }
 
@@ -1273,6 +1302,15 @@ fn quiet_replay(verdict: &Verdict) -> bool {
         | Verdict::InitPropertyError { .. }
         | Verdict::InitTemporalError { .. } => false,
     }
+}
+
+/// Where the spec writes the action that closes a violated liveness property's cycle
+fn loop_source<'a>(messages: &'a CheckMessages, verdict: &'a Verdict) -> Option<&'a str> {
+    let Verdict::LivenessViolated { lasso, .. } = verdict else {
+        return None;
+    };
+    let action = lasso.json["back_to"]["action"].as_str()?;
+    messages.diagnostic_actions.get(action)?.as_deref()
 }
 
 /// The action a trace row shows: the call with its arguments where the row has one, as TLC
@@ -1335,6 +1373,23 @@ impl<'a> States<'a> {
             for row in value.as_array()? {
                 let number = row["state"].as_u64()?;
                 let action = shown_action(row)?;
+                let source = match answer {
+                    Answer::Finished(r) => {
+                        let messages = &r.report.messages;
+                        let initial = messages.initial_action.as_ref().filter(|_| number == 1);
+                        match initial {
+                            Some(init) => Some(ActionSource {
+                                name: &init.name,
+                                at: &init.at,
+                            }),
+                            None => (messages.diagnostic_actions)
+                                .get(row["action"].as_str()?)
+                                .and_then(Option::as_deref)
+                                .map(|at| ActionSource { name: action, at }),
+                        }
+                    }
+                    Answer::Settled(_) => None,
+                };
                 if number != rows.0.len() as u64 + 1 {
                     return None;
                 }
@@ -1354,15 +1409,6 @@ impl<'a> States<'a> {
                         text.push_str(&format!("{prefix}{k} = {}\n", v.as_str()?));
                     }
                     text
-                };
-                let source = match answer {
-                    Answer::Finished(r) => r
-                        .report
-                        .messages
-                        .diagnostic_actions
-                        .get(row["action"].as_str()?)
-                        .and_then(Option::as_deref),
-                    Answer::Settled(_) => None,
                 };
                 rows.0.push(TraceRow {
                     number,
@@ -1441,6 +1487,7 @@ mod tests {
                 verdict,
                 message: "",
                 trace: None,
+                loop_source: None,
                 init: None,
                 warn_stuttering: false,
                 checks,
@@ -1516,7 +1563,8 @@ mod tests {
             unreachable!()
         };
         result.report.prints = log(&[(PrintPhase::Checks, "stray")]);
-        let resolved = answer.resolve(&Output::default()).unwrap();
+        let output = Output::default();
+        let resolved = answer.resolve(&output).unwrap();
         assert_eq!(
             OrderedTranscript::of(&resolved).err(),
             Some(TranscriptError::UnplacedPrint)
@@ -1606,7 +1654,8 @@ mod tests {
                 let states = trace.json["trace"].as_array().unwrap();
                 assert_eq!(rebuild_error(trace), Some(rebuild));
                 assert_eq!((answer.alias().unwrap().rows.len(), states.len()), (1, 2));
-                let resolved = answer.resolve(&Output::default()).unwrap();
+                let output = Output::default();
+                let resolved = answer.resolve(&output).unwrap();
                 assert_eq!(resolved.code, 12);
                 let transcript = OrderedTranscript::of(&resolved).expect(rebuild);
                 let after_failure: Vec<_> = (transcript.items().iter())
@@ -1639,7 +1688,8 @@ mod tests {
                 unreachable!()
             };
             edit(result);
-            let resolved = answer.resolve(&Output::default()).unwrap();
+            let output = Output::default();
+            let resolved = answer.resolve(&output).unwrap();
             OrderedTranscript::of(&resolved).err()
         };
         assert_eq!(of(|_| {}), None);
@@ -1722,7 +1772,7 @@ mod tests {
             json: serde_json::json!({"back_to":{"state":1}}),
         };
         assert_eq!(
-            Builder::new(&PrintLog::default(), None).close_loop(&lasso, false),
+            Builder::new(&PrintLog::default(), None).close_loop(&lasso, None, false),
             Err(TranscriptError::MissingLoopTarget)
         );
     }

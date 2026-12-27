@@ -13,7 +13,7 @@ use warpspec_sema::liveness::{self, Property, SpecBox};
 use warpspec_sema::resolve::Occurrence;
 use warpspec_syntax::lower::{self, Ast, Def, QualifiedName};
 
-use super::program::{InitSource, SpecConstant};
+use super::program::{InitNode, InitSource, SpecConstant};
 use super::spec_scope::{
     SpecBound, SpecConjunct, SpecItem, SpecOperator, SpecPart, SpecParts, SpecScope, spec_formal,
     spec_let, spec_lookup,
@@ -37,11 +37,7 @@ pub(super) enum Part<'a> {
     Live(&'a Ast),
     /// A conjunct under a quantifier, an operator's application, a LET or another form the
     /// split does not see through, resolved at startup by `SpecProcessor.processConfigProps`
-    Opaque {
-        name: String,
-        whole: bool,
-        ast: &'a Ast,
-    },
+    Opaque { name: String, ast: &'a Ast },
 }
 
 impl Loader<'_> {
@@ -74,12 +70,13 @@ impl Loader<'_> {
         let parts = match target {
             Ast::And(xs) | Ast::Or(xs) => xs.iter().map(|x| self.init_node(x, false)).collect(),
             Ast::Quant(_, _, body) => vec![self.init_node(body, false)],
+            Ast::If(_, a, b) => vec![self.init_node(a, false), self.init_node(b, false)],
             _ => Vec::new(),
         };
         Some(InitSource {
             text,
             parts,
-            literal: matches!(a, Ast::Num(_) | Ast::Str(_)),
+            node: InitNode::of(a),
         })
     }
 
@@ -171,9 +168,11 @@ impl Loader<'_> {
                 parts.fair.push(part.clone());
                 Ok(())
             }
-            Ast::Temporal(op, _, _) => Err(unsupported(format!(
-                "the temporal operator {op} in SPECIFICATION"
-            ))),
+            // TLC reads `<<A>>_v` and a bare `[A]_v` as any other formula, at the level SANY
+            // gives them
+            Ast::Temporal(op, _, _) if self.spec_level(a, scope) == Level::Temporal => Err(
+                unsupported(format!("the temporal operator {op} in SPECIFICATION")),
+            ),
             // a part that holds no temporal formula is a constant or an initial predicate,
             // which `spec_conjunct` reads
             _ if self.spec_level(a, scope) != Level::Temporal => {
@@ -605,11 +604,23 @@ impl Loader<'_> {
             substituted: *substituted,
         };
         let leaf = |out: &mut SpecConjunct| -> L<()> {
-            if self.spec_level(a, scope) > Level::State {
-                return Err(unsupported(
-                    "a conjunct of the SPECIFICATION above state level that is not [][Next]_vars \
-                     or fairness",
-                ));
+            match self.spec_level(a, scope) {
+                Level::Constant | Level::State => {}
+                Level::Action => {
+                    let at = self.locate(a).ok_or_else(|| {
+                        unsupported(
+                            "an action-level conjunct of the SPECIFICATION with no source location",
+                        )
+                    })?;
+                    out.checks.push(SpecConstant::ActionConjunct(at));
+                    return Ok(());
+                }
+                Level::Temporal => {
+                    return Err(unsupported(
+                        "a temporal conjunct of the SPECIFICATION that is not [][Next]_vars or \
+                         fairness",
+                    ));
+                }
             }
             out.state = true;
             out.source = self.init_source(a);
@@ -660,7 +671,19 @@ impl Loader<'_> {
                 Some(SpecBound::Let(..) | SpecBound::Operator(..)) => Err(unsupported(format!(
                     "the operator {n} named without arguments in the SPECIFICATION"
                 ))),
-                None => self.spec_name(a, n, ops, out),
+                None => {
+                    // TLC sees through a definition above state level to its body
+                    if let Some(d) = self.spec_def(n)?
+                        && self.spec_level(a, scope) > Level::State
+                    {
+                        let inner = SpecPart {
+                            substituted: *substituted || self.substitutes(d),
+                            ..at(&d.body, &None)
+                        };
+                        return self.spec_unfold(&inner, ops, out, depth + 1);
+                    }
+                    self.spec_name(a, n, ops, out)
+                }
             },
             Ast::Apply(n, args) => {
                 // TLC leaves a RECURSIVE operator, an operator of the standard modules and any
@@ -758,9 +781,6 @@ impl Loader<'_> {
             }
         };
         match self.site_def(n).map_err(refused_reference)? {
-            Some(_) if self.spec_level(ident, &None) > Level::State => Err(unsupported(format!(
-                "the SPECIFICATION's conjunct {n}, which is above state level"
-            ))),
             Some((id, d))
                 if d.params.is_empty()
                     && ops[id.index()].constant
@@ -824,13 +844,12 @@ impl Loader<'_> {
     /// The conjuncts of `a`, through definitions without parameters, as TLC checks them: `[]P`
     /// and state predicates P, free of temporal operators and primes, `[][A]_v`, [`Part::Live`]
     /// for each other temporal conjunct, which only a liveness check decides, and
-    /// [`Part::Opaque`] for a form the split does not see through; `whole` when no conjunction
-    /// holds `a`, and `name` the name TLC reached `a` under ([`Part`])
+    /// [`Part::Opaque`] for a form the split does not see through. `name` is the name TLC
+    /// reached `a` under ([`Part`])
     pub(super) fn safety_parts<'b>(
         &'b self,
         name: &str,
         a: &'b Ast,
-        whole: bool,
         out: &mut Vec<Part<'b>>,
         depth: u32,
     ) -> L<()> {
@@ -847,7 +866,7 @@ impl Loader<'_> {
                              violation of it by",
                         )
                     })?;
-                    self.safety_parts(&by, x, false, out, depth + 1)?;
+                    self.safety_parts(&by, x, out, depth + 1)?;
                 }
             }
             // nullary recursion has no changing arguments to terminate a split cycle
@@ -857,20 +876,18 @@ impl Loader<'_> {
                     && d.in_recursive
                     && d.params.is_empty() =>
             {
-                self.safety_parts(n, &d.body, whole, out, depth + 1)?;
+                self.safety_parts(n, &d.body, out, depth + 1)?;
             }
             // the scoped split must consult startup values before opening a definition
             Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) | Ast::Quant(true, ..) | Ast::Bool(_) => {
                 out.push(Part::Opaque {
                     name: name.to_string(),
-                    whole,
                     ast: a,
                 })
             }
             _ => {
                 let opaque = || Part::Opaque {
                     name: name.to_string(),
-                    whole,
                     ast: a,
                 };
                 let part = liveness::property(a, |x| {

@@ -2,12 +2,13 @@
 
 use serde_json::{Map, Value as Json, json};
 use warpspec_tlc_value::formats::java_format;
+use warpspec_value::kind::value_vec_limit;
 
 use crate::check::Trace;
 use crate::error::{Fault, R};
 use crate::finalize::{AliasedTrace, DisplayKind, DisplayRow};
 use crate::load::Program;
-use crate::value::{Atom, Value};
+use crate::value::{Atom, Budget, Lazy, Value, lazy_len};
 
 /// A state as TLC prints it in a trace, and as the runner's JSON gives it
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +55,42 @@ pub(crate) fn check_width(prog: &Program, width: usize) -> R<()> {
         )));
     }
     Ok(())
+}
+
+/// Whether `l` is a set of functions, records or tuples past `-maxSetSize`, which TLC fails to
+/// list
+pub(crate) fn unlisted(prog: &Program, l: &Lazy) -> bool {
+    matches!(l, Lazy::Product(_) | Lazy::FunSet(..) | Lazy::RecSet(_))
+        && !matches!(
+            lazy_len(l, Budget::outside_eval(prog.integers)),
+            Ok(Some(n)) if n <= value_vec_limit(prog.max_set_size)
+        )
+}
+
+/// `v` as TLC prints a state's value, where a set it fails to list is the expression it is
+fn shown_value(prog: &Program, v: &Value) -> String {
+    let part = |v: &Value| shown_value(prog, v);
+    let Value::Lazy(l) = v else {
+        return v.to_string();
+    };
+    if !unlisted(prog, l) {
+        return v.to_string();
+    }
+    match &**l {
+        Lazy::Product(sets) => {
+            let sets: Vec<_> = sets.iter().map(part).collect();
+            format!("({})", sets.join(r" \X "))
+        }
+        Lazy::FunSet(domain, range) => format!("[{} -> {}]", part(domain), part(range)),
+        Lazy::RecSet(fields) => {
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|(name, set)| format!("{}: {}", name.as_str(), part(set)))
+                .collect();
+            format!("[{}]", fields.join(", "))
+        }
+        _ => v.to_string(),
+    }
 }
 
 /// State variables in declaration order, including any unassigned variables
@@ -158,7 +195,7 @@ fn render<'a, 'v>(
                 if prog.replay_trace {
                     crate::value::check_replay_text(v)?;
                 }
-                v.to_string()
+                shown_value(prog, v)
             }
             None => "null".into(),
         };

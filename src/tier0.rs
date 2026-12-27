@@ -269,6 +269,7 @@ impl Found {
             Stop::Fault(_) => None,
             // the check's own startup, which ran on the same input, reports these
             Stop::InvariantLevel { .. }
+            | Stop::Tautology
             | Stop::Spec(_)
             | Stop::NumberTooBig { .. }
             | Stop::Config(_)
@@ -289,6 +290,7 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
             | Stop::InvariantLevel { .. }
+            | Stop::Tautology
             | Stop::Spec(_)
             | Stop::NumberTooBig { .. }
             | Stop::Config(_)
@@ -345,7 +347,7 @@ pub(crate) struct Race {
 /// `WARPSPEC_COMPILE_MAX_MS` ceiling and waited for the running tier-0 probe to finish
 pub(crate) enum DeadlineOutcome {
     /// The probe produced a complete answer or a dispute that decides the check
-    Settled(Settled),
+    Settled(Box<Settled>),
     /// The probe could not be adopted because of effects or changed sources, so the check's
     /// own interpreter run answers with the deadline fallback reason
     FallbackToInterp,
@@ -508,7 +510,7 @@ impl Race {
             Err(_) => self.lost(output),
         };
         if let Some(settled) = settled {
-            return DeadlineOutcome::Settled(settled);
+            return DeadlineOutcome::Settled(Box::new(settled));
         }
         match self.state {
             State::Ended(Ended::HadEffects | Ended::SourcesChanged) => {
@@ -1257,7 +1259,7 @@ mod tests {
         handle.join().unwrap();
         assert!(matches!(
             outcome,
-            DeadlineOutcome::Settled(Ok(Completion::Answer(_)))
+            DeadlineOutcome::Settled(settled) if matches!(*settled, Ok(Completion::Answer(_)))
         ));
         assert_eq!(race.ended(), Some(Ended::Answered));
         assert!(!race.is_running());

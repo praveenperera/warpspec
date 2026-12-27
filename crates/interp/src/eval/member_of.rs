@@ -370,7 +370,7 @@ impl<'p> Machine<'p> {
         }
         Some(Written::Members(
             xs,
-            Some(frame.clone()),
+            self.let_env(d, from, frame),
             *cx,
             keep.then_some(Keep::Let(memo)),
         ))

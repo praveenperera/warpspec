@@ -86,7 +86,7 @@ impl ConformStop {
                 ));
             }
         };
-        Self::Stop(Stop::Spec(message))
+        Self::Stop(Stop::Spec(crate::check::SpecError::Written(message)))
     }
 }
 

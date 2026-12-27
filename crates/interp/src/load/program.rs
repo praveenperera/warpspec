@@ -33,16 +33,41 @@ pub struct SpecLoc {
 pub(crate) struct InitSource {
     pub text: String,
     pub parts: Vec<Option<InitSource>>,
-    pub literal: bool,
+    pub node: InitNode,
 }
 
-/// Origin of a set that TLC fingerprints only when Init emits its state
-#[derive(Clone, Debug, PartialEq)]
-pub enum FingerprintSource {
-    /// A definition already evaluated before CallStackTool replay
-    Constant,
-    /// An expression evaluated during replay
-    Expression(String),
+/// How TLC enumerates the initial states of an expression, which words its error where the
+/// expression is no Boolean (`Tool.getInitStates`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitNode {
+    /// A number or string, which is no application at all
+    Literal,
+    /// A function or sequence applied to its argument
+    Applied,
+    /// An operator TLC evaluates itself, such as the selection of a record's field
+    BuiltIn,
+    /// A name or the application of an operator TLC looks up
+    LookedUp,
+}
+
+impl InitNode {
+    pub(super) fn of(a: &warpspec_syntax::lower::Ast) -> Self {
+        use warpspec_syntax::lower::Ast;
+        match a {
+            Ast::Num(_) | Ast::Str(_) => Self::Literal,
+            Ast::App(..) => Self::Applied,
+            Ast::Bool(_) | Ast::Ident(_) | Ast::Apply(..) | Ast::Intrinsic(..) | Ast::Neg(_) => {
+                Self::LookedUp
+            }
+            Ast::Bin(
+                "=" | "#" | "\\in" | "\\notin" | "\\subseteq" | "=>" | "<=>" | "\\cup" | "\\cap"
+                | "\\",
+                ..,
+            ) => Self::BuiltIn,
+            Ast::Bin(..) => Self::LookedUp,
+            _ => Self::BuiltIn,
+        }
+    }
 }
 
 /// One action/predicate/variable entry inside `TLCGet("spec")`.
@@ -50,6 +75,17 @@ pub enum FingerprintSource {
 pub(crate) struct SpecEntry {
     pub(crate) name: String,
     pub(crate) loc: SpecLoc,
+}
+
+impl SpecEntry {
+    /// An initial predicate the SPECIFICATION writes in place, as TLC captions it
+    /// (`TLCStateInfo.toInfo`)
+    pub(super) fn unnamed_init(loc: &SpecLoc) -> Self {
+        Self {
+            name: "Initial predicate".into(),
+            loc: loc.clone(),
+        }
+    }
 }
 
 /// Metadata returned by `TLCGet("spec")`: each field is `Some` only when warpspec knows TLC's
@@ -206,14 +242,18 @@ pub struct FrozenProgram {
     pub(crate) plan: CheckPlan,
     /// Which values a machine keeps of each operator, by its id's index
     pub(crate) cache_plan: Vec<CachePlan>,
+    /// Whether some definition reaches a `TLCEval` that TLC computes apart from the state it
+    /// is written for ([`crate::tlc_eval`]), so what TLC's `Context` binds is worth tracking
+    pub(crate) detached_evals: bool,
     pub(crate) init_sources: Vec<InitSource>,
+    /// The last conjunct of Init, whose action TLC's simulator attaches to each initial state
+    pub(crate) last_init: Option<SpecEntry>,
     pub(crate) locations: locations::Locations,
     /// The operator parameter each application names, as TLC names an undefined operator
     pub(crate) applied_parameters: HashMap<ExprId, Arc<str>>,
     /// The operators TLC computes in Java, by a method that casts each argument to a value
     pub(crate) java_operators: HashSet<OpId>,
     pub(crate) has_specification: bool,
-    pub(crate) fingerprint_source: Option<FingerprintSource>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
     pub(crate) spec_checks: Vec<SpecConstant>,
@@ -355,6 +395,8 @@ pub(crate) enum SpecConstant {
     /// `[]P` in SPECIFICATION where `P` is a SANY `OpApplNode` at constant or state level
     /// (`SpecProcessor.processConfigSpec`, `EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`, exit 255)
     CannotHandleFormula { spec: String, loc: String },
+    /// An action-level conjunct other than `[][Next]_vars`, by its location
+    ActionConjunct(String),
     /// The subscript of `[][Next]_vars` forms a cycle in TLC's `SpecProcessor.SubscriptCollector`,
     /// where TLC unconditionally throws `StackOverflowError` (exit 255) before checking states
     SubscriptCycle,
@@ -379,7 +421,6 @@ pub(crate) enum PropPart {
     Opaque {
         property: String,
         name: String,
-        whole: bool,
         expr: Box<Expr>,
     },
 }

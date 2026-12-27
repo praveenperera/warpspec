@@ -21,7 +21,7 @@ use warpspec_sema::binding::{
 };
 use warpspec_sema::hir::{BuiltinId, ConstId, NameTable, OpId};
 use warpspec_sema::overrides::JavaOverride;
-use warpspec_sema::plan::CfgTarget;
+use warpspec_sema::plan::{CfgTarget, ConfigError, ConfigFault};
 use warpspec_sema::resolve::{DefScope, Occurrence, ReferenceError, References, Target};
 use warpspec_syntax::cfg;
 use warpspec_syntax::lower::{self, Ast, Def, Module, QualifiedName};
@@ -58,8 +58,10 @@ pub use options::{
     AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption, WorkerChoice,
 };
 pub(crate) use possible::ProgramCheck;
-pub use program::{FingerprintSource, FrozenProgram, Program, SourceDeps, SpecLoc};
-pub(crate) use program::{InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry};
+pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};
+pub(crate) use program::{
+    InitNode, InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry,
+};
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
@@ -102,8 +104,8 @@ fn unsupported(why: impl Into<String>) -> Stop {
 }
 
 /// An error in the cfg, which TLC reports before it checks anything (exit 151)
-fn config(why: impl Into<String>) -> Stop {
-    Stop::Config(why.into())
+fn config(fault: ConfigFault, why: impl Into<String>) -> Stop {
+    Stop::Config(ConfigError::new(fault, why))
 }
 
 /// The refusal of a SPECIFICATION or PROPERTY that names itself through its definitions

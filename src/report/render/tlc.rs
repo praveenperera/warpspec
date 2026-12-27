@@ -2,12 +2,12 @@
 //!
 //! This module alone knows TLC's message numbers, classes and frames
 use super::{Finished, NUMBER_TOO_BIG, Render, deepest, false_check, print, totals};
-use crate::progress::grouped;
+use crate::progress::{Deepening, grouped};
 use crate::report::answer::Rows;
-use crate::report::stop::{ConfigFault, StopCause};
+use crate::report::stop::{ConfigFault, StopCause, StopNotice};
 use crate::report::transcript::{
-    Behavior, Failure, InitCheck, Interruption, Item, Message, OrderedTranscript, Raising, Stack,
-    StopTranscript, TraceEnding, TraceRow, Walked,
+    ActionSource, Behavior, Failure, InitCheck, Interruption, Item, Message, OrderedTranscript,
+    Raising, Stack, StopTranscript, TraceEnding, TraceRow, Walked,
 };
 use crate::tlc::tool::Printer;
 use std::fmt::Display;
@@ -19,9 +19,9 @@ use warpspec_abi::finalization::CheckKind;
 use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::{StopDisposition, StopTag};
 use warpspec_interp::{
-    CheckError, CheckMessages, CoverageReport, DiagnosticStack, EvaluationDiagnostic, InitCount,
-    InitDiagnostic, InitialContext, NumeralSite, PostconditionHeld, PostconditionOutcome, SpecLoc,
-    Stats, TableauError,
+    CheckError, CheckMessages, ConfigFault as SpecConfigFault, CoverageReport, DiagnosticStack,
+    EvaluationDiagnostic, InitCount, InitDiagnostic, InitialContext, NonBooleanInit, NumeralSite,
+    PostconditionHeld, PostconditionOutcome, SpecLoc, Stats, TableauError,
 };
 use warpspec_syntax::cfg::ErrorKind;
 use warpspec_value::{TlcError, TlcException};
@@ -115,7 +115,7 @@ impl Stream {
                 raised(error),
                 "",
             ),
-            Failure::AssumptionFalse(message) => self.emit(2104, 1, message),
+            Failure::AssumptionFalse(message) => self.emit(2104, 1, format_args!("{message}.")),
             Failure::Spec(message) => self.emit(1000, 1, message),
             Failure::Tableau(error) => self.tableau(error),
             Failure::NoNextAction(message) => self.emit(2115, 1, message),
@@ -229,6 +229,13 @@ impl Stream {
         {
             let suffix = format!("\nWhile working on the initial state:\n{}\n", state.text);
             self.nested(2102, &prefix, raised(&diagnostic.fault), &suffix);
+        } else if let Some(InitDiagnostic::Predicate { message, form, .. }) = diagnostic {
+            let code = match form {
+                NonBooleanInit::Uncoded => 1000,
+                NonBooleanInit::Found => 2247,
+                NonBooleanInit::Applied => 2248,
+            };
+            self.nested(1000, &prefix, (code, message), "");
         } else {
             self.nested(1000, &prefix, raised(error), "");
         }
@@ -338,10 +345,10 @@ impl Stream {
         } = row;
         match source {
             _ if *alone => self.emit(2216, 4, format_args!(":\n{variables}")),
-            Some(at) => self.emit(
+            Some(ActionSource { name, at }) => self.emit(
                 2217,
                 4,
-                format_args!("{number}: <{action} {at}>\n{variables}"),
+                format_args!("{number}: <{name} {at}>\n{variables}"),
             ),
             None => self.emit(2217, 4, format_args!("{number}: <{action}>\n{variables}")),
         }
@@ -352,12 +359,19 @@ impl Stream {
             TraceEnding::Stutters { number, .. } => {
                 self.emit(2218, 4, format_args!("{number}: Stuttering"));
             }
-            TraceEnding::BackTo { state, action } if self.0 => self.emit(
-                2122,
-                4,
-                format_args!("{state}: Back to state: <{action}>\n"),
-            ),
-            TraceEnding::BackTo { state, action } => {
+            TraceEnding::BackTo {
+                state,
+                action,
+                source,
+            } if self.0 => {
+                let at = source.map(|at| format!(" {at}")).unwrap_or_default();
+                self.emit(
+                    2122,
+                    4,
+                    format_args!("{state}: Back to state: <{action}{at}>\n"),
+                );
+            }
+            TraceEnding::BackTo { state, action, .. } => {
                 println!("Back to state {state}: <{action}>\n");
             }
         }
@@ -436,6 +450,7 @@ impl Stream {
             simulation,
             code,
             lasso,
+            unresolved,
         } = walked;
         let stats = &simulation.stats;
         let generated = stats.states_generated;
@@ -445,16 +460,19 @@ impl Stream {
             "Progress({count}) at {}: {generated} states generated, -1 distinct states found, -1 states left on queue.",
             now()
         );
-        self.emit(2209, 0, &progress);
+        if !unresolved {
+            self.emit(2209, 0, &progress);
+        }
         if *code == 0 {
             self.emit(2209, 0, &progress);
         }
-        if *code != 10 {
+        // a failed behavior prints the totals itself, and the others once the run ends
+        if *code != 10 && (!unresolved || stats.failing_trace.is_some()) {
             let seed = simulation.seed as i64;
             let aril = simulation.aril;
             self.emit(2210, 0, format_args!("The number of states generated: {generated}\nSimulation using seed {seed} and aril {aril}"));
         }
-        if *lasso {
+        if *lasso && !unresolved {
             self.emit(2209, 0, &progress);
         }
     }
@@ -513,6 +531,16 @@ impl Stream {
             format_args!(
                 "Finished computing initial states: {} states generated, with {} of them distinct.",
                 count.generated, count.distinct
+            ),
+        );
+    }
+    pub(crate) fn deepening(self, level: &Deepening) {
+        self.emit(
+            2205,
+            0,
+            format_args!(
+                "Starting level {}: {} states generated, {} distinct states found.",
+                level.depth, level.generated, level.distinct
             ),
         );
     }
@@ -656,24 +684,28 @@ impl Render for Tlc<'_> {
                 let id = match fault {
                     ConfigFault::ConstantCheck => 2230,
                     ConfigFault::MissingNext => 2232,
-                    ConfigFault::Other | ConfigFault::File(_) => BAD_CONFIG,
+                    ConfigFault::Spec(fault) => spec_config_code(*fault),
+                    ConfigFault::File(_) => BAD_CONFIG,
                 };
-                self.configuration(id, stop.message, &prints, warned)
+                self.startup(id, stop, &prints, warned)
             }
+            StopCause::Tautology { warned } => self.startup(2253, stop, &prints, warned),
             StopCause::Other
             | StopCause::NoEngine
+            | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
             | StopCause::Encoding { .. }
             | StopCause::RunnerEncoding(_)
                 if stop.tag.kind() == StopKind::Config =>
             {
-                self.configuration(BAD_CONFIG, stop.message, &prints, &[])
+                self.startup(BAD_CONFIG, stop, &prints, &[])
             }
             StopCause::Other
             | StopCause::NoEngine
+            | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
             | StopCause::Encoding { .. }
-            | StopCause::RunnerEncoding(_) => self.stopped(stop.tag, stop.message, &prints),
+            | StopCause::RunnerEncoding(_) => self.stopped(stop, &prints),
         }
     }
 
@@ -704,6 +736,23 @@ impl Render for Tlc<'_> {
 }
 
 const BAD_CONFIG: u16 = 5002;
+
+/// TLC's message code for a configuration error (`EC.TLC_CONFIG_*`)
+fn spec_config_code(fault: SpecConfigFault) -> u16 {
+    match fault {
+        SpecConfigFault::ReplacementArity => 2225,
+        SpecConfigFault::TakesArguments => 2228,
+        SpecConfigFault::Undefined => 2229,
+        SpecConfigFault::HasValue => 2230,
+        SpecConfigFault::MissingInit => 2231,
+        SpecConfigFault::IsConstant => 2233,
+        SpecConfigFault::NotBoolean => 2236,
+        SpecConfigFault::TriviallyFalse => 2237,
+        SpecConfigFault::ActionConjunct => 2239,
+        SpecConfigFault::NonConstantReplacement => 2281,
+        SpecConfigFault::General => BAD_CONFIG,
+    }
+}
 
 impl Tlc<'_> {
     fn stream(&self) -> Stream {
@@ -736,6 +785,7 @@ impl Tlc<'_> {
             }
             Item::InitDone(count) if dfid => s.dfid_init(*count),
             Item::InitDone(count) => s.init(*count),
+            Item::Deepening(level) => s.deepening(level),
             Item::Check(check) => s.check(check),
             Item::Coverage(coverage) => s.coverage(coverage, self.0.started.elapsed()),
             Item::Summary(stats) if dfid => {
@@ -875,10 +925,10 @@ impl Tlc<'_> {
     /// TLC's stop on the configuration, `id`, after what startup printed computing the
     /// constants and the warnings TLC printed then for the constant invariants it met first,
     /// `warned`
-    fn configuration(
+    fn startup(
         &self,
         id: u16,
-        message: &str,
+        stop: &StopNotice<'_>,
         prints: &[&Vec<String>],
         warned: &[String],
     ) -> ExitCode {
@@ -896,8 +946,8 @@ impl Tlc<'_> {
                 }
             }
         }
-        self.stream().emit(id, 1, message);
-        self.finish(StopKind::Config.exit_code())
+        self.stream().emit(id, 1, stop.message);
+        self.finish(stop.tag.kind().exit_code())
     }
 
     /// TLC's stop on a cfg file it could not read
@@ -916,7 +966,13 @@ impl Tlc<'_> {
         }
     }
 
-    fn stopped(&self, tag: StopTag, message: &str, prints: &[&Vec<String>]) -> ExitCode {
+    fn stopped(&self, stop: &StopNotice<'_>, prints: &[&Vec<String>]) -> ExitCode {
+        let StopNotice {
+            tag,
+            message,
+            ref cause,
+            ..
+        } = *stop;
         let kind = tag.kind();
         let live = self.0.live().started();
         if !live {
@@ -935,10 +991,15 @@ impl Tlc<'_> {
         prints.iter().for_each(|p| self.print(p));
         if kind == StopKind::Spec && !live {
             self.start(&[], None);
+            // TLC raises SANY's rejection of the module it generates as its own assertion
+            let (id, sep) = match cause {
+                StopCause::GeneratedModule => (2171, ""),
+                _ => (3002, "\n"),
+            };
             self.stream().emit(
-                3002,
+                id,
                 1,
-                format_args!("Parsing or semantic analysis failed.\n{message}"),
+                format_args!("Parsing or semantic analysis failed.{sep}{message}"),
             );
         } else {
             self.stream().emit(1000, 1, message);

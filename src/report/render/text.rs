@@ -113,6 +113,7 @@ fn traced_answer(finished: &Finished<'_>) {
             Item::Check(check) => plain.check(check),
             Item::Summary(stats) => println!("{}", totals(stats)),
             Item::InitDone(_)
+            | Item::Deepening(_)
             | Item::Coverage(_)
             | Item::Message(
                 Message::Startup(_)
@@ -161,6 +162,9 @@ impl Text<'_> {
             // what is false beside a temporal property's error is no message of its own
             Item::Message(Message::Failed(Failure::Initial { .. }))
                 if matches!(resolved.answer.verdict(), Verdict::InitTemporalError { .. }) => {}
+            Item::Message(Message::Failed(failure @ Failure::AssumptionFalse(_))) => {
+                tlc::PLAIN.failure(failure);
+            }
             Item::Message(Message::Failed(_)) => {
                 println!("{}", resolved.message);
                 trace(finished);
@@ -178,6 +182,7 @@ impl Text<'_> {
             Item::Check(check) => brief_check(check),
             Item::Summary(stats) => self.totals(resolved, stats),
             Item::InitDone(_)
+            | Item::Deepening(_)
             | Item::Behavior(_)
             | Item::Row(_)
             | Item::Ending(_)

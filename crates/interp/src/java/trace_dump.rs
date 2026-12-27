@@ -4,14 +4,14 @@
 use warpspec_tlc_value::file::{FileWriter, Identity, Unopened};
 use warpspec_tlc_value::order::fields_in_tlc_order;
 
-use super::JavaNative;
-use crate::action::{Label, LabelArgs};
+use super::{JavaNative, StepAction, unnamed_action};
+use crate::action::LabelArgs;
 use crate::diag::{TraceDump, TraceFormat};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::execution::Behavior;
 use crate::finalize::DumpWrite;
-use crate::load::{SpecEntry, SpecLoc};
+use crate::load::SpecEntry;
 use crate::value::Value;
 
 impl TraceFormat {
@@ -49,7 +49,7 @@ impl Machine<'_> {
         let budget = self.budget();
         let i = &self.prog.interner;
         // the command line's POSTCONDITIONs run before the one that writes the spec
-        let trace = self.recorded(behavior, false, |label| self.dumped_action(label))?;
+        let trace = self.recorded(behavior, false, |action| self.dumped_action(action))?;
         let path = i.atom(&dump.path);
         let written = match &dump.format {
             TraceFormat::Json => {
@@ -130,20 +130,11 @@ impl Machine<'_> {
 
     /// TLC's record of the action a dumped step took: its name, where it is, and the values
     /// it was called with
-    fn dumped_action(&self, label: &Option<Label>) -> R<Value> {
+    fn dumped_action(&self, action: StepAction<'_>) -> R<Value> {
         let refuse = |why: String| Fault::unsupported(format!("a trace dump whose step {why}"));
-        let Some(label) = label else {
+        let StepAction::Taken(Some(label)) = action else {
             // a stutter on an initial state, which no action reached
-            return self.spec_entry_record(&SpecEntry {
-                name: "UnnamedAction".into(),
-                loc: SpecLoc {
-                    module: "--TLA+ BUILTINS--".into(),
-                    begin_line: 0,
-                    begin_col: 0,
-                    end_line: 0,
-                    end_col: 0,
-                },
-            });
+            return self.spec_entry_record(&unnamed_action());
         };
         let sites = self.prog.sites.as_ref();
         let site = sites.and_then(|s| s.action(&label.name));

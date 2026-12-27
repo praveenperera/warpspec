@@ -13,10 +13,11 @@
 
 use std::fmt;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use color_eyre::eyre::{Result, WrapErr, bail, eyre};
+use color_eyre::eyre::{Report, Result, WrapErr, bail, eyre};
 use sha2::{Digest, Sha256};
 use warpspec_abi::wire::claim::Request;
 use warpspec_gen::pipeline::{CompileTarget, CompiledPackage, ModelPurpose};
@@ -55,6 +56,26 @@ impl fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// The runner needs cargo to compile it, and none is installed where the check looks
+#[derive(Debug)]
+pub struct NoCargo;
+
+impl NoCargo {
+    /// What makes the check work
+    pub const HINT: &str = "install Rust from https://rustup.rs, or leave out --cpu-backend rustc";
+}
+
+impl fmt::Display for NoCargo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "--cpu-backend rustc compiles the model with cargo, and cargo is not on PATH"
+        )
+    }
+}
+
+impl std::error::Error for NoCargo {}
 
 /// The generated model of a verified CPU package, for one request
 #[derive(Debug)]
@@ -242,7 +263,10 @@ impl Source {
         // deeply nested generated successor code overflows rustc's default stack
         .env("RUST_MIN_STACK", (256u64 << 20).to_string())
         .env("TLA_SWEEP_MODELS", &list);
-        let out = super::proc::output(&mut cmd).wrap_err("run cargo")?;
+        let out = super::proc::output(&mut cmd).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => Report::new(NoCargo),
+            _ => Report::new(e).wrap_err("run cargo"),
+        })?;
         if !out.status.success() {
             bail!(
                 "building the runner failed ({}):\n{}",

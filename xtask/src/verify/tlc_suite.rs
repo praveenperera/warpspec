@@ -822,6 +822,7 @@ impl SuiteStop {
                 StopKind::Spec
                 | StopKind::Config
                 | StopKind::InvariantLevel
+                | StopKind::Tautology
                 | StopKind::Build
                 | StopKind::GpuUnavailable,
             )

@@ -34,11 +34,13 @@ use crate::diag::{ContinueFailure, ContinueKind, TraceDump};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, TraceBinding};
-use crate::fingerprint::view_value;
+use crate::fingerprint::{view_uses, view_value};
 use crate::list::List;
 use crate::load::view::ViewLabels;
 use crate::load::{Program, ProgramCheck};
 use crate::render::{ShownState, show_record, show_state};
+use crate::simulate::Walked;
+use crate::uses::Uses;
 use crate::value::{Atom, Dom, Items, Value};
 
 /// One state of a printed trace as TLC shows it
@@ -824,6 +826,23 @@ fn view_fault(view: &str, f: Fault) -> Fault {
     ))
 }
 
+/// Refuses `-view` with a VIEW that may give or do something else each time TLC evaluates it to
+/// print a state. Startup has run, so a definition TLC computed there is the value it holds
+pub(crate) fn admit_view(m: &Machine<'_>) -> Result<(), Stop> {
+    let (Some(trace), Some(uses)) = (&m.prog.view_trace, view_uses(m.prog)) else {
+        return Ok(());
+    };
+    // a definition TLC keeps no value of may draw, which the row checks as it is printed
+    let uses = uses.without(Uses::DRAWS);
+    if uses.observable() || uses.varies() {
+        return Err(Stop::Unsupported(format!(
+            "-view with the VIEW {}, whose value or effects depend on when TLC evaluates it to print a state",
+            trace.name
+        )));
+    }
+    Ok(())
+}
+
 /// The row of a state TLC prints without an ALIAS: by the VIEW under `-view`, or raw
 fn state_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
     let Some(trace) = &m.prog.view_trace else {
@@ -1039,12 +1058,20 @@ pub(crate) struct TraceSteps<'a> {
     pub(crate) close: Option<&'a ClosingStep>,
 }
 
+/// The action a lasso closes by
+#[derive(Clone)]
+pub(crate) enum ClosingAction {
+    /// The one that takes the step, none for a stutter on an initial state, which no action
+    /// reached
+    Taken(Option<Label>),
+    /// No action: TLC's simulator records a stutter as its `Action.UNKNOWN`
+    Unnamed,
+}
+
 /// The step a lasso closes with, which TLC's counterexample records as one more
 #[derive(Clone)]
 pub(crate) struct ClosingStep {
-    /// The action that takes it, none for a stutter on an initial state, which no action
-    /// reached
-    pub(crate) action: Option<Label>,
+    pub(crate) action: ClosingAction,
     /// The state it goes back to, the last itself for a stutter
     pub(crate) to: usize,
 }
@@ -1086,12 +1113,23 @@ impl LassoStates {
         let last = self.states.len().saturating_sub(1);
         match self.close {
             LassoClose::BackTo(to) => ClosingStep {
-                action: self.back.clone(),
+                action: ClosingAction::Taken(self.back.clone()),
                 to,
             },
             LassoClose::Stutter => ClosingStep {
-                action: self.actions.last().cloned().flatten(),
+                action: ClosingAction::Taken(self.actions.last().cloned().flatten()),
                 to: last,
+            },
+        }
+    }
+
+    /// The step a simulated behavior's lasso closes with, whose stutter names no action
+    fn simulated_closing(&self) -> ClosingStep {
+        match self.close {
+            LassoClose::BackTo(_) => self.closing(),
+            LassoClose::Stutter => ClosingStep {
+                action: ClosingAction::Unnamed,
+                ..self.closing()
             },
         }
     }
@@ -1885,8 +1923,7 @@ pub(crate) fn finish_walk(
     walk: &crate::simulate::WalkResult,
 ) -> Result<Finalized, Stop> {
     let f = Finalizers::configured(m.prog);
-    let states = &walk.states;
-    let mut alias = None;
+    let states = walk.walked.states();
     let counts = SearchCounts {
         generated: walk.stats.states_generated,
         initial: walk.stats.initial.map_or(0, |i| i.0),
@@ -1896,46 +1933,55 @@ pub(crate) fn finish_walk(
         duration: walk.stats.seconds as u64,
     };
     f.begin(m);
-    if !matches!(walk.verdict, Verdict::Passed) {
+    // the simulator checks its initial states as the breadth-first search does, and reads the
+    // POSTCONDITIONs there before any behavior starts
+    if let (Walked::Initial(state), Verdict::Violated { .. }) = (&walk.walked, &walk.verdict) {
+        let failure = InitialFailure::new(f.has_alias(), f.has_checks());
+        return f.initial(m, failure, state, counts).map_err(stop);
+    }
+    let started = walk.stats.initial.is_some();
+    let failed = !matches!(walk.verdict, Verdict::Passed);
+    let mut rows = None;
+    if failed {
         f.emit(m, OutputEvent::Header);
-        if walk.stats.initial.is_some()
+        if started
             && !states.is_empty()
             && !matches!(walk.verdict, Verdict::LivenessViolated { .. })
         {
             f.emit(m, OutputEvent::Behavior);
         }
-        if let Some(cfg) = &f.alias
-            && walk.stats.initial.is_some()
-            && !states.is_empty()
-        {
-            alias = Some(AliasedTrace {
-                name: cfg.name.clone(),
-                rows: Vec::new(),
-            });
+        if f.alias.is_some() && started && !states.is_empty() {
+            rows = Some(Rows::default());
         }
         for k in 0..states.len() {
-            if let Some(a) = &mut alias {
-                let request = ShowRequest::simulation(k, states.len()).expect("row in trace");
-                a.rows.push(
-                    f.row(m, request, states, counts, WholeLast::Yes)
-                        .map_err(stop)?,
-                );
+            if let Some(rows) = &mut rows {
+                let row = f.simulated(k, states, |r| f.row(m, r, states, counts, WholeLast::Yes));
+                rows.push(row.map_err(stop)?);
             }
             f.emit(m, OutputEvent::Row);
         }
     }
-    let (postconditions, trace_dumps) = if f.has_checks()
-        && fin::finalizers_follow(CheckMode::Simulate, verdict_end(&walk.verdict))
-        && walk.stats.initial.is_some()
-    {
-        let post = fin::Postconditions::after_success(tlc_workers(m), StopCounts::AtStop(counts));
-        // a walk refuses `-dumpTrace` before it starts, so this trace is never written
-        let dumped = DumpedTrace::Unknown("a simulated behavior");
-        f.postconditions(m, post, Counterexample::Empty, dumped)
-            .map_err(stop)?
-    } else {
-        (f.not_run(), Vec::new())
-    };
+    let alias = (rows.zip(f.alias.as_ref())).map(|(rows, cfg)| AliasedTrace {
+        name: cfg.name.clone(),
+        rows: rows.0,
+    });
+    let end = verdict_end(&walk.verdict);
+    let counterexample = match started {
+        true => f.simulated_counterexample(m, &walk.walked, end, counts),
+        false => Ok(Counterexample::Empty),
+    }
+    .map_err(stop)?;
+    let (postconditions, trace_dumps) =
+        if f.has_checks() && started && fin::finalizers_follow(CheckMode::Simulate, end) {
+            let post =
+                fin::Postconditions::after_simulation(tlc_workers(m), StopCounts::AtStop(counts));
+            // a walk refuses `-dumpTrace` before it starts, so this trace is never written
+            let dumped = DumpedTrace::Unknown("a simulated behavior");
+            f.postconditions(m, post, counterexample, dumped)
+                .map_err(stop)?
+        } else {
+            (f.not_run(), Vec::new())
+        };
     Ok(Finalized {
         alias,
         postconditions,
@@ -1943,6 +1989,69 @@ pub(crate) fn finish_walk(
         transcript: f.transcript(m),
         witness: WitnessOutcome::NotScheduled,
     })
+}
+
+impl Finalizers {
+    /// `show` on state `k` of the simulated behavior through `states`
+    fn simulated<T>(
+        &self,
+        k: usize,
+        states: &[List<Value>],
+        show: impl FnOnce(ShowRequest<'_>) -> R<T>,
+    ) -> R<T> {
+        let request = ShowRequest::simulation(k, states.len())
+            .ok_or_else(|| Fault::Internal("a simulated row past its behavior".into()))?;
+        show(request)
+    }
+
+    /// The counterexample TLC's simulator reads its POSTCONDITIONs with. It builds a finite
+    /// behavior's whether any reads it or not, evaluating the ALIAS on each state again once
+    /// the behavior is printed
+    fn simulated_counterexample(
+        &self,
+        m: &Machine<'_>,
+        walked: &Walked,
+        end: CheckEnd,
+        counts: SearchCounts,
+    ) -> R<Counterexample> {
+        let reported = end.counterexample_on_console(CheckMode::Simulate);
+        Ok(match walked {
+            Walked::Nothing | Walked::Initial(_) => Counterexample::Empty,
+            Walked::Finite { states, actions } => {
+                let steps = TraceSteps {
+                    actions,
+                    reported,
+                    close: None,
+                };
+                let shown = if self.alias.is_some() {
+                    let mut values = Values::default();
+                    for k in 0..states.len() {
+                        let row =
+                            self.simulated(k, states, |r| self.alias_row(m, r, states, counts))?;
+                        values.push(row);
+                    }
+                    values.values(m, states)?
+                } else {
+                    Some(records(m, states)?)
+                };
+                match shown {
+                    Some(shown) => Counterexample::States(steps.behavior(shown)?),
+                    None => Counterexample::Unreadable,
+                }
+            }
+            // the simulator's liveness checker fails on a state its ALIAS replaced
+            Walked::Lasso(_) if self.alias.is_some() => Counterexample::Lasso,
+            Walked::Lasso(lasso) => {
+                let closing = lasso.simulated_closing();
+                let steps = TraceSteps {
+                    actions: &lasso.actions,
+                    reported,
+                    close: Some(&closing),
+                };
+                Counterexample::States(steps.behavior(records(m, &lasso.states)?)?)
+            }
+        })
+    }
 }
 
 #[cfg(test)]

@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpDef, OpId};
 use warpspec_sema::level::Level;
 use warpspec_sema::plan::{
-    BehaviorSelection, CfgOp, ConfigReference, ConfigSteps, GeneratedModule, StartupError,
-    StartupStep,
+    BehaviorSelection, CfgOp, ConfigError, ConfigFault, ConfigReference, ConfigSteps,
+    GeneratedModule, StartupError, StartupStep,
 };
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::{AppliedParameters, Resolver};
@@ -21,7 +21,7 @@ use super::super::effects::{
 };
 use super::super::passed_operators::PassedOperators;
 use super::super::possible::{PossibleChecks, ProgramCheck};
-use super::super::program::{FingerprintSource, InitSource, LoadMode, PropPart, SpecConstant};
+use super::super::program::{InitSource, LoadMode, PropPart, SpecConstant, SpecEntry};
 use super::super::spec_close::{ClosedBinding, ClosedPart};
 use super::super::spec_scope::{SpecItem, SpecPart, SpecParts};
 use super::super::spec_walk::Part;
@@ -30,7 +30,7 @@ use super::super::{
 };
 use super::index::Substitution;
 use super::resolve::Resolved;
-use crate::check::Stop;
+use crate::check::{SpecError, Stop};
 use crate::constraints::WrittenConstraints;
 use crate::eval::CachePlan;
 
@@ -50,7 +50,7 @@ fn startup_error(stop: Stop) -> StartupError {
     match stop {
         Stop::Config(m) => StartupError::Config(m),
         Stop::ConstantCheck { message } => StartupError::ConstantCheck(message),
-        Stop::Spec(m) => StartupError::Spec(m),
+        Stop::Spec(SpecError::Generated(m)) => StartupError::GeneratedModule(m),
         Stop::Unsupported(m) => StartupError::Unsupported(m),
         other => unreachable!("non-loading error {other:?}"),
     }
@@ -125,11 +125,11 @@ pub(super) struct Checked<'a> {
     pub(super) init: Option<Expr>,
     pub(super) next: Option<Expr>,
     pub(super) init_sources: Vec<InitSource>,
-    pub(super) fingerprint_source: Option<FingerprintSource>,
     pub(super) spec_checks: Vec<SpecConstant>,
     pub(super) spec_action: Option<Ast>,
     pub(super) spec_split: Option<Expr>,
     pub(super) spec_init_names: Option<Vec<String>>,
+    pub(super) last_init: Option<SpecEntry>,
     pub(super) spec_next_name: Option<String>,
     pub(super) fairness: Vec<Expr>,
     pub(super) prop_parts: Vec<PropPart>,
@@ -160,6 +160,7 @@ impl<'a> Resolved<'a> {
         let mut init_sources = Vec::new();
         let mut fairness = Vec::new();
         let mut spec_init_names: Option<Vec<String>> = None;
+        let mut last_init = None;
         let mut spec_next_name: Option<String> = None;
         let mut spec_action = None;
         let mut spec_split = None;
@@ -171,7 +172,6 @@ impl<'a> Resolved<'a> {
         let mut view_trace = None;
         let init;
         let next;
-        let fingerprint_source;
         let possible_checks;
         let view;
         let view_projection;
@@ -301,24 +301,32 @@ impl<'a> Resolved<'a> {
                 match loader.root_name(n.as_str())? {
                     RootName::Definition(id, d) if d.params.is_empty() => Ok(id),
                     RootName::Definition(..) if matches!(field, CfgField::Property) => Err(config(
+                        ConfigFault::TakesArguments,
                         format!("TLC requires {n} not to take any argument."),
                     )),
-                    RootName::Definition(..) => Err(config(format!(
-                        "TLC requires {word} not to take any argument, but one was given: {n}"
-                    ))),
+                    RootName::Definition(..) => Err(config(
+                        ConfigFault::TakesArguments,
+                        format!(
+                            "TLC requires {word} not to take any argument, but one was given: {n}"
+                        ),
+                    )),
                     RootName::Value(_) if matches!(field, CfgField::Symmetry) => Err(unsupported(
                         format!("the SYMMETRY {n}, which names a value rather than a definition"),
                     )),
-                    RootName::Value(_) => {
-                        Err(config(format!("The {word} {n} cannot be a constant.")))
-                    }
+                    RootName::Value(_) => Err(config(
+                        ConfigFault::IsConstant,
+                        format!("The {word} {n} cannot be a constant."),
+                    )),
                     RootName::Undefined if loader.proof => Err(unsupported(format!(
                         "the {} {n} named in the cfg, which a standard module the interpreter skips may define",
                         field.cfg_word()
                     ))),
-                    RootName::Undefined => Err(config(format!(
-                        "The {word} {n} specified in the configuration file\nis not defined in the specification."
-                    ))),
+                    RootName::Undefined => Err(config(
+                        ConfigFault::Undefined,
+                        format!(
+                            "The {word} {n} specified in the configuration file\nis not defined in the specification."
+                        ),
+                    )),
                 }
             };
 
@@ -350,11 +358,11 @@ impl<'a> Resolved<'a> {
                     invariants.push((n.name.clone(), expr));
                 }
             }
-            let mut init_level = Level::Constant;
             let (raw_init, raw_next) = if let Some(s) = &cfg.specification {
                 let behavior = (|| {
                     if cfg.init.is_some() || cfg.next.is_some() {
                         return Err(config(
+                            ConfigFault::General,
                             "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
                         ));
                     }
@@ -366,12 +374,16 @@ impl<'a> Resolved<'a> {
                             d
                         }
                         RootName::Definition(..) => {
-                            return Err(config(format!(
-                                "TLC requires {s} not to take any argument."
-                            )));
+                            return Err(config(
+                                ConfigFault::TakesArguments,
+                                format!("TLC requires {s} not to take any argument."),
+                            ));
                         }
                         RootName::Value(Held { shown, .. }) => {
-                            return Err(config(format!("The value of {s} is equal to {shown}")));
+                            return Err(config(
+                                ConfigFault::HasValue,
+                                format!("The value of {s} is equal to {shown}"),
+                            ));
                         }
                         RootName::Undefined if loader.proof => {
                             return Err(unsupported(format!(
@@ -379,9 +391,12 @@ impl<'a> Resolved<'a> {
                             )));
                         }
                         RootName::Undefined => {
-                            return Err(config(format!(
-                                "The name {s} specified in the configuration file\nis not defined in the specification."
-                            )));
+                            return Err(config(
+                                ConfigFault::Undefined,
+                                format!(
+                                    "The name {s} specified in the configuration file\nis not defined in the specification."
+                                ),
+                            ));
                         }
                     };
                     let SpecParts {
@@ -432,14 +447,17 @@ impl<'a> Resolved<'a> {
                     let mut inits = inits
                         .into_iter()
                         .map(|p| {
-                            let part = loader.close_part(p)?;
-                            let bare = part.around.is_empty();
-                            let e = evaluated(part)?;
-                            // TLC bounds a predicate in the context of the LETs around it, as
-                            // `spec_conjunct` did, not as a LET whose definitions count
-                            if bare {
-                                init_level = init_level.max(level(&e));
-                            }
+                            // `spec_conjunct` already bounded it at SANY's level, which leaves
+                            // out an argument its operator never uses
+                            let e = evaluated(loader.close_part(p)?)?;
+                            locations.borrow_mut().unwrap_predicate(&e);
+                            last_init = match p.global_name() {
+                                Some(n) => loader.def_spec_entry(&n),
+                                None => locations
+                                    .borrow()
+                                    .predicate(&e)
+                                    .map(SpecEntry::unnamed_init),
+                            };
                             Ok(e)
                         })
                         .collect::<L<Vec<_>>>()?;
@@ -467,6 +485,7 @@ impl<'a> Resolved<'a> {
                         ))));
                     init_sources.extend(loader.init_source(&loader.defs[id.index()].body));
                     spec_init_names = Some(vec![n.name.clone()]);
+                    last_init = loader.def_spec_entry(&n.name);
                     schedule(&mut fields.behavior, written(id))
                 });
                 let next = cfg.next.as_ref().and_then(|n| {
@@ -494,11 +513,8 @@ impl<'a> Resolved<'a> {
                 (init, next)
             };
             if cfg.specification.is_none()
-                && let Some(i) = &raw_init
+                && raw_init.as_ref().is_some_and(|i| level(i) > Level::State)
             {
-                init_level = level(i);
-            }
-            if init_level > Level::State {
                 fields
                     .behavior
                     .push(StartupStep::Fail(StartupError::Unsupported(
@@ -508,17 +524,6 @@ impl<'a> Resolved<'a> {
             // keep a missing Init distinct until startup knows which checks still require it
             init = raw_init;
             next = raw_next;
-            fingerprint_source = spec_init_names.as_deref().and_then(|names| {
-                let [name] = names else { return None };
-                let (_, def) = loader.root_definition(name)?;
-                let Ast::Bin("=", _, rhs) = &def.body else {
-                    return None;
-                };
-                match &**rhs {
-                    Ast::Ident(_) => Some(FingerprintSource::Constant),
-                    _ => loader.locate(rhs).map(FingerprintSource::Expression),
-                }
-            });
 
             let mut unchecked = Vec::new();
             let mut opaque_asts: Vec<(&Ast, usize)> = Vec::new();
@@ -537,7 +542,7 @@ impl<'a> Resolved<'a> {
                         ))
                     };
                     let mut parts = Vec::new();
-                    loader.safety_parts(n.as_str(), &d.body, true, &mut parts, 0)?;
+                    loader.safety_parts(n.as_str(), &d.body, &mut parts, 0)?;
                     let has_opaque = parts.iter().any(|p| matches!(p, Part::Opaque { .. }));
                     if opts.skip_liveness && !has_opaque {
                         // only []P stays checked, as an invariant; initial, action and temporal
@@ -588,13 +593,12 @@ impl<'a> Resolved<'a> {
                                 });
                                 n_temporal += 1;
                             }
-                            Part::Opaque { name, whole, ast } => {
+                            Part::Opaque { name, ast } => {
                                 let expr = Box::new(top(ast)?);
                                 opaque_asts.push((ast, prop_parts.len()));
                                 prop_parts.push(PropPart::Opaque {
                                     property: n.name.clone(),
                                     name,
-                                    whole,
                                     expr,
                                 });
                                 n_temporal += 1;
@@ -707,9 +711,9 @@ impl<'a> Resolved<'a> {
                             fields
                                 .possible
                                 .push(StartupStep::ValidatePossible(std::mem::take(&mut possible)));
-                            fields.possible.push(StartupStep::Fail(StartupError::Config(format!(
+                            fields.possible.push(StartupStep::Fail(StartupError::Config(ConfigError::new(ConfigFault::HasValue, format!(
                                 "The possible of {n} is equal to a temporal formula; only state- and action-level predicates are supported"
-                            ))));
+                            )))));
                             break;
                         }
                     }
@@ -898,11 +902,11 @@ impl<'a> Resolved<'a> {
             init,
             next,
             init_sources,
-            fingerprint_source,
             spec_checks,
             spec_action,
             spec_split,
             spec_init_names,
+            last_init,
             spec_next_name,
             fairness,
             prop_parts,

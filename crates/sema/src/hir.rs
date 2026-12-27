@@ -683,12 +683,6 @@ impl JavaNative {
     pub fn reach(self) -> OverrideEffect {
         self.id().operator().effect
     }
-
-    /// The operator TLC computes in Java, where its `minLevel` is above constant
-    pub fn level_op(self) -> Option<crate::level::JavaOp> {
-        let (module, op) = self.source()?;
-        crate::level::JavaOp::in_module(module, op)
-    }
 }
 
 /// A bound of `\E`, `\A`, `CHOOSE`, a set or function constructor: one name, or a tuple of

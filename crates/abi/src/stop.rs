@@ -15,6 +15,8 @@ pub enum StopKind {
     Config,
     /// An invariant is not a state predicate
     InvariantLevel,
+    /// No behavior can violate the PROPERTYs (TLC exit 77)
+    Tautology,
     /// The generator refused the spec.
     Generation,
     /// Compiling the runner or GPU kernels failed.
@@ -39,6 +41,7 @@ impl StopKind {
             Self::Spec => 150,
             Self::Config => 151,
             Self::InvariantLevel => 76,
+            Self::Tautology => 77,
             Self::Usage
             | Self::Generation
             | Self::Build
@@ -57,6 +60,7 @@ impl StopKind {
             Self::Spec => "spec",
             Self::Config => "config",
             Self::InvariantLevel => "invariant_level",
+            Self::Tautology => "tautology",
             Self::Generation => "generation",
             Self::Build => "build",
             Self::GpuUnavailable => "gpu_unavailable",
@@ -73,6 +77,7 @@ impl StopKind {
             "spec" => Some(Self::Spec),
             "config" => Some(Self::Config),
             "invariant_level" => Some(Self::InvariantLevel),
+            "tautology" => Some(Self::Tautology),
             "generation" => Some(Self::Generation),
             "build" => Some(Self::Build),
             "gpu_unavailable" => Some(Self::GpuUnavailable),

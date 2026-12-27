@@ -17,6 +17,7 @@ use warpspec_sema::overrides::OverrideEffect;
 
 use crate::eval::{Binding, Closure, Env, Frame, Machine, NAMED_PREFIX};
 use crate::live::ResolvedProps;
+use crate::load::Program;
 
 /// What evaluating something may do beyond computing a value, as a set of kinds of effect and
 /// dependency
@@ -259,6 +260,20 @@ pub(crate) struct Analysis {
 impl Analysis {
     /// The analysis of the operators `ops`, whose string literals `names` holds
     pub(crate) fn new(ops: &[OpDef], names: &Names) -> Self {
+        Self::beyond(ops, names, |_| false)
+    }
+
+    /// The analysis of `prog`'s operators once startup computed its definitions: a use of one
+    /// whose value TLC keeps reads that value and does nothing its body does
+    pub(crate) fn after_startup(prog: &Program) -> Self {
+        Self::beyond(prog.hir.ops.as_slice(), &prog.uses.names, |id| {
+            prog.cache(id).holds_value()
+        })
+    }
+
+    /// The analysis of `ops`, where those `held` do nothing
+    fn beyond(ops: &[OpDef], names: &Names, held: impl Fn(OpId) -> bool) -> Self {
+        let held: Vec<bool> = (0..ops.len()).map(|i| held(OpId::from_index(i))).collect();
         let mut analysis = Self {
             ops: vec![Uses::NONE; ops.len()],
             regs: vec![Registers::default(); ops.len()],
@@ -267,7 +282,7 @@ impl Analysis {
         // the summaries only grow, so the walk ends once a pass changes none
         loop {
             let mut changed = false;
-            for (i, op) in ops.iter().enumerate() {
+            for (i, op) in ops.iter().enumerate().filter(|(i, _)| !held[*i]) {
                 let uses = analysis.ops[i].with(analysis.expr(&op.body));
                 let regs = analysis.regs[i].clone().join(analysis.registers(&op.body));
                 if uses != analysis.ops[i] || regs != analysis.regs[i] {

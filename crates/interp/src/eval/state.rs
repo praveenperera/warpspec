@@ -6,6 +6,7 @@ use std::rc::{Rc, Weak};
 
 use warpspec_sema::hir::{ExprId, OpId};
 use warpspec_sema::jvm::EnumerableRandom;
+use warpspec_tlc_value::memory::admit_hashmap_insert;
 
 use crate::check::{CheckMessages, InitDiagnostic};
 use crate::check::{PrintPhase, Printing};
@@ -15,13 +16,14 @@ use crate::eval::closures::Closures;
 use crate::eval::env::Frame;
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::LazyFunEntry;
-use crate::eval::registers::{Draws, Register, Shared, StartupDraws, TlcCacheKey};
+use crate::eval::registers::{CacheKey, Draws, Register, Shared, StartupDraws};
 use crate::eval::startup::Folding;
 use crate::execution::FinalizerRole;
 use crate::java::PendingWrite;
 use crate::level::Level;
 use crate::memory::{BudgetedVec, Gate};
 use crate::simulate::WalkContext;
+use crate::tlc_eval::Placement;
 use crate::value::{Atom, Cutoff, LazySet, PendingFunction, Value};
 
 #[derive(Clone, Copy, Debug)]
@@ -186,8 +188,9 @@ pub(crate) struct StartupState {
     pub(super) environment_loaded: Cell<bool>,
     /// Whether startup observed the run's worker count or walk parameters via `TLCGet("config")`
     pub(crate) observed_run_config: Cell<bool>,
-    /// Tool.getActions uses TLCState.Empty before any checker owns registers
-    pub(crate) splitting_actions: Cell<bool>,
+    /// Whether startup is unrolling a PROPERTY's quantifiers or splitting Next into actions, both
+    /// of which TLC does on `TLCState.Empty` before any checker owns registers
+    pub(crate) splitting: Cell<bool>,
     /// The model values `TLCModelValue` made, which CBOR's decoder reads back
     pub(crate) made_models: RefCell<HashSet<String>>,
     /// The model values `TLCModelValue` made, in creation order (for TLCFP / IOSerialize)
@@ -205,24 +208,49 @@ pub(crate) struct LazyArena<'p> {
     pub(super) depth: Cell<u32>,
     /// TLC carries KeepLazy into expressions nested in the target of an application
     pub(super) keep: Cell<bool>,
+    /// Whether this machine, or the startup it continues, built a function TLC would still
+    /// hold unbuilt there, after which a built function does not show which of the two TLC has
+    pub(crate) built_early: Cell<bool>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
     /// lazy evaluation; drained when `depth` unwinds to 0 to break indirect `Rc` cycles
     pub(super) cyclic_frames: RefCell<Vec<Weak<Frame<'p>>>>,
 }
 
-/// `TLCExt!TLCCache`
+/// The values TLC computes once for the run, of `TLCExt!TLCCache` and `TLCEval`
 #[derive(Default)]
 pub(crate) struct TlcCache {
-    /// Constant-level memo table keyed by `(expression, closure_val)`
     #[allow(clippy::mutable_key_type)]
-    pub(crate) values: RefCell<HashMap<TlcCacheKey, Value>>,
+    pub(crate) values: RefCell<HashMap<CacheKey, Value>>,
     /// SANY's level of each expression `TLCExt!TLCCache` caches, by its node, which is
     /// the same wherever it is evaluated, as it reads the definition it is written in as
     /// written
     pub(crate) levels: RefCell<HashMap<ExprId, Level>>,
+    /// How each `TLCEval` is computed where TLC's context binds nothing
+    pub(crate) placements: RefCell<HashMap<ExprId, Placement>>,
 }
 
 impl<'p> Machine<'p> {
+    /// The value `key` names, from `compute` where the run has not kept it yet. An error is
+    /// not kept
+    pub(crate) fn once_per_run(
+        &self,
+        key: CacheKey,
+        compute: impl FnOnce() -> R<Value>,
+    ) -> R<Value> {
+        if let Some(hit) = self.tlc_cache.values.borrow().get(&key) {
+            self.log_shared(|| Shared::CacheHit(key.clone()));
+            return Ok(hit.clone());
+        }
+        let value = compute()?;
+        self.log_shared(|| Shared::CacheFill(key.clone()));
+        let mut kept = self.tlc_cache.values.borrow_mut();
+        let next_len = kept.len() + 1;
+        admit_hashmap_insert(&mut kept, key, value.clone(), &self.limits.memory, || {
+            format!("{next_len} values kept for the run")
+        })?;
+        Ok(value)
+    }
+
     /// Moves evaluation to `stage`. What prints after the first move out of startup is Init's
     pub(crate) fn enter_stage(&self, stage: Stage) {
         let cell = &self.stage;

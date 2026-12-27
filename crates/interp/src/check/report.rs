@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 use serde_json::Value as Json;
@@ -31,6 +32,9 @@ pub struct Stats {
     pub queue: u64,
     /// Widest expanded level, zero when no level width was recorded
     pub widest_level: u64,
+    /// How many workers the interpreter's own search could expand states on, one where the
+    /// spec or the check keeps it in TLC's order; none where a compiled search counted these
+    pub workers: Option<NonZeroU32>,
     pub seconds: f64,
 }
 
@@ -101,6 +105,15 @@ impl Outdegree {
     }
 }
 
+/// The conjunct of Init that TLC's simulator names on an initial state
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialAction {
+    /// The definition it names, or TLC's caption for a predicate written in place
+    pub name: String,
+    /// Its source range
+    pub at: String,
+}
+
 /// Facts recorded by the checker for the message stream, including on a passing run
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckMessages {
@@ -115,6 +128,9 @@ pub struct CheckMessages {
     pub temporal: Option<usize>,
     /// Source ranges for trace captions, absent where a name covers different actions
     pub diagnostic_actions: BTreeMap<String, Option<String>>,
+    /// The action of Init a simulated trace's first state shows, where the spec's source is
+    /// known. A search keeps no action on an initial state, so its traces have none
+    pub initial_action: Option<InitialAction>,
     /// The exception caught while replaying the failing action or successor check
     pub evaluation: Option<Box<EvaluationDiagnostic>>,
     /// The selected liveness solution requires a warning on a stuttering loop

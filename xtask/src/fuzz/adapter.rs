@@ -548,6 +548,7 @@ impl Stopped {
             StopTag::Kind(
                 StopKind::Usage
                 | StopKind::InvariantLevel
+                | StopKind::Tautology
                 | StopKind::Generation
                 | StopKind::Build
                 | StopKind::GpuUnavailable

@@ -137,13 +137,14 @@ impl<'p> Machine<'p> {
             let breach = match self.eval(p.expr, &p.env, &cx) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => Breach::False,
-                Ok(_) => {
-                    return Err(Fault::unsupported(format!(
-                        "a state predicate of the PROPERTY {} that is not a Boolean, which TLC \
-                         words its own way",
-                        p.property
-                    )));
-                }
+                Ok(v) => Breach::Error {
+                    // SANY prints a bare literal as it is written
+                    message: match p.expr.is_bare_literal() {
+                        true => CheckError::non_boolean(&v.to_string()),
+                        false => CheckError::predicate(self.prog, p.expr, &p.property),
+                    },
+                    raised: Raised::NotBoolean,
+                },
                 Err(f) => Breach::raised(f)?,
             };
             return Ok(Some((k, breach)));

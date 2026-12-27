@@ -2,6 +2,7 @@
 use super::diagnostics::WrittenDump;
 use super::stop::FinalChecks;
 use super::{Output, Staged};
+use crate::progress::Deepening;
 use serde_json::Value;
 use warpspec_abi::check_order::{CheckMode, ContinueExitPolicy};
 use warpspec_abi::finalization::{Disposition, FinalizerField, OutputEvent};
@@ -134,6 +135,8 @@ pub(crate) struct Resolved<'a> {
     pub(crate) message: String,
     pub(crate) stats: Option<Stats>,
     pub(super) dfid: Option<super::Dfid>,
+    /// The levels a depth-first search started
+    pub(super) deepened: &'a [Deepening],
     pub(crate) warnings: Vec<String>,
     pub(super) rows: Rows,
     /// How a search that went on past its failures reports them, none for any other
@@ -572,7 +575,7 @@ impl Answer {
         Ok(Some((writes, files.unwrap_or_default())))
     }
 
-    pub(super) fn resolve(&self, output: &Output) -> Result<Resolved<'_>, String> {
+    pub(super) fn resolve<'a>(&'a self, output: &'a Output) -> Result<Resolved<'a>, String> {
         let (mut code, mut result, message) =
             match outcome(self.verdict(), output.check_mode(), output.continued) {
                 VerdictOutcome::Answered {
@@ -652,6 +655,7 @@ impl Answer {
             disposition,
             stats,
             dfid: output.dfid,
+            deepened: &output.deepened,
             warnings: warnings(messages),
             continued: output.continued,
             rows: Rows::of(self.verdict(), output),

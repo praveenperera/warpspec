@@ -27,8 +27,10 @@ use crate::eval::{
 use crate::level::{Level, Outer};
 use crate::load::PropPart;
 use crate::startup::StartupFail;
+use crate::startup::trivially_false;
 use crate::value::Value;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId, Temporal};
+use warpspec_sema::plan::{ConfigError, ConfigFault};
 
 pub(crate) use warpspec_tableau::tlc_schedule::{Fair, Schedule};
 
@@ -72,11 +74,6 @@ pub(crate) struct Plan<'p> {
 pub(crate) struct LassoProperties<'p> {
     pub atoms: Atoms<&'p Expr, Env<'p>>,
     pub formulas: Vec<Tf>,
-}
-
-/// The refusal of PROPERTYs whose temporal conjuncts no behavior can violate
-fn tautology() -> Fault {
-    refuse("PROPERTYs whose temporal formulas fold to TRUE, which TLC may refuse as a tautology")
 }
 
 /// How deep a PROPERTY's conjunctions and definitions may nest, as TLC's stack allows
@@ -135,6 +132,8 @@ pub(crate) struct ResolvedProps<'p> {
 pub(crate) enum PlanError {
     /// Interpreter fault (refusal, limit, memory, etc.)
     Fault(Fault),
+    /// The PROPERTYs simplify to TRUE, which only TLC's model checker refuses (exit 77)
+    Tautology,
     /// A TLC temporal/tableau error (exit 255)
     Temporal {
         property: String,
@@ -216,7 +215,6 @@ fn resolve_props_inner<'p>(
             PropPart::Opaque {
                 property,
                 name,
-                whole,
                 expr,
             } => {
                 let (b_inv, b_init, b_act, b_temp) = (
@@ -230,7 +228,6 @@ fn resolve_props_inner<'p>(
                     m,
                     property,
                     name,
-                    *whole,
                     expr,
                     &None,
                     skip,
@@ -274,9 +271,13 @@ fn resolve_props_inner<'p>(
 }
 
 fn action_level_error(name: &str) -> Stop {
-    Stop::Config(format!(
-        "The formula {name} is an action-level formula (i.e., it contains no temporal operators). \
+    // TLC's own text goes on to suggest a rewrite, so this keeps the general code
+    Stop::Config(ConfigError::new(
+        ConfigFault::General,
+        format!(
+            "The formula {name} is an action-level formula (i.e., it contains no temporal operators). \
          Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES."
+        ),
     ))
 }
 
@@ -305,6 +306,14 @@ fn always_expr_name<'p>(
     }
 }
 
+/// The error `f` TLC raised evaluating a constant part or domain of a PROPERTY
+fn constant_error(f: &Fault) -> TableauError {
+    match f {
+        Fault::Arithmetic(ArithmeticFault::DivisionByZero, _) => TableauError::DivisionByZero,
+        f => TableauError::Eval(f.message().to_owned()),
+    }
+}
+
 enum DomainPhase {
     PropertySplit,
     Tableau,
@@ -319,7 +328,18 @@ impl DomainPhase {
         binds: &'p [warpspec_sema::hir::Bind],
         env: &Env<'p>,
     ) -> R<Option<Vec<Env<'p>>>> {
-        match quant_instances(m, binds, env) {
+        let instances = match self {
+            // SpecProcessor evaluates each domain exactly once here, so its effects run. The
+            // tableau reads the instances and not the domain
+            Self::PropertySplit => {
+                let _run = m.run_effects();
+                m.splitting(|| quant_instances(m, binds, env))
+            }
+            // Liveness may evaluate the domain again, once its body turns out to be no
+            // temporal formula
+            Self::Tableau => quant_instances(m, binds, env),
+        };
+        match instances {
             Ok(all) => Ok(Some(all)),
             Err(f) if !f.is_tlc_error() => Err(f),
             Err(f) if matches!(self, Self::PropertySplit) && liveness::domain_raises(&f) => Err(f),
@@ -355,16 +375,19 @@ fn quant_instances<'p>(
 
 /// A value already held by TLC is not an expression to check on initial states
 fn held_property(name: &str, v: &Value) -> Result<(), StartupFail> {
-    let message = match v {
+    let error = match v {
         Value::Bool(true) => return Ok(()),
-        Value::Bool(false) => format!("The spec is trivially false because {name} is false."),
+        Value::Bool(false) => trivially_false(name),
         other => {
             let mut shown = String::new();
             other.write_tla(&mut shown);
-            format!("The operator {name}, which equals {shown},\ncannot be used as a property")
+            ConfigError::new(
+                ConfigFault::NotBoolean,
+                format!("The operator {name}, which equals {shown},\ncannot be used as a property"),
+            )
         }
     };
-    Err(Stop::Config(message).into())
+    Err(Stop::Config(error).into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -372,7 +395,6 @@ fn split_prop<'p>(
     m: &Machine<'p>,
     property: &str,
     name: &str,
-    whole: bool,
     e: &'p Expr,
     env: &Env<'p>,
     skip: bool,
@@ -405,15 +427,14 @@ fn split_prop<'p>(
     };
     match &e.kind {
         ExprKind::Let(g, body) => {
-            let next = let_frame(g, env, LetFrom::Expression);
-            return split_prop(
-                m, property, name, whole, body, &next, skip, out, skipped, scope, d,
-            );
+            // as in its walk of an action, TLC keeps the definitions out of its context here
+            let next = let_frame(g, env, LetFrom::Action);
+            return split_prop(m, property, name, body, &next, skip, out, skipped, scope, d);
         }
         ExprKind::And(xs) => {
             for x in xs {
                 let by = loc_of(x);
-                split_prop(m, property, by, false, x, env, skip, out, skipped, scope, d)?;
+                split_prop(m, property, by, x, env, skip, out, skipped, scope, d)?;
             }
             return Ok(());
         }
@@ -423,25 +444,18 @@ fn split_prop<'p>(
                 Err(f) if f.is_tlc_error() => {
                     return Err(StartupFail::Temporal {
                         property: property.to_owned(),
-                        error: TableauError::Eval(f.message().to_owned()),
+                        error: constant_error(&f),
                     });
                 }
                 Err(f) => return Err(stop_without_verdict(f).into()),
             };
             if let Some(all) = contexts {
                 if all.is_empty() {
-                    let what = if whole { "is" } else { "holds" };
-                    return Err(Stop::Unsupported(format!(
-                        "liveness: PROPERTY {property} {what} a \\A over an empty domain, which \
-                         TLC may refuse as a tautology"
-                    ))
-                    .into());
+                    return Err(Stop::Tautology.into());
                 }
                 let by = loc_of(body);
                 for en in all {
-                    split_prop(
-                        m, property, by, false, body, &en, skip, out, skipped, scope, d,
-                    )?;
+                    split_prop(m, property, by, body, &en, skip, out, skipped, scope, d)?;
                 }
                 return Ok(());
             }
@@ -469,9 +483,8 @@ fn split_prop<'p>(
                         m,
                         property,
                         scope.symbol(&op.name),
-                        whole,
                         &op.body,
-                        &None,
+                        &m.definition_env(*id, env),
                         skip,
                         out,
                         skipped,
@@ -490,7 +503,6 @@ fn split_prop<'p>(
                     m,
                     property,
                     scope.symbol(&op.name),
-                    whole,
                     &op.body,
                     &call_env,
                     skip,
@@ -506,18 +518,15 @@ fn split_prop<'p>(
             match b {
                 Binding::Val(v) => return held_property(name, v),
                 Binding::Arg(x, aenv, _) | Binding::Thunk(x, aenv) => {
-                    return split_prop(
-                        m, property, name, whole, x, aenv, skip, out, skipped, scope, d,
-                    );
+                    return split_prop(m, property, name, x, aenv, skip, out, skipped, scope, d);
                 }
-                Binding::Let(ld, ..) if ld.params.is_empty() && !ld.recursive => {
+                Binding::Let(ld, from, _) if ld.params.is_empty() && !ld.recursive => {
                     return split_prop(
                         m,
                         property,
                         &ld.name,
-                        whole,
                         &ld.body,
-                        &Some(frame.clone()),
+                        &m.let_env(ld, *from, frame),
                         skip,
                         out,
                         skipped,
@@ -543,9 +552,8 @@ fn split_prop<'p>(
                                     m,
                                     property,
                                     by,
-                                    whole,
                                     &op.body,
-                                    &None,
+                                    &m.definition_env(id, env),
                                     skip,
                                     out,
                                     skipped,
@@ -559,7 +567,6 @@ fn split_prop<'p>(
                                 m,
                                 property,
                                 by,
-                                whole,
                                 &ld.body,
                                 &Some(f),
                                 skip,
@@ -571,7 +578,7 @@ fn split_prop<'p>(
                         }
                         Closure::Lambda(lam, f) if lam.params == 0 => {
                             return split_prop(
-                                m, property, by, whole, &lam.body, &f, skip, out, skipped, scope, d,
+                                m, property, by, &lam.body, &f, skip, out, skipped, scope, d,
                             );
                         }
                         _ => {}
@@ -600,7 +607,6 @@ fn split_prop<'p>(
                         m,
                         property,
                         &ld.name,
-                        whole,
                         &ld.body,
                         &call_env,
                         skip,
@@ -639,7 +645,6 @@ fn split_prop<'p>(
                                     m,
                                     property,
                                     by,
-                                    whole,
                                     &op.body,
                                     &call_env,
                                     skip,
@@ -669,7 +674,6 @@ fn split_prop<'p>(
                                 m,
                                 property,
                                 by,
-                                whole,
                                 &ld.body,
                                 &call_env,
                                 skip,
@@ -691,8 +695,7 @@ fn split_prop<'p>(
                                 push(&f, bindings)
                             };
                             return split_prop(
-                                m, property, by, whole, &lam.body, &call_env, skip, out, skipped,
-                                scope, d,
+                                m, property, by, &lam.body, &call_env, skip, out, skipped, scope, d,
                             );
                         }
                         _ => {}
@@ -790,7 +793,7 @@ impl<'p> Plan<'p> {
             return if temporal.is_empty() {
                 Ok(None)
             } else {
-                Err(PlanError::Fault(tautology()))
+                Err(PlanError::Tautology)
             };
         };
         Ok(Some(plan))
@@ -825,7 +828,7 @@ impl<'m, 'p> Host<'m, 'p> {
             Closure::Global(id) => {
                 let op = &m.prog.hir.ops[id];
                 if op.params.is_empty() {
-                    (&op.body, None)
+                    (&op.body, m.definition_env(id, env))
                 } else {
                     (&op.body, push(&None, bind(&op.params)?))
                 }
@@ -845,6 +848,20 @@ impl<'m, 'p> Host<'m, 'p> {
             // no body to unfold, so evaluating the application raises its error
             Closure::Undefined => return Ok(None),
         }))
+    }
+
+    /// The expression `e` as SANY prints it (`SemanticNode.toString`): a numeral itself, any
+    /// other its source range, or its value `v` where that is not known
+    fn shown(&self, e: &Expr, v: &Value) -> String {
+        match (&e.kind, v) {
+            (ExprKind::Lit(_), Value::Int(i)) => i.to_string(),
+            _ => self
+                .m
+                .prog
+                .locations
+                .get(&e.id())
+                .map_or_else(|| v.describe().to_string(), |at| at.location()),
+        }
     }
 
     /// Evaluates `e` with no effect allowed and the state unread
@@ -983,16 +1000,16 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => Some((*x, tenv.clone())),
-                    Binding::Let(d, ..) if d.params.is_empty() => {
-                        Some((&d.body, Some(frame.clone())))
+                    Binding::Let(d, from, _) if d.params.is_empty() => {
+                        Some((&d.body, self.m.let_env(d, *from, frame)))
                     }
                     Binding::Op(Closure::Global(id)) if prog.hir.ops[*id].params.is_empty() => {
-                        Some((&prog.hir.ops[*id].body, None))
+                        Some((&prog.hir.ops[*id].body, self.m.definition_env(*id, env)))
                     }
                     _ => None,
                 }
             }
-            ExprKind::Let(g, body) => Some((&**body, let_frame(g, env, LetFrom::Expression))),
+            ExprKind::Let(g, body) => Some((&**body, let_frame(g, env, LetFrom::Action))),
             _ => None,
         })
     }
@@ -1014,13 +1031,8 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
     fn eval_constant(&self, e: &'p Expr, env: &Env<'p>) -> ConstValue {
         match self.eval_quiet(e, env) {
             Ok(Value::Bool(b)) => ConstValue::Bool(b),
-            Ok(v) => ConstValue::Raised(TableauError::NotBoolean(v.describe().to_string())),
-            Err(Fault::Arithmetic(ArithmeticFault::DivisionByZero, _)) => {
-                ConstValue::Raised(TableauError::DivisionByZero)
-            }
-            Err(f) if f.is_tlc_error() => {
-                ConstValue::Raised(TableauError::Eval(f.message().to_owned()))
-            }
+            Ok(v) => ConstValue::Raised(TableauError::NotBoolean(self.shown(e, &v))),
+            Err(f) if f.is_tlc_error() => ConstValue::Raised(constant_error(&f)),
             Err(f) => ConstValue::Refused(f.message().to_owned()),
         }
     }
@@ -1062,16 +1074,10 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         PlanError::Fault(refuse(why))
     }
 
-    /// Source locations for non-Boolean values are unavailable here
     fn tableau_error(&self, name: &str, error: TableauError) -> PlanError {
-        match error {
-            TableauError::NotBoolean(_) => PlanError::Fault(refuse(format!(
-                "PROPERTY {name}: TLC stops as it builds the tableau: {error}"
-            ))),
-            _ => PlanError::Temporal {
-                property: name.to_string(),
-                error,
-            },
+        PlanError::Temporal {
+            property: name.to_string(),
+            error,
         }
     }
 

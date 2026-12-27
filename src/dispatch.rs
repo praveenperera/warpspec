@@ -597,7 +597,10 @@ fn interpret(
         }));
     }
     output.start(why.map_or(Path::Interpreter, Path::Fallback));
-    let mut counts = progress::Interpreter::start(output.tlc.as_ref().map(|t| t.framed()));
+    let mut counts = progress::Interpreter::start(
+        output.tlc.as_ref().map(|t| t.framed()),
+        output.dfid.is_some(),
+    );
     let searched = ready.search_with(|c| counts.record(&c));
     drop(counts);
     let (run, exit) = searched?;
@@ -774,7 +777,7 @@ fn deadline_from_gpu(
     {
         tier0::DeadlineOutcome::Settled(settled) => {
             output.compile_deadline(report::CompileDeadline::Fallback);
-            settled
+            *settled
         }
         tier0::DeadlineOutcome::FallbackToInterp => {
             output.compile_deadline(report::CompileDeadline::Fallback);
@@ -1091,7 +1094,7 @@ fn execute(
             match tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
                 tier0::DeadlineOutcome::Settled(settled) => {
                     output.compile_deadline(report::CompileDeadline::Fallback);
-                    return settled;
+                    return *settled;
                 }
                 tier0::DeadlineOutcome::FallbackToInterp => {
                     output.compile_deadline(report::CompileDeadline::Fallback);
@@ -1151,6 +1154,13 @@ fn execute(
                 {
                     return initial_only(ready, d.to_string(), output);
                 }
+                // TLC may fail to list the set in an initial state, which the original Init walk
+                // settles with TLC's exact fault
+                d @ DeclineReason::UnboundedSet {
+                    entries: Some(_), ..
+                } if !policy.permits_fallback() || plan.needs_compiled().is_some() => {
+                    return initial_only(ready, d.to_string(), output);
+                }
                 d => return fallback(ready, d.to_string(), tier0, output),
             },
         };
@@ -1188,6 +1198,7 @@ fn execute(
                 Ok(prepared) => prepared,
                 Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
                 Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+                Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
             };
             (prepared, None)
         }
@@ -1208,6 +1219,7 @@ fn execute(
                 Ok(prepared) => prepared,
                 Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
                 Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+                Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
             };
             (prepared, keyed)
         }
@@ -1224,6 +1236,7 @@ fn execute(
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+        Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
     };
     // drop the borrowed `Keyed` reference before mutating `exec_model` for arena installation
     drop(keyed);
@@ -1435,6 +1448,8 @@ pub(crate) enum Run {
     Declined(String),
     /// The runner ran and failed, or gave evidence that cannot be admitted
     Failed(String),
+    /// Nothing here can compile the runner
+    NoCargo,
 }
 
 impl From<JitError> for Run {
@@ -1565,8 +1580,10 @@ fn run(
                 progress::pause();
                 exit
             };
-            let failed =
-                |e: color_eyre::Report| Run::Failed(format!("the rustc runner failed: {e:#}"));
+            let failed = |e: color_eyre::Report| match e.is::<rustc::NoCargo>() {
+                true => Run::NoCargo,
+                false => Run::Failed(format!("the rustc runner failed: {e:#}")),
+            };
             let cwd = std::env::current_dir().map_err(|e| failed(e.into()))?;
             if let Some(keyed) = keyed.filter(|k| k.keeps_runners()) {
                 let building = Instant::now();
@@ -1762,6 +1779,7 @@ fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
         depth: t.diameter,
         queue: t.queue,
         widest_level: widest,
+        workers: None,
         seconds: 0.0,
     })
 }

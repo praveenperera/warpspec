@@ -303,6 +303,7 @@ fn execute(
         Ok(exit) => exit,
         Err(Run::Declined(why)) => return decline(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+        Err(Run::NoCargo) => return Ok(crate::report::Completion::NoCargo),
     };
     if !matches!(exit.claim().outcome(), SearchExit::Stopped(_)) {
         exec_model
