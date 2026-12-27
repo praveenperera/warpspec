@@ -61,10 +61,11 @@ impl<'p> Machine<'p> {
     /// A stored graph is safe for a finite bound only when listing it preserves
     /// the walk. A product or record can inherit repetitions from a component
     fn keep_lazy_bound(&self, set: &Value) -> R<bool> {
-        if !set.is_set() || value::is_reducible(set) {
+        if value::is_reducible(set) {
             return Ok(false);
         }
-        if matches!(set, Value::Lazy(l) if value::is_unlisted(l)) {
+        // TLC keeps even a non-set bound until lookup or conversion needs its members
+        if !set.is_set() || matches!(set, Value::Lazy(l) if value::is_unlisted(l)) {
             return Ok(true);
         }
         let mut may_reorder = false;

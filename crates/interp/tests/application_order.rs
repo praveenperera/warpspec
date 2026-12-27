@@ -3,7 +3,7 @@
 use std::fs;
 use warpspec_interp::{
     AfterAssigned, InitDiagnostic, InitStep, InitialContext, InvariantErrorAt, Limits, NextCause,
-    NonBooleanInit, Options, PrintPhase, Report, Stop, Verdict, check,
+    NonBooleanInit, Options, PrintPhase, Pruner, Report, Stop, Verdict, check,
 };
 
 fn run(body: &str, after_assigned: AfterAssigned) -> Report {
@@ -622,6 +622,184 @@ Inv == x = 0 \/ ({prefix} F[<<{{}},1,2>>] = 0)"
             "INVARIANT Inv CHECK_DEADLOCK FALSE",
         );
     }
+}
+
+fn domain_step(expr: &str) -> String {
+    format!(
+        r"Init == x = 0
+Next == (x = 0 /\ x' = {expr}) \/ UNCHANGED x"
+    )
+}
+
+#[test]
+fn a_non_set_bound_defers_entries_but_not_other_bounds() {
+    for function in [
+        r"[i \in x |-> 1]",
+        r"[i \in 0 |-> 1]",
+        r"[i \in <<1>> |-> 1]",
+        r"[i \in {1}, j \in 0 |-> 1]",
+        r"[i \in 0, j \in {1} |-> 1]",
+        r"[i \in 0 |-> 1 \div 0]",
+        r"[i \in 0 |-> PrintT(42)]",
+    ] {
+        let r = run(
+            &domain_step(&format!("Head(<<1, {function}>>)")),
+            AfterAssigned::Test,
+        );
+        assert_eq!(r.verdict, Verdict::Passed, "{function}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (4, 2, 2)
+        );
+        assert!(r.trace.is_none() && r.prints.is_empty());
+    }
+
+    let r = run(
+        &domain_step(r"Head(<<1, [i \in 0, j \in Print(42,{1}) |-> PrintT(7)]>>)"),
+        AfterAssigned::Test,
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (4, 2, 2)
+    );
+    assert_eq!(r.prints.values(), [vec!["42", "{1}"]]);
+}
+
+#[test]
+fn domain_returns_the_non_set_bound_without_listing_it() {
+    for expr in [
+        r"DOMAIN [i \in 0 |-> 1]",
+        r"DOMAIN Head(<<[i \in 0 |-> 1]>>)",
+    ] {
+        let r = run(&domain_step(expr), AfterAssigned::Test);
+        assert_eq!(r.verdict, Verdict::Passed, "{expr}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (3, 1, 1)
+        );
+        assert!(r.trace.is_none());
+    }
+    // TLC falls back to the syntax tree when it cannot print the graph
+    refuses(&domain_step(r"ToString([i \in 0 |-> 1])"), "");
+}
+
+#[test]
+fn a_non_set_bound_fails_on_lookup_or_conversion() {
+    let update = r"[[i \in 0 |-> 1] EXCEPT ![1] = 2]";
+    for (expr, generated) in [
+        (r"[i \in 0 |-> 1][1]", 1),
+        (r"Head(<<[i \in 0 |-> 1]>>)[1]", 1),
+        (r"[i \in {1}, j \in 0 |-> 1][1,1]", 1),
+        (r"([i \in 0 |-> 1] = [i \in 0 |-> 1])", 1),
+        (update, 1),
+        (&format!("Head(<<1, {update}>>)"), 1),
+        (&format!("{update}[1]"), 1),
+        (&format!(r"({update} = [i \in 0 |-> 1])"), 1),
+        // fingerprinting forces the graph after counting the successor
+        (r"[i \in 0 |-> 1]", 2),
+        (r"[i \in {}, j \in 0 |-> 1]", 2),
+        // a reducible bound still evaluates the body at construction
+        (r"Head(<<1, [i \in {1} |-> 1 \div 0]>>)", 1),
+    ] {
+        let r = run(&domain_step(expr), AfterAssigned::Test);
+        assert!(
+            matches!(
+                r.verdict,
+                Verdict::NextError {
+                    cause: NextCause::Eval,
+                    ..
+                }
+            ),
+            "{expr}: {:?}",
+            r.verdict
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (generated, 1, 1),
+            "{expr}"
+        );
+        let trace = r.trace.unwrap().json;
+        assert_eq!(trace["trace"].as_array().unwrap().len(), 1);
+        assert_eq!(trace["trace"][0]["vars"]["x"], 0);
+    }
+}
+
+#[test]
+fn bag_to_set_forces_the_graph_where_the_call_runs() {
+    for bound in ["0", "<<1>>", r#""s""#, "m", r"{1}, j \in 0", "Nat"] {
+        let bag = format!(r"BagToSet([i \in {bound} |-> 1])");
+        let discarded = format!("Head(<<1, {bag}>>)");
+        let check = |body: &str, cfg: &str, totals, states: &[i64]| {
+            let r = run_configured(
+                &format!("CONSTANT m\n{body}"),
+                AfterAssigned::Test,
+                &format!("CONSTANT m = m\n{cfg}"),
+            );
+            assert_eq!(
+                (r.stats.generated, r.stats.distinct, r.stats.depth),
+                totals,
+                "{body}"
+            );
+            if states.is_empty() {
+                assert!(r.trace.is_none(), "{body}");
+            } else {
+                let trace = r.trace.unwrap().json;
+                let steps = trace["trace"].as_array().unwrap();
+                assert_eq!(steps.len(), states.len(), "{body}");
+                for (step, x) in steps.iter().zip(states) {
+                    assert_eq!(step["vars"]["x"], *x, "{body}");
+                }
+            }
+            r.verdict
+        };
+        let init = format!("Init == x = {discarded}\nNext == UNCHANGED x");
+        assert!(matches!(
+            check(&init, "", (0, 0, 0), &[]),
+            Verdict::InitError {
+                at: InitStep::Predicate,
+                ..
+            }
+        ));
+        for next in [
+            domain_step(&discarded),
+            format!("K == {discarded}\n{}", domain_step("K")),
+        ] {
+            assert!(matches!(
+                check(&next, "", (1, 1, 1), &[0]),
+                Verdict::NextError {
+                    cause: NextCause::Eval,
+                    ..
+                }
+            ));
+        }
+        let step = "Init == x = 0\nNext == x' = 1";
+        let property = format!("{step}\nP == [][{bag} = 1]_x");
+        assert!(matches!(
+            check(&property, "PROPERTY P", (2, 2, 2), &[0, 1]),
+            Verdict::ActionPropertyError {
+                cause: NextCause::Eval,
+                ..
+            }
+        ));
+        let constraint = format!("{step}\nC == {bag} = 1");
+        assert!(matches!(
+            check(&constraint, "ACTION_CONSTRAINT C", (2, 1, 1), &[0, 1]),
+            Verdict::NextError {
+                cause: NextCause::ConstraintEval(Pruner::ActionConstraint),
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn bag_to_set_reads_the_converted_domain_without_checking_counts() {
+    passed(
+        r#"Init == x = 0
+Check(B) == BagToSet(B) = {{}, {1}, {2}} /\ BagToSet(B) = {{}, {1}, {2}}
+Next == x' = x /\ Check([i \in (SUBSET {1}) \cup (SUBSET {2}) |-> "ignored"])"#,
+    );
 }
 
 #[test]

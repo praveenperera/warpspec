@@ -41,6 +41,36 @@ fn verify(imports: &str, invariant: &str, files: &[(&str, &str)], expected: Tlc)
 }
 
 #[test]
+fn discarding_bag_to_set_still_forces_its_function() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT m = m\n";
+    let trace = [json!({"x": 0})];
+    for bound in ["0", "<<1>>", r#""s""#, "m", r"{1}, j \in 0", "Nat"] {
+        let spec = format!(
+            r"---- MODULE ForceBag ----
+EXTENDS Integers, Sequences, Bags
+CONSTANT m
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = Head(<<1, BagToSet([i \in {bound} |-> 1])>>)) \/ UNCHANGED x
+===="
+        );
+        let (tla, conf) = write_spec(dir.path(), "ForceBag", &spec, cfg);
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let at = format!("{bound} on {backend}");
+            let (code, report) = check(&tla, &conf, backend, &[]);
+            if bound == "Nat" && forces_compiled(backend) {
+                assert_report(&at, code, report, &Tlc::Unsupported);
+            } else {
+                let want = Tlc::Successor(75, "next_evaluation", &trace);
+                let v = assert_report(&at, code, report, &want);
+                assert_eq!(counts(&v), (1, 1, 1), "{at}");
+            }
+        }
+    }
+}
+
+#[test]
 fn bag_counts_follow_tlc() {
     let bags = "EXTENDS Integers, Bags";
     verify(
