@@ -700,22 +700,6 @@ fn each_reached<'p>(
     }
 }
 
-/// Whether SANY can miss a state dependency that the runtime override reads.
-/// Naturals defines multiplication as TRUE. A configured replacement can
-/// likewise read arguments that the written definition ignores
-pub(super) fn hidden_state(input: &CompilerInput<'_>, operand: &Expr) -> bool {
-    let graph = CallGraph::new(input, vec![operand]);
-    let mut reads = false;
-    let mut hidden = false;
-    each_reached(input, &graph, &mut |_, e| {
-        reads |= matches!(e.kind, ExprKind::Var(_) | ExprKind::Primed(_));
-        hidden |= e.level_body.is_some()
-            || matches!(e.kind, ExprKind::Builtin(BuiltinId::Times, _))
-            || matches!(e.kind, ExprKind::Call(op, _) if input.program.ops[op].uses_cfg_replace);
-    });
-    reads && hidden
-}
-
 fn unsupported(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {
     let mut found = None;
     each_reached(input, graph, &mut |_, e| {

@@ -375,7 +375,7 @@ impl<'a> Spec<'a> {
         // a bound name gives TLC a real context even when its actual value is constant
         let bound = std::iter::successors(env.as_deref(), |f| f.next.as_deref())
             .any(|f| f.slots.iter().any(|slot| matches!(slot, Bound::Val(_))));
-        if !bound && crate::pipeline::analysis::hidden_state(self.input, operand) {
+        if !bound && self.hidden_state(operand, env)? {
             return unsupported("a TLCEval override that can hide a state read from SANY");
         }
         // keep fingerprint mode for VIEW keys (including symmetry and forced

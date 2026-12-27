@@ -37,6 +37,7 @@ mod builtin;
 mod env;
 mod guard;
 mod kinds;
+mod lexical;
 mod sets;
 pub(crate) mod sorts;
 mod steps;
