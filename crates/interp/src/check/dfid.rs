@@ -138,6 +138,7 @@ impl<E: Evidence> Search<'_, '_, E> {
             let replay = iteration + 1 < walk.bound();
             if iteration != before {
                 self.m.start_dfid_worker();
+                self.m.output.prints.start_level(iteration + 1);
                 publish(self.counts(iteration + 1, 0, 1));
             }
             if let Some(result) = self.dfid_parent(node_id(id)?, depth, replay)? {

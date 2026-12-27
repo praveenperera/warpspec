@@ -615,14 +615,20 @@ impl<'a> Builder<'a> {
                 if let Some(init) = report.stats.init {
                     self.items.push(Item::InitDone(init));
                 }
-                self.items
-                    .extend(resolved.deepened.iter().copied().map(Item::Deepening));
                 let search_phases: &[PrintPhase] = if unscheduled {
                     &[PrintPhase::Search]
                 } else {
                     &[PrintPhase::Search, PrintPhase::Recovery]
                 };
-                self.print_unscheduled(initial..self.log.len(), search_phases, &scheduled)?;
+                let mut cursor = initial;
+                for &level in resolved.deepened {
+                    let start = self.log.level_start(level.depth);
+                    let start = start.map_or(cursor, |at| at.index().max(cursor));
+                    self.print_unscheduled(cursor..start, search_phases, &scheduled)?;
+                    self.items.push(Item::Deepening(level));
+                    cursor = start;
+                }
+                self.print_unscheduled(cursor..self.log.len(), search_phases, &scheduled)?;
                 if self.simulation.is_none()
                     && messages.temporal.is_some()
                     && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. })

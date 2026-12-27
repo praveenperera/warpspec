@@ -10,7 +10,6 @@
 //! An expression is *detached* here where that shows: SANY levels it as a constant, and yet it
 //! reads a variable or something else that changes or is seen during the run
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef, OpDef, OpId};
@@ -51,9 +50,25 @@ pub(crate) struct Detached<'p> {
     /// Whether each operator reads a variable or does or sees more than a value, by its id's
     /// index
     reads: Vec<bool>,
-    /// Whether each operator's body reaches one with the context of its caller, once known
-    reached: RefCell<Vec<Option<bool>>>,
+    /// Whether each operator without parameters reaches one with the context of its caller
+    reached: Vec<bool>,
     wrapped: Vec<bool>,
+}
+
+/// What an expression reaches where TLC's context binds nothing
+#[derive(Default)]
+struct Reach {
+    /// Whether a detached `TLCEval` is in the expression itself
+    here: bool,
+    /// The definitions it uses with its own context
+    uses: Vec<OpId>,
+}
+
+impl Reach {
+    /// Whether one is in the expression or in a definition `reached` says reaches one
+    fn detached(&self, reached: &[bool]) -> bool {
+        self.here || self.uses.iter().any(|id| reached[id.index()])
+    }
 }
 
 impl<'p> Detached<'p> {
@@ -72,33 +87,32 @@ impl<'p> Detached<'p> {
         if !ops.iter().any(|op| calls(&op.body)) && !roots.iter().any(|e| calls(e)) {
             return None;
         }
-        let mut reads = vec![false; ops.len()];
-        loop {
-            let mut changed = false;
-            for (i, op) in ops.iter().enumerate() {
-                if !reads[i] && mentions(&op.body, &mut |e| reads_run(e, &reads)) {
-                    reads[i] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        Some(Self {
+        let reads = least(ops.len(), |i, reads| {
+            mentions(&ops[i].body, &mut |e| reads_run(e, reads))
+        });
+        let mut detached = Self {
             ops,
             reads,
-            reached: RefCell::new(vec![None; ops.len()]),
+            reached: Vec::new(),
             wrapped: (0..ops.len())
                 .map(|i| wrapped(OpId::from_index(i)))
                 .collect(),
-        })
+        };
+        let bodies: Vec<_> = ops
+            .iter()
+            .map(|op| match op.params.is_empty() {
+                true => detached.reach(&op.body),
+                false => Reach::default(),
+            })
+            .collect();
+        detached.reached = least(ops.len(), |i, reached| bodies[i].detached(reached));
+        Some(detached)
     }
 
     /// What operator `id`'s body needs to know of the context
     pub(crate) fn context_use(&self, id: OpId) -> ContextUse {
         let op = &self.ops[id.index()];
-        if !op.params.is_empty() || !self.op(id) {
+        if !op.params.is_empty() || !self.reached[id.index()] {
             ContextUse::Unread
         } else if self.wrapped[id.index()] {
             ContextUse::Substituted
@@ -110,34 +124,32 @@ impl<'p> Detached<'p> {
     /// Whether evaluating `e` where TLC's context binds nothing reaches one there. A LET counts
     /// as binding nothing, as in TLC's walk of Init, an action or a temporal formula
     pub(crate) fn expr(&self, e: &'p Expr) -> bool {
-        self.within(&Scoped::top(self.ops, e))
+        self.reach(e).detached(&self.reached)
     }
 
-    fn op(&self, id: OpId) -> bool {
-        if let Some(known) = self.reached.borrow()[id.index()] {
-            return known;
-        }
-        // a recursive definition reaches what the rest of its body reaches
-        self.reached.borrow_mut()[id.index()] = Some(false);
-        let reached = self.expr(&self.ops[id.index()].body);
-        self.reached.borrow_mut()[id.index()] = Some(reached);
-        reached
+    fn reach(&self, e: &'p Expr) -> Reach {
+        let mut reach = Reach::default();
+        self.walk(&Scoped::top(self.ops, e), &mut reach);
+        reach
     }
 
-    fn within(&self, at: &Scoped<'p>) -> bool {
+    fn walk(&self, at: &Scoped<'p>, reach: &mut Reach) {
         if at.binds_name() {
-            return false;
+            return;
         }
-        let here = match &at.expr().kind {
+        let children = at.children();
+        match &at.expr().kind {
             ExprKind::Builtin(BuiltinId::TlcEval, _) => {
-                at.children().iter().any(|argument| self.detaches(argument))
+                reach.here |= children.iter().any(|argument| self.detaches(argument));
             }
-            ExprKind::Call(id, _) | ExprKind::OpRef(id) => {
-                self.ops[id.index()].params.is_empty() && !self.wrapped[id.index()] && self.op(*id)
+            ExprKind::Call(id, _) | ExprKind::OpRef(id)
+                if self.ops[id.index()].params.is_empty() && !self.wrapped[id.index()] =>
+            {
+                reach.uses.push(*id);
             }
-            _ => false,
-        };
-        here || at.children().iter().any(|c| self.within(c))
+            _ => {}
+        }
+        children.iter().for_each(|c| self.walk(c, reach));
     }
 
     /// Whether the argument `at` is a constant to SANY and yet reads more than constants
@@ -150,6 +162,25 @@ impl<'p> Detached<'p> {
         at.names_let()
             || reads_run(at.expr(), &self.reads)
             || at.children().iter().any(|c| self.reads(c))
+    }
+}
+
+/// The least answers for `n` definitions that `holds` agrees with, given what it says of the
+/// others. Definitions that use each other get theirs together: one asked for alone would
+/// depend on which of them the walk met first
+fn least(n: usize, holds: impl Fn(usize, &[bool]) -> bool) -> Vec<bool> {
+    let mut known = vec![false; n];
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if !known[i] && holds(i, &known) {
+                known[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return known;
+        }
     }
 }
 

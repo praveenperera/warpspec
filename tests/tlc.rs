@@ -5048,6 +5048,90 @@ fn dfid_reports_the_initial_set_comparison_error() {
     assert!(!text.contains("State 1:"), "{text}");
 }
 
+/// TLC says which level its depth-first search starts before anything it evaluates there prints,
+/// with `-tool` too, and the prints of the states it checks again come after the next level's
+/// start. The compilers refuse the prints before they show a level
+#[test]
+fn dfid_starts_each_level_before_its_prints() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(
+        work.path().join("Levels.tla"),
+        "---- MODULE Levels ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         Init == x = 0 /\\ PrintT(\"init\")\n\
+         Next == x < 3 /\\ PrintT(<<\"next\", x>>) /\\ x' = x + 1\n\
+         Below == PrintT(<<\"inv\", x>>) /\\ x < 2\n====\n",
+    )
+    .expect("write the spec");
+    let steps = "INIT Init\nNEXT Next\n";
+    for (cfg, checks) in [("Levels.cfg", ""), ("Below.cfg", "INVARIANT Below\n")] {
+        std::fs::write(work.path().join(cfg), format!("{steps}{checks}")).expect("write the cfg");
+    }
+    let init = "Finished computing initial states: 1 states generated, with 1 of them distinct.";
+    let two = "Starting level 2: 1 states generated, 1 distinct states found.";
+    let three = "Starting level 3: 2 states generated, 2 distinct states found.";
+    let totals = "4 states generated, 3 distinct states found.";
+    let passes = [
+        r#""init""#,
+        init,
+        two,
+        r#"<<"next", 0>>"#,
+        three,
+        r#"<<"next", 0>>"#,
+        r#"<<"next", 1>>"#,
+        totals,
+    ];
+    let fails = [
+        r#""init""#,
+        r#"<<"inv", 0>>"#,
+        init,
+        two,
+        r#"<<"next", 0>>"#,
+        r#"<<"inv", 1>>"#,
+        three,
+        r#"<<"next", 0>>"#,
+        r#"<<"next", 1>>"#,
+        r#"<<"inv", 2>>"#,
+        totals,
+    ];
+    let shown = |text: &str| -> Vec<String> {
+        let told = |l: &&str| {
+            l.starts_with(['"', '<'])
+                || l.starts_with("Finished computing")
+                || l.starts_with("Starting level")
+                || l.ends_with("distinct states found.")
+        };
+        text.lines().filter(told).map(String::from).collect()
+    };
+    for (cfg, depth, exit, want) in [
+        ("Levels.cfg", "3", 0, &passes[..]),
+        ("Below.cfg", "9", 12, &fails[..]),
+    ] {
+        for form in [&[][..], &["-tool"]] {
+            let args = [&["-config", cfg, "-dfid", depth], form, &["Levels"]].concat();
+            for backend in ["interp", "auto"] {
+                let out = tlc_on(backend, work.path(), &args);
+                let text = stdout(&out);
+                assert_eq!(
+                    out.status.code(),
+                    Some(exit),
+                    "{args:?} on {backend}: {text}"
+                );
+                assert_eq!(shown(&text), want, "{args:?} on {backend}: {text}");
+            }
+            for backend in BACKENDS {
+                let out = tlc_on(backend, work.path(), &args);
+                let text = stdout(&out);
+                assert_eq!(out.status.code(), Some(1), "{args:?} on {backend}: {text}");
+                assert!(
+                    text.contains("unsupported effect: the compilation is granted no effects"),
+                    "{args:?} on {backend}: {text}"
+                );
+                assert!(shown(&text).is_empty(), "{args:?} on {backend}: {text}");
+            }
+        }
+    }
+}
+
 /// Under the cfg's VIEW, `warpspec tlc` checks in one worker's queue order, as TLC's default of
 /// one worker does, whether `-workers 1` is given or not: TLC 2026.11.28 passes
 /// ViewSharedFrontier with 4 states generated and 3 distinct, reports ViewFrontierFail's Inv

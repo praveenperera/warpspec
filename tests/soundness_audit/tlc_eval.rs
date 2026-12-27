@@ -284,6 +284,51 @@ fn a_bound_name_in_context_keeps_the_state() {
     }
 }
 
+/// Definitions that call each other reach the same `TLCEval`, whichever comes first: a bound
+/// name around any of them keeps the state, and with none TLC computes it without one
+#[test]
+fn definitions_that_call_each_other_reach_the_same_tlc_eval() {
+    let pair = [
+        "A == IF x = 0 THEN B ELSE TLCEval(2*x) = 2*x",
+        "B == IF x = 0 THEN TRUE ELSE A",
+    ];
+    let three = [
+        "A == IF x = 0 THEN B ELSE TRUE",
+        "B == IF x = 0 THEN C ELSE A",
+        "C == IF x > 0 THEN TLCEval(2*x) = 2*x ELSE A",
+    ];
+    let [a, b] = pair;
+    let [c, d, e] = three;
+    for (names, defs, calls) in [
+        ("A, B", vec![a, b], &["A", "B"][..]),
+        ("B, A", vec![b, a], &["A", "B"]),
+        ("A, B, C", vec![c, d, e], &["C"]),
+        ("C, B, A", vec![e, d, c], &["C"]),
+        ("B, C, A", vec![d, e, c], &["C"]),
+    ] {
+        let defs = format!("RECURSIVE {names}\n{}", defs.join("\n"));
+        for call in calls {
+            let what = format!("{call} of {names}");
+            let bound = alternating(&defs, &format!(r"\A q \in {{1}} : {call}"));
+            assert_answer(
+                &format!("{what} under a quantifier"),
+                &bound,
+                INV,
+                Answer::Passes(&[]),
+                Compiled::Hidden,
+            );
+            let unbound = alternating(&defs, call);
+            assert_answer(
+                &what,
+                &unbound,
+                INV,
+                Answer::Undefined,
+                Compiled::Declines(&[]),
+            );
+        }
+    }
+}
+
 /// TLC keeps the value it computed for the rest of the run, so the argument's effects happen
 /// once and a register is read once, but evaluates one in a bound context anew
 #[test]

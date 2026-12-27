@@ -12,7 +12,7 @@
 - An error in a function's body is reported when the domain is a named set, a constant from the cfg, or a filter, union, intersection or difference of listed sets. The interpreter refused some of these before.
 - `check --json` reports in `threads` how many threads the interpreter searched on.
 - A check that needs rustc on a machine without `cargo` stops with `error.kind: "build"` and says how to run without it.
-- `warpspec tlc -tool` gives configuration errors TLC's message codes, such as 2229 for an undefined name and 2236 for a `SPECIFICATION` or `PROPERTY` that is no formula. `-dfid` reports each level as it starts.
+- `warpspec tlc -tool` gives configuration errors TLC's message codes, such as 2229 for an undefined name and 2236 for a `SPECIFICATION` or `PROPERTY` that is no formula. `-dfid` reports each level as it starts, before what the level prints.
 - Compiled checks support the `Bitwise` operators `&`, `|`, `^^`, `Not` and `shiftR` again.
 - When a constraint excludes a successor, compiled checks still report an assertion failure in an action property (exit 14) or a standard module error such as division by zero (exit 255), as TLC does.
 - `--dfid` starts each depth with fresh worker registers. When TLC repeats a step to locate an error, the first failed check on replay determines the exit code. The trace still ends at the original error.
