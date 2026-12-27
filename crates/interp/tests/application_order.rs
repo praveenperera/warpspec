@@ -624,6 +624,107 @@ Inv == x = 0 \/ ({prefix} F[<<{{}},1,2>>] = 0)"
     }
 }
 
+fn domain_step(expr: &str) -> String {
+    format!(
+        r"Init == x = 0
+Next == (x = 0 /\ x' = {expr}) \/ UNCHANGED x"
+    )
+}
+
+#[test]
+fn a_non_set_bound_defers_entries_but_not_other_bounds() {
+    for function in [
+        r"[i \in x |-> 1]",
+        r"[i \in 0 |-> 1]",
+        r"[i \in <<1>> |-> 1]",
+        r"[i \in {1}, j \in 0 |-> 1]",
+        r"[i \in 0, j \in {1} |-> 1]",
+        r"[i \in 0 |-> 1 \div 0]",
+        r"[i \in 0 |-> PrintT(42)]",
+    ] {
+        let r = run(
+            &domain_step(&format!("Head(<<1, {function}>>)")),
+            AfterAssigned::Test,
+        );
+        assert_eq!(r.verdict, Verdict::Passed, "{function}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (4, 2, 2)
+        );
+        assert!(r.trace.is_none() && r.prints.is_empty());
+    }
+
+    let r = run(
+        &domain_step(r"Head(<<1, [i \in 0, j \in Print(42,{1}) |-> PrintT(7)]>>)"),
+        AfterAssigned::Test,
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (4, 2, 2)
+    );
+    assert_eq!(r.prints.values(), [vec!["42", "{1}"]]);
+}
+
+#[test]
+fn domain_returns_the_non_set_bound_without_listing_it() {
+    for expr in [
+        r"DOMAIN [i \in 0 |-> 1]",
+        r"DOMAIN Head(<<[i \in 0 |-> 1]>>)",
+    ] {
+        let r = run(&domain_step(expr), AfterAssigned::Test);
+        assert_eq!(r.verdict, Verdict::Passed, "{expr}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (3, 1, 1)
+        );
+        assert!(r.trace.is_none());
+    }
+    // TLC falls back to the syntax tree when it cannot print the graph
+    refuses(&domain_step(r"ToString([i \in 0 |-> 1])"), "");
+}
+
+#[test]
+fn a_non_set_bound_fails_on_lookup_or_conversion() {
+    let update = r"[[i \in 0 |-> 1] EXCEPT ![1] = 2]";
+    for (expr, generated) in [
+        (r"[i \in 0 |-> 1][1]", 1),
+        (r"Head(<<[i \in 0 |-> 1]>>)[1]", 1),
+        (r"[i \in {1}, j \in 0 |-> 1][1,1]", 1),
+        (r"([i \in 0 |-> 1] = [i \in 0 |-> 1])", 1),
+        (update, 1),
+        (&format!("Head(<<1, {update}>>)"), 1),
+        (&format!("{update}[1]"), 1),
+        (&format!(r"({update} = [i \in 0 |-> 1])"), 1),
+        // fingerprinting forces the graph after counting the successor
+        (r"[i \in 0 |-> 1]", 2),
+        (r"[i \in {}, j \in 0 |-> 1]", 2),
+        // a reducible bound still evaluates the body at construction
+        (r"Head(<<1, [i \in {1} |-> 1 \div 0]>>)", 1),
+    ] {
+        let r = run(&domain_step(expr), AfterAssigned::Test);
+        assert!(
+            matches!(
+                r.verdict,
+                Verdict::NextError {
+                    cause: NextCause::Eval,
+                    ..
+                }
+            ),
+            "{expr}: {:?}",
+            r.verdict
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (generated, 1, 1),
+            "{expr}"
+        );
+        let trace = r.trace.unwrap().json;
+        assert_eq!(trace["trace"].as_array().unwrap().len(), 1);
+        assert_eq!(trace["trace"][0]["vars"]["x"], 0);
+    }
+}
+
 #[test]
 fn a_domain_miss_shows_the_function_or_refuses_its_effects() {
     let r = run(
