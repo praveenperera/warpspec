@@ -163,12 +163,25 @@ theorem single_draw {cursor n : Nat} (enabled : cursor < n) (fits : n < cap) :
 theorem wide_fork {n : Nat} (wide : cap ≤ n) : buildStep 0 n = (0, 0) := by
   simp [buildStep, Nat.min_eq_right wide, packedCount]
 
-/-- Streaming checks for empty factors first. Only the u64 product limit applies -/
-theorem stream_limit (copies choices : Nat) (pos : 0 < choices) :
-    copies ≤ 18446744073709551615 / choices ↔ copies * choices ≤ 18446744073709551615 :=
-  Nat.le_div_iff_mul_le pos
+inductive StreamEvent where
+  | kept
+  | overflow
 
-theorem streaming_past_packed_limit :
-    1024 * 1024 * 1024 = cap ∧ cap ≤ 18446744073709551615 := by decide
+/-- A buffered search consumes the emitted candidates before the optional fork stop -/
+def stream (n : Nat) : List StreamEvent :=
+  let copies := min n cap
+  let count := if copies = cap then 1 else copies
+  List.replicate count .kept ++ (if copies = cap then [.overflow] else [])
+
+theorem stream_exact {n : Nat} (fits : n < cap) :
+    stream n = List.replicate n .kept := by
+  simp [stream, Nat.min_eq_left (Nat.le_of_lt fits), Nat.ne_of_lt fits]
+
+theorem stream_wide {n : Nat} (wide : cap ≤ n) :
+    stream n = [.kept, .overflow] := by
+  simp [stream, Nat.min_eq_right wide]
+
+theorem six_filters : stream (1024 ^ 6) = [.kept, .overflow] :=
+  stream_wide (by decide)
 
 end CompilerSoundness

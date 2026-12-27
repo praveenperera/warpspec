@@ -192,37 +192,58 @@ fn a_wide_fork_has_a_nonzero_next_fault() {
     assert_eq!(compare_ordered("fork", &m, vec![vec![0]], 1, &mut seen), 1);
     assert_eq!(seen.fork, 1);
 
-    // the streaming sink must keep receiving copies past the first one, not the
-    // trace sentinel. bound the run rather than allocating a billion states
-    #[derive(Default)]
-    struct Prefix {
-        generated: usize,
-        emitted: usize,
+    assert_stream(&m, 0, 1, true);
+
+    // a saturated prefix must still respect an empty last factor
+    let prefix = ('a'..='e')
+        .map(|i| format!(r"(\E {i} \in 1..1024 : {i} > x) /\ "))
+        .collect::<String>();
+    let huge = family(&format!(r"{prefix}(\E f \in 1..1024 : f > x) /\ x' = 1"));
+    assert_stream(&huge, 0, 1, true);
+    let empty = family(&format!(r"{prefix}(\E f \in 1..1024 : f < x) /\ x' = 1"));
+    assert_stream(&empty, 0, 0, false);
+}
+
+/// The search must see the first candidate before the stop, never the other way around
+fn assert_stream(m: &VerifiedModule, x: u64, copies: u32, overflow: bool) {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Item {
+        Generated,
+        Kept,
+        Overflow,
     }
-    impl Sink for Prefix {
+    #[derive(Default)]
+    struct Stream(Vec<Item>);
+    impl Sink for Stream {
         fn generated(&mut self) {
-            self.generated += 1;
+            self.0.push(Item::Generated);
         }
         fn emit(&mut self, state: Value) {
             assert_eq!(state, Value::Array(vec![Value::int(Int::U64, 1)]));
-            self.emitted += 1;
+            self.0.push(Item::Kept);
         }
         fn overflow(&mut self) {
-            panic!("streaming count was clipped")
+            self.0.push(Item::Overflow);
         }
         fn pruned(&mut self, code: u32) {
             panic!("unexpected pruned successor: {code}")
         }
     }
-    let mut prefix = Prefix::default();
-    let mut args = [Value::Array(vec![Value::int(Int::U64, 0)])];
-    let it = Interp::new(&m).unwrap().with_fuel(1_000_000);
+    let mut stream = Stream::default();
+    let mut args = [Value::Array(vec![Value::int(Int::U64, x.into())])];
+    let it = Interp::new(m).unwrap().with_fuel(1_000_000);
     assert_eq!(
-        it.call("successors", &mut args, Some(&mut prefix)),
-        Err(InterpError::OutOfFuel)
+        it.call("successors", &mut args, Some(&mut stream)),
+        Ok(Value::int(Int::U32, copies.into()))
     );
-    assert!(prefix.emitted >= 32);
-    assert!((prefix.emitted..=prefix.emitted + 1).contains(&prefix.generated));
+    let mut expected = Vec::new();
+    for _ in 0..copies {
+        expected.extend([Item::Generated, Item::Kept]);
+    }
+    if overflow {
+        expected.push(Item::Overflow);
+    }
+    assert_eq!(stream.0, expected);
 }
 
 /// A saturated slot ABI fixture still reports a nonzero encoding-limit fault on `FORK_SITE`
@@ -372,6 +393,8 @@ fn families() {
     let mut all = Vec::new();
     traced.traced_successors(&[1021], &mut |slot, t| all.push((slot, t.to_vec())));
     assert_eq!(all, vec![(0, vec![1]); 9]);
+    assert_stream(&m, 1021, 9, false);
+    assert_stream(&m, 1024, 0, false);
     // sample the first draws of a million-way family, without collecting the tail
     let mut prefix = Vec::new();
     let count = traced.walk(TraceWalk::Ordered, &[0], &mut |event| {

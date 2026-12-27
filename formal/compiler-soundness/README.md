@@ -26,13 +26,16 @@ cargo kani -p warpspec-abi --no-default-features --harness packed_count_preserve
   show that the family cursor visits remaining ordinals once, in order.
   `single_draw` proves each build below 2³⁰ returns one choice and advances
   the cursor or finishes. This preserves the prefix needed for random draws.
-  `fits_wide` and `capped_product` justify capping the cursor's product after
+  `fits_wide` and `capped_product` justify capping the shared product after
   each factor, even if a later factor is empty. Zero disables the slot.
   `wide_fork` and `checked_sentinel` show that a wider family ends with
   a zero count field without changing the two outcome bits.
-  Streaming search does not pack the count. It rules out empty factors
-  before multiplying, then emits each copy. `stream_limit` proves the
-  division check rejects exactly products outside the unsigned 64-bit range.
+  `stream_exact` proves that streaming search emits every copy below 2³⁰.
+  At or above that limit, `stream_wide` proves it emits one candidate
+  before reporting overflow. This lets a buffered search detect a violation
+  on the first copy without storing the entire family. If the checks pass,
+  the overflow stops the search without a verdict. `six_filters` applies
+  this rule to 2⁶⁰ copies.
 
 The Lean proofs model these rules, not the translation from TLA+ or a
 backend's machine code. The [Kani harness](../../crates/abi/src/packed.rs)

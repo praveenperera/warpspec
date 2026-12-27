@@ -383,7 +383,7 @@ struct Factor<'a> {
 
 /// A Cartesian product of total filters, with one identical emission per success
 struct Repeated<'a> {
-    sizes: Vec<u32>,
+    copies: u32,
     reads: Vec<&'a Stmt>,
     factors: Vec<Factor<'a>>,
     state: &'a [CoreVal],
@@ -884,7 +884,7 @@ impl<'m> Ctx<'m> {
             CoreVal::Static(_) => true,
             CoreVal::Dynamic(id, _) => self.temps.contains_key(id) || loaded.contains(id),
         };
-        let mut sizes = Vec::new();
+        let mut copies = 1;
         let mut factors = Vec::new();
         while let Action::ForEach { plan, body: inner } = body {
             let [bound] = plan.bounds.as_slice() else {
@@ -954,7 +954,7 @@ impl<'m> Ctx<'m> {
                 body = then;
                 factors.push(Factor { bound, stmt, cond });
             } else {
-                sizes.push(size);
+                copies = warpspec_abi::packed::multiply_copies(copies, size);
             }
         }
         let Action::Generate(Generated::Complete {
@@ -965,7 +965,7 @@ impl<'m> Ctx<'m> {
             return None;
         };
         state.iter().all(|v| outer(v, &loaded)).then_some(Repeated {
-            sizes,
+            copies,
             reads,
             factors,
             state,
@@ -980,10 +980,8 @@ impl<'m> Ctx<'m> {
         for read in repeat.reads {
             self.stmt(b, read)?;
         }
-        if repeat.sizes.contains(&0) {
-            return Ok(());
-        }
-        let mut counts = Vec::with_capacity(repeat.factors.len());
+        let cap = TypedVal::lit(u64::from(warpspec_abi::MULT_MAX) + 1);
+        let mut copies = TypedVal::lit(u64::from(repeat.copies));
         for Factor { bound, stmt, cond } in repeat.factors {
             let count = b.let_typed("matches", TypedVal::lit(0u64))?;
             self.plan(b, std::slice::from_ref(bound), None, &|cx, b| {
@@ -997,30 +995,21 @@ impl<'m> Ctx<'m> {
                 )?;
                 Ok(())
             })?;
-            counts.push(count.get());
+            // at most 2^30 times a u32. a later empty factor still makes zero
+            let product = b.let_typed("product", copies.wrapping_mul(count.get()))?;
+            copies = product
+                .get()
+                .gt(cap.clone())
+                .select(cap.clone(), product.get());
         }
+        let copies = b.let_typed("copies", copies)?;
+        let wide = copies.get().eq(cap);
         if let Some(cursor) = &self.cursor {
             // a build must name a single ordinal so a random draw proves its whole prefix
-            let cap = TypedVal::lit(u64::from(warpspec_abi::MULT_MAX) + 1);
-            let fixed = repeat
-                .sizes
-                .into_iter()
-                .fold(1, warpspec_abi::packed::multiply_copies);
-            let mut copies = TypedVal::lit(u64::from(fixed));
-            for count in counts {
-                // at most 2^30 times a u32. a later empty factor still makes zero
-                let product = b.let_typed("product", copies.wrapping_mul(count))?;
-                copies = product
-                    .get()
-                    .gt(cap.clone())
-                    .select(cap.clone(), product.get());
-            }
-            let copies = b.let_typed("copies", copies)?;
             let current = TypedVal::<u64>::from_val(cursor.want.get())?;
             let it = cursor.it.clone();
             return carry(|k| {
                 b.if_then(current.clone().lt(copies.get()).into_val(), |b| {
-                    let wide = copies.get().eq(cap);
                     let next = current.wrapping_add(TypedVal::lit(1u64));
                     let more = next.clone().lt(copies.get()).and(!wide.clone());
                     b.assign(
@@ -1037,32 +1026,16 @@ impl<'m> Ctx<'m> {
                 })
             });
         }
-        // streaming successors have no packed count. rule out an empty product before
-        // checking for overflow, since even a wide prefix can have no completions
-        let enabled = counts.iter().fold(TypedVal::lit(true), |all, n| {
-            all.and(n.clone().ne(TypedVal::lit(0u64)))
-        });
+        // a buffered search checks invariants only after generation. deliver the first
+        // candidate before the fork stop, without materializing the rest of a wide family
+        let end = wide.clone().select(TypedVal::lit(1u64), copies.get());
         carry(|k| {
-            b.if_then(enabled.into_val(), |b| {
-                let Some(fixed) = repeat
-                    .sizes
-                    .into_iter()
-                    .try_fold(1u64, |n, size| n.checked_mul(u64::from(size)))
-                else {
-                    return k.hold(self.fail_kind(b, FaultKind::EncodingLimit));
-                };
-                let mut copies = TypedVal::lit(fixed);
-                for count in counts {
-                    let limit = TypedVal::lit(u64::MAX).div_trunc(count.clone());
-                    b.if_then(copies.clone().gt(limit).into_val(), |b| {
-                        k.hold(self.fail_kind(b, FaultKind::EncodingLimit))
-                    })?;
-                    copies = b.let_typed("product", copies.wrapping_mul(count))?.get();
-                }
-                b.for_range("copy", TypedVal::lit(0u64), copies, |b, _| {
-                    k.hold(self.complete(b, repeat.state))?;
-                    k.hold(self.emission(b, warpspec_abi::BUILT))
-                })
+            b.for_range("copy", TypedVal::lit(0u64), end, |b, _| {
+                k.hold(self.complete(b, repeat.state))?;
+                k.hold(self.emission(b, warpspec_abi::BUILT))
+            })?;
+            b.if_then(wide.into_val(), |b| {
+                k.hold(self.fail_kind(b, FaultKind::EncodingLimit))
             })
         })
     }

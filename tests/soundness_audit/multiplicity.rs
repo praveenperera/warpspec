@@ -466,3 +466,56 @@ Next == (\E a \in 1..128 : a > x) /\ (\E b \in 1..128 : b > x) /\ x' = 125
         assert_eq!(v["simulation"]["max_depth_reached"], 6);
     }
 }
+
+/// A buffered search must check the first 0 → 1 edge before the fork limit
+#[test]
+fn the_first_violation_precedes_fork_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let forks = ('a'..='f')
+        .map(|i| format!("    /\\ \\E {i} \\in 1..1024 : {i} > x\n"))
+        .collect::<String>();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "HugeFork",
+        &forking("HugeFork", &forks, "x = 0"),
+        CFG,
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(
+            crate::harness::continued_counts(&v),
+            (2, 2, 2),
+            "{backend}: {v}"
+        );
+        assert_eq!(
+            crate::harness::continued_stop(&v)["queue"],
+            0,
+            "{backend}: {v}"
+        );
+        // TLC finds x = 1 but exceeds -maxSetSize rebuilding the action before printing it
+        assert_eq!(xs(&v), [0], "{backend}: {v}");
+        assert_eq!(v["trace_rebuild"], "too_many_next_states", "{backend}: {v}");
+
+        // check the full path separately so the plain cold check still runs with tier 0
+        let states = dir.path().join(format!("{backend}.states"));
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--dump-states",
+            arg(&states),
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {}", json(&out));
+        assert_eq!(
+            std::fs::read_to_string(states).unwrap(),
+            "State 1:\nx = 0\n\nState 2:\nx = 1\n\n",
+            "{backend}"
+        );
+    }
+}
