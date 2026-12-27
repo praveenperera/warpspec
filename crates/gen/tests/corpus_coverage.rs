@@ -3,11 +3,11 @@
 #[path = "support/parity.rs"]
 mod parity;
 
-use parity::{CPU, Case, Decline, End, on_checker_stack};
+use parity::{Answer, CPU, Case, Decline, End, on_checker_stack};
 use warpspec_gen::pipeline::passes::analyze;
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, DeclineReason, VarRepr, compile,
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, TrapReason, VarRepr, compile,
 };
 use warpspec_lir::GpuModule;
 
@@ -68,6 +68,84 @@ fn open_histories_share_one_handle_per_reader() {
         assert!(
             matches!(&schema.vars[0].repr, VarRepr::Function { range, .. } if **range == VarRepr::Interned)
         );
+    });
+}
+
+const APPEND: &str = r#"EXTENDS Naturals, Sequences
+CONSTANT Readers
+VARIABLE h
+Init == h = [r \in Readers |-> <<>>]
+Next == \E r \in Readers :
+          \/ /\ Len(h[r]) < 4
+             /\ h' = [h EXCEPT ![r] = Append(@, IF Len(@) = 0 THEN "start" ELSE Len(@))]"#;
+const READERS: &str = "CONSTANT Readers = {r1, r2}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE";
+
+#[test]
+fn interned_histories_update_each_integer_index() {
+    on_checker_stack(|| {
+        let body = format!(
+            r#"{APPEND}
+          \/ \E i \in 2..Len(h[r]) :
+                /\ h[r][i] < 6
+                /\ h' = [h EXCEPT ![r][i] = @ + 1]"#
+        );
+        Case::new("Update", &body, READERS)
+            .gives(Answer::Searched(End::Pass, (24_964, 119_449, 33)));
+    });
+}
+
+#[test]
+fn interned_histories_keep_their_domain_through_nested_updates() {
+    on_checker_stack(|| {
+        for (name, update, counts) in [
+            ("First", "![r][1] = 0", (81, 271, 11)),
+            ("Nested", "![r] = [@ EXCEPT ![1] = 0]", (81, 271, 11)),
+            ("Last", "![r][Len(h[r])] = 9", (961, 2791, 17)),
+        ] {
+            let body = format!(
+                r#"{APPEND}
+          \/ /\ Len(h[r]) > 0
+             /\ h' = [h EXCEPT {update}]"#
+            );
+            Case::new(name, &body, READERS).compiles(End::Pass, counts);
+        }
+    });
+}
+
+#[test]
+fn invariants_can_update_an_interned_history() {
+    on_checker_stack(|| {
+        let body = format!(
+            r#"{APPEND}
+Inv == \A r \in Readers :
+         Len(h[r]) > 0 => [h[r] EXCEPT ![1] = 0][1] = 0"#
+        );
+        Case::new("Inspect", &body, &format!("{READERS}\nINVARIANT Inv"))
+            .compiles(End::Pass, (25, 41, 9));
+    });
+}
+
+#[test]
+fn absent_indices_skip_the_update_but_a_non_sequence_still_stops() {
+    on_checker_stack(|| {
+        let body = format!(
+            r#"{APPEND}
+          \/ h' = [h EXCEPT ![r][0] = 1 \div 0, ![r][Len(h[r]) + 1] = 1 \div 0]"#
+        );
+        Case::new("Outside", &body, READERS).compiles(End::Pass, (25, 91, 9));
+
+        Case::new(
+            "NotSeq",
+            r"EXTENDS Naturals, Sequences
+CONSTANT Readers
+VARIABLE h
+Init == h = [r \in Readers |-> <<1>>]
+Next == \E r \in Readers :
+          \/ h' = [h EXCEPT ![r] = [i \in Readers |-> 2]]
+          \/ h' = [h EXCEPT ![r][1] = 0]",
+            READERS,
+        )
+        .stops(End::Pass, Some((9, 37, 3)), Some(TrapReason::Unsupported));
     });
 }
 
