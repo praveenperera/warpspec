@@ -2069,6 +2069,14 @@ impl<'a> Spec<'a> {
                 let dom = self.domain(f.clone(), id)?;
                 return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
             }
+            Sort::Dynamic if ks == Sort::Int && self.has_arena() => {
+                // a history stored whole has no element sort in its register. Check
+                // the handle before using the sequence domain, never a layout hint
+                let len = self.on_arena_or_trap(ArenaOp::TupleLen, [f.clone()], id)?;
+                let positive = self.compare(CoreBinOp::Ge, k.clone(), self.int(1)?, id)?;
+                let within = self.compare(CoreBinOp::Le, k.clone(), len, id)?;
+                return Ok(self.connect(true, positive, within));
+            }
             Sort::Function { .. } => false,
             Sort::Seq(_) | Sort::Tuple(_) => ks == Sort::Int,
             Sort::Record(_) | Sort::Variants(_) => ks == Sort::Str,

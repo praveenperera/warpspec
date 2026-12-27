@@ -9,7 +9,7 @@ use std::ops::Deref;
 use warpspec_abi::wire::claim::{ArtifactId, StartupId};
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
-use crate::hir::{Expr, ExprId, LetGroup};
+use crate::hir::{ConstId, Expr, ExprId, LetGroup};
 use crate::plan::{CheckPlan, ResolvedProgram};
 
 /// A register's key as it crosses from startup to a worker or compiler, its name apart from
@@ -50,13 +50,72 @@ impl<'a> IntoIterator for &'a StartupRegisters {
     }
 }
 
+/// Storage facts from a configured value slot, never from an operator memo
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstantForm {
+    /// A Boolean, integer, string or model value
+    Scalar,
+    /// A listed set of scalars, not an interval or a lazy set
+    ScalarSet,
+    /// No evidence about the form of the value or its parts
+    Unknown,
+}
+
+/// Configured values and their forms before canonicalization, in constant slot order
+pub struct StartupConstants {
+    values: Vec<Result<CanonValue, AdmissionError>>,
+    forms: Vec<ConstantForm>,
+}
+
+impl StartupConstants {
+    /// The original form, unknown for missing or unadmitted constants
+    pub fn form(&self, id: ConstId) -> ConstantForm {
+        self.forms
+            .get(id.index())
+            .copied()
+            .unwrap_or(ConstantForm::Unknown)
+    }
+}
+
+impl FromIterator<Result<(CanonValue, ConstantForm), AdmissionError>> for StartupConstants {
+    fn from_iter<T: IntoIterator<Item = Result<(CanonValue, ConstantForm), AdmissionError>>>(
+        entries: T,
+    ) -> Self {
+        let (values, forms) = entries
+            .into_iter()
+            .map(|entry| match entry {
+                Ok((value, form)) => (Ok(value), form),
+                Err(error) => (Err(error), ConstantForm::Unknown),
+            })
+            .unzip();
+        Self { values, forms }
+    }
+}
+
+impl Deref for StartupConstants {
+    type Target = [Result<CanonValue, AdmissionError>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl<'a> IntoIterator for &'a StartupConstants {
+    type Item = &'a Result<CanonValue, AdmissionError>;
+    type IntoIter = std::slice::Iter<'a, Result<CanonValue, AdmissionError>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// Startup's constant values, operator memos, recursive domains and registers projected once
 /// into a single [`Tree`] ranked in TLC's intern order
 pub struct CanonStartup {
     /// Store owning every canonical value in this startup, seeded with TLC's intern order
     pub tree: Tree,
     /// Configured constant values, indexed by [`crate::hir::ConstId`]
-    pub cfg: Vec<Result<CanonValue, AdmissionError>>,
+    pub cfg: StartupConstants,
     /// Memoized constant-level operator values, indexed by [`crate::hir::OpId`]
     pub memos: Vec<Option<Result<CanonValue, AdmissionError>>>,
     /// Memoized recursive function domains, indexed by [`crate::hir::OpId`]
