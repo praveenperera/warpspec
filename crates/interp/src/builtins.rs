@@ -820,14 +820,8 @@ impl<'p> Machine<'p> {
                             check == BagCheck::Subset,
                         );
                     }
-                    BagCheck::Function => {
-                        if !values[0].is_fcn() {
-                            return Err(Value::module_fault(
-                                &values[0],
-                                "Expected a function with a finite domain",
-                            ));
-                        }
-                    }
+                    // BagToSet reads the converted graph's domain, even for a lazy function
+                    BagCheck::Function => return bags::bag_to_set(&values[0], self.budget()),
                     BagCheck::Set | BagCheck::Union => {
                         let set = &values[0];
                         if !tlc_enumerable(set) {
