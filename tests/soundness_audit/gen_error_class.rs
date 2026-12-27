@@ -772,8 +772,8 @@ fn membership_error_class_and_unknown_fail_closed_unknown_within_cap() {
 fn membership_error_class_and_unknown_fail_closed_unknown_past_cap() {
     let dir = tempfile::tempdir().expect("temp dir");
     let compact_60k = vec!["--compact".into(), "16384".into()];
-    // past the 50,000-state tier-0 recheck cap: `AUTO_COLD` ALSO fails closed (exit 1)
-    //   instead of letting an unsettled error class stand as 75.
+    // past the 50,000-state tier-0 recheck cap the default check still ends as TLC does, with
+    //   exit 255 at depth 60001, and a compiler that cannot settle the class refuses.
     let unk_60k = "---- MODULE UnknownPast50k ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x, s\nInit == x = 0 /\\ s = {}\nNext == x < 70000 /\\ x' = x + 1 /\\ s' = (IF x = 59999 THEN {s} ELSE s) /\\ (x = 60000 => s \\in Seq({1, 2}))\n====\n";
     let (p, f) = write_spec(dir.path(), "UnknownPast50k", unk_60k, CFG);
     let spill_unk60k = [
@@ -787,8 +787,15 @@ fn membership_error_class_and_unknown_fail_closed_unknown_past_cap() {
         ],
     ]
     .concat();
+    let (code, v) = check(&p, &f, AUTO_COLD, &["--no-trace".into()]);
+    assert_eq!(code, Some(255), "UnknownPast50k on auto_cold: {v}");
+    assert_eq!(v["result"], "error", "UnknownPast50k on auto_cold: {v}");
+    assert_eq!(
+        crate::harness::counts(&v),
+        (60001, 60001, 60001),
+        "UnknownPast50k on auto_cold: {v}"
+    );
     for (label, backend, extra) in [
-        ("auto_cold", AUTO_COLD, vec!["--no-trace".into()]),
         ("jit", "jit", vec!["--no-trace".into()]),
         (
             "compact",
@@ -853,8 +860,8 @@ fn except_bag_updates_keep_eager_domain_and_lazy_except_update_still_refuses() {
     // Under `KeepLazy` (e.g. `F(x)[1]` where `F` returns a tuple of a multi-bound function),
     // TLC keeps the nested multi-bound `FcnLambdaValue` unforced so its `DOMAIN` is a lazy
     // `SetOfTuplesValue` and the outer constructor's body `1 \div (x - x)` is never evaluated
-    // (TLC: exit 0, 2 distinct, 2 generated, depth 2). Every backend must refuse (exit 1)
-    // rather than wrongly raising exit 75
+    // (TLC: exit 0, 2 distinct, 2 generated, depth 2). The compilers must refuse (exit 1)
+    // rather than wrongly raise exit 75
     let keep_lazy_multi = "---- MODULE KeepLazyMulti ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\nF(n) == <<[a \\in {1}, b \\in {2} |-> n]>>\nInit == x = 0\nNext == x < 1 /\\ x' = x + 1 /\\ Cardinality(DOMAIN [k \\in DOMAIN F(x)[1] |-> 1 \\div (x - x)]) = 1\n====\n";
     let (kp, kc) = write_spec(
         dir.path(),
@@ -862,7 +869,16 @@ fn except_bag_updates_keep_eager_domain_and_lazy_except_update_still_refuses() {
         keep_lazy_multi,
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in [AUTO_COLD, "interp"] {
+        let (code, v) = check(&kp, &kc, b, &[]);
+        assert_eq!(code, Some(0), "KeepLazyMulti on {b}: {v}");
+        assert_eq!(
+            crate::harness::counts(&v),
+            (2, 2, 2),
+            "KeepLazyMulti on {b}: {v}"
+        );
+    }
+    for b in ["jit", "rustc"] {
         let (code, v) = check(&kp, &kc, b, &[]);
         assert_eq!(code, Some(1), "KeepLazyMulti on {b}: {v}");
         assert_eq!(v["result"], "stopped", "KeepLazyMulti on {b}: {v}");

@@ -10,6 +10,7 @@ use crate::support::{check, tlc, write_module, write_spec};
 const UNDEFINED: &str = "In evaluation, the identifier x is either undefined or not an operator.";
 const DECLINE: &str = "TLC computes a TLCEval of the check once and without a state, as SANY takes \
      its argument for a constant although it reads the state or the run";
+const HIDDEN: &str = "unsupported feature: a TLCEval override that can hide a state read from SANY";
 
 /// A module over `x` alternating between 1 and 2, whose Inv is `inv` after the definitions
 /// `defs`
@@ -35,6 +36,8 @@ enum Compiled<'a> {
     Answers,
     /// Declines, having shown what startup printed
     Declines(&'a [&'a str]),
+    /// Declines a call the compilers lower only where no definition holds it
+    Hidden,
 }
 
 fn assert_answer(what: &str, module: &str, cfg: &str, want: Answer<'_>, compiled: Compiled<'_>) {
@@ -48,7 +51,7 @@ fn assert_answer(what: &str, module: &str, cfg: &str, want: Answer<'_>, compiled
     std::fs::write(dir.path().join("M.cfg"), cfg).expect("write the config");
     let forced: &[&str] = match compiled {
         Compiled::Answers => &["jit", "rustc"],
-        Compiled::Declines(_) => &[],
+        Compiled::Declines(_) | Compiled::Hidden => &[],
     };
     for backend in ["interp", AUTO_COLD].iter().chain(forced) {
         let (code, text) = tlc(dir.path(), backend, &["-deadlock", "M"]);
@@ -69,13 +72,16 @@ fn assert_answer(what: &str, module: &str, cfg: &str, want: Answer<'_>, compiled
             }
         }
     }
-    if let Compiled::Declines(startup) = compiled {
-        let module = format!("---- MODULE M ----\n{module}\n====\n");
-        let (p, c) = write_spec(dir.path(), "M", &module, cfg);
-        for backend in ["jit", "rustc"] {
-            let (code, v) = check(&p, &c, backend, &[]);
-            assert_unsupported(code, &v, DECLINE, startup);
-        }
+    let (reason, startup): (_, &[&str]) = match compiled {
+        Compiled::Answers => return,
+        Compiled::Declines(startup) => (DECLINE, startup),
+        Compiled::Hidden => (HIDDEN, &[]),
+    };
+    let module = format!("---- MODULE M ----\n{module}\n====\n");
+    let (p, c) = write_spec(dir.path(), "M", &module, cfg);
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check(&p, &c, backend, &[]);
+        assert_unsupported(code, &v, reason, startup);
     }
 }
 
@@ -216,7 +222,6 @@ fn a_constant_to_sany_that_reads_the_state_has_no_state() {
 /// argument in the state. So does an argument SANY levels above constant
 #[test]
 fn a_bound_name_in_context_keeps_the_state() {
-    let d = "D == TLCEval(2*x) = 2*x\nF(a) == D";
     for (what, defs, inv) in [
         ("a state-level argument", "", "TLCEval(x + 2) = x + 2"),
         ("a sum with one", "", "TLCEval(2*x + x) = 3*x"),
@@ -228,20 +233,12 @@ fn a_bound_name_in_context_keeps_the_state() {
             "",
             "LET F(q) == q + q IN TLCEval(F(x)) = 2*x",
         ),
-        (
-            "within a LET's operator",
-            "",
-            "LET F(q) == TLCEval(2*x) IN F(1) = 2*x",
-        ),
         ("a quantifier", "", r"\A i \in {1} : TLCEval(2*x) = 2*x"),
-        ("a definition a quantifier calls", d, r"\A i \in {1} : D"),
-        ("a definition an operator calls", d, "F(1)"),
         (
             "a function's entry",
             "",
             r"[i \in {1} |-> TLCEval(2*x)][1] = 2*x",
         ),
-        ("an instance", "I == INSTANCE Other", "I!D"),
     ] {
         let module = alternating(defs, inv);
         assert_answer(what, &module, INV, Answer::Passes(&[]), Compiled::Answers);
@@ -270,6 +267,20 @@ fn a_bound_name_in_context_keeps_the_state() {
             Answer::Passes(&[]),
             Compiled::Declines(&[]),
         );
+    }
+    let d = "D == TLCEval(2*x) = 2*x\nF(a) == D";
+    for (what, defs, inv) in [
+        (
+            "within a LET's operator",
+            "",
+            "LET F(q) == TLCEval(2*x) IN F(1) = 2*x",
+        ),
+        ("a definition a quantifier calls", d, r"\A i \in {1} : D"),
+        ("a definition an operator calls", d, "F(1)"),
+        ("an instance", "I == INSTANCE Other", "I!D"),
+    ] {
+        let module = alternating(defs, inv);
+        assert_answer(what, &module, INV, Answer::Passes(&[]), Compiled::Hidden);
     }
 }
 

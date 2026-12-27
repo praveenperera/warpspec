@@ -9521,7 +9521,6 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
     let left_to_the_interpreter = [
         ("InternFunDomain", unsupported),
         ("InternLazyDomain", unsupported),
-        ("InternLazyKind", unsupported),
         ("InternLazyProduct", unsupported),
         ("InternNewNames", unsupported),
         ("InternSkippedNames", unsupported),
