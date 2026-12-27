@@ -455,17 +455,32 @@ impl<'p> Machine<'p> {
     /// matching TLC's `FcnLambdaValue.select` / `apply`
     fn eval_lazy_fun_base(
         &self,
-        entry: &LazyFunEntry<'p>,
+        pending: &value::PendingFunction<LazyFunEntry<'p>>,
         k: &Value,
         access: LazyAccess,
     ) -> R<Option<Value>> {
         let _g = self.enter()?;
         let budget = self.budget();
+        let entry = pending.entry();
         let member = |part: &Value, set: &Value| {
             let found = value::member(part, set, budget);
+            if !matches!(access, LazyAccess::Select) {
+                return found;
+            }
+            // a converted function compares listed keys instead of testing
+            // the bound, so a miss and a comparison error can trade places
+            if pending.is_materialized() {
+                return match found {
+                    Ok(true) => Ok(true),
+                    Err(f) if !f.is_tlc_error() => Err(f),
+                    _ => Err(Fault::unsupported(
+                        "EXCEPT outside the bounds of a converted function",
+                    )),
+                };
+            }
             // a bound can reject a model value that a listed graph simply
             // skips. EXCEPT must not depend on an earlier conversion
-            if matches!(access, LazyAccess::Select) && matches!(part, Value::Model(_)) {
+            if matches!(part, Value::Model(_)) {
                 self.lazily(found, "selecting a model value from a lazy function")
             } else {
                 found
@@ -550,7 +565,7 @@ impl<'p> Machine<'p> {
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
-            None => match self.eval_lazy_fun_base(entry, k, access)? {
+            None => match self.eval_lazy_fun_base(&pending, k, access)? {
                 Some(v) => v,
                 None => return Ok(None),
             },

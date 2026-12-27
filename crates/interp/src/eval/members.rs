@@ -464,6 +464,22 @@ impl Members {
         Ok(Self::Listed(set.normalized_members(budget)?))
     }
 
+    /// Whether listing the set preserves both the order and multiplicity of its members
+    pub(super) fn normalization_preserves_walk(set: &Value, budget: value::Budget<'_>) -> R<bool> {
+        let raw = Self::of(set, budget)?;
+        let listed = Self::normalized(set, budget)?;
+        if raw.len() != listed.len() {
+            return Ok(false);
+        }
+        for i in 0..raw.len() {
+            budget.tick()?;
+            if !value::eq(&raw.get(i, budget)?, &listed.get(i, budget)?, budget)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The set of `picked`, members taken from these in order: sorted as they are, unless
     /// a union's sides left them unsorted or repeated
     pub(crate) fn subset(&self, picked: Vec<Value>, budget: value::Budget<'_>) -> R<Value> {

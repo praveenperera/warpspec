@@ -626,11 +626,24 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
         let funs = self.lazy.funs.borrow();
-        let entry = funs[id.0 as usize].entry();
-        if entry.sets.len() == 1 {
-            Ok(entry.sets[0].clone())
-        } else {
-            Ok(Value::Lazy(LazySet::new(Lazy::Product(entry.sets.clone()))))
+        let pending = &funs[id.0 as usize];
+        let domain = match pending.entry().sets.as_slice() {
+            [set] => set.clone(),
+            sets => Value::Lazy(LazySet::new(Lazy::Product(sets.to_vec()))),
+        };
+        if !pending.is_materialized() {
+            return Ok(domain);
+        }
+        drop(funs);
+        // TLC may now walk the listed keys instead of the bounds. Both
+        // repetition and order are observable when DOMAIN binds a state
+        match Members::normalization_preserves_walk(&domain, self.budget()) {
+            Ok(true) => Ok(domain),
+            Err(f) if !f.is_tlc_error() => Err(f),
+            // an error comparing the two walks is not an error in the spec
+            _ => Err(Fault::unsupported(
+                "DOMAIN of a converted function whose bounds may enumerate differently from its listed keys",
+            )),
         }
     }
 
@@ -648,7 +661,7 @@ impl<'p> Machine<'p> {
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        pending.materialize(|entry| {
+        let built = pending.materialize(|entry| {
             let budget = self.budget();
             // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
             // runtime error on non-enumerable domains or 32-bit product overflow
@@ -681,6 +694,8 @@ impl<'p> Machine<'p> {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }
             Ok(built)
-        })
+        })?;
+        self.lazy.funs.borrow()[id.0 as usize].mark_materialized();
+        Ok(built)
     }
 }

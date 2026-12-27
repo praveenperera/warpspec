@@ -1,6 +1,8 @@
 //! Canonical TLC value representation, ordering, equality, membership, and lazy sets
 //! re-exported from [`warpspec_value`] and [`warpspec_sema`].
 
+use std::cell::Cell;
+
 pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
     Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Lazy, LazyEval, LazyFilterId, LazyFunId,
@@ -172,6 +174,8 @@ use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site, Unmet};
 pub(crate) struct PendingFunction<T> {
     site: Site,
     entry: Carried<T>,
+    // a conversion can require a refusal, but never supplies a later answer
+    materialized: Cell<bool>,
 }
 
 impl<T> PendingFunction<T> {
@@ -180,6 +184,7 @@ impl<T> PendingFunction<T> {
         Self {
             entry: Carried::new(entry, ObligationSet::one(Obligation::Forced(site.clone()))),
             site,
+            materialized: Cell::new(false),
         }
     }
 
@@ -188,9 +193,18 @@ impl<T> PendingFunction<T> {
         self.entry.value()
     }
 
+    pub(crate) fn mark_materialized(&self) {
+        self.materialized.set(true);
+    }
+
+    pub(crate) fn is_materialized(&self) -> bool {
+        self.materialized.get()
+    }
+
     pub(crate) fn update(self, f: impl FnOnce(&mut T)) -> Self {
         Self {
             site: self.site,
+            materialized: self.materialized,
             entry: self.entry.map(|mut entry| {
                 f(&mut entry);
                 entry

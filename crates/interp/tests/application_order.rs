@@ -404,6 +404,63 @@ Next == x' \in DOMAIN [[t \in P \cup P |-> 1] EXCEPT ![{}] = 2]",
 }
 
 #[test]
+fn conversion_refuses_a_domain_with_repeated_or_reordered_keys() {
+    let spec = r"P == SUBSET {1, 2}
+F == [s \in (P \cup P) \ {{1, 2}} |-> 1]
+Init == x = {}
+Next == F = F /\ x' \in DOMAIN";
+    for domain in ["F", "[F EXCEPT ![{}] = 2]"] {
+        refuses(&format!("{spec} {domain}"), "");
+    }
+    // both walks have four keys, but the first violation moves from {3} to {}
+    refuses(
+        r"P == SUBSET {1, 2}
+F == [s \in ({{3}} \cup P) \ {{1, 2}} |-> 1]
+Init == x = {2}
+Next == F = F /\ x' \in DOMAIN F
+Inv == x = {2}",
+        "INVARIANT Inv",
+    );
+}
+
+#[test]
+fn conversion_refuses_an_except_miss_or_bound_error() {
+    refuses(
+        r"F == [s \in SUBSET {1} |-> 1]
+Init == x = 0
+Next == F = F /\ ([F EXCEPT ![1] = 2] = F) /\ x' = 1",
+        "",
+    );
+    refuses(
+        r"F == [s \in SUBSET {1} |-> 0]
+Init == x = 0
+Next == F = F /\ [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
+        "",
+    );
+    passed(
+        r"F == [s \in SUBSET {1} |-> 0]
+Init == x = 0
+Next == [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
+    );
+}
+
+#[test]
+fn a_shared_function_keeps_its_ordered_domain_and_in_domain_updates() {
+    let r = run(
+        r"VARIABLE f
+F == [s \in SUBSET {1, 2} |-> 0]
+Init == x = {} /\ f = F
+Next == x' \in DOMAIN F /\ f' = [F EXCEPT ![{}] = 1]",
+        AfterAssigned::Test,
+    );
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (21, 5, 2)
+    );
+}
+
+#[test]
 fn conversion_must_not_choose_how_to_apply_an_overlong_key() {
     refuses(
         r"Init == x = 0
@@ -500,7 +557,8 @@ Inv == x = 0 \/ ({prefix} [F EXCEPT ![{key}] = 1][{{}}] = 0)"
     for prefix in ["", r"F = F /\"] {
         refuses(&spec(prefix, "m"), config);
     }
-    let r = run_configured(&spec(r"F = F /\", "{2}"), AfterAssigned::Test, config);
+    refuses(&spec(r"F = F /\", "{2}"), config);
+    let r = run_configured(&spec("", "{2}"), AfterAssigned::Test, config);
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!(
         (r.stats.generated, r.stats.distinct, r.stats.depth),
