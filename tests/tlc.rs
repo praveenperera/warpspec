@@ -4545,6 +4545,51 @@ fn user_file_takes_the_prints() {
     );
 }
 
+/// Startup can write to an earlier log or to the same file as the active log.
+/// The active log starts at byte zero without truncating the model's write
+#[test]
+fn startup_writes_survive_the_first_user_file_print() {
+    for (logs, model_bytes, log_bytes) in [
+        (&["user.json"][..], "2\n]", "2\n]"),
+        (&["user.json", "./user.json"][..], "2\n]", "2\n]"),
+        (&["user.json", "out.log"][..], "[1]", "2\n"),
+    ] {
+        for backend in ["auto", "interp", "jit", "rustc"] {
+            let work = workdir(&["LogOverwrite.tla", "LogOverwrite.cfg"]);
+            let model = work.path().join("user.json");
+            if logs.len() > 1 {
+                std::fs::write(&model, "previous log").unwrap();
+            }
+            let mut args = vec!["-tool", "-workers", "1"];
+            for log in logs {
+                args.extend(["-userFile", log]);
+            }
+            args.push("LogOverwrite");
+            let out = tlc_on(backend, work.path(), &args);
+            let f = frames(&stdout(&out));
+            assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
+            assert!(
+                f.contains(&(
+                    2199,
+                    0,
+                    "2 states generated, 1 distinct states found, 0 states left on queue.".into()
+                )),
+                "{f:#?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(model).unwrap(),
+                model_bytes,
+                "{backend}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(work.path().join(logs.last().unwrap())).unwrap(),
+                log_bytes,
+                "{backend}"
+            );
+        }
+    }
+}
+
 /// The counterexample's states, from `The behavior up to this point is:` to the totals,
 /// without the action's location TLC gives and warpspec does not
 fn behavior(text: &str) -> String {

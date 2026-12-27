@@ -24,20 +24,20 @@ pub(crate) struct UserFiles {
     pub(crate) last: PathBuf,
 }
 
-/// The `-userFile`s once opened. TLC empties each as it creates it, which waits here until the
-/// check answers or prints, so one that is refused leaves every file as it was
-struct OpenedFiles {
+/// Each log stays untouched until the check answers, prints or writes to that file
+#[derive(Debug)]
+pub(crate) struct OpenedFiles {
     earlier: Vec<OpenedFile>,
     last: OpenedFile,
-    /// Set once the files are this run's, emptied and ready for its prints
-    taken: OnceLock<()>,
 }
 
+#[derive(Debug)]
 struct OpenedFile {
     path: PathBuf,
     file: UserFile,
     /// Whether opening it made the file
     made: bool,
+    taken: OnceLock<()>,
 }
 
 impl OpenedFile {
@@ -62,7 +62,39 @@ impl OpenedFile {
             path: path.into(),
             file: UserFile::new(file)?,
             made,
+            taken: OnceLock::new(),
         })
+    }
+
+    /// Empty the log only before its first writer, not again when prints are published
+    fn take(&self) -> io::Result<()> {
+        if self.taken.get().is_none() {
+            self.file.empty()?;
+            self.taken.get_or_init(|| ());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn matches(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let UserFile::Regular(file) = &self.file else {
+            return false;
+        };
+        matches!((file.metadata(), path.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+    }
+
+    #[cfg(not(unix))]
+    fn matches(&self, path: &Path) -> bool {
+        matches!((self.path.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
+impl Drop for OpenedFile {
+    fn drop(&mut self) {
+        if self.made && self.taken.get().is_none() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -72,33 +104,15 @@ impl OpenedFiles {
         Ok(Self {
             earlier: earlier.collect::<io::Result<_>>()?,
             last: OpenedFile::open(&files.last)?,
-            taken: OnceLock::new(),
         })
     }
 
     /// Makes the files this run's, emptied as TLC leaves them before it prints
     fn take(&self) -> io::Result<&UserFile> {
-        if self.taken.get().is_none() {
-            for opened in self.earlier.iter().chain([&self.last]) {
-                opened.file.empty()?;
-            }
-            self.taken.get_or_init(|| ());
+        for opened in self.earlier.iter().chain([&self.last]) {
+            opened.take()?;
         }
         Ok(&self.last.file)
-    }
-}
-
-impl Drop for OpenedFiles {
-    fn drop(&mut self) {
-        if self.taken.get().is_some() {
-            return;
-        }
-        for opened in self.earlier.iter().chain([&self.last]) {
-            if opened.made {
-                // one that stays is empty, which no reader takes for prints
-                let _ = std::fs::remove_file(&opened.path);
-            }
-        }
     }
 }
 
@@ -109,16 +123,33 @@ enum UserLog {
     /// `-userFile`s not opened yet, as a command that stops before it runs leaves them
     /// untouched
     Named(UserFiles),
-    Open(OpenedFiles),
+    Open(Arc<OpenedFiles>),
 }
 
 /// Where a command's prints go once its `-userFile`s are open
+#[derive(Debug)]
 pub(crate) enum UserOutput {
     Console,
-    File,
+    File(Arc<OpenedFiles>),
+}
+
+impl UserOutput {
+    /// TLC opens the log before startup. A model writer uses its own offset,
+    /// leaving the log's cursor at zero for subsequent prints
+    pub(crate) fn before_startup_write(&self, path: &Path) -> io::Result<()> {
+        if let Self::File(files) = self {
+            for opened in files.earlier.iter().chain([&files.last]) {
+                if opened.matches(path) {
+                    opened.take()?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An open `-userFile`, by whether what it took can be taken back
+#[derive(Debug)]
 enum UserFile {
     /// A regular file, which a failed write or commit leaves as it was before
     Regular(File),
@@ -261,8 +292,9 @@ impl Printer {
         };
         match OpenedFiles::open(files) {
             Ok(files) => {
-                self.user = UserLog::Open(files);
-                Ok(UserOutput::File)
+                let files = Arc::new(files);
+                self.user = UserLog::Open(Arc::clone(&files));
+                Ok(UserOutput::File(files))
             }
             Err(_) => Err(bad_command(
                 self.stream.framed(),

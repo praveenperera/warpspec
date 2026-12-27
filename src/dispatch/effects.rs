@@ -27,6 +27,7 @@ use warpspec_interp::{
 
 use crate::atomic::{AtomicFile, Installed};
 use crate::runner::runtime::Probe;
+use crate::tlc::tool::UserOutput;
 
 warpspec_abi::effect_io!();
 
@@ -151,19 +152,29 @@ impl Output {
 
 /// The owner of one check's effects, lent to its interpreter machine as [`LiveEffects`]
 #[derive(Debug)]
-pub(crate) struct CheckEffects(Mutex<Owner>);
+pub(crate) struct CheckEffects {
+    owner: Mutex<Owner>,
+    user_output: UserOutput,
+}
 
 impl CheckEffects {
     /// An owner nobody holds yet, whose machine performs startup's effects unless the check
     /// adopts tier 0's probe before the first one
     pub(crate) fn new() -> Result<Arc<Self>, EffectGateError> {
+        Self::with_user_output(UserOutput::Console)
+    }
+
+    pub(super) fn with_user_output(user_output: UserOutput) -> Result<Arc<Self>, EffectGateError> {
         // the machine keeps startup's values for every evaluation after the search, so
         // nothing evaluates startup again
         let gate = EffectGate::new(AfterSearch::Nothing)?;
-        Ok(Arc::new(Self(Mutex::new(Owner {
-            gate,
-            run: Run::Unclaimed,
-        }))))
+        Ok(Arc::new(Self {
+            owner: Mutex::new(Owner {
+                gate,
+                run: Run::Unclaimed,
+            }),
+            user_output,
+        }))
     }
 
     /// The ledger tier 0's probe of this check reports its refusals to
@@ -194,7 +205,7 @@ impl CheckEffects {
     }
 
     fn lock(&self) -> MutexGuard<'_, Owner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.owner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Makes the writes the check held, in the order it made them, once its answer stands:
@@ -234,12 +245,20 @@ impl CheckEffects {
 }
 
 impl EffectObserver for CheckEffects {
-    fn write(&self, _: &Path, apply: &mut dyn FnMut(WorldWritePermit<'_>)) -> Result<(), String> {
+    fn write(
+        &self,
+        path: &Path,
+        apply: &mut dyn FnMut(WorldWritePermit<'_>),
+    ) -> Result<(), String> {
         let mut owner = self.lock();
         let (gate, RunHandle::Startup(StartupHandle::Perform(start))) = owner.machine()? else {
             return Err("a write after startup, which the check holds until finalization".into());
         };
-        apply(gate.authorize_write(start).map_err(|e| e.to_string())?);
+        let permit = gate.authorize_write(start).map_err(|e| e.to_string())?;
+        self.user_output
+            .before_startup_write(path)
+            .map_err(|e| e.to_string())?;
+        apply(permit);
         Ok(())
     }
 
