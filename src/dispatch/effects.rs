@@ -279,7 +279,11 @@ impl EffectObserver for CheckEffects {
                 start
                     .observe(gate, Observation::Nondeterministic)
                     .map_err(|e| e.to_string())?;
-                launch(gate.authorize_process(start).map_err(|e| e.to_string())?);
+                let permit = gate.authorize_process(start).map_err(|e| e.to_string())?;
+                self.user_output
+                    .before_startup_process()
+                    .map_err(|e| e.to_string())?;
+                launch(permit);
             }
             ProcessGrant::Finalizer => {
                 let (gate, search) = owner.search()?;

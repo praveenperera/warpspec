@@ -24,7 +24,7 @@ pub(crate) struct UserFiles {
     pub(crate) last: PathBuf,
 }
 
-/// Each log stays untouched until the check answers, prints or writes to that file
+/// Each log stays untouched until the check answers, prints, writes to it or starts a process
 #[derive(Debug)]
 pub(crate) struct OpenedFiles {
     earlier: Vec<OpenedFile>,
@@ -134,6 +134,14 @@ pub(crate) enum UserOutput {
 }
 
 impl UserOutput {
+    /// A process may read or write any log, not just the print destination
+    pub(crate) fn before_startup_process(&self) -> io::Result<()> {
+        if let Self::File(files) = self {
+            files.take()?;
+        }
+        Ok(())
+    }
+
     /// TLC opens the log before startup. A model writer uses its own offset,
     /// leaving the log's cursor at zero for subsequent prints
     pub(crate) fn before_startup_write(&self, path: &Path) -> io::Result<()> {

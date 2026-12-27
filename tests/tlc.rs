@@ -4682,6 +4682,60 @@ fn startup_writes_survive_the_first_user_file_print() {
     }
 }
 
+/// A startup process sees empty logs and writes independently of the print cursor
+#[cfg(unix)]
+#[test]
+fn a_startup_process_can_write_the_user_log_before_prints() {
+    for (print, expected) in [("", "hello\n"), ("ASSUME PrintT(2)", "2\nllo\n")] {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let module = format!(
+            r#"---- MODULE M ----
+EXTENDS TLC, IOUtils
+VARIABLE x
+ASSUME IOExec(<<"sh", "-c", "test ! -s first.log && echo hello > u.log">>).exitValue = 0
+{print}
+Init == x = 0
+Next == UNCHANGED x
+====
+"#
+        );
+        std::fs::write(dir.join("M.tla"), module).unwrap();
+        std::fs::write(dir.join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+        let first = dir.join("first.log");
+        let last = dir.join("u.log");
+        let seed = || {
+            std::fs::write(&first, "old first").unwrap();
+            std::fs::write(&last, "old last").unwrap();
+        };
+        let args = ["-tool", "-userFile", "first.log", "-userFile", "u.log", "M"];
+        let verify = |out: Output| {
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "{text}");
+            assert!(
+                text.contains(
+                    "2 states generated, 1 distinct states found, 0 states left on queue."
+                ),
+                "{text}"
+            );
+            assert_eq!(std::fs::read(&first).unwrap(), b"");
+            assert_eq!(std::fs::read(&last).unwrap(), expected.as_bytes());
+        };
+        if let Some(cp) = tlc_with_community_modules() {
+            seed();
+            verify(tlc_from(&cp, dir, &dir.join("meta"), &args));
+        }
+        for backend in ["auto", "interp", "jit", "rustc"] {
+            seed();
+            let refused = tlc_on(backend, dir, &[&["-dfid", "1"][..], &args].concat());
+            assert_tool_decline(&refused, "DFID needs a depth of at least two states");
+            assert_eq!(std::fs::read(&first).unwrap(), b"old first");
+            assert_eq!(std::fs::read(&last).unwrap(), b"old last");
+            verify(tlc_on(backend, dir, &args));
+        }
+    }
+}
+
 /// The counterexample's states, from `The behavior up to this point is:` to the totals,
 /// without the action's location TLC gives and warpspec does not
 fn behavior(text: &str) -> String {
@@ -8901,47 +8955,64 @@ Inv == x = 410
     }
 }
 
+fn initial_predicate_error(module: &str, cfg: &str, cause: &str) {
+    startup_case(module, cfg, &["-tool", "M"], 75, |text| {
+        let text = text.replace("\r\n", "\n");
+        assert!(
+            text.contains(&format!(
+                "@!@!@STARTMSG 1000:1 @!@!@\n{cause}\n@!@!@ENDMSG 1000 @!@!@"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("@!@!@STARTMSG 2200:0 @!@!@\nProgress(1) at "),
+            "{text}"
+        );
+        assert!(text.contains(": 0 states generated (0 s/min), 0 distinct states found (0 ds/min), 0 states left on queue.\n@!@!@ENDMSG 2200 @!@!@"), "{text}");
+        assert!(text.contains("@!@!@STARTMSG 2194:0 @!@!@\nThe depth of the complete state graph search is 0.\n@!@!@ENDMSG 2194 @!@!@"), "{text}");
+    });
+}
+
 #[test]
-fn tool_nests_an_invalid_initial_predicate_after_assignment() {
-    for (body, cause) in [
-        (
-            "1 /\\ Init",
-            "The init state relation is not a boolean expression.\n1",
-        ),
-        (
-            "Init /\\ 1",
-            "@!@!@STARTMSG 2247:0 @!@!@\nIn computing initial states, TLC expected a boolean expression,\nbut instead found 1.\n1\n@!@!@ENDMSG 2247 @!@!@",
-        ),
-    ] {
-        let module = format!(
-            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nC == 1\nSpec == {body} /\\ [][Next]_x\n====\n"
-        );
-        startup_case(
-            &module,
-            "SPECIFICATION Spec\n",
-            &["-tool", "M"],
-            75,
-            |text| {
-                let text = text.replace("\r\n", "\n");
-                assert!(
-                    text.contains(&format!(
-                        "@!@!@STARTMSG 1000:1 @!@!@\n{cause}\n@!@!@ENDMSG 1000 @!@!@"
-                    )),
-                    "{text}"
-                );
-                assert!(
-                    text.contains("@!@!@STARTMSG 2200:0 @!@!@\nProgress(1) at "),
-                    "{text}"
-                );
-                assert!(text.contains(": 0 states generated (0 s/min), 0 distinct states found (0 ds/min), 0 states left on queue.\n@!@!@ENDMSG 2200 @!@!@"), "{text}");
-                assert!(text.contains("@!@!@STARTMSG 2194:0 @!@!@\nThe depth of the complete state graph search is 0.\n@!@!@ENDMSG 2194 @!@!@"), "{text}");
-            },
-        );
-    }
+fn tool_reports_a_plain_error_for_a_record_field_in_init() {
+    initial_predicate_error(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nr == [a |-> 1]\nInit == r.a /\\ x = 0\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        "In computing initial states, TLC expected a boolean expression,\nbut instead found 1.\nline 5, col 9 to line 5, col 11 of module M",
+    );
+}
+
+#[test]
+fn tool_reports_a_plain_error_for_a_literal_before_assignment() {
+    initial_predicate_error(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nC == 1\nSpec == 1 /\\ Init /\\ [][Next]_x\n====\n",
+        "SPECIFICATION Spec\n",
+        "The init state relation is not a boolean expression.\n1",
+    );
+}
+
+#[test]
+fn tool_groups_progress_counts_before_checking_liveness() {
+    startup_case(
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 1500\nP == <>(x = 0)\n====\n",
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+        &["-tool", "M"],
+        0,
+        |text| {
+            let text = text.replace("\r\n", "\n");
+            assert!(text.contains(": 1,501 states generated, 1,500 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2200 @!@!@\n@!@!@STARTMSG 2192:0 @!@!@"), "{text}");
+            assert!(text.contains("@!@!@STARTMSG 2199:0 @!@!@\n1501 states generated, 1500 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2199 @!@!@"), "{text}");
+        },
+    );
 }
 
 #[test]
 fn startup_specification_distinguishes_values_from_initial_predicates() {
+    initial_predicate_error(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nC == 1\nSpec == Init /\\ 1 /\\ [][Next]_x\n====\n",
+        "SPECIFICATION Spec\n",
+        "@!@!@STARTMSG 2247:0 @!@!@\nIn computing initial states, TLC expected a boolean expression,\nbut instead found 1.\n1\n@!@!@ENDMSG 2247 @!@!@",
+    );
     for (part, code, frame) in [
         ("1", 75, "but instead found 1.\n1"),
         (

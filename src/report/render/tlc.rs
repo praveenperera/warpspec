@@ -220,14 +220,7 @@ impl Stream {
                 format!("Evaluating invariant {name} failed on an initial state:\n")
             }
         };
-        if let Some(InitDiagnostic::Predicate {
-            message,
-            nested: true,
-            ..
-        }) = diagnostic
-        {
-            self.nested(1000, &prefix, (2247, message), "");
-        } else if let Some(InitDiagnostic::Evaluation {
+        if let Some(InitDiagnostic::Evaluation {
             context,
             diagnostic,
             ..
@@ -472,7 +465,15 @@ impl Stream {
 
     fn checking_liveness(self, stats: &Stats) {
         // TLC gives just the counts here, not the closing rates
-        self.progress(stats.depth, totals(stats));
+        self.progress(
+            stats.depth,
+            format_args!(
+                "{} states generated, {} distinct states found, {} states left on queue.",
+                grouped(stats.generated),
+                grouped(stats.distinct),
+                grouped(stats.queue)
+            ),
+        );
         self.emit(2192,0,format_args!("Checking temporal properties for the complete state space with {} total distinct states at ({})",stats.distinct,now()));
     }
     /// Init and each action with where the spec writes it and how many new states it found
@@ -550,7 +551,11 @@ impl Stream {
         // TLC resets the rate counters at close and measures from the start of the run
         let rate = |count| Rate {
             count,
-            a_second: count as f64 / elapsed.as_secs_f64(),
+            a_second: if elapsed.is_zero() {
+                0.0
+            } else {
+                count as f64 / elapsed.as_secs_f64()
+            },
         };
         self.searching(
             stats.depth,
