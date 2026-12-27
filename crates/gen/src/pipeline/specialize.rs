@@ -207,8 +207,11 @@ pub(crate) fn specialize_under<'i, 's>(
         .into());
     }
     let search = &layout.program().search;
-    let mut s = Spec::new(layout.program(), plan, unroll, control);
+    // Init must yield concrete values even when the search retries with bounded loops
+    let mut s = Spec::new(layout.program(), plan, MAX_UNROLL, control);
     let init = s.init(search.init)?;
+    s.unroll = unroll;
+    s.unrolled = 0;
     s.freeze(&init)?;
     // with no possible projected key, Init can only prune every row or stop
     let can_expand = input.plan.view.is_none() || plan.view.is_some();

@@ -34,7 +34,7 @@ use super::env::{
     Bound, Callable, Env, Scoped, Source, let_frame_untracked, lookup, push_untracked,
     push_untracked_from, track_env,
 };
-use super::value::{Demand, mixed};
+use super::value::{Demand, comparable, mixed};
 use super::varying::varies;
 use super::{
     Halt, MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, static_int,
@@ -1997,6 +1997,7 @@ impl<'a> Spec<'a> {
                     SetVal::Value(dom) => dom.clone(),
                     // an interval equals the enumeration of its members
                     SetVal::Interval(lo, hi) => self.interval(lo, hi, id)?,
+                    SetVal::Product(parts) => self.product_domain(&x, parts, id)?,
                     SetVal::Opaque
                     | SetVal::Doubtful(_)
                     | SetVal::Listed(_)
@@ -2010,7 +2011,6 @@ impl<'a> Spec<'a> {
                     | SetVal::Intersect(..)
                     | SetVal::Difference(..)
                     | SetVal::RecordSet(_)
-                    | SetVal::Product(_)
                     | SetVal::Filter { .. }
                     | SetVal::Sourced(_) => {
                         return unsupported("a function set over a domain TLC keeps lazily");
@@ -2041,20 +2041,7 @@ impl<'a> Spec<'a> {
                 }
                 let have = self.domain(x.clone(), id)?;
                 let dom_ok = self.eq(have, dom.clone(), id)?;
-                let Some(keys) = keys else {
-                    return self
-                        .short(true, dom_ok, |s| s.ranged(&x, None, dom.clone(), r, st, id));
-                };
-                self.short(true, dom_ok, |s| {
-                    let mut acc = s.bool(true);
-                    for k in keys {
-                        acc = s.short(true, acc, |s| {
-                            let v = s.apply(x.clone(), CoreVal::Static(k), id)?;
-                            s.member(v, r, FuncKind::Unknown, st, id)
-                        })?;
-                    }
-                    Ok(acc)
-                })
+                self.short(true, dom_ok, |s| s.ranged(&x, keys, dom, r, st, id))
             }
             SetVal::Union(parts) => {
                 // SetCupValue.member tests its operands in order, stopping at one that holds
@@ -2329,6 +2316,55 @@ impl<'a> Spec<'a> {
         self.b
             .push(Stmt::quantifier(acc, true, IterPlan { bounds }, body));
         Ok(CoreVal::Dynamic(acc, Sort::Bool))
+    }
+
+    /// A product that can be listed without forcing a lazy factor or changing a comparison
+    fn product_domain(
+        &mut self,
+        x: &CoreVal,
+        parts: &[SetVal<'a>],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let mut factors = Vec::with_capacity(parts.len());
+        for part in parts {
+            let SetVal::Value(CoreVal::Static(set)) = part else {
+                return unsupported("a function domain product without listed factors");
+            };
+            let Node::Set(xs) = set.node() else {
+                return unsupported("a function domain product with a non-set factor");
+            };
+            if !matches!(
+                sorts::elem(&sorts::of_value(set)),
+                Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model
+            ) {
+                return mixed(
+                    id,
+                    "a function domain product without comparable scalar factors".into(),
+                );
+            }
+            factors.push(xs);
+        }
+        // each factor is distinct, so the checked row count is the domain size
+        let rows = self.op(
+            ops::product_rows(factors, MAX_UNROLL, "a function domain product"),
+            id,
+        )?;
+        self.lists(Some(rows.len() as u64), id)?;
+        self.charge(rows.len().saturating_mul(parts.len()))?;
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in rows {
+            keys.push(self.op(self.tree.seq(row), id)?);
+        }
+        // TLC normalizes the candidate before checking its range in key order
+        let dom = self.op(self.tree.set(keys), id)?;
+        let key = sorts::elem(&sorts::of_value(&dom));
+        if !comparable(&sorts::domain(&sorts::of(x)), &key, self.types) {
+            return mixed(
+                id,
+                "a function domain product with uncertain key comparisons".into(),
+            );
+        }
+        Ok(CoreVal::Static(dom))
     }
 
     /// Whether the value of `x` at every key of its domain `dom`, listed in `keys` where they

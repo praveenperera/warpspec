@@ -1008,30 +1008,7 @@ fn module(
         return l.no("a program with no action");
     }
     let masks = u64::from(slots.div_ceil(64));
-    let trace = if let PrunedChecks::Kept { init: failing } = pruned {
-        let vals = failing
-            .iter()
-            .map(|p| init.pruned.get(p.pruned).map(|q| q.vals.as_slice()))
-            .collect::<Option<Vec<_>>>()
-            .map_or_else(
-                || bug("a failing pruned initial state past the pruned ones"),
-                Ok,
-            )?;
-        Some(decode::pruned_trace(
-            budget,
-            l,
-            &actions,
-            words,
-            rt.is_some(),
-            &vals,
-        )?)
-    } else {
-        None
-    };
     let mut out = ModuleBuilder::with_budget(*budget);
-    if let Some(trace) = trace {
-        out.set_pruned_trace(trace);
-    }
     out.set_init(words, init.words.clone(), init.generated)
         .set_check_deadlock(input.config.check_deadlock)
         .set_invariants(
@@ -1140,8 +1117,18 @@ fn module(
     if edge_checks.properties {
         live::pruned_properties(&mut out, l, action_properties, true, words)?;
     }
-    slot_fn(&mut out, l, &actions, words, "build", Some("fault"))?;
-    if checking {
+    slot_fn(&mut out, l, &actions, words)?;
+    if let PrunedChecks::Kept { init: failing } = pruned {
+        let vals = failing
+            .iter()
+            .map(|p| init.pruned.get(p.pruned).map(|q| q.vals.as_slice()))
+            .collect::<Option<Vec<_>>>()
+            .map_or_else(
+                || bug("a failing pruned initial state past the pruned ones"),
+                Ok,
+            )?;
+        let trace = decode::pruned_trace(&mut out, l, words, rt.is_some(), &vals)?;
+        out.set_pruned_trace(trace);
         edge_checks.declare(&mut out, words)?;
         out.func("pruned", U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
@@ -1191,19 +1178,18 @@ fn slot_fn(
     l: &Lowering<'_>,
     slots: &[ExecutableSlot<'_>],
     words: u64,
-    build: &str,
-    fault: Option<&str>,
 ) -> LR<()> {
     const CHUNK: usize = 16;
     let u64s = Ty::Int(Int::U64);
-    let by_value = fault.is_some() && l.codecs.pass() == Pass::Value;
+    let build = "build";
+    let by_value = l.codecs.pass() == Pass::Value;
     let emit_arms = |sw: &mut warpspec_lir::build::SwitchBuilder<'_, '_>,
                      offset: usize,
                      slice: &[ExecutableSlot<'_>],
                      s: &warpspec_lir::build::StagedLocal,
                      t: &warpspec_lir::build::StagedLocal,
                      it: &warpspec_lir::build::StagedLocal,
-                     mark: Option<&warpspec_lir::build::StagedLocal>,
+                     mark: &warpspec_lir::build::StagedLocal,
                      role: Role,
                      held: &stop::Carry|
      -> warpspec_lir::build::BuildResult<()> {
@@ -1212,7 +1198,7 @@ fn slot_fn(
                 s.clone(),
                 t.clone(),
                 it.clone(),
-                mark.cloned(),
+                Some(mark.clone()),
                 role.clone(),
             );
             sw.arm(&[(offset + i) as i128], |b| {
@@ -1246,20 +1232,6 @@ fn slot_fn(
         }
         Ok(())
     };
-    if fault.is_none() {
-        return carry(|held| {
-            out.func(build, u64s, false, |f| {
-                let s = f.param("s", words_ty(words), Pass::Ref)?;
-                let t = f.param("t", words_ty(words), Pass::RefMut)?;
-                let k = f.param("k", U32, Pass::Value)?;
-                let it = f.param("it", words_ty(1), Pass::RefMut)?;
-                f.body().switch(k.get(), |sw| {
-                    emit_arms(sw, 0, slots, &s, &t, &it, None, Role::Build, held)?;
-                    sw.default(|b| b.ret(stopped(warpspec_abi::FAULT_OVERFLOW)))
-                })
-            })
-        });
-    }
     let walk = format!("{build}_walk");
     if by_value {
         let ret_ty = Ty::Tuple(vec![u64s.clone(), words_ty(words), words_ty(1)]);
@@ -1285,7 +1257,7 @@ fn slot_fn(
                                 &s,
                                 &t,
                                 &it,
-                                Some(&mark),
+                                &mark,
                                 Role::BuildValue,
                                 held,
                             )?;
@@ -1349,17 +1321,7 @@ fn slot_fn(
                     let t = b.let_val("t_mut", t_in.get())?;
                     let it = b.let_val("it_mut", it_in.get())?;
                     b.switch(k.get(), |sw| {
-                        emit_arms(
-                            sw,
-                            0,
-                            slots,
-                            &s,
-                            &t,
-                            &it,
-                            Some(&mark),
-                            Role::BuildValue,
-                            held,
-                        )?;
+                        emit_arms(sw, 0, slots, &s, &t, &it, &mark, Role::BuildValue, held)?;
                         sw.default(|b| {
                             b.ret(StagedVal::tuple(vec![
                                 stopped(warpspec_abi::FAULT_OVERFLOW),
@@ -1380,15 +1342,14 @@ fn slot_fn(
                 let it = f.param("it", words_ty(1), Pass::RefMut)?;
                 let mark = f.param("mark", Ty::Bool, Pass::Value)?;
                 f.body().switch(k.get(), |sw| {
-                    emit_arms(sw, 0, slots, &s, &t, &it, Some(&mark), Role::Build, held)?;
+                    emit_arms(sw, 0, slots, &s, &t, &it, &mark, Role::Build, held)?;
                     sw.default(|b| b.ret(stopped(warpspec_abi::FAULT_OVERFLOW)))
                 })
             })
         })?;
     }
-    let answers = [(Some(build), 0, true), (fault, FAULT_SHIFT, false)];
+    let answers = [(build, 0, true), ("fault", FAULT_SHIFT, false)];
     for (name, shift, mark_site) in answers {
-        let Some(name) = name else { continue };
         out.func(name, U32, false, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let t = f.param("t", words_ty(words), Pass::RefMut)?;

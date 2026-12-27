@@ -3,8 +3,8 @@
 //!
 //! The walk stores every successor in its packed form before the constraint decides, so a
 //! pruned successor is one the layout holds: `pruned_var` rebuilds it from its parent through
-//! `pruned_build`, the trace module's own copy of `build`, reads the variable into its register
-//! form and visits it in TLC's order. A function visits as a sequence, a record or a plain
+//! `build`, reads the variable into its register form and visits it in TLC's order.
+//! A function visits as a sequence, a record or a plain
 //! function by its domain at run time, as TLC prints it. A pruned initial state is known at
 //! compile time and visits from its canonical values
 
@@ -29,7 +29,7 @@ use super::rep::{Keys, Kind, Rep, index};
 use super::state::Field;
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, u64v};
-use super::{ExecutableSlot, U32, slot_fn, words_ty};
+use super::{ExecutableSlot, U32, words_ty};
 use crate::pipeline::{DeclineReason, StateSchema};
 
 /// Build the decoder from the exact leaves checked by [Field::of]
@@ -357,9 +357,8 @@ fn atom_text(v: &CanonValue) -> String {
 /// state in `meta.init_pruned`'s order. A model calling the checker's runtime has none, as
 /// rebuilding its pruned successor would do its effects again
 pub fn pruned_trace(
-    budget: &mut warpspec_lir::budget::NodeBudget,
+    out: &mut ModuleBuilder,
     l: &Lowering<'_>,
-    slots: &[ExecutableSlot<'_>],
     words: u64,
     runtime: bool,
     init: &[&[CanonValue]],
@@ -383,27 +382,12 @@ pub fn pruned_trace(
     for key in l.u.compound_keys().chain(l.u.listed_values()) {
         constant_names(key, &mut strings)?;
     }
-    let mut out = ModuleBuilder::with_budget(*budget);
-    out.meta_mut().words = words;
-    // only a pruned successor is decoded, which TLC never fingerprints, so this module keys
-    // no state; `rust_emit` permits only `pruned_var`, `pruned_build`, and `u<digits>` here
-    let codecs = super::codec::Codecs::empty("pruned_");
-    let regions = super::regions::Regions::default();
-    let l = &Lowering {
-        view: None,
-        symmetry: None,
-        codecs: &codecs,
-        regions: &regions,
-        ..*l
-    };
-    l.u.declare(&mut out)?;
-    slot_fn(&mut out, l, slots, words, "pruned_build", None)?;
     let visit = Visit {
         l,
         strings: &strings,
     };
-    carry(|held| {
-        out.func("pruned_var", Ty::Unit, false, |f| {
+    let decoder = carry(|held| {
+        out.pruned_var(|f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let k = f.param("k", U32, Pass::Value)?;
             let it = f.param("it", words_ty(1), Pass::Ref)?;
@@ -412,7 +396,7 @@ pub fn pruned_trace(
             let t = b.let_val("t", s.get())?;
             let cur = b.let_val("cur", it.get())?;
             let built = b.call(
-                "pruned_build",
+                "build",
                 vec![
                     StagedArg::local_ref(&s),
                     StagedArg::local_ref(&t),
@@ -422,7 +406,7 @@ pub fn pruned_trace(
             )?;
             // a rebuild that is not the pruned successor decodes to no value: the visitor
             // call names a string past the table, which the decoder refuses as an error
-            let outcome = build_outcome(TypedVal::from_val(built.cast(Int::U32)?)?).into_val();
+            let outcome = build_outcome(TypedVal::from_val(built)?).into_val();
             b.guard(
                 outcome.eq(StagedVal::u32(warpspec_abi::CONSTRAINED))?,
                 |b| {
@@ -444,9 +428,8 @@ pub fn pruned_trace(
             })
         })
     })?;
-    *budget = out.budget();
     let mut trace = PrunedTrace {
-        funcs: out.finish()?.funcs,
+        funcs: vec![decoder],
         strings: strings.list,
         init: Vec::new(),
     };

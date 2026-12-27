@@ -136,3 +136,88 @@ Inv == f[n4] < 2";
         }
     }
 }
+
+#[test]
+fn directed_edges_keep_their_endpoints_and_the_concrete_witness() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r"CONSTANTS Nodes, A, B
+VARIABLE f
+Sym == Permutations(Nodes)
+Init == f = [i,j \in Nodes |-> FALSE]
+Next == \E i,j \in Nodes : f' = [f EXCEPT ![i,j] = ~@]
+TypeOK == f \in [Nodes \X Nodes -> BOOLEAN]
+Asym == ~f[<<B,A>>]";
+    let cfg = "CONSTANTS Nodes = {a,b,c} A = a B = b\nINIT Init\nNEXT Next\nSYMMETRY Sym\nINVARIANT TypeOK";
+    // the first off-diagonal edge breaks Asym, even when its successor is discarded
+    for (name, checks, expected) in [
+        ("Edges", "", (104, 937, 10)),
+        ("Concrete", "INVARIANT Asym", (3, 3, 2)),
+        ("Discarded", "INVARIANT Asym\nCONSTRAINT Asym", (2, 3, 2)),
+    ] {
+        let spec = write_spec(dir.path(), name, body, &format!("{cfg}\n{checks}"));
+        for backend in ["interp", "auto", "jit", "rustc"] {
+            let spill = dir.path().join(format!("{name}-{backend}"));
+            for storage in [
+                &[][..],
+                &["--compact", "64"],
+                &[
+                    "--compact",
+                    "64",
+                    "--spill",
+                    spill.to_str().unwrap(),
+                    "--spill-ram",
+                    "0",
+                ],
+            ] {
+                let mut args = vec![
+                    "check",
+                    "--json",
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    backend,
+                    spec.to_str().unwrap(),
+                ];
+                args.extend_from_slice(storage);
+                let out = run(&args);
+                let report = json(&out);
+                if backend == "interp" && !storage.is_empty() {
+                    assert_eq!(out.status.code(), Some(1), "{report}");
+                    assert_eq!(report["error"]["reason"], "unsupported");
+                    assert!(report["stats"].is_null() && report["compiled_bfs"].is_null());
+                    continue;
+                }
+                let exit = if checks.is_empty() { 0 } else { 12 };
+                assert_eq!(out.status.code(), Some(exit), "{args:?}: {report}");
+                assert_eq!(
+                    report["cpu_backend"],
+                    if backend == "auto" { "jit" } else { backend }
+                );
+                if backend != "interp" || exit == 0 {
+                    assert_eq!(counts(&report), expected, "{args:?}: {report}");
+                }
+                if exit == 0 {
+                    assert_eq!(report["result"], "ok");
+                    continue;
+                }
+                assert_eq!(report["violation"]["property"], "Asym");
+                let trace = report["trace"].as_array().unwrap();
+                assert_eq!(trace.len(), 2);
+                assert_eq!(trace[1]["pruned"] == true, name == "Discarded");
+                for (step, state) in trace.iter().enumerate() {
+                    let edges = state["vars"]["f"].as_array().unwrap();
+                    assert_eq!(edges.len(), 9);
+                    for (i, edge) in edges.iter().enumerate() {
+                        let nodes = ["a", "b", "c"];
+                        let pair = [nodes[i / 3], nodes[i % 3]];
+                        assert_eq!(
+                            *edge,
+                            serde_json::json!([pair, step == 1 && pair == ["b", "a"]])
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

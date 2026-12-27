@@ -93,16 +93,6 @@ impl Codecs {
         codecs
     }
 
-    /// No shared state part functions, for a module whose walks inline their reads and writes
-    pub fn empty(prefix: &'static str) -> Self {
-        Codecs {
-            prefix,
-            reads: Vec::new(),
-            stores: Vec::new(),
-            repeats: Repeats::InPlace,
-        }
-    }
-
     /// Defines the functions, once the universes are declared
     pub fn declare(&self, out: &mut ModuleBuilder, vars: Vars<'_>) -> LR<()> {
         for (i, place) in self.reads.iter().enumerate() {
