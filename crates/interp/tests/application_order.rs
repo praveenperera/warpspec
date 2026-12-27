@@ -390,17 +390,21 @@ fn module_arguments_can_print_a_nested_union_that_cannot_be_sorted() {
 
 #[test]
 fn except_preserves_the_unlisted_domain_and_its_repeated_keys() {
-    let r = run(
-        r"P == SUBSET {1,2}
-Init == x = {}
-Next == x' \in DOMAIN [[t \in P \cup P |-> 1] EXCEPT ![{}] = 2]",
-        AfterAssigned::Test,
-    );
-    assert_eq!(r.verdict, Verdict::Passed);
-    assert_eq!(
-        (r.stats.generated, r.stats.distinct, r.stats.depth),
-        (33, 4, 2)
-    );
+    for (domain, key) in [(r"P \cup P", "{}"), (r"(P \cup P) \X {0}", "<<{},0>>")] {
+        let r = run(
+            &format!(
+                r"P == SUBSET {{1,2}}
+Init == x = {key}
+Next == x' \in DOMAIN [[t \in {domain} |-> 1] EXCEPT ![{key}] = 2]"
+            ),
+            AfterAssigned::Test,
+        );
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (33, 4, 2)
+        );
+    }
 }
 
 #[test]
@@ -426,19 +430,22 @@ Inv == x = {2}",
 #[test]
 fn conversion_refuses_an_except_miss_or_bound_error() {
     refuses(
-        r"F == [s \in SUBSET {1} |-> 1]
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 1]
 Init == x = 0
 Next == F = F /\ ([F EXCEPT ![1] = 2] = F) /\ x' = 1",
         "",
     );
     refuses(
-        r"F == [s \in SUBSET {1} |-> 0]
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
 Init == x = 0
 Next == F = F /\ [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
         "",
     );
     passed(
-        r"F == [s \in SUBSET {1} |-> 0]
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
 Init == x = 0
 Next == [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
     );
@@ -448,13 +455,15 @@ Next == [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
 fn conversion_refuses_domain_membership_and_short_keys_before_testing_the_bounds() {
     refuses(
         r"CONSTANT m
-F == [s \in SUBSET {1} |-> 0]
+P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
 Init == x = 0
 Next == F = F /\ m \notin DOMAIN F /\ x' = x",
         "CONSTANT m = m",
     );
     refuses(
-        r"F == [s \in SUBSET {1}, t \in {0} |-> 0]
+        r"P == SUBSET {1}
+F == [s \in P \cup P, t \in {0} |-> 0]
 Init == x = 0
 Next == F = F /\ [F EXCEPT ![<<{}>>] = 1] = F /\ x' = x",
         "",
@@ -464,19 +473,22 @@ Next == F = F /\ [F EXCEPT ![<<{}>>] = 1] = F /\ x' = x",
 #[test]
 fn conversion_allows_whole_function_reuse_but_not_lazy_lookup_or_tuple_conversion() {
     passed(
-        r"F == [s \in SUBSET {1, 2} |-> 0]
+        r"P == SUBSET {1, 2}
+F == [s \in P \cup P |-> 0]
 Init == x = F
 Next == x' = F",
     );
     passed(
-        r"F == [s \in SUBSET {1} |-> 0]
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
 Init == x = 0
 Next == F = F /\ F = F /\ x' = x",
     );
     for step in [r"F[{}] = 0 /\ x' = x", "x' = Len(F)"] {
         refuses(
             &format!(
-                r"F == [s \in SUBSET {{1}} |-> 0]
+                r"P == SUBSET {{1}}
+F == [s \in P \cup P |-> 0]
 Init == x = 0
 Next == F = F /\ {step}"
             ),
@@ -486,28 +498,103 @@ Next == F = F /\ {step}"
 }
 
 #[test]
-fn a_state_holds_a_graph_but_its_converted_constant_cannot_supply_lazy_bounds() {
-    let init = r"VARIABLE f
-F == [s \in SUBSET {1, 2} |-> 0]
-Init == x = {} /\ f = F";
+fn a_shared_finite_function_and_its_state_copy_have_the_same_domain() {
+    for target in ["F", "f"] {
+        let r = run(
+            &format!(
+                r"VARIABLE f
+F == [s \in SUBSET {{1, 2}} |-> 0]
+Init == x = {{}} /\ f = F
+Next == x' \in DOMAIN {target} /\ f' = [{target} EXCEPT ![{{}}] = 1]"
+            ),
+            AfterAssigned::Test,
+        );
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (21, 5, 2)
+        );
+    }
     refuses(
-        &format!(
-            r"{init}
-Next == x' \in DOMAIN F /\ f' = [F EXCEPT ![{{}}] = 1]"
-        ),
+        r"VARIABLE f
+P == SUBSET {1, 2}
+F == [s \in P \cup P |-> 0]
+Init == x = {} /\ f = F
+Next == x' \in DOMAIN F /\ f' = [F EXCEPT ![{}] = 1]",
         "",
     );
-    let r = run(
-        &format!(
-            r"{init}
-Next == x' \in DOMAIN f /\ f' = [f EXCEPT ![{{}}] = 1]"
+}
+
+#[test]
+fn finite_graphs_support_domain_membership_and_lookup_after_comparison() {
+    for (body, config) in [
+        (
+            r"F == [s \in [{1} -> {0,1}] |-> 0]
+Init == x = 0
+Next == F = F /\ F[<<0>>] = 0 /\ x' = x",
+            "",
         ),
+        (
+            r"F == [s \in [a : {0,1}] |-> 0]
+Init == x = 0
+Next == F = F /\ F[[a |-> 0]] = 0 /\ x' = x",
+            "",
+        ),
+        (
+            r"CONSTANT m
+F == [s \in SUBSET {1} |-> 0]
+Init == x = 0
+Next == F = F /\ m \notin DOMAIN F /\ x' = x",
+            "CONSTANT m = m",
+        ),
+        (
+            r"Init == x = 0
+Next == x' = x
+Inv == LET F == [s \in SUBSET {0,1,2} |-> Cardinality(s)] IN F = F /\ F[{0}] = 1",
+            "INVARIANT Inv",
+        ),
+    ] {
+        let r = run_configured(body, AfterAssigned::Test, config);
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (2, 1, 1)
+        );
+    }
+}
+
+#[test]
+fn a_constant_function_can_supply_the_same_keys_for_each_vote() {
+    let r = run_configured(
+        r"VARIABLE votes
+Q == {1,2}
+Zero == [q \in SUBSET Q |-> 0]
+Init == x = 0 /\ votes = Zero
+Next == /\ x' = x
+        /\ (UNCHANGED votes \/ \E q \in DOMAIN Zero : votes[q] = 0 /\ votes' = [votes EXCEPT ![q] = 1])
+Inv == \E s \in DOMAIN Zero : TRUE",
         AfterAssigned::Test,
+        "INVARIANT Inv",
     );
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!(
         (r.stats.generated, r.stats.distinct, r.stats.depth),
-        (21, 5, 2)
+        (49, 16, 5)
+    );
+}
+
+#[test]
+fn a_printed_relation_keeps_its_product_keys() {
+    let r = passed(
+        r"R == [e \in {0,1} \X {0,1} |-> e[1] # e[2]]
+Init == PrintT(R) /\ x = 0
+Next == R = R /\ R[<<0,1>>] = TRUE /\ x' = x",
+    );
+    assert_eq!(
+        r.prints.values(),
+        [vec![
+            "(<<0, 0>> :> FALSE @@ <<0, 1>> :> TRUE @@ <<1, 0>> :> TRUE @@ <<1, 1>> :> FALSE)"
+        ]]
     );
 }
 
@@ -599,7 +686,8 @@ fn a_model_key_rejected_only_by_the_unlisted_bound_refuses() {
     let spec = |prefix: &str, key: &str| {
         format!(
             r"CONSTANT m
-F == [i \in SUBSET {{1}} |-> 0]
+P == SUBSET {{1}}
+F == [i \in P \cup P |-> 0]
 Init == x = 0
 Next == x = 0 /\ x' = 1
 Inv == x = 0 \/ ({prefix} [F EXCEPT ![{key}] = 1][{{}}] = 0)"

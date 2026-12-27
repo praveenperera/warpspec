@@ -308,7 +308,7 @@ impl<'p> Machine<'p> {
         let cx = state.context(cx);
         let _domain = self.early_domain(body, &sets);
         let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, |k| {
-            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), k)
+            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)
         })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
         if let Some(mode) = result_mode {
@@ -567,7 +567,7 @@ impl<'p> Machine<'p> {
         };
         let arg = self.function_key(args, env, cx)?;
         let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
-            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), k)
+            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)
         })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))

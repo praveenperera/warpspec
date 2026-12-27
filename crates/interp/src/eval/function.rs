@@ -58,6 +58,29 @@ pub(crate) struct LazyFunEntry<'p> {
 }
 
 impl<'p> Machine<'p> {
+    /// A stored graph is safe for a finite bound only when listing it preserves
+    /// the walk. A product or record can inherit repetitions from a component
+    fn keep_lazy_bound(&self, set: &Value) -> R<bool> {
+        if !set.is_set() || value::is_reducible(set) {
+            return Ok(false);
+        }
+        if matches!(set, Value::Lazy(l) if value::is_unlisted(l)) {
+            return Ok(true);
+        }
+        let mut may_reorder = false;
+        value::visit_lazy_values(set, &mut |l| {
+            may_reorder |= matches!(&**l, Lazy::Cup(..) | Lazy::Union(_) | Lazy::Unreduced(..));
+        });
+        if may_reorder {
+            return Ok(true);
+        }
+        match Members::normalized(set, self.budget()) {
+            Ok(_) => Ok(false),
+            Err(e) if self.expired() || self.limits.memory.stopped().is_some() => Err(e),
+            Err(_) => Ok(true),
+        }
+    }
+
     /// Materializes a function constructor `[binds |-> body]` from already-evaluated bound sets
     /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` until TLC needs to list its bounds
     pub(super) fn build_func_cons(
@@ -68,9 +91,10 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        // listing a finite bound here loses repetitions and changes the key
-        // comparisons of a lambda that TLC still holds by its constructor
-        if !sets.iter().all(value::is_reducible) {
+        for set in sets {
+            if !self.keep_lazy_bound(set)? {
+                continue;
+            }
             return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
                 binds,
                 sets: sets.to_vec(),
@@ -102,6 +126,8 @@ impl<'p> Machine<'p> {
     ) -> R<Value> {
         let mut kv = Vec::new();
         let single = binds.len() == 1;
+        let speculative =
+            matches!(build, FunctionBuild::Construct(_)) && !sets.iter().all(value::is_reducible);
         let mut keys: Vec<Value> = Vec::new();
         let _domain = self.early_domain(body, sets);
         let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |env, keys| {
@@ -123,6 +149,10 @@ impl<'p> Machine<'p> {
             // Tool.eval leaves recursive functions lazy. A failed speculative entry
             // becomes observable only when the caller actually forces the function
             let v = match v {
+                Err(f) if speculative && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) => {
+                    self.caught_failure();
+                    return Ok(false);
+                }
                 Err(f)
                     if matches!(build, FunctionBuild::Construct(_))
                         && TlcError::of(&f).is_some() =>
@@ -160,8 +190,10 @@ impl<'p> Machine<'p> {
                 excepts: Vec::new(),
             }));
         }
-        // after toFcnRcd the graph searches listed keys, not the original bounds
+        // a graph built before TLC needs it must still guard ambiguous misses
+        // and action calls. Only a forced conversion establishes listed keys
         let dom = match sets {
+            _ if speculative => Dom::Unbuilt,
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
@@ -574,26 +606,43 @@ impl<'p> Machine<'p> {
         k: &Value,
         control: Control,
     ) -> R<Value> {
-        self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))?
-            .ok_or_else(|| self.lambda_miss(Ok(Value::LazyFun(id)), k))
+        if let Some(value) = self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))? {
+            return Ok(value);
+        }
+        let body = self.lazy.funs.borrow()[id.0 as usize]
+            .unconverted("key lookup")?
+            .body;
+        Err(self.lambda_miss(Ok(Value::LazyFun(id)), body, k))
     }
 
-    /// TLC formats the whole function on a miss. Never skip an effect or an
-    /// entry error to produce a shorter diagnostic
-    pub(super) fn lambda_miss(&self, function: R<Value>, key: &Value) -> Fault {
-        let rendered = function.and_then(|f| {
-            let text = f.to_tla_string(self.budget())?;
-            let arg = key.to_tla_string(self.budget())?;
-            Ok((f, crate::formats::ppr(&text), crate::formats::ppr(&arg)))
-        });
+    /// TLC falls back to the constructor source when it cannot print a graph.
+    /// An unrelated entry error must not replace the domain error
+    pub(super) fn lambda_miss(&self, function: R<Value>, body: &Expr, key: &Value) -> Fault {
+        let rendered = match function {
+            Err(f) if f.is_refusal() => return f,
+            Err(f) => Err(f),
+            Ok(f) => f
+                .to_tla_string(self.budget())
+                .map(|text| (f, crate::formats::ppr(&text))),
+        };
+        let mut ks = String::new();
+        key.write_tla(&mut ks);
+        let arg = crate::formats::ppr(&ks);
         match rendered {
-            Ok((f, text, arg)) => self.evaluator_fault_formatting(&[key, &f], format!(
+            Ok((f, text)) => self.evaluator_fault_formatting(&[key, &f], format!(
                 "In applying the function\n{text},\nthe first argument is:\n{arg}\nwhich is not in its domain.\n"
             )),
-            Err(f) if f.is_tlc_error() => Fault::unsupported(format!(
-                "formatting a function outside its domain raised {}", f.message()
-            )),
-            Err(f) => f,
+            Err(f) if self.expired() || self.limits.memory.stopped().is_some()
+                || matches!(f, Fault::Internal(_) | Fault::EffectRequired | Fault::MaybeEval(_)) => f,
+            Err(_) => {
+                if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
+                    return Fault::unsupported("effects while printing a function outside its domain");
+                }
+                self.caught_failure();
+                self.evaluator_fault_formatting(&[key], format!(
+                    "In applying the function,\nthe first argument is:\n{arg}\nwhich is not in its domain.\n"
+                ))
+            }
         }
     }
 

@@ -3,8 +3,10 @@
 use crate::evaluation_order::{
     Answer, Decline, assert_answer, assert_declined, assert_verdict_declined,
 };
+use crate::harness::{AUTO_COLD, counts};
 use crate::support::{
-    Expect, Run, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check_every_run,
+    Expect, Run, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check,
+    check_every_run, write_spec,
 };
 use serde_json::{Value, json};
 
@@ -83,6 +85,134 @@ fn fallback(tla: &str, cfg: &str, want: Answer, stage: DeclinedAt) {
                     assert!(v[field].is_null(), "{field}: {at}: {v}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn initial_function_graphs_replay_on_a_compiled_violation() {
+    for (domain, graph) in [
+        (
+            r"S \X S",
+            json!([[[0, 0], 0], [[0, 1], 0], [[1, 0], 0], [[1, 1], 0]]),
+        ),
+        (
+            "SUBSET S",
+            json!([[[], 0], [[0], 0], [[1], 0], [[0, 1], 0]]),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "M",
+            &format!(
+                r"---- MODULE M ----
+VARIABLES x, f
+S == {{0,1}}
+Init == x = 0 /\ f = [s \in {domain} |-> 0]
+Next == x' = 1 /\ UNCHANGED f
+Inv == x = 0
+===="
+            ),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let trace = [0, 1].map(|x| json!({"x":x,"f":graph}));
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            let v = assert_report(backend, code, v, &Tlc::Violated("Inv", &trace));
+            assert_eq!(counts(&v), (2, 2, 2));
+            if backend == "jit" {
+                assert_eq!(v["cpu_backend"], "jit");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_alias_can_show_a_function_on_a_product() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "M",
+        r"---- MODULE M ----
+VARIABLE x
+S == {0,1}
+Init == x = 0
+Next == x' = 1
+Inv == x = 0
+A == [edges |-> [s \in S \X S |-> x]]
+====",
+        "INIT Init NEXT Next INVARIANT Inv ALIAS A",
+    );
+    let trace = [0, 1].map(|x| json!({"edges":[[[0,0],x],[[0,1],x],[[1,0],x],[[1,1],x]]}));
+    for backend in ["interp", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        let v = assert_report(backend, code, v, &Tlc::Violated("Inv", &trace));
+        assert_eq!(counts(&v), (2, 2, 2));
+        for x in 0..=1 {
+            assert_eq!(v["trace"][x]["unaliased"]["vars"], json!({"x":x}));
+        }
+    }
+}
+
+#[test]
+fn a_domain_miss_does_not_require_a_printable_function() {
+    let source = [json!({"x":0})];
+    let successor = [json!({"x":0}), json!({"x":1})];
+    let next_error = Tlc::Successor(75, "next_evaluation", &source);
+    for (body, extra, expected, key, totals) in [
+        (
+            r"F == [n \in Nat |-> n + 1]
+Next == x' = F[x - 1]",
+            "",
+            next_error,
+            "-1",
+            (1, 1, 1),
+        ),
+        (
+            r"Next == [i, j \in {1,2} |-> x' = i + j][1,3]",
+            "",
+            next_error,
+            "<<1, 3>>",
+            (1, 1, 1),
+        ),
+        (
+            r"f[n \in Nat] == IF n = 0 THEN 1 ELSE n * f[n-1]
+Next == x' = 1
+Inv == f[-x] = 1",
+            "INVARIANT Inv",
+            Tlc::InvEvaluation(&successor),
+            "-1",
+            (2, 2, 2),
+        ),
+        (
+            r"Next == x' = x
+Inv == [i \in 0..2 |-> 10 \div (i - 1)][x+3] = 0",
+            "INVARIANT Inv",
+            Tlc::Evaluation,
+            "3",
+            (1, 1, 1),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "M",
+            &format!(
+                "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\n{body}\n===="
+            ),
+            &format!("INIT Init NEXT Next {extra}"),
+        );
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check(&spec, &cfg, backend, &[]);
+            let v = assert_report(backend, code, v, &expected);
+            assert_eq!(counts(&v), totals);
+            assert_eq!(
+                v["error"]["message"],
+                format!(
+                    "In applying the function,\nthe first argument is:\n{key}\nwhich is not in its domain.\n"
+                )
+            );
         }
     }
 }
