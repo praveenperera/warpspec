@@ -26,12 +26,28 @@ fn raced_with(spec: &str, cfg: &str, env: &[(&str, &str)]) -> (Option<i32>, Valu
 
 #[test]
 fn tier0_answers_the_race_when_the_generator_refuses_the_spec() {
-    // Seq(Int) and Nat, which the generator refuses: TLC finds 6 distinct states, 7
-    // generated, depth 6, and the check waits for the probe and adopts its answer
-    let (spec, cfg) = (
-        "tests/specs/tier0/Unbounded.tla",
-        "tests/specs/tier0/Unbounded.cfg",
+    // the compiler has no operand plan for the Java override of IsInjective
+    let dir = tempfile::tempdir().unwrap();
+    let (s, c) = write_spec(
+        dir.path(),
+        "Race",
+        "---- MODULE Race ----
+EXTENDS Naturals, Functions
+VARIABLE x
+Init == x = 0
+Next == x' = IF x < 5 THEN x + 1 ELSE x
+Inv == IsInjective(<<x, x + 1>>)
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
+    let (spec, cfg) = (arg(&s), arg(&c));
+    let (code, v) = crate::support::check(&s, &c, "jit", &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
     let (code, v) = raced(spec, cfg);
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(counts(&v), (6, 7, 6), "{v}");

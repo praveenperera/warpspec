@@ -2155,7 +2155,11 @@ Prop == {prop}
             InitialInvariant | LaterInvariant | InitialProperty => {
                 let (name, states) = match expected {
                     InitialProperty => {
-                        assert_eq!(counts(&v), (1, 1, 1), "{at}");
+                        // TLC reports the initial state before it closes Init
+                        for field in ["stats", "stopped_bfs", "compiled_bfs"] {
+                            assert!(v[field].is_null(), "{field}: {at}");
+                        }
+                        assert_eq!(v["violation"]["kind"], "initial", "{at}");
                         ("Prop", vec![0])
                     }
                     LaterInvariant => {
