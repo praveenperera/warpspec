@@ -47,16 +47,35 @@ impl Source {
     }
 }
 
+/// How TLC names an action it split Next into (`Action.getName`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Naming {
+    /// A definition names it, and its [`Act`] holds that name
+    Defined,
+    /// A disjunct the SPECIFICATION writes out in place, which no definition names. Its [`Act`]
+    /// holds the name traces show it by
+    Unnamed,
+}
+
 pub(crate) struct Planned<'p> {
     pub(super) pred: &'p Expr,
     pub(super) env: Env<'p>,
     pub(crate) act: Act,
+    naming: Naming,
 }
 
 impl<'p> Planned<'p> {
     /// The action's predicate and the scope startup resolved it in, as a compiler reads them
     pub(crate) fn predicate(&self) -> (&'p Expr, &Env<'p>) {
         (self.pred, &self.env)
+    }
+
+    /// The name TLC's messages give the action
+    pub(crate) fn tlc_name(&self) -> &str {
+        match self.naming {
+            Naming::Defined => &self.act.name,
+            Naming::Unnamed => "UnnamedAction",
+        }
     }
 }
 
@@ -494,8 +513,12 @@ impl<'p> Machine<'p> {
                         .collect::<Vec<_>>();
                     LabelArgs::WithOperator(Rc::from(shown.join(", ")))
                 });
+                let (name, naming) = match a.name.as_deref() {
+                    Some(name) => (name, Naming::Defined),
+                    None => ("Next", Naming::Unnamed),
+                };
                 let act = Act {
-                    name: Rc::from(a.name.as_deref().unwrap_or("Next")),
+                    name: Rc::from(name),
                     args,
                     split: i as u64,
                 };
@@ -507,6 +530,7 @@ impl<'p> Machine<'p> {
                     pred,
                     env: a.env.eval,
                     act,
+                    naming,
                 })
             })
             .collect::<R<Vec<_>>>()
