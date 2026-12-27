@@ -552,6 +552,22 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     },
                 );
             }
+            if (t, seed) == (Template::Override, 1) {
+                let stats = Some(Stats {
+                    generated: 3,
+                    distinct: 3,
+                    depth: Some(3),
+                });
+                expect(
+                    &mut failures,
+                    reference.outcome == Outcome::EvalError(Some(76)) && reference.stats == stats,
+                    || {
+                        format!(
+                            "Override {seed}: expected exit 76 and {stats:?}, TLC gave {reference:?}"
+                        )
+                    },
+                );
+            }
             let counts = match (t, seed) {
                 (Template::CommunityIo | Template::StatementCache, _)
                 | (Template::QueryOverflow, 0)
@@ -579,6 +595,13 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 | Template::StatementCache
                 | Template::CommunityIo
                 | Template::MixedFailures => t.default_checks(),
+                Template::Override if seed == 1 => vec![
+                    Check::Bfs,
+                    Check::Spill,
+                    Check::Jit,
+                    Check::Interp,
+                    Check::ColdAuto,
+                ],
                 _ => vec![Check::Bfs, Check::Spill, Check::Jit, Check::Interp],
             };
             for check in checks {
@@ -607,10 +630,11 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                         | Template::StatementCache
                         | Template::ContinuedDeadlock
                         | Template::HostileText
+                        | Template::Override
                         | Template::RuntimeSetTuple,
                         _,
                     )
-                    | (_, Template::InfiniteCompare | Template::Override | Template::Symmetry, 0)
+                    | (_, Template::InfiniteCompare | Template::Symmetry, 0)
                     | (
                         _,
                         Template::Multiplicity
@@ -627,6 +651,19 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 expect(&mut failures, expected, || {
                     format!("{t:?} {seed} {check:?}: unexpected {result:?}")
                 });
+                if (t, seed) == (Template::Override, 1) {
+                    let run = own_run(&s, check);
+                    expect(
+                        &mut failures,
+                        run.outcome == reference.outcome
+                            && run.stats == reference.stats
+                            && run.trace == Some(3)
+                            && (check == Check::ColdAuto
+                                || run.backend.as_deref()
+                                    == Some(check.mode().requested_backend.name())),
+                        || format!("Override {seed} {check:?}: {run:?}"),
+                    );
+                }
                 // a comparison is unanswered where either side stopped, so where bfs stops it
                 // would hide an answer the spill run gave: the checked run must itself have
                 // stopped. An automatic run answers through its fallback, checked above
@@ -644,7 +681,6 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
             }
             // these runs reach a trap in a function entry or on an infinite set value
             let outcome = match (t, seed) {
-                (Template::Override, 1) => Outcome::EvalError(Some(76)),
                 (Template::LazyFunction, 0) => Outcome::EvalError(Some(75)),
                 (Template::InfiniteCompare, 1) => Outcome::Pass,
                 _ => continue,
