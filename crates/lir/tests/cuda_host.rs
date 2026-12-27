@@ -549,7 +549,6 @@ fn cuda_and_msl_host_builds_agree() {
             "live_ewd998_atd",
             "live_init_prune_div",
             "lm_n4c3",
-            "pc_r2",
             "pruned_seq_guard_elem",
             "pruned_seq_guard_fold",
             "pruned_seq_guard_fork",
@@ -560,10 +559,6 @@ fn cuda_and_msl_host_builds_agree() {
         match *name {
             "lm_n4c3" => assert!(
                 matches!(reason, DeclineReason::Expansion(_)),
-                "{name}: {reason}"
-            ),
-            "pc_r2" => assert!(
-                matches!(reason, DeclineReason::UnsupportedFeature { .. }),
                 "{name}: {reason}"
             ),
             _ => assert!(

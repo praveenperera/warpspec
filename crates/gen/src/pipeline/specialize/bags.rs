@@ -1,13 +1,143 @@
 //! TLC's Java bag queries inspect the function graph independently of the definition of Nat
 
-use warpspec_sema::hir::{Expr, ExprId, ExprKind};
+use warpspec_abi::{FaultCause, TrapReason};
+use warpspec_sema::evaluation::Entry;
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::Fcn;
 
-use super::{CoreVal, Env, Halt, R, Sort, Spec, St, sorts};
-use crate::pipeline::analysis::{BagCall, BagQuery, BagScan};
-use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, Domain, FoldSource, IterPlan};
+use super::value::comparable;
+use super::{CoreVal, Env, Halt, R, Sort, Spec, St, sorts, unsupported};
+use crate::pipeline::analysis::{Application, BagCall, BagQuery, BagScan, application};
+use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, Domain, FoldSource, IterPlan, SetOp};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Combine {
+    Sum,
+    Difference,
+}
 
 impl<'a> Spec<'a> {
+    /// Java converts both operands before checking counts. Difference casts only
+    /// matching right counts, so an invalid bag cannot use the sum's diagnostic
+    pub(super) fn combine_bags(
+        &mut self,
+        op: Combine,
+        [a, b]: [&'a Expr; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let left = self.ordered_operand(|s| s.value(a, env, st))?;
+        let right = self.ordered_operand(|s| s.value(b, env, st))?;
+        for (source, bag) in [(a, &left), (b, &right)] {
+            let valid = self.read_bag(
+                &BagQuery::Scan(BagScan::Valid),
+                source,
+                bag.clone(),
+                env,
+                id,
+            )?;
+            if op == Combine::Sum {
+                self.check(valid, FaultCause::ModuleError, "Expected a bag".into(), id)?;
+            } else {
+                self.trap_unless(
+                    valid,
+                    TrapReason::Unsupported,
+                    "bag difference with uncertain count casts",
+                    id,
+                )?;
+            }
+        }
+        let l = self.domain(left.clone(), id)?;
+        let r = self.domain(right.clone(), id)?;
+        let (ls, rs) = (sorts::elem(&sorts::of(&l)), sorts::elem(&sorts::of(&r)));
+        if !comparable(&ls, &rs, self.types) {
+            let Some(models) = self.models.clone().filter(|_| !self.types.clash()) else {
+                return unsupported("bag arithmetic with incomparable keys");
+            };
+            for domain in [&l, &r] {
+                let safe = self.on_arena_or_trap(
+                    ArenaOp::SubsetEq,
+                    [domain.clone(), CoreVal::Static(models.clone())],
+                    id,
+                )?;
+                self.trap_unless(
+                    safe,
+                    TrapReason::Unsupported,
+                    "bag keys outside the model values",
+                    id,
+                )?;
+            }
+        }
+        let keys = match op {
+            Combine::Sum => self.set_op(SetOp::Union, l.clone(), r.clone(), [true, true], id)?,
+            Combine::Difference => l.clone(),
+        };
+        let count = |s: &mut Self, k: CoreVal| {
+            let copies = |s: &mut Self, bag, domain| {
+                let has = s.contains(k.clone(), domain, id)?;
+                s.cond(has, |s| s.bag_count(bag, &k, id), |s| s.int(0))
+            };
+            let x = copies(s, &left, l.clone())?;
+            let y = copies(s, &right, r.clone())?;
+            match op {
+                Combine::Sum => {
+                    // an entry past the compiled integer width cannot be stored
+                    let room = s.arith(CoreBinOp::Sub, s.int(i32::MAX as usize)?, y.clone(), id)?;
+                    let fits = s.compare(CoreBinOp::Le, x.clone(), room, id)?;
+                    s.trap_unless(
+                        fits,
+                        TrapReason::Unsupported,
+                        "bag count outside the compiled range",
+                        id,
+                    )?;
+                    s.arith(CoreBinOp::Add, x, y, id)
+                }
+                Combine::Difference => s.arith(CoreBinOp::Sub, x, y, id),
+            }
+        };
+        if let CoreVal::Static(keys) = &keys
+            && op == Combine::Sum
+        {
+            let keys = self.set_members(keys, id)?;
+            self.charge(keys.len())?;
+            let mut pairs = Vec::with_capacity(keys.len());
+            for k in keys {
+                pairs.push((k.clone(), count(self, CoreVal::Static(k.clone()))?));
+            }
+            return self.make_function(pairs, id);
+        }
+        let seed = self.make_seq(Vec::new(), id)?;
+        let (bound, key) = self.bound(Domain::Set(keys));
+        let source = FoldSource::Members(IterPlan {
+            bounds: vec![bound],
+        });
+        self.fold_loop(seed, source, id, |s, acc| {
+            let n = count(s, key.clone())?;
+            let keep = s.compare(CoreBinOp::Gt, n.clone(), s.int(0)?, id)?;
+            s.cond(
+                keep,
+                |s| s.merged(acc.clone(), key.clone(), n, id),
+                |_| Ok(acc.clone()),
+            )
+        })
+    }
+
+    /// Keep the left-biased insertion order of a chain of singleton functions.
+    /// Evaluating the whole graph first would sort it and lose the first failure
+    fn bag_entries(&self, e: &'a Expr, entries: &mut Vec<(&'a Expr, &'a Expr)>) -> bool {
+        match application(self.input, e, Entry::Value) {
+            Ok(Application::Builtin(BuiltinId::AtAt, [l, r])) => {
+                self.bag_entries(l, entries) && self.bag_entries(r, entries)
+            }
+            Ok(Application::Builtin(BuiltinId::ColonGt, [k, v])) => {
+                entries.push((k, v));
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn bag_query(
         &mut self,
         call: BagCall<'a>,
@@ -30,6 +160,31 @@ impl<'a> Spec<'a> {
             BagQuery::BagIn(k) => BagQuery::BagIn((k, operand(self, k)?)),
         };
         let read = |s: &mut Self, e| {
+            let mut entries = Vec::new();
+            if matches!(query, BagQuery::Scan(BagScan::Cardinality))
+                && s.bag_entries(e, &mut entries)
+                && entries.len() > 2
+            {
+                let mut counts = Vec::new();
+                let mut keys = std::collections::HashSet::new();
+                let mut sort = Sort::Bottom;
+                for (k, v) in entries {
+                    let CoreVal::Static(k) = operand(s, k)? else {
+                        return unsupported("BagCardinality with varying merge keys");
+                    };
+                    sort = sorts::join(&sort, &sorts::of_value(&k));
+                    if !comparable(&sort, &sort, s.types) || sort.is_function() {
+                        return unsupported("BagCardinality with ambiguous merge keys");
+                    }
+                    let count = operand(s, v)?;
+                    if keys.insert(k) {
+                        counts.push(count);
+                    }
+                }
+                return counts.into_iter().try_fold(s.int(0)?, |acc, count| {
+                    s.bag_step(BagScan::Cardinality, acc, count, id)
+                });
+            }
             let v = operand(s, e)?;
             s.read_bag(&query, e, v, env, id)
         };

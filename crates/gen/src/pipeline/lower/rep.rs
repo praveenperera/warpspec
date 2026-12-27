@@ -430,10 +430,9 @@ impl Universes {
             u.rooms.reserve(&Sort::Set(Box::new(Sort::Int)), u.seq_cap);
         }
         u.rooms.propagate();
-        if compound == CompoundKeys::Indexed {
-            constants.append(&mut fun_keys);
-            u.list_sets(layout, constants, registers.set_integers.as_ref(), tree)?;
-        }
+        // set membership tables do not require compound function keys
+        constants.append(&mut fun_keys);
+        u.list_sets(layout, constants, registers.set_integers.as_ref(), tree)?;
         Ok(u)
     }
 

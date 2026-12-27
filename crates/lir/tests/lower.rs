@@ -36,22 +36,8 @@ fn every_gpu_probe_lowers_to_both_dialects() {
     names.sort();
     assert!(names.len() >= 30, "{names:?}");
     let mut failed = Vec::new();
-    let mut declined = Vec::new();
     for name in &names {
-        let probe = match gpu_probe_module(name) {
-            Ok(probe) => probe,
-            Err(reason) => {
-                declined.push(name.as_str());
-                assert!(
-                    matches!(
-                        reason,
-                        DeclineReason::UnsupportedFeature { .. } | DeclineReason::Expansion(_)
-                    ),
-                    "{name}: {reason}"
-                );
-                continue;
-            }
-        };
+        let probe = gpu_probe_module(name).unwrap_or_else(|reason| panic!("{name}: {reason}"));
         let res = on_gpu(&probe).and_then(|m| {
             for d in [Dialect::Msl, Dialect::Cuda] {
                 let code = emit(&m, d).map_err(|b| b.to_string())?;
@@ -67,7 +53,6 @@ fn every_gpu_probe_lowers_to_both_dialects() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 
-    assert_eq!(declined, ["pc_a4", "pc_r2", "pc_r3"]);
     let m = gpu_probe_module("ewd998_n3").unwrap();
     assert_eq!(m.meta.words, 1);
     assert_eq!(m.meta.init.len(), 192);

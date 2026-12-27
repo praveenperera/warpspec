@@ -29,6 +29,8 @@ pub(super) struct Constructor<'a> {
     pub anew: bool,
     /// How the definition that holds it recurses
     plan: Option<RecursionPlan>,
+    /// A recursive constructor stays lazy independently of its unfolding plan
+    pub recursive: bool,
 }
 
 /// The one body an application enters
@@ -78,6 +80,7 @@ impl<'a> Spec<'a> {
                 env: env.clone(),
                 anew: true,
                 plan,
+                recursive: self.facts.recursion.recursive_function(f.id()),
             });
         }
         if let ExprKind::Label(x) = &f.kind {
@@ -107,16 +110,17 @@ impl<'a> Spec<'a> {
             });
         }
         if let ExprKind::Call(op, args) = &f.kind
-            && args.is_empty()
-            && !matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
+            && (!args.is_empty()
+                || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
             && !self.facts.effects.op(*op).any()
         {
             let def = &self.input.program.ops[*op];
             let plan = self.facts.recursion.op(*op);
-            if !def.params.is_empty() {
+            if !def.params.is_empty() && !def.rec_fn {
                 return None;
             }
-            let c = self.constructor_at(&def.body, &None, plan, next)?;
+            let (body, outer) = self.call_frame(&Callable::Global(*op), args, env).ok()?;
+            let c = self.constructor_at(body, &outer, plan, next)?;
             // TLC evaluates a constant once, at startup
             let anew = c.anew && !def.constant && !def.startup_reads_state;
             return Some(Constructor { anew, ..c });

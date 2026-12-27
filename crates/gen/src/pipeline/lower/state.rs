@@ -369,15 +369,6 @@ fn bit_words(rep: &Rep, u: &Universes) -> usize {
     }
 }
 
-/// The one leaf, or none for a set of no bits, of a bit set whose register lists its members
-fn one_word(leaves: &[Leaf]) -> LR<Option<Leaf>> {
-    match leaves {
-        [] => Ok(None),
-        [l] => Ok(Some(*l)),
-        _ => Err(super::unsupported("a wide set of integers held by its members").into()),
-    }
-}
-
 /// The position of the key `v` among the keys of `k`, which the layout check proved it has
 fn key_position(u: &Universes, k: Keys, v: &CanonValue) -> LR<usize> {
     placed(u.key_index(k, v), v)
@@ -878,7 +869,11 @@ impl Field {
                 StagedVal::tuple(vec![mask, StagedVal::array(r.ty(u), elems)?])
             }
             (Field::BitSet { leaves, universe }, Rep::Members(..)) => {
-                expand_mask(b, raw(&one_word(leaves)?)?, universe, rep, u)?
+                let words = leaves
+                    .iter()
+                    .map(|l| read(state.clone(), *l))
+                    .collect::<BuildResult<Vec<_>>>()?;
+                expand_words(b, &words, universe, rep, u)?
             }
             (Field::Sparse { count: len, elems }, Rep::Members(e, cap))
             | (Field::Seq { len, elems }, Rep::Seq(e, cap)) => {
@@ -1000,12 +995,13 @@ impl Field {
                 all
             }
             (Field::BitSet { universe, .. }, Rep::Members(e, _)) => {
-                let mask = encode_mask(b, v, universe, e, u)?;
-                TypedVal::<u64>::from_val(mask)?
-                    .count_ones()
-                    .into_val()
-                    .cast(Int::U64)?
-                    .eq(v.clone().field(0)?)?
+                let mut count = u64v(0);
+                for chunk in universe.chunks(MAX_UNIVERSE) {
+                    let word = encode_mask(b, v, chunk, e, u)?;
+                    let ones = TypedVal::<u64>::from_val(word)?.count_ones();
+                    count = count.wrapping_add(ones.cast::<u64>().into_val())?;
+                }
+                count.eq(v.clone().field(0)?)?
             }
             (Field::Sparse { elems, .. }, Rep::Members(e, _))
             | (Field::Seq { elems, .. }, Rep::Seq(e, _)) => {
@@ -1128,8 +1124,8 @@ impl Field {
                 Ok(())
             }
             (Field::BitSet { leaves, universe }, Rep::Members(e, _)) => {
-                if let Some(l) = &one_word(leaves)? {
-                    let bits = encode_mask(b, &v, universe, e, u)?;
+                for (l, chunk) in leaves.iter().zip(universe.chunks(MAX_UNIVERSE)) {
+                    let bits = encode_mask(b, &v, chunk, e, u)?;
                     write(b, place.clone(), *l, bits)?;
                 }
                 Ok(())
@@ -1307,18 +1303,28 @@ pub fn expand_mask(
     rep: &Rep,
     u: &Universes,
 ) -> LR<StagedVal> {
+    expand_words(b, &[mask], universe, rep, u)
+}
+
+fn expand_words(
+    b: &mut BlockBuilder<'_, '_>,
+    words: &[StagedVal],
+    universe: &[CanonValue],
+    rep: &Rep,
+    u: &Universes,
+) -> LR<StagedVal> {
     let Rep::Members(elem, cap) = rep else {
         return unmatched();
     };
-    if universe.len() > *cap as usize || universe.len() > 64 {
+    if universe.len() > *cap as usize || universe.len().div_ceil(MAX_UNIVERSE) > words.len() {
         return bug("mask wider than its temporary");
     }
     let out = b.let_val("ordered", rep.zero(u)?)?;
     for (j, x) in universe.iter().enumerate() {
         let v = konst(elem, x, u)?;
-        let live = mask
+        let live = words[j / MAX_UNIVERSE]
             .clone()
-            .bit_and(StagedVal::u64(1u64 << j))?
+            .bit_and(StagedVal::u64(1u64 << (j % MAX_UNIVERSE)))?
             .ne(StagedVal::u64(0))?;
         b.if_then(live, |b| {
             let n = out.get().field(0)?;
@@ -1336,6 +1342,9 @@ fn encode_mask(
     elem: &Rep,
     u: &Universes,
 ) -> LR<StagedVal> {
+    if universe.len() > MAX_UNIVERSE {
+        return bug("a bitset word holds too many members");
+    }
     let mask = b.let_val("bits", StagedVal::u64(0))?;
     carry(|held| {
         b.for_range_val("j", StagedVal::u64(0), set.clone().field(0)?, |b, j| {

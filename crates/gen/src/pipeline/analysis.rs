@@ -303,6 +303,10 @@ pub(crate) fn application<'p>(
                 && let ExprKind::Builtin(b, slots) = &op.body.kind
                 && (FoldMethod::of(*b).is_some()
                     || BagCall::of(*b, args).is_some()
+                    || matches!(
+                        b,
+                        BuiltinId::Java(JavaNative::BagCup) | BuiltinId::AtAt | BuiltinId::ColonGt
+                    )
                     || BitCall::of(*b, args).is_some())
                 && slots.len() == args.len()
                 && slots.iter().enumerate().all(|(i, slot)| {
@@ -326,9 +330,11 @@ pub(crate) fn application<'p>(
         }
         ExprKind::Builtin(..) if !entry.evaluates_value() => Ok(Application::Predicate),
         // the operand's checks precede the source body, which gives the result
-        ExprKind::Builtin(b @ BuiltinId::BagMethod(BagCheck::Set | BagCheck::Function), args) => {
-            Ok(Application::Builtin(*b, args))
-        }
+        ExprKind::Builtin(
+            b @ (BuiltinId::BagMethod(BagCheck::Set | BagCheck::Function | BagCheck::Difference)
+            | BuiltinId::Java(JavaNative::BagCup)),
+            args,
+        ) => Ok(Application::Builtin(*b, args)),
         ExprKind::Builtin(BuiltinId::BagMethod(check), _) => gap(&unplanned(bag_method(*check))),
         ExprKind::Builtin(b @ BuiltinId::Java(j), args)
             if BagCall::of(*b, args).is_none() && BitCall::of(*b, args).is_none() =>
@@ -692,6 +698,22 @@ fn each_reached<'p>(
             walk(Some(id), &op.body, f);
         }
     }
+}
+
+/// Whether SANY can miss a state dependency that the runtime override reads.
+/// Naturals defines multiplication as TRUE. A configured replacement can
+/// likewise read arguments that the written definition ignores
+pub(super) fn hidden_state(input: &CompilerInput<'_>, operand: &Expr) -> bool {
+    let graph = CallGraph::new(input, vec![operand]);
+    let mut reads = false;
+    let mut hidden = false;
+    each_reached(input, &graph, &mut |_, e| {
+        reads |= matches!(e.kind, ExprKind::Var(_) | ExprKind::Primed(_));
+        hidden |= e.level_body.is_some()
+            || matches!(e.kind, ExprKind::Builtin(BuiltinId::Times, _))
+            || matches!(e.kind, ExprKind::Call(op, _) if input.program.ops[op].uses_cfg_replace);
+    });
+    reads && hidden
 }
 
 fn unsupported(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {

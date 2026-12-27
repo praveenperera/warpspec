@@ -140,7 +140,8 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
     enum Overflow {
         Addition,
         Cardinality,
-        FunctionEntry,
+        AdditionEntry,
+        CardinalityEntry,
     }
     for (name, condition, site) in [
         (
@@ -156,12 +157,12 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
         (
             "WrappedSum",
             format!(r"DOMAIN [k \in {{1}} |-> {sum}] = {{1}}"),
-            Overflow::FunctionEntry,
+            Overflow::AdditionEntry,
         ),
         (
             "WrappedTotal",
             format!(r"DOMAIN [k \in {{1}} |-> {total}] = {{1}}"),
-            Overflow::FunctionEntry,
+            Overflow::CardinalityEntry,
         ),
     ] {
         let spec = format!(
@@ -177,7 +178,8 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
             for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
                 let at = format!("{name} on {backend} {flags:?}");
                 let (code, report) = check(&tla, &conf, backend, &flags);
-                let compiled = matches!(site, Overflow::Cardinality) && !flags.is_empty();
+                let compiled = matches!(site, Overflow::Cardinality | Overflow::CardinalityEntry)
+                    && !flags.is_empty();
                 if past_i64 || forces_compiled(backend) && !compiled {
                     assert_eq!(code, Some(1), "{at}: {report}");
                     assert_eq!(report["result"], "stopped", "{at}: {report}");
@@ -193,7 +195,9 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
                     continue;
                 }
                 let expected = match site {
-                    Overflow::FunctionEntry => Tlc::Successor(75, "next_evaluation", &trace),
+                    Overflow::AdditionEntry | Overflow::CardinalityEntry => {
+                        Tlc::Successor(75, "next_evaluation", &trace)
+                    }
                     Overflow::Addition | Overflow::Cardinality => {
                         Tlc::Successor(255, "int_overflow", &trace)
                     }
@@ -427,6 +431,16 @@ fn next_errors_keep_their_class_and_witness() {
         ("CopiesIn(x+1, <<FALSE>>) = 0", 255, "next_evaluation"),
         ("BagCardinality(<<x>>) = 0", 255, "next_evaluation"),
         (
+            "BagCardinality((3 :> 2147483647) @@ (2 :> 1) @@ (1 :> x)) > 0",
+            255,
+            "int_overflow",
+        ),
+        (
+            "BagCardinality((1 :> x) @@ (2 :> 1) @@ (3 :> 2147483647)) > 0",
+            255,
+            "next_evaluation",
+        ),
+        (
             "BagCardinality(<<2147483647,x+1>>) = 0",
             255,
             "int_overflow",
@@ -439,7 +453,7 @@ fn next_errors_keep_their_class_and_witness() {
     ] {
         let spec = format!(
             r"---- MODULE BadCount ----
-EXTENDS Integers, Bags
+EXTENDS Integers, Bags, TLC
 VARIABLE x
 Init == x = 0
 Next == ({guard}) /\ x' = 1

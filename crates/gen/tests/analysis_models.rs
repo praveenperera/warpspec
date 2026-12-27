@@ -104,6 +104,40 @@ fn a_model_of_a_144_member_universe_gives_tlcs_counts() {
 }
 
 #[test]
+fn wide_message_sets_lower_to_both_shader_dialects() {
+    on_checker_stack(|| {
+        let model = PAXOS_COMMIT.case().compile_only().unwrap();
+        model.runs_on_gpus();
+        assert_eq!(model.package.plan().schema.vars.len(), 3);
+    });
+}
+
+#[test]
+fn large_initial_filters_preserve_product_members() {
+    on_checker_stack(|| {
+        let product = Case::new(
+            "FilterProduct",
+            r"EXTENDS Naturals
+VARIABLE x
+Init == x \in {p \in (0..64) \X (0..64) : p[1] + p[2] = 64}
+Next == UNCHANGED x",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for (case, expected) in [
+            (product, (65, 130, 1)),
+            (
+                Case::repo("specs/regress", "InitFilterRuns", "InitFilterRuns"),
+                (80601, 160800, 2),
+            ),
+        ] {
+            let found = case.compile_only().unwrap().found();
+            assert!(found.stop.is_none(), "{found:?}");
+            assert_eq!((found.distinct, found.generated, found.depth), expected);
+        }
+    });
+}
+
+#[test]
 fn no_wrong_hint_gives_a_model_a_wrong_answer() {
     on_checker_stack(|| {
         // the largest searches take their share of the seeds
