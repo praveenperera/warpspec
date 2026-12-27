@@ -339,12 +339,12 @@ impl<'p> Machine<'p> {
         };
         if let Value::LazyFun(id) = v {
             let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-            return self.alloc_lazy_fun(pending.update(|entry| {
+            return self.alloc_lazy_fun(pending.update("EXCEPT", |entry| {
                 entry.excepts.push(LazyExcept {
                     path: keys.to_vec(),
                     value: new,
                 })
-            }));
+            })?);
         }
         let Some(old) = self.select_for_except(v, k)? else {
             return Ok(v.clone());
@@ -409,9 +409,11 @@ impl<'p> Machine<'p> {
             Value::LazyFun(id) => *id,
             _ => return Ok(None),
         };
+        let arena = self.lazy.funs.borrow();
+        let entry = arena[id.0 as usize].unconverted("tuple conversion")?;
+        let body = entry.body;
         // TLC can evaluate the whole body again while printing the rejected argument
         let rejected = || {
-            let body = self.lazy.funs.borrow()[id.0 as usize].entry().body;
             if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
                 Err(Fault::unsupported(
                     "effects in a function TLC prints in a sequence error",
@@ -420,13 +422,11 @@ impl<'p> Machine<'p> {
                 Ok(None)
             }
         };
-        let domain = {
-            let arena = self.lazy.funs.borrow();
-            let [set] = arena[id.0 as usize].entry().sets.as_slice() else {
-                return rejected();
-            };
-            set.clone()
+        let [set] = entry.sets.as_slice() else {
+            return rejected();
         };
+        let domain = set.clone();
+        drop(arena);
         let budget = self.budget();
         if matches!(&domain, Value::Lazy(l) if matches!(&**l, Lazy::Interval(..))) {
             value::tlc_size(&domain, budget)?;
@@ -455,32 +455,17 @@ impl<'p> Machine<'p> {
     /// matching TLC's `FcnLambdaValue.select` / `apply`
     fn eval_lazy_fun_base(
         &self,
-        pending: &value::PendingFunction<LazyFunEntry<'p>>,
+        entry: &LazyFunEntry<'p>,
         k: &Value,
         access: LazyAccess,
     ) -> R<Option<Value>> {
         let _g = self.enter()?;
         let budget = self.budget();
-        let entry = pending.entry();
         let member = |part: &Value, set: &Value| {
             let found = value::member(part, set, budget);
-            if !matches!(access, LazyAccess::Select) {
-                return found;
-            }
-            // a converted function compares listed keys instead of testing
-            // the bound, so a miss and a comparison error can trade places
-            if pending.is_materialized() {
-                return match found {
-                    Ok(true) => Ok(true),
-                    Err(f) if !f.is_tlc_error() => Err(f),
-                    _ => Err(Fault::unsupported(
-                        "EXCEPT outside the bounds of a converted function",
-                    )),
-                };
-            }
             // a bound can reject a model value that a listed graph simply
             // skips. EXCEPT must not depend on an earlier conversion
-            if matches!(part, Value::Model(_)) {
+            if matches!(access, LazyAccess::Select) && matches!(part, Value::Model(_)) {
                 self.lazily(found, "selecting a model value from a lazy function")
             } else {
                 found
@@ -560,12 +545,13 @@ impl<'p> Machine<'p> {
         k: &Value,
         access: LazyAccess,
     ) -> R<Option<Value>> {
-        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        let entry = pending.entry();
+        let entry = self.lazy.funs.borrow()[id.0 as usize]
+            .unconverted("key lookup")?
+            .clone();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
-            None => match self.eval_lazy_fun_base(&pending, k, access)? {
+            None => match self.eval_lazy_fun_base(&entry, k, access)? {
                 Some(v) => v,
                 None => return Ok(None),
             },

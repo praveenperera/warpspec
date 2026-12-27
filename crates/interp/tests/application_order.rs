@@ -445,12 +445,63 @@ Next == [F EXCEPT ![{2}] = 1][{}] = 0 /\ x' = x",
 }
 
 #[test]
-fn a_shared_function_keeps_its_ordered_domain_and_in_domain_updates() {
-    let r = run(
-        r"VARIABLE f
+fn conversion_refuses_domain_membership_and_short_keys_before_testing_the_bounds() {
+    refuses(
+        r"CONSTANT m
+F == [s \in SUBSET {1} |-> 0]
+Init == x = 0
+Next == F = F /\ m \notin DOMAIN F /\ x' = x",
+        "CONSTANT m = m",
+    );
+    refuses(
+        r"F == [s \in SUBSET {1}, t \in {0} |-> 0]
+Init == x = 0
+Next == F = F /\ [F EXCEPT ![<<{}>>] = 1] = F /\ x' = x",
+        "",
+    );
+}
+
+#[test]
+fn conversion_allows_whole_function_reuse_but_not_lazy_lookup_or_tuple_conversion() {
+    passed(
+        r"F == [s \in SUBSET {1, 2} |-> 0]
+Init == x = F
+Next == x' = F",
+    );
+    passed(
+        r"F == [s \in SUBSET {1} |-> 0]
+Init == x = 0
+Next == F = F /\ F = F /\ x' = x",
+    );
+    for step in [r"F[{}] = 0 /\ x' = x", "x' = Len(F)"] {
+        refuses(
+            &format!(
+                r"F == [s \in SUBSET {{1}} |-> 0]
+Init == x = 0
+Next == F = F /\ {step}"
+            ),
+            "",
+        );
+    }
+}
+
+#[test]
+fn a_state_holds_a_graph_but_its_converted_constant_cannot_supply_lazy_bounds() {
+    let init = r"VARIABLE f
 F == [s \in SUBSET {1, 2} |-> 0]
-Init == x = {} /\ f = F
-Next == x' \in DOMAIN F /\ f' = [F EXCEPT ![{}] = 1]",
+Init == x = {} /\ f = F";
+    refuses(
+        &format!(
+            r"{init}
+Next == x' \in DOMAIN F /\ f' = [F EXCEPT ![{{}}] = 1]"
+        ),
+        "",
+    );
+    let r = run(
+        &format!(
+            r"{init}
+Next == x' \in DOMAIN f /\ f' = [f EXCEPT ![{{}}] = 1]"
+        ),
         AfterAssigned::Test,
     );
     assert_eq!(r.verdict, Verdict::Passed);
