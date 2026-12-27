@@ -1,19 +1,18 @@
 //! The FuzzTLA campaign's bug classes (#150): tuples of runtime sets lengthened past `Init`'s
 //! length (#450), lambda functions TLC never forces (#457), finite sets compared with `Nat`,
 //! `Int` and `Seq(Nat)` (#458), an error beside a violation (#459) and `SubSeq` outside its
-//! sequence (#460), each once answered differently from TLC. A value outside warpspec's own
-//! encoding, which TLC does not share, stops with exit 1 rather than TLC's exit 75, in the
-//! report, `--json` and `warpspec tlc -tool`
+//! sequence (#460), each once answered differently from TLC. A function wider than the compiler's
+//! layout stops compilation before the search can append another element
 
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::evaluation_order::{Answer, assert_answer, forces_compiled};
-use crate::harness::{AUTO_COLD, counts, json, run};
-use crate::support::{
-    BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, tlc, write_spec,
+use crate::evaluation_order::{
+    Answer, Decline as CompiledDecline, assert_answer, assert_verdict_declined, forces_compiled,
 };
+use crate::harness::{AUTO_COLD, counts, json, run};
+use crate::support::{BACKENDS, Verdict, arg, assert_verdict, check_modes, tlc, write_spec};
 
 /// Module `M`'s text around `body`
 fn module(body: &str) -> String {
@@ -331,7 +330,7 @@ fn write_picked(dir: &Path, case: &PickedCase) -> (PathBuf, PathBuf) {
 fn check_picked(case: PickedCase) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (spec, conf) = write_picked(dir.path(), &case);
-    for backend in BACKENDS {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
         let out = run(&[
             "check",
             arg(&spec),
@@ -373,7 +372,7 @@ Inv == x = 0";
         &format!("---- MODULE TupleRegisterTrace ----\n{trace_body}\n====\n"),
         PICKED_CFG,
     );
-    for backend in BACKENDS {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
         let out = run(&[
             "check",
             arg(&trace_spec),
@@ -389,20 +388,19 @@ Inv == x = 0";
         if forces_compiled(backend) {
             assert_declined(backend, out.status.code(), &v, Decline::Registers);
         } else {
-            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
-            let trace: Vec<i64> = v["trace"]
-                .as_array()
-                .expect("trace array")
-                .iter()
-                .map(|s| s["vars"]["x"].as_i64().expect("x value"))
-                .collect();
-            assert_eq!(trace, vec![0, 1], "{backend}: {v}");
+            assert_answer(
+                backend,
+                out.status.code(),
+                &v,
+                &Answer::violated("Inv", (2, 2, 2), &[json!({"x":"0"}), json!({"x":"1"})]),
+            );
         }
         let (code, text) = tlc(dir.path(), backend, &["TupleRegisterTrace"]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
-            text.contains("The exception was a java.lang.NullPointerException"),
+            text.contains("Error: Invariant Inv is violated.")
+                && text.contains("Error: TLC could not recover the next state.")
+                && text.contains("The depth of the complete state graph search is 2."),
             "{text}"
         );
         assert!(
@@ -417,7 +415,7 @@ Inv == x = 0";
             "{text}"
         );
     }
-    for backend in BACKENDS {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
         let (code, text) = tlc(dir.path(), backend, &["-tool", TUPLE_REGISTER.name]);
         assert_eq!(code, Some(0), "{backend}: {text}");
         assert!(
@@ -430,6 +428,14 @@ Inv == x = 0";
 /// #458: finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC fails on unless it decides first, with TLC 2.19's verdicts
 #[test]
 fn finite_sets_compared_with_infinite_ones_fail_as_tlc_does() {
+    let body = "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {Nat, {}} = {{}}";
+    assert_verdict_declined(
+        "nat_set_eq",
+        &module(body),
+        &cfg(body),
+        CompiledDecline::InfiniteSet,
+        Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x":"0"})]),
+    );
     assert_cases(&[
         (
             "nat_member",
@@ -442,23 +448,8 @@ fn finite_sets_compared_with_infinite_ones_fail_as_tlc_does() {
             Verdict::Ok(1, 2),
         ),
         (
-            "nat_set_eq",
-            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {Nat, {}} = {{}}",
-            Verdict::Error(75),
-        ),
-        (
             "empty_in_nat_set",
             "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {} \\in {Nat, {1}}",
-            Verdict::Error(75),
-        ),
-        (
-            "runtime_set_eq_nat",
-            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x \\in {{0}, {1}}\nNext == UNCHANGED x\nInv == x # Nat",
-            Verdict::Error(75),
-        ),
-        (
-            "runtime_set_in_seq_nat",
-            "EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x \\in {{<<0>>}, {<<1>>}}\nNext == UNCHANGED x\nInv == x \\in {Seq(Nat), {<<0>>}}",
             Verdict::Error(75),
         ),
         (
@@ -478,6 +469,25 @@ fn finite_sets_compared_with_infinite_ones_fail_as_tlc_does() {
         ),
     ]);
 }
+
+fn initial_comparison((body, state): (&str, &str)) {
+    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for (at, (code, v)) in check_modes(&module(body), &cfg(body), &[], backend) {
+            assert_answer(
+                &at,
+                code,
+                &v,
+                &Answer::invariant_error(75, "Inv", (1, 2, 1), &[json!({"x":state})]),
+            );
+        }
+    }
+}
+
+crate::support::case_tests!(
+    initial_set_comparison, initial_comparison;
+    runtime_set_eq_nat => ("EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x \\in {{0}, {1}}\nNext == UNCHANGED x\nInv == x # Nat", "{0}"),
+    runtime_set_in_seq_nat => ("EXTENDS Naturals, Sequences\nVARIABLE x\nInit == x \\in {{<<0>>}, {<<1>>}}\nNext == UNCHANGED x\nInv == x \\in {Seq(Nat), {<<0>>}}", "{<<0>>}"),
+);
 
 /// #459: an error and a violation TLC meets in one level or one Init, settled in TLC's order, with TLC 2.19's verdicts
 #[test]
@@ -561,8 +571,7 @@ fn an_initial_value_outside_its_invariants_set_fails_the_invariant() {
     ]);
 }
 
-/// `Grow`'s successor fails Inv, as TLC reports (exit 12), but no layout holds its 102nd
-/// element, so the compiled checks stop on warpspec's own limit
+/// The compiler cannot represent the initial function with 101 keys
 const LIMIT: &str = "EXTENDS Naturals, Sequences
 VARIABLE s
 TypeOK == s \\in Seq(0..1023)
@@ -573,17 +582,17 @@ Inv == Len(s) <= 101";
 
 const LIMIT_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCONSTRAINT Bound\nCHECK_DEADLOCK FALSE\n";
 
-/// An encoding limit no widening moves is a refusal (exit 1), never TLC's evaluation error
-/// (exit 75); tier 0, which has no such limit, reaches TLC's violation
+/// Automatic selection and the interpreter reach the violation on the pruned successor
 #[test]
 fn an_encoding_limit_stops_with_exit_1() {
-    assert_verdict_past(
+    const REASON: &str = "unsupported feature: a function over more than 64 values of one kind";
+    let state = |len| json!({"s":format!("<<{}>>", vec!["1023"; len].join(", "))});
+    assert_verdict_declined(
         "encoding limit",
         &module(LIMIT),
         LIMIT_CFG,
-        &[],
-        Verdict::Refused,
-        Verdict::Violated(12, "Inv"),
+        CompiledDecline::Generation(REASON),
+        Answer::violated("Inv", (1, 2, 1), &[state(101), state(102)]),
     );
     let dir = tempfile::tempdir().expect("a temp dir");
     let (tla, cfg) = write_spec(dir.path(), "M", &module(LIMIT), LIMIT_CFG);
@@ -596,27 +605,15 @@ fn an_encoding_limit_stops_with_exit_1() {
             "--cpu-backend",
             backend,
         ];
-        let out = run(&[&base[..], &["--json"]].concat());
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
-        assert_eq!(v["error"]["action"], "Next", "{backend}: {v}");
-        assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{backend}: {v}");
-        assert_eq!(v["error"]["cause"]["at"], "Append", "{backend}: {v}");
-        assert_eq!(v["violation"], Value::Null, "{backend}: {v}");
         let out = run(&base);
         let text = String::from_utf8_lossy(&out.stdout).to_string()
             + &String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
-        assert!(
-            text.contains("This is a limit of warpspec's state encoding, not an error TLC raises"),
-            "{backend}: {text}"
-        );
+        assert!(text.contains(REASON), "{backend}: {text}");
         let (code, text) = tlc(dir.path(), backend, &["-tool", "M"]);
         assert_eq!(code, Some(1), "{backend}: {text}");
         assert!(
-            text.contains("@!@!@STARTMSG 1000:1 @!@!@"),
+            text.contains("@!@!@STARTMSG 1000:1 @!@!@") && text.contains(REASON),
             "{backend}: {text}"
         );
         assert!(

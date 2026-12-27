@@ -71,6 +71,20 @@ fn generates(input: &CompilerInput<'_>, action: &Action, n: i32) {
 }
 
 #[test]
+fn a_constant_predicate_cannot_fork_an_incomplete_state() {
+    let snap = frozen(
+        r"Either == TRUE \/ TRUE
+Init == Either /\ x = 0
+Next == Either /\ x' = 1",
+        AfterAssigned::Test,
+    );
+    let input = snap.compiler_input(REQUEST).unwrap();
+    let core = compiled(&input).unwrap();
+    generates(&input, &core.program().init, 0);
+    generates(&input, &core.program().next[0].body, 1);
+}
+
+#[test]
 fn one_operator_has_separate_action_and_value_entries() {
     for (after, count) in [(AfterAssigned::Test, 2), (AfterAssigned::Walk, 4)] {
         let snap = frozen(
@@ -315,8 +329,16 @@ fn declines(body: &str) {
 
 #[test]
 fn keep_lazy_reaches_nested_constructors_before_the_key() {
+    let snap = frozen(
+        r"Init == x = 0
+Next == x' = [a |-> [i \in {0,1} |-> IF i = 0 THEN 0 ELSE 1 \div 0]].a[0]",
+        AfterAssigned::Test,
+    );
+    let input = snap.compiler_input(REQUEST).unwrap();
+    let core = compiled(&input).unwrap();
+    generates(&input, &core.program().next[0].body, 0);
+
     for expression in [
-        r"[a |-> [i \in {0,1} |-> IF i = 0 THEN 0 ELSE 1 \div 0]].a[0]",
         r"Head(<< [i \in {0,1} |-> IF i = 0 THEN 0 ELSE 1 \div 0] >>)[0]",
         r"Wrap([i \in {0,1} |-> 1 \div i])[1]",
         r"LET t == <<0, [i \in {0,1} |-> 1 \div i]>> IN t[1]",

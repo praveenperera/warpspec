@@ -434,19 +434,30 @@ enum Asked {
     NonInterval,
 }
 
-/// What the assignments of the search say of the variables' values
-#[derive(Debug)]
-pub(crate) struct VarForms {
-    computed: Holders,
-    keyed: Holders,
-    tuples: Holders,
-    listed: Holders,
-    enum_sets: Holders,
-    non_interval: Holders,
+/// What the assignments of the search say of each variable, or of a single witness value
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VarForms<T = Holders> {
+    computed: T,
+    keyed: T,
+    tuples: T,
+    listed: T,
+    enum_sets: T,
+    non_interval: T,
 }
 
-impl VarForms {
-    fn of(&self, asked: Asked) -> &Holders {
+impl<T> VarForms<T> {
+    fn from_fn(f: impl Fn(Asked) -> T) -> Self {
+        Self {
+            computed: f(Asked::Computed),
+            keyed: f(Asked::Keyed),
+            tuples: f(Asked::Tuples),
+            listed: f(Asked::Listed),
+            enum_sets: f(Asked::EnumSets),
+            non_interval: f(Asked::NonInterval),
+        }
+    }
+
+    fn of(&self, asked: Asked) -> &T {
         match asked {
             Asked::Computed => &self.computed,
             Asked::Keyed => &self.keyed,
@@ -458,9 +469,67 @@ impl VarForms {
     }
 }
 
+/// Facts about one assigned value, including every set nested inside it
+pub(crate) type ValueForm = VarForms<bool>;
+
+/// The primed slots on the current ENABLED path, independent of Init and Next
+pub(crate) trait WitnessForms {
+    fn assigned_form(&self, v: VarId) -> Option<ValueForm>;
+}
+
+/// Which assignments a form query reads. Inside a prime, even a plain variable
+/// denotes a witness slot and cannot be replaced by its frozen Init expression
+#[derive(Clone, Copy)]
+pub(crate) enum FormScope<'v> {
+    Stored(&'v VarForms),
+    Witness(&'v VarForms, &'v dyn WitnessForms),
+    Primed(&'v VarForms, &'v dyn WitnessForms),
+}
+
+impl FormScope<'_> {
+    fn stored(&self) -> &VarForms {
+        match self {
+            Self::Stored(vars) | Self::Witness(vars, _) | Self::Primed(vars, _) => vars,
+        }
+    }
+
+    fn holds(self, v: VarId, primed: bool, asked: Asked) -> bool {
+        match self {
+            Self::Witness(vars, _) if !primed => vars.holds(v, asked),
+            Self::Stored(vars) => vars.holds(v, asked),
+            Self::Witness(_, witness) | Self::Primed(_, witness) => {
+                witness.assigned_form(v).is_some_and(|form| *form.of(asked))
+            }
+        }
+    }
+
+    /// The form every value of this assignment has, even through a member or subset binding
+    pub(crate) fn assignment<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        frozen: Option<&FrozenVars<'a>>,
+        given: Given,
+        e: &'a Expr,
+        frames: &F,
+    ) -> ValueForm {
+        ValueForm::from_fn(|asked| Forms::new(input, self, frozen, asked).given(given, e, frames))
+    }
+}
+
+impl VarForms {
+    fn holds(&self, v: VarId, asked: Asked) -> bool {
+        self.of(asked).vars.get(v.index()).copied().unwrap_or(false)
+    }
+
+    /// UNCHANGED copies the current variable, including its nested set forms
+    pub(crate) fn current(&self, v: VarId) -> ValueForm {
+        ValueForm::from_fn(|asked| self.holds(v, asked))
+    }
+}
+
 /// The variables and parameters every value of which has what is asked
 #[derive(Clone, Debug)]
-struct Holders {
+pub(crate) struct Holders {
     vars: Vec<bool>,
     /// Parameters some call gives a value the syntax does not tell this of
     lost: HashSet<(ExprId, u32)>,
@@ -488,7 +557,7 @@ impl<'a> FrozenVars<'a> {
 /// The class of the set `e` evaluates to in `frames`
 pub(crate) fn set_form<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
-    vars: &VarForms,
+    vars: FormScope<'_>,
     frozen: Option<&FrozenVars<'a>>,
     e: &'a Expr,
     frames: &F,
@@ -500,7 +569,7 @@ pub(crate) fn set_form<'a, F: ShapeFrames<'a>>(
 /// lists each in canonical order
 pub(crate) fn computed<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
-    vars: &VarForms,
+    vars: FormScope<'_>,
     frozen: Option<&FrozenVars<'a>>,
     e: &'a Expr,
     frames: &F,
@@ -512,7 +581,7 @@ pub(crate) fn computed<'a, F: ShapeFrames<'a>>(
 /// Whether TLC holds every member of the set `e` evaluates to as a tuple, if it is a sequence
 pub(crate) fn lists_tuples<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
-    vars: &VarForms,
+    vars: FormScope<'_>,
     e: &'a Expr,
     frames: &F,
 ) -> bool {
@@ -522,7 +591,7 @@ pub(crate) fn lists_tuples<'a, F: ShapeFrames<'a>>(
 /// How TLC represents the function `e` evaluates to in `frames`
 pub(crate) fn func_kind<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
-    vars: &VarForms,
+    vars: FormScope<'_>,
     frozen: Option<&FrozenVars<'a>>,
     e: &'a Expr,
     frames: &F,
@@ -533,7 +602,7 @@ pub(crate) fn func_kind<'a, F: ShapeFrames<'a>>(
 /// How TLC represents every function member of the set `e` in `frames`
 pub(crate) fn member_func_kind<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
-    vars: &VarForms,
+    vars: FormScope<'_>,
     frozen: Option<&FrozenVars<'a>>,
     e: &'a Expr,
     frames: &F,
@@ -544,7 +613,7 @@ pub(crate) fn member_func_kind<'a, F: ShapeFrames<'a>>(
 /// How TLC represents the function reached at `depth` before this update
 pub(crate) fn func_kind_at<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
-    vars: &VarForms,
+    vars: FormScope<'_>,
     frozen: Option<&FrozenVars<'a>>,
     update: ExceptUpdate<'a>,
     frames: &F,
@@ -563,7 +632,7 @@ pub(crate) fn func_kind_at<'a, F: ShapeFrames<'a>>(
 /// order. One built with `@@` can equal it and keep its keys in another order
 pub(crate) fn over_interval<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
-    vars: &VarForms,
+    vars: FormScope<'_>,
     frozen: Option<&FrozenVars<'a>>,
     e: &'a Expr,
     frames: &F,
@@ -578,6 +647,7 @@ pub(crate) fn over_interval<'a, F: ShapeFrames<'a>>(
 /// non-memoized calls) before inspecting a set for streaming enumeration
 pub(crate) fn unwrap_set<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
+    vars: FormScope<'_>,
     effects: &EffectFacts,
     e: &'a Expr,
     frames: &F,
@@ -587,7 +657,7 @@ pub(crate) fn unwrap_set<'a, F: ShapeFrames<'a>>(
     for _ in 0..DEPTH {
         match &cur.kind {
             ExprKind::Label(x) => cur = x,
-            ExprKind::Fresh(f) => cur = &f.sub,
+            ExprKind::Fresh(f) if !matches!(vars, FormScope::Primed(..)) => cur = &f.sub,
             ExprKind::Let(g, body) => {
                 env = env.let_group(g);
                 cur = body;
@@ -627,7 +697,7 @@ pub(crate) fn unwrap_set<'a, F: ShapeFrames<'a>>(
 /// Whether enumerating `e` yields each member once without repeats
 pub(crate) fn enumerates_distinct<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
-    vars: &VarForms,
+    vars: FormScope<'_>,
     effects: &EffectFacts,
     frozen: Option<&FrozenVars<'a>>,
     e: &'a Expr,
@@ -639,7 +709,7 @@ pub(crate) fn enumerates_distinct<'a, F: ShapeFrames<'a>>(
 /// Structured set representation of `e` in `frames`, resolved by the single owner
 pub(crate) fn inspect_set<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
-    vars: &VarForms,
+    vars: FormScope<'_>,
     effects: &EffectFacts,
     frozen: Option<&FrozenVars<'a>>,
     e: &'a Expr,
@@ -650,7 +720,7 @@ pub(crate) fn inspect_set<'a, F: ShapeFrames<'a>>(
 
 struct Forms<'a, 'v> {
     input: &'a CompilerInput<'a>,
-    vars: &'v VarForms,
+    vars: FormScope<'v>,
     frozen: Option<&'v FrozenVars<'a>>,
     asked: Asked,
     steps: Cell<u32>,
@@ -659,14 +729,18 @@ struct Forms<'a, 'v> {
 impl<'a, 'v> Forms<'a, 'v> {
     fn new(
         input: &'a CompilerInput<'a>,
-        vars: &'v VarForms,
+        vars: FormScope<'v>,
         frozen: Option<&'v FrozenVars<'a>>,
         asked: Asked,
     ) -> Self {
         Forms {
             input,
             vars,
-            frozen,
+            frozen: if matches!(vars, FormScope::Primed(..)) {
+                None
+            } else {
+                frozen
+            },
             asked,
             steps: Cell::new(STEPS),
         }
@@ -683,7 +757,9 @@ impl<'a, 'v> Forms<'a, 'v> {
     fn follow<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F) -> Option<(&'a Expr, F)> {
         match &e.kind {
             ExprKind::Label(x) => Some((x, frames.clone())),
-            ExprKind::Fresh(f) => Some((&f.sub, frames.clone())),
+            ExprKind::Fresh(f) if !matches!(self.vars, FormScope::Primed(..)) => {
+                Some((&f.sub, frames.clone()))
+            }
             ExprKind::Let(g, body) => Some((body, frames.let_group(g))),
             ExprKind::Local(slot) => frames.alias(*slot),
             ExprKind::Var(v) => self
@@ -1192,7 +1268,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         let Some(next) = self.next(depth) else {
             return false;
         };
-        let Some((e, env)) = unwrap_set(self.input, effects, e, frames) else {
+        let Some((e, env)) = unwrap_set(self.input, self.vars, effects, e, frames) else {
             return false;
         };
         match self.class(e, &env, next) {
@@ -1263,7 +1339,9 @@ impl<'a, 'v> Forms<'a, 'v> {
         };
         match &e.kind {
             ExprKind::Label(x) => self.inspect(x, effects, frames, fresh, next),
-            ExprKind::Fresh(f) => self.inspect(&f.sub, effects, frames, fresh, next),
+            ExprKind::Fresh(f) if !matches!(self.vars, FormScope::Primed(..)) => {
+                self.inspect(&f.sub, effects, frames, fresh, next)
+            }
             ExprKind::Let(g, body) => {
                 let inner = frames.let_group(g);
                 match self.inspect(body, effects, &inner, fresh, next) {
@@ -1418,7 +1496,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                 value(e, frames.clone())
             }
             ExprKind::Builtin(B::BigUnion, args) if args.len() == 1 => {
-                if let Some((arg, arg_env)) = unwrap_set(self.input, effects, &args[0], frames) {
+                if let Some((arg, arg_env)) =
+                    unwrap_set(self.input, self.vars, effects, &args[0], frames)
+                {
                     if let ExprKind::SetEnum(xs) = &arg.kind
                         && let [single] = xs.as_slice()
                     {
@@ -1479,7 +1559,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         for _ in 0..depth {
             match &cur.kind {
                 ExprKind::Label(x) => cur = x,
-                ExprKind::Fresh(f) => cur = &f.sub,
+                ExprKind::Fresh(f) if !matches!(self.vars, FormScope::Primed(..)) => cur = &f.sub,
                 ExprKind::Let(g, body) => {
                     env = env.let_group(g);
                     cur = body;
@@ -1588,6 +1668,18 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
+    /// A member or subset may be settled even if its enclosing set is lazy
+    fn given<F: ShapeFrames<'a>>(&self, given: Given, e: &'a Expr, frames: &F) -> bool {
+        if self.settled(e, frames, DEPTH) {
+            return true;
+        }
+        if matches!(given, Given::Part) {
+            self.steps.set(STEPS);
+            return self.settled_parts(e, frames, DEPTH);
+        }
+        false
+    }
+
     /// Whether the value of `e` and every part of it has what is asked
     fn settled<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> bool {
         use BuiltinId as B;
@@ -1636,10 +1728,27 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Origin::PartOf(u, at) => self.settled_after(u.base, u.earlier, &at, next),
                 Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),
             },
-            ExprKind::Var(v) | ExprKind::Primed(v) => {
-                self.holders().vars.get(v.index()).copied().unwrap_or(false)
+            ExprKind::Var(v) => self.vars.holds(*v, false, self.asked),
+            ExprKind::Primed(v) => self.vars.holds(*v, true, self.asked),
+            ExprKind::Fresh(f) => {
+                self.vars
+                    .holds(VarId::from_index(f.slot as usize), true, self.asked)
             }
-            ExprKind::Prime(x) => of(x),
+            ExprKind::Prime(x) => match self.vars {
+                FormScope::Stored(_) => of(x),
+                FormScope::Primed(..) => false,
+                FormScope::Witness(vars, witness) => {
+                    let shifted = Forms {
+                        vars: FormScope::Primed(vars, witness),
+                        frozen: None,
+                        steps: Cell::new(self.steps.get()),
+                        ..*self
+                    };
+                    let result = shifted.settled(x, frames, next);
+                    self.steps.set(shifted.steps.get());
+                    result
+                }
+            },
             ExprKind::If(c, a, b) => match &c.kind {
                 ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => of(a),
                 ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)) => of(b),
@@ -1786,7 +1895,7 @@ impl<'a, 'v> Forms<'a, 'v> {
     }
 
     fn holders(&self) -> &Holders {
-        self.vars.of(self.asked)
+        self.vars.stored().of(self.asked)
     }
 
     /// Whether no function on `keys` is one TLA+ calls a sequence
@@ -1933,7 +2042,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
 
 /// What an assignment gives a variable
 #[derive(Clone, Copy)]
-enum Given {
+pub(crate) enum Given {
     /// The value itself
     Value,
     /// A member or a subset of the value
@@ -2312,14 +2421,7 @@ impl<'a> Scan<'a> {
     /// domain can invalidate an enumeration, and losing reducibility can add another
     /// source of intersection members. Either can affect an earlier question
     fn settle(&self) -> VarForms {
-        let mut forms = VarForms {
-            computed: self.unasked(),
-            keyed: self.unasked(),
-            tuples: self.unasked(),
-            listed: self.unasked(),
-            enum_sets: self.unasked(),
-            non_interval: self.unasked(),
-        };
+        let mut forms = VarForms::from_fn(|_| self.unasked());
         loop {
             let mut changed = false;
             for asked in [
@@ -2342,10 +2444,8 @@ impl<'a> Scan<'a> {
     /// at least one of the finite set of claims still held
     fn refine(&self, asked: Asked, all: &mut VarForms) -> bool {
         let held = all.of(asked);
-        let forms = || Forms::new(self.input, all, None, asked);
-        let settled = |given: Given, e, scope| {
-            forms().settled(e, scope, DEPTH)
-                || matches!(given, Given::Part) && forms().settled_parts(e, scope, DEPTH)
+        let settled = |given, e, scope| {
+            Forms::new(self.input, FormScope::Stored(all), None, asked).given(given, e, scope)
         };
         let vars: Vec<VarId> = (self.sites.iter())
             .filter(|(v, given, e, scope)| held.vars[v.index()] && !settled(*given, e, scope))

@@ -23,7 +23,7 @@ use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
 use super::apply::Constructor as Lambda;
 use super::env::{Bound, Callable, Env, LookupCtx, Named, NamedKey, Scoped, Source, lookup};
-use super::sets::member_frames;
+use super::sets::{member_frames, ranked_fields};
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
 use super::{
@@ -241,7 +241,7 @@ impl<'a> Spec<'a> {
             ExprKind::Primed(v) => self.read_primed(*v, st, e)?,
             ExprKind::Prime(x) => {
                 let next = st.successor()?;
-                return self.value_by(x, env, &next, d);
+                return self.in_successor(|s| s.value_by(x, env, &next, d));
             }
             ExprKind::And(xs) => self.junction(true, xs, env, st)?,
             ExprKind::Or(xs) => self.junction(false, xs, env, st)?,
@@ -536,8 +536,31 @@ impl<'a> Spec<'a> {
         }
     }
 
+    fn in_successor<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let Some(w) = &mut self.witness else {
+            return f(self);
+        };
+        let previous = std::mem::replace(&mut w.primed, true);
+        let result = f(self);
+        if let Some(w) = &mut self.witness {
+            w.primed = previous;
+        }
+        result
+    }
+
+    /// A prior use may have built the union in place
+    pub(super) fn observe_witness(&mut self, v: VarId) {
+        if let Some(w) = &mut self.witness
+            && let Some(value) = w.slots.get_mut(&v)
+            && let Some(source) = &mut value.union
+        {
+            *source = super::WitnessUnion::Observed;
+        }
+    }
+
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
     fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
+        self.observe_witness(v);
         if let Some(reads) = self.primed_reads.last_mut() {
             reads.record_slot(v.index());
             if matches!(st.primed.get(v.index()), Some(None) | None) {
@@ -691,7 +714,7 @@ impl<'a> Spec<'a> {
         let mut parts = Vec::new();
         self.tuple_parts(x, env, &mut parts)?;
         let now = self.part_values(&parts, st)?;
-        let then = self.part_values(&parts, &next)?;
+        let then = self.in_successor(|s| s.part_values(&parts, &next))?;
         let mut same = self.bool(true);
         for ((now, then), (part, _)) in now.into_iter().zip(then).zip(&parts) {
             let id = Some(part.id());
@@ -1811,6 +1834,9 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let mut fv = self.value(f, env, st)?;
+        let lazy_interval = self.target == FunctionTarget::KeepLazy
+            && self.func_kind(f, env) == FuncKind::Interval
+            && self.constructor(f, env).is_some_and(|c| c.anew);
         for update in ExceptUpdate::walk(f, ups) {
             // TLC evaluates every key of the path before it selects along it
             let mut keys = Vec::with_capacity(update.path.len());
@@ -1819,6 +1845,15 @@ impl<'a> Spec<'a> {
                     PathEl::Field(n) => CoreVal::Static(self.string(*n)?),
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?,
                 });
+            }
+            // FcnLambdaValue.select asks the interval for membership before it evaluates
+            // the body. An untyped model value misses, even where a built function raises
+            if lazy_interval
+                && let Some(key) = keys.first()
+                && sorts::of(key) == Sort::Model
+                && model_member(key, self.types.typed()) == Some(false)
+            {
+                continue;
             }
             fv = self.except_at(fv, update, &keys, env, st, id)?;
         }
@@ -2712,17 +2747,20 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
-        let mut names = Vec::with_capacity(fs.len());
-        let mut keys = Vec::with_capacity(fs.len());
         let mut raw = Vec::with_capacity(fs.len());
         for (n, x) in fs {
+            let name = self.ranked_name(self.input.program.names.text(*n))?;
+            raw.push((name, (*n, self.value(x, env, st)?)));
+        }
+        // TLC evaluates the expressions as written, then checks the product in name order
+        let fields = ranked_fields(raw)?;
+        let mut names = Vec::with_capacity(fields.len());
+        let mut keys = Vec::with_capacity(fields.len());
+        let mut vals = Vec::with_capacity(fields.len());
+        for (_, (n, value)) in fields.iter() {
             names.push(*n);
             keys.push(self.string(*n)?);
-            raw.push(self.value(x, env, st)?);
-        }
-        let mut vals = Vec::with_capacity(raw.len());
-        for v in raw {
-            let v = self.enumerable(v, id)?;
+            let v = self.enumerable(value.clone(), id)?;
             // TLC's `SetOfRcdsValue` stops enumerating once a field set is empty
             if let CoreVal::Static(c) = &v
                 && matches!(c.node(), Node::Set(xs) if xs.is_empty())

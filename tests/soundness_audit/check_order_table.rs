@@ -9,13 +9,14 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::AUTO_COLD;
 use crate::support::{check, check_all_modes, stopped_counts, tlc, write_spec};
 
-/// The engines, in the order a case's [`Case::runs`] names them
+/// Every mode runs on both forced compilers, the interpreter and a cold automatic check
 const BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
 
-/// The modes a case is checked in, in the order its [`Case::tlc`] and [`Case::runs`] name
+/// The modes a case is checked in, in the order its [`Case::tlc`] and [`Case::declines`] name
 /// them, as `warpspec check` takes them; `-continue` goes through `warpspec tlc`, which
 /// exits as TLC's last raise does
 #[derive(Clone, Copy, Debug)]
@@ -94,12 +95,34 @@ struct Case {
     cfg: &'static str,
     /// TLC's answer in each of [`MODES`]
     tlc: [Tlc; 5],
-    /// TLC's generated and distinct counts in BFS, where it prints them
-    bfs_counts: Option<(u64, u64)>,
-    /// For each of [`MODES`], one letter per backend of [`BACKENDS`]: `T` gives TLC's
-    /// answer and `R` refuses the run
-    runs: [&'static str; 5],
+    /// Generated in BFS and DFID, then distinct and depth, where TLC prints totals
+    counts: Option<(u64, u64, u64, u64)>,
+    /// States through the first failing behavior, or all five on success
+    walked: u64,
+    /// Only a forced compiler may decline, except for the global -continue restriction
+    declines: [Option<Decline>; 5],
 }
+
+const FIRST_INIT: Option<Decline> = Some(Decline::Generation(
+    "ConstraintError(AssertFalse) at C-ERR) after 0 initial states",
+));
+const SECOND_INIT: Decline =
+    Decline::Generation("ConstraintError(AssertFalse) at C-ERR) after 1 initial states");
+const DFID: Option<Decline> = Some(Decline::Runner("incomplete depth-first action vector"));
+const GENERATE: Option<Decline> = Some(Decline::Runner(
+    "generation where a failed build leaves the choices incomplete",
+));
+const WALK: Option<Decline> = Some(Decline::Generation(
+    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
+));
+const NO_CONTINUE: &str = "--continue does not check PROPERTIES as TLC's -continue does";
+const PROPERTY: [Option<Decline>; 5] = [
+    None,
+    None,
+    WALK,
+    WALK,
+    Some(Decline::Generation(NO_CONTINUE)),
+];
 
 // initial states: the search stops at the first false invariant, -continue goes on to
 // the next state's CONSTRAINT error, whose raise sets its exit code
@@ -116,12 +139,13 @@ const INIT_SCAN: Case = Case {
         Tlc::Violated(12, "Inv", &[0]),
         Tlc::Exit(75),
     ],
-    bfs_counts: None,
-    runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
+    counts: None,
+    walked: 2,
+    declines: [Some(SECOND_INIT); 5],
 };
 
 crate::support::case_tests! {
-    /// The answers of TLC 2026.11.28 (`-workers 1`; `-simulate` and `-generate` with
+    /// The answers of TLC faafd17 (`-workers 1`; `-simulate` and `-generate` with
     /// `num=5 -depth 5 -seed 1`; `-dfid 5`) on each case
     every_engine_checks_in_tlcs_order_or_refuses, check_case;
     // initial state: CONSTRAINT before the invariants in the search, after them in simulation
@@ -132,14 +156,15 @@ crate::support::case_tests! {
         defs: "Inv == x # 0\nC == Assert(FALSE, \"C-ERR\")",
         cfg: "INVARIANT Inv\nCONSTRAINT C\n",
         tlc: [
-            Tlc::Error(75, "Assert", &[]),
-            Tlc::Error(75, "Assert", &[]),
+            Tlc::Error(75, "C-ERR", &[]),
+            Tlc::Error(75, "C-ERR", &[]),
             Tlc::Violated(12, "Inv", &[0]),
             Tlc::Violated(12, "Inv", &[0]),
             Tlc::Exit(75),
         ],
-        bfs_counts: None,
-        runs: ["TTTT", "TTTT", "TTRR", "TTRR", "TTTT"],
+        counts: Some((1, 1, 0, 1)),
+        walked: 1,
+        declines: [FIRST_INIT; 5],
     },
     init_scan => INIT_SCAN,
     // successor: CONSTRAINT before ACTION_CONSTRAINT in every mode
@@ -159,8 +184,9 @@ crate::support::case_tests! {
             Tlc::Error(255, "\"C-ERR\"", &[0]),
             Tlc::Exit(14),
         ],
-        bfs_counts: None,
-        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
+        counts: Some((2, 3, 1, 1)),
+        walked: 2,
+        declines: [None, DFID, None, GENERATE, None],
     },
     // successor: a pruned successor skips its ACTION_CONSTRAINT
     pruned_action => Case {
@@ -170,8 +196,9 @@ crate::support::case_tests! {
         defs: "C == x = 0\nA == IF x' = 1 THEN Assert(FALSE, \"A-ERR\") ELSE TRUE",
         cfg: "CONSTRAINT C\nACTION_CONSTRAINT A\n",
         tlc: [Tlc::Ok; 5],
-        bfs_counts: Some((2, 1)),
-        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
+        counts: Some((2, 2, 1, 1)),
+        walked: 6,
+        declines: [None; 5],
     },
     // successor: ACTION_CONSTRAINT before the seen test, so a seen successor raises it
     seen_action => Case {
@@ -187,8 +214,9 @@ crate::support::case_tests! {
             Tlc::Error(255, "\"A-ERR\"", &[0]),
             Tlc::Exit(14),
         ],
-        bfs_counts: None,
-        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
+        counts: Some((2, 3, 1, 1)),
+        walked: 2,
+        declines: [None, DFID, None, GENERATE, None],
     },
     // successor: a pruned successor's invariants are still checked
     pruned_inv => Case {
@@ -204,8 +232,9 @@ crate::support::case_tests! {
             Tlc::Violated(12, "Inv", &[0, 1]),
             Tlc::Ok,
         ],
-        bfs_counts: Some((2, 1)),
-        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "TTTT"],
+        counts: Some((2, 2, 1, 1)),
+        walked: 2,
+        declines: [None; 5],
     },
     // successor: a seen successor's step is still checked against the action property
     seen_prop => Case {
@@ -221,8 +250,9 @@ crate::support::case_tests! {
             Tlc::Violated(13, "Prop", &[0, 1, 0]),
             Tlc::Ok,
         ],
-        bfs_counts: Some((3, 2)),
-        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "RRRR"],
+        counts: Some((3, 4, 2, 2)),
+        walked: 3,
+        declines: PROPERTY,
     },
     // successor: invariants before action properties in every mode
     inv_prop => Case {
@@ -238,8 +268,9 @@ crate::support::case_tests! {
             Tlc::Violated(12, "Inv", &[0, 1]),
             Tlc::Ok,
         ],
-        bfs_counts: None,
-        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "RRRR"],
+        counts: Some((2, 2, 2, 2)),
+        walked: 2,
+        declines: PROPERTY,
     },
     // successor: CONSTRAINT before the invariants in the search, after them in simulation
     inv_constraint => Case {
@@ -258,8 +289,9 @@ crate::support::case_tests! {
             Tlc::Violated(12, "Inv", &[0, 1]),
             Tlc::Exit(14),
         ],
-        bfs_counts: None,
-        runs: ["TTTT", "TTTT", "TTTT", "TTRR", "TTTT"],
+        counts: Some((2, 3, 1, 1)),
+        walked: 2,
+        declines: [None, DFID, None, GENERATE, None],
     },
     // successor: CONSTRAINT before the action properties in the search, after them in
     // simulation
@@ -279,8 +311,9 @@ crate::support::case_tests! {
             Tlc::Violated(13, "Prop", &[0, 1]),
             Tlc::Exit(14),
         ],
-        bfs_counts: None,
-        runs: ["TTTT", "TTRR", "TTRR", "TTRR", "RRRR"],
+        counts: Some((2, 3, 1, 1)),
+        walked: 2,
+        declines: [None, DFID, WALK, WALK, PROPERTY[4]],
     },
     // successor: an action property's error is the property's failure in simulation (exit
     // 13), traced through the step
@@ -297,8 +330,9 @@ crate::support::case_tests! {
             Tlc::Error(13, "\"P-ERR\"", &[0, 1]),
             Tlc::Exit(14),
         ],
-        bfs_counts: Some((2, 2)),
-        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "RRRR"],
+        counts: Some((2, 3, 2, 2)),
+        walked: 2,
+        declines: PROPERTY,
     },
     // successor: an action property's error before a CONSTRAINT's in simulation, after it in
     // the search
@@ -318,8 +352,9 @@ crate::support::case_tests! {
             Tlc::Error(13, "\"P-ERR\"", &[0, 1]),
             Tlc::Exit(14),
         ],
-        bfs_counts: None,
-        runs: ["TTTT", "TTRR", "TTRR", "TTRR", "RRRR"],
+        counts: Some((2, 3, 1, 1)),
+        walked: 2,
+        declines: [None, DFID, WALK, WALK, PROPERTY[4]],
     },
     // initial state: TLC's -continue reports the false invariant and then the false initial
     // PROPERTY predicate on one state (exit 13), which every engine refuses rather than
@@ -337,8 +372,9 @@ crate::support::case_tests! {
             Tlc::Violated(12, "Inv", &[0]),
             Tlc::Exit(13),
         ],
-        bfs_counts: None,
-        runs: ["TTTT", "TTTT", "TTTT", "TTTT", "RRRR"],
+        counts: None,
+        walked: 2,
+        declines: PROPERTY,
     },
 }
 
@@ -502,40 +538,58 @@ fn pruned_action_property_preserves_the_first_assert() {
 }
 
 /// Asserts `warpspec check`'s report `v`, exiting `code`, is TLC's answer `want`
-fn assert_tlc(
-    at: &str,
-    mode: Mode,
-    want: Tlc,
-    counts: Option<(u64, u64)>,
-    code: Option<i32>,
-    v: &Value,
-) {
+fn assert_tlc(at: &str, mode: Mode, want: Tlc, case: &Case, code: Option<i32>, v: &Value) {
     assert_eq!(code, Some(want.code()), "{at}: {v}");
     match want {
-        Tlc::Ok => assert!(
-            v["error"].is_null() && v["violation"].is_null(),
-            "{at}: {v}"
-        ),
+        Tlc::Ok => {
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert!(
+                v["error"].is_null() && v["violation"].is_null() && v["trace"].is_null(),
+                "{at}: {v}"
+            );
+        }
         Tlc::Violated(_, property, xs) => {
             assert_eq!(v["violation"]["property"], property, "{at}: {v}");
             assert_trace(at, v, xs);
         }
         Tlc::Error(_, needle, xs) => {
+            let kind = match needle {
+                "\"P-ERR\"" => {
+                    assert_eq!(v["error"]["property"], "Prop", "{at}: {v}");
+                    "action_property_assert"
+                }
+                _ if xs.is_empty() => "init_evaluation",
+                _ => "assert",
+            };
+            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
             let message = v["error"]["message"].as_str().unwrap_or("");
             assert!(message.contains(needle), "{at}: {v}");
+            if xs.is_empty() {
+                assert!(message.contains("Assert"), "{at}: {v}");
+            }
             assert_trace(at, v, xs);
         }
         Tlc::Exit(_) => unreachable!("{at}: `warpspec check` gives a report to read"),
     }
-    if let (Mode::Bfs, Some((generated, distinct))) = (mode, counts) {
-        // a search that stopped at a violation counts what it met before the stop
-        let stats = ["stats", "stopped_bfs", "compiled_bfs"]
-            .into_iter()
-            .map(|k| &v[k])
-            .find(|s| !s.is_null())
-            .unwrap_or_else(|| panic!("{at}: no counts: {v}"));
-        assert_eq!(stats["generated"], generated, "{at}: {v}");
-        assert_eq!(stats["distinct"], distinct, "{at}: {v}");
+    match mode {
+        Mode::Bfs | Mode::Dfid => {
+            let totals = crate::support::stop_totals(v);
+            if let Some((bfs, dfid, distinct, depth)) = case.counts {
+                let generated = if matches!(mode, Mode::Bfs) { bfs } else { dfid };
+                assert_eq!(totals["generated"], generated, "{at}: {v}");
+                assert_eq!(totals["distinct"], distinct, "{at}: {v}");
+                assert_eq!(totals["depth"], depth, "{at}: {v}");
+            } else {
+                assert!(totals.is_null(), "{at}: {v}");
+            }
+        }
+        Mode::Simulate | Mode::Generate => {
+            assert_eq!(
+                v["simulation"]["states_generated"], case.walked,
+                "{at}: {v}"
+            );
+        }
+        Mode::Continue => unreachable!(),
     }
 }
 
@@ -545,26 +599,34 @@ fn check_case(case: Case) {
     let (tla, cfg) = spec(&case);
     let (p, c) = write_spec(d, case.name, &tla, &cfg);
     for (m, mode) in MODES.into_iter().enumerate() {
-        for (b, backend) in BACKENDS.into_iter().enumerate() {
+        for backend in BACKENDS {
             let at = format!("{} {mode:?} on {backend}", case.name);
-            let run = case.runs[m].as_bytes()[b];
+            let decline = case.declines[m];
             if let Mode::Continue = mode {
                 let (code, text) = tlc(d, backend, &["-continue", case.name]);
-                match run {
-                    b'T' => assert_eq!(code, Some(case.tlc[m].code()), "{at}: {text}"),
-                    _ => assert_eq!(code, Some(1), "{at}: {text}"),
+                let refusal = match decline {
+                    Some(Decline::Generation(NO_CONTINUE)) => Some(NO_CONTINUE),
+                    Some(Decline::Generation(reason)) if forces_compiled(backend) => Some(reason),
+                    _ => None,
+                };
+                if let Some(reason) = refusal {
+                    assert_eq!(code, Some(1), "{at}: {text}");
+                    assert!(text.contains(reason), "{at}: {text}");
+                    let (code, v) = check(&p, &c, backend, &["--continue".into()]);
+                    assert_declined(&at, code, &v, Decline::Generation(reason));
+                } else {
+                    assert_eq!(code, Some(case.tlc[m].code()), "{at}: {text}");
                 }
                 continue;
             }
             let extra: Vec<String> = mode.check_args().iter().map(|a| a.to_string()).collect();
             let (code, v) = check(&p, &c, backend, &extra);
-            match run {
-                b'T' => assert_tlc(&at, mode, case.tlc[m], case.bfs_counts, code, &v),
-                _ => {
-                    assert_eq!(code, Some(1), "{at}: {v}");
-                    assert!(v["error"]["message"].is_string(), "{at}: {v}");
-                    assert_ne!(v["error"]["kind"], "usage", "{at}: {v}");
-                }
+            if forces_compiled(backend)
+                && let Some(why) = decline
+            {
+                assert_declined(&at, code, &v, why);
+            } else {
+                assert_tlc(&at, mode, case.tlc[m], &case, code, &v);
             }
         }
     }
@@ -582,7 +644,15 @@ fn check_continue_ranks_where_tlc_continue_takes_the_last_raise() {
     let (p, c) = write_spec(dir.path(), case.name, &tla, &cfg);
     for backend in BACKENDS {
         let (code, v) = check(&p, &c, backend, &["--continue".to_string()]);
+        if forces_compiled(backend) {
+            assert_declined(backend, code, &v, SECOND_INIT);
+            continue;
+        }
         assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(stopped_counts(&v), (1, 2, 1));
+        assert_eq!(crate::support::stop_totals(&v)["queue"], 1);
+        assert!(v["trace"].is_null());
+        assert_trace(backend, &v["violations"][0], &[0]);
         assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
         assert_eq!(v["violations"][0]["kind"], "invariant", "{backend}: {v}");
         assert_eq!(v["violations"][0]["name"], "Inv", "{backend}: {v}");

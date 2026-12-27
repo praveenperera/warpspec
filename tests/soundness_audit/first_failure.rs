@@ -9,7 +9,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::harness::{json, repo, run};
+use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
+use crate::harness::{AUTO_COLD, closing, json, repo, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`, with
@@ -110,9 +111,21 @@ fn a_failed_step_stops_the_search_before_a_later_error() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill);
-    for b in BACKENDS {
-        for (module, property) in [("LivePureOrder", "Prop"), ("LivePureOrderCdot", "CdotProp")] {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (module, property, decline) in [
+            ("LivePureOrder", "Prop", None),
+            (
+                "LivePureOrderCdot",
+                "CdotProp",
+                Some(Decline::Generation(
+                    "an action-level or temporal form as a value",
+                )),
+            ),
+        ] {
             for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                if !extra.is_empty() && (b == "interp" || (b == AUTO_COLD && decline.is_some())) {
+                    continue;
+                }
                 let spec = regress.join(format!("{module}.tla"));
                 let cfg = regress.join(format!("{module}.cfg"));
                 let mut args = vec![
@@ -128,6 +141,10 @@ fn a_failed_step_stops_the_search_before_a_later_error() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{module} {b} {extra:?}: {v}");
+                if let Some(why) = decline.filter(|_| forces_compiled(b)) {
+                    assert_declined(&at, out.status.code(), &v, why);
+                    continue;
+                }
                 assert_eq!(out.status.code(), Some(13), "{at}");
                 assert_eq!(v["violation"]["property"], property, "{at}");
                 assert_eq!(trace(&v), [json!({"x": 0}), json!({"x": 1})], "{at}");
@@ -367,6 +384,7 @@ fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
             (1u64, 2u64),
             [json!({"x": 0}), json!({"x": 1})],
             true,
+            None,
         ),
         (
             "CdotEarlyStop",
@@ -375,13 +393,21 @@ fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
             (2u64, 3u64),
             [json!({"x": 0}), json!({"x": 2})],
             false,
+            Some(Decline::Generation("an unsupported action entry")),
         ),
     ];
-    for b in BACKENDS {
-        for (name, tla, cfg, want_totals, want_trace, pruned_last) in &cases {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (name, tla, cfg, want_totals, want_trace, pruned_last, decline) in &cases {
             for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                if !extra.is_empty() && (b == "interp" || (b == AUTO_COLD && decline.is_some())) {
+                    continue;
+                }
                 let (code, v) = check(dir.path(), name, tla, cfg, b, extra);
                 let at = format!("{name} {b} {extra:?}: {v}");
+                if let Some(why) = decline.filter(|_| forces_compiled(b)) {
+                    assert_declined(&at, code, &v, why);
+                    continue;
+                }
                 assert_eq!(code, Some(13), "{at}");
                 assert_eq!(v["violation"]["property"], "P", "{at}");
                 assert_eq!(totals(&v), *want_totals, "{at}");
@@ -438,16 +464,11 @@ fn an_earlier_source_states_atom_error_stops_before_a_later_invariant_in_the_sam
             assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
             assert!(v["violation"].is_null(), "{at}");
             assert_eq!(trace(&v), [json!({"x": 0}), json!({"x": 1})], "{at}");
-            assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("P: ") && !m.contains("Inv")),
-                "{at}"
-            );
-            assert_eq!(crate::support::stop_totals(&v)["generated"], 4, "{at}");
-            assert_eq!(crate::support::stop_totals(&v)["distinct"], 4, "{at}");
-            assert_eq!(crate::support::stop_totals(&v)["queue"], 2, "{at}");
-            assert_eq!(crate::support::stop_totals(&v)["depth"], 3, "{at}");
+            assert_eq!(v["error"]["atom"], "P: state predicate 0", "{at}");
+            assert_eq!(closing(&v)["generated"], 4, "{at}");
+            assert_eq!(closing(&v)["distinct"], 4, "{at}");
+            assert_eq!(closing(&v)["queue"], 2, "{at}");
+            assert_eq!(closing(&v)["depth"], 3, "{at}");
         }
     }
 }
@@ -514,12 +535,7 @@ fn an_initial_tableau_atom_error_comes_before_the_initial_invariant() {
             assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
             assert_eq!(v["violation"]["property"], "Inv", "{at}");
             assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
-            assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("P: ") && m.contains("invariant Inv")),
-                "{at}"
-            );
+            assert_eq!(v["error"]["invariant"], "P: state predicate 0", "{at}");
         }
     }
 }
@@ -624,12 +640,7 @@ fn a_kept_initial_states_tableau_error_comes_before_a_later_pruned_failure() {
                 assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}");
                 assert_eq!(trace(&v), [json!({"x": 1})], "{at}");
-                assert!(
-                    v["error"]["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("P: ") && m.contains("invariant Inv")),
-                    "{at}"
-                );
+                assert_eq!(v["error"]["invariant"], "P: state predicate 0", "{at}");
             }
         }
     }
@@ -704,12 +715,8 @@ fn a_skipped_tableau_predicate_does_not_mask_an_invariant_or_pass() {
             );
             let at = format!("Short2 {b} {extra:?}: {v}");
             assert_eq!(code, Some(255), "{at}");
-            assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("Short2: state predicate 0")),
-                "{at}"
-            );
+            assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+            assert_eq!(v["error"]["invariant"], "Short2: state predicate 0", "{at}");
             // Short3: R is skipped on x = 0, reached on x = 1 (2 generated, 2 distinct, 1 queued)
             let (code, v) = check(
                 dir.path(),
@@ -723,15 +730,10 @@ fn a_skipped_tableau_predicate_does_not_mask_an_invariant_or_pass() {
             assert_eq!(code, Some(14), "{at}");
             assert_eq!(v["error"]["kind"], "liveness_assert", "{at}");
             assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
-            assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("Short3: state predicate 1")),
-                "{at}"
-            );
-            assert_eq!(crate::support::stop_totals(&v)["generated"], 2, "{at}");
-            assert_eq!(crate::support::stop_totals(&v)["distinct"], 2, "{at}");
-            assert_eq!(crate::support::stop_totals(&v)["queue"], 1, "{at}");
+            assert_eq!(v["error"]["atom"], "Short3: state predicate 1", "{at}");
+            assert_eq!(closing(&v)["generated"], 2, "{at}");
+            assert_eq!(closing(&v)["distinct"], 2, "{at}");
+            assert_eq!(closing(&v)["queue"], 1, "{at}");
             // Short4: violated (exit 13, 3 generated, 2 distinct)
             let (code, v) = check(
                 dir.path(),
@@ -777,19 +779,54 @@ TargetGoal == <>TargetAtom
 /// `x = 0`
 #[test]
 fn liveness_atom_errors_keep_each_solutions_checks_together() {
+    check_atom_order(&[
+        (
+            "Next",
+            "StateGoal StepGoal",
+            "StateGoal: state predicate 0",
+            2,
+            2,
+            1,
+        ),
+        ("Next", "StepGoal StateGoal", "StepGoal: <<A>>_v", 2, 2, 1),
+        (
+            "StepTwo",
+            "TargetGoal StepGoal",
+            "TargetGoal: state predicate 0",
+            3,
+            3,
+            2,
+        ),
+        (
+            "StepTwo",
+            "StepGoal TargetGoal",
+            "StepGoal: <<A>>_v",
+            3,
+            3,
+            2,
+        ),
+    ]);
+}
+
+#[test]
+fn reading_the_level_keeps_the_first_failing_liveness_atom() {
+    check_atom_order(&[(
+        "NextLevel",
+        "StateGoal StepGoal",
+        "StateGoal: state predicate 0",
+        2,
+        2,
+        1,
+    )]);
+}
+
+fn check_atom_order(cases: &[(&str, &str, &str, u64, u64, u64)]) {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill);
-    let cases = [
-        ("Next", "StateGoal StepGoal", "StateGoal: ", 2, 2, 1),
-        ("NextLevel", "StateGoal StepGoal", "StateGoal: ", 2, 2, 1),
-        ("Next", "StepGoal StateGoal", "StepGoal: ", 2, 2, 1),
-        ("StepTwo", "TargetGoal StepGoal", "TargetGoal: ", 3, 3, 2),
-        ("StepTwo", "StepGoal TargetGoal", "StepGoal: ", 3, 3, 2),
-    ];
     for b in BACKENDS {
         for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
-            for (next, props, want, generated, dist, queue) in cases {
+            for &(next, props, want, generated, dist, queue) in cases {
                 let cfg = format!("INIT Init\nNEXT {next}\nPROPERTIES {props}\n");
                 let (code, v) = check(dir.path(), "AtomOrder", ATOM_ORDER, &cfg, b, extra);
                 let at = format!("{next} [{props}] {b} {extra:?}: {v}");
@@ -798,21 +835,12 @@ fn liveness_atom_errors_keep_each_solutions_checks_together() {
                 assert_eq!(v["error"]["kind"], "liveness_assert", "{at}");
                 assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
                 assert!(v["violation"].is_null(), "{at}");
-                assert!(
-                    v["error"]["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains(want)),
-                    "expected {want:?} in error message: {at}"
-                );
+                assert_eq!(v["error"]["atom"], want, "{at}");
                 // unordered runs record exact stopped_bfs counts from replay_level
                 if next != "NextLevel" {
-                    assert_eq!(
-                        crate::support::stop_totals(&v)["generated"],
-                        generated,
-                        "{at}"
-                    );
-                    assert_eq!(crate::support::stop_totals(&v)["distinct"], dist, "{at}");
-                    assert_eq!(crate::support::stop_totals(&v)["queue"], queue, "{at}");
+                    assert_eq!(closing(&v)["generated"], generated, "{at}");
+                    assert_eq!(closing(&v)["distinct"], dist, "{at}");
+                    assert_eq!(closing(&v)["queue"], queue, "{at}");
                 }
             }
         }
@@ -830,6 +858,7 @@ fn trace_selection_respects_pruned_and_kept_emission_order() {
         name: &'static str,
         tla: &'static str,
         cfg: &'static str,
+        decline: Option<Decline>,
         totals: (u64, u64, u64, u64),
         trace: Vec<Value>,
     }
@@ -849,6 +878,7 @@ Bound == x # 3
 ====
 "#,
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
+            decline: Some(Decline::Generation("an unsupported action entry")),
             totals: (6, 1, 0, 1),
             trace: vec![json!({"x": 0, "y": 0}), json!({"x": 3, "y": 1})],
         },
@@ -864,6 +894,7 @@ Bound == x # 3
 ====
 "#,
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
+            decline: None,
             totals: (2, 2, 0, 2),
             trace: vec![json!({"x": 0, "y": 0}), json!({"x": 4, "y": 0})],
         },
@@ -883,6 +914,7 @@ Bound == x # 3
 ====
 "#,
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
+            decline: None,
             totals: (4, 3, 1, 2),
             trace: vec![
                 json!({"x": 0, "y": 0}),
@@ -911,15 +943,24 @@ Bound == x # 3
             "0",
         ],
     ];
-    for b in BACKENDS {
+    for b in BACKENDS.into_iter().chain(["interp"]) {
         for c in &cases {
             for extra in modes {
+                if extra.contains(&"--compact")
+                    && (b == "interp" || (b == AUTO_COLD && c.decline.is_some()))
+                {
+                    continue;
+                }
                 let _ = std::fs::remove_dir_all(spill);
                 let (code, v) = check(dir.path(), c.name, c.tla, c.cfg, b, extra);
                 let at = format!("{} {b} {extra:?}: {v}", c.name);
+                if let Some(why) = c.decline.filter(|_| forces_compiled(b)) {
+                    assert_declined(&at, code, &v, why);
+                    continue;
+                }
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}");
-                let s = crate::support::stop_totals(&v);
+                let s = closing(&v);
                 let got_totals = (
                     s["generated"].as_u64().expect("generated"),
                     s["distinct"].as_u64().expect("distinct"),
@@ -927,7 +968,9 @@ Bound == x # 3
                     s["depth"].as_u64().expect("depth"),
                 );
                 assert_eq!(got_totals, c.totals, "{at}");
-                if !extra.contains(&"--no-trace") {
+                if extra.contains(&"--no-trace") {
+                    assert!(v["trace"].is_null(), "{at}");
+                } else {
                     assert_eq!(trace(&v), c.trace, "{at}");
                 }
             }

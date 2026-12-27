@@ -544,6 +544,30 @@ impl St {
     }
 }
 
+/// The assignments on one ENABLED path. No slot inherits the real action's assignments
+#[derive(Default)]
+struct Witness<'a> {
+    slots: HashMap<VarId, WitnessValue<'a>>,
+    primed: bool,
+}
+
+struct WitnessValue<'a> {
+    form: analysis::ValueForm,
+    union: Option<WitnessUnion<'a>>,
+}
+
+impl analysis::WitnessForms for Witness<'_> {
+    fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
+        self.slots.get(&v).map(|value| value.form)
+    }
+}
+
+/// Whether a witness variable still has a provable enumeration order
+enum WitnessUnion<'a> {
+    Fresh(env::Scoped<'a>, St),
+    Observed,
+}
+
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
 pub(crate) struct Spec<'a> {
@@ -595,7 +619,7 @@ pub(crate) struct Spec<'a> {
     /// How the walk of an action takes the conjuncts after the last assignment
     after_assigned: AfterAssigned,
     /// Whether the walk searches for a witness of an ENABLED
-    searching: bool,
+    witness: Option<Witness<'a>>,
     /// The guards whose branches the walk has to go on from one by one
     branching: HashSet<ExprId>,
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
@@ -689,7 +713,7 @@ impl<'a> Spec<'a> {
             raising: Raising::Own,
             phase: EffectPhase::Init,
             after_assigned: input.config.after_assigned,
-            searching: false,
+            witness: None,
             branching: HashSet::new(),
             changing: false,
             in_method: false,
@@ -718,6 +742,16 @@ impl<'a> Spec<'a> {
         self.budget
             .charge(cost)
             .map_err(|e| DeclineReason::from(e).into())
+    }
+
+    /// All form queries read the same witness bindings, including queries in membership
+    fn form_scope(&self) -> analysis::FormScope<'_> {
+        let stored = &self.facts.forms;
+        match &self.witness {
+            None => analysis::FormScope::Stored(stored),
+            Some(w) if w.primed => analysis::FormScope::Primed(stored, w),
+            Some(w) => analysis::FormScope::Witness(stored, w),
+        }
     }
 
     /// The frozen variables' Init expressions once `Init` has agreed on them, except inside a

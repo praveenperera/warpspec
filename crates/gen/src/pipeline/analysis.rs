@@ -34,12 +34,14 @@ use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
 use warpspec_value::canon::CanonValue;
 
+pub(super) use self::callgraph::private_union;
 use self::callgraph::{CallGraph, kept};
 pub(crate) use self::effects::EffectFacts;
 pub(crate) use self::forms::{
-    ExceptUpdate, FrozenVars, FuncKind, LazyForm, Origin, SetClass, SetForm, ShapeFrames,
-    UnionOrder, VarForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
-    lists_tuples, member_func_kind, over_interval, set_form, unwrap_set,
+    ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, LazyForm, Origin, SetClass, SetForm,
+    ShapeFrames, UnionOrder, ValueForm, VarForms, WitnessForms, computed, enumerates_distinct,
+    func_kind, func_kind_at, inspect_set, lists_tuples, member_func_kind, over_interval, set_form,
+    unwrap_set,
 };
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
@@ -284,6 +286,11 @@ pub(crate) fn application<'p>(
                     Some(Some(Ok(v))) => return Ok(Application::Kept(v)),
                     Some(Some(Err(_))) => return gap("a definition startup did not admit"),
                     Some(None) | None => {}
+                }
+                // startup can leave a constant definition for its first use. TLC tests its
+                // value once, even when the body would fork the current action walk
+                if !entry.evaluates_value() && op.startup.keeps_value() && !op.startup_reads_state {
+                    return Ok(Application::Predicate);
                 }
             }
             if let Some(owner) = ops.saved_domain_owner(*id) {

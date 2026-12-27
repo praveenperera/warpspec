@@ -43,7 +43,7 @@ use super::{
 use crate::pipeline::analysis::{
     Application, ExceptUpdate, FuncKind, LazyForm, OperatorCall, Origin, SetClass, SetForm, Shape,
     ShapeFrames, ShapeId, UnionOrder, application, computed, enumerates_distinct, func_kind,
-    func_kind_at, inspect_set, lists_tuples, member_func_kind, set_form, unwrap_set,
+    func_kind_at, inspect_set, lists_tuples, member_func_kind, private_union, set_form, unwrap_set,
 };
 use crate::pipeline::core_ir::{
     ArenaOp, Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
@@ -255,7 +255,7 @@ impl<'a> Spec<'a> {
     /// which it refuses to take apart. Only CHOOSE and a function's application convert it
     fn binds_tuples(&self, binds: &'a [Bind], env: &Env<'a>) -> R<()> {
         let mut bounds = binds.iter().filter(|b| b.tuple);
-        let refused = bounds.find(|b| !lists_tuples(self.input, &self.facts.forms, &b.set, env));
+        let refused = bounds.find(|b| !lists_tuples(self.input, self.form_scope(), &b.set, env));
         match refused {
             Some(b) => Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: None,
@@ -452,17 +452,17 @@ impl<'a> Spec<'a> {
 
     /// How TLC holds the set `e` evaluates to
     pub(super) fn form(&self, e: &'a Expr, env: &Env<'a>) -> SetClass {
-        set_form(self.input, &self.facts.forms, self.active_frozen(), e, env)
+        set_form(self.input, self.form_scope(), self.active_frozen(), e, env)
     }
 
     /// Whether TLC lists the set `e` evaluates to, and every set inside it, canonically
     pub(super) fn computed(&self, e: &'a Expr, env: &Env<'a>) -> bool {
-        computed(self.input, &self.facts.forms, self.active_frozen(), e, env)
+        computed(self.input, self.form_scope(), self.active_frozen(), e, env)
     }
 
     /// How TLC represents the function `e` evaluates to
     pub(super) fn func_kind(&self, e: &'a Expr, env: &Env<'a>) -> FuncKind {
-        func_kind(self.input, &self.facts.forms, self.active_frozen(), e, env)
+        func_kind(self.input, self.form_scope(), self.active_frozen(), e, env)
     }
 
     /// How TLC represents the function reached at `depth` before this update
@@ -474,7 +474,7 @@ impl<'a> Spec<'a> {
     ) -> FuncKind {
         func_kind_at(
             self.input,
-            &self.facts.forms,
+            self.form_scope(),
             self.active_frozen(),
             update,
             env,
@@ -484,14 +484,14 @@ impl<'a> Spec<'a> {
 
     /// How TLC represents every function member of the set `e`
     pub(super) fn member_func_kind(&self, e: &'a Expr, env: &Env<'a>) -> FuncKind {
-        member_func_kind(self.input, &self.facts.forms, self.active_frozen(), e, env)
+        member_func_kind(self.input, self.form_scope(), self.active_frozen(), e, env)
     }
 
     /// Whether enumerating `e` yields each member once without repeats
     pub(super) fn enumerates_distinct(&self, e: &'a Expr, env: &Env<'a>) -> bool {
         enumerates_distinct(
             self.input,
-            &self.facts.forms,
+            self.form_scope(),
             &self.facts.effects,
             self.active_frozen(),
             e,
@@ -506,7 +506,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         env: &Env<'a>,
     ) -> Option<(&'a Expr, Env<'a>)> {
-        let (expr, env) = unwrap_set(self.input, &self.facts.effects, e, env)?;
+        let (expr, env) = unwrap_set(self.input, self.form_scope(), &self.facts.effects, e, env)?;
         track_env(&mut self.frames, &env);
         Some((expr, env))
     }
@@ -573,6 +573,31 @@ impl<'a> Spec<'a> {
     /// The members `x' \in e` assigns, in TLC's order
     pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
         self.charge(1)?;
+        if self.witness.is_some()
+            && let Some(v) = self.target(e, env, st)?
+            && st.primed[v.index()].is_some()
+            && let Some(origin) = self
+                .witness
+                .as_mut()
+                .and_then(|w| w.slots.get_mut(&v))
+                .and_then(|value| value.union.as_mut())
+        {
+            let super::WitnessUnion::Fresh(source, before) =
+                std::mem::replace(origin, super::WitnessUnion::Observed)
+            else {
+                return unsupported("enumerating a lazy union after another use of the witness");
+            };
+            // only reuse a pure source. Replaying an effect would run it twice
+            if self.facts.effects.at(source.expr.id()).any() {
+                return unsupported("enumerating a previously assigned union with effects");
+            }
+            if let Some(body) = private_union(self.input, source.expr)
+                && !self.facts.effects.at(body.id()).any()
+            {
+                return self.stream(body, &None, &before);
+            }
+            return self.stream(source.expr, &source.env, &before);
+        }
         if let Some(op) = self.shared_repeats(e, env, 32)? {
             return Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: Some(op),
@@ -1560,7 +1585,7 @@ impl<'a> Spec<'a> {
         let id = Some(s.id());
         let form = inspect_set(
             self.input,
-            &self.facts.forms,
+            self.form_scope(),
             &self.facts.effects,
             self.active_frozen(),
             s,
@@ -1612,7 +1637,7 @@ impl<'a> Spec<'a> {
     pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
         let form = inspect_set(
             self.input,
-            &self.facts.forms,
+            self.form_scope(),
             &self.facts.effects,
             self.active_frozen(),
             e,
@@ -1689,7 +1714,7 @@ impl<'a> Spec<'a> {
                     let name = self.ranked_name(self.input.program.names.text(n))?;
                     out.push((name, self.form_val(s, st)?));
                 }
-                ranked_set(out)
+                ranked_fields(out).map(SetVal::RecordSet)
             }
             SetForm::Product(parts) => {
                 let mut out = Vec::with_capacity(parts.len());
@@ -2754,9 +2779,11 @@ fn union<'a>(order: Option<UnionOrder>, parts: Vec<SetVal<'a>>) -> SetVal<'a> {
 }
 
 /// Field sets ranked as TLC's record product ranks them
-fn ranked_set<'a>(fields: Vec<(warpspec_value::canon::Name, SetVal<'a>)>) -> R<SetVal<'a>> {
+pub(super) fn ranked_fields<T>(
+    fields: Vec<(warpspec_value::canon::Name, T)>,
+) -> R<RankedFields<T>> {
     match RankedFields::new(fields) {
-        Ok(fields) => Ok(SetVal::RecordSet(fields)),
+        Ok(fields) => Ok(fields),
         Err(e) => unsupported(format!(
             "a record product whose fields TLC cannot rank: {e:?}"
         )),

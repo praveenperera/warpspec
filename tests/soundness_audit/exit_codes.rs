@@ -9,7 +9,8 @@
 
 use tempfile::tempdir;
 
-use crate::harness::{AUTO_COLD, SelectCpu, json, run, stdout, tier0};
+use crate::evaluation_order::{Answer, assert_answer};
+use crate::harness::{AUTO_COLD, SelectCpu, closing, json, run, stdout, tier0};
 use crate::support::{BACKENDS, arg, left_to_interpreter, write_spec};
 
 /// A finite function forced while replaying Next catches the body's error with its source
@@ -307,6 +308,24 @@ fn check(case: &Case, backend: &str, mode: Mode) {
         Mode::Simulate => case.tlc[1],
         Mode::Dfid => case.tlc[2],
     };
+    if matches!(case.site, Site::ActionProperty)
+        && matches!(mode, Mode::Bfs | Mode::Compact | Mode::Spill)
+    {
+        let kind = match case.raise {
+            Raise::Module | Raise::Core => "action_property_evaluation",
+            Raise::Assert => "action_property_assert",
+        };
+        let trace = ["0", "1", "2"].map(|x| serde_json::json!({"x": x}));
+        assert_answer(
+            &what,
+            out.status.code(),
+            &v,
+            &Answer::error(want, kind, (3, 3, 3), &trace),
+        );
+        assert_eq!(v["error"]["property"], "P", "{what}: {v}");
+        assert_eq!(closing(&v)["queue"], 0, "{what}: {v}");
+        return;
+    }
     assert_eq!(out.status.code(), Some(want), "{what}: {v}");
     // every case stops on its error, never on a violation or a stop of warpspec's own
     assert_eq!(v["result"], "error", "{what}: {v}");

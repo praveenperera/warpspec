@@ -12,10 +12,11 @@
 //! record TLC had since normalized. Each spec interns `a` before `b` (and `c` before `d`, `p`
 //! before `q`), so a record written `[b |-> .., a |-> ..]` is out of TLC's order
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use serde_json::json;
 
+use crate::evaluation_order::{self as audit, Decline as Stop};
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::AUTO_COLD;
 use crate::support::{
@@ -52,14 +53,7 @@ fn a_record_subset_tests_fields_in_tlcs_field_order() {
         json!({"x": [{"a": 2, "b": 1}]}),
     ];
     let want = Tlc::InvEvaluation(&trace);
-    // the compiled tiers decline the comparison as unsupported rather than answer in written
-    // order, and the default backend answers through tier 0
-    let expect = Expect {
-        tier0: want,
-        compiled: Tlc::Unsupported,
-        compact: Tlc::Unsupported,
-    };
-    assert_every_run("RecSubsetOrderErr", &[], &expect);
+    assert_every_run("RecSubsetOrderErr", &[], &Expect::everywhere(want));
     assert_promoted("RecSubsetOrderErr", &want);
 }
 
@@ -294,7 +288,7 @@ fn records_crossing_the_parallel_wire_stay_normalized() {
         totals: Some("320 states generated, 256 distinct states found, 0 states left on queue."),
         trace: None,
     };
-    let why = Decline::JavaText;
+    let why = Decline::ToString;
     follows_tlc_or_declines(&case, Some((why, 4)));
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.tla);
@@ -325,7 +319,7 @@ fn an_alias_from_a_record_set_prints_normalized() {
         totals: Some("2 states generated, 2 distinct states found, 0 states left on queue."),
         trace: Some(
             "State 1: <Initial predicate>\n/\\ a = 2\n/\\ b = 0\n\n\
-             State 2: <Next>\n\
+             State 2: <Next line 5, col 9 to line 5, col 23 of module RecSetAliasOrd>\n\
              /\\ a = 2\n/\\ b = 1\n",
         ),
     });
@@ -341,7 +335,7 @@ fn an_alias_from_a_record_set_prints_normalized() {
         totals: Some("2 states generated, 2 distinct states found, 0 states left on queue."),
         trace: Some(
             "State 1: <Initial predicate>\n/\\ x = 0\n/\\ r = [a |-> 2, b |-> 0]\n\n\
-             State 2: <Next>\n\
+             State 2: <Next line 5, col 9 to line 5, col 23 of module RecSetAliasNestedOrd>\n\
              /\\ x = 1\n/\\ r = [a |-> 2, b |-> 1]\n",
         ),
     });
@@ -486,6 +480,23 @@ fn iterating_a_written_record_follows_the_names_order() {
     });
 }
 
+const PARTS: Stop =
+    Stop::Identity("a comparison with a set TLC may compare by parts of several kinds");
+const LAZY: Stop =
+    Stop::Identity("membership in a set whose lazy TLC form the syntax does not tell");
+
+fn check_product(name: &str, tla: &Path, cfg: &Path, decline: Option<Stop>, answer: audit::Answer) {
+    for backend in EVERY_BACKEND {
+        let (code, v) = check(tla, cfg, backend, &[]);
+        let at = format!("{name} on {backend}");
+        if let Some(why) = decline.filter(|_| forced(backend)) {
+            audit::assert_declined(&at, code, &v, why);
+        } else {
+            audit::assert_answer(&at, code, &v, &answer);
+        }
+    }
+}
+
 /// `SetOfRcdsValue` tests a record against a product by walking both name lists in TLC's
 /// intern order in lockstep: a different field count is false at once, a name mismatch is
 /// false only once every field before it passed, and a matching field is tested where the
@@ -506,14 +517,14 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[b |-> 1, c |-> 2]}",
             format!(r"s \subseteq {product}"),
             raised,
-            Ends::Stops,
+            None,
         ),
         (
             "RcdLockAlias",
             "{[b |-> 1, c |-> 2]}",
             r#"LET R == [a : {}, b : {"bad"}] IN s \subseteq R"#.to_string(),
             raised,
-            Ends::Stops,
+            None,
         ),
         // one field against two: false before any field is tested
         (
@@ -521,7 +532,7 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[b |-> 1]}",
             format!(r"s \subseteq {product}"),
             Ends::Violates,
-            Ends::Violates,
+            None,
         ),
         // c is interned first here, so the walk meets c against b and stops false
         (
@@ -529,21 +540,21 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[c |-> 2, b |-> 1]}",
             format!(r"s \subseteq {product}"),
             Ends::Violates,
-            Ends::Violates,
+            None,
         ),
         (
             "RcdLockUnionHolds",
             "{[b |-> 1, c |-> 2]}",
             format!(r"s \subseteq ([b : {{1}}, c : {{2}}] \cup {product})"),
             Ends::Passes(1, 2, 1),
-            Ends::Passes(1, 2, 1),
+            None,
         ),
         (
             "RcdLockUnionRaises",
             "{[b |-> 1, c |-> 2]}",
             format!(r"s \subseteq ({product} \cup [b : {{1}}, c : {{2}}])"),
             raised,
-            Ends::Stops,
+            None,
         ),
         // TLC keeps a lazy union with its enumerated operand first, so the literal holds the
         // candidate before the product compares 2 with "bad", whichever side it is written on
@@ -552,35 +563,35 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[a |-> 1, b |-> 2]}",
             format!(r"s \subseteq ({product} \cup {{[a |-> 1, b |-> 2]}})"),
             Ends::Passes(1, 2, 1),
-            Ends::Passes(1, 2, 1),
+            None,
         ),
         (
             "RcdLockUnionWritten",
             "{[a |-> 1, b |-> 2]}",
             format!(r"s \subseteq ({{[a |-> 1, b |-> 2]}} \cup {product})"),
             Ends::Passes(1, 2, 1),
-            Ends::Passes(1, 2, 1),
+            None,
         ),
         (
             "RcdLockIn",
             "{[b |-> 1, c |-> 2]}",
             format!(r"\A r \in s : r \in {product}"),
             raised,
-            Ends::Stops,
+            None,
         ),
         (
             "RcdLockNotIn",
             "{[b |-> 1, c |-> 2]}",
             format!(r"\A r \in s : r \notin {product}"),
             raised,
-            Ends::Stops,
+            None,
         ),
         (
             "RcdLockProducts",
             "{[b |-> 1, c |-> 2]}",
             format!(r"[b : {{1}}, c : {{2}}] = {product}"),
             raised,
-            Ends::Stops,
+            Some(PARTS),
         ),
         // a record compares its whole domain first
         (
@@ -588,10 +599,10 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             "{[b |-> 1, c |-> 2]}",
             r#"\A r \in s : r = [a |-> 1, b |-> "bad"]"#.to_string(),
             Ends::Violates,
-            Ends::Violates,
+            None,
         ),
     ];
-    for (name, init, inv, tlc, compiled) in cases {
+    for (name, init, inv, tlc, decline) in cases {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
@@ -601,10 +612,21 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
             ),
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         );
-        for backend in BACKENDS {
+        for backend in EVERY_BACKEND {
             let (code, v) = check(&tla, &cfg, backend, &[]);
-            let want = if backend == AUTO_COLD { tlc } else { compiled };
-            ends_as(&format!("{name} on {backend}"), code, &v, want);
+            let at = format!("{name} on {backend}");
+            if let Some(why) = decline.filter(|_| forced(backend)) {
+                audit::assert_declined(&at, code, &v, why);
+            } else if matches!(tlc, Ends::Raises(..)) {
+                audit::assert_answer(
+                    &at,
+                    code,
+                    &v,
+                    &audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"s":init})]),
+                );
+            } else {
+                ends_as(&at, code, &v, tlc);
+            }
         }
     }
 }
@@ -615,14 +637,13 @@ fn a_record_product_walks_its_fields_in_lockstep_with_the_candidate() {
 /// a product `Init` chose that a conjunct tests before the state is fingerprinted, and a lazy
 /// union a successor holds that the invariant walks once fingerprinting normalized it. Each
 /// spec interns `b` before `a` or `a` before `b` as written. The default check gives TLC
-/// 2026.11.28's answer; the compiled backends refuse before searching
+/// 2026.11.28's answer, including the value it shows for each held product
 #[test]
 fn a_held_record_product_walks_its_fields_in_tlcs_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     let inv = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    let raised = Ends::Raises(1, 1, 1);
     let lazy = "A == {[a |-> 2, b |-> 0]}\nB == [a : {1}, b : {0}]\n";
-    let cases = [
+    for (name, vars, defs, cfg, tlc, decline) in [
         (
             "HeldRcdVar",
             "s",
@@ -630,7 +651,13 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
              Inv == [b |-> 0, c |-> 2] \\notin s"
                 .to_string(),
             inv,
-            raised,
+            audit::Answer::invariant_error(
+                75,
+                "Inv",
+                (1, 1, 1),
+                &[json!({"s":"{[b |-> \"bad\", a |-> 1]}"})],
+            ),
+            None,
         ),
         // an empty field set still compares the candidate's first field
         (
@@ -640,7 +667,8 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
              Inv == [b |-> 0, c |-> 2] \\notin s"
                 .to_string(),
             inv,
-            raised,
+            audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"s":"{}"})]),
+            None,
         ),
         (
             "HeldRcdField",
@@ -649,7 +677,13 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
              Inv == [b |-> 0, c |-> 2] \\notin r.f"
                 .to_string(),
             inv,
-            raised,
+            audit::Answer::invariant_error(
+                75,
+                "Inv",
+                (1, 1, 1),
+                &[json!({"r":"[f |-> {[b |-> \"bad\", a |-> 1]}]"})],
+            ),
+            Some(LAZY),
         ),
         (
             "HeldRcdProducts",
@@ -658,7 +692,13 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
              Next == UNCHANGED <<s, t>>\nInv == s # t"
                 .to_string(),
             inv,
-            raised,
+            audit::Answer::invariant_error(
+                75,
+                "Inv",
+                (1, 1, 1),
+                &[json!({"s":"{[b |-> \"bad\", a |-> 1]}","t":"{[b |-> 0, c |-> 1]}"})],
+            ),
+            Some(PARTS),
         ),
         (
             "HeldRcdDefField",
@@ -667,7 +707,10 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
              Inv == [b |-> 0, c |-> 2] \\notin R.f"
                 .to_string(),
             inv,
-            raised,
+            audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"s":"0"})]),
+            Some(Stop::Generation(
+                "TLC keeps this SetOfRecords unlisted or unbuilt",
+            )),
         ),
         // Init tests the product it chose before TLC fingerprints the state
         (
@@ -677,11 +720,8 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
              Next == UNCHANGED s"
                 .to_string(),
             "INIT Init\nNEXT Next\n",
-            Ends::Fails {
-                code: 75,
-                kind: "init_evaluation",
-                counts: (0, 0, 0),
-            },
+            audit::Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
+            Some(LAZY),
         ),
         // fingerprinting normalized the union, so [a |-> 1, b |-> 0] is tested first and
         // compares 0 with "bad"
@@ -693,7 +733,13 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
                  Inv == ~(u \\subseteq [a : {{1}}, b : {{\"bad\"}}])"
             ),
             inv,
-            raised,
+            audit::Answer::invariant_error(
+                75,
+                "Inv",
+                (1, 1, 1),
+                &[json!({"u":"{[a |-> 1, b |-> 0], [a |-> 2, b |-> 0]}"})],
+            ),
+            Some(Stop::MemberOrder),
         ),
         // the same once a successor holds the union
         (
@@ -704,29 +750,25 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
                  Inv == x = 0 \\/ ~(u \\subseteq [a : {{1}}, b : {{\"bad\"}}])"
             ),
             inv,
-            Ends::Fails {
-                code: 76,
-                kind: "evaluation",
-                counts: (2, 2, 2),
-            },
+            audit::Answer::invariant_error(
+                76,
+                "Inv",
+                (2, 2, 2),
+                &[
+                    json!({"u":"{}","x":"0"}),
+                    json!({"u":"{[a |-> 1, b |-> 0], [a |-> 2, b |-> 0]}","x":"1"}),
+                ],
+            ),
+            Some(Stop::SetOrder),
         ),
-    ];
-    for (name, vars, defs, cfg, tlc) in cases {
+    ] {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
             &format!("---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES {vars}\n{defs}\n====\n"),
             cfg,
         );
-        for backend in BACKENDS {
-            let (code, v) = check(&tla, &cfg, backend, &[]);
-            let want = if backend == AUTO_COLD {
-                tlc
-            } else {
-                Ends::Stops
-            };
-            ends_as(&format!("{name} on {backend}"), code, &v, want);
-        }
+        check_product(name, &tla, &cfg, decline, tlc);
     }
 }
 
@@ -736,74 +778,115 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
 /// literal's normalization, a function lookup, an EXCEPT, `@@`, a record product's field
 /// set, or the domain of a function over a fingerprinted product. `b` is interned first, so
 /// each compares `{"bad"}` with `{0}` and raises exit 76 in TLC 2026.11.28 (2 generated, 2
-/// distinct); the compiled backends refuse before searching
+/// distinct)
 #[test]
 fn a_record_product_inside_a_compared_value_walks_its_fields() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (bad, ok) = (r#"[b : {"bad"}, a : {1}]"#, "[b : {0}, c : {1}]");
+    let mixed = Stop::Runner("comparison of mixed value kinds depends on TLC's Java class order");
     let cases = [
-        ("NestFcnSet", format!("[{bad} -> {{0}}] # [{ok} -> {{0}}]")),
-        ("NestSet", format!("{{{bad}}} # {{{ok}}}")),
-        ("NestRecord", format!("[k |-> {bad}] # [k |-> {ok}]")),
-        ("NestTuple", format!("<<{bad}>> # <<{ok}>>")),
+        (
+            "NestFcnSet",
+            format!("[{bad} -> {{0}}] # [{ok} -> {{0}}]"),
+            Some(mixed),
+        ),
+        ("NestSet", format!("{{{bad}}} # {{{ok}}}"), Some(mixed)),
+        (
+            "NestRecord",
+            format!("[k |-> {bad}] # [k |-> {ok}]"),
+            Some(mixed),
+        ),
+        ("NestTuple", format!("<<{bad}>> # <<{ok}>>"), Some(mixed)),
         (
             "NestFunction",
             format!(r"[i \in {{1}} |-> {bad}] # [i \in {{1}} |-> {ok}]"),
+            Some(mixed),
         ),
-        ("NestNotIn", format!(r"{ok} \notin {{{bad}}}")),
-        ("NestSubset", format!(r"{{{ok}}} \subseteq {{{bad}}}")),
-        ("NestMinus", format!(r"{{{ok}}} \ {{{bad}}} = {{{ok}}}")),
-        ("NestCap", format!(r"{{{ok}}} \cap {{{bad}}} = {{}}")),
-        ("NestCup", format!(r"{{{bad}}} \cup {{{ok}}} = {{}}")),
+        ("NestNotIn", format!(r"{ok} \notin {{{bad}}}"), Some(mixed)),
+        (
+            "NestSubset",
+            format!(r"{{{ok}}} \subseteq {{{bad}}}"),
+            Some(mixed),
+        ),
+        (
+            "NestMinus",
+            format!(r"{{{ok}}} \ {{{bad}}} = {{{ok}}}"),
+            Some(mixed),
+        ),
+        (
+            "NestCap",
+            format!(r"{{{ok}}} \cap {{{bad}}} = {{}}"),
+            Some(mixed),
+        ),
+        (
+            "NestCup",
+            format!(r"{{{bad}}} \cup {{{ok}}} = {{}}"),
+            Some(mixed),
+        ),
         (
             "NestLiteral",
             format!("Cardinality({{{bad}, {{{ok}}}}}) = 7"),
+            Some(Stop::SetOrder),
         ),
-        ("NestShape", format!(r"[k |-> {bad}] \in [k : {{{ok}}}]")),
-        ("NestApply", format!(r"[r \in {{{bad}}} |-> 0][{ok}] = 0")),
+        (
+            "NestShape",
+            format!(r"[k |-> {bad}] \in [k : {{{ok}}}]"),
+            Some(mixed),
+        ),
+        (
+            "NestApply",
+            format!(r"[r \in {{{bad}}} |-> 0][{ok}] = 0"),
+            Some(mixed),
+        ),
         (
             "NestExcept",
             format!(r"[[r \in {{{bad}}} |-> 0] EXCEPT ![{ok}] = 1] = 0"),
+            None,
         ),
-        ("NestAtAt", format!("(({bad} :> 0) @@ ({ok} :> 1)) = 0")),
+        (
+            "NestAtAt",
+            format!("(({bad} :> 0) @@ ({ok} :> 1)) = 0"),
+            None,
+        ),
     ];
-    let want = Ends::Fails {
-        code: 76,
-        kind: "evaluation",
-        counts: (2, 2, 2),
-    };
-    let mut specs: Vec<(PathBuf, PathBuf)> = cases
-        .iter()
-        .map(|(name, inv)| {
-            write_spec(
-                dir.path(),
-                name,
-                &format!(
-                    "---- MODULE {name} ----\nEXTENDS Naturals, TLC, FiniteSets\nVARIABLE x\n\
+    for (name, inv, decline) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC, FiniteSets\nVARIABLE x\n\
                      Init == x = 0\nNext == x = 0 /\\ x' = 1\nInv == x = 0 \\/ ({inv})\n====\n"
-                ),
-                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-            )
-        })
-        .collect();
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        check_product(
+            name,
+            &tla,
+            &cfg,
+            decline,
+            audit::Answer::invariant_error(
+                76,
+                "Inv",
+                (2, 2, 2),
+                &[json!({"x":"0"}), json!({"x":"1"})],
+            ),
+        );
+    }
     // DOMAIN of a function over a product the state holds is that product itself
-    specs.push(write_spec(
+    let (tla, cfg) = write_spec(
         dir.path(),
         "NestDomain",
         "---- MODULE NestDomain ----\nEXTENDS Naturals\nVARIABLES s, x\n\
          Init == s = [b : {\"bad\"}, a : {1}] /\\ x = 0\nNext == s' = s /\\ x' = 1\n\
          Inv == x = 0 \\/ ([b |-> 0, c |-> 1] \\notin DOMAIN [r \\in s |-> 0])\n====\n",
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-    ));
-    for (tla, cfg) in specs {
-        for backend in BACKENDS {
-            let (code, v) = check(&tla, &cfg, backend, &[]);
-            let expect = if backend == AUTO_COLD {
-                want
-            } else {
-                Ends::Stops
-            };
-            ends_as(&format!("{} on {backend}", tla.display()), code, &v, expect);
-        }
-    }
+    );
+    let trace = ["0", "1"].map(|x| json!({"s":r#"{[b |-> "bad", a |-> 1]}"#,"x":x}));
+    check_product(
+        "NestDomain",
+        &tla,
+        &cfg,
+        None,
+        audit::Answer::invariant_error(76, "Inv", (2, 2, 2), &trace),
+    );
 }
