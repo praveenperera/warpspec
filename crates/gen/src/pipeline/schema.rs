@@ -10,6 +10,10 @@
 //! where the lowering finds each leaf, and a state has at least one word. A layout past a
 //! checked width, or one the target cannot hold, is a [`DeclineReason::LayoutLimit`]
 //!
+//! For a function whose values are open sequences of handles, the default CPU layout
+//! interns each sequence as a whole. An explicit sequence budget or disabled widening
+//! retains checked slots for each element
+//!
 //! A check of no variables is not laid out as a state of zero words: TLC generates no initial
 //! state from it, so one packed state of no variables would count a state TLC never has
 
@@ -227,13 +231,31 @@ pub(super) fn unpacked(facts: PipelineFacts<'_, '_>) -> Vec<DeclineReason> {
 fn layout(
     var: VarId,
     name: &str,
-    (sort, bounds): (Sort, Bounds),
+    (mut sort, mut bounds): (Sort, Bounds),
     program: &ProgramFacts<'_, '_>,
     opts: &CompileOptions,
     end: &mut Width,
 ) -> Result<VarLayout, DeclineReason> {
     let input = program.input();
     let tree = &input.startup.tree;
+    // change the sort with the bounds so Append operates on the handle itself
+    if !input.request.target().is_gpu()
+        && opts.seq_words.is_none()
+        && !opts.no_auto_widen
+        && let (Sort::Function { range, .. }, Bounds::Tuple(parts)) = (&mut sort, &mut bounds)
+        && let [Bounds::FiniteDomain(_), values] = parts.as_mut_slice()
+        && matches!(&**range, Sort::Seq(elem) if **elem == Sort::Dynamic)
+        && matches!(
+            values,
+            Bounds::SeqLen {
+                max_len: OPEN_LEN,
+                ..
+            }
+        )
+    {
+        **range = Sort::Dynamic;
+        *values = Bounds::Dynamic;
+    }
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
     repr::admit(name, &bounds, &repr, opts, input.config.integers)?;
     let bit_offset = *end;

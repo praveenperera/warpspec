@@ -1,4 +1,4 @@
-//! How TLC holds the sets a model writes, read from the syntax alone
+//! How TLC holds the sets a model writes, read from syntax and configured value forms
 //!
 //! TLC computes some sets at once and keeps others lazily, and a set it keeps lists its
 //! members in an order of its own, repeats included. A definition, an argument and a LET
@@ -17,7 +17,7 @@ use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetDef, LetGroup, LocalSlot, OpId, Ops,
     PathEl, VarId,
 };
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{CompilerInput, ConstantForm};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::callgraph::kept;
@@ -853,18 +853,6 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
-    /// Whether a constant holds a scalar (non-function, non-set) value
-    fn is_scalar_const(&self, c: warpspec_sema::hir::ConstId) -> bool {
-        matches!(
-            self.input.startup.cfg.get(c.index()),
-            Some(Ok(v))
-                if matches!(
-                    v.node(),
-                    Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_)
-                )
-        )
-    }
-
     /// Fallback function kind inferred from `VarForms` when syntax does not identify one constructor
     fn fallback_func_kind<F: ShapeFrames<'a>>(
         &self,
@@ -1616,11 +1604,10 @@ impl<'a, 'v> Forms<'a, 'v> {
             | ExprKind::In(..)
             | ExprKind::NotIn(..)
             | ExprKind::Quant(..) => true,
-            // startup normalized a constant's value, not whether a set was an interval or sequence a tuple;
-            // scalar constants hold no sets or functions
-            ExprKind::Const(c) => {
-                self.is_scalar_const(*c) || !(listed || enum_sets || non_interval)
-            }
+            ExprKind::Const(c) => match self.input.startup.cfg.form(*c) {
+                ConstantForm::Scalar | ConstantForm::ScalarSet => true,
+                ConstantForm::Unknown => !(listed || enum_sets || non_interval),
+            },
             ExprKind::Local(slot) => match frames.origin(*slot) {
                 Origin::Unknown => false,
                 // startup keeps the value alone, not how TLC holds a sequence or interval in it

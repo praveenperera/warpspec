@@ -61,7 +61,7 @@ pub use warpspec_sema::startup::{
     ProbePlatform, StartupOutput, StartupRegister,
 };
 use warpspec_sema::startup::{
-    CompilerView, Permutation, StartupIdentity, StartupSource, UnderSymmetry,
+    CompilerView, ConstantForm, Permutation, StartupIdentity, StartupSource, UnderSymmetry,
 };
 use warpspec_sema::{Atom, Interner};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
@@ -191,6 +191,22 @@ pub(crate) struct FrozenSemanticStore {
     /// IOUtils' environment or drew a random value, which a fresh evaluator cannot repeat
     /// silently
     had_effects: bool,
+}
+
+/// The loader installs enumerations in value slots, but operator replacements are
+/// calls whose memos can canonicalize to the same set without having its form
+fn constant_form(value: &Value) -> ConstantForm {
+    let scalar = |v: &Value| {
+        matches!(
+            v,
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+        )
+    };
+    match value {
+        v if scalar(v) => ConstantForm::Scalar,
+        Value::Set(xs) if xs.iter().all(scalar) => ConstantForm::ScalarSet,
+        _ => ConstantForm::Unknown,
+    }
 }
 
 impl FrozenSemanticStore {
@@ -463,13 +479,22 @@ impl FrozenSemanticStore {
         let interner = Interner::with_order(self.names.iter().cloned());
         let atoms: Vec<Atom> = self.names.iter().map(|n| interner.atom(n)).collect();
         let tree = Tree::new(NameTable::new(self.names.iter().map(String::as_str)));
-        let admit_bytes = |bytes: &[u8]| -> Result<CanonValue, AdmissionError> {
-            let v = decode_value(bytes, &atoms, &interner, Budget::outside_eval(integers))
-                .map_err(|e| AdmissionError::Decline(Decline::Layout(e.to_string())))?;
-            v.to_canon(&interner, &tree, Budget::outside_eval(integers))
+        let decode = |bytes: &[u8]| {
+            decode_value(bytes, &atoms, &interner, Budget::outside_eval(integers))
+                .map_err(|e| AdmissionError::Decline(Decline::Layout(e.to_string())))
         };
+        let canon = |v: &Value| v.to_canon(&interner, &tree, Budget::outside_eval(integers));
+        let admit_bytes = |bytes: &[u8]| canon(&decode(bytes)?);
         let admit = |range: &Range<usize>| admit_bytes(&self.buf[range.clone()]);
-        let cfg = self.cfg.iter().map(admit).collect();
+        let cfg = self
+            .cfg
+            .iter()
+            .map(|range| {
+                let value = decode(&self.buf[range.clone()])?;
+                let form = constant_form(&value);
+                Ok((canon(&value)?, form))
+            })
+            .collect();
         let memos = self.memos.iter().map(|r| r.value().map(admit)).collect();
         let rec_doms = self
             .rec_doms
