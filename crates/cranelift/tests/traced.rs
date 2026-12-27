@@ -191,6 +191,38 @@ fn a_wide_fork_has_a_nonzero_next_fault() {
     let mut seen = Outcomes::default();
     assert_eq!(compare_ordered("fork", &m, vec![vec![0]], 1, &mut seen), 1);
     assert_eq!(seen.fork, 1);
+
+    // the streaming sink must keep receiving copies past the first one, not the
+    // trace sentinel. bound the run rather than allocating a billion states
+    #[derive(Default)]
+    struct Prefix {
+        generated: usize,
+        emitted: usize,
+    }
+    impl Sink for Prefix {
+        fn generated(&mut self) {
+            self.generated += 1;
+        }
+        fn emit(&mut self, state: Value) {
+            assert_eq!(state, Value::Array(vec![Value::int(Int::U64, 1)]));
+            self.emitted += 1;
+        }
+        fn overflow(&mut self) {
+            panic!("streaming count was clipped")
+        }
+        fn pruned(&mut self, code: u32) {
+            panic!("unexpected pruned successor: {code}")
+        }
+    }
+    let mut prefix = Prefix::default();
+    let mut args = [Value::Array(vec![Value::int(Int::U64, 0)])];
+    let it = Interp::new(&m).unwrap().with_fuel(1_000_000);
+    assert_eq!(
+        it.call("successors", &mut args, Some(&mut prefix)),
+        Err(InterpError::OutOfFuel)
+    );
+    assert!(prefix.emitted >= 32);
+    assert!((prefix.emitted..=prefix.emitted + 1).contains(&prefix.generated));
 }
 
 /// A saturated slot ABI fixture still reports a nonzero encoding-limit fault on `FORK_SITE`
@@ -340,34 +372,36 @@ fn families() {
     let mut all = Vec::new();
     traced.traced_successors(&[1021], &mut |slot, t| all.push((slot, t.to_vec())));
     assert_eq!(all, vec![(0, vec![1]); 9]);
+    // sample the first draws of a million-way family, without collecting the tail
     let mut prefix = Vec::new();
-    let count = traced.walk(TraceWalk::Builds, &[0], &mut |event| {
-        let Event::Kept {
-            slot,
-            copies,
-            state,
+    let count = traced.walk(TraceWalk::Ordered, &[0], &mut |event| {
+        let Event::Build {
+            slot: 0,
+            copies: 1,
+            outcome: Outcome::Kept,
+            cursor: [ordinal],
+            state: [1],
         } = event
         else {
             panic!("{event:?}")
         };
-        prefix.push((slot, copies, state.to_vec()));
-        ControlFlow::Break(())
+        prefix.push(*ordinal);
+        if prefix.len() == 32 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     });
-    assert_eq!(count, 1 << 20);
-    assert_eq!(prefix, [(0, 1 << 20, vec![1])]);
+    assert_eq!(count, 32);
+    assert_eq!(prefix, (0..32).collect::<Vec<_>>());
 
     let mut seen = Outcomes::default();
     assert_eq!(
-        compare_ordered(
-            "family",
-            &m,
-            vec![vec![1021], vec![1024], vec![0]],
-            3,
-            &mut seen
-        ),
-        3
+        compare_ordered("family", &m, vec![vec![1021], vec![1024]], 2, &mut seen),
+        2
     );
-    assert_eq!(seen.kept, 2);
+    assert_eq!(seen.kept, 9);
+    assert_eq!(seen.cursors, 8);
 
     // a bound variable used by the successor prevents collapsing this product
     let m = family(r"\E a \in 1..1024 : a > x /\ x' = a");

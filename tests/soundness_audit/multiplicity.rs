@@ -424,3 +424,45 @@ fn default_successor_overflow_keeps_the_module_exit_and_trace() {
         }
     }
 }
+
+/// A random draw needs one cursor per success even when all choices agree
+#[test]
+fn generation_draws_each_repeated_choice_by_ordinal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "Repeated",
+        r"---- MODULE Repeated ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0 \/ x = 128
+Next == (\E a \in 1..128 : a > x) /\ (\E b \in 1..128 : b > x) /\ x' = 125
+====
+",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--generate",
+            "--num-traces",
+            "6",
+            "--depth",
+            "6",
+            "--seed",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok");
+        assert_eq!(v["simulation"]["states_generated"], 20);
+        assert_eq!(v["simulation"]["traces_completed"], 6);
+        assert_eq!(v["simulation"]["max_depth_reached"], 6);
+    }
+}

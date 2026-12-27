@@ -318,25 +318,6 @@ fn packed_count_preserves_outcome() {
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn independent_choices_saturate_before_packing() {
-        let square = multiply_copies(1024, 1024);
-        assert_eq!(square, 1 << 20);
-        assert_eq!(multiply_copies(MULT_MAX, 1), MULT_MAX);
-        assert_eq!(multiply_copies(square, 1024), MULT_MAX + 1);
-        let wide = multiply_copies(u32::MAX, u32::MAX);
-        assert_eq!(wide, MULT_MAX + 1);
-        assert_eq!(multiply_copies(wide, 0), 0);
-        assert_eq!(pack_build(BuildOutcome::Constrained, wide), CONSTRAINED);
-        assert_eq!(pack_build(BuildOutcome::Overflow, wide), OVERFLOW);
-        assert_eq!(saturating_copies_add(u32::MAX, 1), u32::MAX);
-    }
-}
-
 /// Typed successor event passed across the C model ABI (`EmitSuccessor`).
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -670,5 +651,24 @@ pub const fn classify_site(site: u64) -> SiteRef {
         COMPOSED_SITE => SiteRef::Composed,
         GENERATED_SITE => SiteRef::Generated,
         id => SiteRef::Table(id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_choices_saturate_before_packing() {
+        let square = multiply_copies(1024, 1024);
+        assert_eq!(square, 1 << 20);
+        assert_eq!(multiply_copies(MULT_MAX, 1), MULT_MAX);
+        assert_eq!(multiply_copies(square, 1024), MULT_MAX + 1);
+        let wide = multiply_copies(u32::MAX, u32::MAX);
+        assert_eq!(wide, MULT_MAX + 1);
+        assert_eq!(multiply_copies(wide, 0), 0);
+        assert_eq!(pack_build(BuildOutcome::Constrained, wide), CONSTRAINED);
+        assert_eq!(pack_build(BuildOutcome::Overflow, wide), OVERFLOW);
+        assert_eq!(saturating_copies_add(u32::MAX, 1), u32::MAX);
     }
 }

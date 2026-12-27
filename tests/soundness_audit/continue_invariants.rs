@@ -367,10 +367,13 @@ Last == x # 1
             ]);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(stop_exit), "{name} {b} stop: {v}");
-            assert_eq!(xs(&v["trace"]), vec![1], "{name} {b} stop: {v}");
             if has_first {
+                assert_eq!(xs(&v["trace"]), vec![1], "{name} {b} stop: {v}");
                 assert_eq!(v["violation"]["property"], "First", "{name} {b} stop: {v}");
             } else {
+                // a stopping module error reports the evaluation and counts without a state
+                assert!(v["trace"].is_null(), "{name} {b} stop: {v}");
+                assert_eq!(crate::harness::continued_counts(&v), want_counts);
                 assert_eq!(v["error"]["invariant"], "Bad", "{name} {b} stop: {v}");
             }
         }
@@ -810,5 +813,68 @@ V == IF x = 1 THEN 2 ELSE x
             "--json",
         ]);
         refused(&json(&out), out.status.code());
+    }
+}
+
+/// The only path to the deadlock crosses the excluded endpoint
+#[test]
+fn a_violating_parent_still_generates_its_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "Expand",
+        r"---- MODULE Expand ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \/ x < 2 /\ x' = x + 1
+        \/ x = 2 /\ x' = x + 32
+Inv == x # 2
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = crate::support::check(&spec, &cfg, backend, &["--continue".into()]);
+        assert_eq!(code, Some(11), "{backend}: {v}");
+        assert_eq!(v["result"], "deadlock");
+        assert_eq!(crate::harness::continued_counts(&v), (4, 4, 4));
+        assert_eq!(v["invariants_before_stop"], serde_json::json!(["Inv"]));
+        assert_eq!(xs(&v["trace"]), [0, 1, 2, 34]);
+    }
+}
+
+/// Folding the first constraint and splitting the second must preserve its identity
+#[test]
+fn a_raising_constraint_preserves_the_earlier_initial_violation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "InitSplit",
+        r#"---- MODULE InitSplit ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \in 0..1
+Next == UNCHANGED x
+Inv == x # 0
+Pass == x <= 1
+C == /\ x <= 1
+     /\ IF x = 1 THEN Assert(FALSE, "C-ERR") ELSE TRUE
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Pass C\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = crate::support::check(&spec, &cfg, backend, &["--continue".into()]);
+        assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation");
+        assert_eq!(crate::harness::continued_counts(&v), (1, 2, 1));
+        assert_eq!(crate::harness::continued_stop(&v)["queue"], 1);
+        let events = v["violations"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["name"], "Inv");
+        assert_eq!(xs(&events[0]["trace"]), [0]);
+        assert_eq!(events[1]["kind"], "init_evaluation");
+        assert!(events[1]["trace"].is_null());
     }
 }

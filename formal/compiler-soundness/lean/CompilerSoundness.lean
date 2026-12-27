@@ -99,7 +99,7 @@ theorem same_walk {xs ys : List Visit} (copies : xs.length = ys.length)
     first xs = first ys ∧ xs.length = ys.length := by
   exact ⟨congrArg first (List.ext_get copies order), copies⟩
 
-/-- One pass over the remaining ordinals of a bounded factor -/
+/-- One pass over the remaining ordinals of a bounded family -/
 def walk (cursor remaining : Nat) := List.range' cursor remaining
 
 theorem cursor_step (cursor remaining : Nat) :
@@ -145,5 +145,30 @@ theorem checked_sentinel (n : Nat) (tag : Nat) (ht : tag < 4) :
     (n < cap → raw / 4 = n) ∧ (cap ≤ n → raw / 4 = 0) := by
   unfold packedCount cap
   split <;> omega
+
+/-- An enabled build returns its next cursor and its raw packed count field -/
+def buildStep (cursor n : Nat) : Nat × Nat :=
+  let total := min n cap
+  let next := if cursor + 1 < total ∧ total ≠ cap then cursor + 1 else 0
+  (next, packedCount (if total = cap then cap else 1))
+
+theorem single_draw {cursor n : Nat} (enabled : cursor < n) (fits : n < cap) :
+    buildStep cursor n = (if cursor + 1 < n then cursor + 1 else 0, 1) ∧
+    cursor + 1 < 4294967296 := by
+  have one : packedCount 1 = 1 := by decide
+  simp [buildStep, Nat.min_eq_left (Nat.le_of_lt fits), Nat.ne_of_lt fits, one]
+  unfold cap at fits
+  omega
+
+theorem wide_fork {n : Nat} (wide : cap ≤ n) : buildStep 0 n = (0, 0) := by
+  simp [buildStep, Nat.min_eq_right wide, packedCount]
+
+/-- Streaming checks for empty factors first. Only the u64 product limit applies -/
+theorem stream_limit (copies choices : Nat) (pos : 0 < choices) :
+    copies ≤ 18446744073709551615 / choices ↔ copies * choices ≤ 18446744073709551615 :=
+  Nat.le_div_iff_mul_le pos
+
+theorem streaming_past_packed_limit :
+    1024 * 1024 * 1024 = cap ∧ cap ≤ 18446744073709551615 := by decide
 
 end CompilerSoundness

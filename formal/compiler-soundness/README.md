@@ -23,11 +23,16 @@ cargo kani -p warpspec-abi --no-default-features --harness packed_count_preserve
 - **Repeated emissions.** [Slot lowering](../../crates/gen/src/pipeline/lower/walk.rs)
   counts independent integer factors only when all successes emit the same
   kept state without intervening effects. `cursor_step` and `once_per_ordinal`
-  show that one factor walk consumes its remaining ordinals once, in order.
-  `fits_wide` and `capped_product` justify multiplying in 64 bits and capping
-  after each factor, even if a later factor is empty. Zero disables the slot.
-  For positive products, `checked_sentinel` shows that counts from 2³⁰ up
-  encode as zero without changing the two outcome bits.
+  show that the family cursor visits remaining ordinals once, in order.
+  `single_draw` proves each build below 2³⁰ returns one choice and advances
+  the cursor or finishes. This preserves the prefix needed for random draws.
+  `fits_wide` and `capped_product` justify capping the cursor's product after
+  each factor, even if a later factor is empty. Zero disables the slot.
+  `wide_fork` and `checked_sentinel` show that a wider family ends with
+  a zero count field without changing the two outcome bits.
+  Streaming search does not pack the count. It rules out empty factors
+  before multiplying, then emits each copy. `stream_limit` proves the
+  division check rejects exactly products outside the unsigned 64-bit range.
 
 The Lean proofs model these rules, not the translation from TLA+ or a
 backend's machine code. The [Kani harness](../../crates/abi/src/packed.rs)
