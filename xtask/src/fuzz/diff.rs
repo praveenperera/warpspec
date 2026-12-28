@@ -10,7 +10,7 @@
 //! | `compact` | TLC | `--compact 2^14` | verdict, counts, state sequence, invariant |
 //! | `spill` | TLC | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to disk | verdict, counts, state sequence, invariant |
 //! | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts and every violated invariant with its shortest trace |
-//! | `dfid` | TLC `-dfid D` | `--dfid D` | verdict, distinct and generated states, state sequence, invariant |
+//! | `dfid` | TLC `-dfid D` | `--dfid D` | verdict, distinct and generated states, shortest trace and invariant, with replay for ties |
 //! | `jit`, `interp`, `cold-auto` | TLC | compiled, interpreted or cold default search | verdict, counts, state sequence, invariant |
 //! | `default-ints` | TLC without an integer limit error | interpreter with checked 64-bit integers | same as interp |
 //! | `continue-deadlock`, `continue-tlc` | TLC `-continue` | native or TLC-compatible continuation | violations, counts, verdict |
@@ -519,29 +519,9 @@ impl<'a> Session<'a> {
         }
         // TLC and warpspec may meet different invariants violated at the same depth first;
         // the name stands if TLC's -continue finds that one violated at that depth too
-        if let CheckResult::Mismatch { mismatches } = &mut result
-            && check.mode().reference == Reference::TlcBfs
-            && mismatches.iter().any(|m| m.field == Field::Invariant)
-        {
-            let cont = self.tlc(TlcMode::Continue)?;
-            if let (Outcome::Invariant(name), Some(depth), Some(found)) =
-                (&ws.outcome, reference.trace, &cont.violations)
-                && found.get(name) == Some(&depth)
-                && ws.trace == Some(depth)
-                && ws.replay_failure.is_none()
-                && (ws.trace_check == Some(TraceCheck::Safety)
-                    || cont.continued_traces.get(name).is_some_and(|trace| {
-                        trace.trace_len() as u64 == depth
-                            && trace.trace_difference(&ws.evidence).is_none()
-                    }))
-            {
-                // replay or the continued trace proved this path to another failing state
-                mismatches.retain(|m| !matches!(m.field, Field::Invariant | Field::Trace));
-            }
-            if mismatches.is_empty() {
-                result = CheckResult::Agree;
-            }
-        }
+        result = confirm_tied_invariant(check, &reference, &ws, result, || {
+            self.tlc(TlcMode::Continue)
+        })?;
         // still report a wrong answer from a fallback, but it cannot cover the requested mode
         if result == CheckResult::Agree
             && let Some((why, detail)) = mode.missing_execution(&ws)
@@ -579,6 +559,63 @@ impl Rules {
             violations: continued,
         }
     }
+}
+
+// TLC chooses among DFID paths at random. Only a replayed finite witness can
+// substitute for the particular shortest path TLC printed
+fn replayed_dfid_tie(reference: &Run, ws: &Run) -> bool {
+    reference.finite_trace
+        && ws.finite_trace
+        && reference.outcome.label() == ws.outcome.label()
+        && reference.trace.is_some_and(|depth| {
+            depth > 0
+                && ws.trace == Some(depth)
+                && reference.evidence.trace_len() as u64 == depth
+                && ws.evidence.trace_len() as u64 == depth
+        })
+        && ws.replay_failure.is_none()
+        && matches!(
+            ws.trace_check,
+            Some(TraceCheck::Safety | TraceCheck::TemporalPrefix)
+        )
+}
+
+fn confirm_tied_invariant(
+    check: Check,
+    reference: &Run,
+    ws: &Run,
+    mut result: CheckResult,
+    continued: impl FnOnce() -> Result<Run>,
+) -> Result<CheckResult> {
+    let CheckResult::Mismatch { mismatches } = &mut result else {
+        return Ok(result);
+    };
+    let (Outcome::Invariant(name), Some(depth)) = (&ws.outcome, reference.trace) else {
+        return Ok(result);
+    };
+    if !mismatches.iter().any(|m| m.field == Field::Invariant) {
+        return Ok(result);
+    }
+    let dfid = match check.mode().reference {
+        Reference::TlcDfid if replayed_dfid_tie(reference, ws) => true,
+        Reference::TlcBfs if ws.trace == Some(depth) && ws.replay_failure.is_none() => false,
+        _ => return Ok(result),
+    };
+    let cont = continued()?;
+    if cont.violations.as_ref().and_then(|v| v.get(name)) == Some(&depth)
+        && (dfid
+            || ws.trace_check == Some(TraceCheck::Safety)
+            || cont.continued_traces.get(name).is_some_and(|trace| {
+                trace.trace_len() as u64 == depth && trace.trace_difference(&ws.evidence).is_none()
+            }))
+    {
+        // DFID already judged the trace, so never discard a separate trace failure
+        mismatches.retain(|m| m.field != Field::Invariant && (dfid || m.field != Field::Trace));
+    }
+    if mismatches.is_empty() {
+        return Ok(CheckResult::Agree);
+    }
+    Ok(result)
 }
 
 /// DFIDWorker picks roots and successors at random, independently of TLC's seed.
@@ -782,7 +819,9 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
                 || reference.trace != Some(reference.evidence.trace_len() as u64)
             {
                 out.push(mismatch(Field::Trace, opt(reference.trace), opt(ws.trace)));
-            } else if let Some(why) = reference.evidence.trace_difference(&ws.evidence) {
+            } else if let Some(why) = reference.evidence.trace_difference(&ws.evidence)
+                && !(check == Check::Dfid && replayed_dfid_tie(reference, ws))
+            {
                 out.push(mismatch(Field::Trace, "same state sequence".into(), why));
             }
         }
@@ -2339,6 +2378,93 @@ mod tests {
             };
             assert_eq!(mismatches[0].field, field);
         }
+    }
+
+    #[test]
+    fn dfid_accepts_only_replayed_shortest_paths() {
+        use crate::fuzz::oracle::parse_tlc;
+
+        let path = |x, y| {
+            parse_tlc(
+                &format!(
+                    "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\n\
+                     State 1: <Init>\nx = 0\n\nState 2: <Next>\nx = {x}\n\nState 3: <Next>\nx = {y}\n"
+                ),
+                Some(12),
+                TlcMode::Dfid(4),
+            )
+        };
+        let reference = path(1, 3);
+        let mut other = path(2, 4);
+        let check = |mode, ws: &Run| compare(mode, &Rules::for_check(mode), &reference, ws);
+        let rejects_trace = |mode, ws: &Run| {
+            let CheckResult::Mismatch { mismatches } = check(mode, ws) else {
+                panic!("accepted a different trace for {mode:?}")
+            };
+            assert!(mismatches.iter().any(|m| m.field == Field::Trace));
+        };
+        for kind in [None, Some(TraceCheck::Prefix)] {
+            other.trace_check = kind;
+            rejects_trace(Check::Dfid, &other);
+        }
+        for kind in [TraceCheck::TemporalPrefix, TraceCheck::Safety] {
+            other.trace_check = Some(kind);
+            assert_eq!(check(Check::Dfid, &other), CheckResult::Agree);
+        }
+        for mode in [
+            Check::Bfs,
+            Check::Threads,
+            Check::ThreadsJit,
+            Check::ThreadsInterp,
+        ] {
+            rejects_trace(mode, &other);
+        }
+        for failure in [
+            Failure::Refuted("invalid step".into()),
+            Failure::Unavailable("no JVM".into()),
+        ] {
+            let mut failed = other.clone();
+            failed.replay_failure = Some(failure);
+            rejects_trace(Check::Dfid, &failed);
+        }
+        other.trace = Some(2);
+        rejects_trace(Check::Dfid, &other);
+    }
+
+    #[test]
+    fn dfid_requires_the_replayed_invariant_at_the_same_depth() {
+        use crate::fuzz::oracle::parse_tlc;
+
+        let trace = "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\n\
+                     State 1: <Init>\nx = 0\n\nState 2: <Next>\nx = 1\n";
+        let reference = parse_tlc(trace, Some(12), TlcMode::Dfid(4));
+        let mut ws = parse_tlc(
+            &trace
+                .replace("Inv is", "Other is")
+                .replace("x = 1", "x = 2"),
+            Some(12),
+            TlcMode::Dfid(4),
+        );
+        let check = |ws: &Run, depth| {
+            let mode = Check::Dfid;
+            let result = compare(mode, &Rules::for_check(mode), &reference, ws);
+            confirm_tied_invariant(mode, &reference, ws, result, || {
+                let mut continued = Run::new(Outcome::Pass, "");
+                continued.violations = Some([("Other".into(), depth)].into());
+                Ok(continued)
+            })
+            .unwrap()
+        };
+        assert!(matches!(check(&ws, 2), CheckResult::Mismatch { .. }));
+        ws.trace_check = Some(TraceCheck::Safety);
+        assert_eq!(check(&ws, 2), CheckResult::Agree);
+        assert!(matches!(check(&ws, 3), CheckResult::Mismatch { .. }));
+        ws.effects.insert("output".into(), vec![1]);
+        let CheckResult::Mismatch { mismatches } = check(&ws, 2) else {
+            panic!("a tied invariant hid a different effect")
+        };
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].field, Field::Effects);
     }
 
     #[test]

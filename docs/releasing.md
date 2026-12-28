@@ -97,13 +97,20 @@ cargo xtask verify release-record verify release-record.json --version "${tag#v}
 gh release upload "$tag" release-record.json
 ```
 
-Upload the record only after both commands succeed. If verification stopped because
-the draft lacked the record, use **Re-run failed jobs** after upload. A full rerun
-replaces the draft and requires a new record for the new archive bytes.
+Upload the record only after both commands succeed. If the audit passed and
+verification stopped because the draft lacked the record, use **Re-run failed jobs**
+after upload.
+
+If an audit shard fails on a tag release, use **Re-run all jobs**. The audit
+summary reads shard receipts from the current attempt only. **Re-run failed jobs**
+cannot supply receipts for shards that passed earlier. A full rerun replaces the
+draft. Regenerate and upload `release-record.json` for the new archive bytes.
 
 The workflow checks the tag commit, version, archive sizes and SHA-256 hashes,
 workflow paths, and the latest attempt of each recorded GitHub run. All 18 audit
-shard jobs must succeed in that same attempt. A manual run
+shard jobs must succeed in that same attempt. Nightly soundness also requires
+`windows-tlc` and all fuzz jobs to pass. An audit-only retry does not qualify.
+A manual release run
 uses the published tag and its assets, including the record and `SHA256SUMS.txt`.
 Manual publication reads reference data from the tag and uses the current verifier.
 The verifier refuses earlier schemas. A missing record, changed archive, skipped

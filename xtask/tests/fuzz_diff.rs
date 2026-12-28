@@ -1061,6 +1061,55 @@ fn with_report(dir: &Path, code: i32) -> Oracles {
 }
 
 #[test]
+fn dfid_replays_the_other_shortest_invariant_failure() {
+    use serde_json::json;
+    use std::fs;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    fs::write(
+        dir.join("Fork.tla"),
+        r"---- MODULE Fork ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN x' \in {1, 2} ELSE IF x < 3 THEN x' = x + 2 ELSE UNCHANGED x
+Inv == x # 3
+Inv2 == x # 4
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Fork.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv Inv2\n",
+    )
+    .unwrap();
+    let oracles = with_report(dir, 12);
+    let mut session = Session::new(&oracles, dir, "Fork", 4);
+    let reference = session.tlc(TlcMode::Dfid(4)).unwrap();
+    assert_eq!(reference.trace, Some(3));
+    // force a tie regardless of the branch TLC happened to explore first
+    let (name, middle, last) = match reference.outcome {
+        Outcome::Invariant(inv) if inv == "Inv" => ("Inv2", "2", "4"),
+        Outcome::Invariant(inv) if inv == "Inv2" => ("Inv", "1", "3"),
+        other => panic!("unexpected DFID verdict: {other:?}"),
+    };
+    let report = json!({
+        "result":"violation","exit_code":12,"cpu_backend":"rustc","mode":"dfid","backend":"cpu","threads":1,
+        "violation":{"kind":"invariant","property":name},
+        "trace":[{"action":"Initial predicate","tla":{"x":"0"}},
+                 {"action":"Next","tla":{"x":middle}},
+                 {"action":"Next","tla":{"x":last}}]
+    });
+    fs::write(dir.join("report.json"), report.to_string()).unwrap();
+    assert_eq!(session.check(Check::Dfid).unwrap(), CheckResult::Agree);
+    let found = session.tlc(TlcMode::Continue).unwrap().violations.unwrap();
+    assert_eq!(found["Inv"], 3);
+    assert_eq!(found["Inv2"], 3);
+}
+
+#[test]
 fn a_tied_invariant_needs_a_real_path_to_its_own_failure() {
     use serde_json::json;
     use std::fs;

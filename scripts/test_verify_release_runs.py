@@ -16,12 +16,12 @@ class ReleaseRuns(unittest.TestCase):
             {"name": f"test (soundness_audit {i}/18)", "status": "completed", "conclusion": "success"}
             for i in range(1, 19)
         ]
-        responses = {
+        self.responses = {
             "commits/refs/tags/v1": {"sha": "abc"},
             "actions/runs/42": self.actual,
             "actions/runs/42/attempts/2/jobs?per_page=100": {"jobs": self.jobs},
         }
-        api = patch("verify_release_runs.github", side_effect=responses.__getitem__)
+        api = patch("verify_release_runs.github", side_effect=self.responses.__getitem__)
         api.start()
         self.addCleanup(api.stop)
 
@@ -37,11 +37,44 @@ class ReleaseRuns(unittest.TestCase):
             job["name"] = "audit / " + job["name"]
             job["steps"] = [{"name": "Verify audit checkout abc", "status": "completed",
                              "conclusion": "success"}]
+        for name in ("windows-tlc", "fuzz / diff", "fuzz / adversarial (override)"):
+            self.jobs.append({"name": name, "status": "completed", "conclusion": "success"})
+
+    def test_manual_nightly_requires_windows_and_every_fuzz_job(self):
+        self.nightly()
+        verify(self.record, "v1", "abc")
+        for job in self.jobs[-3:]:
+            for status, conclusion in [("completed", "skipped"), ("completed", "failure"),
+                                       ("in_progress", None)]:
+                with self.subTest(name=job["name"], status=status, conclusion=conclusion):
+                    with patch.dict(job, status=status, conclusion=conclusion):
+                        with self.assertRaisesRegex(ValueError, "unsuccessful"):
+                            verify(self.record, "v1", "abc")
+
+    def test_manual_nightly_rejects_audit_only_retries(self):
+        self.nightly()
+        del self.jobs[-2:]
+        with self.assertRaisesRegex(ValueError, "fuzz jobs"):
+            verify(self.record, "v1", "abc")
+        self.jobs.pop()
+        with self.assertRaisesRegex(ValueError, "windows-tlc"):
+            verify(self.record, "v1", "abc")
+
+    def test_nightly_checks_fuzz_jobs_on_later_pages(self):
+        self.nightly()
+        path = "actions/runs/42/attempts/2/jobs?per_page=100"
+        self.jobs.extend({"name": "other"} for _ in range(100 - len(self.jobs)))
+        self.responses[path]["total_count"] = 101
+        self.responses[path + "&page=2"] = {"jobs": [
+            {"name": "fuzz / diff (extra)", "status": "completed", "conclusion": "skipped"},
+        ]}
+        with self.assertRaisesRegex(ValueError, "fuzz jobs"):
+            verify(self.record, "v1", "abc")
 
     def test_manual_nightly_requires_all_shards_in_one_attempt(self):
         self.nightly()
         verify(self.record, "v1", "abc")
-        del self.jobs[1:]
+        del self.jobs[1:18]
         with self.assertRaisesRegex(ValueError, "missing"):
             verify(self.record, "v1", "abc")
 

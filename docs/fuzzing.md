@@ -237,7 +237,7 @@ Native checks pass `--tlc-ints` for TLC's signed 32-bit arithmetic, including co
 | `compact` | TLC, `-workers 1` | `--compact 2^14` | same as `bfs` |
 | `spill` | TLC, `-workers 1` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to files | same as `bfs` |
 | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts, and every violated invariant with its shortest trace |
-| `dfid` | TLC `-dfid D`, D from 2 to 5 | `--dfid D` | verdict; on a pass, distinct and generated states; on a violation, state sequence and invariant |
+| `dfid` | TLC `-dfid D`, D from 2 to 5 | `--dfid D` | verdict; on a pass, distinct and generated states; on a violation, shortest trace and invariant, with replay for ties |
 | `jit`, `interp` | TLC | `--cpu-backend jit` or `--cpu-backend interp` | same as `bfs` |
 | `default-ints` | TLC within its integer range | `--cpu-backend interp --threads 1` with default integers | same as `bfs` |
 | `cold-auto` | TLC | default backend with one thread, tier 0 enabled and an empty cache | same as `bfs` |
@@ -249,7 +249,9 @@ Deterministic breadth-first checks compare every variable in every state, from t
 
 Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 
-TLC selects initial states and successors at random in depth-first search. If the only difference is an evaluation error code and the traces take different paths, the check runs TLC again up to 12 times without the cache. Agreement requires a TLC run with the same state sequence and exit code as warpspec. A missing trace, a shorter prefix, or different codes on the same path leave the mismatch in place. If every run takes a different path from warpspec, the check counts as unanswered.
+TLC selects initial states and successors at random in depth-first search, even with a fixed seed. A different finite failure path is acceptable only if the verdict kind and trace length match and TLC successfully replays the WarpSpec trace. If the invariant name also differs, TLC `-continue` must find that invariant at the same shortest depth.
+
+If the only difference is an evaluation error code and the traces take different paths, the check runs TLC again up to 12 times without the cache. Agreement requires a TLC run with the same state sequence and exit code as warpspec. A missing trace, a shorter prefix, or different codes on the same path leave the mismatch in place. If every run takes a different path from warpspec, the check counts as unanswered.
 
 When the checker cannot determine which error TLC encounters first, it stops with exit 1 and sets `error.reason` to `unsettled` in the JSON report. This stop and a refused postcondition count as refusals. Neither counts as agreement.
 
