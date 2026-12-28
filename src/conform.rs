@@ -2,6 +2,7 @@
 
 use crate::{
     cache::{RunnerDir, Store},
+    dispatch::Engine,
     request::{self, Cpu},
     runner::{Conformance, conform_child, jit::JitRun, rustc},
 };
@@ -11,7 +12,7 @@ use serde_json::{Map, Value, json};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::{
-    self, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
     types::GenerationLimit,
 };
 use warpspec_host::conform::{
@@ -640,21 +641,27 @@ impl Execution {
         let snap = ready.snapshot().map_err(Failure::declined)?;
         let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
         let input = snap.compiler_input(request).map_err(Failure::declined)?;
-        let package = pipeline::compile(&input, flags).map_err(|e| {
-            match crate::dispatch::lower_decline(e) {
-                Err(stop) => Failure::from(stop),
-                Ok(
-                    d @ DeclineReason::Budget {
-                        limit: GenerationLimit::Requested(_),
-                        ..
-                    },
-                ) => Stop::Limit(d.to_string()).into(),
-                Ok(DeclineReason::ResourceLimit { stop, .. }) if cpu != Cpu::Auto => {
-                    Stop::Limit(stop.to_string()).into()
-                }
-                Ok(d) => Failure::declined(d),
-            }
-        })?;
+        let engine = if cpu == Cpu::Rustc {
+            Engine::Rustc
+        } else {
+            Engine::Jit
+        };
+        let plan = engine.compilation(flags);
+        let package =
+            plan.compile(&input)
+                .map_err(|e| match crate::dispatch::lower_decline(e) {
+                    Err(stop) => Failure::from(stop),
+                    Ok(
+                        d @ DeclineReason::Budget {
+                            limit: GenerationLimit::Requested(_),
+                            ..
+                        },
+                    ) => Stop::Limit(d.to_string()).into(),
+                    Ok(DeclineReason::ResourceLimit { stop, .. }) if cpu != Cpu::Auto => {
+                        Stop::Limit(stop.to_string()).into()
+                    }
+                    Ok(d) => Failure::declined(d),
+                })?;
         let model = package
             .lir()
             .ok_or_else(|| Failure::runner("missing CPU verdict model"))?;
@@ -669,8 +676,8 @@ impl Execution {
             .map_err(|e| Failure::runner(e.message()))?;
         self.generate_s = start.elapsed().as_secs_f64();
         let build = Instant::now();
-        let keyed = store.and_then(|s| s.keyed(&input, flags, &package));
-        if cpu == Cpu::Rustc {
+        let keyed = store.and_then(|s| s.keyed(&input, plan, &package));
+        if matches!(engine, Engine::Rustc) {
             let source = rustc::prepare(&package, &request)
                 .map_err(|e| Failure::from(crate::dispatch::Run::from(e)))?;
             self.backend = Some("rustc");

@@ -130,13 +130,9 @@ impl Sources {
     }
 
     /// Pre-compile cache key computed from sources, startup inputs, options and compiler build
-    pub(crate) fn input_key(
-        &self,
-        input: &CompilerInput<'_>,
-        plan: impl Into<CompilePlan>,
-    ) -> Result<Key> {
+    pub(crate) fn input_key(&self, input: &CompilerInput<'_>, plan: CompilePlan) -> Result<Key> {
         let mut hash = self.hash.clone();
-        warpspec_gen::pipeline::types::feed_compiler_input(input, plan.into(), &mut |bytes| {
+        warpspec_gen::pipeline::types::feed_compiler_input(input, plan, &mut |bytes| {
             hash.update(bytes)
         });
         field(&mut hash, crate::runner::runtime::Tree::hash());
@@ -357,9 +353,8 @@ mod tests {
                                     EffectGrant::Denied,
                                 )))
                                 .unwrap();
-                            let buffered = sources
-                                .input_key(&input, CompileOptions::default())
-                                .unwrap();
+                            let buffered =
+                                sources.input_key(&input, CompilePlan::default()).unwrap();
                             let streaming = sources
                                 .input_key(
                                     &input,

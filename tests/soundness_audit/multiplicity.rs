@@ -386,7 +386,7 @@ Inv == x \\in {0, 1, 2}
 }
 
 /// 32767 * 32769 = 2^30 - 1 copies, the most `build` packs, all counted as TLC counts them.
-/// Only on the rustc runner: the JIT declines a batch this large
+/// Run only on rustc because streaming a billion copies through the JIT takes too long
 #[test]
 fn the_widest_packed_fork_counts_every_copy() {
     let dir = tempfile::tempdir().expect("a temp dir");
