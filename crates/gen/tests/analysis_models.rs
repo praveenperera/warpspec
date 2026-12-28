@@ -279,3 +279,118 @@ fn a_compilation_stops_at_whichever_poll_says_so() {
         assert!(polls > 10, "{polls} polls");
     });
 }
+
+#[test]
+fn ewd840_preserves_initial_order_and_both_temporal_checks() {
+    use warpspec_lir::ir::Liveness;
+    use warpspec_trace::Val;
+
+    on_checker_stack(|| {
+        let dir = "corpus/examples/specifications/ewd840";
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !root.join("corpus/examples/specifications").is_dir() {
+            eprintln!("skipped: no corpus/examples checkout");
+            return;
+        }
+        let cfg = std::fs::read_to_string(root.join(dir).join("EWD840.cfg")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Seven");
+        std::fs::write(base.with_extension("cfg"), cfg.replace("N = 3", "N = 7")).unwrap();
+        let case = Case::repo(dir, "EWD840", base.to_str().unwrap());
+        let pkg = case
+            .compile_under(&warpspec_gen::pipeline::control::Unbounded)
+            .unwrap();
+        let lir = pkg.lir().unwrap();
+        let Liveness::Lowered(live) = &lir.live else {
+            panic!("missing temporal checks")
+        };
+        assert_eq!(
+            live.meta()
+                .unwrap()
+                .checks
+                .into_iter()
+                .map(|c| c.property)
+                .collect::<Vec<_>>(),
+            ["Liveness", "TDSpec"]
+        );
+        assert_eq!(lir.meta.init_generated, 114_688);
+        let maps = |a: Val, b: Val| {
+            (0..128)
+                .map(|index| {
+                    Val::Fun(
+                        (0..7)
+                            .map(|key| {
+                                let value = if index & (64 >> key) == 0 { &a } else { &b };
+                                (Val::Int(key), value.clone())
+                            })
+                            .collect(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let active = maps(Val::Bool(false), Val::Bool(true));
+        let color = maps(Val::Str("white".into()), Val::Str("black".into()));
+        let mut rows = lir
+            .meta
+            .init
+            .chunks_exact(usize::try_from(lir.meta.words).unwrap());
+        assert_eq!(rows.len(), 114_688);
+        for a in &active {
+            for c in &color {
+                for pos in 0..7 {
+                    let row = pkg.layout().decode(rows.next().unwrap());
+                    assert_eq!(&row[0].1, a);
+                    assert_eq!(&row[1].1, c);
+                    assert_eq!(row[2].1, Val::Int(pos));
+                    assert_eq!(row[3].1, Val::Str("black".into()));
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn a_filtered_initial_product_stops_before_a_third_expansion() {
+    use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
+    on_checker_stack(|| {
+        let dir = "corpus/examples/specifications/Bakery-Boulangerie";
+        if !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/examples/specifications")
+            .is_dir()
+        {
+            eprintln!("skipped: no corpus/examples checkout");
+            return;
+        }
+        let case = Case::repo(dir, "MCBakery", "MCBakery");
+        // two attempts take 484 polls on this input. A third would take over 700
+        let control = StopsAfter {
+            left: Cell::new(600),
+            halt: Halt::Deadline,
+        };
+        assert!(matches!(
+            case.compile_under(&control),
+            Err(ControlledError::Lower(LowerError::Declined(
+                DeclineReason::Expansion(_)
+            )))
+        ));
+    });
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "large search in the LIR interpreter")]
+fn shared_initial_rows_agree_on_every_engine() {
+    on_checker_stack(|| {
+        Case::new(
+            "Shared",
+            r"EXTENDS Naturals, TLC
+VARIABLES x, y, z
+Row == x \in 1..193 /\ y \in 1..211 /\ z \in 0..1
+Init == Row \/ (x = 1 /\ y = 1 /\ z = 0) \/ (x = 1 /\ y = 2 /\ z = 2)
+Keep == z # 2
+TypeOK == x \in 1..193 /\ y \in 1..211 /\ z \in 0..2
+Next == UNCHANGED <<x, y, z>>",
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK\n",
+        )
+        .compiles(End::Pass, (81_446, 162_894, 1));
+    });
+}

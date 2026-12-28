@@ -37,8 +37,8 @@ use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_fra
 use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
-    Binding, Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion, WitnessValue,
-    judge_prefix, prefix, sorts, static_bool, too_large, unsupported,
+    Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
+    WitnessValue, judge_prefix, prefix, sorts, static_bool, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
@@ -712,7 +712,9 @@ impl<'a> Spec<'a> {
             }
             Stream::Static(ms) => {
                 if st.mode == Mode::Init
-                    && ms.len() > LOOPED
+                    && matches!(binding, Binding::Stored)
+                    && (ms.len() > LOOPED
+                        || (self.init_expansion == InitExpansion::ShareStored && ms.len() > 1))
                     && let Some(each) = self.assign_each(v, &ms, &k, &st)?
                 {
                     return Ok(each);
@@ -766,7 +768,10 @@ impl<'a> Spec<'a> {
         let body = self.region(|s| s.assign(v, x, &Binding::Stored, k.clone(), st.clone()));
         let mut plain = true;
         if let Ok(body) = &body {
-            each_action_stmt(body, &mut |s| plain &= matches!(s, Stmt::Effect { .. }));
+            each_action_stmt(body, &mut |s| {
+                plain &= self.init_expansion == InitExpansion::Standard
+                    && matches!(s, Stmt::Effect { .. });
+            });
         }
         match body {
             Ok(body) if plain => {

@@ -89,25 +89,38 @@ const MAX_UNROLL: usize = 4096;
 /// How many contexts a quantifier over sets known at compile time may have to be unrolled, which
 /// lets each member simplify its own copy: from the most, which runs fastest, to the fewest, for
 /// a program too large otherwise
-const UNROLLS: [usize; 3] = [MAX_UNROLL, 16, 2];
+pub(super) const UNROLLS: [usize; 3] = [MAX_UNROLL, 16, 2];
 
-/// Compiles a program with the most unrolling that keeps it in bounds. `compile` answers the
-/// most contexts it unrolled a quantifier to beside what it made, and `fits` whether that is
-/// small enough; of those that are not, the least by `under` is given
-pub(crate) fn unrolled<T>(
-    mut compile: impl FnMut(usize) -> Result<(T, usize), ControlledError>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitExpansion {
+    Standard,
+    ShareStored,
+}
+
+/// Init has its own expansion limit. Only a complete Init can enter the search retry loop
+pub(super) fn unrolled<'i, 's, T>(
+    layout: Rc<Layout<'i, 's>>,
+    control: Polling<'_>,
+    limits: impl IntoIterator<Item = usize>,
+    mut finish: impl FnMut(Specialized<'i, 's>) -> Result<T, ControlledError>,
     fits: impl Fn(&T) -> bool,
     under: impl Fn(&T, &T) -> bool,
 ) -> Result<T, ControlledError> {
     let mut least: Option<T> = None;
     let mut large = None;
     let mut used = usize::MAX;
-    for unroll in UNROLLS {
+    let mut expansion = InitExpansion::Standard;
+    for unroll in limits {
         // a program with nothing more to loop over is as large as it was
         if used <= unroll {
             continue;
         }
-        match compile(unroll) {
+        let (s, init) = initialize(&layout, &mut expansion, control)?;
+        let attempt = specialize_search(layout.clone(), s, init, unroll).and_then(|made| {
+            let contexts = made.unrolled;
+            finish(made).map(|result| (result, contexts))
+        });
+        match attempt {
             Ok((made, contexts)) => {
                 if fits(&made) {
                     return Ok(made);
@@ -156,11 +169,6 @@ impl<'i, 's> Specialized<'i, 's> {
         &self.program
     }
 
-    /// The most contexts a quantifier over sets known at compile time was unrolled to
-    pub(crate) fn unrolled(&self) -> usize {
-        self.unrolled
-    }
-
     /// The layout and the program, with what its stored forms prove, for the verifier
     pub(crate) fn into_parts(self) -> (Rc<Layout<'i, 's>>, CoreProgram, NodeBudget, Stored<'i>) {
         (self.layout, self.program, self.budget, self.stored)
@@ -174,26 +182,22 @@ impl<'i, 's> Specialized<'i, 's> {
 pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>, LowerError> {
     let state = super::control::PollState::default();
     let control = Polling::new(&super::control::Unbounded, &state);
-    let layout = Rc::new(layout);
     unrolled(
-        |unroll| {
-            let made = specialize_under(layout.clone(), unroll, control)?;
-            let contexts = made.unrolled();
-            Ok((made, contexts))
-        },
+        Rc::new(layout),
+        control,
+        UNROLLS,
+        Ok,
         |_| true,
         |_, _| false,
     )
     .map_err(ControlledError::unbounded)
 }
 
-/// Specializes `layout` with quantifiers unrolled up to `unroll` contexts, checked against
-/// `control`
-pub(crate) fn specialize_under<'i, 's>(
-    layout: Rc<Layout<'i, 's>>,
-    unroll: usize,
-    control: Polling<'_>,
-) -> Result<Specialized<'i, 's>, ControlledError> {
+fn initialize<'a>(
+    layout: &'a Layout<'_, '_>,
+    expansion: &mut InitExpansion,
+    control: Polling<'a>,
+) -> Result<(Spec<'a>, Action), ControlledError> {
     let input = layout.input();
     let plan = layout.plan();
     let vars = input.program.vars.len();
@@ -207,10 +211,40 @@ pub(crate) fn specialize_under<'i, 's>(
         }
         .into());
     }
-    let search = &layout.program().search;
-    // Init must yield concrete values even when the search retries with bounded loops
-    let mut s = Spec::new(layout.program(), plan, MAX_UNROLL, control);
-    let init = s.init(search.init)?;
+    let facts = layout.program();
+    let init = facts.search.init;
+    loop {
+        control.check()?;
+        let mut s = Spec::new(facts, plan, *expansion, control);
+        match s.init(init) {
+            Ok(action) => return Ok((s, action)),
+            // register reads may have folded to constants before we see the continuation
+            Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))))
+                if *expansion == InitExpansion::Standard
+                    && !facts.effects.at(init.id()).any()
+                    && input
+                        .checks
+                        .constraints
+                        .iter()
+                        .all(|c| !facts.effects.at(c.expr.id()).any()) =>
+            {
+                *expansion = InitExpansion::ShareStored;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn specialize_search<'i, 's>(
+    layout: Rc<Layout<'i, 's>>,
+    mut s: Spec<'_>,
+    init: Action,
+    unroll: usize,
+) -> Result<Specialized<'i, 's>, ControlledError> {
+    let input = layout.input();
+    let plan = layout.plan();
+    let vars = input.program.vars.len();
+    let search = &s.facts.search;
     s.unroll = unroll;
     s.unrolled = 0;
     s.freeze(&init)?;
@@ -218,7 +252,7 @@ pub(crate) fn specialize_under<'i, 's>(
     let can_expand = input.plan.view.is_none() || plan.view.is_some();
     let next = s.next(search, can_expand)?;
     let invariants = s.invariants(search)?;
-    let view = if !can_expand && super::core_ir::all_pruned(&init)? {
+    let view = if !can_expand && super::core_ir::all_pruned(&init, s.control)? {
         None
     } else {
         s.view()?
@@ -642,6 +676,7 @@ enum Trial<T> {
 /// the current walk
 pub(crate) struct Spec<'a> {
     budget: NodeBudget,
+    init_expansion: InitExpansion,
     /// Cumulative node cost spent across speculative constant-mask probes
     fold_spent: u64,
     /// Whether `charge` is currently running inside a speculative constant-mask probe
@@ -740,7 +775,7 @@ impl<'a> Spec<'a> {
     fn new(
         facts: &'a ProgramFacts<'a, 'a>,
         layout: &'a LayoutPlan,
-        unroll: usize,
+        init_expansion: InitExpansion,
         control: Polling<'a>,
     ) -> Self {
         let input = facts.input();
@@ -753,7 +788,8 @@ impl<'a> Spec<'a> {
             budget: NodeBudget::default(),
             fold_spent: 0,
             in_fold_trial: false,
-            unroll,
+            init_expansion,
+            unroll: MAX_UNROLL,
             unrolled: 0,
             control,
             input,
@@ -830,13 +866,13 @@ impl<'a> Spec<'a> {
 
     /// Notes the value of each variable no step changes, where every initial state gives it
     /// the same one
-    fn freeze(&mut self, init: &Action) -> Result<(), DeclineReason> {
+    fn freeze(&mut self, init: &Action) -> Result<(), ControlledError> {
         let frozen: Vec<VarId> = (0..self.vars())
             .map(VarId::from_index)
             .filter(|v| self.facts.frozen.holds(*v))
             .collect();
         if !frozen.is_empty() {
-            let values = super::core_ir::agreed(init, &frozen)?;
+            let values = super::core_ir::agreed(init, &frozen, self.control)?;
             self.fixed = frozen
                 .into_iter()
                 .zip(values)

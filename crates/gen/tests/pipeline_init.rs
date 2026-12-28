@@ -1140,3 +1140,102 @@ V == f",
         }
     }
 }
+
+#[test]
+fn shared_initial_bindings_keep_the_outer_member_slowest() {
+    let case = Case {
+        name: "Ordered",
+        body: r"VARIABLES x, y, z
+Row == x \in 1..193 /\ y \in 1..211 /\ z \in 0..1
+Init == Row \/ (x = 1 /\ y = 1 /\ z = 0) \/ (x = 1 /\ y = 2 /\ z = 2) \/ x = 1 \div 0
+Keep == z # 2
+TypeOK == x \in 1..193 /\ y \in 1..211 /\ z \in 0..2
+Next == UNCHANGED <<x, y, z>>",
+        cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK",
+    };
+    let target = CompileTarget::Cpu(EffectGrant::Denied);
+    let init = evidence(&case, target).unwrap();
+    assert_eq!(init.generated, 81_448);
+    assert_eq!(init.distinct(), 81_446);
+    assert_eq!(init.pruned.len(), 1);
+    assert_eq!(init.pruned[0].at, 81_447);
+    let InitEnd::Fault(fault) = init.end else {
+        panic!("missing final fault")
+    };
+    assert_eq!(fault.after, 81_448);
+    assert_eq!(fault.stage, InitStage::Init);
+    assert_eq!(fault.fault, FaultKind::ModuleError);
+    let pkg = package(&case, target).unwrap();
+    let mut rows = init.words.chunks_exact(init.state_words);
+    for x in 1..=193 {
+        for y in 1..=211 {
+            for z in 0..=1 {
+                let row = rows.next().unwrap();
+                let values = [0, 1, 2].map(|i| pkg.layout().decode_var(row, i).unwrap());
+                assert_eq!(values, [x, y, z].map(warpspec_trace::Val::Int));
+            }
+        }
+    }
+    assert_eq!(rows.next(), Some(&init.words[..init.state_words]));
+    assert_eq!(rows.next(), None);
+}
+
+#[test]
+fn each_initial_write_precedes_the_print_of_its_value() {
+    let case = Case {
+        name: "WritePrint",
+        body: r"VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == x \in 1..3 /\ TLCSet(1, x) /\ PrintT(x)
+Next == UNCHANGED x",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    let init = evidence(&case, CompileTarget::Cpu(EffectGrant::Runtime)).unwrap();
+    assert_eq!(init.end, InitEnd::Complete);
+    assert_eq!(init.generated, 3);
+    assert_eq!(init.start.len(), 6);
+    for ((at, expected), actions) in [(0, 1), (1, 2), (2, 3)]
+        .into_iter()
+        .zip(init.start.as_chunks::<2>().0)
+    {
+        let [
+            (
+                write,
+                InitAction::WriteRegister {
+                    key: StartupRegister::Index(1),
+                    value,
+                },
+            ),
+            (print, InitAction::PrintT { value: shown }),
+        ] = actions
+        else {
+            panic!("expected a write and print at {at}")
+        };
+        assert_eq!((*write, *print), (InitEffect::Own(at), InitEffect::Own(at)));
+        assert_eq!(as_int(&Reader, value).unwrap(), expected);
+        assert_eq!(shown, value);
+    }
+}
+
+#[test]
+fn a_folded_register_read_prevents_shared_expansion() {
+    let case = Case {
+        name: "ReadRegister",
+        body: r"VARIABLES x, y, z
+Row == x \in 1..193 /\ y \in 1..211 /\ z \in 0..1
+ASSUME TLCSet(1, 0)
+Init == Row /\ TLCGet(1) = 0
+Keep == z # 2
+TypeOK == x \in 1..193 /\ y \in 1..211 /\ z \in 0..2
+Next == UNCHANGED <<x, y, z>>",
+        cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK",
+    };
+    let result = evidence(&case, CompileTarget::Cpu(EffectGrant::Runtime));
+    assert!(
+        matches!(
+            result,
+            Err(LowerError::Declined(DeclineReason::Expansion(_)))
+        ),
+        "{result:?}"
+    );
+}

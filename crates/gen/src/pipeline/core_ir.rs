@@ -45,8 +45,10 @@ use std::ops::ControlFlow;
 
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
+use warpspec_value::ResourceStop;
 use warpspec_value::canon::{CanonValue, Node};
 
+use super::control::{ControlledError, Polling};
 use super::types::DeclineReason;
 pub use super::types::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, SetExpr,
@@ -474,13 +476,37 @@ fn init_judge(
     }
 }
 
-/// Stream each occurrence to the packer without materializing a second copy
-/// of the initial state space
+/// Bound every pass over the same occurrences, including the proofs before packing
+fn init_events(
+    init: &Action,
+    control: Polling<'_>,
+    mut emit: impl FnMut(InitEvent) -> Result<(), DeclineReason>,
+) -> Result<(), ControlledError> {
+    const MAX_INIT_STATES: u64 = 1 << 20;
+    let mut generated = 0;
+    let _ = walk_init(init, HashMap::new(), control, &mut |event| {
+        if generated > MAX_INIT_STATES {
+            return Err(DeclineReason::ResourceLimit {
+                expr: None,
+                stop: ResourceStop::TooLarge {
+                    what: "the initial states",
+                    size: generated,
+                },
+            });
+        }
+        generated += u64::from(matches!(event, InitEvent::Generated { .. }));
+        emit(event)
+    })?;
+    Ok(())
+}
+
 fn walk_init(
     a: &Action,
     mut p: Temps,
+    control: Polling<'_>,
     emit: &mut impl FnMut(InitEvent) -> Result<(), DeclineReason>,
-) -> Result<ControlFlow<()>, DeclineReason> {
+) -> Result<ControlFlow<()>, ControlledError> {
+    control.tick()?;
     let event = match a {
         Action::Disabled => return Ok(ControlFlow::Continue(())),
         Action::Raise(site) | Action::Generate(Generated::Incomplete { site, .. }) => {
@@ -488,26 +514,26 @@ fn walk_init(
         }
         Action::Do(stmts, rest) => {
             match init_stmts(stmts, &mut p, |e| emit(InitEvent::Effect(e)))? {
-                ControlFlow::Continue(()) => return walk_init(rest, p, emit),
+                ControlFlow::Continue(()) => return walk_init(rest, p, control, emit),
                 ControlFlow::Break(site) => InitEvent::Raise(site),
             }
         }
         Action::Choose(xs) => {
             for x in xs {
-                if walk_init(x, p.clone(), emit)?.is_break() {
+                if walk_init(x, p.clone(), control, emit)?.is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
             }
             return Ok(ControlFlow::Continue(()));
         }
         Action::If { cond, then, els } => {
-            return walk_init(if truth(&p, cond)? { then } else { els }, p, emit);
+            return walk_init(if truth(&p, cond)? { then } else { els }, p, control, emit);
         }
         Action::ForEach { plan, body } => {
             let mut domains = Vec::with_capacity(plan.bounds.len());
             for b in &plan.bounds {
                 let Domain::Set(set) = &b.domain else {
-                    return Err(dynamic_init());
+                    return Err(dynamic_init().into());
                 };
                 match value(&p, set)?.node() {
                     Node::Set(xs) => domains.push((b.elem, xs.to_vec())),
@@ -517,12 +543,14 @@ fn walk_init(
                     | Node::Model(_)
                     | Node::Seq(_)
                     | Node::Rec(_)
-                    | Node::Fun(_) => return Err(dynamic_init()),
+                    | Node::Fun(_) => return Err(dynamic_init().into()),
                 }
             }
-            return each_context(&domains, &mut p, &mut |p| walk_init(body, p.clone(), emit));
+            return each_context(&domains, &mut p, &mut |p| {
+                walk_init(body, p.clone(), control, emit)
+            });
         }
-        Action::Found => return Err(dynamic_init()),
+        Action::Found => return Err(dynamic_init().into()),
         Action::Generate(Generated::Complete { state, judge }) => {
             let values = state
                 .iter()
@@ -557,8 +585,8 @@ fn walk_init(
 fn each_context(
     domains: &[(TempId, Vec<CanonValue>)],
     p: &mut Temps,
-    f: &mut dyn FnMut(&mut Temps) -> Result<ControlFlow<()>, DeclineReason>,
-) -> Result<ControlFlow<()>, DeclineReason> {
+    f: &mut dyn FnMut(&mut Temps) -> Result<ControlFlow<()>, ControlledError>,
+) -> Result<ControlFlow<()>, ControlledError> {
     let Some(((elem, members), inner)) = domains.split_last() else {
         return f(p);
     };
@@ -572,9 +600,12 @@ fn each_context(
 }
 
 /// Whether the walk of Init ends with an error before it generates a state
-pub(super) fn init_only_fails(init: &Action) -> Result<bool, DeclineReason> {
+pub(super) fn init_only_fails(
+    init: &Action,
+    control: Polling<'_>,
+) -> Result<bool, ControlledError> {
     let mut first = None;
-    let _ = walk_init(init, HashMap::new(), &mut |event| {
+    init_events(init, control, |event| {
         match event {
             InitEvent::Effect(_) => {}
             InitEvent::Generated { .. } => first = first.or(Some(false)),
@@ -589,9 +620,10 @@ pub(super) fn init_only_fails(init: &Action) -> Result<bool, DeclineReason> {
 pub(super) fn agreed(
     init: &Action,
     vars: &[VarId],
-) -> Result<Vec<Option<CanonValue>>, DeclineReason> {
+    control: Polling<'_>,
+) -> Result<Vec<Option<CanonValue>>, ControlledError> {
     let mut seen: Option<Vec<Option<CanonValue>>> = None;
-    let _ = walk_init(init, HashMap::new(), &mut |event| {
+    init_events(init, control, |event| {
         if let InitEvent::Generated { values, .. } = event {
             let here = vars.iter().map(|v| values.get(v.index()).cloned());
             seen = Some(match seen.take() {
@@ -607,9 +639,9 @@ pub(super) fn agreed(
 }
 
 /// Prove every initial row is discarded before specializing an unreachable VIEW
-pub(super) fn all_pruned(init: &Action) -> Result<bool, DeclineReason> {
+pub(super) fn all_pruned(init: &Action, control: Polling<'_>) -> Result<bool, ControlledError> {
     let mut pruned = true;
-    let _ = walk_init(init, HashMap::new(), &mut |event| {
+    init_events(init, control, |event| {
         if let InitEvent::Generated {
             decision: InitDecision::Keep,
             ..

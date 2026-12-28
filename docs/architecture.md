@@ -8,6 +8,10 @@ The interpreter gives each frozen snapshot a unique `StartupId`. It identifies t
 
 An ASSUME that stops the queue leaves only the original interpreter eligible to finish Init. The compiler also declines record-set membership when it cannot prove that the candidate has a record form: TLC can reject an interval function even when its domain is empty.
 
+When expanding Init exceeds the 250,000-node budget, the compiler can retry once with nested loops over static sets. Each loop binds one stored variable in the original member order. The retry requires Init and its constraints to have no effects or register access. The same walker counts duplicate and pruned assignments and stops at the first fault. Later retries can reduce the expansion of steps and predicates. A filtered Init that still exceeds the budget goes to the interpreter in automatic mode.
+
+For membership in a function set, the compiler can list products of finite scalar sets and constant integer intervals. Each factor and the whole product must fit the enumeration limit. It checks domain equality before it tests the values in key order.
+
 Compiled counts distinguish assignments from distinct states. A lazy union returned by an operator can assign the same successor twice. In contrast, TLC flattens an enumeration of enumerated sets under `UNION` and removes duplicates before assignment.
 
 `bind_claim` checks the request and binds the registers and seen states to the run. Each table needs either data from the same name store or proof that the finalizers and trace recovery cannot read it. A supplied seen set must contain exactly one row per distinct state.
