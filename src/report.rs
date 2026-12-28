@@ -18,6 +18,7 @@ use crate::dispatch::{CheckEffects, Engine, Path};
 use crate::progress::{self, Deepening, Human, Reporter, Search};
 use crate::request::{Backend, Cpu, Mode, Request};
 pub(crate) use answer::Answer;
+use answer::ResolveStop;
 use diagnostics::Diagnostics;
 pub(crate) use render::tlc;
 use render::{Finished, Render, json::Json, text::Text, tlc::Tlc};
@@ -573,7 +574,10 @@ impl Output {
         }
         let resolved = match answer.resolve(self) {
             Ok(resolved) => resolved,
-            Err(why) => {
+            Err(ResolveStop::Verdict(why)) => {
+                return stop::show(self, &Stop::Unsupported(why), startup, StopExtras::None);
+            }
+            Err(ResolveStop::Checks(why)) => {
                 let checks = StopExtras::Checks(answer.final_checks());
                 return stop::show(self, &Stop::Unsupported(why), startup, checks);
             }
@@ -797,5 +801,145 @@ mod tests {
             let found = &report["tier0"];
             assert_eq!(json!([found["outcome"], found["reason"]]), tier0, "{name}");
         }
+    }
+
+    #[test]
+    fn verdict_stop_omits_postcondition_and_check_prints() {
+        use std::collections::BTreeMap;
+        use warpspec_abi::check_order::ReplayCheck;
+        use warpspec_interp::{
+            CheckError, CheckMessages, Draws, FinalReport, Finalized, InvariantErrorAt,
+            PendingWrites, PostconditionOutcome, Postconditions, PrintEntry, PrintLog, PrintPhase,
+            Replay, Report, Stats, Transcript, Verdict, WitnessOutcome,
+        };
+        use warpspec_value::TlcError;
+
+        const CHILD: &str = "WARPSPEC_TEST_RESOLVE_STOP";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let startup = vec![vec!["\"startup\"".into()]];
+            let prints: PrintLog = [
+                PrintEntry {
+                    phase: PrintPhase::Constants,
+                    values: vec!["\"startup\"".into()],
+                },
+                PrintEntry {
+                    phase: PrintPhase::Search,
+                    values: vec!["\"search\"".into()],
+                },
+                PrintEntry {
+                    phase: PrintPhase::Checks,
+                    values: vec!["\"post ran\"".into()],
+                },
+            ]
+            .into_iter()
+            .collect();
+            let (verdict, held) = if mode == "verdict" {
+                (
+                    Verdict::InvariantError {
+                        at: InvariantErrorAt::Successor(Replay::Raised {
+                            check: ReplayCheck::Invariant,
+                            kind: None,
+                        }),
+                        invariant: "Inv".into(),
+                        message: CheckError::Raised(TlcError::Eval("unknown exit".into())),
+                    },
+                    PostconditionHeld::True,
+                )
+            } else {
+                (
+                    Verdict::Passed,
+                    PostconditionHeld::Refused("cannot evaluate postcondition".into()),
+                )
+            };
+            let report = FinalReport {
+                report: Report {
+                    messages: CheckMessages::default(),
+                    pending_writes: PendingWrites::default(),
+                    verdict,
+                    stats: Stats::default(),
+                    trace: None,
+                    prints,
+                    notes: Vec::new(),
+                    changed_world: false,
+                    under_symmetry: None,
+                    draws: Draws::default(),
+                    init_diagnostic: None,
+                    replay_inputs: Err("not needed".into()),
+                    coverage: None,
+                    dump: None,
+                    possible: None,
+                    regs: BTreeMap::new(),
+                    finalized: None,
+                },
+                finalized: Finalized {
+                    alias: None,
+                    witness: WitnessOutcome::NotScheduled,
+                    postconditions: Postconditions::Ran {
+                        outcomes: vec![PostconditionOutcome {
+                            kind: CheckKind::Postcondition,
+                            name: "Post".into(),
+                            at: "line 1".into(),
+                            held,
+                        }],
+                    },
+                    transcript: Transcript::default(),
+                    trace_dumps: Vec::new(),
+                },
+                simulation: None,
+            };
+            let output = Output {
+                json: true,
+                ..Default::default()
+            };
+            let effects = CheckEffects::new().unwrap();
+            assert_eq!(
+                output.show(Ok(Completion::finished(report)), startup, &effects),
+                ExitCode::FAILURE
+            );
+            return;
+        }
+
+        let verdict_stop = child_report(
+            "verdict_stop_omits_postcondition_and_check_prints",
+            CHILD,
+            "verdict",
+        );
+        assert_eq!(verdict_stop["result"], "stopped", "{verdict_stop}");
+        assert_eq!(verdict_stop["exit_code"], 1, "{verdict_stop}");
+        assert_eq!(
+            verdict_stop["prints"],
+            json!(["\"startup\""]),
+            "{verdict_stop}"
+        );
+        assert!(verdict_stop["postcondition"].is_null(), "{verdict_stop}");
+        for key in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+            assert!(verdict_stop[key].is_null(), "{verdict_stop}");
+        }
+
+        let checks_stop = child_report(
+            "verdict_stop_omits_postcondition_and_check_prints",
+            CHILD,
+            "checks",
+        );
+        assert_eq!(checks_stop["result"], "stopped", "{checks_stop}");
+        assert_eq!(checks_stop["exit_code"], 1, "{checks_stop}");
+        assert_eq!(
+            checks_stop["prints"],
+            json!(["\"startup\""]),
+            "{checks_stop}"
+        );
+        assert_eq!(
+            checks_stop["postcondition"]["checked"][0]["name"], "Post",
+            "{checks_stop}"
+        );
+        assert_eq!(
+            checks_stop["postcondition"]["checked"][0]["outcome"], "refused",
+            "{checks_stop}"
+        );
+        assert_eq!(
+            checks_stop["postcondition"]["printed"],
+            json!(["\"post ran\""]),
+            "{checks_stop}"
+        );
     }
 }

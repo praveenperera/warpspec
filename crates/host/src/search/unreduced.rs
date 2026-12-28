@@ -430,4 +430,175 @@ mod tests {
         assert!(check_ordered_walk(OrderedWalk::Missing, 0).is_err());
         assert!(check_ordered_walk(OrderedWalk::Malformed, 0).is_err());
     }
+
+    /// Two-word spec whose initial states are the raw preimages of `0` under `state_fp` and
+    /// `state_fp_hi`, each with a self-loop transition
+    struct ZeroPreimageSpec;
+
+    impl Spec for ZeroPreimageSpec {
+        const W: usize = 2;
+        type St = [u64; 2];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "zero_preimage_unreduced",
+                code: ModelCode::Generated(b"zero_preimage_unreduced"),
+                check_deadlock: true,
+                symmetry: true,
+                init_generated: 2,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["m", "s"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: live_meta(),
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 2]; 2] = [
+                [0, 0xe9e0_033e_3bad_af36],
+                [0, 0xc25a_bb1c_bd5e_0221],
+            ];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0], w[1]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(_: &Self::St, _: bool, _: &mut K) -> u32 {
+            0
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            (s[0] ^ s[1]).max(1)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s).rotate_left(17).max(1)
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, i: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[i] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, i: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[i].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned")
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            bail!("no pruned")
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned")
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            bail!("no pruned")
+        }
+
+        fn overflow_action(_: &Self::St, _: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            bail!("no overflow")
+        }
+
+        fn ordered_builds(
+            s: &Self::St,
+            visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool,
+        ) -> OrderedWalk {
+            let _ = visit(OrderedBuild {
+                slot: 0,
+                copies: 1,
+                cursor: &[0],
+                outcome: BuildOutcome::Kept,
+                state: s,
+            });
+            OrderedWalk::Walked(1)
+        }
+    }
+
+    #[test]
+    fn unreduced_check_terminates_on_zero_fingerprint_preimages() {
+        for storage in [
+            Storage::default(),
+            Storage {
+                table: crate::storage::Table::Wide,
+                ..Default::default()
+            },
+        ] {
+            match check::<ZeroPreimageSpec>(&storage).expect("unreduced check") {
+                Outcome::Passed { stats } => {
+                    assert_eq!(stats.states, 2);
+                    assert_eq!(stats.edges, 2);
+                }
+                Outcome::Lasso { .. } => panic!("unexpected lasso"),
+                Outcome::Full(stop) => panic!("unexpected capacity stop: {stop:?}"),
+            }
+        }
+    }
 }

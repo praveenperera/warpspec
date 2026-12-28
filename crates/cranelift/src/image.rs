@@ -511,18 +511,17 @@ impl Image {
     }
 
     /// Appends the image to `out`
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        put_bytes(out, &self.bytes);
-        put_u32(out, self.funcs.len() as u32);
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        put_bytes(out, &self.bytes)?;
+        put_len(out, self.funcs.len(), "exported function count")?;
         for (n, off) in &self.funcs {
-            put_bytes(out, n.as_bytes());
+            put_bytes(out, n.as_bytes())?;
             put_u32(out, *off);
         }
-        put_bytes(
-            out,
-            &self.imports.iter().map(|i| i.code()).collect::<Vec<u8>>(),
-        );
+        let imports: Vec<u8> = self.imports.iter().map(|i| i.code()).collect();
+        put_bytes(out, &imports)?;
         put_u32(out, self.imports_at);
+        Ok(())
     }
 
     /// The image `encode` appended at the front of `r`, checked so that loading it never
@@ -741,9 +740,16 @@ pub(crate) fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
-    put_u32(out, b.len() as u32);
+pub(crate) fn put_len(out: &mut Vec<u8>, len: usize, what: &str) -> Result<(), String> {
+    let n = u32::try_from(len).map_err(|_| format!("{what} length {len} exceeds u32::MAX"))?;
+    put_u32(out, n);
+    Ok(())
+}
+
+pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), String> {
+    put_len(out, b.len(), "byte section")?;
     out.extend_from_slice(b);
+    Ok(())
 }
 
 /// Reads what `put_u32` and `put_bytes` wrote, refusing to read past the end
@@ -797,6 +803,22 @@ mod tests {
                 .expect("out-of-range import table must fail load");
             assert_eq!(err.item, "module");
             assert!(err.reason.contains("import table"), "{err}");
+        }
+    }
+
+    #[test]
+    fn put_len_rejects_lengths_over_u32_max() {
+        let mut out = Vec::new();
+        assert_eq!(put_len(&mut out, u32::MAX as usize, "section"), Ok(()));
+        assert_eq!(out, u32::MAX.to_le_bytes());
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let before = out.clone();
+            let err = put_len(&mut out, u32::MAX as usize + 1, "section")
+                .expect_err("length past u32::MAX must fail");
+            assert!(err.contains("exceeds u32::MAX"), "{err}");
+            assert_eq!(out, before);
         }
     }
 
