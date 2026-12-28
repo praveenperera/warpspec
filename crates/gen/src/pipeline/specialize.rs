@@ -99,6 +99,13 @@ enum InitExpansion {
     ShareStored,
 }
 
+/// All Init loop trials share one allowance, including abandoned and nested walks
+#[derive(Default)]
+struct InitTrials {
+    work: NodeBudget,
+    active: bool,
+}
+
 /// Init has its own expansion limit. Only a complete Init can enter the search retry loop
 pub(super) fn unrolled<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
@@ -678,6 +685,7 @@ enum Trial<T> {
 /// the current walk
 pub(crate) struct Spec<'a> {
     budget: NodeBudget,
+    init_trials: InitTrials,
     init_expansion: InitExpansion,
     /// Cumulative node cost spent across speculative constant-mask probes
     fold_spent: u64,
@@ -788,6 +796,7 @@ impl<'a> Spec<'a> {
         );
         let mut s = Spec {
             budget: NodeBudget::default(),
+            init_trials: InitTrials::default(),
             fold_spent: 0,
             in_fold_trial: false,
             init_expansion,
@@ -842,6 +851,12 @@ impl<'a> Spec<'a> {
         let cost = u64::try_from(n).unwrap_or(u64::MAX);
         if self.in_fold_trial {
             self.fold_spent = self.fold_spent.saturating_add(cost);
+        }
+        if self.init_trials.active {
+            self.init_trials
+                .work
+                .charge(cost)
+                .map_err(DeclineReason::from)?;
         }
         self.budget
             .charge(cost)
@@ -997,6 +1012,29 @@ impl<'a> Spec<'a> {
                 self.forget(mark);
                 Err(h)
             }
+        }
+    }
+
+    /// Keep a shared Init body only if it can run for every member. Charge the
+    /// selected code to the model and never refund the separate trial allowance
+    fn init_trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<Option<T>>) -> R<Option<T>> {
+        if self.init_trials.work.charge(1).is_err() {
+            return Ok(None);
+        }
+        let outer = std::mem::replace(&mut self.init_trials.active, true);
+        let mark = self.mark();
+        let saved = (self.budget, self.unrolled);
+        let result = f(self);
+        self.init_trials.active = outer;
+        if let Ok(Some(body)) = result {
+            self.keep(mark);
+            return Ok(Some(body));
+        }
+        self.forget(mark);
+        (self.budget, self.unrolled) = saved;
+        match result {
+            Err(h @ Halt::Halted(_)) => Err(h),
+            _ => Ok(None),
         }
     }
 

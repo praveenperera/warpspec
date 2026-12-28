@@ -1142,6 +1142,81 @@ V == f",
 }
 
 #[test]
+fn dependent_initial_bindings_leave_room_for_independent_loops() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE";
+    // TLC counts every initial candidate, including those dropped by Limit
+    for (name, body, cfg, initial, distinct) in [
+        (
+            "InitSpeculativeBurn",
+            r"VARIABLES a, b, c
+Init == a \in 1..2 /\ b \in 1..200 /\ c \in 1..200 /\ a = 1
+Next == UNCHANGED <<a, b, c>>",
+            cfg,
+            40_000,
+            40_000,
+        ),
+        (
+            "InitShareRetryBurn",
+            r"VARIABLES a, b, c, d, e, f, g
+Init == a \in 1..2 /\ b \in 1..8 /\ c \in 1..8 /\ d \in 1..8
+                   /\ e \in 1..8 /\ f \in 1..8 /\ g \in 1..8 /\ a = 1
+Next == UNCHANGED <<a, b, c, d, e, f, g>>",
+            cfg,
+            262_144,
+            262_144,
+        ),
+        (
+            "InitConstraintBurn",
+            r"VARIABLES a, b, c
+Init == a \in 1..2 /\ b \in 1..200 /\ c \in 1..200
+Limit == a = 1
+Next == UNCHANGED <<a, b, c>>",
+            "INIT Init\nNEXT Next\nCONSTRAINT Limit\nCHECK_DEADLOCK FALSE",
+            80_000,
+            40_000,
+        ),
+        // the first trial spends its allowance on an unreachable branch.
+        // with static members, the fallback never visits that branch
+        (
+            "FalseBranch",
+            r"VARIABLES a, b, c
+Init == a \in 1..257 /\ IF a % 300 = 0 THEN b \in 1..250 /\ c \in 1..250 /\ a = 1 ELSE b = 0 /\ c = 0
+Next == UNCHANGED <<a, b, c>>",
+            cfg,
+            257,
+            257,
+        ),
+    ] {
+        let spec = write(&Case { name, body, cfg }, dir.path());
+        let out = Command::new(binary())
+            .args([
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                "1",
+                "--json",
+                "--cache-dir",
+            ])
+            .arg(dir.path())
+            .arg(spec)
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{name}: {v}");
+        assert_eq!(v["result"], "ok", "{name}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+        let stats = &v["stats"];
+        assert_eq!(stats["init_generated"], initial, "{name}: {v}");
+        assert_eq!(stats["generated"], initial + distinct, "{name}: {v}");
+        assert_eq!(stats["distinct"], distinct, "{name}: {v}");
+        assert_eq!(stats["depth"], 1, "{name}: {v}");
+    }
+}
+
+#[test]
 fn shared_initial_bindings_keep_the_outer_member_slowest() {
     let case = Case {
         name: "Ordered",

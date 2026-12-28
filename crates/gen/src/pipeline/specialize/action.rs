@@ -79,10 +79,16 @@ pub(super) enum Cont<'a> {
 }
 
 impl<'a> Cont<'a> {
-    /// Skip a speculative loop when a later conjunct already names its index.
-    /// A hidden dependency still has to pass the loop body's usual checks
+    /// A constraint runs at the end of the same continuation. Keep its inputs
+    /// static too, so it can fold before trying to loop over other bindings
     fn mentions(&self, spec: &Spec<'a>, v: VarId) -> R<bool> {
-        let mut pending = Vec::new();
+        let mut pending: Vec<_> = spec
+            .input
+            .checks
+            .constraints
+            .iter()
+            .map(|c| c.expr)
+            .collect();
         let mut rest = self;
         while let Self::Then(e, _, next) = rest {
             pending.push(*e);
@@ -739,9 +745,11 @@ impl<'a> Spec<'a> {
             Stream::Static(ms) => {
                 if st.mode == Mode::Init
                     && matches!(binding, Binding::Stored)
-                    && (ms.len() > LOOPED
-                        || (self.init_expansion == InitExpansion::ShareStored && ms.len() > 1))
-                    && let Some(each) = self.assign_each(v, &ms, &k, &st)?
+                    && match self.init_expansion {
+                        InitExpansion::ShareStored => ms.len() > 1 && !k.mentions(self, v)?,
+                        InitExpansion::Standard | InitExpansion::CanShare => ms.len() > LOOPED,
+                    }
+                    && let Some(each) = self.init_trial(|s| s.assign_each(v, &ms, &k, &st))?
                 {
                     return Ok(each);
                 }
@@ -797,41 +805,28 @@ impl<'a> Spec<'a> {
             return Ok(None);
         }
         let set = CoreVal::Static(set);
-        let mark = self.mark();
         let sort = sorts::elem(&sorts::of(&set));
         let elem = self.b.fresh_temp(sort.clone());
         let x = CoreVal::Dynamic(elem, sort.clone());
-        let body = self.region(|s| s.assign(v, x, &Binding::Stored, k.clone(), st.clone()));
+        let body = self.region(|s| s.assign(v, x, &Binding::Stored, k.clone(), st.clone()))?;
         let mut plain = true;
-        if let Ok(body) = &body {
-            each_action_stmt(body, &mut |s| {
-                plain &= self.init_expansion != InitExpansion::ShareStored
-                    && matches!(s, Stmt::Effect { .. });
-            });
+        each_action_stmt(&body, &mut |s| {
+            plain &= self.init_expansion != InitExpansion::ShareStored
+                && matches!(s, Stmt::Effect { .. });
+        });
+        if !plain {
+            return Ok(None);
         }
-        match body {
-            Ok(body) if plain => {
-                self.keep(mark);
-                Ok(Some(Action::ForEach {
-                    plan: LoopPlan::Enumerate(IterPlan {
-                        bounds: vec![PlanBound {
-                            elem,
-                            sort,
-                            domain: Domain::Set(set),
-                        }],
-                    }),
-                    body: Box::new(body),
-                }))
-            }
-            Err(h @ Halt::Halted(_)) => {
-                self.forget(mark);
-                Err(h)
-            }
-            Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
-                self.forget(mark);
-                Ok(None)
-            }
-        }
+        Ok(Some(Action::ForEach {
+            plan: LoopPlan::Enumerate(IterPlan {
+                bounds: vec![PlanBound {
+                    elem,
+                    sort,
+                    domain: Domain::Set(set),
+                }],
+            }),
+            body: Box::new(body),
+        }))
     }
 
     /// `\E` in an action: each context of the bounds walks the body in TLC's order, its
