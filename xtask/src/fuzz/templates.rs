@@ -1302,10 +1302,28 @@ impl Template {
         use Check::*;
         match self {
             Self::SimulationOrder => vec![Simulate, Generate],
-            // only the compatibility CLI checks arithmetic at TLC's signed 32-bit limit
+            // check the compatibility CLI's exit code after a continued overflow
             Self::QueryOverflow => vec![ContinueTlc],
-            Self::InitOrder => vec![Bfs, Jit, Interp, ColdAuto, Threads],
-            Self::PrunedAction => vec![Bfs, Jit, Interp, ColdAuto, Threads, Compact, Spill],
+            Self::InitOrder => vec![
+                Bfs,
+                Jit,
+                Interp,
+                ColdAuto,
+                Threads,
+                ThreadsJit,
+                ThreadsInterp,
+            ],
+            Self::PrunedAction => vec![
+                Bfs,
+                Jit,
+                Interp,
+                ColdAuto,
+                Threads,
+                ThreadsJit,
+                ThreadsInterp,
+                Compact,
+                Spill,
+            ],
             Self::ContinuedDeadlock => {
                 vec![Bfs, Jit, Interp, ColdAuto, ContinueDeadlock, ContinueTlc]
             }
@@ -1449,7 +1467,40 @@ Inv == /\ ((Min + x) ^^ 2147483647) = -x - 1
     )
 }
 
+// leave the random stream of the other cases unchanged, including the fixed seed fixtures
+fn draw_boundary(rng: &mut Rng) -> bool {
+    if matches!(rng.clone().below(11), 0 | 2) {
+        rng.next_u64();
+        true
+    } else {
+        false
+    }
+}
+
 fn bag_queries(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let (bound, domain) =
+            *rng.pick(&[("0", "non_set"), ("Nat", "infinite"), ("1..3", "finite")]);
+        let (use_bag, feature) = if rng.chance(1, 2) {
+            ("BagToSet(B) = 1..3", "bag_to_set")
+        } else {
+            ("<<BagToSet(B), TRUE>>[2]", "discarded_bag_to_set")
+        };
+        let mut case = small_case(
+            ", Bags",
+            format!(
+                r"Init == x = 1
+B == [i \in {bound} |-> x]
+Next == UNCHANGED x
+Inv == {use_bag}"
+            ),
+            "INVARIANT Inv\n",
+            false,
+            feature,
+        );
+        case.features.insert(domain);
+        return case;
+    }
     let n = rng.range(2, 12);
     let (feature, next, check) = match rng.below(6) {
         0 => ("bad_total", "BagCardinality(<<N, x>>)", "~IsABag(<<N, x>>)"),
@@ -1514,6 +1565,29 @@ Next == ({expr}) > 0 /\ UNCHANGED x"
 }
 
 fn init_order(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        // more than one full worker window, without VIEW, symmetry or a time bound
+        let n = rng.range(2048, 3072);
+        let (feature, action) = *rng.pick(&[
+            ("init_enabled", r"x' = x /\ L = 1"),
+            ("init_prime", r"x' = x /\ L' = 1"),
+            ("init_unchanged", r"UNCHANGED x /\ L' = 1"),
+            ("init_composition", r"(x' = x) \cdot (x' = x /\ L' = 1)"),
+            ("init_nested", r"x' = x /\ ENABLED (x' = x /\ L' = 1)"),
+        ]);
+        return small_case(
+            "",
+            format!(
+                r#"L == TLCGet("level")
+Init == x \in 1..{n} /\ ENABLED ({action})
+Next == UNCHANGED x
+Inv == x > 0"#
+            ),
+            "INVARIANT Inv\n",
+            false,
+            feature,
+        );
+    }
     let n = rng.range(2, 12);
     let (feature, init, check, config) = match rng.below(8) {
         0 => (
@@ -2148,6 +2222,38 @@ enum KeyClass {
 }
 
 fn override_spec(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let (feature, key, update, expected) = *rng.pick(&[
+            (
+                "alternating_update",
+                r#""b""#,
+                r#"[v EXCEPT !["a"]["b"] = @ + 1]"#,
+                "x",
+            ),
+            (
+                "missing_outer",
+                r#""b""#,
+                r#"[v EXCEPT !["absent"][0] = 1]"#,
+                "0",
+            ),
+            ("model_key", "m", r#"[v EXCEPT !["a"][m] = @ + 1]"#, "x"),
+        ]);
+        let body = format!(
+            r#"CONSTANT m
+VARIABLES x, v
+Init == x = 0 /\ v = [a |-> ({key} :> 0)]
+Next == x < 3 /\ x' = x + 1
+        /\ v' = IF x % 2 = 0 THEN ("a" :> ({update}).a)
+                ELSE [a |-> ({update})["a"]]
+Inv == DOMAIN v = {{"a"}} /\ v.a[{key}] = {expected}
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&["m = m".into()], &["Inv".into()], "", false),
+            features: BTreeSet::from(["override", feature]),
+        };
+    }
     let mut features = BTreeSet::from(["override"]);
     if rng.chance(1, 12) {
         let (feature, init_n, inv) = match rng.below(6) {
@@ -2870,7 +2976,55 @@ fn hostile_spec(rng: &mut Rng) -> TextSpec {
     }
 }
 
+fn fork_width(rng: &mut Rng) -> i64 {
+    let bits = i64::from(warpspec_abi::packed::MULT_MAX.ilog2()) + 1;
+    rng.range(bits - 1, bits + 1)
+}
+
 fn multiplicity_spec(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let width = fork_width(rng);
+        // an invariant error stops even -continue on the first of the wide fork's copies
+        let (feature, choice, next, inv) = *rng.pick(&[
+            (
+                "packed_successor",
+                r"(TRUE \/ TRUE)",
+                r"x = 0 /\ Fork /\ x' \in {1, 2}",
+                r"1 \div (1 - x) > 0",
+            ),
+            (
+                "packed_disabled",
+                r"(i < Width /\ (i <= 3 \/ i > 3 \/ i <= 3))",
+                r"x = 0 /\ x' = 1 /\ Fork",
+                "x = 0",
+            ),
+            (
+                "packed_enabled",
+                r"(TRUE \/ TRUE)",
+                r"x < 2 /\ x' = x + 1",
+                r"x < 2 \/ ~ENABLED (Fork /\ x' = 1)",
+            ),
+            (
+                "packed_after",
+                r"(TRUE \/ TRUE)",
+                r"x < 2 /\ x' = x + 1",
+                r"ENABLED (x' = 1 /\ Fork)",
+            ),
+        ]);
+        return small_case(
+            "",
+            format!(
+                r"Width == {width}
+Fork == \A i \in 1..Width : {choice}
+Init == x = 0
+Next == {next}
+Inv == {inv}"
+            ),
+            "INVARIANT Inv\n",
+            false,
+            feature,
+        );
+    }
     let mut features = BTreeSet::from(["multiplicity"]);
     if rng.chance(1, 8) {
         // fingerprinting normalizes a state's enumerations and keeps a lazy union lazy, and a
@@ -3160,6 +3314,24 @@ fn runtime_set(rng: &mut Rng, elems: SetElems) -> String {
 /// Tuples of runtime sets lengthened by `\o` and `Append` (#450), whose length the
 /// generated model must not fix from `Init`'s tuple
 fn runtime_set_tuple_spec(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let inv = rng.pick(&[
+            r#"x \in {"ab"}"#,
+            r#""ab" \in {x}"#,
+            r#"x \in {<<"a","b">>}"#,
+        ]);
+        return small_case(
+            "",
+            format!(
+                r#"Init == x = <<"a","b">>
+Next == UNCHANGED x
+Inv == {inv}"#
+            ),
+            "INVARIANT Inv\n",
+            false,
+            "tuple_string_membership",
+        );
+    }
     let mut features = BTreeSet::from(["runtime_set_tuple"]);
     if rng.chance(1, 5) {
         // a nested sequence makes the outer tuple intern its packed sets
@@ -4967,6 +5139,28 @@ Taut == IF TRUE THEN TRUE ELSE <>FALSE
 /// and a printing Next a safety-temporal check runs again on a state it revisits, beside
 /// `Next` and `Inv` evaluation errors
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let width = fork_width(rng);
+        let fairness = rng.pick(&["WF", "SF"]);
+        let action = rng.pick(&[r"Fork /\ x' = x + 1", r"x' = x + 1 /\ Fork"]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    r"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Fork == \A i \in 1..{width} : (TRUE \/ TRUE)
+Step == x < 2 /\ {action}
+Spec == Init /\ [][Next]_x /\ {fairness}_x(Step)
+Live == <>(x = 2)
+"
+                ),
+            ),
+            cfg: "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n".into(),
+            features: BTreeSet::from(["temporal", "packed_fairness"]),
+        };
+    }
     if rng.clone().below(24) == 5 {
         rng.next_u64();
         return folded_beside_action(rng);
@@ -5745,6 +5939,9 @@ mod tests {
         );
         let o = features(Template::Override);
         for f in [
+            "alternating_update",
+            "model_key",
+            "missing_outer",
             "compound_domain",
             "override_membership",
             "override_print",
@@ -5823,6 +6020,10 @@ mod tests {
         assert!(features(Template::RuntimeClassSet).contains("empty_interval_record"));
         let m = features(Template::Multiplicity);
         for f in [
+            "packed_successor",
+            "packed_disabled",
+            "packed_enabled",
+            "packed_after",
             "bare_union",
             "mixed_union",
             "named_union",
@@ -5859,6 +6060,8 @@ mod tests {
             (
                 Template::BagQueries,
                 &[
+                    "bag_to_set",
+                    "discarded_bag_to_set",
                     "bag_lookup",
                     "bad_count",
                     "bad_total",
@@ -5873,6 +6076,11 @@ mod tests {
             (
                 Template::InitOrder,
                 &[
+                    "init_enabled",
+                    "init_prime",
+                    "init_nested",
+                    "init_composition",
+                    "init_unchanged",
                     "late_init",
                     "eval_init",
                     "pruned_invariant",
@@ -5969,6 +6177,7 @@ mod tests {
             (
                 Template::RuntimeSetTuple,
                 &[
+                    "tuple_string_membership",
                     "append",
                     "concat",
                     "tail",
@@ -6064,6 +6273,7 @@ mod tests {
             (
                 Template::Temporal,
                 &[
+                    "packed_fairness",
                     "print_before_fault",
                     "printing_faults",
                     "failing_writes",

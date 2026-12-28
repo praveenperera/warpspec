@@ -52,7 +52,7 @@ on:
         default: false
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id)) || github.sha }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -336,11 +336,6 @@ jobs:
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           echo "WARPSPEC_TEST_CACHE_DIR=$RUNNER_TEMP/cli-test-cache" >> "$GITHUB_ENV"
           cargo test --locked -p warpspec --test soundness_audit --no-run
-      - name: Check the Linux release inventory
-        if: startsWith(matrix.shard, '1/')
-        run: |
-          cargo xtask release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
-          diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
       - name: Fast soundness regressions
         if: startsWith(matrix.shard, '1/')
         timeout-minutes: 3
@@ -359,6 +354,11 @@ jobs:
             cargo fetch-corpus
           fi
           python3 scripts/ci_tests.py affected-audit "$RUNNER_TEMP/modules" "$SHARD"
+      - name: Check the Linux release inventory
+        if: always() && startsWith(matrix.shard, '1/')
+        run: |
+          cargo xtask release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
+          diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
 
   host:
     needs: choose-runner

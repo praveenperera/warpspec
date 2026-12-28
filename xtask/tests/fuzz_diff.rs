@@ -511,7 +511,7 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
         if matches!(t, Template::Temporal | Template::SimulationOrder) {
             continue;
         }
-        // native checks use wider integers, so compare boundary cases in TLC mode
+        // the query overflow campaign exercises the compatibility CLI's continuation
         let (primary, mode) = match t {
             Template::QueryOverflow => (Check::ContinueTlc, TlcMode::ContinueDeadlock),
             _ => (Check::Interp, TlcMode::Bfs),
@@ -615,8 +615,7 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     | (Check::Bfs | Check::Jit | Check::Spill, Template::FilterFault, _) => {
                         result.terminal() == Terminal::Unsupported
                     }
-                    (Check::Interp, Template::FilterFault, 0)
-                    | (Check::ContinueDeadlock, Template::ContinuedDeadlock, 1) => {
+                    (Check::Interp, Template::FilterFault, 0) => {
                         result.terminal() == Terminal::Refused
                     }
                     (Check::Interp | Check::ContinueTlc, _, _)
@@ -664,9 +663,24 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                         || format!("Override {seed} {check:?}: {run:?}"),
                     );
                 }
-                // a comparison is unanswered where either side stopped, so where bfs stops it
-                // would hide an answer the spill run gave: the checked run must itself have
-                // stopped. An automatic run answers through its fallback, checked above
+                if (check, t, seed) == (Check::ContinueDeadlock, Template::ContinuedDeadlock, 1) {
+                    let continued = s.tlc(TlcMode::ContinueDeadlock).unwrap();
+                    let violations = continued.violations.unwrap();
+                    assert_eq!(violations.get("Inv"), Some(&10));
+                    assert_eq!(violations.get("deadlock"), Some(&12));
+                    let run = own_run(&s, check);
+                    assert_eq!(run.outcome, Outcome::Deadlock);
+                    assert_eq!(run.trace, Some(12));
+                    assert_eq!(
+                        run.stats,
+                        Some(Stats {
+                            generated: 12,
+                            distinct: 12,
+                            depth: Some(12)
+                        })
+                    );
+                }
+                // a missing reference alone must not pass for a backend refusal
                 if let CheckResult::Unanswered { why, .. } = &result
                     && check != Check::ColdAuto
                 {
@@ -1044,7 +1058,7 @@ Second == x # 2
     let mut oracles = with_report(dir, 12);
     let report = |x| {
         json!({
-            "result":"violation","exit_code":12,"cpu_backend":"rustc",
+            "result":"violation","exit_code":12,"cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
             "violation":{"kind":"invariant","property":"Second"},
             "trace":[{"action":"Initial predicate","tla":{"x":"0"}},{"action":"Next","tla":{"x":x}}]
         })
@@ -1137,7 +1151,7 @@ Other == <><<x' = x + 1>>_x
     let start = json!({"action":"Initial predicate","tla":{"x":"0"}});
     let finite = |property: &str| {
         json!({
-            "result":"violation","exit_code":12,"cpu_backend":"rustc",
+            "result":"violation","exit_code":12,"cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
             "violation":{"kind":"safety_temporal","property":property},
             "trace":[start],
             "stats":{"generated":2,"distinct":2,"depth":2}
@@ -1190,7 +1204,7 @@ Other == <><<x' = x + 1>>_x
     assert_eq!(reference.outcome, Outcome::Temporal("Eventually".into()));
     assert!(!reference.finite_trace);
     let mut lasso = json!({
-        "result":"violation","exit_code":13,"cpu_backend":"rustc",
+        "result":"violation","exit_code":13,"cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
         "violation":{"kind":"temporal","property":"Eventually"},
         "stats":reference.stats.unwrap(),
         "lasso_trace":{
@@ -1247,7 +1261,7 @@ Taut == TRUE
                 ("Taut", "{2}", false),
             ] {
                 let report = json!({
-                    "result":"violation","exit_code":12,"cpu_backend":"rustc",
+                    "result":"violation","exit_code":12,"cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
                     "violation":{"kind":"safety_temporal","property":property},
                     "trace":[{"action":"Initial predicate","tla":{"x":value}}]
                 });
@@ -1293,7 +1307,7 @@ Live == <>(x = 2)
         .unwrap();
     assert_eq!(reference.outcome, Outcome::Temporal("Live".into()));
     let report = json!({
-        "result":"violation", "exit_code":13, "cpu_backend":"rustc",
+        "result":"violation", "exit_code":13, "cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
         "violation":{"kind":"temporal","property":"Live"},
         "stats":reference.stats.unwrap(),
         "lasso_trace":{"stem":[],"cycle":[

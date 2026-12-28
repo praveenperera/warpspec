@@ -4,6 +4,17 @@ on:
   schedule:
     - cron: "17 8 * * *"
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Audit only this ref or commit SHA (default dispatch commit)
+        type: string
+      shards:
+        description: Audit only these shard numbers, for example 2,5,18 (default all 18)
+        type: string
+
+concurrency:
+  group: nightly-soundness
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -12,12 +23,29 @@ jobs:
   audit:
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
     uses: ./.github/workflows/soundness-audit.yml
+    with:
+      ref: ${{ inputs.ref || '' }}
+      shards: ${{ inputs.shards || '' }}
+
+  summary:
+    needs: audit
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Report all audit shards
+        env:
+          SUMMARY: ${{ needs.audit.outputs.summary }}
+          RESULT: ${{ needs.audit.result }}
+        run: |
+          echo "${SUMMARY:-Audit incomplete: expected 18, completed 0, failed 0, missing 18.}" >> "$GITHUB_STEP_SUMMARY"
+          test -n "$SUMMARY" && test "$RESULT" = success
 
   fuzz:
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
+    if: inputs.ref == '' && inputs.shards == ''
     uses: ./.github/workflows/fuzztla-nightly.yml
 
   windows-tlc:
+    if: inputs.ref == '' && inputs.shards == ''
     runs-on: windows-latest
     timeout-minutes: 120
     env:

@@ -8,6 +8,55 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 #[test]
+fn audit_retry_counts_only_requested_shards_on_one_commit() {
+    let ci = |args: &[&str]| {
+        Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../scripts/ci_tests.py"
+            ))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let matrix = |ids: &str| ci(&["matrix", "--soundness-only", ids]);
+    for invalid in ["0", "19", "1,1", "2,", "-1", "x"] {
+        assert_eq!(matrix(invalid).status.code(), Some(2), "{invalid}");
+    }
+    let plan = String::from_utf8(matrix("2, 18").stdout).unwrap();
+    let plan: Value = serde_json::from_str(plan.trim().strip_prefix("matrix=").unwrap()).unwrap();
+    let jobs = plan["include"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["shard"], "2/18");
+    assert_eq!(jobs[1]["shard"], "18/18");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    let record = |id: u32, text: &str| {
+        let path = tmp.path().join(format!("audit-result-{id}"));
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("result"), text).unwrap();
+    };
+    let summary = |ids| ci(&["audit-summary", dir, "head", ids]);
+    record(1, "head 2/18 success");
+    record(2, "head 18/18 failure");
+    let failed = summary("");
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(
+        String::from_utf8(failed.stdout)
+            .unwrap()
+            .contains("expected 18, completed 1, failed 1, missing 16")
+    );
+    record(2, "base 18/18 success");
+    assert_eq!(summary("2,18").status.code(), Some(2));
+    record(2, "head 18/18 success");
+    assert!(summary("2,18").status.success());
+    assert_eq!(summary("").status.code(), Some(2));
+    record(3, "head 18/18 success");
+    assert_eq!(summary("2,18").status.code(), Some(2));
+}
+
+#[test]
 fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -316,6 +365,6 @@ fn label_changes_cannot_replace_required_checks_with_skips() {
     );
     assert_eq!(
         audit["jobs"]["inventory"]["if"].as_str(),
-        Some("always() && needs.choose-runner.result != 'skipped'")
+        Some("always() && needs.plan.result != 'skipped'")
     );
 }

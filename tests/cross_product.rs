@@ -13,7 +13,8 @@
 //! counterexample goes by the shortest stem into the first fair accepting component the search
 //! completes, not by TLC's lasso (docs/architecture.md), so a lasso cell checks TLC's verdict
 //! and counts, that the lasso is a fair behavior violating the property, and that every backend
-//! and storage mode prints the same lasso
+//! and storage mode prints the same lasso. Separate worker, DFID and seeded simulation
+//! cells check the reported engine and search against TLC faafd17
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -512,6 +513,17 @@ fn check(
     args: &[String],
     env: &[(&str, &str)],
 ) -> (Option<i32>, Value) {
+    check_with_threads(dir, model, backend, "1", args, env)
+}
+
+fn check_with_threads(
+    dir: &Path,
+    model: Model,
+    backend: &str,
+    threads: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+) -> (Option<i32>, Value) {
     let tla = dir.join("X.tla");
     let cfg = dir.join(format!("{}.cfg", model.name()));
     let mut all = vec![
@@ -520,7 +532,7 @@ fn check(
         cfg.to_str().expect("utf-8").into(),
         "--cpu".into(),
         "--threads".into(),
-        "1".into(),
+        threads.into(),
         "--cpu-backend".into(),
         backend.into(),
         "--json".into(),
@@ -1557,17 +1569,30 @@ fn tlc_jar() -> Option<PathBuf> {
 /// Runs TLC on a model with one worker, with `flags`
 fn tlc(jar: &Path, dir: &Path, model: Model, flags: &[&str]) -> Output {
     let meta = dir.join(format!("meta-{}-{}", model.name(), flags.len()));
-    Command::new("java")
+    // a large trace can fill a pipe before the timeout check observes process exit
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut child = Command::new("java")
         .args(["-XX:+UseSerialGC", "-Xmx1g", "-cp"])
         .arg(jar)
         .args(["tlc2.TLC", "-lncheck", "final"])
-        .args(["-workers", "1", "-noGenerateSpecTE", "-metadir"])
+        .args(["-workers", "1", "-cleanup", "-noGenerateSpecTE", "-metadir"])
         .arg(&meta)
         .args(flags)
         .args(["-config", &format!("{}.cfg", model.name()), "X"])
         .current_dir(dir)
-        .output()
-        .expect("run TLC")
+        .stdout(log.reopen().unwrap())
+        .spawn()
+        .expect("run TLC");
+    harness::wait_for_exit(&mut child, std::time::Duration::from_secs(60));
+    let mut out = child.wait_with_output().unwrap();
+    out.stdout = std::fs::read(log.path()).unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line.starts_with("TLC2 Version ") && line.ends_with("(rev: faafd17)")),
+        "expected TLC faafd17: {out:?}"
+    );
+    out
 }
 
 /// Parses TLC's output into the recorded answer's form
@@ -1703,6 +1728,141 @@ fn tlc_traces(text: &str) -> Vec<Vec<Value>> {
     }
     flush(&mut cur, &mut traces);
     traces
+}
+
+#[test]
+fn four_workers_keep_the_recorded_first_failure() {
+    for rep in REPS {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = write_rep(rep, scratch.path());
+        for backend in ["jit", "rustc", "interp"] {
+            let (code, v) = check_with_threads(&dir, Model::Viol, backend, "4", &[], &[]);
+            assert_execution(&v, backend, 4, "exhaustive");
+            let what = format!("{} on four {backend} workers", rep.name);
+            agrees(
+                &what,
+                code,
+                &v,
+                &recorded()[&key(rep, Model::Viol, Extra::None)],
+                Extra::None,
+            );
+        }
+    }
+}
+
+fn assert_execution(v: &Value, backend: &str, threads: u32, mode: &str) {
+    assert_eq!(v["backend"], "cpu", "{v}");
+    assert_eq!(v["cpu_backend"], backend, "{v}");
+    assert_eq!(v["threads"], threads, "{v}");
+    assert_eq!(v["mode"], mode, "{v}");
+}
+
+fn mode_model(body: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let module = format!("---- MODULE X ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{body}\n====\n");
+    std::fs::write(dir.path().join("X.tla"), module).unwrap();
+    std::fs::write(
+        dir.path().join("Pass.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn interpreter_workers_check_the_level_in_each_init_window() {
+    // an unbounded search and two full windows force fresh claims after the first member
+    let dir = mode_model(
+        r#"L == TLCGet("level")
+Init == x \in 1..2048 /\ ENABLED (x' = x /\ L' = 1)
+Next == UNCHANGED x
+Inv == x > 0"#,
+    );
+    let expected = json!({"exit":0,"stats":{"generated":4096,"distinct":2048,"depth":1}});
+    if let Some(jar) = tlc_jar() {
+        let out = tlc(&jar, dir.path(), Model::Pass, &[]);
+        assert_eq!(parse_tlc(&out, dir.path(), Model::Pass, &[]), expected);
+    }
+    for n in [1, 4] {
+        let (code, v) =
+            check_with_threads(dir.path(), Model::Pass, "interp", &n.to_string(), &[], &[]);
+        assert_execution(&v, "interp", n, "exhaustive");
+        assert_eq!(v["result"], "ok", "{v}");
+        agrees("parallel Init", code, &v, &expected, Extra::None);
+    }
+}
+
+#[test]
+fn dfid_and_seeded_simulation_reach_the_recorded_violation() {
+    // a single initial state and successor make the path independent of the random stream
+    let dir = mode_model("Init == x = 0\nNext == x' = x + 1\nInv == x < 2");
+    let trace = [0, 1, 2];
+    for (mode, flags, args) in [
+        ("dfid", &["-dfid", "5"][..], &["--dfid", "5"][..]),
+        (
+            "simulate",
+            &["-simulate", "num=1", "-seed", "7", "-depth", "6"],
+            &[
+                "--simulate",
+                "--num-traces",
+                "1",
+                "--seed",
+                "7",
+                "--depth",
+                "6",
+            ],
+        ),
+    ] {
+        if let Some(jar) = tlc_jar() {
+            let out = tlc(&jar, dir.path(), Model::Pass, flags);
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(12), "{text}");
+            assert!(
+                text.lines()
+                    .any(|l| l == "Error: Invariant Inv is violated."),
+                "{text}"
+            );
+            let states: Vec<i64> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("x = "))
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(states, trace, "{text}");
+            let counts = if mode == "dfid" {
+                "4 states generated, 3 distinct states found."
+            } else {
+                "The number of states generated: 3"
+            };
+            assert!(text.lines().any(|l| l == counts), "{text}");
+        }
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        for backend in ["jit", "rustc", "interp"] {
+            let (code, v) = check(dir.path(), Model::Pass, backend, &args, &[]);
+            assert_execution(&v, backend, 1, mode);
+            assert_eq!(code, Some(12), "{v}");
+            assert_eq!(v["result"], "violation", "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            let states: Vec<_> = v["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["vars"]["x"].as_i64().unwrap())
+                .collect();
+            assert_eq!(states, trace, "{v}");
+            if mode == "dfid" {
+                assert_eq!(v["stats"]["dfid"]["max_depth"], 5, "{v}");
+                assert_eq!(v["stats"]["generated"], 4, "{v}");
+                assert_eq!(v["stats"]["distinct"], 3, "{v}");
+            } else {
+                let sim = &v["simulation"];
+                assert_eq!(sim["seed"], 7, "{v}");
+                assert_eq!(sim["depth"], 6, "{v}");
+                assert_eq!(sim["traces"], 1, "{v}");
+                assert_eq!(sim["failing_trace"], 0, "{v}");
+                assert_eq!(sim["states_generated"], 3, "{v}");
+            }
+        }
+    }
 }
 
 /// The TLC runs behind the recorded answers: each model plain, `Pass` with coverage and a DOT

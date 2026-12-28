@@ -25,7 +25,8 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
 
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
-  ci_tests.py matrix --soundness-only       only RELEASE_ONLY_SHARDED shards
+  ci_tests.py matrix --soundness-only [IDS] only audit shards, optionally by number (1,4,7)
+  ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
   ci_tests.py windows-matrix [--pull-request]  Windows jobs as `windows_matrix=<json>`
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
@@ -186,7 +187,48 @@ def cli_suites():
     return suites
 
 
-def matrix(include_soundness=False, soundness_only=False):
+def audit_selection(ids):
+    """Reject partial parses and duplicate requests before any shard starts."""
+    total = RELEASE_ONLY_SHARDED["soundness_audit"]
+    if not ids:
+        return set(range(1, total + 1))
+    selected = set()
+    for field in ids.split(","):
+        if not re.fullmatch(r"[1-9][0-9]?", field.strip()):
+            fail(f"invalid audit shard {field!r}")
+        index = int(field)
+        if index > total or index in selected:
+            fail(f"expected unique audit shards in 1..{total}, got {ids!r}")
+        selected.add(index)
+    return selected
+
+
+def audit_summary(directory, sha, ids):
+    """Count only unique, current-revision results. A retry cannot certify other shards."""
+    total = RELEASE_ONLY_SHARDED["soundness_audit"]
+    selected = audit_selection(ids)
+    passed, failed = set(), set()
+    invalid = False
+    by_name = {f"{i}/{total}": i for i in selected}
+    for path in Path(directory).glob("audit-result-*/result"):
+        fields = path.read_text().split()
+        if len(fields) != 3 or fields[0] != sha or fields[2] not in ("success", "failure"):
+            invalid = True
+            continue
+        index = by_name.get(fields[1])
+        if index is None or index in passed or index in failed:
+            invalid = True
+            continue
+        (passed if fields[2] == "success" else failed).add(index)
+    missing = set(range(1, total + 1)) - passed - failed
+    print(f"Audit {sha}: expected {total}, completed {len(passed)}, failed {len(failed)}, "
+          f"missing {len(missing)}. Requested {len(selected)}. "
+          f"Failed: {sorted(failed)}. Missing: {sorted(missing)}.")
+    if invalid or failed or selected & missing:
+        fail("invalid, failed or missing audit results")
+
+
+def matrix(include_soundness=False, soundness_only=False, ids=""):
     validate_groups()
     parts = []
     if not soundness_only:
@@ -206,9 +248,12 @@ def matrix(include_soundness=False, soundness_only=False):
                 parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
                               "cache": "cli", "save": False})
     if include_soundness or soundness_only:
+        selected = audit_selection(ids)
         saved_cli = not soundness_only
         for suite, n in RELEASE_ONLY_SHARDED.items():
             for k in range(1, n + 1):
+                if suite == "soundness_audit" and k not in selected:
+                    continue
                 save = not saved_cli
                 saved_cli = True
                 parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
@@ -454,6 +499,15 @@ def run_fixed(suite, selected, extra):
     if missing:
         fail(f"no {suite} tests named {sorted(missing)}")
     run_exact(suite, sorted(selected), len(names), extra)
+    if suite == "soundness_audit":
+        # select-audit requires a rule for each source module; libtest sees cfg and macros too
+        modules = {p.stem for p in (ROOT / "tests" / suite).glob("*.rs")} - {"support"}
+        if sys.platform != "linux":
+            # allocation.rs uses Linux address-space limits and compiles only on Linux
+            modules.discard("allocation")
+        missing = modules - {name.partition("::")[0] for name in names}
+        if missing:
+            fail(f"no compiled audit tests for {sorted(missing)}")
 
 
 def audit_test_count(module):
@@ -532,6 +586,10 @@ def main(argv):
             matrix()
         case ["matrix", "--include-soundness"] if not extra:
             matrix(include_soundness=True)
+        case ["matrix", "--soundness-only", ids] if not extra:
+            matrix(soundness_only=True, ids=ids)
+        case ["audit-summary", directory, sha, ids] if not extra:
+            audit_summary(directory, sha, ids)
         case ["matrix", "--soundness-only"] if not extra:
             matrix(soundness_only=True)
         case ["windows-matrix"] if not extra:

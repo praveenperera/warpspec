@@ -172,6 +172,8 @@ pub struct Run {
     /// The CPU backend warpspec's report names
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// Worker count reported by the engine, not the CLI request
+    pub threads: Option<u32>,
     /// The interpreter supplied a result after another engine declined the search
     pub fallback: bool,
     /// The properties TLC lists together; the outcome then names none. TLC lists each one that
@@ -204,6 +206,7 @@ impl Run {
             before_stop: None,
             detail: detail.into(),
             backend: None,
+            threads: None,
             fallback: false,
             one_of: Vec::new(),
             model_dir: None,
@@ -252,7 +255,7 @@ pub enum TlcMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CpuBackend {
-    /// The rustc runner: every reference run, so no zero-rustc backend checks itself
+    /// The compiled rustc runner
     Rustc,
     /// Cranelift in-process, driving the host's search through the model ABI
     Jit,
@@ -278,7 +281,7 @@ pub enum WsMode {
     /// The CPU's breadth-first search on one thread
     Bfs,
     /// The same on several threads
-    Threads(u32),
+    Threads(CpuBackend),
     /// `--compact`: the visited set in compact buckets
     Compact,
     /// `--compact 64 --spill DIR --spill-ram 0`: a compact set of 64 buckets whose overflow
@@ -327,17 +330,47 @@ impl WsMode {
             Self::Dfid(n) => format!("dfid-{n}"),
             Self::Walk(w) => w.flag()[1..].into(),
             Self::ContinueTlc => "continue-tlc".into(),
-            Self::Threads(n) => format!("threads-{n}"),
+            Self::Threads(b) => format!("threads-{}-{}", b.name(), self.threads()),
             Self::Compact => "compact".into(),
             Self::Spill => "spill".into(),
             Self::Backend(b) => format!("backend-{}", b.name()),
         }
     }
 
+    pub(super) fn threads(self) -> u32 {
+        if matches!(self, Self::Threads(_)) {
+            4
+        } else {
+            1
+        }
+    }
+
+    // compare wrong answers even on a fallback, but credit only the requested search
+    pub(super) fn missing_execution(self, run: &Run) -> Option<String> {
+        if self.compatibility().is_some() {
+            return None;
+        }
+        if run.fallback || run.backend.is_none() {
+            return Some(format!(
+                "{} did not execute on the requested backend: {:?}",
+                self.label(),
+                run.backend
+            ));
+        }
+        if run.threads != Some(self.threads()) {
+            return Some(format!(
+                "requested {} workers, reported {:?}",
+                self.threads(),
+                run.threads
+            ));
+        }
+        None
+    }
+
     /// The backend the mode runs on: rustc unless the mode names another
     pub fn backend(self) -> CpuBackend {
         match self {
-            WsMode::Backend(b) => b,
+            WsMode::Backend(b) | WsMode::Threads(b) => b,
             WsMode::Walk(_) | WsMode::ContinueTlc => CpuBackend::Auto,
             _ => CpuBackend::Rustc,
         }
@@ -397,7 +430,8 @@ impl Tlc {
     /// Checks `<dir>/<module>.tla` under `<dir>/<module>.cfg`
     pub fn check(&self, dir: &Path, module: &str, mode: TlcMode) -> Result<Run> {
         use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome as Answer, TlcArg};
-        let mut tlc: Vec<_> = TlcArg::flags(["-workers", "1", "-noGenerateSpecTE"]).collect();
+        let mut tlc: Vec<_> =
+            TlcArg::flags(["-workers", "1", "-cleanup", "-noGenerateSpecTE"]).collect();
         tlc.extend([
             TlcArg::Metadir(format!("tlc-states-{}", std::process::id()).into()),
             TlcArg::Config(format!("{module}.cfg").into()),
@@ -411,10 +445,15 @@ impl Tlc {
         }
         let invocation = OracleInvocation {
             java: self.java.clone(),
-            jvm: ["-XX:+UseSerialGC", "-Xss4m", "-Xmx1g"]
-                .into_iter()
-                .map(JvmArg::parse)
-                .collect::<Result<_>>()?,
+            jvm: [
+                "-XX:+UseSerialGC",
+                "-Xss4m",
+                "-Xmx1g",
+                "-Dtlc2.tool.impl.Tool.cdot=true",
+            ]
+            .into_iter()
+            .map(JvmArg::parse)
+            .collect::<Result<_>>()?,
             classpath: self.classpath(),
             library: Vec::new(),
             tlc,
@@ -887,17 +926,14 @@ impl Warpspec {
         cmd.arg("check")
             .arg(format!("{module}.tla"))
             .arg(format!("{module}.cfg"))
-            .arg("--json");
+            .args(["--json", "--tlc-ints"]);
         if mode == WsMode::Backend(CpuBackend::Auto) {
             cmd.args(["--threads", "1"]);
             cmd.env("WARPSPEC_CACHE_DIR", dir.join("cold-cache"));
             return cmd;
         }
         cmd.args(["--cpu", "--threads"])
-            .arg(match mode {
-                WsMode::Threads(n) => n.to_string(),
-                _ => "1".into(),
-            })
+            .arg(mode.threads().to_string())
             .arg("--cpu-backend")
             .arg(mode.backend().name())
             .arg("--cache-dir")
@@ -954,7 +990,7 @@ impl Warpspec {
                     Ok(value) => value,
                     Err(e) => return Ok(Run::new(Outcome::Fault, format!("no JSON report: {e}"))),
                 };
-                let parsed = parse_report_value(&raw, c.status.code(), mode.backend());
+                let parsed = parse_native_mode(&raw, c.status.code(), mode);
                 let mut run = tlc.check_report(dir, module, &raw, parsed);
                 if run.outcome == Outcome::Fault && run.detail.is_empty() {
                     run.detail = one_line(&util::tail_lines(&c.stderr, 5));
@@ -1019,6 +1055,7 @@ struct Report {
     violations: Option<Vec<Found>>,
     cache: Option<ReportCache>,
     cpu_backend: Option<String>,
+    threads: Option<u32>,
     speculative: Option<Speculative>,
     tier0: Option<ReportTier0>,
 }
@@ -1127,6 +1164,32 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
     }
 }
 
+fn parse_native_mode(raw: &Value, code: Option<i32>, mode: WsMode) -> Run {
+    let mut run = parse_report_value(raw, code, mode.backend());
+    let expected = if matches!(mode, WsMode::Dfid(_)) {
+        "dfid"
+    } else {
+        "exhaustive"
+    };
+    if run.outcome.answered()
+        && run.backend.is_some()
+        && (raw["backend"] != "cpu"
+            || raw["mode"] != expected
+            || matches!(mode, WsMode::Dfid(depth) if run.outcome == Outcome::Pass
+                && raw["stats"]["dfid"]["max_depth"] != depth))
+    {
+        run.outcome = Outcome::Fault;
+        run.detail = format!(
+            "expected CPU {}, got {} mode {} with DFID {}",
+            mode.label(),
+            raw["backend"],
+            raw["mode"],
+            raw["stats"]["dfid"]
+        );
+    }
+    run
+}
+
 fn parse_report_value(raw: &Value, code: Option<i32>, backend: CpuBackend) -> Run {
     let mut report = match Report::deserialize(raw) {
         Ok(r) => r,
@@ -1213,6 +1276,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     }
     let mut run = Run::new(outcome, message);
     run.backend = report.cpu_backend;
+    run.threads = report.threads;
     // auto can take the answer of tier zero's probe, which ran beside the compiled pipeline
     run.fallback = run.outcome.answered()
         && run.backend.as_deref() == Some("interp")
@@ -1337,6 +1401,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_checks_require_an_engine_and_the_reported_workers() {
+        let mode = WsMode::Threads(CpuBackend::Interp);
+        let mut report = serde_json::json!({
+            "result":"ok", "exit_code":0, "backend":"cpu","cpu_backend":"interp",
+            "stats":{"distinct":1,"generated":1,"depth":1}, "mode":"exhaustive","threads":4
+        });
+        let ran = parse_native_mode(&report, Some(0), mode);
+        assert_eq!(ran.outcome, Outcome::Pass);
+        assert_eq!(mode.missing_execution(&ran), None);
+        for count in [Value::Null, Value::from(1)] {
+            report["threads"] = count;
+            assert!(
+                mode.missing_execution(&parse_native_mode(&report, Some(0), mode))
+                    .is_some()
+            );
+        }
+        report["threads"] = 4.into();
+        report["cpu_backend"] = "jit".into();
+        assert_eq!(
+            parse_native_mode(&report, Some(0), mode).outcome,
+            Outcome::Fault
+        );
+        report["cpu_backend"] = "rustc".into();
+        assert_eq!(
+            parse_native_mode(&report, Some(0), WsMode::Dfid(4)).outcome,
+            Outcome::Fault
+        );
+    }
+
+    #[test]
     fn interpreter_answers_distinguish_tier_zero_from_fallback() {
         let mut report = serde_json::json!({
             "result":"ok", "exit_code":0, "cpu_backend":"interp",
@@ -1402,7 +1496,7 @@ mod tests {
         let bin = dir.join("warpspec");
         let cache = dir.join("cache");
         let script = format!(
-            "#!/bin/sh\nmkdir -p '{m}'\nprintf '%s' '{{\"result\":\"ok\",\"exit_code\":0,\"stats\":{{\"distinct\":1,\"generated\":1,\"depth\":1}},\"cpu_backend\":\"rustc\",\"cache\":{{\"dir\":\"{m}\",\"hit\":false}}}}'\n",
+            "#!/bin/sh\nmkdir -p '{m}'\nprintf '%s' '{{\"result\":\"ok\",\"exit_code\":0,\"stats\":{{\"distinct\":1,\"generated\":1,\"depth\":1}},\"cpu_backend\":\"rustc\",\"threads\":1,\"backend\":\"cpu\",\"mode\":\"exhaustive\",\"cache\":{{\"dir\":\"{m}\",\"hit\":false}}}}'\n",
             m = cache.join("v1/models/k").display()
         );
         std::fs::write(&bin, script).unwrap();
@@ -1582,6 +1676,30 @@ mod tests {
         drop(created);
         assert!(!c.exists(), "the campaign removes what it put off");
         assert!(kept.is_dir(), "the campaign did not create this one");
+    }
+
+    #[test]
+    fn every_native_comparison_uses_tlc_integer_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = fake_warpspec(dir.path());
+        for mode in [
+            WsMode::Bfs,
+            WsMode::Threads(CpuBackend::Interp),
+            WsMode::Threads(CpuBackend::Jit),
+            WsMode::Threads(CpuBackend::Rustc),
+            WsMode::Backend(CpuBackend::Auto),
+            WsMode::Backend(CpuBackend::Interp),
+            WsMode::Backend(CpuBackend::Jit),
+            WsMode::Compact,
+            WsMode::Spill,
+            WsMode::Continue,
+            WsMode::ContinueDeadlock,
+            WsMode::Dfid(4),
+        ] {
+            let cmd = ws.command(dir.path(), "Counter", mode);
+            assert_eq!(cmd.get_args().next().unwrap(), "check");
+            assert!(cmd.get_args().any(|arg| arg == "--tlc-ints"), "{mode:?}");
+        }
     }
 
     #[test]

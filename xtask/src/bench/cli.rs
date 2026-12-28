@@ -221,18 +221,7 @@ pub struct Answer {
     pub trace: Option<TraceDigest>,
 }
 
-/// The verdict, exit code, violation and state counts compared across checks in `jit-coverage`
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct AnswerSummary {
-    pub result: Verdict,
-    pub exit_code: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub violation: Option<Violation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub totals: Option<Totals>,
-}
-
-impl fmt::Display for AnswerSummary {
+impl fmt::Display for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?} (exit {})", self.result, self.exit_code)?;
         if let Some(v) = &self.violation {
@@ -252,30 +241,19 @@ impl fmt::Display for AnswerSummary {
                 t.traces_completed, t.max_depth_reached
             ),
             None => f.write_str(", no totals"),
-        }
-    }
-}
-
-impl Answer {
-    /// Drops the exact trace digest, keeping the verdict, exit code, violation and counts
-    pub fn summary(&self) -> AnswerSummary {
-        AnswerSummary {
-            result: self.result,
-            exit_code: self.exit_code,
-            violation: self.violation.clone(),
-            totals: self.totals,
-        }
-    }
-}
-
-impl fmt::Display for Answer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.summary())?;
+        }?;
         if let Some(t) = &self.trace {
             write!(f, ", {}-state trace {}", t.states, t.sha256)?;
         }
 
         Ok(())
+    }
+}
+
+impl Answer {
+    /// Keep all comparable evidence, including the ordered safety trace digest
+    pub fn summary(&self) -> Self {
+        self.clone()
     }
 }
 
@@ -2144,7 +2122,7 @@ pub struct JitCoverageArgs {
     pub min_baseline_s: Duration,
     /// Fail on unexcused JIT losses, changed or lost answers, faults, unknown results,
     /// timeouts or a slowdown above --max-slowdown. With --corpus, a baseline timeout
-    /// is not a failure if the candidate answers or also times out
+    /// is not a failure only if the candidate answers
     #[arg(long)]
     pub gate: bool,
     /// Also fail the gate when a previously stopped model is newly answered (requires TLC check)
@@ -2271,21 +2249,23 @@ pub enum Coverage {
     NewlyAnswered {
         was: Stop,
         engine: EngineOutcome,
-        answer: Box<AnswerSummary>,
+        answer: Box<Answer>,
     },
-    /// Neither binary runs it on the JIT (and any answers agreed)
-    Never,
-    /// Both binaries answered, but their verdict, exit code, violation or counts differ
+    /// Both answered off the JIT and agreed
+    OffJit,
+    /// Neither binary gave an answer
+    BothStopped,
+    /// Both binaries answered, but their verdict, exit code, violation, counts or traces differ
     AnswerMismatch {
         baseline_engine: EngineOutcome,
-        baseline: Box<AnswerSummary>,
+        baseline: Box<Answer>,
         candidate_engine: EngineOutcome,
-        candidate: Box<AnswerSummary>,
+        candidate: Box<Answer>,
     },
     /// The baseline answered off-JIT and the candidate stopped, timed out or faulted
     AnswerLost {
         baseline_engine: EngineOutcome,
-        baseline: Box<AnswerSummary>,
+        baseline: Box<Answer>,
         now: EngineOutcome,
     },
     /// The baseline stopped cleanly, but the candidate timed out or faulted
@@ -2305,8 +2285,11 @@ pub enum Coverage {
 impl Coverage {
     fn is_failure(&self, args: &JitCoverageArgs) -> bool {
         match self {
-            Self::Kept | Self::Gained | Self::Never | Self::Excused(_) => false,
-            Self::MutualTimeout | Self::AnsweredAfterTimeout => !args.corpus,
+            Self::Kept | Self::Gained | Self::OffJit | Self::BothStopped | Self::Excused(_) => {
+                false
+            }
+            Self::AnsweredAfterTimeout => !args.corpus,
+            Self::MutualTimeout => true,
             Self::NewlyAnswered { .. } => args.fail_on_newly_answered,
             Self::AnswerMismatch { .. }
             | Self::AnswerLost { .. }
@@ -2357,7 +2340,7 @@ pub fn coverage(round: &Pair<Observed>, exception: Option<&str>) -> Coverage {
                 engine: EngineOutcome::Settled,
                 answer: Box::new(answer.summary()),
             },
-            Observed::Stopped(_) => Coverage::Never,
+            Observed::Stopped(_) => Coverage::BothStopped,
             Observed::TimedOut | Observed::Faulted(_) => Coverage::Faulted {
                 was: stop.clone(),
                 now: cand.engine(),
@@ -2376,7 +2359,7 @@ pub fn coverage(round: &Pair<Observed>, exception: Option<&str>) -> Coverage {
         (
             Observed::OtherEngine { .. } | Observed::Settled(_),
             Observed::OtherEngine { .. } | Observed::Settled(_),
-        ) => Coverage::Never,
+        ) => Coverage::OffJit,
         (
             base @ (Observed::OtherEngine { .. } | Observed::Settled(_)),
             cand @ (Observed::Stopped(_) | Observed::TimedOut | Observed::Faulted(_)),
@@ -2447,7 +2430,8 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
     let (
         mut gained,
         mut newly_answered,
-        mut never,
+        mut off_jit,
+        mut both_stopped,
         mut excused,
         mut mismatched,
         mut answer_lost,
@@ -2458,11 +2442,17 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
         mut answered_after_timeout,
     ) = (
         0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+        0usize,
     );
     let mut failed = 0;
     let mut timings = Vec::new();
     for (cfg, round) in &found {
         let exception = exceptions.get(*cfg).map(String::as_str);
+        println!(
+            "ENGINES {cfg}: baseline {}; candidate {}",
+            round.baseline.engine(),
+            round.candidate.engine()
+        );
         let outcome = coverage(round, exception);
         failed += usize::from(outcome.is_failure(&args));
         match outcome {
@@ -2487,7 +2477,11 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
                 newly_answered += 1;
                 println!("NEWLY_ANSWERED {cfg}: {engine} answered {answer} (was stopped: {was})");
             }
-            Coverage::Never => never += 1,
+            Coverage::OffJit => off_jit += 1,
+            Coverage::BothStopped => {
+                both_stopped += 1;
+                println!("UNRESOLVED {cfg}: both stopped");
+            }
             Coverage::Excused(why) => {
                 excused += 1;
                 println!("ALLOWED {cfg} ({why}): {}", round.candidate.engine());
@@ -2545,7 +2539,7 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
     let kept = timings.len();
     failed += timing_failures(timings, args.min_baseline_s, args.max_slowdown);
     println!(
-        "{} models: {kept} kept the JIT, {gained} gained it, {newly_answered} newly answered, {never} never had it, {excused} allowed off it, {mismatched} mismatched, {answer_lost} answer lost, {faulted} faulted, {lost} lost, {unknown} unknown, {mutual_timeouts} mutual timeouts, {answered_after_timeout} answered after baseline timeout",
+        "{} models: {kept} kept the JIT, {gained} gained it, {newly_answered} newly answered, {off_jit} agreed off JIT, {both_stopped} both stopped, {excused} allowed off it, {mismatched} mismatched, {answer_lost} answer lost, {faulted} faulted, {lost} lost, {unknown} unknown, {mutual_timeouts} mutual timeouts, {answered_after_timeout} answered after baseline timeout",
         found.len()
     );
     finish(failed, args.gate)
@@ -2563,7 +2557,7 @@ mod tests {
     }
 
     #[test]
-    fn only_corpus_allows_a_baseline_timeout_with_an_answer_or_another_timeout() {
+    fn mutual_timeouts_fail_both_gates_but_corpus_accepts_a_new_answer() {
         let corpus =
             TestCommand::parse_from(["test", "--baseline", "old", "--gate", "--corpus"]).args;
         let manifest = TestCommand::parse_from([
@@ -2597,7 +2591,7 @@ mod tests {
         let jit = Observed::Jit(run);
         let mutual = of(Observed::TimedOut, Observed::TimedOut);
         assert_eq!(mutual, Coverage::MutualTimeout);
-        assert!(!mutual.is_failure(&corpus));
+        assert!(mutual.is_failure(&corpus));
         assert!(mutual.is_failure(&manifest));
         for answer in [settled, jit] {
             let answered = of(Observed::TimedOut, answer.clone());

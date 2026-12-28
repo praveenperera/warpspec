@@ -1,16 +1,16 @@
 //! `cargo xtask fuzz diff`: generate specs ([`super::spec`]), check each with TLC and with
 //! warpspec in several modes, compare, and minimize every disagreement into a reproducer
 //!
-//! The checks, each a pair of runs:
+//! Each check pairs a pinned TLC run with a WarpSpec run using TLC integers:
 //!
 //! | Check | Reference | warpspec | Compared |
 //! |---|---|---|---|
 //! | `bfs` | TLC, one worker | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass the distinct and generated states and the depth; on a violation the state sequence and the invariant |
-//! | `threads` | warpspec `bfs` | `--threads 4` | verdict; on a pass the counts |
-//! | `compact` | warpspec `bfs` | `--compact 2^14` | verdict, counts, state sequence, invariant |
-//! | `spill` | warpspec `bfs` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to disk | verdict, counts, state sequence, invariant |
+//! | `threads`, `threads-jit`, `threads-interp` | TLC | four rustc, JIT or interpreter workers | verdict, counts, state sequence, invariant |
+//! | `compact` | TLC | `--compact 2^14` | verdict, counts, state sequence, invariant |
+//! | `spill` | TLC | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to disk | verdict, counts, state sequence, invariant |
 //! | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts and every violated invariant with its shortest trace |
-//! | `dfid` | TLC `-dfid D` | `--dfid D` | verdict; on a pass the distinct and generated states |
+//! | `dfid` | TLC `-dfid D` | `--dfid D` | verdict, distinct and generated states, state sequence, invariant |
 //! | `jit`, `interp`, `cold-auto` | TLC | compiled, interpreted or cold default search | verdict, counts, state sequence, invariant |
 //! | `continue-deadlock`, `continue-tlc` | TLC `-continue` | native or TLC-compatible continuation | violations, counts, verdict |
 //! | `simulate`, `generate` | TLC's seeded walk | the same walk | verdict, generated count and ordered trace |
@@ -77,6 +77,8 @@ use coverage::{Shortfall, Tally, Terminal, Threshold};
 pub enum Check {
     Bfs,
     Threads,
+    ThreadsJit,
+    ThreadsInterp,
     Compact,
     Spill,
     Continue,
@@ -101,6 +103,8 @@ impl Check {
         vec![
             Check::Bfs,
             Check::Threads,
+            Check::ThreadsJit,
+            Check::ThreadsInterp,
             Check::Compact,
             Check::Spill,
             Check::Continue,
@@ -119,6 +123,8 @@ impl Check {
         match self {
             Check::Bfs => "bfs",
             Check::Threads => "threads",
+            Check::ThreadsJit => "threads-jit",
+            Check::ThreadsInterp => "threads-interp",
             Check::Compact => "compact",
             Check::Spill => "spill",
             Check::Continue => "continue",
@@ -136,12 +142,15 @@ impl Check {
     /// What the check's warpspec run asks for, and what it compares against
     pub fn mode(self) -> ModeSpec {
         let (reference, search, storage) = match self {
-            Check::Bfs | Check::Interp | Check::ColdAuto | Check::Jit => {
-                (Reference::TlcBfs, Search::Bfs, Storage::Exact)
-            }
-            Check::Threads => (Reference::WarpspecBfs, Search::Bfs, Storage::Exact),
-            Check::Compact => (Reference::WarpspecBfs, Search::Bfs, Storage::Compact),
-            Check::Spill => (Reference::WarpspecBfs, Search::Bfs, Storage::Spill),
+            Check::Bfs
+            | Check::Interp
+            | Check::ColdAuto
+            | Check::Jit
+            | Check::Threads
+            | Check::ThreadsJit
+            | Check::ThreadsInterp => (Reference::TlcBfs, Search::Bfs, Storage::Exact),
+            Check::Compact => (Reference::TlcBfs, Search::Bfs, Storage::Compact),
+            Check::Spill => (Reference::TlcBfs, Search::Bfs, Storage::Spill),
             Check::Continue => (Reference::TlcContinue, Search::Continue, Storage::Exact),
             Check::ContinueTlc | Check::ContinueDeadlock => (
                 Reference::TlcContinueDeadlock,
@@ -158,10 +167,7 @@ impl Check {
             search,
             storage,
             requested_backend: ws.backend(),
-            threads: match ws {
-                WsMode::Threads(n) => Some(n),
-                _ => Some(1),
-            },
+            threads: Some(ws.threads()),
         }
     }
 }
@@ -176,8 +182,6 @@ pub enum Reference {
     TlcContinueDeadlock,
     TlcSimulate,
     TlcGenerate,
-    /// warpspec's own `bfs` run on the rustc runner
-    WarpspecBfs,
 }
 
 /// How a check's warpspec run searches
@@ -475,7 +479,6 @@ impl<'a> Session<'a> {
         let rules = Rules::for_check(check);
         let reference = match check.mode().reference {
             Reference::TlcBfs => self.tlc(TlcMode::Bfs)?,
-            Reference::WarpspecBfs => self.ws(WsMode::Bfs)?,
             Reference::TlcContinue => self.tlc(TlcMode::Continue)?,
             Reference::TlcContinueDeadlock => self.tlc(TlcMode::ContinueDeadlock)?,
             Reference::TlcDfid => self.tlc(TlcMode::Dfid(self.dfid))?,
@@ -526,10 +529,12 @@ impl<'a> Session<'a> {
             }
         }
         // still report a wrong answer from a fallback, but it cannot cover the requested mode
-        if result == CheckResult::Agree && (ws.fallback || reference.fallback) {
+        if result == CheckResult::Agree
+            && let Some(detail) = ws_mode(check, self.dfid).missing_execution(&ws)
+        {
             return Ok(CheckResult::Unanswered {
                 why: Unanswered::Backend,
-                detail: "the interpreter answered after the requested backend declined".into(),
+                detail,
             });
         }
         Ok(result)
@@ -548,48 +553,19 @@ impl Drop for Session<'_> {
 /// What a check compares
 struct Rules {
     pass_depth: bool,
-    trace: bool,
-    invariant: bool,
     violations: bool,
 }
 
 impl Rules {
     fn for_check(check: Check) -> Self {
-        match check {
-            Check::Bfs
-            | Check::Compact
-            | Check::Spill
-            | Check::Jit
-            | Check::Interp
-            | Check::ColdAuto
-            | Check::Simulate
-            | Check::Generate => Self {
-                pass_depth: true,
-                trace: true,
-                invariant: true,
-                violations: false,
-            },
-            Check::Threads => Self {
-                pass_depth: true,
-                trace: false,
-                invariant: false,
-                violations: false,
-            },
-            Check::Continue | Check::ContinueDeadlock | Check::ContinueTlc => Self {
-                pass_depth: true,
-                trace: false,
-                invariant: false,
-                violations: true,
-            },
-            // depth-first iterations meet violations in successor order, and TLC prints no
-            // depth for them (when TLC `-dfid` exits 0 on an eval error it produces
-            // `EvalError(None)`, so known nonzero eval codes are still compared)
-            Check::Dfid => Self {
-                pass_depth: false,
-                trace: false,
-                invariant: false,
-                violations: false,
-            },
+        let continued = matches!(
+            check,
+            Check::Continue | Check::ContinueDeadlock | Check::ContinueTlc
+        );
+        Self {
+            // TLC omits the depth of a completed DFID run
+            pass_depth: check != Check::Dfid,
+            violations: continued,
         }
     }
 }
@@ -638,8 +614,6 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             warpspec: w,
         }
     };
-    // a reference warpspec run that faults is as much a bug as the checked one, and a check
-    // of the zero-rustc backend alone surfaces it nowhere else
     if reference.outcome == Outcome::Fault {
         return CheckResult::Mismatch {
             mismatches: vec![mismatch(
@@ -658,10 +632,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             )],
         };
     }
-    if check.mode().reference != Reference::WarpspecBfs
-        && ws.outcome == Outcome::Unanswered(Unanswered::InitEncoding)
-        && reference.outcome.answered()
-    {
+    if ws.outcome == Outcome::Unanswered(Unanswered::InitEncoding) && reference.outcome.answered() {
         return CheckResult::Mismatch {
             mismatches: vec![mismatch(
                 Field::InitEncoding,
@@ -738,11 +709,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         // TLC prints depth 1 for a search with no distinct state, warpspec 0
         let empty = r.is_some_and(|s| s.distinct == 0) && w.is_some_and(|s| s.distinct == 0);
         let depths = pick(|s| s.depth);
-        if rules.pass_depth
-            && !(empty
-                && depths == (Some(1), Some(0))
-                && check.mode().reference != Reference::WarpspecBfs)
-        {
+        if rules.pass_depth && !(empty && depths == (Some(1), Some(0))) {
             field(Field::Depth, depths);
         }
     }
@@ -762,7 +729,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         {
             out.push(mismatch(Field::ExitCode, a.to_string(), b.to_string()));
         }
-        if rules.invariant {
+        if !rules.violations {
             match (&reference.outcome, &ws.outcome) {
                 // TLC's list only bounds the answer; the replay shows which property failed
                 (Outcome::Invariant(_), Outcome::Invariant(b))
@@ -795,7 +762,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
                 format!("finite: {}", reference.finite_trace),
                 format!("finite: {}", ws.finite_trace),
             ));
-        } else if (rules.trace || (rules.violations && reference.before_stop.is_some()))
+        } else if (!rules.violations || reference.before_stop.is_some())
             && reference.finite_trace
             && !walk
         {
@@ -892,7 +859,7 @@ pub struct DiffArgs {
     /// Check only these spec indexes (repeatable), to reproduce
     #[arg(long)]
     pub only: Vec<u64>,
-    /// The checks to run (default: the template’s checks)
+    /// The checks to run (default: the template’s checks). threads includes rustc, JIT and interp
     #[arg(long, value_delimiter = ',')]
     pub checks: Vec<Check>,
     /// Specs checked at once
@@ -1085,6 +1052,7 @@ pub enum RunFacts {
     Ran {
         /// The CPU backend the report names
         backend: Option<String>,
+        threads: Option<u32>,
         cache: CacheState,
     },
 }
@@ -1107,6 +1075,7 @@ impl RunFacts {
             None => RunFacts::NotRun,
             Some(r) => RunFacts::Ran {
                 backend: r.backend.clone(),
+                threads: r.threads,
                 cache: r.cache,
             },
         }
@@ -1581,7 +1550,9 @@ fn replay(
 fn ws_mode(check: Check, dfid: u32) -> WsMode {
     match check {
         Check::Bfs => WsMode::Bfs,
-        Check::Threads => WsMode::Threads(4),
+        Check::Threads => WsMode::Threads(CpuBackend::Rustc),
+        Check::ThreadsJit => WsMode::Threads(CpuBackend::Jit),
+        Check::ThreadsInterp => WsMode::Threads(CpuBackend::Interp),
         Check::Compact => WsMode::Compact,
         Check::Spill => WsMode::Spill,
         Check::Continue => WsMode::Continue,
@@ -1666,11 +1637,18 @@ fn shrink_case(
 /// Runs a campaign
 pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
     let started = Instant::now();
-    let checks = if a.checks.is_empty() {
+    let mut checks = if a.checks.is_empty() {
         a.template.default_checks()
     } else {
         a.checks.clone()
     };
+    if checks.contains(&Check::Threads) {
+        for worker in [Check::ThreadsJit, Check::ThreadsInterp] {
+            if !checks.contains(&worker) {
+                checks.push(worker);
+            }
+        }
+    }
     let runnable = checks
         .iter()
         .filter(|&&c| a.template.skip_reason(c).is_none())
@@ -1778,7 +1756,8 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         out.join("summary.json"),
         serde_json::to_string_pretty(&summary)? + "\n",
     )?;
-    let mut tsv = vec!["index\tspec_seed\tclass\tchecks\tfeatures\treproducers".to_string()];
+    let mut tsv =
+        vec!["index\tspec_seed\tclass\tchecks\tfeatures\treproducers\texecution".to_string()];
     for r in &results {
         let checks: Vec<String> = r
             .checks
@@ -1786,13 +1765,14 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
             .map(|(c, rec)| format!("{}={}", c.label(), rec.result.label()))
             .collect();
         tsv.push(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.index,
             r.spec_seed,
             r.class(),
             checks.join(","),
             r.features.join(","),
-            r.reproducers.join(",")
+            r.reproducers.join(","),
+            serde_json::to_string(&r.checks)?
         ));
     }
     util::write_lines(&out.join("specs.tsv"), &tsv)?;
@@ -1876,6 +1856,8 @@ fn summarize(
         "mismatches": mismatches,
         "warpspec": oracles.warpspec.bin.path(),
         "tla2tools": oracles.tlc.jar,
+        "tlc_revision": crate::verify::tlc_suite::TLAPLUS_REV,
+        "integer_policy": "tlc",
         "community_modules": oracles.tlc.community,
         "seconds": elapsed.as_secs_f64().round(),
     })
@@ -2201,16 +2183,23 @@ mod tests {
             panic!("no mismatch");
         };
         assert_eq!(mismatches[0].field, Field::Trace);
-        // threads compares no trace
-        assert_eq!(
-            compare(
-                Check::Threads,
-                &Rules::for_check(Check::Threads),
-                &inv,
-                &short
-            ),
-            CheckResult::Agree
-        );
+        for check in [
+            Check::Threads,
+            Check::ThreadsJit,
+            Check::ThreadsInterp,
+            Check::Dfid,
+        ] {
+            let other = run(Outcome::Invariant("Inv2".into()), None, Some(3));
+            let CheckResult::Mismatch { mismatches } =
+                compare(check, &Rules::for_check(check), &inv, &other)
+            else {
+                panic!("accepted the wrong violation in {check}");
+            };
+            assert_eq!(
+                mismatches.iter().map(|m| m.field).collect::<Vec<_>>(),
+                [Field::Invariant, Field::Trace]
+            );
+        }
 
         // an encoding stop is no answer, a fault always a mismatch
         let enc = run(Outcome::Unanswered(Unanswered::Encoding), None, None);
@@ -2239,8 +2228,23 @@ mod tests {
     }
 
     #[test]
+    fn storage_and_worker_checks_use_the_same_pinned_tlc_search() {
+        for (check, backend, threads) in [
+            (Check::Threads, CpuBackend::Rustc, 4),
+            (Check::ThreadsJit, CpuBackend::Jit, 4),
+            (Check::ThreadsInterp, CpuBackend::Interp, 4),
+            (Check::Compact, CpuBackend::Rustc, 1),
+            (Check::Spill, CpuBackend::Rustc, 1),
+        ] {
+            let mode = check.mode();
+            assert_eq!(mode.reference, Reference::TlcBfs);
+            assert_eq!(mode.requested_backend, backend);
+            assert_eq!(mode.threads, Some(threads));
+        }
+    }
+
+    #[test]
     fn a_reference_fault_is_a_mismatch_in_every_check() {
-        // storage checks use the rustc run as their reference
         let fault = Run {
             detail: "the runner crashed".into(),
             ..run(Outcome::Fault, None, None)

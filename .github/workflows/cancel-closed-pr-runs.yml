@@ -1,0 +1,26 @@
+name: Cancel closed PR runs
+
+on:
+  pull_request_target:
+    branches: [master]
+    types: [closed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cancel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # the head and merge commits must never supply code to this write-capable job
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: master
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Cancel only this pull request's unfinished checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/cancel_pr_runs.py
