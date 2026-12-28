@@ -14,8 +14,8 @@ use crate::eval::recursion::EntryState;
 use crate::value::{self, Value};
 
 impl LetFrom {
-    /// An expression's LET keeps even effects. An action can reuse only a
-    /// definition whose value cannot change between uses
+    /// Value evaluation can also memoize a stable action LET. That does not
+    /// make the value a substitute for walking the definition as an action
     pub(super) fn keeps_definition(self, d: &LetDef) -> bool {
         d.memo || self.keeps_values()
     }

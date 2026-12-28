@@ -45,7 +45,9 @@ impl<'p> Machine<'p> {
         }
         let (memo, owner) = match binding {
             Binding::Arg(_, _, memo) => (memo, None),
-            Binding::Let(d, from, memo) if d.params.is_empty() && from.keeps_definition(d) => {
+            // only an expression LET supplies a LazyValue. Even a pure
+            // action LET must visit disjuncts a value read short-circuited
+            Binding::Let(d, from, memo) if d.params.is_empty() && from.keeps_values() => {
                 (memo, Some(frame))
             }
             Binding::Let(..) | Binding::Thunk(..) | Binding::Val(_) | Binding::Op(_) => {

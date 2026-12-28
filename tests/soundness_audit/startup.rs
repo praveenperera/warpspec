@@ -823,6 +823,23 @@ fn init_control_distinguishes_level_zero_from_the_initial_state() {
     }
 }
 
+#[test]
+fn enabled_in_init_reads_the_state_level_through_a_definition() {
+    let tla = r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+VARIABLE x
+L == TLCGet("level")
+Init == x \in 1..3 /\ ENABLED (x' = x /\ L = 1)
+Next == UNCHANGED x
+Inv == x < 2
+===="#;
+    check_init_control(
+        tla,
+        InitResult::ViolatesAt("2", 3),
+        "unsupported feature: an ENABLED outside a predicate over a stored state",
+    );
+}
+
 const EFFECTFUL_ARGUMENT: &str =
     "unsupported effect: an argument with effects, which TLC evaluates at each use";
 const INTERPRETED_WALK: &str =
@@ -1079,6 +1096,59 @@ Inv == x < 1"#,
                     );
                 }
             }
+        }
+    }
+}
+
+/// The value read in d = TRUE short-circuits at x = 0. The action must
+/// still visit the second disjunct, even when it gives the same state
+#[test]
+fn action_let_walks_every_disjunct_after_a_value_read() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let initial = [json!({"x": "0"})];
+    let assertion = audit::Answer::error(14, "assert", (2, 2, 2), &initial);
+    for (body, want) in [
+        (
+            r#"VARIABLE x
+Init == x = 0
+Next == x = 0 /\ LET d == (x = 0 \/ Assert(FALSE, "boom")) IN (d = TRUE) /\ d /\ x' = 1"#,
+            assertion,
+        ),
+        (
+            r#"VARIABLE x
+Init == x = 0
+Next == LET d == (x = 0 \/ Assert(FALSE, "boom")) IN (d = TRUE) /\ d /\ x' = 1"#,
+            assertion,
+        ),
+        (
+            r"VARIABLE x
+Init == x = 0
+Next == x = 0 /\ LET d == (x = 0 \/ x) IN (d = TRUE) /\ d /\ x' = 1",
+            audit::Answer::error(75, "next_evaluation", (2, 2, 2), &initial),
+        ),
+        (
+            r"VARIABLES x, y
+Init == x = 0 /\ LET d == (x = 0 \/ x) IN (d = TRUE) /\ d /\ y = 1
+Next == UNCHANGED <<x,y>>",
+            audit::Answer::error(75, "init_evaluation", (1, 1, 1), &[]),
+        ),
+        (
+            r"VARIABLE x
+Init == x = 0
+Next == LET d == (x = 0 \/ x = 0) IN (d = TRUE) /\ d /\ x' = 1",
+            audit::Answer::passed((2, 3, 2)),
+        ),
+        (
+            r"VARIABLES x, y
+Init == x = 0 /\ LET d == (x = 0 \/ x = 0) IN (d = TRUE) /\ d /\ y = 1
+Next == UNCHANGED <<x,y>>",
+            audit::Answer::passed((1, 3, 1)),
+        ),
+    ] {
+        let tla = format!("---- MODULE M ----\nEXTENDS TLC, Naturals\n{body}\n====\n");
+        for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
+            let (code, v) = check(&tla, cfg, None, b);
+            audit::assert_answer(&format!("{body} {b}"), code, &v, &want);
         }
     }
 }
