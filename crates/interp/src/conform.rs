@@ -294,7 +294,6 @@ fn walk<'a>(
     let mut limit_stop: Option<String> = None;
     let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     m.enter_stage(Stage::Init);
-    m.search.level.set(0);
     let init_res = {
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, known: &Known| {
             let Some(vals) = prepare(t, known, None, 1)? else {
@@ -573,7 +572,7 @@ fn walk<'a>(
                 let src = sources[from].entry.state.clone();
                 let level = sources[from].entry.level;
                 buf.fill(None);
-                m.search.level.set(level);
+                let _level = m.at_level(level);
                 let mut limit = None;
                 let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| {
                     explored = explored

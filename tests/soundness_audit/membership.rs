@@ -509,6 +509,18 @@ fn stops_or_declines(dir: &Path, cases: &[(&str, &str, &str, &str, &str)], why: 
 #[test]
 fn initial_membership_preserves_the_failing_state_and_counts() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let name = "ExceptRecordModel";
+    let (tla, cfg) = spec(
+        name,
+        "",
+        "v = 1",
+        r"[[a |-> 2] EXCEPT ![M] = 3] = [a |-> 2] /\ v = 1",
+    );
+    let trace = [json!({"v":"1"})];
+    let want = audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+    check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
+        audit::assert_answer(at, code, v, &want)
+    });
     for (name, defs, init, inv, state, why, totals) in [
         (
             "RecShapeVariant",
@@ -600,15 +612,6 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             r"[<<>> EXCEPT ![M] = 3] = <<>> /\ v = 1",
             "1",
             Stop::Identity("an EXCEPT at a non-integer key of a tuple"),
-            (1, 1, 1),
-        ),
-        (
-            "ExceptRecordModel",
-            "",
-            "v = 1",
-            r"[[a |-> 2] EXCEPT ![M] = 3] = [a |-> 2] /\ v = 1",
-            "1",
-            Stop::Identity("an EXCEPT at a non-string key of a record"),
             (1, 1, 1),
         ),
     ] {
@@ -1382,16 +1385,17 @@ fn product_and_sequence_keys_use_their_runtime_kind() {
         UNBUILT,
         &[],
     );
-    declined_step(
-        dir.path(),
-        Step::new(
-            "MembershipProductMvKeyRt",
-            r"~([i \in {m, 1} |-> v] \in (Nat \X Nat))",
-            Tlc::Errs,
-        ),
-        UNBUILT,
-        &[json!({"v":"0"}), json!({"v":"1"})],
+    let case = Step::new(
+        "MembershipProductMvKeyRt",
+        r"~([i \in {m, 1} |-> v] \in (Nat \X Nat))",
+        Tlc::Errs,
     );
+    let (tla, cfg) = case.spec();
+    let trace = [json!({"v":"0"}), json!({"v":"1"})];
+    let want = audit::Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+    check_every_mode(dir.path(), case.name, &tla, &cfg, |at, code, v| {
+        audit::assert_answer(at, code, v, &want)
+    });
     declined_step(
         dir.path(),
         Step::new(

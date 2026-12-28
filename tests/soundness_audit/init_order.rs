@@ -961,7 +961,7 @@ P == <>(1 \\div x = 1)
             assert_eq!(v["violation"]["property"], "Inv", "{b} {extra:?}: {v}");
             assert_eq!(xs(&v), vec![1], "{b} {extra:?}: {v}");
             assert_eq!(
-                v["runner"]["stopped_bfs"],
+                *crate::harness::continued_stop(&v),
                 serde_json::json!({"depth": 1, "generated": 2, "distinct": 2, "queue": 2, "init": null}),
                 "{b} {extra:?}: {v}"
             );
@@ -1539,7 +1539,7 @@ V == IF x = 1 THEN Assert(FALSE, \"view\") ELSE x
             );
             assert_eq!(code, Some(75), "init {b} {extra:?}: {v}");
             assert_eq!(
-                v["runner"]["stopped_bfs"],
+                *crate::harness::continued_stop(&v),
                 stopped(1),
                 "init {b} {extra:?}: {v}"
             );
@@ -1552,7 +1552,23 @@ V == IF x = 1 THEN Assert(FALSE, \"view\") ELSE x
             "init tlc {b}:\n{text}"
         );
     }
-    // VIEW is checked on rustc (JIT refuses VIEW)
+    // the unselected integer branch and Assert have different representations
+    for b in [AUTO_COLD, "interp"] {
+        let (code, v) = check(
+            dir.path(),
+            "PrunedBeforeViewError",
+            view_tla,
+            view_cfg,
+            b,
+            &[],
+        );
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
+        assert_eq!(*crate::harness::continued_stop(&v), stopped(2), "{b}: {v}");
+    }
+    // a Boolean on both branches lets the compiled model reach the same failed VIEW
+    let compiled = view_tla.replace("ELSE x", "ELSE TRUE");
+    let view_tla = compiled.as_str();
     for extra in [&[][..], &["--slots", "16"][..]] {
         let (code, v) = check(
             dir.path(),
@@ -1564,7 +1580,7 @@ V == IF x = 1 THEN Assert(FALSE, \"view\") ELSE x
         );
         assert_eq!(code, Some(75), "view {extra:?}: {v}");
         assert_eq!(
-            v["runner"]["stopped_bfs"],
+            *crate::harness::continued_stop(&v),
             stopped(2),
             "view {extra:?}: {v}"
         );
@@ -1668,9 +1684,9 @@ Q == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
 /// `DfidCut` the CONSTRAINT prunes `x = 0`, where Inv divides by zero, and Init's second branch
 /// prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at the division (exit 75,
 /// `1 generated, 0 distinct, 0 queued`) and prints nothing, while `-dfid 3` computes all of Init
-/// first, prints `"late-init"` and reports the Assert (exit 75). Init's print is an effect no
-/// compiled search is granted, so one asked for by name declines. The default check stops as
-/// TLC does under `--compact` too
+/// first, prints `"late-init"` on both passes and reports the Assert (exit 75). Init's print is an effect no
+/// compiled search is granted. Compact storage requires a compiled search, so it reaches
+/// the same division only in the control without the print
 #[test]
 fn dfid_computes_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1698,7 +1714,7 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
             continue;
         }
         let answer = Answer::new(75, (0, 0, 0))
-            .prints(&["\"late-init\""])
+            .prints(&["\"late-init\"", "\"late-init\""])
             .depth_first();
         answer.assert(&format!("dfid {b}"), code, &v);
         assert_eq!(v["error"]["kind"], "init_evaluation", "dfid {b}: {v}");
@@ -1712,22 +1728,32 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
 
         for extra in [&[][..], &["--slots", "16"][..]] {
             let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, extra);
-            let answer = Answer::new(75, (0, 1, 1)).trace(&["x = 0"]);
+            let answer = Answer::new(75, (0, 1, 1));
             answer.assert(&format!("bfs {b} {extra:?}"), code, &v);
             assert_eq!(v["error"]["kind"], "evaluation", "bfs {b} {extra:?}: {v}");
             assert_eq!(
-                v["runner"]["stopped_bfs"], stopped,
+                *crate::harness::continued_stop(&v),
+                stopped,
                 "bfs {b} {extra:?}: {v}"
             );
         }
 
         if b == AUTO_COLD {
             let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--compact", "64"]);
-            let answer = Answer::new(75, (0, 1, 1)).trace(&["x = 0"]);
-            answer.assert(&format!("compact {b}"), code, &v);
+            Decline::Effects.assert(&format!("compact {b}"), code, &v);
+            let silent = tla.replace(r#"PrintT("late-init") /\ "#, "");
+            let (code, v) = check(dir.path(), "DfidCut", &silent, cfg, b, &["--compact", "64"]);
+            assert_eq!(code, Some(75), "compact {b}: {v}");
+            assert_eq!(v["compiled_bfs"], stopped, "compact {b}: {v}");
+            assert!(v["trace"].is_null(), "compact {b}: {v}");
+            assert_eq!(prints(&v), Vec::<String>::new(), "compact {b}: {v}");
             assert_eq!(v["error"]["kind"], "evaluation", "compact {b}: {v}");
             assert_eq!(v["error"]["invariant"], "Inv", "compact {b}: {v}");
-            assert_eq!(v["runner"]["stopped_bfs"], stopped, "compact {b}: {v}");
+            assert_eq!(
+                *crate::harness::continued_stop(&v),
+                stopped,
+                "compact {b}: {v}"
+            );
         }
     }
 }
@@ -2238,7 +2264,7 @@ First == P ~> Q
     };
     // TLC's (generated, distinct, queue, depth) where the run stopped
     let stopped = |v: &Value| {
-        let s = &v["runner"]["stopped_bfs"];
+        let s = crate::harness::continued_stop(v);
         ["generated", "distinct", "queue", "depth"].map(|k| s[k].as_u64())
     };
     let forms = [
@@ -2258,7 +2284,11 @@ First == P ~> Q
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(stopped(&v), [Some(1); 4], "{at}");
                 // TLC stops computing Init, before it counts the initial states
-                assert_eq!(v["runner"]["stopped_bfs"]["init"], Value::Null, "{at}");
+                assert_eq!(
+                    crate::harness::continued_stop(&v)["init"],
+                    Value::Null,
+                    "{at}"
+                );
             }
 
             let _ = std::fs::remove_dir_all(spill);
@@ -2277,5 +2307,37 @@ First == P ~> Q
             assert_eq!(stopped(&v), [Some(2), Some(2), Some(1), Some(2)], "{at}");
             assert_eq!(xs(&v), vec![0], "{at}");
         }
+    }
+}
+
+/// The diagnostic pass rebuilds a failed DFID batch, but neither pass admits states
+#[test]
+fn dfid_repeats_the_print_in_a_failed_init_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = r#"---- MODULE Failed ----
+EXTENDS TLC
+VARIABLE x
+P(l) == (l = 42) /\ l /\ x = 0
+Init == P(Print("hit", 42))
+Next == UNCHANGED x
+===="#;
+    for backend in [AUTO_COLD, "interp"] {
+        let (code, v) = check(
+            dir.path(),
+            "Failed",
+            tla,
+            "INIT Init\nNEXT Next\n",
+            backend,
+            &["--dfid", "3"],
+        );
+        assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+        assert_eq!(crate::harness::counts(&v), (0, 0, 0), "{backend}: {v}");
+        assert_eq!(
+            prints(&v),
+            [r#""hit"  42"#, r#""hit"  42"#],
+            "{backend}: {v}"
+        );
+        assert!(v["trace"].is_null(), "{backend}: {v}");
     }
 }

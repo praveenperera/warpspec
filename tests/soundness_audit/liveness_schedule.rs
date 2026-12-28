@@ -317,8 +317,16 @@ fn run<'a>(cases: impl IntoIterator<Item = &'a Case>, prefix: &str) {
                     prints,
                 } => {
                     assert_eq!(code, Some(*want), "{at}: {v}");
-                    assert_eq!(v["stats"]["distinct"], *distinct, "{at}: {v}");
-                    assert_eq!(v["stats"]["generated"], *generated, "{at}: {v}");
+                    assert_eq!(
+                        crate::harness::closing(&v)["distinct"],
+                        *distinct,
+                        "{at}: {v}"
+                    );
+                    assert_eq!(
+                        crate::harness::closing(&v)["generated"],
+                        *generated,
+                        "{at}: {v}"
+                    );
                     if let Some(s) = want_states {
                         let s: Value = serde_json::from_str(s).expect("states JSON");
                         assert_eq!(states(&v, key), s, "{at}: {v}");

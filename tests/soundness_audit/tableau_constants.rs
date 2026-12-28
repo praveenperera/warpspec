@@ -395,10 +395,6 @@ fn a_boolean_constant_beside_a_predicate_keeps_tlc_s_tableau_nodes() {
             let (p, cfg) = write_spec(dir.path(), "M", &spec(c), CFG);
             let (code, v) = check(&p, &cfg, backend, &["--no-cache".to_string()]);
             let at = format!("{} on {backend}", c.name);
-            if matches!(c.outcome, Outcome::Tautology) {
-                refused(code, &v, &at);
-                continue;
-            }
             let want = match c.outcome {
                 Outcome::Pass => 0,
                 Outcome::Stutter(stem) => {
@@ -422,10 +418,24 @@ fn a_boolean_constant_beside_a_predicate_keeps_tlc_s_tableau_nodes() {
                     }
                     255
                 }
-                Outcome::Tautology => unreachable!(),
+                Outcome::Tautology => {
+                    assert_eq!(code, Some(77), "{at}: {v}");
+                    assert_eq!(v["error"]["kind"], "tautology", "{at}: {v}");
+                    for field in [
+                        "stats",
+                        "stopped_bfs",
+                        "compiled_bfs",
+                        "trace",
+                        "violation",
+                        "lasso_trace",
+                    ] {
+                        assert!(v[field].is_null(), "{at}: {v}");
+                    }
+                    continue;
+                }
             };
             assert_eq!(code, Some(want), "{at}: {v}");
-            let stats = &v["stats"];
+            let stats = crate::harness::closing(&v);
             let (generated, distinct, queue) = c.counts;
             assert_eq!(stats["distinct"], distinct, "{at}: {v}");
             assert_eq!(stats["generated"], generated, "{at}: {v}");
@@ -648,8 +658,8 @@ fn an_action_atom_that_prints_writes_and_raises_once_keeps_tlc_s_answer() {
             continue;
         }
         assert_eq!(code, Some(255), "{at}: {v}");
-        assert_eq!(v["stats"]["generated"], 2, "{at}: {v}");
-        assert_eq!(v["stats"]["distinct"], 1, "{at}: {v}");
+        assert_eq!(crate::harness::closing(&v)["generated"], 2, "{at}: {v}");
+        assert_eq!(crate::harness::closing(&v)["distinct"], 1, "{at}: {v}");
         assert_eq!(v["prints"], json!(["0"]), "{at}: {v}");
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}: {v}");
         assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}: {v}");
@@ -685,8 +695,12 @@ Prop == [][](ToString(x) = "{2}")
             continue;
         }
         assert_eq!(code, Some(12), "{backend}: {v}");
-        assert_eq!(v["stats"]["generated"], 2, "{backend}: {v}");
-        assert_eq!(v["stats"]["distinct"], 1, "{backend}: {v}");
+        assert_eq!(
+            crate::harness::closing(&v)["generated"],
+            2,
+            "{backend}: {v}"
+        );
+        assert_eq!(crate::harness::closing(&v)["distinct"], 1, "{backend}: {v}");
         assert_eq!(
             v["trace"].as_array().map(Vec::len),
             Some(1),

@@ -259,20 +259,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
         }
         let id = node_id(index)?;
-        let node_level = node.level;
-        // a compiled witness retains only its path and final row. Diagnostic replay adds
-        // discoveries to the whole search, including states outside that path
-        self.stats.distinct = self
-            .stats
-            .distinct
-            .checked_add(1)
-            .ok_or_else(|| Fault::unsupported("distinct state count overflow"))?;
+        self.stats.admit(self.m, self.checks, node.level)?;
         self.nodes.push_within_capacity(node);
-        if self.checks == Checks::All {
-            self.m.search.distinct.set(Some(self.stats.distinct));
-            let d = self.m.search.diameter.get().unwrap_or(1).max(node_level);
-            self.m.search.diameter.set(Some(d));
-        }
         Ok(id)
     }
 

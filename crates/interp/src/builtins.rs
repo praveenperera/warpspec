@@ -15,7 +15,8 @@ use crate::check::POSSIBLE_REGISTER;
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup, undefined_java_operand,
+    Binding, Closure, Ctx, Deferral, Effects, Env, Machine, Members, Register, lookup,
+    undefined_java_operand,
 };
 use crate::execution::Context;
 use crate::value::Atom;
@@ -371,7 +372,7 @@ impl Machine<'_> {
         }
         match &*self.context() {
             Context::Running | Context::Alias(_) if cx.primed => self.next_state_level(),
-            Context::Running | Context::Alias(_) => self.search.level.get(),
+            Context::Running | Context::Alias(_) => self.level(),
             Context::Postcondition(_) => 0,
         }
     }
@@ -758,6 +759,9 @@ impl<'p> Machine<'p> {
         if let BuiltinId::Java(op) = bi {
             return self.java_gated(op, args, env, cx, crate::java::Taken::Whole);
         }
+        let ev = |i: usize| self.eval(&args[i], env, cx);
+        // TLC evaluates Java method arguments left to right before checking their types
+        let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
         if matches!(
             bi,
             BuiltinId::TlcGet
@@ -769,13 +773,20 @@ impl<'p> Machine<'p> {
         ) {
             match self.effects() {
                 Effects::Run => {}
+                Effects::Deferred(Deferral::FixedRegisters) if bi == BuiltinId::TlcGet => {}
                 Effects::Deferred(at) => {
+                    // a witness can fail while computing the arguments, before a register
+                    // write is reached. Nested effects remain deferred
+                    if bi == BuiltinId::TlcSet
+                        && matches!(at, Deferral::Verification | Deferral::FixedRegisters)
+                    {
+                        both()?;
+                    }
                     return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
                 }
             }
         }
         let int = |n, op: &dyn Fn() -> String| self.prog.integers.checked(n, op).map(Value::Int);
-        let ev = |i: usize| self.eval(&args[i], env, cx);
         let seq_of = |v: &Value, op: &str| {
             self.sequence_argument(v, op, || {
                 Value::module_fault(
@@ -787,9 +798,6 @@ impl<'p> Machine<'p> {
                 )
             })
         };
-        // TLC evaluates every argument of an operator its Java overrides, left to right, before
-        // the method checks any: a later argument's error comes before an earlier one's type
-        let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
         // `<` and its kin take any values and raise a module `EvalException` on others
         let ints = || -> R<(i64, i64)> {
             let (a, b) = both()?;
@@ -1152,6 +1160,15 @@ impl<'p> Machine<'p> {
             // exception (exit 75 in Next) rather than a module EvalException: an argument that
             // is no string or nonnegative integer, and a register never set
             BuiltinId::TlcGet => match ev(0)? {
+                // a partial witness cannot reconstruct counters or worker context
+                ref key
+                    if self.effects() == Effects::Deferred(Deferral::FixedRegisters)
+                        && !matches!(Register::of(key), Some(Register::Index(_))) =>
+                {
+                    Err(Fault::unsupported(
+                        "TLCGet of a non-numeric key in compiled witness verification",
+                    ))
+                }
                 // constants and assumptions have no incoming action (TLCGetSet.Action.UNKNOWN)
                 Value::Str(s)
                     if s.as_str() == "action"
@@ -1284,9 +1301,7 @@ impl<'p> Machine<'p> {
                 v => Err(invalid_get_key(&v)),
             },
             BuiltinId::TlcSet => {
-                // TLC evaluates both arguments left-to-right before validating the register key
-                let k = ev(0)?;
-                let v = ev(1)?;
+                let (k, v) = both()?;
                 match k {
                     // only the breadth-first checker has a queue to pause
                     Value::Str(ref name)
@@ -1450,6 +1465,9 @@ impl<'p> Machine<'p> {
                     });
                 }
                 self.record_draw(DrawCall::RandomElement(&s), value)
+            }
+            BuiltinId::JavaTime if self.stage.get() == crate::eval::Stage::Startup => {
+                self.startup_clock()
             }
             BuiltinId::JavaTime | BuiltinId::RandomElement => Err(Fault::unsupported(format!(
                 "{bi:?}, which TLC computes from the clock or randomness"

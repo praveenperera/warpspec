@@ -459,12 +459,9 @@ impl<'p> Machine<'p> {
                 }
                 // Tool.java `eval` of `A \cdot B`: enumerate `A` into an empty intermediate state
                 // `t` (at initial level 1), then test `B` from `t` (at level + 1) to `cx.next`
-                let cur_lvl = self.search.level.get();
-                let outer_next = self.next_state_level();
-                let iss = self.with_levels(cur_lvl, Some(1), || {
-                    crate::action::compose_states(self, a, env, cx.cur)
-                })?;
-                self.with_levels(cur_lvl + 1, Some(outer_next), || {
+                let iss =
+                    self.with_witness(|| crate::action::compose_states(self, a, env, cx.cur))?;
+                self.with_intermediate_source(|| {
                     for t in &iss {
                         let cx2 = Ctx {
                             cur: St::Partial(t),
@@ -490,7 +487,7 @@ impl<'p> Machine<'p> {
                     let base = if cx.primed {
                         self.next_state_level()
                     } else {
-                        self.search.level.get()
+                        self.level()
                     };
                     self.with_levels(base, Some(1), || self.enabled(a, env, cx.cur))
                         .map(Value::Bool)
@@ -503,7 +500,7 @@ impl<'p> Machine<'p> {
                     let base = if cx.primed {
                         self.next_state_level()
                     } else {
-                        self.search.level.get()
+                        self.level()
                     };
                     self.with_levels(base, Some(1), || self.enabled(a, env, cx.cur))
                         .map(Value::Bool)

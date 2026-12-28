@@ -345,7 +345,6 @@ impl Search<'_, '_, Claimed> {
             pos += 1;
             Ok(true)
         };
-        self.m.search.level.set(0);
         enumerate_init(
             self.m,
             self.init,
@@ -417,7 +416,7 @@ impl Search<'_, '_, Claimed> {
             found = Some((act.label(), state));
             Ok(false)
         };
-        self.m.search.level.set(level);
+        let _level = self.m.at_level(level);
         enumerate_named(self.m, from, &mut next, &mut Sink::new(&mut emit)).map_err(unmatched)?;
         found.ok_or_else(|| {
             WitnessMismatch::WitnessEdgeNotFound {
@@ -449,7 +448,7 @@ impl Search<'_, '_, Claimed> {
         }
         let id = parent.ok_or_else(|| WitnessMismatch::EmptyStem.into_fault())?;
         let depth = self.nodes[id as usize].level;
-        self.stats.generated = depth;
+        self.stats.generated(depth);
         *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
         if let claim::Search::Dfid { bound, .. } = self.evidence.0.claim.request().search {
             return self
@@ -564,8 +563,7 @@ impl Search<'_, '_, Claimed> {
             .ok_or_else(|| WitnessMismatch::MissingSafetyTemporalSchedule { index }.into_fault())?
             .property
             .clone();
-        self.stats = self.evidence.0.stats();
-        self.install_counts();
+        self.install_claim();
         *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
         self.evidence.0.confirm_lookups(self)?;
         Ok(FinitePath {

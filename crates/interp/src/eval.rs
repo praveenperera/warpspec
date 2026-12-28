@@ -9,6 +9,7 @@ mod env;
 mod filter;
 mod function;
 mod lazy;
+mod levels;
 mod member_of;
 mod members;
 mod memo;
@@ -46,6 +47,7 @@ pub(crate) use env::{
 };
 pub(crate) use function::{apply, concrete_function};
 pub(crate) use lazy::MemberSources;
+pub(crate) use levels::Callback;
 pub(crate) use members::Members;
 pub(crate) use memo::Memo;
 pub(crate) use node::temporal_formula_error;

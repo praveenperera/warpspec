@@ -113,6 +113,30 @@ impl<'a> Ctx<'a> {
         control: Control::Clear,
     };
 
+    /// Init sees the partial state as current; a step binds it as next
+    pub(crate) fn action(
+        walk: warpspec_sema::evaluation::Walk,
+        witness: bool,
+        source: St<'a>,
+        target: St<'a>,
+    ) -> Self {
+        use warpspec_sema::evaluation::Walk;
+        match walk {
+            Walk::Init => Self {
+                cur: target,
+                next: St::None,
+                primed: false,
+                control: Control::Init,
+            },
+            Walk::Next(_) => Self {
+                cur: source,
+                next: target,
+                primed: false,
+                control: Control::action(witness),
+            },
+        }
+    }
+
     /// A successor `t` read where the enumeration holds it, alone or as the step from `s`
     pub fn succ(s: Option<&'a [Value]>, t: St<'a>) -> Self {
         Ctx {

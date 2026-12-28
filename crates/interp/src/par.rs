@@ -21,11 +21,11 @@ use std::time::{Duration, Instant};
 use warpspec_tlc_value::RecordForm;
 
 use crate::action::{Act, FannedState, Sink, Succ, Window, WindowEnd, enumerate_named};
-use crate::check::{Breach, CheckError, Limits, NextCause, Permutations, Pruner};
-use crate::constraints::{ActiveConstraints, Asked};
-use crate::early::{self, Decided, Known};
+use crate::check::{Breach, CheckError, Checks, InModel, Limits, NextCause, Permutations};
+use crate::constraints::ActiveConstraints;
+use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Machine, St, Stage};
+use crate::eval::{Machine, St, Stage};
 use crate::fingerprint::{self, State};
 use crate::list::List;
 use crate::live::Recorder;
@@ -1524,6 +1524,7 @@ struct PoolState {
     worker_panicked: bool,
     job: Option<Arc<Job>>,
     remaining: usize,
+    participants: usize,
     init_failed: bool,
     init_remaining: usize,
 }
@@ -1562,6 +1563,7 @@ pub(crate) struct ParPool {
     pub(crate) base_atoms: Vec<Atom>,
     pub(crate) base_ranked: usize,
     spare: RefCell<Spare>,
+    dispatch: std::rc::Rc<Cell<warpspec_abi::wire::claim::Dispatch>>,
 }
 
 impl ParPool {
@@ -1617,6 +1619,7 @@ impl ParPool {
                 worker_panicked: false,
                 job: None,
                 remaining: 0,
+                participants: 0,
                 init_failed: false,
                 init_remaining: workers,
             }),
@@ -1657,6 +1660,7 @@ impl ParPool {
             base_atoms,
             base_ranked,
             spare: RefCell::default(),
+            dispatch: m.search.dispatch.clone(),
         })
     }
 
@@ -1669,12 +1673,17 @@ impl ParPool {
         }
         st.job = Some(job);
         st.remaining = self.handles.len();
+        st.participants = 0;
         st.epoch += 1;
         self.shared.cv_workers.notify_all();
         while st.remaining > 0 && !st.shutdown {
             st = self.shared.cv_done.wait(st).expect("pool mutex");
         }
         st.job = None;
+        self.dispatch.update(|mut tally| {
+            tally.record(st.participants);
+            tally
+        });
         if st.worker_panicked {
             return Err(Fault::unsupported(
                 "a parallel interpreter worker panicked, which is a bug in it",
@@ -1948,15 +1957,16 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         };
 
         if let Some(job) = job {
-            match job.as_ref() {
+            let took = match job.as_ref() {
                 Job::Expand(ej) => {
                     run_expand_job(&m, &prog, &props, &perms, &atoms, base_ranked, &mut buf, ej)
                 }
                 Job::CheckInvs(ij) => run_inv_job(&m, &prog, &props, &atoms, base_ranked, ij),
                 Job::Init(ij) => run_init_job(&m, &prog, &props, &atoms, ij),
-            }
+            };
             drop(job);
             let mut st = shared.mu.lock().expect("pool mutex");
+            st.participants += usize::from(took);
             st.remaining = st.remaining.saturating_sub(1);
             if st.remaining == 0 {
                 shared.cv_done.notify_one();
@@ -2081,93 +2091,8 @@ fn eval_invariants<'a>(
     t: St<'_>,
     level: u64,
 ) -> R<Option<(usize, Breach)>> {
-    m.search.level.set(level);
+    let _level = m.at_level(level);
     crate::check::first_invariant(m, props, t)
-}
-
-fn eval_action_props<'a>(
-    m: &Machine<'a>,
-    props: &crate::live::ResolvedProps<'a>,
-    s: &[Value],
-    t: St<'_>,
-    level: u64,
-) -> R<Option<(usize, Breach)>> {
-    if props.action_props.is_empty() {
-        return Ok(None);
-    }
-    m.search.level.set(level);
-    let cx = Ctx::succ(Some(s), t);
-    for (k, prop) in props.action_props.iter().enumerate() {
-        let breach = match m.eval(prop.expr, &prop.env, &cx) {
-            Ok(Value::Bool(true)) => continue,
-            Ok(Value::Bool(false)) => Breach::False,
-            Ok(_) => {
-                return Err(Fault::unsupported(format!(
-                    "an action property {} that is not a Boolean, which TLC words its own way",
-                    prop.name
-                )));
-            }
-            Err(f) => Breach::raised(f)?,
-        };
-        return Ok(Some((k, breach)));
-    }
-    Ok(None)
-}
-
-enum WorkerInModel {
-    Kept,
-    Pruned,
-    NotBoolean(Pruner, String),
-}
-
-fn worker_judge<'a>(
-    m: &Machine<'a>,
-    s: &[Value],
-    t: St<'_>,
-    level: u64,
-    known: &Known,
-) -> Result<WorkerInModel, (Pruner, Fault)> {
-    match &known.decided {
-        Some(Decided::False) => return Ok(WorkerInModel::Pruned),
-        Some(Decided::NotBoolean(why)) => {
-            return Ok(WorkerInModel::NotBoolean(Pruner::Constraint, why.clone()));
-        }
-        Some(Decided::Failed(f)) => return Err((Pruner::Constraint, f.clone())),
-        None => {}
-    }
-    m.search.level.set(level);
-    let cx = Ctx::succ(None, t);
-    for c in &m.constraints().conjuncts(Asked::All)[known.held..] {
-        match early::holds(m, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
-            Ok(true) => {}
-            Ok(false) => return Ok(WorkerInModel::Pruned),
-            Err(why) => return Ok(WorkerInModel::NotBoolean(Pruner::Constraint, why)),
-        }
-    }
-    let mut steps = m.action_constraints(Asked::All).peekable();
-    if steps.peek().is_some() {
-        m.search.level.set(level.saturating_sub(1));
-        let cx = Ctx::succ(Some(s), t);
-        for c in steps {
-            match m
-                .eval(c, &None, &cx)
-                .map_err(|f| (Pruner::ActionConstraint, f))?
-            {
-                Value::Bool(true) => {}
-                Value::Bool(false) => return Ok(WorkerInModel::Pruned),
-                v => {
-                    return Ok(WorkerInModel::NotBoolean(
-                        Pruner::ActionConstraint,
-                        format!(
-                            "A non-boolean expression ({}) was used as a formula",
-                            v.describe()
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    Ok(WorkerInModel::Kept)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2180,7 +2105,8 @@ fn run_expand_job<'p>(
     base_ranked: usize,
     buf: &mut Vec<Option<Value>>,
     job: &ExpandJob,
-) {
+) -> bool {
+    let mut took = false;
     let n = job.parents.ranges.len();
     let chunk = if n < 64 { 4 } else { 8 };
     let write_to = |idx: usize| match &mut *job.results[idx].lock().expect("result slot") {
@@ -2198,7 +2124,7 @@ fn run_expand_job<'p>(
         let end = (start + chunk).min(n);
         for idx in start..end {
             if idx > job.earliest_stop.load(Ordering::Relaxed) {
-                return;
+                return took;
             }
             if m.past_deadline() || m.limits.memory.stopped().is_some() {
                 job.earliest_stop.fetch_min(idx, Ordering::Relaxed);
@@ -2208,8 +2134,9 @@ fn run_expand_job<'p>(
                     SendFault::Limit
                 };
                 finish(idx, ParentResult::stopped(write_to(idx), fault));
-                return;
+                return took;
             }
+            took = true;
             let pr = expand_one_parent(
                 m,
                 prog,
@@ -2245,6 +2172,7 @@ fn run_expand_job<'p>(
             finish(idx, pr);
         }
     }
+    took
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2298,7 +2226,7 @@ fn expand_one_parent<'p>(
     let mut fresh = false;
     let mut next_admit_bytes = 1usize << 20;
     let mut next_admit_entries = 4096usize;
-    m.search.level.set(depth);
+    let _level = m.at_level(depth);
 
     let res = {
         let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
@@ -2321,10 +2249,10 @@ fn expand_one_parent<'p>(
                 next_admit_entries = entries.len().saturating_add(4096);
             }
             let action = ActionId::of(act.split());
-            let kept = match worker_judge(m, &s, t.st(), depth + 1, known) {
-                Ok(WorkerInModel::Kept) => true,
-                Ok(WorkerInModel::Pruned) => false,
-                Ok(WorkerInModel::NotBoolean(by, why)) => {
+            let kept = match m.judge(Some(&s), t.st(), depth + 1, known, Checks::All) {
+                Ok(InModel::Kept) => true,
+                Ok(InModel::Pruned) => false,
+                Ok(InModel::NotBoolean(by, why)) => {
                     let vars = t
                         .iter()
                         .map(|v| {
@@ -2335,7 +2263,7 @@ fn expand_one_parent<'p>(
                         .collect();
                     entries.push(SuccEntry::ConstraintBroken {
                         action,
-                        message: CheckError::NonBoolean(why),
+                        message: why,
                         cause: NextCause::ConstraintNotBoolean(by),
                         vars,
                     });
@@ -2377,8 +2305,9 @@ fn expand_one_parent<'p>(
                 // Action properties run on every generated step (Seen or New), but an error
                 // evaluating an action property must not discard an earlier `inv_breach` on a
                 // newly discovered state, so store the `Result` and resolve order at commit.
-                let act_prop =
-                    eval_action_props(m, props, &s, eff_st, depth).map_err(|f| fault_to_send(m, f));
+                let act_prop = m
+                    .action_properties(props, &s, eff_st, depth)
+                    .map_err(|f| fault_to_send(m, f));
                 if !matches!(act_prop, Ok(None)) {
                     stop_now = true;
                 }
@@ -2405,7 +2334,8 @@ fn expand_one_parent<'p>(
             } else {
                 let inv_breach = eval_invariants(m, props, t.st(), depth + 1)?;
                 let act_prop = if inv_breach.is_none() {
-                    eval_action_props(m, props, &s, t.st(), depth).map_err(|f| fault_to_send(m, f))
+                    m.action_properties(props, &s, t.st(), depth)
+                        .map_err(|f| fault_to_send(m, f))
                 } else {
                     Ok(None)
                 };
@@ -2424,7 +2354,6 @@ fn expand_one_parent<'p>(
                     act_prop,
                 });
             }
-            m.search.level.set(depth);
             if prog.interner.ranked() > base_ranked {
                 fresh = true;
                 return Ok(false);
@@ -2521,6 +2450,7 @@ struct Claims<'j, 'm, 'p> {
     atoms: &'j [Atom],
     job: &'j InitJob,
     walk: &'j RefCell<MemberWalk>,
+    took: bool,
     /// The member being walked
     at: Option<usize>,
 }
@@ -2530,6 +2460,7 @@ impl Claims<'_, '_, '_> {
     fn claim(&mut self) -> Option<usize> {
         let idx = self.job.cursor.fetch_add(1, Ordering::Relaxed);
         let within = idx < self.job.results.len() && idx <= self.job.last.load(Ordering::Relaxed);
+        self.took |= within;
         self.at = within.then_some(idx);
         self.walk.borrow_mut().at = idx;
         self.at
@@ -2593,7 +2524,7 @@ fn run_init_job<'a>(
     props: &crate::live::ResolvedProps<'a>,
     atoms: &[Atom],
     job: &InitJob,
-) {
+) -> bool {
     let base_ranked = atoms.len();
     let walk = RefCell::new(MemberWalk::default());
     let mut claims = Claims {
@@ -2602,11 +2533,11 @@ fn run_init_job<'a>(
         atoms,
         job,
         walk: &walk,
+        took: false,
         at: None,
     };
     let walked = prog.plan.init.as_ref().is_some_and(|init| {
         let mut next = vec![None; prog.hir.vars.len()];
-        m.search.level.set(0);
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
             let mut walk = walk.borrow_mut();
             let left = keep_init_state(m, prog, props, base_ranked, job, &mut walk, t);
@@ -2623,6 +2554,7 @@ fn run_init_job<'a>(
         claims.claim();
     }
     claims.settle(walked);
+    claims.took
 }
 
 /// Keeps `t`, an initial state of the member `walk` is at, or says why the walk leaves the
@@ -2648,11 +2580,8 @@ fn keep_init_state<'a>(
     }
     let mut fresh = false;
     let range = encode_state(&mut walk.buf, &vals, base_ranked, &mut fresh);
-    let invariants_hold = job.check_invs && {
-        let held = matches!(eval_invariants(m, props, St::Full(&vals), 1), Ok(None));
-        m.search.level.set(0);
-        held
-    };
+    let invariants_hold =
+        job.check_invs && matches!(eval_invariants(m, props, St::Full(&vals), 1), Ok(None));
     // a value the coordinator has not interned has no rank it shares with this worker;
     // a state an invariant may fail on ends the walk here, and the coordinator walks
     // the member again itself, meeting the failure in the one-worker walk's order with
@@ -2687,7 +2616,8 @@ fn run_inv_job<'a>(
     atoms: &[Atom],
     base_ranked: usize,
     job: &InvJob,
-) {
+) -> bool {
+    let mut took = false;
     let n = job.states.ranges.len();
     let chunk = if n < 64 { 8 } else { 16 };
     loop {
@@ -2698,8 +2628,9 @@ fn run_inv_job<'a>(
         let end = (start + chunk).min(n);
         for idx in start..end {
             if idx > job.earliest_fail.load(Ordering::Relaxed) {
-                return;
+                return took;
             }
+            took = true;
             let wire = &job.states.buf[job.states.ranges[idx].clone()];
             let res = match decode_state(
                 wire,
@@ -2743,6 +2674,7 @@ fn run_inv_job<'a>(
             *job.results[idx].lock().expect("inv result slot") = Some(res);
         }
     }
+    took
 }
 
 fn finish_init(shared: &Shared, handles: Vec<JoinHandle<()>>) -> Option<Vec<JoinHandle<()>>> {
@@ -3179,6 +3111,7 @@ Next == UNCHANGED x
                 worker_panicked: false,
                 job: None,
                 remaining: 0,
+                participants: 0,
                 init_failed: false,
                 init_remaining: 2,
             }),

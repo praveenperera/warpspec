@@ -247,9 +247,8 @@ fn an_alias_keeps_record_field_order_from_a_cached_startup_definition() {
     }
 }
 
-/// `Before` reads `graph.dot` once at startup before `--dump-dot graph.dot` writes the state
-/// graph, while `POSTCONDITION`'s own `CSVRecords("graph.dot")` reads the live file after the
-/// search finishes: TLC exits 10 (`Post` false)
+/// TLC sees its open dump change before Post (exit 10). Atomic publication cannot
+/// expose that intermediate file, even through another spelling of the destination
 #[test]
 fn a_postcondition_reads_live_dump_file_after_startup_snapshot() {
     let tla = "---- MODULE DR1 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nBefore == CSVRecords(\"graph.dot\")\nInit == x = 0\nNext == x < 500 /\\ x' = x + 1\nInv == x \\in 0..500\nPost == TLCGet(\"distinct\") = 501 /\\ CSVRecords(\"graph.dot\") = Before\n====\n";
@@ -258,10 +257,53 @@ fn a_postcondition_reads_live_dump_file_after_startup_snapshot() {
         let dir = tempdir().unwrap();
         write_spec(dir.path(), "DR1", tla, cfg);
         std::fs::write(dir.path().join("graph.dot"), "").unwrap();
-        let (code, v) = check_in(dir.path(), "DR1", b, &["--dump-dot", "graph.dot"]);
-        assert_eq!(code, Some(10), "{b}: {v}");
-        assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
-        assert_eq!(v["violation"]["property"], "Post", "{b}: {v}");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for flag in ["--dump-dot", "--dump-states"] {
+            for target in ["graph.dot", "./graph.dot", "sub/../graph.dot"] {
+                let (code, v) = check_in(dir.path(), "DR1", b, &[flag, target]);
+                assert_eq!(code, Some(1), "{b}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
+                assert!(
+                    v["error"]["message"].as_str().unwrap().contains(flag),
+                    "{b}: {v}"
+                );
+                assert!(v["stats"].is_null() && v["violation"].is_null(), "{b}: {v}");
+                assert_eq!(std::fs::read(dir.path().join("graph.dot")).unwrap(), b"");
+            }
+        }
+    }
+}
+
+/// A symlink still names the staged destination, but a neighboring input
+/// remains readable and the completed dump replaces the old file
+#[cfg(unix)]
+#[test]
+fn dump_reads_resolve_aliases_without_blocking_neighbors() {
+    let tla = r#"---- MODULE AliasRead ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x
+ASSUME CSVRecords("input") = 1
+Init == x = 0
+Next == x' = x
+===="#;
+    for flag in ["--dump-dot", "--dump-states"] {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        write_spec(d, "AliasRead", tla, "INIT Init NEXT Next");
+        std::fs::write(d.join("graph.dot"), "old\n").unwrap();
+        std::os::unix::fs::symlink("graph.dot", d.join("input")).unwrap();
+        let (code, v) = check_in(d, "AliasRead", "interp", &[flag, "graph.dot"]);
+        assert_eq!(code, Some(1), "{v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        assert_eq!(std::fs::read(d.join("graph.dot")).unwrap(), b"old\n");
+        std::fs::remove_file(d.join("input")).unwrap();
+        std::fs::write(d.join("input"), "one\n").unwrap();
+        let (code, v) = check_in(d, "AliasRead", "interp", &[flag, "graph.dot"]);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{v}");
+        let dump = std::fs::read_to_string(d.join("graph.dot")).unwrap();
+        assert!(dump.contains("x = 0"), "{dump}");
+        assert_eq!(std::fs::read(d.join("input")).unwrap(), b"one\n");
     }
 }
 
@@ -590,7 +632,8 @@ Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "ev
     files(d);
 }
 
-/// A refused postcondition cannot publish its prefix or the search's staged graph
+/// A refused Post keeps its diagnostic lines but cannot publish its writes or the
+/// staged graph. A failed Post is a result and publishes both
 #[test]
 fn a_refused_postcondition_discards_its_output() {
     let tla = r#"---- MODULE Refused ----
@@ -603,28 +646,49 @@ Post == TLCGet("distinct") = 1 /\ PrintT("post") /\ CSVWrite("%1$s", <<1>>, "eve
 ====
 "#;
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        let dir = tempdir().unwrap();
-        let d = dir.path();
-        write_spec(
-            d,
-            "Refused",
-            tla,
-            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
-        );
-        std::fs::write(d.join("graph.dot"), "previous").unwrap();
-        let (code, v) = check_in(d, "Refused", backend, &["--dump-dot", "graph.dot"]);
-        assert_eq!(code, Some(1), "{backend}: {v}");
-        assert_eq!(
-            v["postcondition"]["checked"][0]["outcome"], "refused",
-            "{v}"
-        );
-        assert_eq!(v["prints"], serde_json::json!([r#""start""#]), "{v}");
-        assert_eq!(v["postcondition"]["printed"], serde_json::json!([]), "{v}");
-        assert!(!d.join("events.csv").exists(), "{v}");
-        assert_eq!(
-            std::fs::read_to_string(d.join("graph.dot")).unwrap(),
-            "previous"
-        );
+        for conflict in [true, false] {
+            let dir = tempdir().unwrap();
+            let d = dir.path();
+            let spec = if conflict {
+                tla.replace(r#"TLCGet("unknown") = 0"#, r#"CSVRecords("graph.dot") = 0"#)
+            } else {
+                tla.to_owned()
+            };
+            write_spec(
+                d,
+                "Refused",
+                &spec,
+                "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            );
+            let graph = d.join("graph.dot");
+            std::fs::write(&graph, "previous").unwrap();
+            let (code, v) = check_in(d, "Refused", backend, &["--dump-dot", "graph.dot"]);
+            assert_eq!(
+                v["postcondition"]["printed"],
+                serde_json::json!([r#""post""#]),
+                "{v}"
+            );
+            let outcome = &v["postcondition"]["checked"][0]["outcome"];
+            if conflict {
+                assert_eq!(code, Some(1), "{backend}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+                assert_eq!(outcome, "refused", "{v}");
+                assert_eq!(v["prints"], serde_json::json!([r#""start""#]), "{v}");
+                assert!(!d.join("events.csv").exists(), "{v}");
+                assert_eq!(std::fs::read_to_string(graph).unwrap(), "previous");
+            } else {
+                assert_eq!(code, Some(10), "{backend}: {v}");
+                assert_eq!(outcome, "failed", "{v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{v}");
+                assert_eq!(
+                    v["prints"],
+                    serde_json::json!([r#""start""#, r#""post""#]),
+                    "{v}"
+                );
+                assert_eq!(std::fs::read(d.join("events.csv")).unwrap(), b"1\n");
+                assert!(std::fs::read_to_string(graph).unwrap().contains("x = 0"));
+            }
+        }
     }
 }
 
@@ -757,10 +821,10 @@ Post == TLCGet("distinct") = 2 + C /\ CSVRecords("log.csv") = 3
 ====
 "#;
     for backend in [crate::harness::AUTO_COLD, "interp"] {
-        for revoke in [false, true] {
+        for fail in [false, true] {
             let dir = tempdir().unwrap();
             let d = dir.path();
-            let body = if revoke {
+            let body = if fail {
                 spec.replace("CSVRecords(\"log.csv\") = 3", "TLCGet(\"unknown\") = 0")
             } else {
                 spec.to_string()
@@ -772,21 +836,15 @@ Post == TLCGet("distinct") = 2 + C /\ CSVRecords("log.csv") = 3
                 "INIT Init NEXT Next CHECK_DEADLOCK FALSE POSTCONDITION Post",
             );
             let (code, v) = check_in(d, "Main", backend, &[]);
-            if revoke {
-                assert_eq!(code, Some(1), "{backend}: {v}");
-                assert_eq!(v["result"], "stopped");
-                assert_eq!(
-                    v["postcondition"]["checked"][0]["outcome"], "refused",
-                    "{v}"
-                );
-                assert!(!d.join("log.csv").exists() && !d.join("last.json").exists());
-            } else {
-                assert_eq!(code, Some(0), "{backend}: {v}");
-                assert_eq!(counts(&v), (3, 3, 3));
-                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true");
-                assert_eq!(std::fs::read(d.join("log.csv")).unwrap(), b"0\n1\n2\n");
-                assert_eq!(std::fs::read(d.join("last.json")).unwrap(), b"[2]");
-            }
+            assert_eq!(code, Some(if fail { 10 } else { 0 }), "{backend}: {v}");
+            assert_eq!(counts(&v), (3, 3, 3), "{backend}: {v}");
+            assert_eq!(
+                v["postcondition"]["checked"][0]["outcome"],
+                if fail { "failed" } else { "true" },
+                "{v}"
+            );
+            assert_eq!(std::fs::read(d.join("log.csv")).unwrap(), b"0\n1\n2\n");
+            assert_eq!(std::fs::read(d.join("last.json")).unwrap(), b"[2]");
         }
     }
 }

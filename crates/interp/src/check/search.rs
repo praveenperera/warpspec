@@ -1,6 +1,5 @@
 //! The search itself: its state, how far it may go, and how it starts and ends
 
-use std::num::NonZeroU32;
 use std::time::Instant;
 
 use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
@@ -8,7 +7,7 @@ use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::UnderSymmetry;
 
 use crate::error::{Fault, R};
-use crate::eval::{Deferral, Effects, Machine};
+use crate::eval::{Effects, Machine};
 use crate::finalize::LassoStates;
 use crate::live::{self, Recorder, ResolvedProps};
 use crate::load::Program;
@@ -24,11 +23,12 @@ use crate::check::limits::{Limits, Progress};
 use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
 use crate::check::recovery::view::ViewReplay;
 use crate::check::recovery::{Ending, Finalizing};
-use crate::check::report::{Stats, Trace};
+use crate::check::report::Trace;
 use crate::check::stop::{Stop, stop};
 use crate::check::store::{Node, Pool, Seen};
 use crate::check::symmetry::Permutations;
 use crate::check::verdict::{NextCause, PropertyKind, Verdict};
+use crate::check::witness::SearchTotals;
 use crate::check::witness::claim::WireReplay;
 use crate::check::witness::claimed::Claimed;
 use crate::check::witness::{Evidence, Live, mismatch};
@@ -45,7 +45,7 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) seen: Seen,
     pub(super) pool: Pool,
     pub(super) perms: Permutations,
-    pub(super) stats: Stats,
+    pub(super) stats: SearchTotals,
     pub(super) limits: Limits,
     pub(super) start: Instant,
     /// The limit the search passed
@@ -113,6 +113,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
         ),
         SearchInput::InitialOnly(why) => (None, Some(why)),
         SearchInput::Compiled(claim) => {
+            let dispatch = claim.claim.dispatch();
             let run = Run {
                 evidence: Claimed::new(claim),
                 dfid: None,
@@ -121,7 +122,9 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
                     s.verify(publish)
                 },
             };
-            return explored(m, prog, started, limits, start, progress, run);
+            let (mut found, ending) = explored(m, prog, started, limits, start, progress, run)?;
+            found.1.dispatch = dispatch;
+            return Ok((found, ending));
         }
     };
     // the interpreter cannot merge a continued violation list and a temporal verdict, where
@@ -231,7 +234,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         seen: Seen::default(),
         pool: Pool::default(),
         perms,
-        stats: Stats::default(),
+        stats: SearchTotals::default(),
         limits: limits.clone(),
         start,
         limit: None,
@@ -248,14 +251,16 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         evidence,
         dfid,
     };
-    if E::LIVE {
-        s.stats.workers = NonZeroU32::new(if s.parallel() { prog.workers } else { 1 });
-    } else {
+    let workers = if s.parallel() { prog.workers } else { 1 };
+    if !E::LIVE {
         // verification cannot publish a search effect
-        m.set_effects(Effects::Deferred(Deferral::Verification));
+        m.set_effects(Effects::Deferred(exec.verification()));
     }
     let mut publish = progress(&m.output.prints.log(), under_symmetry.as_ref());
     let r = explore(&mut s, &mut publish);
+    if E::LIVE {
+        s.stats.workers(workers, m.search.dispatch.get());
+    }
     // a full table stops the search as the compiled checker's does, which keeps what it
     // printed before then
     if s.full {
@@ -266,15 +271,14 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     }
     // `run` reports a stop short of the memory the search may hold
     if let Some(why) = s.limit.take() {
-        s.stats.seconds = start.elapsed().as_secs_f64();
         return Err(Stop::Limit(why));
     }
     let (mut verdict, trace) = match r.map_err(stop)? {
         Explored::Ended(verdict, trace) => (verdict, trace),
         Explored::Lasso(verdict, states) => {
-            s.stats.seconds = start.elapsed().as_secs_f64();
+            let stats = s.stats.finish(start.elapsed().as_secs_f64());
             return Ok((
-                (verdict, s.stats, None, under_symmetry, None, None),
+                (verdict, stats, None, under_symmetry, None, None),
                 s.finalizing.map(|_| Ending::Lasso(states)),
             ));
         }
@@ -345,7 +349,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         Some(Unrecorded::Symmetry(plan)) => Some(*plan),
         _ => None,
     };
-    let mut stats = std::mem::take(&mut s.stats);
+    let stats = std::mem::take(&mut s.stats);
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
         && let Some((property, lasso, states)) =
@@ -354,7 +358,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         verdict = Verdict::LivenessViolated { property, lasso };
         ending = ending.map(|_| Ending::Lasso(states));
     }
-    stats.seconds = start.elapsed().as_secs_f64();
+    let stats = stats.finish(start.elapsed().as_secs_f64());
     Ok((
         (
             verdict,
@@ -377,11 +381,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             && self.graph.is_none()
             && self.cont.is_none()
             && par::can_parallelize(self.m, &self.limits, self.live.as_ref())
-    }
-
-    pub(super) fn install_counts(&self) {
-        self.m.search.distinct.set(Some(self.stats.distinct));
-        self.m.search.diameter.set(Some(self.stats.depth));
     }
 
     /// Whether the search ran past its time limit, or was given up
@@ -444,7 +443,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // the compiled pipeline reports it
         let at_init = matches!(&r, Ok((Verdict::Violated { .. }, Some(t)))
             if t.failure() == Some(TraceFailure::Invariant(InvariantSite::InitialState)));
-        self.stats.depth = if at_init { 0 } else { self.depth() };
+        self.stats
+            .close_depth(if at_init { 0 } else { self.depth() });
         r
     }
 

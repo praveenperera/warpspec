@@ -407,10 +407,10 @@ impl Machine<'_> {
         result
     }
 
-    /// Runs `run`, which evaluates a liveness atom. The graph sees FastTool's original exception
-    /// before any diagnostic retry, except in TLC's second pass over Init, which adds the states
-    /// the first did not reach to the graph with its call-stack tool
-    pub(crate) fn atom_tool<T>(&self, run: impl FnOnce() -> T) -> T {
+    /// FastTool sees the original exception when it fingerprints initial states or
+    /// checks liveness atoms. Only the diagnostic Init pass wraps errors in values
+    /// it built with a source
+    pub(crate) fn fast_tool<T>(&self, run: impl FnOnce() -> T) -> T {
         match self.calls.pass.get() {
             Some(DiagnosticPass::Init) => run(),
             Some(DiagnosticPass::Step) | None => self.with_sources(ValueSources::None, run),

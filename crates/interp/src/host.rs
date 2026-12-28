@@ -247,6 +247,15 @@ impl HostServices {
 }
 
 impl HostReads {
+    /// TLC.JavaTime divides wall time by 1000 and clears all but the low 31 bits
+    pub(crate) fn java_time(&self) -> i64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or_else(|e| -(e.duration().as_secs() as i64), |d| d.as_secs() as i64);
+        seconds & i64::from(i32::MAX)
+    }
+
     /// The value of the environment variable `name`, none where it is unset
     pub(crate) fn env_var(&self, name: &str) -> Option<String> {
         std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())

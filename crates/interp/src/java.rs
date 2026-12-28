@@ -1507,6 +1507,25 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// A staged dump has neither TLC's visible name nor its buffered contents
+    fn check_dump_read(&self, host: &HostReads, path: &Path) -> R<()> {
+        if let Some(dump) = &self.prog.dump {
+            for target in [&dump.shown, &dump.path] {
+                if file::same_path(path, &host.absolute(target), &mut |p| host.identity(p))? {
+                    let flag = match dump.format {
+                        crate::DumpFormat::Dot { .. } => "--dump-dot",
+                        crate::DumpFormat::States => "--dump-states",
+                    };
+                    return Err(Fault::unsupported(format!(
+                        "reading the active {flag} destination {}",
+                        dump.shown.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What file `p` holds, looked at without opening anything a read would consume: a
     /// pipe, socket or device gives what it reads to one reader, and a speculative check, or
     /// one that may read it more or fewer times than TLC, would take input TLC or the
@@ -1514,6 +1533,7 @@ impl<'p> Machine<'p> {
     fn read_was(&self, p: &Path, op: &str) -> R<FileWas> {
         self.log_shared(|| crate::eval::Shared::FileRead);
         let host = self.reads(op, &format!("reading {}", p.display()))?;
+        self.check_dump_read(host, p)?;
         if host.is_special(p) {
             return Err(Fault::unsupported(format!(
                 "{op} reading {}, which is no regular file, so reading it takes what it holds from every later reader",
@@ -1546,6 +1566,7 @@ impl<'p> Machine<'p> {
     /// made them already, finds it
     fn directory_at(&self, host: &HostReads, p: &Path) -> R<bool> {
         self.log_shared(|| crate::eval::Shared::FileRead);
+        self.check_dump_read(host, p)?;
         Ok(host.is_dir(p) || self.pending_directory(host, p)?)
     }
 

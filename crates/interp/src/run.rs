@@ -882,7 +882,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         };
         let r = match evidence {
             SearchInput::Compiled(BoundEvidence::Passed {
-                mut stats,
+                stats,
                 initial,
                 lookups,
                 graph,
@@ -901,8 +901,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
-                self.m.search.distinct.set(Some(stats.distinct));
-                self.m.search.diameter.set(Some(stats.depth));
+                let mut stats = stats.install(&self.m);
                 if let Some(regs) = lookups.registers {
                     *self.m.registers.values.borrow_mut() = regs;
                 }

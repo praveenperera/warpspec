@@ -68,6 +68,48 @@ fn ask(name: &str, search: Search, deadlock: bool, storage: &Storage, sizes: Opt
     Models::with(name, Ask { search, deadlock, storage, sizes }).unwrap()
 }
 
+#[test]
+fn compiled_claims_distinguish_unmeasured_walks_from_serial_bfs() {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    use crate::generated::{ClaimSearch, trace_diehard::Params};
+    use warpspec_abi::wire::claim::{Dispatch, WalkEnd, WalkRequest};
+
+    let _runtime = crate::rt::test_support::runtime_alone();
+    let storage = Storage::default();
+    let run = |search| {
+        let model = Params::meta().name;
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Scalar,
+            model: model.to_owned().try_into().unwrap(),
+            words: (Params::words() as u64).try_into().unwrap(),
+            deadlock: false,
+            liveness: false,
+            seen_states: false,
+            search,
+        };
+        ClaimSearch { model, request: &request, storage: &storage }.run::<Params>().unwrap()
+    };
+    let walk = run(Search::Simulate(WalkRequest {
+        seed: 1,
+        depth: NonZeroU64::MIN,
+        workers: NonZeroU32::MIN,
+        requested: NonZeroU64::MIN,
+        selected_walk: None,
+        actions: 6,
+    }));
+    let SearchExit::Simulate(result) = walk.claim().outcome() else { panic!("{:?}", walk.claim().outcome()) };
+    assert_eq!(result.end, WalkEnd::Completed);
+    assert_eq!(result.stats.completed_walks, 1);
+    assert_eq!(walk.claim().dispatch(), None);
+
+    let bfs = run(Search::Bfs);
+    assert!(matches!(bfs.claim().outcome(), SearchExit::Bfs(_)));
+    assert_eq!(bfs.claim().dispatch(), Some(Dispatch::Serial));
+}
+
 /// Every table a search keeps, by name. The one that spills goes to `dir` from its first state
 fn tables(dir: &std::path::Path) -> Vec<(&'static str, Storage)> {
     let compact = |n: u64| Table::Compact(BucketCount::try_from(n).unwrap());

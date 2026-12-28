@@ -26,7 +26,7 @@ use std::num::NonZeroUsize;
 use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
 use warpspec_abi::search_counts::{InitPrefix, WalkStats};
-use warpspec_abi::wire::claim::{History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
+use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
 use warpspec_abi::wire::{LivenessStats, VisitedIndex};
 
 pub(crate) use frontier::Discovered;
@@ -56,6 +56,8 @@ pub(crate) struct Discoveries<P: Spec> {
     pub(crate) checkpoint: Option<crate::checkpoint::Session>,
     /// What left the compiled encoding when the search ended with `Stop::Encoding`
     pub(crate) encoding: Option<EncodingOrigin>,
+    /// Only a search that reached the expansion pool measured worker participation
+    pub(crate) dispatch: Option<Dispatch>,
     pub(crate) tally: Tally,
     states: Discovered<P>,
 }
@@ -126,6 +128,7 @@ impl<P: Spec> Discoveries<P> {
             liveness: None,
             checkpoint: None,
             encoding: None,
+            dispatch: None,
             tally: Tally::default(),
         })
     }
@@ -313,7 +316,9 @@ fn begin<P: Spec>(
     std::thread::scope(|scope| {
         let mut pool = Pool::start(scope, workers);
         let search = ordered::Search { seen, table, request, storage, rows, live, full_states, history, lineage, prefix };
-        search.run(&mut pool, route, resume, sizes)
+        let result = search.run(&mut pool, route, resume, sizes);
+        seen.dispatch = Some(pool.dispatch);
+        result
     })
 }
 

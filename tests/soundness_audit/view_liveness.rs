@@ -115,10 +115,20 @@ fn a_tableau_node_reached_late_at_another_state_of_its_view_is_refused() {
             let (code, v) = check("ViewLatePair", "ViewLatePair", backend, &mode);
             let at = format!("{backend} {mode:?}");
             assert_eq!(code, Some(1), "{at}: {v}");
-            assert_ne!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
             let message = v["error"]["message"].as_str().unwrap_or_default();
             assert!(message.contains("VIEW"), "{at}: {v}");
-            assert!(message.contains("Response's tableau"), "{at}: {v}");
+            for field in [
+                "stats",
+                "compiled_bfs",
+                "stopped_bfs",
+                "violation",
+                "trace",
+                "lasso_trace",
+            ] {
+                assert!(v[field].is_null(), "{at}: {v}");
+            }
         }
     }
 }
@@ -337,24 +347,52 @@ fn incomparable_sibling_sinks_report_either_counterexample() {
 /// DeepCycleReplay (2 aliased steps: `0 -> 2 -> 5 -> 6`, where `x = 6` cannot step back to
 /// view 0) and Deep3CycleReplay (3 aliased steps: `0 -> 2 -> 6 -> 7 -> 8`, where `x = 8`
 /// cannot step back to view 0) both exit 13 under TLC `-fp 0` and exit 1 under `-fp 3,4,6,8`.
-/// Both are refused across exact, spilled, labeled, and `--no-trace` modes on every CPU backend.
+/// The selected short cycle closes concretely. A different, unreplayable cycle does not invalidate it.
 /// Conversely, OneViewComponent has a single replayable component under identity VIEW `V == x`
 /// and matches TLC's exit 13, counts `(3, 5, 2)`, and `-fp 0` cycle `0 -> 1 -> 0`
 #[test]
-fn deep_aliased_view_cycles_are_refused_and_replayable_single_component_matches_tlc() {
+fn deep_aliased_views_replay_the_selected_concrete_cycle() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let all_modes = |backend| modes_with(dir.path(), backend, &["--no-trace"]);
-    for spec in ["DeepCycleReplay", "Deep3CycleReplay"] {
+    for (spec, want) in [
+        ("DeepCycleReplay", (5, 8, 3)),
+        ("Deep3CycleReplay", (6, 9, 4)),
+    ] {
         for backend in BACKENDS {
             for mode in &all_modes(backend) {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
                 let at = format!("{spec} {backend} {mode:?}");
                 let (code, v) = check(spec, spec, backend, &mode);
-                assert_eq!(code, Some(1), "{at}: {v}");
-                assert_ne!(v["result"], "violation", "{at}: {v}");
-                let message = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(message.contains("VIEW"), "{at}: {v}");
-                assert!(message.contains("replay"), "{at}: {v}");
+                assert_eq!(code, Some(13), "{at}: {v}");
+                assert_eq!(counts(&v), want, "{at}: {v}");
+                assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+                let lasso = &v["lasso_trace"];
+                if mode.contains(&"--no-trace") {
+                    assert!(lasso.is_null(), "{at}: {v}");
+                } else {
+                    assert_eq!(lasso["stem"], serde_json::json!([]), "{at}: {v}");
+                    let cycle: Vec<_> = lasso["cycle"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| {
+                            (
+                                s["vars"]["x"].as_u64().unwrap(),
+                                s["action"].as_str().unwrap(),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(
+                        cycle,
+                        [(0, "Initial predicate"), (1, "FairStep")],
+                        "{at}: {v}"
+                    );
+                    assert_eq!(
+                        lasso["back_to"],
+                        serde_json::json!({"state":1,"action":"FinishShort"}),
+                        "{at}: {v}"
+                    );
+                }
             }
         }
     }
@@ -384,21 +422,18 @@ fn deep_aliased_view_cycles_are_refused_and_replayable_single_component_matches_
 /// states whose unbounded logs differ, and TLC replays its InSync counterexample through them:
 /// TLC `-workers 1` exits 13 with InSync violated, 271 states generated, 37 distinct, depth 4,
 /// under `-fp 0`, `1`, `34` and `104`, whose lassos differ
-/// (results/tlc/examples/finitemonotonic_mcdistributedreplicatedlog-w1.log). Tier 0 once
-/// declined liveness under a VIEW, and the compiled pipeline's replay check, which bounds a
-/// cycle by its returns alone, refuses it; tier 0 also bounds a cycle by the steps TLC's
-/// search for one can take, so it answers, alone and on a cold default check, with a lasso
-/// that replays from the stem's state
+/// Copy and Extend only grow the logs. Returning to the same view with a longer
+/// common prefix cannot certify a concrete loop, even without trace output
 #[test]
-fn unbounded_sequences_under_a_view_check_their_liveness_on_tier_0() {
+fn unbounded_sequences_under_a_view_require_concrete_closure() {
     let dir = repo().join("corpus/examples/specifications/FiniteMonotonic");
     let tla = dir.join("MCDistributedReplicatedLog.tla");
     let cfg = dir.join("MCDistributedReplicatedLog.cfg");
-    let log = |n1: usize, n2: usize, n3: usize| {
-        let v = |n: usize| Value::from(vec!["v"; n]);
-        serde_json::json!({ "n1": v(n1), "n2": v(n2), "n3": v(n3) })
-    };
-    for backend in ["interp", AUTO_COLD] {
+    for (backend, extra) in [
+        ("interp", &[][..]),
+        (AUTO_COLD, &[]),
+        ("interp", &["--no-trace"]),
+    ] {
         // the unoptimized test binary takes longer than tier 0's default time limit to search
         let out = crate::harness::warpspec(&[
             "check",
@@ -411,39 +446,25 @@ fn unbounded_sequences_under_a_view_check_their_liveness_on_tier_0() {
             backend,
             "--json",
         ])
+        .args(extra)
         .env("WARPSPEC_TIER0_MAX_MS", "600000")
         .output()
         .expect("run warpspec");
         let v = json(&out);
-        let at = format!("MCDistributedReplicatedLog {backend}");
-        assert_eq!(out.status.code(), Some(13), "{at}: {v}");
-        assert_eq!(v["violation"]["property"], "InSync", "{at}: {v}");
-        assert_eq!(counts(&v), (37, 271, 4), "{at}: {v}");
-        assert_tier0(backend, &[], &v, &at);
-        let lasso = &v["lasso_trace"];
-        let states: Vec<(Value, Value)> = ["stem", "cycle"]
-            .iter()
-            .flat_map(|k| {
-                lasso[k]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("a lasso trace: {at}: {v}"))
-                    .clone()
-            })
-            .map(|s| (s["action"].clone(), s["vars"]["cLogs"].clone()))
-            .collect();
-        assert_eq!(
-            states,
-            [
-                (Value::from("Initial predicate"), log(0, 0, 0)),
-                (Value::from("Extend"), log(1, 0, 0)),
-                (Value::from("Extend"), log(2, 0, 0)),
-                (Value::from("Copy"), log(2, 1, 0)),
-            ],
+        let at = format!("MCDistributedReplicatedLog {backend} {extra:?}");
+        assert_eq!(out.status.code(), Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no concrete cycle"),
             "{at}: {v}"
         );
-        // Copy(n3) gives the logs [v, v], [v], [v], whose view is the second state's
-        assert_eq!(lasso["back_to"]["state"], 2, "{at}: {v}");
-        assert_eq!(lasso["back_to"]["call"], "Copy(n3)", "{at}: {v}");
+        for field in ["stats", "violation", "trace", "lasso_trace"] {
+            assert!(v[field].is_null(), "{at}: {v}");
+        }
     }
 }
 
@@ -499,13 +520,21 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
                 let (code, v) = check(spec, cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
-                let compiled = backend == "jit" || backend == "rustc" || !mode.is_empty();
-                if pruned && compiled {
+                let compiled = matches!(backend, "jit" | "rustc") || mode.contains(&"--spill");
+                if compiled {
+                    // even with no pruned state a compiled loop must return to its
+                    // concrete representative, not merely to a state with the same view
                     assert_eq!(code, Some(1), "{at}: {v}");
-                    assert_ne!(v["result"], "violation", "{at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                    assert!(
+                        v["violation"].is_null() && v["lasso_trace"].is_null(),
+                        "{at}: {v}"
+                    );
                     let message = v["error"]["message"].as_str().unwrap_or_default();
                     assert!(
-                        message.contains("VIEW") && message.contains("CONSTRAINT"),
+                        message.contains("VIEW")
+                            && message.contains(if pruned { "CONSTRAINT" } else { "replay" }),
                         "{at}: {v}"
                     );
                     continue;
@@ -532,10 +561,9 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
 /// view_pruned_trap_act-w1.log). ViewPrunedCycle's replay through `<<1, 1>>` replays back to
 /// the initial view, but one that takes the step to the third view, which only the kept
 /// `<<1, 2>>` has, fails (TLC exits 13 there, view_pruned_cycle-w1.log, with a cycle its
-/// fingerprint order picks). Every CPU backend stops with an error on both, never printing a
-/// trace through the kept states
+/// fingerprint order picks). Only the interpreter can replay the pruned step
 #[test]
-fn a_view_lasso_whose_replay_through_pruned_states_can_fail_is_refused() {
+fn a_view_lasso_must_replay_every_selected_step_even_when_pruned() {
     let dir = tempfile::tempdir().expect("a temp dir");
     for (spec, cfg) in [
         ("ViewPrunedTrap", "ViewPrunedTrap"),
@@ -548,8 +576,35 @@ fn a_view_lasso_whose_replay_through_pruned_states_can_fail_is_refused() {
                 let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
                 let (code, v) = check(spec, cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
+                if spec == "ViewPrunedCycle"
+                    && !matches!(backend, "jit" | "rustc")
+                    && !mode.contains(&"--spill")
+                {
+                    assert_eq!(code, Some(13), "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Live", "{at}: {v}");
+                    assert_eq!(counts(&v), (3, 6, 3), "{at}: {v}");
+                    if mode.contains(&"--no-trace") {
+                        assert!(v["lasso_trace"].is_null(), "{at}: {v}");
+                    } else {
+                        assert_eq!(
+                            xy_states(&v, &at),
+                            [
+                                (Value::from("Initial predicate"), 0.into(), 0.into()),
+                                ("A".into(), 1.into(), 1.into())
+                            ],
+                            "{at}: {v}"
+                        );
+                        assert_eq!(
+                            v["lasso_trace"]["back_to"],
+                            serde_json::json!({"state":1,"action":"C"}),
+                            "{at}: {v}"
+                        );
+                    }
+                    continue;
+                }
                 assert_eq!(code, Some(1), "{at}: {v}");
-                assert_ne!(v["result"], "violation", "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
                 let message = v["error"]["message"].as_str().unwrap_or_default();
                 assert!(
                     message.contains("VIEW") && message.contains("replay"),
@@ -562,8 +617,7 @@ fn a_view_lasso_whose_replay_through_pruned_states_can_fail_is_refused() {
 
 /// EWD998ChanID checks EWD998ChanSpec and EWD998Live under a VIEW that drops the message
 /// ids, with a CONSTRAINT: TLC `-workers 1` exits 0 with 15 states generated, 14 distinct,
-/// depth 14 (results/tlc/examples/ewd998_ewd998chanid-w1.log). Tier 0 answers it, alone and
-/// on a cold default check
+/// depth 14. The cold default falls back to the interpreter for AntiFunction
 #[test]
 fn liveness_under_a_view_with_a_constraint_checks_on_tier_0() {
     let dir = repo().join("corpus/examples/specifications/ewd998");
@@ -585,6 +639,16 @@ fn liveness_under_a_view_with_a_constraint_checks_on_tier_0() {
         let at = format!("EWD998ChanID {backend}");
         assert_eq!(out.status.code(), Some(0), "{at}: {v}");
         assert_eq!(counts(&v), (14, 15, 14), "{at}: {v}");
-        assert_tier0(backend, &[], &v, &at);
+        assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+        let expected = if backend == AUTO_COLD {
+            "fallback"
+        } else {
+            "checked"
+        };
+        assert_eq!(v["tier0"]["outcome"], expected, "{at}: {v}");
+        assert!(
+            v["violation"].is_null() && v["lasso_trace"].is_null(),
+            "{at}: {v}"
+        );
     }
 }

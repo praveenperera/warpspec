@@ -26,12 +26,13 @@ use crate::check::limits::Limits;
 use crate::check::recovery::CompletedDisplay;
 use crate::check::recovery::render::Head;
 use crate::check::recovery::view::ViewReplay;
-use crate::check::report::{Stats, Trace};
+use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::stop::{Stop, stop};
 use crate::check::store::{Pool, Seen};
 use crate::check::symmetry::Permutations;
 use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict};
+use crate::check::witness::SearchTotals;
 use crate::check::witness::{Evidence, Live};
 
 /// Who makes TLC's liveness step where the search records no graph for it
@@ -67,7 +68,7 @@ pub(super) fn unreduced_liveness<'p>(
         seen: Seen::default(),
         pool: Pool::default(),
         perms: Permutations::default(),
-        stats: Stats::default(),
+        stats: SearchTotals::default(),
         limits,
         start,
         limit: None,
@@ -88,7 +89,7 @@ pub(super) fn unreduced_liveness<'p>(
     let was_distinct = m.search.distinct.replace(None);
     let regs = m.registers.values.borrow().clone();
     let prev_diameter = m.search.diameter.replace(None);
-    m.search.level.set(0);
+    let _level = m.at_level(0);
     let r = s.search(&mut |_| {});
     *m.registers.values.borrow_mut() = regs;
     m.search.distinct.set(was_distinct);
@@ -352,7 +353,7 @@ impl<'p, E: Evidence> live::Regenerate<'p> for Revisit<'_, '_, 'p, E> {
         level: u64,
     ) -> R<Vec<(List<Value>, Label)>> {
         let (m, prog) = (self.search.m, self.search.prog);
-        m.search.level.set(level);
+        let _level = m.at_level(level);
         if prog.uses_random_search {
             m.seed_state_rng(s);
         }

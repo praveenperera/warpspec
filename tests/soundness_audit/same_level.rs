@@ -333,66 +333,41 @@ B == x # 1
     }
 }
 
-/// One check on the default backend: its extra flags and environment, the tier-0 outcome it
-/// reports and whether it widened
-struct DefaultRun<'a> {
-    at: &'a str,
-    extra: &'a [&'a str],
-    env: &'a [(&'a str, &'a str)],
-    tier0: &'a str,
-    widened: bool,
-}
-
-/// The default backend's tier 0 reaches the violation no layout lets the compiled check
-/// reach: cold, after a promotion past its limit, and warm, where the compiled check widens
-/// to every limit and hands the overflow on, with no note of the narrow run's B
+/// The compiled check cannot build the initial function. Both a cold check and
+/// a check promoted past the tier limit must report Grow, never Mark
 #[test]
 fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (tla, cfg) = write_spec(dir.path(), "UnresolvedLevel", SPEC, CFG);
     let base = ["check", arg(&tla), arg(&cfg), "--cpu", "--json"];
-    // the JIT's run caches the model, so the last check is warm
     let jit = run(&[&base[..], &["--cpu-backend", "jit"]].concat());
     assert_eq!(jit.status.code(), Some(1), "{}", json(&jit));
-    let promote = [("WARPSPEC_TIER0_MAX_STATES", "0")];
-    let runs = [
-        DefaultRun {
-            at: "cold",
-            extra: &["--no-cache"],
-            env: &[],
-            tier0: "checked",
-            widened: false,
-        },
-        DefaultRun {
-            at: "promoted",
-            extra: &["--no-cache"],
-            env: &promote,
-            tier0: "fallback",
-            widened: true,
-        },
-        DefaultRun {
-            at: "promoted without widening",
-            extra: &["--no-cache", "--no-auto-widen"],
-            env: &promote,
-            tier0: "fallback",
-            widened: false,
-        },
-        DefaultRun {
-            at: "warm",
-            extra: &[],
-            env: &[],
-            tier0: "fallback",
-            widened: true,
-        },
-    ];
-    for DefaultRun {
-        at,
-        extra,
-        env,
-        tier0: how,
-        widened,
-    } in runs
-    {
+    assert_eq!(json(&jit)["error"]["reason"], "unsupported");
+    let promote = &[("WARPSPEC_TIER0_MAX_STATES", "0")][..];
+    // a smaller explicit cap must stop before either violation is reported
+    let capped = tier0(&[&base[..], &["--no-cache", "--no-auto-widen"]].concat())
+        .envs(promote.iter().copied())
+        .output()
+        .unwrap();
+    let v = json(&capped);
+    assert_eq!(capped.status.code(), Some(1), "{v}");
+    assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{v}");
+    assert_eq!(v["error"]["cause"]["at"], "s", "{v}");
+    assert!(
+        v["violation"].is_null() && v["trace"].is_null() && v["stats"].is_null(),
+        "{v}"
+    );
+    for (at, extra, env, how) in [
+        ("cold", &["--no-cache"][..], &[][..], "checked"),
+        ("promoted", &["--no-cache"], promote, "fallback"),
+        (
+            "promoted without widening",
+            &["--no-cache", "--no-auto-widen", "--seq-words", "16"],
+            promote,
+            "fallback",
+        ),
+        ("cached selection", &[], &[], "checked"),
+    ] {
         let out = tier0(&[&base[..], extra].concat())
             .envs(env.iter().copied())
             .output()
@@ -413,8 +388,19 @@ fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
             })
             .collect();
         assert_eq!(trace, [(101, &0.into()), (102, &0.into())], "{at}: {v}");
-        let steps = v["auto_widen"]["steps"].as_array().map_or(0, Vec::len);
-        assert_eq!(steps > 0, widened, "{at}: {v}");
+        assert_eq!(v["auto_widen"], Value::Null, "{at}: {v}");
+        assert_eq!(crate::harness::continued_counts(&v), (1, 2, 1), "{at}: {v}");
+        assert_eq!(v["trace"][1]["action"], "Grow", "{at}: {v}");
+        for step in v["trace"].as_array().unwrap() {
+            assert!(
+                step["vars"]["s"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|x| x == 1023),
+                "{at}: {v}"
+            );
+        }
         let notes = v["notes"].to_string();
         assert!(!notes.contains("B failed in a level"), "{at}: {v}");
     }

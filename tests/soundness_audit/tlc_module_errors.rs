@@ -11,41 +11,41 @@ use serde_json::json;
 use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
 
 #[test]
-fn register_reads_and_asserts_exit_as_tlc_exits() {
+fn an_unset_register_fails_in_the_step_and_its_replay() {
     let first = [json!({"x": 0})];
     assert_every_run(
         "GetUnset",
         &[],
         &Expect::everywhere(Tlc::Successor(75, "next_evaluation", &first)),
     );
+}
+
+#[test]
+fn register_reads_and_asserts_exit_as_tlc_exits() {
+    let first = [json!({"x": 0})];
     assert_every_run(
         "BadAssert",
         &[],
         &Expect::everywhere(Tlc::Successor(14, "assert", &first)),
     );
-    // the generator folds a negative register or a message's division by zero while it
-    // compiles, and refuses the spec; tier 0 raises TLC's error where TLC does
-    let folded = |exit| Expect {
-        tier0: Tlc::Successor(exit, "next_evaluation", &first),
+    // the compiler declines these register keys before the check
+    let invalid_key = Expect {
+        tier0: Tlc::Successor(75, "next_evaluation", &first),
         compiled: Tlc::Refused,
         compact: Tlc::Refused,
     };
-    // a Boolean argument and a runtime set are TLC's error too, which tier 0 raised as
-    // unsupported, so a cold check fell back to the generator's refusal
     for module in ["GetNegative", "GetBool", "GetSet"] {
-        assert_every_run(module, &[], &folded(75));
+        assert_every_run(module, &[], &invalid_key);
     }
     // Assert's message is evaluated even where the assertion holds
-    assert_every_run("AssertMsgFirst", &[], &folded(255));
+    let division = Tlc::Successor(255, "next_evaluation", &first);
+    assert_every_run("AssertMsgFirst", &[], &Expect::everywhere(division));
     // TLCSet evaluates both arguments left-to-right before validating the register key
     let rhs_assert = Tlc::Successor(14, "assert", &first);
     for module in ["SetBadArgsNext", "SetStrArgsNext"] {
         assert_every_run(module, &[], &Expect::everywhere(rhs_assert));
         assert_promoted(module, &rhs_assert);
     }
-    assert_every_run("SetDivArgsNext", &[], &folded(255));
-    assert_promoted(
-        "SetDivArgsNext",
-        &Tlc::Successor(255, "next_evaluation", &first),
-    );
+    assert_every_run("SetDivArgsNext", &[], &Expect::everywhere(division));
+    assert_promoted("SetDivArgsNext", &division);
 }

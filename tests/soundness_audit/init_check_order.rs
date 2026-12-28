@@ -266,7 +266,8 @@ Inv == x # 1
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
         assert_eq!(xs(&v), [1], "{b}: {v}");
         assert_eq!(v["prints"], serde_json::json!(["0"]), "{b}: {v}");
-        assert_eq!(v["simulation"]["init_generated"], 2, "{b}: {v}");
+        // the simulator counted both candidates but did not finish selecting the walk
+        assert!(v["simulation"]["init"].is_null(), "{b}: {v}");
         assert_eq!(v["simulation"]["states_generated"], 2, "{b}: {v}");
         assert_eq!(v["simulation"]["traces_completed"], 0, "{b}: {v}");
     }

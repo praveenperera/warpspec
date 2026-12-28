@@ -270,7 +270,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         t: &List<Value>,
         pruned: bool,
     ) -> R<Option<(usize, Breach)>> {
-        self.m.search.level.set(1);
+        let _level = self.m.at_level(1);
         scan_invariants(self.m, self.props, St::Full(t), |name| {
             let Some(cont) = &mut self.cont else {
                 return Ok(false);
@@ -343,9 +343,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Some(error)
             }
         };
-        self.stats.queue = if batch { 0 } else { level.len() as u64 };
+        self.stats.queue(if batch { 0 } else { level.len() as u64 });
         if let Some(stop) = pass.stop.take() {
-            self.stats.generated = pass.generated;
+            self.stats.generated(pass.generated);
             let all_initial = pass.past.filter(|_| res.is_ok());
             return self.stopped_verdict(stop, pass.generated, all_initial);
         }
@@ -354,7 +354,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         // TLC resets numberOfInitialStates before Pass 2 and increments it on every emitted
         // initial state, including duplicates and CONSTRAINT-pruned states
-        self.stats.generated = pass.generated;
+        self.stats.generated(pass.generated);
         let error = live.ok_or_else(|| recovery("initial check did not repeat"))?;
         self.live_verdict(error, pass.reported)
     }
@@ -368,7 +368,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<Result<(), NextFault>> {
         let (m, init) = (self.m, self.init);
         let mut next = vec![None; self.prog.hir.vars.len()];
-        m.search.level.set(0);
         if pass.batch {
             let mut all = dfid::Batch::default();
             m.enter_stage(Stage::Init);
@@ -447,7 +446,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if self.prog.uses_trace {
             *self.m.search.trace_prefix.borrow_mut() = None;
         }
-        self.m.search.level.set(0);
         going_on
     }
 
@@ -501,7 +499,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             if let Admitted::New(id) = admitted {
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
-                    self.m.search.level.set(1);
+                    let _level = self.m.at_level(1);
                     let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
                     if let Some((atom, error)) = failed {
                         let message = CheckError::raised(error.fault().clone())?;
@@ -586,8 +584,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 diagnostic,
                 prints: self.m.output.prints.split_off(pass.prints_before),
             }));
-        self.stats.generated = pass.generated;
-        self.stats.queue = 0;
+        self.stats.generated(pass.generated);
+        self.stats.queue(0);
         let totals = InitTotals::SoFar;
         let verdict = match site {
             InitialSite::Admission => Verdict::InitError {
@@ -688,7 +686,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 ));
             }
         }
-        self.stats.generated = pass.generated;
+        self.stats.generated(pass.generated);
         Ok((
             Verdict::InitError {
                 message,
@@ -794,7 +792,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let last = (Rc::from(partial.vars), None, false);
                 let t = self.render_with(&[], Some(&last), Head::InitIncomplete)?;
                 // TLC's DoInitFunctor increments numOfGenStates before checking allAssigned()
-                self.stats.generated = generated + 1;
+                self.stats.generated(generated + 1);
                 Ok((
                     Verdict::InitError {
                         message: CheckError::Incomplete(message),
@@ -804,7 +802,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 ))
             }
             (fault, _) if fault.is_tlc_error() => {
-                self.stats.generated = generated;
+                self.stats.generated(generated);
                 Ok((
                     Verdict::InitError {
                         message: CheckError::raised(fault)?,

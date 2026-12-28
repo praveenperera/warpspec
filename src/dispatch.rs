@@ -1814,6 +1814,7 @@ fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
         queue: t.queue,
         widest_level: widest,
         workers: None,
+        dispatch: claim.dispatch(),
         seconds: 0.0,
     })
 }

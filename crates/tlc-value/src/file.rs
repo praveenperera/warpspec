@@ -189,7 +189,8 @@ fn case_sensitive(_: &Path) -> Option<bool> {
     Some(true)
 }
 
-fn same_path(a: &Path, b: &Path, lookup: &mut impl FnMut(&Path) -> Identity) -> R<bool> {
+/// Whether two paths name the same file, including uncreated targets and links
+pub fn same_path(a: &Path, b: &Path, lookup: &mut impl FnMut(&Path) -> Identity) -> R<bool> {
     if a == b {
         return Ok(true);
     }

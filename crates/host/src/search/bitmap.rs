@@ -294,7 +294,7 @@ pub(super) fn run<P: Spec>(
             let out_ref = &out_shards;
             let chunks_ref = &chunks;
             let aborted_ref = &aborted;
-            pool.run(workers.min(chunks.len()), &|id| {
+            pool.share(workers.min(chunks.len()), &|id, took| {
                 let mut guard = out_ref[id.index()].lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
                     if aborted_ref.load(Ordering::Relaxed) {
@@ -304,6 +304,7 @@ pub(super) fn run<P: Spec>(
                     let Some(&(si, start, end)) = chunks_ref.get(idx) else {
                         return;
                     };
+                    took.set(true);
                     if !expand_slice::<P>(
                         &cur_ref[si][start..end],
                         bitmap,

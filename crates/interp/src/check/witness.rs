@@ -22,9 +22,9 @@ use crate::value::Value;
 
 use crate::check::failure::Failure;
 use crate::check::initial::InitAtomError;
-use crate::check::report::Stats;
 use crate::check::search::Search;
 use crate::check::verdict::{Raised, Verdict};
+pub(super) use claimed::{ReplayDepth, SearchTotals};
 
 const MISMATCH_PREFIX: &str = "compiled evidence differs from the started interpreter";
 
@@ -805,7 +805,7 @@ pub(super) enum RowPlan {
     /// The run expands every state, so it counts them itself
     Counted,
     /// The run expands only the state the claimed search stopped in, whose totals these are
-    Claimed(Stats),
+    Claimed(claimed::ClaimTotals),
 }
 
 /// What to do with a successor the constraints keep

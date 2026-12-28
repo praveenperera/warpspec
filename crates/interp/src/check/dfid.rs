@@ -19,7 +19,7 @@ use crate::check::report::{InitCount, Stats, Trace};
 use crate::check::search::Search;
 use crate::check::store::node_id;
 use crate::check::verdict::{CheckError, NextCause, Replay, Verdict};
-use crate::check::witness::{Evidence, RowPlan, mismatch, require};
+use crate::check::witness::{Evidence, ReplayDepth, RowPlan, mismatch, require};
 use warpspec_abi::search_counts::DfidCounts;
 use warpspec_abi::wire::claim::{Admission, DfidExit, SearchExit, Visit};
 
@@ -106,6 +106,7 @@ pub(super) fn stats(claim: &claim::ExitClaim, counts: DfidCounts) -> R<Stats> {
         }),
         generated: counts.generated,
         distinct: counts.distinct,
+        dispatch: claim.dispatch(),
         depth,
         ..Stats::default()
     })
@@ -167,7 +168,10 @@ impl<E: Evidence> Search<'_, '_, E> {
             m.seed_state_rng(&source);
         }
         let fail = |search: &mut Self, f: Failure, counts, buf: &mut Vec<_>| {
-            search.claimed_totals()?;
+            search
+                .evidence
+                .row_plan()
+                .settle(search, ReplayDepth::Dfid)?;
             let f = E::accept(search, f)?;
             let decision = search.recover(RecoverFrom::Verified(&f))?;
             // only a subsequent iteration can run TLC's call-stack tool
@@ -182,7 +186,7 @@ impl<E: Evidence> Search<'_, '_, E> {
             let mut batch = Batch::default();
             let mut collect =
                 |vars: &[Option<Value>], act: &crate::action::Act| batch.collect(m, vars, act);
-            m.search.level.set(depth);
+            let _level = m.at_level(depth);
             m.enter_stage(crate::eval::Stage::Ordered);
             let result = crate::action::action_states(
                 m,
@@ -217,7 +221,7 @@ impl<E: Evidence> Search<'_, '_, E> {
                 }
             }
             let batch = batch.states();
-            self.credit(batch.len() as u64)?;
+            self.stats.credit(batch.len() as u64)?;
             for (values, act) in batch {
                 let Some(t) = Succ::complete(&values) else {
                     self.evidence.generated(Some(act.split()))?;
@@ -259,30 +263,5 @@ impl<E: Evidence> Search<'_, '_, E> {
             );
         }
         Ok(None)
-    }
-
-    pub(super) fn credit(&mut self, count: u64) -> R<()> {
-        self.stats.generated = self
-            .stats
-            .generated
-            .checked_add(count)
-            .ok_or_else(|| Fault::unsupported("DFID count overflow"))?;
-        Ok(())
-    }
-
-    /// Takes the claimed search's totals at its failure, which the witness's own path cannot
-    /// pass
-    fn claimed_totals(&mut self) -> R<()> {
-        if let RowPlan::Claimed(stats) = self.evidence.row_plan() {
-            require(
-                stats.generated >= self.stats.generated
-                    && stats.distinct >= self.stats.distinct
-                    && stats.depth >= self.depth()
-                    && stats.depth <= self.depth().saturating_add(1),
-            )?;
-            self.stats = stats;
-            self.install_counts();
-        }
-        Ok(())
     }
 }
