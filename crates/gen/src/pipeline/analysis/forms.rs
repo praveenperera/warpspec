@@ -527,6 +527,11 @@ impl VarForms {
         self.of(asked).vars.get(v.index()).copied().unwrap_or(false)
     }
 
+    /// Whether every assignment to `v` gives it only computed function domains
+    pub(crate) fn computed_domains(&self, v: VarId) -> bool {
+        self.holds(v, Asked::Keyed)
+    }
+
     /// UNCHANGED copies the current variable, including its nested set forms
     pub(crate) fn current(&self, v: VarId) -> ValueForm {
         ValueForm::from_fn(|asked| self.holds(v, asked))

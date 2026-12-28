@@ -7,22 +7,22 @@
 //! constructed anew right there, or where its body has a single path either way
 
 use warpspec_sema::evaluation::Entry;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, LocalSlot, VarId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, VarId};
 
 use super::apply::Constructor;
 use super::env::{Bound, Callable, Env, Source, lookup};
 use super::sets::member_frames;
 use super::{Doubt, Halt, Mode, R, Spec, St};
-use crate::pipeline::analysis::{Application, FuncKind, OperatorCall, ShapeFrames, application};
+use crate::pipeline::analysis::{Application, OperatorCall, ShapeFrames, application};
 use crate::pipeline::types::DeclineReason;
 
 /// How many expressions one answer may visit
 const VISITS: u32 = 4096;
 
-/// An omitted state value affects which paths the compiler must generate
+/// Which application could change the number of action paths
 enum Uncertain {
     Application(ExprId),
-    OutsideView(ExprId),
+    StoredGuard(ExprId),
 }
 
 /// One question about a body, which ends at the bodies it is already inside
@@ -87,12 +87,9 @@ impl<'a> Spec<'a> {
                 "an action applies a function TLC may or may not have built",
             )),
             // a runtime trap cannot recover paths lost when the action was compiled
-            Uncertain::OutsideView(expr) => Halt::Decline(Doubt {
+            Uncertain::StoredGuard(expr) => Halt::Decline(Doubt {
                 trap: None,
-                reason: reason(
-                    expr,
-                    "a stored function outside VIEW can change the number of action paths",
-                ),
+                reason: reason(expr, "VIEW may leave a stored action function unbuilt"),
             }),
         })
     }
@@ -161,11 +158,9 @@ impl<'a> Paths<'_, 'a> {
             },
             ExprKind::Except(g, _) => depth == 0 && self.built(g, env),
             ExprKind::Var(v) if self.st.mode.action() && self.spec.input.plan.view.is_some() => {
-                (depth == 0
-                    && matches!(
-                        self.spec.func_kind(self.st, f, env),
-                        FuncKind::Tuple | FuncKind::Record | FuncKind::Interval | FuncKind::Listed
-                    ))
+                // an EXCEPT on a lazy function can keep the lambda and defer the update.
+                // require the domain proof across Init and every step that can store it
+                (depth == 0 && self.spec.facts.forms.computed_domains(*v))
                     || self
                         .spec
                         .active_frozen()
@@ -206,9 +201,9 @@ impl<'a> Paths<'_, 'a> {
             // permutation comparisons can stop before reaching a field omitted by VIEW
             ExprKind::Var(v) if self.st.mode.action() => {
                 if let Some(view) = &self.spec.input.plan.view
-                    && !self.includes(view, *v)
+                    && !self.includes(view, &Env::global(), *v)
                 {
-                    self.uncertain = Uncertain::OutsideView(e.id());
+                    self.uncertain = Uncertain::StoredGuard(e.id());
                     return false;
                 }
                 true
@@ -223,19 +218,59 @@ impl<'a> Paths<'_, 'a> {
         }
     }
 
-    /// A direct coordinate fingerprints its entire value even inside a tuple or record
-    fn includes(&mut self, view: &'a Expr, v: VarId) -> bool {
+    /// Whether fingerprinting this coordinate must visit the entire stored value
+    fn includes(&mut self, view: &'a Expr, env: &Env<'a>, v: VarId) -> bool {
         if !self.visit() {
             return false;
         }
         match &view.kind {
             ExprKind::Var(id) => *id == v,
-            ExprKind::Label(x) => self.includes(x, v),
-            ExprKind::Tuple(xs) => xs.iter().any(|x| self.includes(x, v)),
-            ExprKind::Record(xs) => xs.iter().any(|(_, x)| self.includes(x, v)),
-            ExprKind::Call(op, args) if args.is_empty() => {
+            ExprKind::Label(x) => self.includes(x, env, v),
+            ExprKind::Tuple(xs) => xs.iter().any(|x| self.includes(x, env, v)),
+            ExprKind::Record(xs) => xs.iter().any(|(_, x)| self.includes(x, env, v)),
+            ExprKind::Let(g, body) => self.includes(body, &env.let_group(g), v),
+            ExprKind::Local(slot) => env
+                .alias(*slot)
+                .is_some_and(|(x, at)| self.includes(x, &at, v)),
+            ExprKind::Call(op, args) => {
                 let def = &self.spec.input.program.ops[*op];
-                self.called(&def.body, args, |p| p.includes(&def.body, v))
+                !def.recursive && self.includes(&def.body, &Env::global().arguments(args, env), v)
+            }
+            ExprKind::CallLocal(slot, args) => {
+                matches!(lookup(env, *slot), Some((Bound::Let(def), at))
+                    if !def.recursive && self.includes(&def.body, &at.arguments(args, env), v))
+            }
+            ExprKind::If(c, a, b) => {
+                // a listed key can select a specific field of a function-valued VIEW
+                if let ExprKind::Eq(l, r) = &c.kind
+                    && let (Some(x), Some(y)) = (literal(l, env), literal(r, env))
+                {
+                    return self.includes(if x == y { a } else { b }, env, v);
+                }
+                self.includes(a, env, v) && self.includes(b, env, v)
+            }
+            ExprKind::FuncCons(binds, body) => {
+                let [bind] = binds.as_slice() else {
+                    return false;
+                };
+                if bind.tuple || bind.n != 1 {
+                    return false;
+                }
+                // one guaranteed entry suffices. An empty domain fingerprints no body
+                let keys = match &bind.set.kind {
+                    ExprKind::SetEnum(xs) => xs,
+                    ExprKind::Builtin(BuiltinId::Range, xs)
+                        if matches!(xs.as_slice(), [lo, hi]
+                            if matches!((literal(lo, env), literal(hi, env)),
+                                (Some(Literal::Int(l)), Some(Literal::Int(h))) if l <= h)) =>
+                    {
+                        xs
+                    }
+                    _ => return false,
+                };
+                keys.iter().any(|key| {
+                    self.includes(body, &env.arguments(std::slice::from_ref(key), env), v)
+                })
             }
             _ => false,
         }
@@ -330,5 +365,17 @@ impl<'a> Paths<'_, 'a> {
         let r = f(self);
         self.calls.pop();
         r
+    }
+}
+
+/// A literal or the literal bound to a projection parameter
+fn literal<'a>(e: &'a Expr, env: &Env<'a>) -> Option<&'a Literal> {
+    let e = match e.kind {
+        ExprKind::Local(slot) => env.alias(slot)?.0,
+        _ => e,
+    };
+    match &e.kind {
+        ExprKind::Lit(value) => Some(value),
+        _ => None,
     }
 }

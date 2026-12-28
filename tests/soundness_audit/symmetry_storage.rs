@@ -258,3 +258,184 @@ View == {key}
         }
     }
 }
+
+#[test]
+fn updated_interval_guards_keep_their_paths_under_view() {
+    use crate::gen_error_class::Answer;
+    use crate::harness::AUTO_COLD;
+    use crate::support::check;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ["--cache-dir", arg(dir.path())].map(String::from);
+    for (name, view, body, totals) in [
+        ("LetKey", "LET v == <<x, flag>> IN v", "TRUE", (4, 5, 3)),
+        ("WrappedKey", "Id(<<x, flag>>)", "TRUE", (4, 5, 3)),
+        (
+            "BranchKey",
+            "IF x > 1 THEN <<x, flag>> ELSE <<0, flag>>",
+            "TRUE",
+            (4, 5, 3),
+        ),
+        (
+            "FunctionKey",
+            r#"[k \in {"x","f"} |-> IF k = "x" THEN x ELSE flag]"#,
+            "TRUE",
+            (4, 5, 3),
+        ),
+        ("Entries", "<<x, flag[1], flag[2]>>", "TRUE", (4, 5, 3)),
+        ("HiddenFlag", "x", "TRUE", (3, 4, 3)),
+        ("EagerAlternatives", "x", r"TRUE \/ TRUE", (3, 4, 3)),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES flag, x
+Id(z) == z
+Init == flag = [p \in 1..2 |-> {body}] /\ x = 0
+Next == \E p \in 1..2 : x < 3 /\ flag[p] /\ x' = x + 1 /\ flag' = [flag EXCEPT ![p] = FALSE]
+View == {view}
+===="
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nVIEW View\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in [AUTO_COLD, "interp", "jit", "rustc", "auto"] {
+            let (code, v) = check(&tla, &cfg, backend, &cache);
+            let at = format!("{name} {backend}");
+            Answer::new(0, totals).assert(&at, code, &v);
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            if backend == "auto" {
+                assert_eq!(v["cache"]["hit"], true, "{at}: {v}");
+                assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+            } else if backend != AUTO_COLD {
+                assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lazy_action_guards_need_a_guaranteed_view_coordinate() {
+    use crate::gen_error_class::Answer;
+    use crate::harness::AUTO_COLD;
+    use crate::support::check;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lazy = r"[p \in SUBSET {1} |-> TRUE \/ TRUE]";
+    let single = r"[p \in SUBSET {1} |-> TRUE]";
+    let unchanged = (lazy, r"x < 3 /\ flag[{}] /\ x' = x + 1 /\ UNCHANGED flag");
+    let update = r"\E p \in SUBSET {1} : x < 3 /\ flag[p] /\ x' = x + 1 /\ flag' = [flag EXCEPT ![p] = FALSE]";
+    let functions = (
+        r"[p \in [1..1 -> BOOLEAN] |-> TRUE \/ TRUE]",
+        r"x < 3 /\ flag[<<TRUE>>] /\ x' = x + 1 /\ flag' = [flag EXCEPT ![<<TRUE>>] = FALSE]",
+    );
+    let later = r"x < 3 /\ flag[{}] /\ x' = x + 1 /\ flag' = [p \in SUBSET {1} |-> TRUE \/ TRUE]";
+    for (name, view, (init, next), expected) in [
+        (
+            "LetField",
+            "LET v == <<x, flag>> IN v",
+            unchanged,
+            Some((4, 4, 4)),
+        ),
+        ("ArgField", "Id(<<x, flag>>)", unchanged, Some((4, 4, 4))),
+        (
+            "BothArms",
+            "IF x > 1 THEN <<x, flag>> ELSE <<0, flag>>",
+            unchanged,
+            Some((1, 2, 1)),
+        ),
+        (
+            "NamedField",
+            "[n |-> x, f |-> flag]",
+            unchanged,
+            Some((4, 4, 4)),
+        ),
+        (
+            "MappedField",
+            r#"[k \in {"x","f"} |-> IF k = "x" THEN x ELSE flag]"#,
+            unchanged,
+            Some((4, 4, 4)),
+        ),
+        (
+            "RangeField",
+            r"[k \in 1..2 |-> IF k = 1 THEN x ELSE flag]",
+            unchanged,
+            Some((4, 4, 4)),
+        ),
+        ("EmptyMap", r"<<x, [k \in {} |-> flag]>>", unchanged, None),
+        (
+            "OneArm",
+            "IF x > 1 THEN <<x, flag>> ELSE <<x, 0>>",
+            unchanged,
+            None,
+        ),
+        // TLC keeps pending updates on a lambda, giving 13 / 4 / 4 and 7 / 4 / 4
+        ("LazyUpdate", "x", (lazy, update), None),
+        ("SingleUpdate", "x", (single, update), None),
+        ("FunctionDomain", "x", functions, None),
+        // the primed assignment introduces a second path, giving 6 / 4 / 4
+        ("LaterLambda", "x", (single, later), None),
+        (
+            "InitiallyListed",
+            "x",
+            (r"[p \in {{}, {1}} |-> TRUE]", later),
+            None,
+        ),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES flag, x
+Id(z) == z
+Init == flag = {init} /\ x = 0
+Next == {next}
+View == {view}
+===="
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nVIEW View\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["jit", "rustc", AUTO_COLD, "interp"] {
+            let compiled = matches!(backend, "jit" | "rustc");
+            if expected.is_some() && !compiled {
+                continue;
+            }
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}");
+            if let Some(totals) = expected {
+                Answer::new(0, totals).assert(&at, code, &v);
+                assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+            } else {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                let kind = if backend == "interp" {
+                    "runner"
+                } else {
+                    "generation"
+                };
+                assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                if compiled {
+                    assert!(v["cpu_backend"].is_null(), "{at}: {v}");
+                }
+                for key in [
+                    "stats",
+                    "trace",
+                    "lasso_trace",
+                    "violation",
+                    "compiled_bfs",
+                    "stopped_bfs",
+                ] {
+                    assert!(v[key].is_null(), "{at}: {v}");
+                }
+                assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
+            }
+        }
+    }
+}
