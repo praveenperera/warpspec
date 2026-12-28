@@ -33,12 +33,12 @@ use warpspec_sema::hir::{
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
 
-use super::env::{Bound, Callable, Env, FrameAlloc, Scoped, let_frame, lookup, push};
+use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
 use super::sets::Stream;
-use super::value::static_domains;
+use super::value::{Demand, static_domains};
 use super::{
-    Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, Witness, WitnessUnion, WitnessValue, judge_prefix,
-    prefix, sorts, static_bool, too_large, unsupported,
+    Binding, Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion, WitnessValue,
+    judge_prefix, prefix, sorts, static_bool, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
@@ -75,6 +75,22 @@ pub(super) enum Cont<'a> {
     Changed(&'a Expr, Env<'a>, Rc<Cont<'a>>),
     /// The parts of an `UNCHANGED` from this one on, stated by the expression
     Unchanged(Rc<[Same<'a>]>, usize, &'a Expr, Rc<Cont<'a>>),
+}
+
+impl Cont<'_> {
+    /// Guard trials and quantified tests end in Found even within Next
+    fn generates(&self) -> bool {
+        let mut at = self;
+        loop {
+            match at {
+                Self::Done => return true,
+                Self::Found | Self::Passed(_) => return false,
+                Self::Then(_, _, rest)
+                | Self::Changed(_, _, rest)
+                | Self::Unchanged(_, _, _, rest) => at = rest,
+            }
+        }
+    }
 }
 
 /// A part of `UNCHANGED x`
@@ -151,6 +167,7 @@ impl<'a> AliasHost<'a> for TargetHost<'a> {
 }
 
 struct UnchangedHost<'a, 'f> {
+    loops: u32,
     input: &'a CompilerInput<'a>,
     frames: &'f mut FrameAlloc,
     init: bool,
@@ -192,12 +209,7 @@ impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
     ) -> Result<Self::Frames, Self::Error> {
         let slots = args
             .iter()
-            .map(|a| {
-                Bound::Lazy(Scoped {
-                    expr: a,
-                    env: caller.clone(),
-                })
-            })
+            .map(|a| Bound::Lazy(LazyArgument::new(a, caller, self.loops)))
             .collect();
         Ok(push(self.frames, callee, slots))
     }
@@ -227,12 +239,12 @@ pub(super) fn one_path(a: &Action) -> bool {
 
 impl<'a> Spec<'a> {
     /// The action `e` walked from `st` in a region of its own, going on with `k`
-    pub(super) fn scoped(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
+    pub(super) fn scoped(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         self.region(|s| s.act(e, env, k, st))
     }
 
     /// Init or one predicate in the scope frozen when startup split Next
-    pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St) -> A {
+    pub(super) fn action_root(&mut self, e: &'a Expr, env: &Env<'a>, st: St<'a>) -> A {
         self.region(|s| s.act(e, env, Rc::new(Cont::Done), st))
     }
 
@@ -246,24 +258,20 @@ impl<'a> Spec<'a> {
             None => found,
         };
         let st = St {
-            mode: Mode::Next,
+            mode: Mode::Witness,
             primed: vec![None; self.vars() + self.input.program.fresh.len()],
         };
-        let after = std::mem::replace(&mut self.after_assigned, AfterAssigned::Walk);
-        let outer = self.witness.replace(Witness::default());
         let changing = std::mem::replace(&mut self.changing, false);
         let primed_reads = std::mem::take(&mut self.primed_reads);
         let search = self.region(|s| s.act(act, env, k, st));
-        self.witness = outer;
         self.primed_reads = primed_reads;
-        self.after_assigned = after;
         self.changing = changing;
         search
     }
 
     /// Runs `f` in a scope of its own: the statements it wrote come before the region it
     /// gives, or before the one a path that stopped ends with
-    fn region(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
+    pub(super) fn region(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
         let entries = self.entries;
         self.open();
         let r = f(self);
@@ -278,7 +286,7 @@ impl<'a> Spec<'a> {
         self.conditional(|s| s.region(f))
     }
 
-    fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St) -> A {
+    fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         match &*k {
             Cont::Done => self.candidate(st),
             Cont::Found => Ok(Action::Found),
@@ -301,17 +309,19 @@ impl<'a> Spec<'a> {
     }
 
     /// Specializes the action `e` in `env`, then the conjuncts of `k`, on the path `st`
-    fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
+    fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         self.charge(1)?;
         let id = Some(e.id());
         let walk = match st.mode {
             Mode::Init => Walk::Init,
-            Mode::Next => Walk::Next(self.after_assigned),
+            Mode::Next => Walk::Next(self.input.config.after_assigned),
+            Mode::Witness => Walk::Next(AfterAssigned::Walk),
             Mode::State
             | Mode::View
             | Mode::Candidate
             | Mode::Step
             | Mode::Primed
+            | Mode::WitnessPrime
             | Mode::Atom
             | Mode::Edge
             | Mode::Post => {
@@ -330,7 +340,7 @@ impl<'a> Spec<'a> {
                 let Some(c) = built else {
                     return self.guard_value(e, env, k, st);
                 };
-                let entry = self.entry(c, args, env, &st, id)?;
+                let entry = self.entry(c, entry.function_target(), args, env, &st, id)?;
                 let at = st.clone();
                 return self.entered(&entry, &at, |s, body, env| s.act(body, env, k, st));
             }
@@ -358,8 +368,8 @@ impl<'a> Spec<'a> {
                         self.act_call(&Callable::Let(def, at), args, env, k, st)
                     }
                     Some((Bound::Op(c), _)) => self.act_call(&c, args, env, k, st),
-                    Some((Bound::Lazy(scoped), _)) if args.is_empty() => {
-                        self.act(scoped.expr, &scoped.env, k, st)
+                    Some((Bound::Lazy(arg), at)) if args.is_empty() => {
+                        self.argument_action(arg, at, slot, k, st)
                     }
                     Some((Bound::Val(_), _)) if args.is_empty() => self.guard_value(e, env, k, st),
                     Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
@@ -435,7 +445,7 @@ impl<'a> Spec<'a> {
                 unsupported("operator without a call proof")
             }
             ExprKind::Local(slot) => match lookup(env, *slot) {
-                Some((Bound::Lazy(scoped), _)) => self.act(scoped.expr, &scoped.env, k, st),
+                Some((Bound::Lazy(arg), at)) => self.argument_action(arg, at, *slot, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.no_let_effects(def)?;
                     self.unfold(|s| s.act(&def.body, &at, k, st))
@@ -447,24 +457,16 @@ impl<'a> Spec<'a> {
             ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
                     let x = self.value(rhs, env, &st)?;
-                    self.with_assignment(
-                        v,
-                        st,
-                        |sp, st| sp.witness_value(Given::Value, rhs, env, st),
-                        |s, st| s.assign(v, x, k, st),
-                    )
+                    let binding = self.binding(Given::Value, rhs, env, &st);
+                    self.assign(v, x, &binding, k, st)
                 }
                 Some(_) | None => self.guard_value(e, env, k, st),
             },
             ExprKind::In(lhs, set) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
                     let s = self.stream(set, env, &st)?;
-                    self.with_assignment(
-                        v,
-                        st,
-                        |sp, st| sp.witness_value(Given::Part, set, env, st),
-                        |sp, st| sp.assign_in(v, s, k, st),
-                    )
+                    let binding = self.binding(Given::Part, set, env, &st);
+                    self.assign_in(v, s, &binding, k, st)
                 }
                 Some(_) | None => self.guard_value(e, env, k, st),
             },
@@ -473,12 +475,8 @@ impl<'a> Spec<'a> {
                 match self.target(&args[0], env, &st)? {
                     Some(v) if st.primed[v.index()].is_none() => {
                         let s = self.subsets(&args[1], env, &st, id)?;
-                        self.with_assignment(
-                            v,
-                            st,
-                            |sp, st| sp.witness_value(Given::Part, &args[1], env, st),
-                            |sp, st| sp.assign_in(v, s, k, st),
-                        )
+                        let binding = self.binding(Given::Part, &args[1], env, &st);
+                        self.assign_in(v, s, &binding, k, st)
                     }
                     Some(_) | None => self.guard_value(e, env, k, st),
                 }
@@ -533,15 +531,16 @@ impl<'a> Spec<'a> {
 
     /// The variable `lhs` assigns where it stands left of `=`, `\in` or `\subseteq`: `x'` in
     /// Next, `x` in Init, through labels, aliases and the argument a parameter names
-    pub(super) fn target(&self, lhs: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<VarId>> {
+    pub(super) fn target(&self, lhs: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Option<VarId>> {
         let init = match st.mode {
             Mode::Init => true,
-            Mode::Next => false,
+            Mode::Next | Mode::Witness => false,
             Mode::State
             | Mode::View
             | Mode::Candidate
             | Mode::Step
             | Mode::Primed
+            | Mode::WitnessPrime
             | Mode::Atom
             | Mode::Edge
             | Mode::Post => return Ok(None),
@@ -571,7 +570,7 @@ impl<'a> Spec<'a> {
         other: Option<&'a Expr>,
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
-        st: St,
+        st: St<'a>,
         e: &'a Expr,
     ) -> A {
         let Some(((p, x), rest)) = arms.split_first() else {
@@ -601,7 +600,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The rest of the path, run only where `ok` holds
-    fn guarded(&mut self, ok: CoreVal, k: Rc<Cont<'a>>, st: St) -> A {
+    fn guarded(&mut self, ok: CoreVal, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         match static_bool(&ok) {
             Some(true) => self.next_conj(k, st),
             Some(false) => Ok(Action::Disabled),
@@ -616,8 +615,35 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Init and Next use an already evaluated argument as a single Boolean.
+    /// A fresh argument still contributes every successful action alternative
+    fn argument_action(
+        &mut self,
+        arg: LazyArgument<'a>,
+        at: Env<'a>,
+        slot: LocalSlot,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        if st.mode == Mode::Witness || !arg.needs_value(self) {
+            return self.act(arg.expr, &arg.env, k, st);
+        }
+        // the formula requires a Boolean even when the first use accepted any value
+        let Some(value) = at
+            .and_then(|f| f.id())
+            .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Value))
+        else {
+            if self.repeatable_guard(arg.expr, &arg.env, &st)? {
+                return self.guard_value(arg.expr, &arg.env, k, st);
+            }
+            return LazyArgument::uncertain();
+        };
+        let ok = self.boolean(value, "an action", Some(arg.expr.id()))?;
+        self.guarded(ok, k, st)
+    }
+
     /// An action that is a value: its Boolean guards the rest of the path
-    fn guard_value(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St) -> A {
+    fn guard_value(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         let v = self.truth(e, env, &st, "an action")?;
         self.guarded(v, k, st)
     }
@@ -629,71 +655,59 @@ impl<'a> Spec<'a> {
         args: &'a [Expr],
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
-        st: St,
+        st: St<'a>,
     ) -> A {
         let at = st.clone();
         self.called(c, args, env, &at, |s, body, env| s.act(body, env, k, st))
     }
 
-    fn witness_value(
-        &self,
-        given: Given,
-        rhs: &'a Expr,
-        env: &Env<'a>,
-        st: &St,
-    ) -> WitnessValue<'a> {
-        let form = self
-            .form_scope()
-            .assignment(self.input, self.active_frozen(), given, rhs, env);
+    fn binding(&self, given: Given, rhs: &'a Expr, env: &Env<'a>, st: &St<'a>) -> Binding<'a> {
+        if st.mode != Mode::Witness {
+            return Binding::Stored;
+        }
+        let form =
+            self.form_scope(st)
+                .assignment(self.input, self.active_frozen(), given, rhs, env);
         let union = (matches!(given, Given::Value)
-            && self.form(rhs, env) == SetClass::Lazy(LazyForm::Union))
-        .then(|| {
-            WitnessUnion::Fresh(
-                Scoped {
-                    expr: rhs,
-                    env: env.clone(),
-                },
-                st.clone(),
-            )
+            && self.form(st, rhs, env) == SetClass::Lazy(LazyForm::Union))
+        .then(|| WitnessUnion {
+            source: Scoped {
+                expr: rhs,
+                env: env.clone(),
+            },
+            before: st.clone(),
+            order: std::cell::Cell::new(UnionOrder::Fresh),
         });
-        WitnessValue { form, union }
+        Binding::Witness(Rc::new(WitnessValue { form, union }))
     }
 
-    /// The continuation alone sees this binding. A sibling alternative starts unassigned
-    fn with_assignment(
+    fn assign(
         &mut self,
         v: VarId,
-        st: St,
-        source: impl FnOnce(&Self, &St) -> WitnessValue<'a>,
-        f: impl FnOnce(&mut Self, St) -> A,
+        x: CoreVal,
+        binding: &Binding<'a>,
+        k: Rc<Cont<'a>>,
+        mut st: St<'a>,
     ) -> A {
-        if self.witness.is_none() {
-            return f(self, st);
-        }
-        let value = source(self, &st);
-        if let Some(w) = &mut self.witness {
-            w.slots.insert(v, value);
-        }
-        let result = f(self, st);
-        if let Some(w) = &mut self.witness {
-            w.slots.remove(&v);
-        }
-        result
-    }
-
-    fn assign(&mut self, v: VarId, x: CoreVal, k: Rc<Cont<'a>>, mut st: St) -> A {
-        st.primed[v.index()] = Some(x);
+        st.primed[v.index()] = Some(binding.bind(x));
         self.next_conj(k, st)
     }
 
     /// `x' \in S` for an unassigned `x'`: one alternative per member of S's stream, or a loop
     /// over a set known only at run time
-    fn assign_in(&mut self, v: VarId, s: Stream, k: Rc<Cont<'a>>, st: St) -> A {
+    fn assign_in(
+        &mut self,
+        v: VarId,
+        s: Stream,
+        binding: &Binding<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
         match s {
             Stream::Concat(parts) => {
                 let [first, second] = *parts;
-                let a = self.region(|sp| sp.assign_in(v, first, k.clone(), st.clone()))?;
-                let b = self.region(|sp| sp.assign_in(v, second, k, st))?;
+                let a = self.region(|sp| sp.assign_in(v, first, binding, k.clone(), st.clone()))?;
+                let b = self.region(|sp| sp.assign_in(v, second, binding, k, st))?;
                 Ok(choose(vec![a, b]))
             }
             Stream::Static(ms) => {
@@ -708,15 +722,15 @@ impl<'a> Spec<'a> {
                 }
                 let mut alts = Vec::with_capacity(ms.len());
                 for m in ms {
-                    alts.push(
-                        self.region(|sp| sp.assign(v, CoreVal::Static(m), k.clone(), st.clone()))?,
-                    );
+                    alts.push(self.region(|sp| {
+                        sp.assign(v, CoreVal::Static(m), binding, k.clone(), st.clone())
+                    })?);
                 }
                 Ok(choose(alts))
             }
             Stream::Dynamic(set) => {
                 let (bound, x) = self.bound(Domain::Set(set));
-                let body = self.looped(|s| s.region(|s| s.assign(v, x, k, st)))?;
+                let body = self.looped(|s| s.region(|s| s.assign(v, x, binding, k, st)))?;
                 Ok(Action::ForEach {
                     plan: LoopPlan::Enumerate(IterPlan {
                         bounds: vec![bound],
@@ -735,7 +749,7 @@ impl<'a> Spec<'a> {
         v: VarId,
         ms: &[CanonValue],
         k: &Rc<Cont<'a>>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Action>> {
         let Ok(set) = self.tree.set(ms.to_vec()) else {
             return Ok(None);
@@ -745,27 +759,33 @@ impl<'a> Spec<'a> {
             return Ok(None);
         }
         let set = CoreVal::Static(set);
-        let mark = self.b.mark();
+        let mark = self.mark();
         let sort = sorts::elem(&sorts::of(&set));
         let elem = self.b.fresh_temp(sort.clone());
         let x = CoreVal::Dynamic(elem, sort.clone());
-        let body = self.region(|s| s.assign(v, x, k.clone(), st.clone()));
+        let body = self.region(|s| s.assign(v, x, &Binding::Stored, k.clone(), st.clone()));
         let mut plain = true;
         if let Ok(body) = &body {
             each_action_stmt(body, &mut |s| plain &= matches!(s, Stmt::Effect { .. }));
         }
         match body {
-            Ok(body) if plain => Ok(Some(Action::ForEach {
-                plan: LoopPlan::Enumerate(IterPlan {
-                    bounds: vec![PlanBound {
-                        elem,
-                        sort,
-                        domain: Domain::Set(set),
-                    }],
-                }),
-                body: Box::new(body),
-            })),
-            Err(h @ Halt::Halted(_)) => Err(h),
+            Ok(body) if plain => {
+                self.keep(mark);
+                Ok(Some(Action::ForEach {
+                    plan: LoopPlan::Enumerate(IterPlan {
+                        bounds: vec![PlanBound {
+                            elem,
+                            sort,
+                            domain: Domain::Set(set),
+                        }],
+                    }),
+                    body: Box::new(body),
+                }))
+            }
+            Err(h @ Halt::Halted(_)) => {
+                self.forget(mark);
+                Err(h)
+            }
             Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
                 self.forget(mark);
                 Ok(None)
@@ -781,18 +801,18 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
-        st: St,
+        st: St<'a>,
         e: &'a Expr,
     ) -> A {
         let id = Some(e.id());
-        let domains = if st.mode == Mode::Next {
+        let domains = if st.mode.action() {
             self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
             let sets = self.bind_sets(binds, env, &st, id)?;
             sets.into_iter().map(Domain::Set).collect()
         };
-        let statics = if st.mode == Mode::Next {
+        let statics = if st.mode.action() {
             self.unrolled(&domains)
         } else {
             static_domains(&domains)
@@ -833,11 +853,11 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
-        st: St,
+        st: St<'a>,
         e: &'a Expr,
     ) -> A {
         let id = Some(e.id());
-        let domains = if st.mode == Mode::Next {
+        let domains = if st.mode.action() {
             self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
@@ -857,6 +877,9 @@ impl<'a> Spec<'a> {
             return self.next_conj(k, st);
         };
         if let Some(factors) = self.guard_factors(body, first, rest, &st)? {
+            if !k.generates() {
+                return unsupported("a guard product in a path-counting test");
+            }
             // share the continuation instead of cloning it once per combination. Keep
             // the factors separate so the slot walk owns packed multiplicity and overflow
             let mut action = self.looped(|s| s.region(|s| s.next_conj(k, st)))?;
@@ -889,13 +912,13 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
-        st: St,
+        st: St<'a>,
         id: Option<ExprId>,
     ) -> A {
-        if st.mode != Mode::Next {
+        if !st.mode.action() {
             return unsupported("a universal action over a set known only at run time in Init");
         }
-        let assigned = |st: &St| st.primed.iter().flatten().count();
+        let assigned = |st: &St<'a>| st.primed.iter().flatten().count();
         let done = Rc::new(Cont::Passed(assigned(&st)));
         let passes = |s: &mut Self, members: Vec<CoreVal>| {
             let benv = s.bind_members(binds, members, env, id)?;
@@ -957,14 +980,15 @@ impl<'a> Spec<'a> {
     /// The parts of `UNCHANGED x` in TLC's order (`Order::Enabled` while searching an `ENABLED`
     /// witness, `Order::Next` otherwise): each variable, and each other expression, which TLC
     /// compares with its primed value
-    fn unchanged_parts(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<Rc<[Same<'a>]>> {
-        let order = if self.witness.is_some() {
+    fn unchanged_parts(&mut self, x: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Rc<[Same<'a>]>> {
+        let order = if st.mode == Mode::Witness {
             Order::Enabled
         } else {
             Order::Next
         };
         let mut parts = Vec::new();
         let mut host = UnchangedHost {
+            loops: self.loops,
             input: self.input,
             frames: &mut self.frames,
             init: st.mode == Mode::Init,
@@ -990,8 +1014,8 @@ impl<'a> Spec<'a> {
 
     /// An ENABLED witness comparison reads its successor with TLC's Primed control.
     /// Missing assignments there raise TLC_STATE_NOT_COMPLETELY_SPECIFIED_LIVE
-    fn action_comparison(&mut self, x: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        let changing = std::mem::replace(&mut self.changing, self.witness.is_some());
+    fn action_comparison(&mut self, x: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<CoreVal> {
+        let changing = std::mem::replace(&mut self.changing, st.mode == Mode::Witness);
         let same = self.unchanged_value(x, env, st);
         self.changing = changing;
         same
@@ -1005,9 +1029,9 @@ impl<'a> Spec<'a> {
         at: usize,
         e: &'a Expr,
         k: Rc<Cont<'a>>,
-        mut st: St,
+        mut st: St<'a>,
     ) -> A {
-        if st.mode != Mode::Next {
+        if !st.mode.action() {
             return unsupported("UNCHANGED outside Next");
         }
         for (i, part) in parts.iter().enumerate().skip(at) {
@@ -1028,30 +1052,24 @@ impl<'a> Spec<'a> {
                 }
             };
             match st.primed[slot.index()].clone() {
-                None if self.witness.is_some() => {
-                    return self.with_assignment(
-                        slot,
-                        st,
-                        |s, st| match part {
-                            Same::Var(v) => WitnessValue {
-                                form: s.facts.forms.current(*v),
+                None => {
+                    let binding = match part {
+                        Same::Var(v) if st.mode == Mode::Witness => {
+                            Binding::Witness(Rc::new(WitnessValue {
+                                form: self.facts.forms.current(*v),
                                 union: None,
-                            },
-                            Same::Apart(_, sub, env) => s.witness_value(Given::Value, sub, env, st),
-                            Same::Whole(..) => unreachable!(),
-                        },
-                        |s, mut st| {
-                            st.primed[slot.index()] = Some(now);
-                            s.unchanged(parts.clone(), i + 1, e, k, st)
-                        },
-                    );
+                            }))
+                        }
+                        Same::Var(_) => Binding::Stored,
+                        Same::Apart(_, sub, env) => self.binding(Given::Value, sub, env, &st),
+                        Same::Whole(..) => unreachable!(),
+                    };
+                    st.primed[slot.index()] = Some(binding.bind(now));
                 }
-                None => st.primed[slot.index()] = Some(now),
                 // a variable assigned earlier on the path compares its value with the
                 // current one
                 Some(x) => {
-                    self.observe_witness(slot);
-                    let same = self.eq(x, now, Some(e.id()))?;
+                    let same = self.eq(x.observe().clone(), now, Some(e.id()))?;
                     let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
                     return self.guarded(same, k, st);
                 }
@@ -1062,7 +1080,7 @@ impl<'a> Spec<'a> {
 
     /// The end of a path: an incomplete successor, or a complete one judged by CONSTRAINT and
     /// then ACTION_CONSTRAINT in order
-    fn candidate(&mut self, st: St) -> A {
+    fn candidate(&mut self, st: St<'a>) -> A {
         self.charge(st.primed.len())?;
         if let Some(v) = st.primed.iter().position(Option::is_none) {
             let name = self.input.program.var_name(VarId::from_index(v)).to_owned();
@@ -1075,11 +1093,13 @@ impl<'a> Spec<'a> {
                     None,
                 ),
                 Mode::Next
+                | Mode::Witness
                 | Mode::State
                 | Mode::View
                 | Mode::Candidate
                 | Mode::Step
                 | Mode::Primed
+                | Mode::WitnessPrime
                 | Mode::Atom
                 | Mode::Edge
                 | Mode::Post => self.site(
@@ -1092,11 +1112,11 @@ impl<'a> Spec<'a> {
                 ),
             };
             return Ok(Action::Generate(Generated::Incomplete {
-                assigned: st.primed,
+                assigned: st.primed.into_iter().map(|a| a.map(|x| x.value)).collect(),
                 site,
             }));
         }
-        let state: Vec<CoreVal> = st.primed.into_iter().flatten().collect();
+        let state: Vec<CoreVal> = st.primed.into_iter().flatten().map(|x| x.value).collect();
         self.open();
         // a register holds the value as the variable's stored form does
         let state: Vec<CoreVal> = (state.into_iter().enumerate())
@@ -1118,11 +1138,13 @@ impl<'a> Spec<'a> {
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
             Mode::Next
+            | Mode::Witness
             | Mode::State
             | Mode::View
             | Mode::Candidate
             | Mode::Step
             | Mode::Primed
+            | Mode::WitnessPrime
             | Mode::Atom
             | Mode::Edge
             | Mode::Post => {
@@ -1153,7 +1175,11 @@ impl<'a> Spec<'a> {
         };
         let st = St {
             mode: *mode,
-            primed: state.iter().cloned().map(Some).collect(),
+            primed: state
+                .iter()
+                .cloned()
+                .map(|v| Some(Binding::Stored.bind(v)))
+                .collect(),
         };
         let entries = self.entries;
         self.open();

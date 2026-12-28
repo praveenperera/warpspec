@@ -3,7 +3,7 @@
 //! definitions share one frame, and each bound of a quantifier, CHOOSE, filter, map or function
 //! constructor, an `@` of an EXCEPT and a LAMBDA's parameters open one more
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use warpspec_abi::FaultStage;
@@ -13,7 +13,7 @@ use super::super::analysis::ExceptUpdate;
 use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
 use super::value::Demand;
-use super::{Mode, Raising, St};
+use super::{Mode, Raising, Spec, St};
 
 /// Unique deterministic identifier of a lexical frame within one [`super::Spec`] run
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,14 +76,95 @@ pub(crate) enum Source<'a> {
 pub enum Bound<'a> {
     /// A value
     Val(CoreVal),
-    /// An argument TLC evaluates where the body uses it, never where it is passed: it is
-    /// specialized at each use, in the state the use reads, which matches TLC's call-by-need
-    /// for an argument with no effects (the only kind the specializer passes this way)
-    Lazy(Scoped<'a>),
+    /// An argument whose first value evaluation can change a later action walk
+    Lazy(LazyArgument<'a>),
     /// An operator argument
     Op(Callable<'a>),
     /// A definition of the LET group whose frame holds it
     Let(&'a LetDef),
+}
+
+/// All aliases of a parameter share its possible uses. Only a dominating
+/// [`Named`] entry proves that a particular value is available on this path
+#[derive(Clone)]
+pub struct LazyArgument<'a> {
+    pub expr: &'a Expr,
+    pub env: Env<'a>,
+    bound_loop_depth: u32,
+    usage: Rc<Cell<ArgumentUse>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentUse {
+    Unevaluated,
+    WalkedInLoop,
+    MayHaveValue,
+}
+
+pub(super) struct ArgumentChange {
+    usage: Rc<Cell<ArgumentUse>>,
+    previous: ArgumentUse,
+}
+
+impl ArgumentChange {
+    pub(super) fn undo(self) {
+        self.usage.set(self.previous);
+    }
+}
+
+impl<'a> LazyArgument<'a> {
+    pub(super) fn new(expr: &'a Expr, env: &Env<'a>, bound_loop_depth: u32) -> Self {
+        Self {
+            expr,
+            env: env.clone(),
+            bound_loop_depth,
+            usage: Rc::new(Cell::new(ArgumentUse::Unevaluated)),
+        }
+    }
+
+    fn record(&self, spec: &mut Spec, next: ArgumentUse) -> ArgumentUse {
+        let previous = self.usage.replace(next);
+        if previous != next
+            && let Some(changes) = &mut spec.argument_changes
+        {
+            changes.push(ArgumentChange {
+                usage: self.usage.clone(),
+                previous,
+            });
+        }
+        previous
+    }
+
+    pub(super) fn read(&self, spec: &mut Spec<'a>, st: &St) -> super::R<()> {
+        if matches!(
+            self.record(spec, ArgumentUse::MayHaveValue),
+            ArgumentUse::WalkedInLoop
+        ) && !spec.repeatable_guard(self.expr, &self.env, st)?
+        {
+            // the next iteration could see a value where the first saw an action
+            return Self::uncertain();
+        }
+        Ok(())
+    }
+
+    pub(super) fn needs_value(&self, spec: &mut Spec) -> bool {
+        if matches!(self.usage.get(), ArgumentUse::MayHaveValue) {
+            return true;
+        }
+        if spec.loops > self.bound_loop_depth {
+            self.record(spec, ArgumentUse::WalkedInLoop);
+        }
+        false
+    }
+
+    pub(super) fn uncertain<T>() -> super::R<T> {
+        Err(super::Halt::Decline(super::Doubt {
+            trap: None,
+            reason: super::DeclineReason::UnsupportedFeature {
+                why: "an action argument evaluated as a value on only some paths".into(),
+            },
+        }))
+    }
 }
 
 /// An operator a name or argument stands for
@@ -205,7 +286,11 @@ impl PrimedDeps {
             } => {
                 need.is_none_or(|c| c == changing)
                     && slots.iter().all(|(idx, val)| {
-                        st.primed.get(*idx).and_then(Option::as_ref) == val.as_ref()
+                        st.primed
+                            .get(*idx)
+                            .and_then(Option::as_ref)
+                            .map(|a| &a.value)
+                            == val.as_ref()
                     })
             }
         }
@@ -255,7 +340,15 @@ impl PrimedReads {
         let slots = self
             .slots
             .into_iter()
-            .map(|idx| (idx, st.primed.get(idx).cloned().flatten()))
+            .map(|idx| {
+                (
+                    idx,
+                    st.primed
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .map(|a| a.value.clone()),
+                )
+            })
             .collect();
         PrimedDeps::Slots {
             slots,
@@ -287,7 +380,7 @@ pub(super) struct LookupCtx<'a> {
     pub stage: FaultStage,
     pub phase: EffectPhase,
     pub changing: bool,
-    pub st: &'a St,
+    pub st: &'a St<'a>,
 }
 
 /// A value a name was given where the walk stands, which every later use on the same path
@@ -343,7 +436,7 @@ mod tests {
     };
     use crate::pipeline::core_ir::{EffectPhase, TempId};
     use crate::pipeline::specialize::value::Demand;
-    use crate::pipeline::specialize::{Mode, Raising, St};
+    use crate::pipeline::specialize::{Binding, Mode, Raising, St};
     use crate::pipeline::types::{CoreVal, Sort};
 
     #[test]
@@ -381,19 +474,22 @@ mod tests {
 
         let st_assigned_and_missing = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
         let st_primed_mode = St {
             mode: Mode::Primed,
-            primed: vec![Some(one.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
         let st_slot0_changed = St {
             mode: Mode::Next,
-            primed: vec![Some(two.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(two.clone())), None],
         };
         let st_slot1_assigned = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), Some(two)],
+            primed: vec![
+                Some(Binding::Stored.bind(one.clone())),
+                Some(Binding::Stored.bind(two)),
+            ],
         };
 
         let entry = Named {
@@ -480,7 +576,7 @@ mod tests {
         let one = CoreVal::Static(tree.int(1));
         let st = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
 
         // empty reads become PrimedDeps::None
@@ -544,16 +640,19 @@ mod tests {
         };
         let st_v0_set = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
         let st_both_set = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), Some(two.clone())],
+            primed: vec![
+                Some(Binding::Stored.bind(one.clone())),
+                Some(Binding::Stored.bind(two.clone())),
+            ],
         };
 
         fn make_ctx<'a>(
             frame: FrameId,
-            st: &'a St,
+            st: &'a St<'a>,
             demand: Demand,
             raising: Raising,
             changing: bool,

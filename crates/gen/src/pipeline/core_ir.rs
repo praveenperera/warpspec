@@ -36,6 +36,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub(crate) mod emission;
 mod verify;
 
 use std::collections::HashMap;
@@ -123,12 +124,17 @@ pub enum Stmt {
         body: Block,
     },
     /// Walks the paths of the action region `search` in order, each witness of which ends in
-    /// [`Action::Found`], and binds what `seek` asks of them
-    Witness {
-        dst: TempId,
-        seek: Seek,
-        search: Box<Action>,
-    },
+    /// [`Action::Found`], and binds the result of its search
+    Witness { dst: TempId, search: WitnessPlan },
+}
+
+/// A search for successful paths, with no successor sink or packed multiplicity
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WitnessPlan {
+    /// How successful paths contribute to the result
+    pub seek: Seek,
+    /// Every successful path ends at `Found`
+    pub body: Box<Action>,
 }
 
 /// What a [`Stmt::Witness`] binds
@@ -1129,7 +1135,7 @@ pub fn each_stmt<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Stmt)) {
                 each_block_stmt(els, f);
             }
             Stmt::Fold { body, .. } => each_block_stmt(body, f),
-            Stmt::Witness { search, .. } => each_action_stmt(search, f),
+            Stmt::Witness { search, .. } => each_action_stmt(&search.body, f),
             Stmt::Let {
                 def: Def::Expr(CoreExpr::Set(set)),
                 ..
@@ -1248,7 +1254,7 @@ impl Raises<'_> {
         each_stmt(xs, &mut |s| {
             found |= match s {
                 Stmt::Check { site, .. } => (self.0)(*site),
-                Stmt::Witness { search, .. } => self.action(search),
+                Stmt::Witness { search, .. } => self.action(&search.body),
                 Stmt::If { then, els, .. } => self.end(&then.end) || self.end(&els.end),
                 Stmt::Fold { plan, body, .. } => {
                     self.end(&body.end)

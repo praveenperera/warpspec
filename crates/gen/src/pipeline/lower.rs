@@ -42,13 +42,11 @@ mod weight;
 
 pub use self::stop::LowerError;
 
-use std::rc::Rc;
-
 use warpspec_abi::InitEffect;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{
-    BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
+    BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal, TypedVal,
 };
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{HostFn, InitReplay, Int, Pass, RecoveryEffects, Ty};
@@ -64,15 +62,16 @@ use self::rep::{CompoundKeys, Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
 use self::walk::{
-    Ctx, Cursor, FAULT_SHIFT, Lowering, PRUNED_PROPERTIES, PrunedChecks as EdgeChecks, Role,
+    Ctx, Cursor, FAULT_SHIFT, Lowering, Meter, PRUNED_PROPERTIES, PrunedChecks as EdgeChecks, Role,
     SinkWalk, ViewKey, ViewShape, stopped, write_text,
 };
 pub(super) use self::weight::Weight;
 use super::analysis::{temporal_plan, uncompiled_checks};
 use super::control::{ControlledError, PollState, Polling, Unbounded};
+use super::core_ir::emission::{Batch, ExecutableSlot, Prefix, executable_slots};
 use super::core_ir::{
-    Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
-    invariant_needs_runtime, needs_runtime, prunes,
+    CoreProgram, Effect, InitAction, Stmt, VerifiedCore, each_search_stmt, invariant_needs_runtime,
+    needs_runtime, prunes,
 };
 use super::types::{
     Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
@@ -146,7 +145,10 @@ pub(super) fn lower_under(
     let package = CompiledPackage::new(
         core.layout().input().identity.clone(),
         artifact,
-        request,
+        super::types::CompiledFor {
+            request,
+            successor_sink: core.layout().program().compilation.successor_sink,
+        },
         core.layout().plan().clone(),
         decoder,
         core.program().traps(),
@@ -536,62 +538,6 @@ fn verified(
         ModelPurpose::Probe => verify_probe(m).map(CompiledArtifact::Probe),
     }
     .map_err(malformed)
-}
-
-/// An executable slot retains the original action identity even when its body is split
-struct ExecutableSlot<'a> {
-    source: &'a Slot,
-    prefix: Rc<[Prefix<'a>]>,
-    body: &'a Action,
-}
-
-/// Shared, pure code leading to a static choice
-enum Prefix<'a> {
-    Statements(&'a [Stmt]),
-    Guard(&'a CoreVal),
-}
-
-/// Split static alternatives under pure guards in TLC order. A runtime effect must
-/// execute only once, and a dynamic iteration must keep its cursor across alternatives
-fn executable_slots(program: &CoreProgram, runtime: bool) -> Vec<ExecutableSlot<'_>> {
-    let mut slots = Vec::new();
-    for source in &program.next {
-        let mut prefix = Vec::new();
-        let mut action = &source.body;
-        if !runtime {
-            loop {
-                match action {
-                    Action::Do(stmts, rest) => {
-                        prefix.push(Prefix::Statements(stmts));
-                        action = rest;
-                    }
-                    Action::If { cond, then, els } if **els == Action::Disabled => {
-                        prefix.push(Prefix::Guard(cond));
-                        action = then;
-                    }
-                    _ => break,
-                }
-            }
-        }
-        if !runtime
-            && let Action::Choose(xs) = action
-            && xs.len() > 1
-        {
-            let prefix: Rc<[_]> = prefix.into();
-            slots.extend(xs.iter().map(|body| ExecutableSlot {
-                source,
-                prefix: prefix.clone(),
-                body,
-            }));
-        } else {
-            slots.push(ExecutableSlot {
-                source,
-                prefix: prefix.into(),
-                body: action,
-            });
-        }
-    }
-    slots
 }
 
 /// Checks the layout contract on `schema`: every variable inside the state and apart from
@@ -1024,7 +970,21 @@ fn module(
     let input = core.layout().input();
     let layout = core.layout().plan();
     let program = core.program();
-    let actions = executable_slots(program, rt.is_some());
+    let packed =
+        l.view.is_none() && !l.u.has_arena() && l.var_reps.iter().all(|rep| *rep == Rep::Int);
+    let actions = executable_slots(program, packed).map_err(DeclineReason::from)?;
+    let batch = if input.request.target().is_gpu() {
+        Batch::Unchecked
+    } else {
+        Batch::plan(
+            &actions,
+            layout.schema.state_words,
+            core.layout().program().compilation.successor_sink,
+            input.config.expansion,
+            rt.is_none(),
+            l.u.has_arena(),
+        )
+    };
     let decoder = decode::layout(l, &layout.schema, &actions)?;
     let pruned_checks = *pruned != PrunedChecks::None;
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
@@ -1145,7 +1105,28 @@ fn module(
     if edge_checks.properties {
         live::pruned_properties(&mut out, l, action_properties, true, words)?;
     }
-    slot_fn(&mut out, l, &actions, words)?;
+    if let Batch::Measure(storage, _) = batch {
+        // the ordered walk restarts the slot at each ordinal. Check room
+        // before restarting, without retaining any candidates
+        carry(|held| {
+            out.func("batch_fits", Ty::Bool, false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Value)?;
+                let mut b = f.body();
+                let meter = Meter::new(&mut b, storage)?;
+                for slot in &actions {
+                    b.block(|b| {
+                        let t = b.let_val("t", s.get())?;
+                        let mut cx = Ctx::new(l, Role::Measure, s.clone(), Some(t), None);
+                        cx.meter = Some(meter.clone());
+                        held.hold(cx.slot(b, &slot.prefix, &slot.body))
+                    })?;
+                }
+                b.ret(StagedVal::bool(true))
+            })
+        })?;
+    }
+    let seek = rt.is_none() && !l.u.has_arena() && !input.request.target().is_gpu();
+    slot_fn(&mut out, l, &actions, words, batch, seek)?;
     if let PrunedChecks::Kept { init: failing } = pruned {
         let vals = failing
             .iter()
@@ -1186,7 +1167,7 @@ fn module(
         })?;
     }
     let sink = checking.then_some(edge_checks);
-    successors_fn(&mut out, l, &actions, words, sink, rt.is_some())?;
+    successors_fn(&mut out, l, &actions, words, sink, rt.is_some(), batch)?;
     fingerprints(&mut out, l, words, layout)?;
     if let Some(program) = &program.live {
         let schedule = temporal_plan(input).map(|p| p.schedule);
@@ -1206,6 +1187,8 @@ fn slot_fn(
     l: &Lowering<'_>,
     slots: &[ExecutableSlot<'_>],
     words: u64,
+    batch: Batch,
+    seek: bool,
 ) -> LR<()> {
     const CHUNK: usize = 16;
     let u64s = Ty::Int(Int::U64);
@@ -1214,10 +1197,10 @@ fn slot_fn(
     let emit_arms = |sw: &mut warpspec_lir::build::SwitchBuilder<'_, '_>,
                      offset: usize,
                      slice: &[ExecutableSlot<'_>],
-                     s: &warpspec_lir::build::StagedLocal,
-                     t: &warpspec_lir::build::StagedLocal,
-                     it: &warpspec_lir::build::StagedLocal,
-                     mark: &warpspec_lir::build::StagedLocal,
+                     s: &StagedLocal,
+                     t: &StagedLocal,
+                     it: &StagedLocal,
+                     mark: &StagedLocal,
                      role: Role,
                      held: &stop::Carry|
      -> warpspec_lir::build::BuildResult<()> {
@@ -1238,7 +1221,21 @@ fn slot_fn(
                     at,
                     mark_site: mark,
                 };
-                let mut cx = Ctx::new(l, role.clone(), s, Some(t.clone()), Some(cursor));
+                let mut cx = Ctx::new(l, role.clone(), s.clone(), Some(t.clone()), Some(cursor));
+                if let Batch::Inline(storage) = batch {
+                    cx.meter = Some(Meter::new(b, storage)?);
+                }
+                if let Some(ordinal) = batch.check_at(offset + i) {
+                    b.if_then(
+                        it.get()
+                            .index(StagedVal::u64(0))?
+                            .eq(StagedVal::u64(ordinal))?,
+                        |b| {
+                            let fits = b.call("batch_fits", vec![StagedArg::local_ref(&s)])?;
+                            b.guard(fits, |b| held.hold(cx.batch_stop(b)))
+                        },
+                    )?;
+                }
                 let exhausted = |b: &mut BlockBuilder<'_, '_>| {
                     b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
                     let ended = StagedVal::u64(warpspec_abi::DISABLED.into());
@@ -1254,7 +1251,9 @@ fn slot_fn(
                         Prefix::Guard(cond) => b.guard(held.hold(cx.boolean(cond))?, exhausted)?,
                     }
                 }
-                held.hold(cx.slot_body(b, slot.body))?;
+                if !seek || !held.hold(cx.seek_product(b, &slot.body))? {
+                    held.hold(cx.slot_body(b, &slot.body))?;
+                }
                 exhausted(b)
             })?;
         }
@@ -1491,60 +1490,73 @@ fn successors_fn(
     words: u64,
     pruned: Option<EdgeChecks>,
     runtime: bool,
+    batch: Batch,
 ) -> LR<()> {
     const CHUNK: usize = 8;
+    let storage = batch.search_storage();
+    let begin = |b: &mut BlockBuilder<'_, '_>| -> BuildResult<Option<Meter>> {
+        if runtime {
+            b.host_stmt(HostFn::ExpandBegin, vec![])?;
+        }
+        storage.map(|s| Meter::new(b, s)).transpose()
+    };
     let chunked = l.codecs.pass() == Pass::Value && slots.len() > CHUNK;
     if chunked {
-        let ret_ty = Ty::Tuple(vec![U32, Ty::Bool]);
+        let mut fields = vec![U32, Ty::Bool];
+        if storage.is_some() {
+            fields.push(Ty::Int(Int::U64));
+        }
+        let ret_ty = Ty::Tuple(fields);
         for (g, chunk) in slots.chunks(CHUNK).enumerate() {
             let cname = format!("successors_chunk_{g}");
             carry(|held| {
                 out.func(&cname, ret_ty.clone(), true, |f| {
                     let s = f.param("s", words_ty(words), Pass::Value)?;
                     let count_in = f.param("count_in", U32, Pass::Value)?;
+                    let meter = storage
+                        .map(|storage| {
+                            f.param_typed("retained", Pass::Value)
+                                .map(|used| Meter::resume(storage, used))
+                        })
+                        .transpose()?;
                     let mut b = f.body();
                     let count = b.let_typed("count", TypedVal::<u32>::from_val(count_in.get())?)?;
+                    let sink = SinkWalk {
+                        count,
+                        pruned,
+                        chunked: true,
+                    };
                     for slot in chunk {
                         let s = s.clone();
-                        let count = count.clone();
                         b.block(|b| {
                             let t = b.let_val("t", s.get())?;
-                            let sink = SinkWalk {
-                                count,
-                                pruned,
-                                chunked: true,
-                            };
-                            let mut cx = Ctx::search(l, s, t, sink);
-                            held.hold(cx.slot(b, &slot.prefix, slot.body))
+                            let mut cx = Ctx::search(l, s, t, sink.clone());
+                            cx.meter = meter.clone();
+                            held.hold(cx.slot(b, &slot.prefix, &slot.body))
                         })?;
                     }
-                    b.ret(StagedVal::tuple(vec![
-                        count.get().into_val(),
-                        StagedVal::bool(false),
-                    ]))
+                    b.ret(sink.chunk_result(false, meter.as_ref()))
                 })
             })?;
         }
         return Ok(out.func("successors", U32, true, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
-            if runtime {
-                // the runtime does each numbered effect once per state expanded from here
-                b.host_stmt(HostFn::ExpandBegin, vec![])?;
-            }
+            let meter = begin(&mut b)?;
             let count = b.let_val("count", StagedVal::u32(0))?;
             let chunks = slots.len().div_ceil(CHUNK);
             for g in 0..chunks {
                 let cname = format!("successors_chunk_{g}");
-                let res = b.let_val(
-                    "chunk",
-                    b.call(
-                        &cname,
-                        vec![StagedArg::local_ref(&s), StagedArg::value(count.get())],
-                    )?,
-                )?;
+                let mut args = vec![StagedArg::local_ref(&s), StagedArg::value(count.get())];
+                if let Some(meter) = &meter {
+                    args.push(StagedArg::value(meter.used.get()));
+                }
+                let res = b.let_val("chunk", b.call(&cname, args)?)?;
                 b.assign_local(&count, res.get().field(0)?)?;
                 b.if_then(res.get().field(1)?, |b| b.ret(count.get()))?;
+                if let Some(meter) = &meter {
+                    b.assign_typed(&meter.used, TypedVal::from_val(res.get().field(2)?)?)?;
+                }
             }
             b.ret(count.get())
         })?);
@@ -1553,11 +1565,8 @@ fn successors_fn(
         out.func("successors", U32, true, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
-            if runtime {
-                // the runtime does each numbered effect once per state expanded from here
-                b.host_stmt(HostFn::ExpandBegin, vec![])?;
-            }
             let count = b.let_typed("count", TypedVal::lit(0u32))?;
+            let meter = begin(&mut b)?;
             for slot in slots {
                 let s = s.clone();
                 let count = count.clone();
@@ -1569,7 +1578,8 @@ fn successors_fn(
                         chunked: false,
                     };
                     let mut cx = Ctx::search(l, s, t, sink);
-                    held.hold(cx.slot(b, &slot.prefix, slot.body))
+                    cx.meter = meter.clone();
+                    held.hold(cx.slot(b, &slot.prefix, &slot.body))
                 })?;
             }
             b.ret(count.get())
@@ -1651,7 +1661,7 @@ fn fingerprints(
 
 fn mix(
     b: &mut BlockBuilder<'_, '_>,
-    h: &warpspec_lir::build::StagedLocal,
+    h: &StagedLocal,
     word: StagedVal,
     steps: &[(u32, u64); 2],
     last: u32,
@@ -1835,8 +1845,182 @@ mod tests {
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
     use crate::pipeline::control::{PollState, Unbounded};
-    use crate::pipeline::types::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+    use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
     use crate::pipeline::{analysis, core_ir, schema, specialize};
+
+    fn with_core(name: &str, tla: &str, test: impl FnOnce(&VerifiedCore<'_, '_>, Polling<'_>)) {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join(format!("{name}.tla"));
+        let config = dir.path().join(format!("{name}.cfg"));
+        fs::write(&spec, tla).unwrap();
+        fs::write(&config, cfg).unwrap();
+        let snapshot = startup(
+            &spec,
+            &config,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| match outcome {
+                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
+                StartupOutcome::Settled(_) => panic!("unexpected settled startup"),
+            },
+        )
+        .unwrap();
+        let input = snapshot
+            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                EffectGrant::Denied,
+            )))
+            .unwrap();
+        let state = PollState::default();
+        let control = Polling::new(&Unbounded, &state);
+        let facts = analysis::analyze_under(&input, Default::default(), control).unwrap();
+        let layout = std::rc::Rc::new(schema::infer_schema(facts).unwrap());
+        let specialized = specialize::specialize_under(layout, 0, control).unwrap();
+        let core = core_ir::verify_core(specialized).unwrap();
+        test(&core, control);
+    }
+
+    #[test]
+    fn guard_factors_share_argument_reads_across_members() {
+        use warpspec_cranelift::{CompiledModel, StateBuf};
+
+        // the first member forces d, so the other thirty each have one path
+        let tla = r"---- MODULE FoldFirst ----
+EXTENDS Naturals, TLC
+VARIABLE x
+P(d) == (\A i \in 1..31 : IF i = 1 THEN d = TRUE ELSE d) /\ x' = 1
+Init == x = 0
+Next == x = 0 /\ P(TRUE \/ TRUE)
+====";
+        with_core("FoldFirst", tla, |core, control| {
+            let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();
+            let module = verify(m).unwrap();
+            let jit = CompiledModel::compile(&module).unwrap();
+            let mut out = StateBuf::new(jit.words());
+            assert_eq!(jit.successors(&module.meta.init, &mut out), 1);
+            assert_eq!(out.states().len(), 1);
+            assert_eq!(out.overflow_count(), 0);
+        });
+    }
+
+    #[test]
+    fn a_chunk_reserves_packed_copies_after_the_previous_chunk() {
+        use warpspec_cranelift::{CompiledModel, StateBuf};
+
+        // the ninth slot alone fits exactly. The first eight emissions must
+        // make its reservation fail before it materializes any of its copies
+        let tla = r"---- MODULE ChunkBudget ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Step(v) == x = 0 /\ \E i \in 1..(1+x) : x' = v
+Next ==
+    \/ Step(1)
+    \/ Step(2)
+    \/ Step(3)
+    \/ Step(4)
+    \/ Step(5)
+    \/ Step(6)
+    \/ Step(7)
+    \/ Step(8)
+    \/ /\ x = 0
+       /\ \E a \in 1..256 : TRUE
+       /\ \E b \in 1..256 : TRUE
+       /\ \E c \in 1..256 : TRUE
+       /\ x' = 9
+====";
+        with_core("ChunkBudget", tla, |core, control| {
+            let (m, _, _) = optimized(core, Repeats::Called, control).unwrap();
+            assert_eq!(m.meta.tlc_action_ids.len(), 9);
+            assert!(m.funcs.iter().any(|f| f.name == "successors_chunk_1"));
+            let module = verify(m).unwrap();
+            let jit = CompiledModel::compile(&module).unwrap();
+            let mut out = StateBuf::new(jit.words());
+            assert_eq!(jit.successors(&module.meta.init, &mut out), 8);
+            assert_eq!(out.states().len(), 8);
+            assert_eq!(out.overflow_count(), 1);
+        });
+    }
+
+    #[test]
+    fn product_axes_reject_gaps_across_the_integer_range() {
+        use walk::dense_axis;
+
+        assert_eq!(dense_axis(&[0, i64::MAX]), None);
+        assert_eq!(dense_axis(&[-i64::MAX, i64::MAX]), None);
+        assert_eq!(dense_axis(&[i64::MIN, i64::MAX]), None);
+        assert_eq!(
+            dense_axis(&[i64::MAX - 1, i64::MAX]),
+            Some((i64::MAX - 1, i64::MAX))
+        );
+    }
+
+    #[test]
+    fn integer_product_ordinals_follow_the_search_order() {
+        use warpspec_cranelift::{CompiledModel, StateBuf};
+
+        let tla = r"---- MODULE IndexedRow ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ \E i \in (-1)..(1 + x), j \in 1..3 : x' = (i+2) + 3*(j-1)
+====";
+        with_core("IndexedRow", tla, |core, control| {
+            let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();
+            let module = verify(m).unwrap();
+            let jit = CompiledModel::compile(&module).unwrap();
+            let mut out = StateBuf::new(jit.words());
+            assert_eq!(jit.successors(&module.meta.init, &mut out), 9);
+            let interp = Interp::new(&module).unwrap();
+            let word = |n: u64| Value::int(Int::U64, n.into());
+            let state = Value::Array(module.meta.init.iter().copied().map(word).collect());
+            let mut args = [
+                state.clone(),
+                state,
+                Value::int(Int::U32, 0),
+                Value::Array(vec![word(0)]),
+            ];
+            for (i, expected) in out.states().enumerate() {
+                let result = interp.call("build", &mut args, None).unwrap();
+                assert_eq!(result.bits(), Some(walk::one(warpspec_abi::BUILT).into()));
+                assert_eq!(
+                    args[1],
+                    Value::Array(expected.iter().copied().map(word).collect())
+                );
+                assert_eq!(args[3], Value::Array(vec![word(i as u64 + 1)]));
+            }
+            let end = interp.call("build", &mut args, None).unwrap();
+            assert_eq!(end.bits(), Some(warpspec_abi::DISABLED.into()));
+            assert_eq!(args[3], Value::Array(vec![word(0)]));
+        });
+    }
+
+    #[test]
+    fn ordered_replay_can_measure_an_interned_sequence() {
+        let tla = r"---- MODULE MixTiny ----
+EXTENDS Naturals, Sequences
+VARIABLES x, q
+Init == x = 0 /\ q = <<[a |-> 0]>>
+Next == x = 0 /\ q' = Append(q, [b |-> x, c |-> 1])
+              /\ \E i \in 1..(3 + x), j \in 1..3 : x' = 1
+====";
+        with_core("MixTiny", tla, |core, control| {
+            let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();
+            let mut arena = arena::ArenaSink::new(m.intern.as_ref().expect("interned records"));
+            let interp = Interp::new(&m).unwrap();
+            let word = |n: u64| Value::int(Int::U64, n.into());
+            let state = Value::Array(m.meta.init.iter().copied().map(word).collect());
+            let mut args = [
+                state.clone(),
+                state,
+                Value::int(Int::U32, 0),
+                Value::Array(vec![word(1)]),
+            ];
+            let result = interp.call("build", &mut args, Some(&mut arena)).unwrap();
+            assert_eq!(result.bits(), Some(walk::one(warpspec_abi::BUILT).into()));
+            assert_eq!(args[3], Value::Array(vec![word(2)]));
+            assert!(arena.unanswered().is_none());
+        });
+    }
 
     #[test]
     fn called_regions_handle_narrowing_coercion_without_arena() {
@@ -1867,70 +2051,47 @@ Next == LET sm == Small(x) IN
            /\ UNCHANGED <<t, x>>
 ====
 "#;
-        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-        let dir = tempfile::tempdir().unwrap();
-        let spec = dir.path().join("CalledNarrowing.tla");
-        let config = dir.path().join("CalledNarrowing.cfg");
-        fs::write(&spec, tla).unwrap();
-        fs::write(&config, cfg).unwrap();
-        let snapshot = startup(
-            &spec,
-            &config,
-            RunConfig::recorded(Options::default(), Limits::default()),
-            |outcome| match outcome {
-                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
-                StartupOutcome::Settled(_) => panic!("unexpected settled startup"),
-            },
-        )
-        .unwrap();
-        let input = snapshot
-            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                EffectGrant::Denied,
-            )))
-            .unwrap();
-        let state = PollState::default();
-        let control = Polling::new(&Unbounded, &state);
-        let facts = analysis::analyze_under(&input, CompileOptions::default(), control).unwrap();
-        let layout = Rc::new(schema::infer_schema(facts).unwrap());
-        let specialized = specialize::specialize_under(layout.clone(), 0, control).unwrap();
-        let core = core_ir::verify_core(specialized).unwrap();
-        assert!(
-            !layout.plan().schema.uses_intern
-                && !core
-                    .program()
+        with_core("CalledNarrowing", tla, |core, control| {
+            let layout = core.layout();
+            assert!(
+                !layout.plan().schema.uses_intern
+                    && !core
+                        .program()
+                        .temps
+                        .iter()
+                        .any(crate::pipeline::specialize::sorts::has_dynamic),
+                "test must exercise non-arena lowering: uses_intern={} vars={:?} dyn_temps={:?}",
+                layout.plan().schema.uses_intern,
+                layout
+                    .plan()
+                    .schema
+                    .vars
+                    .iter()
+                    .map(|v| (&v.name, &v.sort, &v.repr))
+                    .collect::<Vec<_>>(),
+                core.program()
                     .temps
                     .iter()
-                    .any(crate::pipeline::specialize::sorts::has_dynamic),
-            "test must exercise non-arena lowering: uses_intern={} vars={:?} dyn_temps={:?}",
-            layout.plan().schema.uses_intern,
-            layout
-                .plan()
-                .schema
-                .vars
-                .iter()
-                .map(|v| (&v.name, &v.sort, &v.repr))
-                .collect::<Vec<_>>(),
-            core.program()
-                .temps
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| crate::pipeline::specialize::sorts::has_dynamic(s))
-                .collect::<Vec<_>>(),
-        );
-        let (module, _decoder, _weight) = optimized(&core, Repeats::Called, control)
-            .expect("Repeats::Called must lower narrowing coercion without internal defect");
-        assert!(module.intern.is_none(), "expected no intern arena");
-        assert!(
-            module.funcs.iter().any(|f| {
+                    .enumerate()
+                    .filter(|(_, s)| crate::pipeline::specialize::sorts::has_dynamic(s))
+                    .collect::<Vec<_>>(),
+            );
+            let (module, _decoder, _weight) = optimized(core, Repeats::Called, control)
+                .expect("Repeats::Called must lower narrowing coercion without internal defect");
+            assert!(module.intern.is_none(), "expected no intern arena");
+            let outlined = module.funcs.iter().any(|f| {
                 f.name.contains("part_")
                     && matches!(&f.ret, Ty::Tuple(ts) if matches!(ts.first(), Some(Ty::Int(Int::U32))))
-            }),
-            "expected Repeats::Called to outline a stopping shared region function; funcs: {:?}",
-            module
-                .funcs
-                .iter()
-                .map(|f| (&f.name, &f.ret))
-                .collect::<Vec<_>>()
-        );
+            });
+            assert!(
+                outlined,
+                "expected Repeats::Called to outline a stopping shared region function; funcs: {:?}",
+                module
+                    .funcs
+                    .iter()
+                    .map(|f| (&f.name, &f.ret))
+                    .collect::<Vec<_>>()
+            );
+        });
     }
 }

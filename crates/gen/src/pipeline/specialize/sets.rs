@@ -31,14 +31,14 @@ use warpspec_value::canon::{
 
 use super::builtin::holds_set;
 use super::env::{
-    Bound, Callable, Env, Scoped, Source, let_frame_untracked, lookup, push_untracked,
-    push_untracked_from, track_env,
+    Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
+    push_untracked, push_untracked_from, track_env,
 };
 use super::value::{Demand, comparable, mixed};
 use super::varying::varies;
 use super::{
-    Halt, MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, static_int,
-    too_large, unsupported,
+    Halt, MAX_UNROLL, R, Raising, Spec, St, Trial, members, model_member, sorts, static_bool,
+    static_int, too_large, unsupported,
 };
 use crate::pipeline::analysis::{
     Application, ExceptUpdate, FuncKind, LazyForm, OperatorCall, Origin, SetClass, SetForm, Shape,
@@ -88,12 +88,9 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
     }
 
     fn arguments(&self, args: &'a [Expr], caller: &Self) -> Self {
-        let args = args.iter().map(|a| {
-            Bound::Lazy(Scoped {
-                expr: a,
-                env: caller.clone(),
-            })
-        });
+        let args = args
+            .iter()
+            .map(|a| Bound::Lazy(LazyArgument::new(a, caller, 0)));
         push_untracked(self, args.collect())
     }
 
@@ -233,7 +230,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
-        self.binds_tuples(binds, env)?;
+        self.binds_tuples(st, binds, env)?;
         let mut sets: Vec<CoreVal> = Vec::with_capacity(binds.len());
         for b in binds {
             let s = match sets.last() {
@@ -253,9 +250,9 @@ impl<'a> Spec<'a> {
 
     /// A decline of a tuple of names bound to a member TLC may hold as a function on `1..n`,
     /// which it refuses to take apart. Only CHOOSE and a function's application convert it
-    fn binds_tuples(&self, binds: &'a [Bind], env: &Env<'a>) -> R<()> {
+    fn binds_tuples(&self, st: &St, binds: &'a [Bind], env: &Env<'a>) -> R<()> {
         let mut bounds = binds.iter().filter(|b| b.tuple);
-        let refused = bounds.find(|b| !lists_tuples(self.input, self.form_scope(), &b.set, env));
+        let refused = bounds.find(|b| !lists_tuples(self.input, self.form_scope(st), &b.set, env));
         match refused {
             Some(b) => Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: None,
@@ -276,7 +273,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Vec<Domain>> {
-        self.binds_tuples(binds, env)?;
+        self.binds_tuples(st, binds, env)?;
         let mut domains: Vec<Domain> = Vec::with_capacity(binds.len());
         for b in binds {
             let domain = match (domains.last(), &b.set.kind) {
@@ -452,30 +449,49 @@ impl<'a> Spec<'a> {
     // how TLC holds a set
 
     /// How TLC holds the set `e` evaluates to
-    pub(super) fn form(&self, e: &'a Expr, env: &Env<'a>) -> SetClass {
-        set_form(self.input, self.form_scope(), self.active_frozen(), e, env)
+    pub(super) fn form(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> SetClass {
+        set_form(
+            self.input,
+            self.form_scope(st),
+            self.active_frozen(),
+            e,
+            env,
+        )
     }
 
     /// Whether TLC lists the set `e` evaluates to, and every set inside it, canonically
-    pub(super) fn computed(&self, e: &'a Expr, env: &Env<'a>) -> bool {
-        computed(self.input, self.form_scope(), self.active_frozen(), e, env)
+    pub(super) fn computed(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> bool {
+        computed(
+            self.input,
+            self.form_scope(st),
+            self.active_frozen(),
+            e,
+            env,
+        )
     }
 
     /// How TLC represents the function `e` evaluates to
-    pub(super) fn func_kind(&self, e: &'a Expr, env: &Env<'a>) -> FuncKind {
-        func_kind(self.input, self.form_scope(), self.active_frozen(), e, env)
+    pub(super) fn func_kind(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> FuncKind {
+        func_kind(
+            self.input,
+            self.form_scope(st),
+            self.active_frozen(),
+            e,
+            env,
+        )
     }
 
     /// How TLC represents the function reached at `depth` before this update
     pub(super) fn func_kind_at(
         &self,
+        st: &St,
         update: ExceptUpdate<'a>,
         env: &Env<'a>,
         depth: usize,
     ) -> FuncKind {
         func_kind_at(
             self.input,
-            self.form_scope(),
+            self.form_scope(st),
             self.active_frozen(),
             update,
             env,
@@ -484,15 +500,21 @@ impl<'a> Spec<'a> {
     }
 
     /// How TLC represents every function member of the set `e`
-    pub(super) fn member_func_kind(&self, e: &'a Expr, env: &Env<'a>) -> FuncKind {
-        member_func_kind(self.input, self.form_scope(), self.active_frozen(), e, env)
+    pub(super) fn member_func_kind(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> FuncKind {
+        member_func_kind(
+            self.input,
+            self.form_scope(st),
+            self.active_frozen(),
+            e,
+            env,
+        )
     }
 
     /// Whether enumerating `e` yields each member once without repeats
-    pub(super) fn enumerates_distinct(&self, e: &'a Expr, env: &Env<'a>) -> bool {
+    pub(super) fn enumerates_distinct(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> bool {
         enumerates_distinct(
             self.input,
-            self.form_scope(),
+            self.form_scope(st),
             &self.facts.effects,
             self.active_frozen(),
             e,
@@ -504,10 +526,11 @@ impl<'a> Spec<'a> {
     /// untracked frames created along the way
     pub(super) fn unwrap_set_tracked(
         &mut self,
+        st: &St,
         e: &'a Expr,
         env: &Env<'a>,
     ) -> Option<(&'a Expr, Env<'a>)> {
-        let (expr, env) = unwrap_set(self.input, self.form_scope(), &self.facts.effects, e, env)?;
+        let (expr, env) = unwrap_set(self.input, self.form_scope(st), &self.facts.effects, e, env)?;
         track_env(&mut self.frames, &env);
         Some((expr, env))
     }
@@ -515,10 +538,10 @@ impl<'a> Spec<'a> {
     /// Whether TLC lists the evaluated value `v` of `e`, and every set inside it, canonically.
     /// A static empty set whose expression is proven TLC-reducible (`SetEnumValue` or
     /// `IntervalValue`) has zero members, so it is listed and contains no unlisted inner sets
-    pub(super) fn computed_val(&self, e: &'a Expr, env: &Env<'a>, v: &CoreVal) -> bool {
-        self.computed(e, env)
+    pub(super) fn computed_val(&self, st: &St, e: &'a Expr, env: &Env<'a>, v: &CoreVal) -> bool {
+        self.computed(st, e, env)
             || (matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
-                && self.form(e, env).reduces() == Some(true))
+                && self.form(st, e, env).reduces() == Some(true))
     }
 
     /// Runs `f`, which walks a set in canonical order. Where TLC is not `known` to walk it in
@@ -551,6 +574,7 @@ impl<'a> Spec<'a> {
     /// How many members TLC may list to walk the contexts of `binds` over `sets`
     pub(super) fn listed_contexts(
         &mut self,
+        st: &St,
         binds: &'a [Bind],
         sets: &[CoreVal],
         env: &Env<'a>,
@@ -562,7 +586,7 @@ impl<'a> Spec<'a> {
                 return Ok(None);
             };
             // a set TLC keeps may list repeats, no more than its parts listed
-            let most = match self.form(&b.set, env).lists_canonically() {
+            let most = match self.form(st, &b.set, env).lists_canonically() {
                 true => most,
                 false => most.max(self.entries),
             };
@@ -572,22 +596,19 @@ impl<'a> Spec<'a> {
     }
 
     /// The members `x' \in e` assigns, in TLC's order
-    pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
+    pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Stream> {
         self.charge(1)?;
-        if self.witness.is_some()
+        if st.mode == super::Mode::Witness
             && let Some(v) = self.target(e, env, st)?
-            && st.primed[v.index()].is_some()
-            && let Some(origin) = self
-                .witness
-                .as_mut()
-                .and_then(|w| w.slots.get_mut(&v))
-                .and_then(|value| value.union.as_mut())
+            && let Some(assignment) = &st.primed[v.index()]
+            && let super::Binding::Witness(w) = &assignment.facts
+            && let Some(union) = &w.union
         {
-            let super::WitnessUnion::Fresh(source, before) =
-                std::mem::replace(origin, super::WitnessUnion::Observed)
-            else {
+            if union.order.replace(super::UnionOrder::Observed) != super::UnionOrder::Fresh {
                 return unsupported("enumerating a lazy union after another use of the witness");
-            };
+            }
+            let source = &union.source;
+            let before = &union.before;
             // only reuse a pure source. Replaying an effect would run it twice
             if self.facts.effects.at(source.expr.id()).any() {
                 return unsupported("enumerating a previously assigned union with effects");
@@ -595,11 +616,11 @@ impl<'a> Spec<'a> {
             if let Some(body) = private_union(self.input, source.expr)
                 && !self.facts.effects.at(body.id()).any()
             {
-                return self.stream(body, &None, &before);
+                return self.stream(body, &None, before);
             }
-            return self.stream(source.expr, &source.env, &before);
+            return self.stream(source.expr, &source.env, before);
         }
-        if let Some(op) = self.shared_repeats(e, env, 32)? {
+        if let Some(op) = self.shared_repeats(st, e, env, 32)? {
             return Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: Some(op),
                 expr: Some(e.id()),
@@ -609,7 +630,7 @@ impl<'a> Spec<'a> {
                     .into(),
             }));
         }
-        let Some((e, source)) = self.unwrap_set_tracked(e, env) else {
+        let Some((e, source)) = self.unwrap_set_tracked(st, e, env) else {
             return unsupported("an assignment through deeply nested set definitions");
         };
         let env = &source;
@@ -624,7 +645,7 @@ impl<'a> Spec<'a> {
                 s.stream(body, env, st)
             });
         }
-        let class = self.form(e, env);
+        let class = self.form(st, e, env);
         // TLC keeps UNION lazily over some sets, listing the overlaps of their members
         if let ExprKind::Builtin(BuiltinId::BigUnion, args) = &e.kind
             && class.reduces() != Some(true)
@@ -648,7 +669,7 @@ impl<'a> Spec<'a> {
         if let ExprKind::Builtin(op @ (BuiltinId::Intersect | BuiltinId::SetMinus), args) = &e.kind
             && let [a, b] = args.as_slice()
         {
-            if !self.narrows_lazily(e, a, class, env)? {
+            if !self.narrows_lazily(st, e, a, class, env)? {
                 return self.whole_stream(e, env, st);
             }
             let base = self.stream(a, env, st)?;
@@ -661,7 +682,7 @@ impl<'a> Spec<'a> {
             return self.kept_stream(base, &keep, st, id);
         }
         if let ExprKind::SetFilter(b, p) = &e.kind {
-            if !self.narrows_lazily(e, &b.set, class, env)? {
+            if !self.narrows_lazily(st, e, &b.set, class, env)? {
                 return self.whole_stream(e, env, st);
             }
             let base = self.stream(&b.set, env, st)?;
@@ -670,7 +691,7 @@ impl<'a> Spec<'a> {
             {
                 return unsupported("a filter with effects TLC runs as it enumerates a lazy set");
             }
-            self.binds_tuples(std::slice::from_ref(b), env)?;
+            self.binds_tuples(st, std::slice::from_ref(b), env)?;
             return self.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id);
         }
         self.whole_stream(e, env, st)
@@ -683,20 +704,21 @@ impl<'a> Spec<'a> {
         &mut self,
         inner: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Option<Stream>> {
-        if !self.form(inner, env).lists_canonically() || self.facts.effects.at(inner.id()).any() {
+        if !self.form(st, inner, env).lists_canonically() || self.facts.effects.at(inner.id()).any()
+        {
             return Ok(None);
         }
-        let Some((src, src_env)) = self.unwrap_set_tracked(inner, env) else {
+        let Some((src, src_env)) = self.unwrap_set_tracked(st, inner, env) else {
             return Ok(None);
         };
         let distinct_parts = if let ExprKind::SetMap(body, binds) = &src.kind {
             let inner_env = member_frames(binds, &src_env);
-            self.enumerates_distinct(body, &inner_env)
+            self.enumerates_distinct(st, body, &inner_env)
         } else if let ExprKind::SetEnum(xs) = &src.kind {
-            xs.iter().all(|x| self.enumerates_distinct(x, &src_env))
+            xs.iter().all(|x| self.enumerates_distinct(st, x, &src_env))
         } else {
             false
         };
@@ -742,7 +764,7 @@ impl<'a> Spec<'a> {
         [a, b]: [&'a Expr; 2],
         class: SetClass,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Stream> {
         let id = Some(e.id());
         let identity = |why: &str| {
@@ -762,7 +784,10 @@ impl<'a> Spec<'a> {
                 );
             }
         }
-        let swapped = match (self.form(a, env).reduces(), self.form(b, env).reduces()) {
+        let swapped = match (
+            self.form(st, a, env).reduces(),
+            self.form(st, b, env).reduces(),
+        ) {
             (Some(true) | Some(false), Some(false)) => false,
             (Some(false), Some(true)) => {
                 if self.facts.effects.at(a.id()).any() {
@@ -801,12 +826,13 @@ impl<'a> Spec<'a> {
     /// enumerates distinct members, or TLC computes `e`, it enumerates normalized either way
     fn narrows_lazily(
         &mut self,
+        st: &St,
         e: &'a Expr,
         base: &'a Expr,
         class: SetClass,
         env: &Env<'a>,
     ) -> R<bool> {
-        if class.reduces() == Some(true) || self.enumerates_distinct(base, env) {
+        if class.reduces() == Some(true) || self.enumerates_distinct(st, base, env) {
             return Ok(false);
         }
         match class.reduces() {
@@ -828,7 +854,7 @@ impl<'a> Spec<'a> {
         &mut self,
         base: Stream,
         keep: &Keep<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Stream> {
         let Stream::Static(ms) = base else {
@@ -891,8 +917,8 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         // a set taken out of another value, such as a field or a chosen member, is walked as
         // its operation left it, a lazy union's repeats included
-        if self.form(e, env) != SetClass::Lazy(LazyForm::Infinite)
-            && !self.enumerates_distinct(e, env)
+        if self.form(st, e, env) != SetClass::Lazy(LazyForm::Infinite)
+            && !self.enumerates_distinct(st, e, env)
         {
             return Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: None,
@@ -918,25 +944,31 @@ impl<'a> Spec<'a> {
     /// fingerprint, a listing elsewhere in the spec) makes every later walk meet each member
     /// once, which the compiled walk cannot follow; a LET definition is computed again at each
     /// use, so no use builds another's value
-    fn shared_repeats(&mut self, e: &'a Expr, env: &Env<'a>, depth: usize) -> R<Option<OpId>> {
+    fn shared_repeats(
+        &mut self,
+        st: &St,
+        e: &'a Expr,
+        env: &Env<'a>,
+        depth: usize,
+    ) -> R<Option<OpId>> {
         let Some(next) = depth.checked_sub(1) else {
             return Ok(None);
         };
         self.charge(1)?;
         if let ExprKind::Label(x) = &e.kind {
-            return self.shared_repeats(x, env, next);
+            return self.shared_repeats(st, x, env, next);
         }
         if let ExprKind::Let(g, body) = &e.kind {
             let inner = self.let_env(g, env);
-            return self.shared_repeats(body, &inner, next);
+            return self.shared_repeats(st, body, &inner, next);
         }
         if let ExprKind::Local(slot) = &e.kind {
             return match lookup(env, *slot) {
                 Some((Bound::Lazy(scoped), _)) => {
-                    self.shared_repeats(scoped.expr, &scoped.env, next)
+                    self.shared_repeats(st, scoped.expr, &scoped.env, next)
                 }
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.shared_repeats(&def.body, &at, next)
+                    self.shared_repeats(st, &def.body, &at, next)
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => Ok(None),
             };
@@ -945,11 +977,11 @@ impl<'a> Spec<'a> {
             && args.is_empty()
         {
             let def = &self.input.program.ops[*op];
-            if def.startup == Startup::Value && !self.enumerates_distinct(e, env) {
+            if def.startup == Startup::Value && !self.enumerates_distinct(st, e, env) {
                 return Ok(Some(*op));
             }
             if def.params.is_empty() && !def.rec_fn {
-                return self.shared_repeats(&def.body, &None, next);
+                return self.shared_repeats(st, &def.body, &None, next);
             }
         }
         Ok(None)
@@ -1099,8 +1131,8 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let left_val = self.value(left, env, st)?;
-        let known = self.computed_val(left, env, &left_val);
-        let elem_kind = self.member_func_kind(left, env);
+        let known = self.computed_val(st, left, env, &left_val);
+        let elem_kind = self.member_func_kind(st, left, env);
         let target = self.set_val(right, env, st)?;
         let outer = std::mem::replace(&mut self.unlisted, !known);
         let r = self.order_free(known, id, |s| {
@@ -1221,7 +1253,7 @@ impl<'a> Spec<'a> {
         let _ = local.charge(precharge);
         self.budget = local;
         self.in_fold_trial = true;
-        let res = self.trial(f);
+        let res = self.try_fold(f);
         self.in_fold_trial = saved_in_fold;
         self.budget = saved_budget;
         self.unrolled = saved_unrolled;
@@ -1596,21 +1628,21 @@ impl<'a> Spec<'a> {
         let id = Some(s.id());
         let form = inspect_set(
             self.input,
-            self.form_scope(),
+            self.form_scope(st),
             &self.facts.effects,
             self.active_frozen(),
             s,
             env,
         );
         form.for_each_frame(&mut |f| track_env(&mut self.frames, f));
-        let x_kind = self.func_kind(x, env);
+        let x_kind = self.func_kind(st, x, env);
         let xv = self.value(x, env, st)?;
         // a fresh enumeration has not been normalized. TLC evaluates all
         // elements, then tests them left to right until the first hit
         if let ExprKind::SetEnum(items) = &s.kind
             && items.len() <= MAX_UNROLL
             && !super::value::contains_model(&sorts::of(&xv))
-            && !self.may_be_unlisted(x, env, &xv)
+            && !self.may_be_unlisted(st, x, env, &xv)
         {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
@@ -1622,9 +1654,9 @@ impl<'a> Spec<'a> {
             }
             return Ok(found);
         }
-        let known = !form.tests_subsets() || self.computed_val(x, env, &xv);
+        let known = !form.tests_subsets() || self.computed_val(st, x, env, &xv);
         let sv = self.form_val(form, st)?;
-        let unlisted = self.may_be_unlisted(x, env, &xv);
+        let unlisted = self.may_be_unlisted(st, x, env, &xv);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
         let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));
         self.unlisted = outer;
@@ -1648,7 +1680,7 @@ impl<'a> Spec<'a> {
     pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
         let form = inspect_set(
             self.input,
-            self.form_scope(),
+            self.form_scope(st),
             &self.facts.effects,
             self.active_frozen(),
             e,
@@ -1691,7 +1723,7 @@ impl<'a> Spec<'a> {
                         if values.iter().all(|v| matches!(v, CoreVal::Static(_))) {
                             let val = self.make_set(values, Some(expr.id()))?;
                             let known = class.reduces() == Some(true)
-                                && self.computed_val(expr, &env, &val);
+                                && self.computed_val(st, expr, &env, &val);
                             let set = SetVal::Value(val);
                             match known {
                                 true => set,
@@ -1782,7 +1814,7 @@ impl<'a> Spec<'a> {
                     }
                     return Ok(SetVal::Opaque);
                 }
-                let known = self.computed_val(expr, &env, &val);
+                let known = self.computed_val(st, expr, &env, &val);
                 let set = SetVal::Value(val);
                 // a set TLC keeps tests a member by its parts, in an order its value loses
                 Ok(match known {
@@ -1819,7 +1851,7 @@ impl<'a> Spec<'a> {
         {
             return Ok(result);
         }
-        let mark = self.b.mark();
+        let mark = self.mark();
         self.open();
         let r = self.member_inner(x, s, x_kind, st, id);
         if let Ok(ref v) = r
@@ -1827,9 +1859,10 @@ impl<'a> Spec<'a> {
             && stmts_pure(self.b.top_stmts())
         {
             self.close();
-            self.forget(mark);
+            self.discard_code(mark);
             return r;
         }
+        self.keep(mark);
         self.merge_scope();
         r
     }
@@ -2818,11 +2851,11 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        self.binds_tuples(std::slice::from_ref(b), env)?;
+        self.binds_tuples(st, std::slice::from_ref(b), env)?;
         let set = self.value(&b.set, env, st)?;
         let set = self.enumerable(set, id)?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
-        let listed = self.listed_contexts(one, sets, env, id)?;
+        let listed = self.listed_contexts(st, one, sets, env, id)?;
         self.lists(listed, id)?;
         let CoreVal::Static(set) = set else {
             return self.collect_set(
@@ -2836,11 +2869,12 @@ impl<'a> Spec<'a> {
         };
         let members = self.set_members(&set, id)?;
         if members.len() > MAX_UNROLL && st.mode == super::Mode::Init {
-            // trial discards its fault sites, so no failure can refer back to one
-            let kept = match self.trial(|s| s.filter_initial(members, b, p, env, st)) {
-                Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
-                result => result?,
-            };
+            // the probe discards its fault sites, so no failure can refer back to one
+            let kept =
+                match self.probe(|s| s.filter_initial(members, b, p, env, st).map(Trial::Folded)) {
+                    Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
+                    result => result?,
+                };
             return self.op(self.tree.set(kept), id).map(CoreVal::Static);
         }
         let ctxs = self.contexts(std::slice::from_ref(&set))?;

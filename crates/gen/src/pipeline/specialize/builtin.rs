@@ -10,6 +10,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, JavaNative, LocalSlot};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::StartupRegister;
@@ -110,10 +111,10 @@ impl<'a> Spec<'a> {
         // order of its own, walks the left set's members one at a time in TLC's order through
         // the single SetForm owner
         if let (B::Subseteq, [left, right]) = (b, args) {
-            let right_class = self.form(right, env);
+            let right_class = self.form(st, right, env);
             if right_class.reduces() != Some(true)
                 || right_class == SetClass::Interval
-                || !self.form(left, env).lists_canonically()
+                || !self.form(st, left, env).lists_canonically()
             {
                 return self.subset_of(left, right, env, st, id);
             }
@@ -122,13 +123,13 @@ impl<'a> Spec<'a> {
         // reducible set and tests each member against the other side's `SetForm` without
         // forcing the lazy set
         if let (B::Intersect | B::SetMinus, [left, right]) = (b, args) {
-            let left_red = self.form(left, env).reduces();
-            let right_red = self.form(right, env).reduces();
+            let left_red = self.form(st, left, env).reduces();
+            let right_red = self.form(st, right, env).reduces();
             match (b, left_red, right_red) {
                 (B::Intersect | B::SetMinus, Some(true), Some(false) | None) => {
                     let base = self.value(left, env, st)?;
-                    let known = self.computed_val(left, env, &base);
-                    let member_kind = self.member_func_kind(left, env);
+                    let known = self.computed_val(st, left, env, &base);
+                    let member_kind = self.member_func_kind(st, left, env);
                     let target = self.set_val(right, env, st)?;
                     let outer = std::mem::replace(&mut self.unlisted, !known);
                     let r = self.order_free(known, id, |s| {
@@ -141,8 +142,8 @@ impl<'a> Spec<'a> {
                     // TLC evaluates left before right, then iterates the reducible right side
                     let target = self.set_val(left, env, st)?;
                     let base = self.value(right, env, st)?;
-                    let known = self.computed_val(right, env, &base);
-                    let member_kind = self.member_func_kind(right, env);
+                    let known = self.computed_val(st, right, env, &base);
+                    let member_kind = self.member_func_kind(st, right, env);
                     let outer = std::mem::replace(&mut self.unlisted, !known);
                     let r = self.order_free(known, id, |s| {
                         s.filter_by_set_val(base, &target, true, member_kind, st, id)
@@ -210,10 +211,10 @@ impl<'a> Spec<'a> {
                 let computed = args
                     .iter()
                     .zip(&vals)
-                    .all(|(a, v)| self.computed_val(a, env, v));
+                    .all(|(a, v)| self.computed_val(st, a, env, v));
                 let reduces = [
-                    self.form(&args[0], env).reduces() == Some(true),
-                    self.form(&args[1], env).reduces() == Some(true),
+                    self.form(st, &args[0], env).reduces() == Some(true),
+                    self.form(st, &args[1], env).reduces() == Some(true),
                 ];
                 let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
                 self.compared(&sorts[0], &sorts[1], id, |_| !computed)?;
@@ -225,7 +226,7 @@ impl<'a> Spec<'a> {
                     !args
                         .iter()
                         .zip(&vals)
-                        .all(|(a, v)| s.computed_val(a, env, v))
+                        .all(|(a, v)| s.computed_val(st, a, env, v))
                 })?;
                 self.subseteq(arg(0), arg(1), id)
             }
@@ -410,7 +411,7 @@ impl<'a> Spec<'a> {
         result
     }
 
-    /// DOMAIN reads a recursive constructor's bound without forcing any entry
+    /// DOMAIN reads an unbuilt constructor's bound without forcing any entry
     fn function_domain(
         &mut self,
         f: &'a Expr,
@@ -419,7 +420,9 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some(c) = self.selected_constructor(f, env, st)?
-            && (c.recursive || matches!(f.kind, ExprKind::App(..)))
+            && (c.recursive
+                || self.target == FunctionTarget::KeepLazy
+                || matches!(f.kind, ExprKind::App(..)))
             && c.binds.len() == 1
         {
             let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
@@ -572,7 +575,7 @@ impl<'a> Spec<'a> {
         if let (FoldMethod::Bag, [_, bag]) = (method, rest)
             && !over_interval(
                 self.input,
-                self.form_scope(),
+                self.form_scope(st),
                 self.active_frozen(),
                 bag,
                 env,
@@ -893,16 +896,27 @@ impl<'a> Spec<'a> {
 
     /// `Assert(ok, msg)`, both evaluated before it tests `ok`
     fn assert(&mut self, ok: CoreVal, msg: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let ok = self.boolean(ok, "the condition of Assert", id)?;
         if static_bool(&ok) == Some(true) {
             return Ok(self.bool(true));
         }
+        self.printable(msg)?;
         let text = match msg {
             CoreVal::Static(c) => static_str(c).unwrap_or_else(|| to_tlc_string(&Reader, c)),
             // the message TLC prints is the value, which no check label can hold
             CoreVal::Dynamic(..) => {
                 return unsupported("an Assert whose message is known only at run time");
             }
+        };
+        // TLC.Assert accepts only Boolean TRUE. A value of another kind raises
+        // the same assertion with the same message as FALSE
+        let ok = if matches!(ok, CoreVal::Dynamic(_, Sort::Dynamic)) && self.has_arena() {
+            self.of_kind(ok, Sort::Bool, (FaultCause::AssertFalse, text.clone()), id)
+        } else if matches!(ok, CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom)) {
+            return unsupported("an Assert condition whose shape varies across states");
+        } else if matches!(ok, CoreVal::Dynamic(_, Sort::Bool)) {
+            ok
+        } else {
+            return self.fail(FaultCause::AssertFalse, text, id);
         };
         self.check(ok, FaultCause::AssertFalse, text, id)?;
         Ok(self.bool(true))

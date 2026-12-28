@@ -17,8 +17,8 @@ use warpspec_cranelift::{
     wscode::{Artifact, Compatibility},
 };
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
-    types::StartupIdentity,
+    CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
+    SuccessorSink, types::StartupIdentity,
 };
 use warpspec_interp::{CompilerInput, PackedModel};
 use warpspec_lir::{
@@ -494,30 +494,31 @@ enum Lookup {
     Written(Artifact),
 }
 
-/// The code image of `m` under `key`, read from the cache or compiled and written there; the
-/// pin keeps an upgrade from replacing this warpspec while it writes
+/// The native image of `package`, with the same warm metadata as a JIT check
 pub(crate) fn image(
     _pinned: &Pinned,
     root: &Path,
     key: &Key,
-    m: &VerifiedModule,
+    package: &CompiledPackage,
     limits: Limits,
 ) -> Result<Artifact> {
-    if !limits.keeps_images() {
-        return compile(m, false);
-    }
-    Ok(cached_image(root, key, m, None, limits, false)?.0)
+    Ok(cached_image(root, key, package, limits, false)?.0)
 }
 
-/// The code image of `m` under `key`, and whether the cache already held it
+/// The code image of `package` under `key`, and whether the cache already held it
 fn cached_image(
     root: &Path,
     key: &Key,
-    m: &VerifiedModule,
-    package: Option<&CompiledPackage>,
+    package: &CompiledPackage,
     limits: Limits,
     include_traced: bool,
 ) -> Result<(Artifact, bool)> {
+    let m = package
+        .lir()
+        .ok_or_else(|| eyre!("missing verdict module"))?;
+    if !limits.keeps_images() {
+        return Ok((compile(m, include_traced)?, false));
+    }
     match lookup(root, key, m, package, include_traced)? {
         Lookup::Hit {
             artifact,
@@ -573,15 +574,13 @@ fn lookup(
     root: &Path,
     key: &Key,
     m: &VerifiedModule,
-    package: Option<&CompiledPackage>,
+    package: &CompiledPackage,
     include_traced: bool,
 ) -> Result<Lookup> {
     if let Some((artifact, bytes)) = hit(root, key, m, include_traced)? {
-        let wrote_meta = package.is_some_and(|package| {
-            lock(root, false)
-                .ok()
-                .is_some_and(|_lock| write_jit_meta(root, key, package, &bytes))
-        });
+        let wrote_meta = lock(root, false)
+            .ok()
+            .is_some_and(|_lock| write_jit_meta(root, key, package, &bytes));
         return Ok(Lookup::Hit {
             artifact,
             wrote_meta,
@@ -593,9 +592,7 @@ fn lookup(
     let image = compile(m, include_traced)?;
     let encoded = image.encode(key.bytes()).map_err(|e| eyre!(e))?;
     code.write_atomic(name, &encoded, Replace::Any)?;
-    if let Some(package) = package {
-        let _ = write_jit_meta(root, key, package, &encoded);
-    }
+    let _ = write_jit_meta(root, key, package, &encoded);
     Ok(Lookup::Written(image))
 }
 
@@ -763,26 +760,27 @@ impl Store {
         }))
     }
 
-    /// This check's pre-compile cache key for `input` and `flags`, none when its key cannot be
+    /// This check's pre-compile cache key for `input` and `plan`, none when its key cannot be
     /// computed or when any source file changed on disk since startup began, which leaves the
     /// check uncached
     pub(crate) fn input_key(
         &self,
         input: &CompilerInput<'_>,
-        flags: CompileOptions,
+        plan: CompilePlan,
     ) -> Option<InputKey<'_>> {
         let initial = self.initial_digest?;
         let sources = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options).ok()?;
         if sources.digest() != initial {
             return None;
         }
-        let key = sources.input_key(input, flags).ok()?;
+        let key = sources.input_key(input, plan).ok()?;
         // feed_compiler_input hashes CheckerOptions, including expansion policy
         // bind this lookup to that snapshot, not another run of the same sources
         Some(InputKey {
             store: self,
             key,
             startup: input.identity.id,
+            successor_sink: plan.successor_sink,
         })
     }
 
@@ -791,10 +789,10 @@ impl Store {
     pub(crate) fn keyed<'s>(
         &'s self,
         input: &CompilerInput<'_>,
-        flags: CompileOptions,
+        plan: CompilePlan,
         package: &'s CompiledPackage,
     ) -> Option<Keyed<'s>> {
-        self.input_key(input, flags)?.bind(input, package)
+        self.input_key(input, plan)?.bind(input, package)
     }
 
     /// Persists verified pure-startup metadata from the loader's recorded [`SourceDeps`] so a
@@ -978,6 +976,7 @@ pub(crate) struct InputKey<'s> {
     store: &'s Store,
     key: Key,
     startup: StartupId,
+    successor_sink: SuccessorSink,
 }
 
 /// Outcome of probing the warm JIT cache for an input key
@@ -1053,7 +1052,11 @@ impl<'s> InputKey<'s> {
         if !self.store.limits.keeps_images() || opts.max_code_bytes.is_some() {
             return WarmLookup::Miss;
         }
-        if input.identity.id != self.startup
+        if self.successor_sink
+            != crate::dispatch::Engine::Jit
+                .compilation(opts)
+                .successor_sink
+            || input.identity.id != self.startup
             || input.request != CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied))
         {
             return WarmLookup::Miss;
@@ -1080,7 +1083,10 @@ impl<'s> InputKey<'s> {
     where
         's: 'p,
     {
-        if input.identity.id != self.startup || package.startup() != input.identity {
+        if self.successor_sink != package.successor_sink()
+            || input.identity.id != self.startup
+            || package.startup() != input.identity
+        {
             return None;
         }
         let module = package.lir()?;
@@ -1296,8 +1302,7 @@ impl Keyed<'_> {
         let (artifact, hit) = cached_image(
             &store.root,
             &self.code_key,
-            self.module,
-            Some(self.package),
+            self.package,
             store.limits,
             include_traced,
         )
@@ -1689,7 +1694,7 @@ mod tests {
 
     #[test]
     fn mid_run_source_edit_disables_cache_keys_without_failing_in_memory_compile() {
-        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
         use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1731,24 +1736,25 @@ mod tests {
                         EffectGrant::Denied,
                     )))
                     .unwrap();
-                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
+                let plan = CompilePlan::default();
+                let package = plan.compile(&input).unwrap();
 
                 // unchanged sources produce both pre-compile and package-bound keys
-                assert!(store.input_key(&input, CompileOptions::default()).is_some());
-                assert!(
-                    store
-                        .keyed(&input, CompileOptions::default(), &package)
-                        .is_some()
-                );
+                assert!(store.input_key(&input, plan).is_some());
+                assert!(store.keyed(&input, plan, &package).is_some());
+                let streaming = CompilePlan {
+                    successor_sink: SuccessorSink::Streaming,
+                    ..Default::default()
+                };
+                assert!(store.keyed(&input, streaming, &package).is_none());
+                let streamed = streaming.compile(&input).unwrap();
+                assert!(store.keyed(&input, streaming, &streamed).is_some());
+                assert!(store.keyed(&input, plan, &streamed).is_none());
 
                 // modifying the spec mid-run disables cache reads and writes for this run
                 std::fs::write(&tla, edited).unwrap();
-                assert!(store.input_key(&input, CompileOptions::default()).is_none());
-                assert!(
-                    store
-                        .keyed(&input, CompileOptions::default(), &package)
-                        .is_none()
-                );
+                assert!(store.input_key(&input, plan).is_none());
+                assert!(store.keyed(&input, plan, &package).is_none());
                 Ok(())
             },
         )
@@ -1757,7 +1763,7 @@ mod tests {
 
     #[test]
     fn has_cached_image_requires_a_valid_native_wscode_artifact() {
-        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
         use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1801,8 +1807,9 @@ mod tests {
                         EffectGrant::Denied,
                     )))
                     .unwrap();
-                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
-                let key = store.input_key(&input, CompileOptions::default()).unwrap();
+                let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+                let package = plan.compile(&input).unwrap();
+                let key = store.input_key(&input, plan).unwrap();
                 assert!(!key.has_cached_image(CompileOptions::default()));
 
                 // a corrupt or truncated .wscode file must not report as a valid warm image
@@ -1816,7 +1823,7 @@ mod tests {
                 let keyed = key.bind(&input, &package).unwrap();
                 let (_, used) = keyed.image().unwrap();
                 assert!(!used.hit);
-                let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
+                let key2 = store.input_key(&input, plan).unwrap();
                 assert!(key2.has_cached_image(CompileOptions::default()));
                 Ok(())
             },
@@ -1827,7 +1834,7 @@ mod tests {
     #[test]
     fn has_cached_image_requires_valid_wsmeta_when_max_temps_is_set() {
         use std::num::NonZeroU64;
-        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, types::GenerationLimit};
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget, types::GenerationLimit};
         use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1871,8 +1878,9 @@ mod tests {
                         EffectGrant::Denied,
                     )))
                     .unwrap();
-                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
-                let key = store.input_key(&input, CompileOptions::default()).unwrap();
+                let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+                let package = plan.compile(&input).unwrap();
+                let key = store.input_key(&input, plan).unwrap();
                 let key_hex = key.key.to_string();
                 let keyed = key.bind(&input, &package).unwrap();
                 let (_, used) = keyed.image().unwrap();
@@ -1894,7 +1902,7 @@ mod tests {
                     ..CompileOptions::default()
                 };
 
-                let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
+                let key2 = store.input_key(&input, plan).unwrap();
 
                 // valid .wscode + valid .wsmeta within budget returns true
                 assert!(key2.has_cached_image(within_auto));
@@ -2061,7 +2069,7 @@ mod tests {
 
     #[test]
     fn warm_jit_validates_metadata_checksum_and_wscode_hash() {
-        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
         use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2117,8 +2125,9 @@ Inv == x # 1
                         EffectGrant::Denied,
                     )))
                     .unwrap();
-                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
-                let key = store.input_key(&input, CompileOptions::default()).unwrap();
+                let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+                let package = plan.compile(&input).unwrap();
+                let key = store.input_key(&input, plan).unwrap();
                 let key_hex = key.key.to_string();
                 assert!(matches!(
                     key.warm_jit(&input, CompileOptions::default()),
@@ -2134,7 +2143,7 @@ Inv == x # 1
                 assert!(meta_path.is_file());
                 assert!(code_path.is_file());
 
-                let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
+                let key2 = store.input_key(&input, plan).unwrap();
                 let WarmLookup::Hit(warm) = key2.warm_jit(&input, CompileOptions::default()) else {
                     panic!("expected warm JIT cache hit");
                 };

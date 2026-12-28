@@ -1017,10 +1017,13 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, '_, P> {
         self.shared.visited.expect(key);
         self.worker.batch.keys.push(key);
         self.worker.batch.states.push((at, *s));
-        if self.worker.batch.keys.len() == BATCH
-            && let Err(e) = self.worker.look(self.shared)
-        {
-            self.worker.failed.get_or_insert(e);
+        if self.worker.batch.keys.len() == BATCH {
+            if let Err(e) = self.worker.look(self.shared) {
+                self.worker.failed.get_or_insert(e);
+            }
+            // a full claims table sends this row to a retry or ordered walk.
+            // keep counting but skip the remaining probes for the discarded row
+            self.suspect = self.worker.suspect <= self.row;
         }
     }
 
@@ -1739,6 +1742,29 @@ mod tests {
         fn decode_overflow_var(_: &Self::St, _: crate::trace::PrunedChecks, _: usize) -> Result<crate::trace::Val> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn a_full_claim_table_stops_probes_but_keeps_counting_the_row() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let visited = Visited::new::<FanSpike>(&Storage::default(), super::super::visited::Numbering::KeysAlone).unwrap();
+        let shared = Shared {
+            parents: &Parents::Loaded(0, vec![[301]]),
+            visited: &visited,
+            claims: &SpanClaims::new(2, false).unwrap(),
+            checks: Checks { deadlock: false, actions: false, plain: true },
+            live: false,
+            cut: &Apart(AtomicU32::new(NONE)),
+        };
+        let mut worker = Spans::<FanSpike>::new_worker().into_inner().unwrap();
+        worker.recent = vec![Fp128 { lo: 0, hi: 0 }; RECENT].into();
+        let mut sink = Sink { worker: &mut worker, shared: &shared, parent: &[301], row: 1, kept: 0, generated: 0, suspect: false };
+        FanSpike::successors(&[301], false, &mut sink);
+        assert_eq!((sink.generated, sink.kept), (6_000, 6_000));
+        assert!(sink.suspect && sink.worker.full);
+        assert_eq!(shared.cut.0.load(Ordering::Relaxed), 1);
+        assert!(sink.worker.batch.keys.is_empty());
+        assert_eq!(sink.worker.found.len(), 2);
     }
 
     #[test]

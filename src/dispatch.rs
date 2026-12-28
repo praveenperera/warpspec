@@ -540,6 +540,16 @@ pub(crate) enum Engine {
 }
 
 impl Engine {
+    pub(crate) fn compilation(self, options: CompileOptions) -> pipeline::CompilePlan {
+        let successor_sink = match self {
+            Self::Jit | Self::Rustc => pipeline::SuccessorSink::Streaming,
+        };
+        pipeline::CompilePlan {
+            options,
+            successor_sink,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Jit => "JIT",
@@ -890,7 +900,7 @@ fn prepare_cached_jit(
     code: crate::cache::CodeUse,
     request: &ClaimRequest,
     snap: &std::sync::Arc<warpspec_interp::StartupSnapshot>,
-    opts: CompileOptions,
+    compilation: pipeline::CompilePlan,
 ) -> Result<Prepared, Run> {
     let lazy_snap = snap.clone();
     let expected_digest = cached.module_digest.clone();
@@ -904,7 +914,7 @@ fn prepare_cached_jit(
                 EffectGrant::Denied,
             )))
             .map_err(|e| e.to_string())?;
-        let package = pipeline::compile(&input, opts).map_err(|e| format!("{e:?}"))?;
+        let package = compilation.compile(&input).map_err(|e| format!("{e:?}"))?;
         let module = package
             .lir()
             .cloned()
@@ -1040,6 +1050,7 @@ fn execute(
         Policy::PreferJit => Engine::Jit,
         Policy::Require(engine) => engine,
     };
+    let compilation = engine.compilation(opts);
     let wants_cache_key = cache.is_some_and(|store| match engine {
         Engine::Jit => store.keeps_images(),
         Engine::Rustc => store.keeps_runners(),
@@ -1047,7 +1058,7 @@ fn execute(
     let cache_key = match cpu_key {
         CacheKey::Computed(key) => key,
         CacheKey::Uncomputed if wants_cache_key => {
-            cache.and_then(|store| store.input_key(&input, opts))
+            cache.and_then(|store| store.input_key(&input, compilation))
         }
         CacheKey::Uncomputed => None,
     };
@@ -1089,7 +1100,7 @@ fn execute(
         let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
         #[cfg(test)]
         test_support::record(&compile_counter);
-        let mut compiled = pipeline::compile_under(&input, opts, &watch);
+        let mut compiled = compilation.compile_under(&input, &watch);
         if let Some(settled) = watch.into_settled() {
             return settled;
         }
@@ -1108,7 +1119,7 @@ fn execute(
                     generating = Instant::now();
                     #[cfg(test)]
                     test_support::record(&compile_counter);
-                    compiled = pipeline::compile(&input, opts).map_err(ControlledError::Lower);
+                    compiled = compilation.compile(&input).map_err(ControlledError::Lower);
                 }
             }
         }
@@ -1126,9 +1137,12 @@ fn execute(
             }
             Err(ControlledError::Lower(error)) => match lower_decline(error)? {
                 // no state exists for a runner; let the original Init walk report its exact fault
-                DeclineReason::InitialEvaluation => {
-                    if let Some(why) = plan.needs_compiled() {
-                        return initial_only(ready, why.into(), output);
+                d @ DeclineReason::InitialEvaluation => {
+                    if !can_fallback {
+                        let why = plan
+                            .needs_compiled()
+                            .map_or_else(|| d.to_string(), String::from);
+                        return initial_only(ready, why, output);
                     }
                     tier0.give_up();
                     return interpret(ready, plan, None, output);
@@ -1194,12 +1208,13 @@ fn execute(
     };
     let (prepared, keyed) = match (&exec_model, warm_cached) {
         (ExecModel::Cached(cached), Some((artifact, code))) => {
-            let prepared = match prepare_cached_jit(cached, artifact, code, &request, &snap, opts) {
-                Ok(prepared) => prepared,
-                Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
-                Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
-                Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
-            };
+            let prepared =
+                match prepare_cached_jit(cached, artifact, code, &request, &snap, compilation) {
+                    Ok(prepared) => prepared,
+                    Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
+                    Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+                    Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
+                };
             (prepared, None)
         }
         (ExecModel::Compiled(package), None) => {
@@ -1319,7 +1334,8 @@ fn execute(
             ExecModel::Cached(_) => {
                 #[cfg(test)]
                 test_support::record(&compile_counter);
-                let mut package = pipeline::compile(&input, opts)
+                let mut package = compilation
+                    .compile(&input)
                     .map_err(|e| Stop::Fault(format!("compile model for overflow trace: {e:?}")))?;
                 package
                     .install_arena(arena_bytes.as_deref())

@@ -2118,23 +2118,23 @@ impl<'a> Tr<'a, '_> {
                 let full = self.b.ins().icmp(IntCC::Equal, len, cap);
                 let (grow, put) = (self.b.create_block(), self.b.create_block());
                 self.b.set_cold_block(grow);
-                self.branch(full, grow, put);
+                // a full buffer can either grow or forward a chunk and start again at zero
+                let offset = self.b.append_block_param(put, types::I64);
+                self.b.ins().brif(full, grow, &[], put, &[len.into()]);
+                self.terminate();
                 self.open(grow);
                 self.call_grow(sink);
-                self.goto(put);
+                let resumed = self.b.ins().load(types::I64, fl, sink, sink_layout::LEN);
+                self.b.ins().jump(put, &[resumed.into()]);
+                self.terminate();
                 self.open(put);
-                // the runtime's grow may take the states out, so it can leave `len` changed
-                let len = match self.cx.runtime {
-                    true => self.b.ins().load(types::I64, fl, sink, sink_layout::LEN),
-                    false => len,
-                };
                 let states = self.b.ins().load(types::I64, fl, sink, sink_layout::STATES);
-                let off = self.b.ins().imul_imm_u(len, 8 * words.len() as i64);
+                let off = self.b.ins().imul_imm_u(offset, 8 * words.len() as i64);
                 let at = self.b.ins().iadd(states, off);
                 for (k, w) in words.iter().enumerate() {
                     self.b.ins().store(fl, *w, at, 8 * k as i32);
                 }
-                let len1 = self.b.ins().iadd_imm_s(len, 1);
+                let len1 = self.b.ins().iadd_imm_s(offset, 1);
                 self.b.ins().store(fl, len1, sink, sink_layout::LEN);
                 // TLC checks each successor as Next generates it, before the next one prints
                 // or sets anything, so the sink's owner sees it here
