@@ -1,4 +1,4 @@
-//! Startup random calls shared by the interpreter and replay evaluator
+//! Startup observations shared by the interpreter and replay evaluator
 
 use crate::{Budget, Lazy, Value, is_unlisted, set_len};
 use serde::{Deserialize, Serialize};
@@ -75,9 +75,11 @@ impl DrawRecorder {
     }
 }
 
-/// The arguments of each random operation
+/// The arguments of each recorded operation
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DrawCall<T> {
+    /// Signed Java seconds with the sign bit cleared
+    JavaTime,
     /// A member of the domain
     RandomElement(T),
     /// Sample size and domain
@@ -96,6 +98,7 @@ impl<T> DrawCall<T> {
     /// TLC operator name for diagnostics and effect tracking
     pub fn name(&self) -> &'static str {
         match self {
+            Self::JavaTime => "JavaTime",
             Self::RandomElement(_) => "RandomElement",
             Self::RandomSubset(..) => "RandomSubset",
             Self::RandomSetOfSubsets(..) => "RandomSetOfSubsets",
@@ -109,6 +112,7 @@ impl<T> DrawCall<T> {
     pub fn try_map<U, E>(self, mut key: impl FnMut(T) -> Result<U, E>) -> Result<DrawCall<U>, E> {
         use DrawCall::*;
         Ok(match self {
+            JavaTime => JavaTime,
             RandomElement(s) => RandomElement(key(s)?),
             RandomSubset(k, s) => RandomSubset(key(k)?, key(s)?),
             RandomSetOfSubsets(k, n, s) => RandomSetOfSubsets(key(k)?, key(n)?, key(s)?),

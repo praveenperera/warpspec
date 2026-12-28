@@ -321,7 +321,7 @@ pub(super) enum OverflowCause {
     Invariant {
         name: String,
         reason: Option<warpspec_abi::TrapReason>,
-        stats: warpspec_interp::Stats,
+        stats: Box<warpspec_interp::Stats>,
     },
     Fork,
 }
@@ -408,7 +408,7 @@ pub(crate) fn overflow(
         cause: OverflowCause::Invariant {
             name,
             reason,
-            stats,
+            stats: Box::new(stats),
         },
         path: rendered,
     }))

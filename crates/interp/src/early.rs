@@ -92,7 +92,7 @@ pub(crate) fn ask<'p>(m: &Machine<'p>, next: &[Option<Value>], known: &mut Known
         match holds(m, *at, &Ctx::succ(None, St::Partial(next))) {
             Ok(Ok(true)) => known.held += 1,
             Ok(Ok(false)) => known.decided = Some(Decided::False),
-            Ok(Err(why)) => known.decided = Some(Decided::NotBoolean(why)),
+            Ok(Err(())) => known.decided = Some(Decided::NotBoolean),
             // a limit, the stack's depth here, a construct the interpreter declines, or an
             // error it cannot place yet: it is asked again later, where TLC asks it
             Err(Fault::EffectRequired | Fault::Unsupported(_) | Fault::MaybeEval(_)) => return,
@@ -113,18 +113,15 @@ pub(crate) fn ask<'p>(m: &Machine<'p>, next: &[Option<Value>], known: &mut Known
 }
 
 /// Evaluates conjunct `at` in `cx` as TLC does where it asks the CONSTRAINT: whether it
-/// holds, or TLC's words for a whole CONSTRAINT that is not a Boolean. A conjunct of a
+/// holds, or a whole CONSTRAINT that is not a Boolean. A conjunct of a
 /// CONSTRAINT's body is evaluated as the conjunction evaluates it, so one that is not a
 /// Boolean raises the conjunction's own error
-pub(crate) fn holds<'p>(m: &Machine<'p>, at: ConjunctAt, cx: &Ctx) -> R<Result<bool, String>> {
+pub(crate) fn holds<'p>(m: &Machine<'p>, at: ConjunctAt, cx: &Ctx) -> R<Result<bool, ()>> {
     let prog: &'p Program = m.prog;
     match at {
         ConjunctAt::Whole(_) => Ok(match m.eval(at.expr(prog), &None, cx)? {
             Value::Bool(b) => Ok(b),
-            v => Err(format!(
-                "A non-boolean expression ({}) was used as a formula",
-                v.describe()
-            )),
+            _ => Err(()),
         }),
         ConjunctAt::Part(..) => m.bool(at.expr(prog), &None, cx).map(Ok),
     }
@@ -134,8 +131,8 @@ pub(crate) fn holds<'p>(m: &Machine<'p>, at: ConjunctAt, cx: &Ctx) -> R<Result<b
 #[derive(Clone, Debug)]
 pub(crate) enum Decided {
     False,
-    /// A whole CONSTRAINT that is not a Boolean, in TLC's words
-    NotBoolean(String),
+    /// A whole CONSTRAINT that is not a Boolean
+    NotBoolean,
     Failed(Fault),
 }
 

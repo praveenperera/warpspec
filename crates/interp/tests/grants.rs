@@ -463,3 +463,39 @@ fn a_snapshot_cannot_upgrade_an_effect_free_machine() {
     })
     .unwrap();
 }
+
+#[test]
+fn a_startup_clock_definition_records_one_replayable_sample() {
+    use warpspec_interp::{DrawCall, ReplayError};
+
+    let dir = Dir::spec(
+        "clock",
+        r#"Started == JavaTime
+ASSUME PrintT(Started) /\ Started >= 0
+Init == x = Started
+Next == x' = Started /\ PrintT(x)"#,
+        "INIT Init NEXT Next",
+    );
+    let report = startup(
+        &dir.tla(),
+        &dir.cfg(),
+        config(effects::startup()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected search")
+            };
+            assert_eq!(ready.snapshot().unwrap().draw_position().get(), 1);
+            let (run, exit) = ready.search()?;
+            Ok(run.finish(exit)?.report)
+        },
+    )
+    .unwrap();
+    assert_eq!(report.verdict, Verdict::Passed);
+    assert_eq!((report.stats.generated, report.stats.distinct), (2, 1));
+    let inputs = report.replay_inputs.unwrap();
+    let sample = inputs.clone().replay_draws([DrawCall::JavaTime]).unwrap();
+    assert_eq!(sample.len(), 1);
+    assert!(sample[0].parse::<u32>().unwrap() <= i32::MAX as u32);
+    assert_eq!(report.prints.values(), [sample.clone(), sample]);
+    assert_eq!(inputs.replay_draws([]), Err(ReplayError::Mismatch(0)));
+}

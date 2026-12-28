@@ -38,6 +38,8 @@
       "description": "What ran a CPU check: a compiled model, or the tier-0 interpreter (interp)"
     },
     "threads": { "type": ["integer", "null"], "minimum": 1, "description": "The CPU threads that searched. The interpreter searches on one, whatever --threads asks, where a spec needs TLC's order on one worker" },
+    "workers_ran": { "type": "integer", "minimum": 1, "description": "Most workers that took work in the same search batch, or one for serial execution. Absent when not measured" },
+    "parallel_batches": { "type": "integer", "minimum": 0, "description": "Search batches in which more than one worker took work. Absent when not measured" },
     "device": { "type": ["string", "null"], "description": "The GPU a GPU check ran on" },
     "stats": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stats" }]

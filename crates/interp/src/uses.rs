@@ -544,6 +544,21 @@ impl ExecutionPlan {
         }
     }
 
+    /// Whether the startup register image suffices for the entire witness
+    pub(crate) fn verification(&self) -> crate::eval::Deferral {
+        use crate::eval::Deferral;
+        if self
+            .initial
+            .with(self.successors)
+            .with(self.temporal)
+            .any_of(Uses::WRITES_REGISTERS)
+        {
+            Deferral::Verification
+        } else {
+            Deferral::FixedRegisters
+        }
+    }
+
     /// What every phase may do
     fn all_phases(&self) -> Uses {
         self.initial

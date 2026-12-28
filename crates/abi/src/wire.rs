@@ -1586,6 +1586,59 @@ pub mod claim {
     use std::string::String;
     use std::vec::Vec;
 
+    /// Actual participation in a search pool, independent of the requested thread count
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Dispatch {
+        /// No batch shared work between workers
+        #[default]
+        Serial,
+        /// At least two workers took work from the same batch
+        Parallel {
+            /// Largest number of participants beyond the first
+            additional: NonZeroU64,
+            /// Batches with more than one participant
+            batches: NonZeroU64,
+        },
+    }
+
+    impl Dispatch {
+        /// Count a completed batch once, excluding workers that took no work
+        pub fn record(&mut self, participants: usize) {
+            if let Some(additional) = NonZeroU64::new((participants as u64).saturating_sub(1)) {
+                *self = match *self {
+                    Self::Serial => Self::Parallel {
+                        additional,
+                        batches: NonZeroU64::MIN,
+                    },
+                    Self::Parallel {
+                        additional: peak,
+                        batches,
+                    } => Self::Parallel {
+                        additional: peak.max(additional),
+                        batches: batches.saturating_add(1),
+                    },
+                };
+            }
+        }
+
+        /// Peak workers that shared a batch, or one for a serial search
+        pub fn workers_ran(self) -> u64 {
+            match self {
+                Self::Serial => 1,
+                Self::Parallel { additional, .. } => additional.get().saturating_add(1),
+            }
+        }
+
+        /// Number of batches shared by two or more workers
+        pub fn parallel_batches(self) -> u64 {
+            match self {
+                Self::Serial => 0,
+                Self::Parallel { batches, .. } => batches.get(),
+            }
+        }
+    }
+
     /// JSON claim schema, independent of the C model table version
     pub const VERSION: u64 = 10;
 
@@ -3236,6 +3289,8 @@ pub mod claim {
     #[serde(deny_unknown_fields)]
     struct Record {
         version: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch: Option<Dispatch>,
         #[serde(deserialize_with = "object")]
         request: Request,
         #[serde(deserialize_with = "object")]
@@ -3243,6 +3298,17 @@ pub mod claim {
     }
 
     impl ExitClaim {
+        /// Attach observations from the search that produced this claim
+        pub fn with_dispatch(mut self, dispatch: Dispatch) -> Self {
+            self.0.dispatch = Some(dispatch);
+            self
+        }
+
+        /// Pool activity, absent for producers that did not measure it
+        pub fn dispatch(&self) -> Option<Dispatch> {
+            self.0.dispatch
+        }
+
         /// Admits native evidence under the same rules as JSON
         pub fn new(request: Request, outcome: SearchExit) -> Result<Self, ClaimError> {
             let mut admission = AdmissionContext::new(&request);
@@ -3251,6 +3317,7 @@ pub mod claim {
             Ok(Self(
                 Record {
                     version: VERSION,
+                    dispatch: None,
                     request,
                     outcome,
                 },
@@ -3282,7 +3349,9 @@ pub mod claim {
             if &record.request != expected {
                 return Err(ClaimError::WrongMode);
             }
-            Self::new(record.request, record.outcome)
+            let mut claim = Self::new(record.request, record.outcome)?;
+            claim.0.dispatch = record.dispatch;
+            Ok(claim)
         }
         /// Claimed history for model replay
         pub fn outcome(&self) -> &SearchExit {
@@ -4779,6 +4848,17 @@ pub mod claim {
             let decoded = ExitClaim::decode(&encoded, &request).unwrap();
             assert_eq!(decoded.outcome(), &outcome);
             assert_eq!(decoded.unverified_totals(), ClosingTotals::Unavailable);
+            assert_eq!(decoded.dispatch(), None);
+            let mut dispatch = Dispatch::Serial;
+            for workers in [0, 1, 3, 2, 1] {
+                dispatch.record(workers);
+            }
+            let encoded = serde_json::to_vec(&claim.with_dispatch(dispatch)).unwrap();
+            let decoded = ExitClaim::decode(&encoded, &request).unwrap();
+            let measured = decoded.dispatch().unwrap();
+            assert_eq!(measured.workers_ran(), 3);
+            assert_eq!(measured.parallel_batches(), 2);
+            assert_eq!(decoded.outcome(), &outcome);
         }
 
         #[test]

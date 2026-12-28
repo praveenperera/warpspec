@@ -20,6 +20,8 @@ pub enum Effects {
 pub enum Deferral {
     /// Checking a compiled witness before accepting its result
     Verification,
+    /// Verification of a search that cannot change the startup registers
+    FixedRegisters,
     /// The entries of a function built in full, which TLC builds lazily and evaluates only at
     /// the entries it applies, or once it must list them
     FunctionEntries,
@@ -48,7 +50,7 @@ impl Deferral {
             Deferral::Liveness => {
                 "a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
             }
-            Deferral::Verification => "compiled witness verification",
+            Deferral::Verification | Deferral::FixedRegisters => "compiled witness verification",
             Deferral::Unreduced => {
                 "the search over every state that checks the temporal PROPERTIES under a SYMMETRY, which TLC never makes"
             }
@@ -88,7 +90,7 @@ impl Machine<'_> {
     /// stricter reason
     pub(crate) fn defer(&self, why: Deferral) -> EffectScope<'_> {
         let effects = match self.effects.get() {
-            Effects::Run => Effects::Deferred(why),
+            Effects::Run | Effects::Deferred(Deferral::FixedRegisters) => Effects::Deferred(why),
             outer @ Effects::Deferred(_) => outer,
         };
         EffectScope::enter(&self.effects, effects)

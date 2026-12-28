@@ -208,9 +208,9 @@ impl<'a> Terminal<'a> {
 
 pub(crate) enum BoundEvidence {
     Passed {
-        stats: Stats,
+        stats: super::claimed::ClaimTotals,
         initial: u64,
-        lookups: Lookups,
+        lookups: Box<Lookups>,
         /// The claim itself where it holds the whole graph
         graph: Option<Box<WireReplay>>,
     },
@@ -369,6 +369,7 @@ impl WireReplay {
                 queue: t.queue,
                 widest_level,
                 workers: None,
+                dispatch: claim.dispatch(),
                 seconds: 0.,
             },
             ClosingTotals::Dfid(t) => dfid::stats(&claim, t)?,
@@ -460,13 +461,13 @@ impl WireReplay {
             }
             let recorded = history.is_some();
             return Ok(BoundEvidence::Passed {
-                stats: w.stats(),
+                stats: w.totals(),
                 initial: w
                     .expected
                     .init
                     .ok_or_else(|| WitnessMismatch::MissingInitialTotals.into_fault())?
                     .generated,
-                lookups,
+                lookups: Box::new(lookups),
                 graph: recorded.then(|| Box::new(w)),
             });
         }
@@ -548,10 +549,6 @@ impl WireReplay {
             }
         }
         graph.finish(m.prog, &self.expected)
-    }
-
-    pub(in crate::check) fn stats(&self) -> Stats {
-        self.expected.clone()
     }
 
     pub(super) fn decode(&self, words: &[u64]) -> R<Vec<Value>> {

@@ -184,6 +184,7 @@ pub(super) fn try_run(
                 queue: totals.queue,
                 widest_level: 0,
                 workers: None,
+                dispatch: claim.dispatch(),
                 seconds: elapsed,
             };
             build_report(&warm, stats, None)

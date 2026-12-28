@@ -9,7 +9,8 @@
 //! nothing left to take it shuts the batch to latecomers and waits only for those inside
 
 use std::any::Any;
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
+use warpspec_abi::wire::claim::Dispatch;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -149,6 +150,7 @@ pub(crate) struct Pool<'s, 'e> {
     threads: Vec<(ScopedJoinHandle<'s, ()>, Arc<Sleeper>)>,
     /// Set once a thread spawn fails so later batches stop retrying
     capped: bool,
+    pub(super) dispatch: Dispatch,
 }
 
 impl<'s, 'e> Pool<'s, 'e> {
@@ -163,7 +165,7 @@ impl<'s, 'e> Pool<'s, 'e> {
             panic: Mutex::new(None),
             caller,
         });
-        Self { scope, max_workers: workers.get().min(MOST), shared, threads: Vec::new(), capped: false }
+        Self { scope, max_workers: workers.get().min(MOST), shared, threads: Vec::new(), capped: false, dispatch: Dispatch::Serial }
     }
 
     /// Ensures at least `want` helper threads are running, bounded by `max_workers - 1`
@@ -244,14 +246,28 @@ impl<'s, 'e> Pool<'s, 'e> {
         }
     }
 
+    /// A worker counts only after taking a piece. A late wake can miss the whole batch
+    pub(super) fn share(&mut self, most: usize, f: &(dyn Fn(WorkerId, &Cell<bool>) + Sync)) {
+        let participants = AtomicUsize::new(0);
+        self.run(most, &|id| {
+            let took = Cell::new(false);
+            f(id, &took);
+            if took.get() {
+                participants.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        self.dispatch.record(participants.into_inner());
+    }
+
     /// What `f` makes of each of `0..n`, in order, on up to `most` workers
     pub(crate) fn map<T: Send>(&mut self, most: usize, n: usize, f: &(dyn Fn(WorkerId, usize) -> T + Sync)) -> Vec<T> {
         let made: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
-        self.run(most.min(n), &|id| {
+        self.share(most.min(n), &|id, took| {
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(slot) = made.get(i) else { return };
+                took.set(true);
                 let value = f(id, i);
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
             }

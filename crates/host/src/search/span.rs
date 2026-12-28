@@ -531,12 +531,13 @@ impl<P: Spec> Spans<P> {
         let kept: Vec<OnceLock<Kept>> = made.iter().map(|_| OnceLock::new()).collect();
         let taken: Vec<AtomicBool> = made.iter().map(|_| AtomicBool::new(false)).collect();
         let workers = &self.workers;
-        pool.run(most.min(made.len()), &|id| {
+        pool.share(most.min(made.len()), &|id, took| {
             let packer = &mut id.own(workers).packer;
             // what a worker found is in its own cache, so it takes that first
             for own in [true, false] {
                 for (i, (owner, piece)) in made.iter().enumerate() {
                     if (*owner == id.index()) == own && !taken[i].load(Ordering::Relaxed) && !taken[i].swap(true, Ordering::Relaxed) {
+                        took.set(true);
                         let won = won.as_ref().map(|won| &won[i]);
                         let _ = kept[i].set(commit.piece::<P>(piece, &found[*owner][piece.found.clone()], won, first_ids[i], packer));
                     }
@@ -601,7 +602,7 @@ impl<P: Spec> Spans<P> {
         let (cut, start) = (&shared.cut.0, pieces.first().map_or(0, |ids| ids.start));
         let next = Apart(AtomicUsize::new(0));
         let workers = &self.workers;
-        pool.run(most.min(pieces.len()), &|id| {
+        pool.share(most.min(pieces.len()), &|id, took| {
             let mut worker = id.own(workers);
             for turn in 0.. {
                 let index = next.0.fetch_add(1, Ordering::Relaxed);
@@ -620,6 +621,7 @@ impl<P: Spec> Spans<P> {
                 if first > cut.load(Ordering::Relaxed) {
                     return;
                 }
+                took.set(true);
                 if let Err(e) = worker.expand(shared, index, first, ids.clone()) {
                     worker.failed.get_or_insert(e);
                     cut.store(0, Ordering::Relaxed);

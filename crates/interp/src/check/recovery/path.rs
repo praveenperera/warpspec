@@ -99,7 +99,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let want_state = &first.0;
             let mut problem: Option<&'static str> = None;
             let mut found = false;
-            m.search.level.set(0);
             let res = {
                 let (problem, found) = (&mut problem, &mut found);
                 // TLC's `getInitStates` generates every initial state, fingerprinting none
@@ -110,7 +109,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                     let t = t.to_list();
                     let (key, norm_t) = keyed(&t, 1, problem)?;
-                    m.search.level.set(0);
                     if problem.is_some() {
                         return Ok(false);
                     }
@@ -183,7 +181,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let mut action: Option<(u64, u64)> = None;
             let mut over_cap = false;
             let boundary = Cell::new(None);
-            m.search.level.set(depth);
+            let _level = m.at_level(depth);
             if prog.uses_random_search {
                 m.seed_state_rng(from);
             }
@@ -242,7 +240,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             m.set_rng_state(r);
                         }
                         let (key, norm_t) = key_res?;
-                        m.search.level.set(depth);
                         if problem.is_some() {
                             return Ok(false);
                         }

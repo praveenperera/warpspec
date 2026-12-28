@@ -140,12 +140,13 @@ impl<K: FpKey> Hashed<K> {
         let old = self.slots() as usize;
         let next = std::sync::atomic::AtomicUsize::new(0);
         let parts = old.div_ceil(MOVED);
-        let work = |_| {
+        let work = |_: WorkerId, took: &std::cell::Cell<bool>| {
             loop {
                 let from = next.fetch_add(MOVED, Ordering::Relaxed);
                 if from >= old {
                     return;
                 }
+                took.set(true);
                 for slot in from..old.min(from + MOVED) {
                     if let Some(key) = self.keys.key_at(slot) {
                         let id = self.ids.as_ref().map_or(0, |ids| ids[slot].load(Ordering::Relaxed));
@@ -155,8 +156,8 @@ impl<K: FpKey> Hashed<K> {
             }
         };
         match pool {
-            Some(pool) => pool.run(parts, &work),
-            None => work(WorkerId::CALLER),
+            Some(pool) => pool.share(parts, &work),
+            None => work(WorkerId::CALLER, &std::cell::Cell::new(false)),
         }
         *self = larger;
         Ok(())

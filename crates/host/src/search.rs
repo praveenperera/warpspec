@@ -56,6 +56,7 @@ pub(crate) struct Discoveries<P: Spec> {
     pub(crate) checkpoint: Option<crate::checkpoint::Session>,
     /// What left the compiled encoding when the search ended with `Stop::Encoding`
     pub(crate) encoding: Option<EncodingOrigin>,
+    pub(crate) dispatch: warpspec_abi::wire::claim::Dispatch,
     pub(crate) tally: Tally,
     states: Discovered<P>,
 }
@@ -126,6 +127,7 @@ impl<P: Spec> Discoveries<P> {
             liveness: None,
             checkpoint: None,
             encoding: None,
+            dispatch: Default::default(),
             tally: Tally::default(),
         })
     }
@@ -313,7 +315,9 @@ fn begin<P: Spec>(
     std::thread::scope(|scope| {
         let mut pool = Pool::start(scope, workers);
         let search = ordered::Search { seen, table, request, storage, rows, live, full_states, history, lineage, prefix };
-        search.run(&mut pool, route, resume, sizes)
+        let result = search.run(&mut pool, route, resume, sizes);
+        seen.dispatch = pool.dispatch;
+        result
     })
 }
 

@@ -401,6 +401,8 @@ pub enum Pattern {
         /// The methods
         methods: &'static [&'static str],
     },
+    /// A collection length installed as the global distinct count
+    DistinctFromLength,
     /// A call of the macro `name!`
     Macro(&'static str),
 }
@@ -523,6 +525,33 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
         }],
         why: "the transcript places every print by its phase and TLC's output events; the CLI never \
               splices print lists to reorder them",
+    },
+    SingleOwner {
+        job: "active-level",
+        scope: Scope::Crate("crates/interp"),
+        owners: &["crates/interp/src/eval/levels.rs"],
+        patterns: &[
+            Pattern::Method {
+                receiver: "level",
+                methods: &["set", "replace", "take", "update"],
+            },
+            Pattern::Method {
+                receiver: "next_level",
+                methods: &["set", "replace", "take", "update"],
+            },
+            Pattern::Method {
+                receiver: "levels",
+                methods: &["set", "replace", "take", "update"],
+            },
+        ],
+        why: "evaluator scopes restore both levels together on every exit",
+    },
+    SingleOwner {
+        job: "global-distinct",
+        scope: Scope::Crate("crates/interp"),
+        owners: &[],
+        patterns: &[Pattern::DistinctFromLength],
+        why: "a replay retains only local nodes; global totals come from admissions or a checked claim",
     },
     SingleOwner {
         job: "host-access",
@@ -2623,6 +2652,7 @@ fn shown(pattern: Pattern) -> String {
         Pattern::Method { receiver, methods } => {
             format!("`{receiver}.{}(..)`", methods.join("|"))
         }
+        Pattern::DistinctFromLength => "a collection length as the distinct count".into(),
         Pattern::Macro(name) => format!("`{name}!`"),
     }
 }
@@ -2677,6 +2707,27 @@ fn pattern_lines(toks: &[Tok], pattern: Pattern) -> Vec<usize> {
             .filter_map(|i| {
                 let (_, line) = ident_is(i, receiver)?;
                 (punct_at(toks, i + 1, '.') && one_of(i + 2, methods) && paren_at(toks, i + 3))
+                    .then_some(line)
+            })
+            .collect(),
+        Pattern::DistinctFromLength => (0..toks.len())
+            .filter_map(|i| {
+                let (_, line) = ident_is(i, "distinct")?;
+                let assigns = (punct_at(toks, i + 1, '=') && !punct_at(toks, i + 2, '='))
+                    || (punct_at(toks, i + 1, ':') && !path_sep_at(toks, i + 1))
+                    || (punct_at(toks, i + 1, '.')
+                        && one_of(i + 2, &["set", "replace"])
+                        && paren_at(toks, i + 3));
+                if !assigns {
+                    return None;
+                }
+                (i + 2..toks.len())
+                    .take_while(|&j| !punct_at(toks, j, ';') && !punct_at(toks, j, ','))
+                    .any(|j| {
+                        punct_at(toks, j, '.')
+                            && ident_is(j + 1, "len").is_some()
+                            && paren_at(toks, j + 2)
+                    })
                     .then_some(line)
             })
             .collect(),
@@ -2964,6 +3015,7 @@ mod tests {
                 "crates/interp/src/diag.rs",
                 "pub fn dump(p: &str) { std::fs::write(p, \"\").unwrap() }\n",
             );
+            f.write("crates/interp/src/eval/levels.rs", "pub fn enter() {}\n");
             f.write(
                 "crates/interp/src/check.rs",
                 r#"
@@ -3993,6 +4045,7 @@ mod tests {
             Pattern::PathFrom(a) => format!("let _ = {a}::anything(1);"),
             Pattern::Field { base, field, .. } => format!("let _ = {base}.{field}.clone();"),
             Pattern::Method { receiver, methods } => format!("{receiver}.{}(1);", methods[0]),
+            Pattern::DistinctFromLength => "stats.distinct = self.nodes.len() as u64;".into(),
             Pattern::Macro(name) => format!("{name}!(\"x\");"),
         };
         format!("pub fn doing() {{ {body} }}\n")
@@ -4057,6 +4110,16 @@ mod tests {
     #[test]
     fn single_owner_cases_the_assessment_names_fail() {
         let cases: &[(&str, &str, &str)] = &[
+            (
+                "active-level",
+                "crates/interp/src/check.rs",
+                "pub fn worker(m: &M) { m.search.levels.replace(frame); }",
+            ),
+            (
+                "global-distinct",
+                "crates/interp/src/check.rs",
+                "pub fn replay(m: &M) { m.search.distinct.set(Some(nodes.len() as u64)); }",
+            ),
             (
                 "record-order",
                 "crates/tlc-value/src/list.rs",

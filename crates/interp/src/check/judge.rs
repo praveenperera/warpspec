@@ -104,7 +104,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
     /// it fails to evaluate
     pub(super) fn invariants(&self, t: St<'_>, level: u64) -> R<Option<(usize, Breach)>> {
-        self.m.search.level.set(level);
+        let _level = self.m.at_level(level);
         first_invariant(self.m, self.props, t)
     }
 
@@ -146,7 +146,7 @@ impl<'p> Machine<'p> {
         props: &ResolvedProps<'p>,
         t: St<'_>,
     ) -> R<Option<(usize, Breach)>> {
-        self.search.level.set(1);
+        let _level = self.at_level(1);
         let cx = Ctx::succ(None, t);
         for (k, p) in props.init_props.iter().enumerate() {
             let breach = match self.eval(p.expr, &p.env, &cx) {
@@ -177,7 +177,7 @@ impl<'p> Machine<'p> {
         level: u64,
     ) -> R<Option<(usize, Breach)>> {
         let (parts, cx) = (&props.action_props, Ctx::succ(Some(s), t));
-        self.search.level.set(level);
+        let _level = self.at_level(level);
         for (k, prop) in parts.iter().enumerate() {
             let breach = match self.eval(prop.expr, &prop.env, &cx) {
                 Ok(Value::Bool(true)) => continue,
@@ -225,41 +225,15 @@ impl<'p> Machine<'p> {
             }
         }
         if let Some(s) = s {
-            // TLC evaluates a step's ACTION_CONSTRAINT at the level of the state it leaves,
-            // as it evaluates Next, and with `Trace` ending at the source state `s`
-            let popped = if self.prog.uses_trace {
-                self.search
-                    .trace_prefix
-                    .borrow_mut()
-                    .as_mut()
-                    .and_then(Vec::pop)
-            } else {
-                None
-            };
-            self.search.level.set(level.saturating_sub(1));
-            let cx = Ctx::succ(Some(s), t);
-            let mut out = None;
-            for c in self.action_constraints(asked) {
-                match holds(c, &cx, Pruner::ActionConstraint) {
-                    Ok(Some(res)) => {
-                        out = Some(Ok(res));
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        out = Some(Err(e));
-                        break;
+            return self.with_parent(level, || {
+                let cx = Ctx::succ(Some(s), t);
+                for c in self.action_constraints(asked) {
+                    if let Some(result) = holds(c, &cx, Pruner::ActionConstraint)? {
+                        return Ok(result);
                     }
                 }
-            }
-            if let Some(rec) = popped
-                && let Some(p) = self.search.trace_prefix.borrow_mut().as_mut()
-            {
-                p.push(rec);
-            }
-            if let Some(res) = out {
-                return res;
-            }
+                Ok(InModel::Kept)
+            });
         }
         Ok(InModel::Kept)
     }
@@ -276,7 +250,7 @@ impl<'p> Machine<'p> {
         // as TLC's would, which the enumeration kept for this successor
         match &known.decided {
             Some(Decided::False) => return Ok(false),
-            Some(Decided::NotBoolean(_)) => {
+            Some(Decided::NotBoolean) => {
                 let decided = &self.constraints().conjuncts(Asked::All)[known.held];
                 let expr = decided.at.expr(self.prog);
                 return Err(ConstraintError::NotBoolean(
@@ -292,7 +266,7 @@ impl<'p> Machine<'p> {
         }
         // the unreduced symmetry liveness pass checks only real pruners, never `_Possible!_Track`
         let conjuncts = self.constraints().conjuncts(checks.asked());
-        self.search.level.set(level);
+        let _level = self.at_level(level);
         let cx = Ctx::succ(None, t);
         for c in &conjuncts[known.held.min(conjuncts.len())..] {
             match early::holds(self, c.at, &cx)

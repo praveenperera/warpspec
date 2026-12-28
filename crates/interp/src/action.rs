@@ -17,8 +17,8 @@ use crate::diagnostic::ValueSource;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
-    ActionApplication, Binding, Closure, Control, Ctx, Defer, Env, LetFrom, Machine, MemberSources,
-    Members, St, let_frame, lookup, push,
+    ActionApplication, Binding, Callback, Closure, Control, Ctx, Defer, Env, LetFrom, Machine,
+    MemberSources, Members, St, let_frame, lookup, push,
 };
 use crate::list::List;
 use crate::load::InitNode;
@@ -362,9 +362,7 @@ struct Enum<'m, 'p, 's, 'k> {
     count_compose: bool,
     /// True when the error was raised inside an action composition `A \cdot B`
     in_compose: bool,
-    /// Outer `s0` level that `Sink::Succ` callbacks (`ACTION_CONSTRAINT`, `CONSTRAINT`, `INVARIANT`)
-    /// expect when an inner `B` of `A \cdot B` emits a successor
-    outer_level: u64,
+    callback: Callback,
 }
 
 /// A successor Next completed with a variable unassigned, which TLC reports as an error and
@@ -469,7 +467,7 @@ fn enumerate_actions(
         extra_generated: 0,
         count_compose: true,
         in_compose: false,
-        outer_level: m.search.level.get(),
+        callback: m.callback(),
     };
     let walk = m
         .next_actions()
@@ -526,7 +524,7 @@ pub(crate) fn compose_states<'p>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
-        outer_level: m.search.level.get(),
+        callback: m.callback(),
     };
     e.go(a, env, None, &Act::new("Next"))?;
     Ok(iss)
@@ -557,12 +555,9 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
-        outer_level: m.search.level.get(),
+        callback: Callback::INIT,
     };
-    // both the partial initial state and TLCState.Empty start at level 1.
-    // ENABLED and the left action of a composition read those levels without
-    // the Init control that makes TLCGet("level") return zero
-    match m.with_levels(1, Some(1), || e.go(a, &None, None, &Act::new("Init"))) {
+    match m.with_init(|| e.go(a, &None, None, &Act::new("Init"))) {
         Ok(_) => Ok(()),
         Err(fault) => Err(NextFault {
             fault,
@@ -603,11 +598,9 @@ pub(crate) fn witnesses<'p>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
-        outer_level: m.search.level.get(),
+        callback: m.callback(),
     };
-    m.with_levels(m.search.level.get(), Some(1), || {
-        e.go(a, env, None, &Act::new("Next"))
-    })?;
+    m.with_witness(|| e.go(a, env, None, &Act::new("Next")))?;
     Ok(())
 }
 
@@ -643,16 +636,14 @@ pub(crate) fn witnesses_changed<'p>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
-        outer_level: m.search.level.get(),
+        callback: m.callback(),
     };
     let cont = Cont::Changed {
         sub,
         env: env.clone(),
         next: None,
     };
-    m.with_levels(m.search.level.get(), Some(1), || {
-        e.go(a, env, Some(&cont), &Act::new("Next"))
-    })?;
+    m.with_witness(|| e.go(a, env, Some(&cont), &Act::new("Next")))?;
     Ok(found)
 }
 
@@ -680,20 +671,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     }
 
     fn cx(&self) -> Ctx<'_> {
-        if self.walk == Walk::Init {
-            return Ctx {
-                cur: St::Partial(self.next),
-                next: St::None,
-                primed: false,
-                control: Control::Init,
-            };
-        }
-        Ctx {
-            cur: self.s,
-            next: St::Partial(self.next),
-            primed: false,
-            control: Control::action(self.sink.witness()),
-        }
+        Ctx::action(
+            self.walk,
+            self.sink.witness(),
+            self.s,
+            St::Partial(self.next),
+        )
     }
 
     /// Assigns variable `i` each member of `set` in turn, in TLC's `elements()` order, until
@@ -841,7 +824,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             // early answers, which Init's walk never asks
             if !self
                 .m
-                .with_levels(self.outer_level, None, || emit(t, act, &Known::NONE))?
+                .in_callback(self.callback, || emit(t, act, &Known::NONE))?
             {
                 return Ok(false);
             }
@@ -1067,19 +1050,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Sink::Witness(found) => return found(St::Partial(self.next)),
             Sink::Collect(out) => {
                 self.m.budget().push(out, self.next.clone())?;
-                // TLC's `StateVec.addElement` updates the mutable next-state buffer's level to
-                // `s0.getLevel() + 1` in place, so later choices in A read `level + 1`
-                self.m
-                    .search
-                    .next_level
-                    .set(Some(self.m.search.level.get() + 1));
+                self.m.collected_intermediate();
                 return Ok(true);
             }
             // Tool.getState collects the action even when the worker rejected a partial state
             Sink::Recovery(_, emit) | Sink::Batch(emit) => {
-                return self
-                    .m
-                    .with_levels(self.outer_level, None, || emit(self.next, act));
+                return self.m.in_callback(self.callback, || emit(self.next, act));
             }
             Sink::Succ(emit) => emit,
         };
@@ -1100,8 +1076,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let known = self.early.as_ref().unwrap_or(&Known::NONE);
         // Run the successor callback at the outer `s0` level (for `ACTION_CONSTRAINT` etc.) and
         // restore the inner composition's `(level, next_level)` before resuming enumeration
-        self.m
-            .with_levels(self.outer_level, None, || emit(t, act, known))
+        self.m.in_callback(self.callback, || emit(t, act, known))
     }
 
     /// Assigns `x'` to `v` for the rest of the conjuncts, a value from `source`
@@ -1610,8 +1585,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                  An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
             )));
         }
-        let cur_lvl = self.m.search.level.get();
-        let outer_next = self.m.next_state_level();
         // TLC's `s0.copyWith(s1)`: every variable already assigned in `s1` (`self.next`) gets
         // its value from `s0` (`self.s`), and every other variable stays unassigned
         let mut t_buf: Vec<Option<Value>> = (0..self.next.len())
@@ -1636,16 +1609,13 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 extra_generated: 0,
                 count_compose: false,
                 in_compose: false,
-                outer_level: cur_lvl,
+                callback: self.m.callback(),
             };
             // Tool.java: in `getNextStates`, `args[0]` runs with `acts` (`k`); in `enabled`,
             // `args[0]` runs with `ActionItemList.Empty` (`None`). `s0.copyWith(s1)` keeps `s0`'s
             // level for the intermediate state
             let left_k = if witness { None } else { k };
-            if let Err(err) = self
-                .m
-                .with_levels(cur_lvl, Some(cur_lvl), || left.go(a, env, left_k, act))
-            {
+            if let Err(err) = self.m.with_intermediate(|| left.go(a, env, left_k, act)) {
                 if self.failed_in.is_none() {
                     self.failed_in = left.failed_in;
                     self.failed_split = left.failed_split;
@@ -1681,11 +1651,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 extra_generated: 0,
                 count_compose: false,
                 in_compose: false,
-                outer_level: self.outer_level,
+                callback: self.callback,
             };
-            let res = self
-                .m
-                .with_levels(cur_lvl + 1, Some(outer_next), || right.go(b, env, k, act));
+            let res = self.m.with_intermediate_source(|| right.go(b, env, k, act));
             match res {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),

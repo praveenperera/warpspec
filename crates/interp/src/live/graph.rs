@@ -312,7 +312,7 @@ impl<'p> Revisits<'_, 'p> {
     /// State atom `k` on `s`, checked against the shared graph state even under VIEW
     fn state(&mut self, k: usize, at: u32, s: &Visit) -> Result<bool, Stop> {
         let atom = &self.plan.state[k];
-        self.m.search.level.set(s.level);
+        let _level = self.m.at_level(s.level);
         let value = state_atom(self.m, atom, &s.values).map_err(|f| Stop::at(atom, f))?;
         StateRow::new(at, self.sw, self.sbits, self.sbits_set).record(k, &atom.label, value)?;
         Ok(value)
@@ -778,7 +778,7 @@ impl<'p> Recorder<'p> {
         self.admit_state(m, id, t, true)?;
         let visit = Visit {
             values: t.clone(),
-            level: m.search.level.get(),
+            level: m.level(),
         };
         let mut row = Row::start(m, &self.counters);
         let mut result = Ok(());
@@ -853,7 +853,6 @@ impl<'p> Recorder<'p> {
         }
         let mut rows = std::mem::take(&mut self.rows);
         rows.start(m, self.pending.len(), self.ew + self.dw)?;
-        let restore = m.search.level.get();
         let mut result = Ok(Expansion::Complete);
         for si in 0..self.tlc.len() {
             let r = self.run_solution(m, si, from, level, &mut rows, regen);
@@ -879,7 +878,6 @@ impl<'p> Recorder<'p> {
                 }
             }
         }
-        m.search.level.set(restore);
         self.store_edges(m, &rows)?;
         self.rows = rows;
         result
@@ -925,7 +923,7 @@ impl<'p> Recorder<'p> {
         let deeper = |ei: usize| u64::from(pending[ei].1.is_some());
         let mut source_bit = |k: usize| -> Result<bool, Stop> {
             let atom = &plan.state[k];
-            m.search.level.set(level);
+            let _level = m.at_level(level);
             let value = state_atom(m, atom, &source).map_err(|f| Stop::at(atom, f))?;
             StateRow::new(from, sw, sbits, sbits_set).record(k, &atom.label, value)?;
             Ok(value)
@@ -977,7 +975,7 @@ impl<'p> Recorder<'p> {
         for (p, particle) in solution.particles.iter().enumerate() {
             for ei in 0..n {
                 row.switch(m, ei);
-                m.search.level.set(level + deeper(ei));
+                let _level = m.at_level(level + deeper(ei));
                 let id = pending[ei].0;
                 let to = target(ei);
                 let own = !view || same_state(&to, &states[id as usize]);
@@ -1519,7 +1517,7 @@ fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
 
 /// The value of state atom `a` on `s`, or how it failed
 fn state_atom<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
-    m.atom_tool(|| state_value(m, a, s))
+    m.fast_tool(|| state_value(m, a, s))
 }
 
 fn state_value<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
@@ -1569,7 +1567,7 @@ fn step_atom<'p>(
     s: &[Value],
     t: &[Value],
 ) -> Result<bool, AtomFault> {
-    m.atom_tool(|| step_value(m, a, s, t))
+    m.fast_tool(|| step_value(m, a, s, t))
 }
 
 fn step_value<'p>(
@@ -1747,7 +1745,7 @@ mod tests {
         };
         let mut order = vec![(0, 0)];
         let mut ids = HashMap::from([((0, 0), 0u32)]);
-        m.search.level.set(1);
+        let _level = m.at_level(1);
         assert!(graph.init_state(m, 0, &state((0, 0)))?.is_none());
         let mut from = 0;
         while let Some(&(x, y)) = order.get(from) {

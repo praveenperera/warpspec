@@ -28,7 +28,7 @@ use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{CheckError, NextCause, PropertyKind, Raised, Replay, Verdict};
-use crate::check::witness::{Evidence, RowPlan, Take, mismatch, require};
+use crate::check::witness::{Evidence, ReplayDepth, RowPlan, Take, mismatch, require};
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(super) fn levels(
@@ -61,7 +61,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
 
         while !level.is_empty() && m.search.queue.get() == crate::eval::Queue::Running {
             depth += 1;
-            self.stats.widest_level = self.stats.widest_level.max(level.len() as u64);
+            self.stats.expanded(level.len());
             let mut next_level: BudgetedVec<u32> = BudgetedVec::new();
 
             let use_par = par_eligible && level.len() >= par::PAR_THRESHOLD;
@@ -125,7 +125,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             level = next_level;
         }
         if m.search.queue.get() == crate::eval::Queue::Running {
-            self.stats.queue = 0;
+            self.stats.queue(0);
         }
         if let Some(cont) = self.cont.take()
             && !cont.is_empty()
@@ -161,7 +161,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut count = 0u64;
         let (m, prog) = (self.m, self.prog);
         // TLCGet("level") expanding a state is its level, the depth it was found at
-        m.search.level.set(depth);
+        let _level = m.at_level(depth);
         if prog.uses_random_search {
             m.seed_state_rng(&s);
         }
@@ -195,7 +195,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     m.set_rng_state(r);
                 }
                 *found = succ_res?;
-                m.search.level.set(depth);
                 // and within one state's successors, however many it has
                 if found.is_none() {
                     this.within_limits()?;
@@ -224,7 +223,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if matches!(plan, RowPlan::Counted) {
             self.record_outdegree(parent_start);
         }
-        self.stats.generated += count;
+        self.stats.credit(count)?;
         // TLC's queue holds the rest of this level and the successors kept so far,
         // never a successor that failed, which it queues only once it passes
         // (the scan for that successor runs only on a failure, which ends the search)
@@ -233,17 +232,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .and_then(Failure::kept)
             .is_some_and(|id| next_level.contains(&id));
         let queued = next_level.len() - usize::from(failed);
-        self.stats.queue = (level_len - at - 1 + queued) as u64;
-        if let RowPlan::Claimed(recorded) = plan {
-            require(
-                recorded.generated >= self.stats.generated
-                    && recorded.distinct >= self.stats.distinct
-                    && recorded.depth >= self.depth()
-                    && recorded.depth <= depth + 1,
-            )?;
-            self.stats = recorded;
-            self.install_counts();
-        }
+        self.stats.queue((level_len - at - 1 + queued) as u64);
+        plan.settle(self, ReplayDepth::Bfs { parent: depth })?;
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {
             self.evidence.generated(f.split)?;
@@ -717,7 +707,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     // (`CheckMode::Continue.invariant_scan`) and keeps exploring
                     let scan = CheckMode::Continue.invariant_scan(false);
                     for (k, inv) in self.props.invariants.iter().enumerate() {
-                        self.m.search.level.set(depth);
+                        let _level = self.m.at_level(depth);
                         let name = &inv.name;
                         match self.m.eval(inv.expr, &inv.env, &Ctx::succ(None, eff_st)) {
                             Ok(Value::Bool(true)) => {}

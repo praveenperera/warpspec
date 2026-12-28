@@ -110,7 +110,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
         let m = self.m;
         let rng = m.rng_state();
-        m.search.level.set(depth);
+        let _level = m.at_level(depth);
         if self.prog.uses_random_search {
             m.seed_state_rng(s);
         }
@@ -159,7 +159,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     };
                 }
                 if matches!(counts, ReplayCounts::AddVectors) {
-                    self.credit(states.len() as u64)?;
+                    self.stats.credit(states.len() as u64)?;
                 }
                 for (state, label, sources) in states {
                     let t = state.ok_or_else(|| recovery("an incomplete diagnostic successor"))?;
@@ -179,7 +179,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     if let Some(r) = saved {
                         m.set_rng_state(r);
                     }
-                    m.search.level.set(depth);
                     self.within_limits()?;
                     if let Some(stop) = stop {
                         break 'actions stop;
@@ -196,7 +195,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let caught = m.finish_diagnostic();
         m.set_rng_state(rng);
         if self.prog.dfid.is_none() {
-            self.stats.queue += queued;
+            self.stats.queue(self.stats.queue + queued);
         }
         Ok((met, caught))
     }

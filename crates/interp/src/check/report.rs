@@ -35,6 +35,8 @@ pub struct Stats {
     /// How many workers the interpreter's own search could expand states on, one where the
     /// spec or the check keeps it in TLC's order; none where a compiled search counted these
     pub workers: Option<NonZeroU32>,
+    /// Measured worker participation, absent when the producer has no measurements
+    pub dispatch: Option<warpspec_abi::wire::claim::Dispatch>,
     pub seconds: f64,
 }
 

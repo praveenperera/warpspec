@@ -68,6 +68,12 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
         out["symmetry_liveness"] =
             json!({"mode":"unreduced", "sound":true, "tableau_properties":sym.tableau});
     }
+    if let Answer::Finished(r) = a
+        && let Some(dispatch) = r.report.stats.dispatch
+    {
+        out["workers_ran"] = json!(dispatch.workers_ran());
+        out["parallel_batches"] = json!(dispatch.parallel_batches());
+    }
     if let Some(sim) = a.simulation() {
         simulate::attach(&mut out, sim);
     }

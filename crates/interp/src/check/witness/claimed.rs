@@ -17,12 +17,133 @@ use crate::check::initial::InitAtomError;
 use crate::check::judge::{Breach, Checks};
 use crate::check::limits::Progress;
 use crate::check::liveness_step::Unrecorded;
+use crate::check::report::{InitCount, Stats};
 use crate::check::search::{Explored, Search};
 use crate::check::verdict::{NextCause, PropertyKind, Pruner, Raised, Verdict};
 use crate::check::witness::claim::{AdmissionFault, Terminal, WireReplay};
 use crate::check::witness::{
     ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, WitnessMismatch, check,
 };
+
+/// The global count never comes from a local node index, even after path-only replay
+#[derive(Default)]
+pub(in crate::check) struct SearchTotals(Stats);
+
+impl std::ops::Deref for SearchTotals {
+    type Target = Stats;
+    fn deref(&self) -> &Stats {
+        &self.0
+    }
+}
+
+impl SearchTotals {
+    pub(in crate::check) fn admit(&mut self, m: &Machine<'_>, checks: Checks, level: u64) -> R<()> {
+        self.0.distinct = self
+            .0
+            .distinct
+            .checked_add(1)
+            .ok_or_else(|| Fault::unsupported("distinct state count overflow"))?;
+        if checks == Checks::All {
+            m.search.distinct.set(Some(self.0.distinct));
+            m.search
+                .diameter
+                .set(Some(m.search.diameter.get().unwrap_or(1).max(level)));
+        }
+        Ok(())
+    }
+
+    pub(in crate::check) fn finish_init(&mut self) {
+        self.0.init = Some(InitCount {
+            generated: self.generated,
+            distinct: self.distinct,
+        });
+    }
+
+    pub(in crate::check) fn generated(&mut self, count: u64) {
+        self.0.generated = count;
+    }
+
+    pub(in crate::check) fn credit(&mut self, count: u64) -> R<()> {
+        self.0.generated = self
+            .generated
+            .checked_add(count)
+            .ok_or_else(|| Fault::unsupported("generated state count overflow"))?;
+        Ok(())
+    }
+
+    pub(in crate::check) fn queue(&mut self, count: u64) {
+        self.0.queue = count;
+    }
+
+    pub(in crate::check) fn close_depth(&mut self, depth: u64) {
+        self.0.depth = depth;
+    }
+
+    pub(in crate::check) fn expanded(&mut self, width: usize) {
+        self.0.widest_level = self.widest_level.max(width as u64);
+    }
+
+    pub(in crate::check) fn finish(self, seconds: f64) -> Stats {
+        Stats { seconds, ..self.0 }
+    }
+
+    pub(in crate::check) fn workers(&mut self, workers: u32, dispatch: claim::Dispatch) {
+        self.0.workers = std::num::NonZeroU32::new(workers);
+        self.0.dispatch = Some(dispatch);
+    }
+}
+
+/// BFS cannot go past a child of the expanded parent. DFID may descend one
+/// level past the deepest state retained on its replay path
+pub(in crate::check) enum ReplayDepth {
+    Bfs { parent: u64 },
+    Dfid,
+}
+
+/// Only a bound claim can supply whole-search totals
+pub(crate) struct ClaimTotals(Stats);
+
+impl WireReplay {
+    pub(super) fn totals(&self) -> ClaimTotals {
+        ClaimTotals(self.expected.clone())
+    }
+}
+
+impl ClaimTotals {
+    fn check_bounds(&self, seen: &SearchTotals, retained: u64, depth: ReplayDepth) -> R<()> {
+        let upper = match depth {
+            ReplayDepth::Bfs { parent } => parent,
+            ReplayDepth::Dfid => retained,
+        }
+        .saturating_add(1);
+        super::require(
+            self.0.generated >= seen.generated
+                && self.0.distinct >= seen.distinct
+                && (retained..=upper).contains(&self.0.depth),
+        )
+    }
+
+    /// Publish the bound search totals to TLCGet and the final report
+    pub(crate) fn install(self, m: &Machine<'_>) -> Stats {
+        m.search.distinct.set(Some(self.0.distinct));
+        m.search.diameter.set(Some(self.0.depth));
+        self.0
+    }
+}
+
+impl RowPlan {
+    pub(in crate::check) fn settle<E: Evidence>(
+        self,
+        search: &mut Search<'_, '_, E>,
+        depth: ReplayDepth,
+    ) -> R<()> {
+        if let Self::Claimed(totals) = self {
+            totals.check_bounds(&search.stats, search.depth(), depth)?;
+            search.stats = SearchTotals(totals.install(search.m));
+        }
+        Ok(())
+    }
+}
 
 /// The claim a run confirms, step by step
 pub(in crate::check) struct Claimed(pub(super) Box<WireReplay>);
@@ -68,8 +189,13 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
         .map(Explored::from)
     }
 
+    pub(super) fn install_claim(&mut self) {
+        self.stats = SearchTotals(self.evidence.0.totals().install(self.m));
+    }
+
     fn verify_cycle(&mut self) -> R<Explored> {
-        self.stats = self.evidence.0.stats();
+        // the cycle verifies the supplied seen set against the whole search
+        self.install_claim();
         let w = &self.evidence.0;
         let Terminal::Cycle {
             source,
@@ -107,7 +233,6 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
             }
             _ => return Err(WitnessMismatch::MissingLivenessPlan.into_fault()),
         };
-        self.install_counts();
         self.m.set_effects(Effects::Run);
         Ok(Explored::Lasso(verdict, states))
     }
@@ -127,7 +252,7 @@ impl Evidence for Claimed {
     fn row_plan(&self) -> RowPlan {
         match self.0.continued {
             Some(_) => RowPlan::Counted,
-            None => RowPlan::Claimed(self.0.stats()),
+            None => RowPlan::Claimed(self.0.totals()),
         }
     }
 
@@ -764,5 +889,47 @@ fn describe_failure(s: &Search<'_, '_, Claimed>, f: &Failure) -> String {
             "liveness atom {atom} (raised {:?})",
             Raised::of(&error.to_fault()).and_then(Raised::claimed)
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_covers_the_replayed_prefix_and_only_the_allowed_depth() {
+        let seen = SearchTotals(Stats {
+            generated: 5,
+            distinct: 3,
+            ..Stats::default()
+        });
+        let claim = |generated, distinct, depth| {
+            ClaimTotals(Stats {
+                generated,
+                distinct,
+                depth,
+                ..Stats::default()
+            })
+        };
+        let bfs = || ReplayDepth::Bfs { parent: 2 };
+        assert!(claim(12, 8, 3).check_bounds(&seen, 3, bfs()).is_ok());
+        for invalid in [
+            claim(4, 3, 3),
+            claim(12, 2, 3),
+            claim(12, 8, 2),
+            claim(12, 8, 4),
+        ] {
+            assert!(invalid.check_bounds(&seen, 3, bfs()).is_err());
+        }
+        assert!(
+            claim(12, 8, 4)
+                .check_bounds(&seen, 3, ReplayDepth::Dfid)
+                .is_ok()
+        );
+        assert!(
+            claim(12, 8, 5)
+                .check_bounds(&seen, 3, ReplayDepth::Dfid)
+                .is_err()
+        );
     }
 }

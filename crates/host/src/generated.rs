@@ -3159,7 +3159,7 @@ impl WithModel for ClaimSearch<'_> {
                 None => other,
             },
         };
-        let claim = ExitClaim::new(request.clone(), outcome)?;
+        let claim = ExitClaim::new(request.clone(), outcome)?.with_dispatch(seen.dispatch);
         if let SearchExit::Stopped(stop) = claim.outcome() {
             let arena = match stop.reason {
                 Stop::Fork { .. } => meta.intern.map(|h| (h.export)()),

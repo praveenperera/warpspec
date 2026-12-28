@@ -365,7 +365,6 @@ fn walk<'a>(
     let mut raw_init: BudgetedVec<Vec<Value>> = BudgetedVec::new();
     let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     m.enter_stage(Stage::Init);
-    m.search.level.set(0);
     let init_res = {
         let mut ordinal = 0;
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
@@ -382,7 +381,6 @@ fn walk<'a>(
             raw_init.push(t.iter().cloned().collect(), Some(&m.limits.memory), || {
                 "simulation initial states".into()
             })?;
-            m.search.level.set(0);
             Ok(witness.is_none())
         };
         let mut sink = Sink::new(&mut emit);
@@ -671,7 +669,7 @@ fn walk<'a>(
         for step in 0..sim.depth {
             let cur_depth = step + 1;
             let cur = path.as_slice().last().expect("path non-empty").0.clone();
-            m.search.level.set(cur_depth);
+            let _level = m.at_level(cur_depth);
             buf.iter_mut().for_each(|x| *x = None);
 
             let prints_before = m.output.prints.len();
@@ -696,7 +694,7 @@ fn walk<'a>(
                     Failed,
                 }
                 let mut visit = |next_vals: Vec<Value>, act: &Act, emission: u64| {
-                    let out = (|| -> Result<VisitStep, Fault> {
+                    (|| -> Result<VisitStep, Fault> {
                         m.budget().tick()?;
                         let position = Position {
                             action: act.split(),
@@ -779,10 +777,7 @@ fn walk<'a>(
                             || "simulation step successors".into(),
                         )?;
                         Ok(VisitStep::Kept)
-                    })();
-                    // Always restore parent level before the next sibling action/branch runs.
-                    m.search.level.set(cur_depth);
-                    out
+                    })()
                 };
                 if generate {
                     let mut visit_bool = |vals: Vec<Value>, act: &Act, emission: u64| {
@@ -1170,7 +1165,7 @@ fn generate_one(
                     Ok(false)
                 }
             });
-            m.search.level.set(level);
+            let _level = m.at_level(level);
             let item = (state, act.clone(), cursor.advance(act.split())?);
             if matches!(eligible, Ok(true)) {
                 kept.push(item);
@@ -1468,7 +1463,7 @@ fn action_property_error(
 
 /// Whether the CONSTRAINT keeps `next`, read at TLC level `level`
 fn check_constraint(m: &Machine<'_>, next: &[Value], level: u64) -> Result<bool, (Pruner, Fault)> {
-    m.search.level.set(level);
+    let _level = m.at_level(level);
     for c in m.state_constraints() {
         match m.eval(c, &None, &Ctx::succ(None, St::Full(next))) {
             Ok(Value::Bool(true)) => {}
@@ -1493,7 +1488,7 @@ fn check_action_constraint(
     next: &[Value],
     level: u64,
 ) -> Result<bool, (Pruner, Fault)> {
-    m.search.level.set(level);
+    let _level = m.at_level(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
     for c in m.action_constraints(Asked::All) {
         match m.eval(c, &None, &cx) {
@@ -1517,7 +1512,7 @@ fn check_invariants<'a>(
     state: &[Value],
     level: u64,
 ) -> Result<Option<(usize, SimBreach)>, Fault> {
-    m.search.level.set(level);
+    let _level = m.at_level(level);
     for (idx, inv) in props.invariants.iter().enumerate() {
         match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
             Ok(Value::Bool(true)) => {}
@@ -1544,7 +1539,7 @@ fn check_action_props<'a>(
     next: &[Value],
     level: u64,
 ) -> Result<Option<(usize, PropBreach)>, Fault> {
-    m.search.level.set(level);
+    let _level = m.at_level(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
     for (idx, prop) in props.action_props.iter().enumerate() {
         match m.eval(prop.expr, &prop.env, &cx) {

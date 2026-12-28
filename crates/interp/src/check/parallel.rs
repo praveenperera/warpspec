@@ -535,10 +535,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 None => self.within_limits()?,
                 Some(stop) => {
                     if let EarlyStop::Failure(f, _) = &stop {
-                        self.stats.generated += ei as u64 + 1;
+                        self.stats.credit(ei as u64 + 1)?;
                         // a kept successor that failed is one TLC never queues
                         let queued = next_level.len() - usize::from(f.kept().is_some());
-                        self.stats.queue = (waiting + queued) as u64;
+                        self.stats.queue((waiting + queued) as u64);
                     }
                     return Ok(Some(stop));
                 }
@@ -548,8 +548,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if let Some(sf) = pr.fault {
             return self.stop_on(sf).map(Some);
         }
-        self.stats.generated += pr.count;
-        self.stats.queue = (waiting + next_level.len()) as u64;
+        self.stats.credit(pr.count)?;
+        self.stats.queue((waiting + next_level.len()) as u64);
         if let Some(b) = pr.next_error {
             let successor = match b.partial {
                 Some((vars, action)) => Some((wire.partial(&vars)?, wire.label(action)?)),

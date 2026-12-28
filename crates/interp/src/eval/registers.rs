@@ -55,7 +55,7 @@ pub(crate) enum CacheKey {
     Eval(ExprId),
 }
 
-/// Startup's random calls in evaluation order, the one owner of how many it recorded
+/// Startup's observations in evaluation order, the one owner of how many it recorded
 pub(super) struct StartupDraws {
     /// `Err` with why once a call could not be recorded, after which none is
     record: Result<DrawRecorder, String>,
@@ -97,30 +97,11 @@ pub enum Draws {
     None,
     /// An unspecified fingerprint polynomial or a draw during the search
     Other,
-    /// At least one random value from startup, which a fresh evaluator cannot recover
+    /// At least one sampled value from startup, which a fresh evaluator cannot recover
     Startup,
 }
 
 impl<'p> Machine<'p> {
-    /// Level of the next state (`s1`), defaulting to `level + 1` unless overridden by
-    /// `ENABLED` or action composition (`\cdot`)
-    pub(crate) fn next_state_level(&self) -> u64 {
-        self.search
-            .next_level
-            .get()
-            .unwrap_or_else(|| self.search.level.get() + 1)
-    }
-
-    /// Runs `f` with `(level, next_level)` temporarily set to `(cur, next)` and restores both
-    pub(crate) fn with_levels<T>(&self, cur: u64, next: Option<u64>, f: impl FnOnce() -> T) -> T {
-        let prev_cur = self.search.level.replace(cur);
-        let prev_next = self.search.next_level.replace(next);
-        let r = f();
-        self.search.level.set(prev_cur);
-        self.search.next_level.set(prev_next);
-        r
-    }
-
     /// Reseeds `rng` deterministically from this run's base seed and `state`'s hash, so
     /// re-expanding the same state during trace recovery yields the exact same random draws
     pub(crate) fn seed_state_rng(&self, state: &[Value]) {
@@ -144,6 +125,15 @@ impl<'p> Machine<'p> {
         if let Some(log) = self.registers.shared_log.borrow_mut().as_mut() {
             log.push(access());
         }
+    }
+
+    /// Only the live startup can sample the clock. Replay consumes the recorded value
+    pub(crate) fn startup_clock(&self) -> R<Value> {
+        let host = self.authority.reads().ok_or_else(|| {
+            crate::error::Fault::unsupported("JavaTime requires a live startup clock")
+        })?;
+        self.record_choice(Draws::Startup);
+        self.record_draw(DrawCall::JavaTime, Value::Int(host.java_time()))
     }
 
     pub(crate) fn record_draw(&self, call: DrawCall<&Value>, value: Value) -> R<Value> {

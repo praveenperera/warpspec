@@ -28,7 +28,7 @@ use crate::check::limits::{Limits, Progress};
 use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::init::InitReplay;
 use crate::check::recovery::render::Head;
-use crate::check::report::{InitCount, Trace};
+use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::symmetry::Permutations;
@@ -173,11 +173,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         past_init: Fault,
     ) -> R<(Verdict, Option<Trace>)> {
         let result = self.initial_then(progress, |_, _, _, _| Err(past_init))?;
-        self.stats.depth = if matches!(result.0, Verdict::Violated { .. }) {
-            0
-        } else {
-            self.depth()
-        };
+        self.stats
+            .close_depth(if matches!(result.0, Verdict::Violated { .. }) {
+                0
+            } else {
+                self.depth()
+            });
         Ok(result)
     }
 
@@ -209,7 +210,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let before = m.output.prints.len();
         let mut tableau_prints = Vec::new();
         let mut replay_check = None;
-        m.search.level.set(0);
         // Init's first choice may be walked on the workers, its states taken here in order;
         // the pool it starts searches Next too unless a worker gave a member up
         let mut init_pool: Option<ParPool> = None;
@@ -247,19 +247,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             );
             m.enter_stage(crate::eval::Stage::Search);
             if let Err(f) = generation_result(built)? {
-                if !E::LIVE {
-                    return Err(mismatch());
-                }
-                return Ok((
-                    Verdict::InitError {
-                        message: CheckError::raised(f.fault)?,
-                        at: InitStep::State(InitTotals::SoFar),
-                    },
-                    None,
-                ));
+                return self.failed_generation(f.fault, &mut level);
             }
             let all = all.states();
-            self.stats.generated = all.len() as u64;
+            self.stats.generated(all.len() as u64);
             Some(all)
         } else {
             None
@@ -272,7 +263,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // what a worker found of this state's invariants, and of no later one
                 let hold = invariants_hold.replace(false);
                 if !batch {
-                    this.stats.generated += 1;
+                    this.stats.credit(1)?;
                 }
                 let checked = match this.initial(t.to_list(), level, hold, &mut tableau_prints) {
                     Ok(c) => c,
@@ -292,7 +283,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         InitialContext::Predicate
                     };
                     let fault = fault.clone();
-                    this.m.search.level.set(0);
                     let claimed = match checked {
                         Initial::Checked(f) => f,
                         _ => None,
@@ -312,17 +302,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Initial::Checked(f) => f,
                     Initial::Unprintable(message) => {
                         *unprintable = Some(message);
-                        this.m.search.level.set(0);
                         return Ok(false);
                     }
                     Initial::LiveError(error) => {
                         *live_init_err = Some(error);
-                        this.m.search.level.set(0);
                         return Ok(false);
                     }
                     Initial::Raised(..) => unreachable!("initial error scheduled for replay"),
                 };
-                this.m.search.level.set(0);
                 // the limits hold within Init, which may give more states than they allow
                 if found.is_none() {
                     this.within_limits()?;
@@ -367,7 +354,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         };
         let reuse = fan.is_some_and(|f| !f.gave_up);
         // TLC queues each initial state it keeps as it keeps it, before checking it
-        self.stats.queue = if batch { 0 } else { level.len() as u64 };
+        self.stats.queue(if batch { 0 } else { level.len() as u64 });
         match generation_result(res)? {
             Ok(_) => {}
             Err(f) => match f.fault {
@@ -405,11 +392,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     ));
                 }
                 fault if fault.is_tlc_error() => {
-                    // the claim stands, so TLC's second pass may make its effects
-                    E::initial_raised(self, &fault)?;
-                    let fault = fault.into_deferred().map_err(|r| r.into_fault())?;
-                    let result = self.replay_init(InitReplay::Evaluation(fault), &mut level)?;
-                    return self.initial_result(result);
+                    return self.failed_generation(fault, &mut level);
                 }
                 u => return Err(u),
             },
@@ -449,10 +432,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             return self.failed(f);
         }
         self.end_of_level()?;
-        self.stats.init = Some(InitCount {
-            generated: self.stats.generated,
-            distinct: self.stats.distinct,
-        });
+        self.stats.finish_init();
         if self.checks == Checks::All {
             self.m.output.prints.enter(PrintPhase::Search);
             *self.m.registers.after_init.borrow_mut() =
@@ -508,7 +488,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         return Ok(Initial::Unprintable(err.to_string()));
                     }
                 }
-                match self.derived_key(State::Built(&t), 1) {
+                match self.m.fast_tool(|| self.derived_key(State::Built(&t), 1)) {
                     Ok(d) => Some(d),
                     Err(f)
                         if Raised::of(&f).is_some()
@@ -564,7 +544,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 };
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
-                    self.m.search.level.set(1);
+                    let _level = self.m.at_level(1);
                     let start = self.m.output.prints.len();
                     let result = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
                     let end = self.m.output.prints.len();
@@ -601,7 +581,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             // one (`CheckMode::Continue.invariant_scan`) and keeps going
             let scan = CheckMode::Continue.invariant_scan(true);
             for (k, inv) in self.props.invariants.iter().enumerate() {
-                self.m.search.level.set(1);
+                let _level = self.m.at_level(1);
                 let name = &inv.name;
                 match self
                     .m
@@ -649,9 +629,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 }
             }
-        } else if invariants_hold {
-            self.m.search.level.set(1);
-        } else if let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
+        } else if !invariants_hold && let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
         }
         Ok(Initial::Checked(self.init_properties(St::Full(&t))?.map(
@@ -665,6 +643,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 },
             },
         )))
+    }
+
+    /// TLC repeats a failed generation before inspecting any state from a failed batch
+    fn failed_generation(
+        &mut self,
+        fault: Fault,
+        level: &mut BudgetedVec<u32>,
+    ) -> R<(Verdict, Option<Trace>)> {
+        E::initial_raised(self, &fault)?;
+        let fault = fault.into_deferred().map_err(|r| r.into_fault())?;
+        let result = self.replay_init(InitReplay::Evaluation(fault), level)?;
+        self.initial_result(result)
     }
 
     fn initial_result(&mut self, result: (Verdict, Option<Trace>)) -> R<(Verdict, Option<Trace>)> {

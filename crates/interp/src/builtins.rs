@@ -15,7 +15,8 @@ use crate::check::POSSIBLE_REGISTER;
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup, undefined_java_operand,
+    Binding, Closure, Ctx, Deferral, Effects, Env, Machine, Members, Register, lookup,
+    undefined_java_operand,
 };
 use crate::execution::Context;
 use crate::value::Atom;
@@ -371,7 +372,7 @@ impl Machine<'_> {
         }
         match &*self.context() {
             Context::Running | Context::Alias(_) if cx.primed => self.next_state_level(),
-            Context::Running | Context::Alias(_) => self.search.level.get(),
+            Context::Running | Context::Alias(_) => self.level(),
             Context::Postcondition(_) => 0,
         }
     }
@@ -769,6 +770,7 @@ impl<'p> Machine<'p> {
         ) {
             match self.effects() {
                 Effects::Run => {}
+                Effects::Deferred(Deferral::FixedRegisters) if bi == BuiltinId::TlcGet => {}
                 Effects::Deferred(at) => {
                     return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
                 }
@@ -1152,6 +1154,15 @@ impl<'p> Machine<'p> {
             // exception (exit 75 in Next) rather than a module EvalException: an argument that
             // is no string or nonnegative integer, and a register never set
             BuiltinId::TlcGet => match ev(0)? {
+                // a partial witness cannot reconstruct counters or worker context
+                ref key
+                    if self.effects() == Effects::Deferred(Deferral::FixedRegisters)
+                        && !matches!(Register::of(key), Some(Register::Index(_))) =>
+                {
+                    Err(Fault::unsupported(
+                        "TLCGet of a non-numeric key in compiled witness verification",
+                    ))
+                }
                 // constants and assumptions have no incoming action (TLCGetSet.Action.UNKNOWN)
                 Value::Str(s)
                     if s.as_str() == "action"
@@ -1450,6 +1461,9 @@ impl<'p> Machine<'p> {
                     });
                 }
                 self.record_draw(DrawCall::RandomElement(&s), value)
+            }
+            BuiltinId::JavaTime if self.stage.get() == crate::eval::Stage::Startup => {
+                self.startup_clock()
             }
             BuiltinId::JavaTime | BuiltinId::RandomElement => Err(Fault::unsupported(format!(
                 "{bi:?}, which TLC computes from the clock or randomness"

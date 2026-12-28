@@ -151,11 +151,9 @@ impl Random {
 /// The search as the state being evaluated sees it
 #[derive(Default)]
 pub(crate) struct SearchView {
-    /// The depth of the state being expanded, which `TLCGet("level")` reads
-    pub(crate) level: Cell<u64>,
-    /// Explicit level of the next state (`TLCGet("level")'`), when it differs from `level + 1`
-    /// (inside `ENABLED`, where `s1` is an empty state at level 1, or inside `\cdot`)
-    pub(crate) next_level: Cell<Option<u64>>,
+    pub(super) levels: Cell<super::levels::Levels>,
+    /// Shared on the coordinator so Init and later pools contribute to the same run
+    pub(crate) dispatch: Rc<Cell<warpspec_abi::wire::claim::Dispatch>>,
     /// The count of distinct states kept by the active BFS checker (`theFPSet.size()`),
     /// `Some(n)` during BFS search and `None` at startup, simulation, or unreduced liveness
     pub(crate) distinct: Cell<Option<u64>>,
