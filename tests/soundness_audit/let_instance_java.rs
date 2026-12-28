@@ -1078,10 +1078,20 @@ R == K!R
         "G(a, b) == 0\nI == INSTANCE PK WITH H <- G",
         "x = 1 => I!R = I!R",
     );
-    for fold in [
-        "FoldFunction(F, 0, <<>>)",
-        "FoldSet(F, 0, {})",
-        "SortSeq(<<1>>, F)",
+    use crate::evaluation_order::{
+        Answer, Decline, assert_answer, assert_declined, forces_compiled,
+    };
+    use crate::support::{BACKENDS, check_modes};
+
+    let trace = ["0", "1"].map(|x| serde_json::json!({"x":x}));
+    let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+    for (fold, decline) in [
+        ("FoldFunction(F, 0, <<>>)", None),
+        ("FoldSet(F, 0, {})", None),
+        (
+            "SortSeq(<<1>>, F)",
+            Some(Decline::Runner("unsupported construct in compiled model")),
+        ),
     ] {
         let pj = format!(
             "---- MODULE PJ ----
@@ -1092,14 +1102,19 @@ R == {fold}
 "
         );
         // the first state that reads the operator fails, so the check reaches both states
-        assert_verdict_past(
-            fold,
-            &tla,
-            TWO_STATES_CFG,
-            &[("PJ", &pj), ("PK", outer)],
-            Verdict::Refused,
-            Verdict::Error(76),
-        );
+        let others = [("PJ", pj.as_str()), ("PK", outer)];
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (label, (code, v)) in check_modes(&tla, TWO_STATES_CFG, &others, backend) {
+                let at = format!("{fold} on {label}");
+                if let Some(why) = decline
+                    && forces_compiled(backend)
+                {
+                    assert_declined(&at, code, &v, why);
+                } else {
+                    assert_answer(&at, code, &v, &want);
+                }
+            }
+        }
     }
     let unread = "---- MODULE PJ ----
 EXTENDS Sequences, FiniteSetsExt
@@ -1114,12 +1129,11 @@ Z(a) == 0
 R == SelectSeq(<<>>, Z) = <<>>
 ====
 ";
-    assert_verdict_past(
+    assert_verdict(
         "literal operators no method reads (VARIABLE x)",
         &two_states("G(a, b) == 0\nI == INSTANCE PK WITH H <- G", "I!R"),
         TWO_STATES_CFG,
         &[("PJ", unread), ("PK", outer), ("PS", select)],
-        Verdict::Refused,
         Verdict::Ok(2, 2),
     );
     let unread_folded = two_states("G(a, b) == 0\nI == INSTANCE PK WITH H <- G", "I!R")
