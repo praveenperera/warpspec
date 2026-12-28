@@ -419,7 +419,7 @@ impl<'p> Machine<'p> {
         if !d.params.is_empty() {
             return None;
         }
-        let keep = d.memo || from.keeps_values();
+        let keep = from.keeps_definition(d);
         if keep && let Some(v) = memo.get(cx, budget) {
             return Some(Written::Kept(v));
         }

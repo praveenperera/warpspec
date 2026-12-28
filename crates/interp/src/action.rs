@@ -1200,6 +1200,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             ExprKind::Call(id, args) => self.call(*id, args, env, k, act),
             ExprKind::Local(s) => {
                 let (b, frame) = lookup(env, *s);
+                if let Some(value) = self.m.cached_guard(b, frame, &self.cx())? {
+                    return self.guard_value(e, value, k, act);
+                }
                 match b {
                     Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
                         let tenv = tenv.clone();

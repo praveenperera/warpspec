@@ -1,5 +1,7 @@
 //! Evaluating a function's target or a domain with TLC's KeepLazy, and TLC's lazy values
 
+use std::rc::Rc;
+
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind};
 
@@ -7,7 +9,7 @@ use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
-use crate::eval::env::{Binding, Closure, Env, lookup};
+use crate::eval::env::{Binding, Closure, Env, Frame, lookup};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
@@ -30,6 +32,56 @@ pub(super) enum Callable<'p> {
 }
 
 impl<'p> Machine<'p> {
+    /// A cache miss must leave the predicate to the action walker: evaluating
+    /// it here could test a variable that the predicate is meant to assign
+    pub(crate) fn cached_guard(
+        &self,
+        binding: &Binding<'p>,
+        frame: &Rc<Frame<'p>>,
+        cx: &Ctx,
+    ) -> R<Option<Value>> {
+        if !cx.control.reads_action_cache() {
+            return Ok(None);
+        }
+        let (memo, owner) = match binding {
+            Binding::Arg(_, _, memo) => (memo, None),
+            Binding::Let(d, from, memo) if d.params.is_empty() && from.keeps_definition(d) => {
+                (memo, Some(frame))
+            }
+            Binding::Let(..) | Binding::Thunk(..) | Binding::Val(_) | Binding::Op(_) => {
+                return Ok(None);
+            }
+        };
+        match memo.get_callable(cx, self.budget(), owner) {
+            None => Ok(None),
+            Some(Callable::Val(v, _)) => Ok(Some(v)),
+            Some(Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+                state,
+            }) => {
+                // TLC formats the cached function for the non-Boolean error.
+                // If expansion fails it shows the expression, not the entry error
+                match self.build_func_cons_eager(
+                    binds,
+                    &sets,
+                    body,
+                    &env,
+                    state.context(cx),
+                    FunctionBuild::Construct(self.effects()),
+                ) {
+                    Err(f) if f.is_tlc_error() => Err(self.replaces_caught(
+                        &[],
+                        "A non-boolean expression (function) was used as a formula".into(),
+                    )),
+                    result => result.map(Some),
+                }
+            }
+        }
+    }
+
     /// Estimates heap bytes directly owned by a captured state snapshot
     fn snap_bytes(st: &SnapSt) -> u64 {
         match st {
@@ -205,7 +257,7 @@ impl<'p> Machine<'p> {
                         Ok(res)
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {
-                        let keep = d.memo || from.keeps_values();
+                        let keep = from.keeps_definition(d);
                         if keep && let Some(c) = memo.get_callable(cx, self.budget(), Some(frame)) {
                             return Ok(c);
                         }

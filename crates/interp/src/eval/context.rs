@@ -28,6 +28,15 @@ pub(crate) enum Control {
 }
 
 impl Control {
+    /// Init and Next consult a lazy predicate's cache before walking its body.
+    /// TLC's ENABLED witness search always walks the body
+    pub(super) fn reads_action_cache(self) -> bool {
+        match self {
+            Self::Clear | Self::Init => true,
+            Self::Enabled | Self::WitnessPrimed => false,
+        }
+    }
+
     /// TLC's `EvalControl.semanticallyEquivalent` ignores Init when reusing a
     /// lazy value, but keeps Enabled and Primed distinct
     pub(crate) fn cache_equivalent(self, other: Self) -> bool {

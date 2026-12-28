@@ -823,11 +823,16 @@ fn init_control_distinguishes_level_zero_from_the_initial_state() {
     }
 }
 
+const EFFECTFUL_ARGUMENT: &str =
+    "unsupported effect: an argument with effects, which TLC evaluates at each use";
+const INTERPRETED_WALK: &str =
+    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+
 #[test]
 fn init_arguments_share_cached_values_with_callbacks_and_composition() {
     use InitResult::{Pass, ViolatesAt, WorkerRegister};
 
-    let argument = "unsupported effect: an argument with effects, which TLC evaluates at each use";
+    let argument = EFFECTFUL_ARGUMENT;
     let level = r#"x = 0 \/ (x = 1 /\ P(TLCGet("level")))"#;
     let effect = r"P(l) == l /\ SelectSeq(<<1>>, LAMBDA e: l) = <<1>>";
     for (defs, init, inv, want, decline) in [
@@ -899,6 +904,225 @@ P(l) == l /\ SelectSeq(<<1>>, LAMBDA e: l) = <<1>>",
     }
 }
 
+/// Walking an argument as a predicate can reuse a value but does not save
+/// one. ENABLED walks the body even when an earlier expression saved a value
+#[test]
+fn init_predicates_reuse_values_but_enabled_walks_the_body() {
+    use InitResult::{Pass, ViolatesAt};
+
+    let hit = r#"P(PrintT("hit"))"#;
+    let once = &[r#""hit""#];
+    let twice = &[r#""hit""#, r#""hit""#];
+    for (defs, init, want, decline) in [
+        (
+            r"P(l) == SelectSeq(<<1>>, LAMBDA e: ~l) = <<1>> /\ l /\ x = 1",
+            r#"x = 0 \/ P(TLCGet("level") = 0)"#,
+            Pass(&[]),
+            EFFECTFUL_ARGUMENT,
+        ),
+        (
+            r"P(l) == l /\ ((l /\ x' = 2) \cdot (x = 2))",
+            r#"x = 0 \/ (x = 1 /\ P(TLCGet("level") = 0))"#,
+            ViolatesAt("1", 2),
+            EFFECTFUL_ARGUMENT,
+        ),
+        (
+            r"P(l) == ~l /\ ((l /\ x' = 2) \cdot (x = 2))",
+            r#"x = 0 \/ (x = 1 /\ P(TLCGet("level") = 1))"#,
+            Pass(&[]),
+            EFFECTFUL_ARGUMENT,
+        ),
+        (
+            r"P(l) == l /\ ((l /\ x' = 0) \cdot (x = 0))",
+            r#"x = 0 /\ P(PrintT("hit"))"#,
+            Pass(once),
+            EFFECTFUL_ARGUMENT,
+        ),
+        (
+            r"P(l) == LET g == l IN g = TRUE /\ g /\ x = 0",
+            hit,
+            Pass(once),
+            EFFECTFUL_ARGUMENT,
+        ),
+        (
+            r"P(l) == l /\ l /\ x = 0",
+            hit,
+            Pass(twice),
+            EFFECTFUL_ARGUMENT,
+        ),
+        (
+            "",
+            r#"LET g == PrintT("hit") IN g = TRUE /\ g /\ x = 0"#,
+            Pass(twice),
+            "unsupported effect: the LET definition g has effects",
+        ),
+        (
+            r"Q(l) == l /\ x = 0
+P(l) == l = TRUE /\ Q(l)",
+            hit,
+            Pass(once),
+            EFFECTFUL_ARGUMENT,
+        ),
+        (
+            r"P(l) == ~l \/ (l /\ x = 0)",
+            hit,
+            Pass(once),
+            EFFECTFUL_ARGUMENT,
+        ),
+        (
+            r"P(l) == IF l THEN l /\ x = 0 ELSE FALSE",
+            hit,
+            Pass(once),
+            EFFECTFUL_ARGUMENT,
+        ),
+        (
+            r"P(l) == l = TRUE /\ l /\ x' = x",
+            r#"x = 0 /\ ENABLED P(PrintT("hit"))"#,
+            Pass(twice),
+            "unsupported feature: an ENABLED outside a predicate over a stored state",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, Sequences, TLC\nVARIABLE x\n{defs}\nInit == {init}\nNext == UNCHANGED x\nInv == x = 0\n====\n"
+        );
+        check_init_control(&tla, want, decline);
+    }
+}
+
+#[test]
+fn next_predicates_reuse_register_writes_and_level_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let simulation = [
+        "--simulate",
+        "--num-traces",
+        "1",
+        "--depth",
+        "7",
+        "--seed",
+        "1",
+    ];
+    for (body, trace, totals, dfid, decline) in [
+        (
+            r"P(l) == l = TRUE /\ l
+Init == x = 0 /\ TLCSet(1,0)
+Next == P(TLCSet(1, TLCGet(1)+1)) /\ x' = TLCGet(1)
+Inv == x < 5",
+            &[0, 1, 2, 3, 4, 5][..],
+            (6, 6, 6),
+            None,
+            "unsupported effect: the compilation is granted no effects",
+        ),
+        (
+            r#"P(l) == l = TRUE /\ ((x' = x) \cdot (l /\ x' = 1))
+Init == x = 0
+Next == x = 0 /\ P(TLCGet("level") = 1)
+Inv == x < 1"#,
+            &[0, 1][..],
+            (2, 3, 2),
+            Some((2, 2, 2)),
+            EFFECTFUL_ARGUMENT,
+        ),
+    ] {
+        let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{body}\n====\n");
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+        let states = trace
+            .iter()
+            .map(|x| json!({"x": x.to_string()}))
+            .collect::<Vec<_>>();
+        for args in [&[][..], &["--threads", "4"], &["--dfid", "3"], &simulation] {
+            let extra = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
+                let (code, v) = crate::support::check(&spec, &conf, b, &extra);
+                let at = format!("{body} {b} {args:?}");
+                if forced(b) {
+                    let why = if args == simulation {
+                        INTERPRETED_WALK
+                    } else {
+                        decline
+                    };
+                    audit::assert_declined(&at, code, &v, Stop::Generation(why));
+                } else if args == simulation {
+                    assert_eq!(code, Some(12), "{at}: {v}");
+                    assert_eq!(v["result"], "violation", "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                    assert_eq!(
+                        v["simulation"]["states_generated"],
+                        trace.len(),
+                        "{at}: {v}"
+                    );
+                    assert_eq!(xs(&v), trace, "{at}: {v}");
+                    assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                } else {
+                    let want = if args == ["--dfid", "3"] {
+                        // TLCSet reaches a null worker during DFID Init. The
+                        // composition instead counts only its final successor
+                        let Some(counts) = dfid else {
+                            let reason = "DFID Init replay: TLC cannot access worker registers before the DFID worker starts";
+                            let why = if b == "interp" {
+                                Stop::Runner(reason)
+                            } else {
+                                Stop::Generation(reason)
+                            };
+                            audit::assert_declined(&at, code, &v, why);
+                            continue;
+                        };
+                        counts
+                    } else {
+                        totals
+                    };
+                    audit::assert_answer(
+                        &at,
+                        code,
+                        &v,
+                        &audit::Answer::violated("Inv", want, &states),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A cached function is not a cache miss. Even if formatting its second
+/// entry fails, TLC rejects the predicate, not the division in that entry
+#[test]
+fn cached_init_guards_must_be_boolean() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\n";
+    for (body, kind) in [
+        (
+            r"P(l) == (l = 42) /\ l /\ x = 0
+Init == P(42)",
+            "integer 42",
+        ),
+        (
+            r"P(f) == f[1] = 0 /\ f /\ x = 0
+Init == P([i \in 1..2 |-> IF i = 1 THEN 0 ELSE 1 \div 0])",
+            "function",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\n{body}\nNext == UNCHANGED x\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+        for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
+            let (code, v) = crate::support::check(&spec, &conf, b, &[]);
+            let at = format!("{body} {b}");
+            audit::assert_answer(
+                &at,
+                code,
+                &v,
+                &audit::Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
+            );
+            assert_eq!(
+                v["error"]["message"],
+                format!("A non-boolean expression ({kind}) was used as a formula"),
+                "{at}: {v}"
+            );
+        }
+    }
+}
+
 enum InitResult {
     Pass(&'static [&'static str]),
     ViolatesAt(&'static str, u64),
@@ -909,8 +1133,6 @@ enum InitResult {
 fn check_init_control(tla: &str, want: InitResult, decline: &'static str) {
     use InitResult::{Pass, ViolatesAt, WorkerRegister};
 
-    let walk =
-        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
     let dir = tempfile::tempdir().unwrap();
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let simulation = [
@@ -940,7 +1162,11 @@ fn check_init_control(tla: &str, want: InitResult, decline: &'static str) {
                 continue;
             }
             if forced(b) {
-                let why = if args == simulation { walk } else { decline };
+                let why = if args == simulation {
+                    INTERPRETED_WALK
+                } else {
+                    decline
+                };
                 audit::assert_declined(&at, code, &v, Stop::Generation(why));
                 continue;
             }

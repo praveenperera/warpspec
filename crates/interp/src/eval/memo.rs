@@ -3,15 +3,23 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use warpspec_sema::hir::{Bind, Expr};
+use warpspec_sema::hir::{Bind, Expr, LetDef};
 
 use crate::diagnostic::ValueSource;
 use crate::eval::Machine;
 use crate::eval::context::{Control, Ctx, St};
-use crate::eval::env::{Binding, Env, Frame};
+use crate::eval::env::{Binding, Env, Frame, LetFrom};
 use crate::eval::lazy::Callable;
 use crate::eval::recursion::EntryState;
 use crate::value::{self, Value};
+
+impl LetFrom {
+    /// An expression's LET keeps even effects. An action can reuse only a
+    /// definition whose value cannot change between uses
+    pub(super) fn keeps_definition(self, d: &LetDef) -> bool {
+        d.memo || self.keeps_values()
+    }
+}
 
 /// Environment stored inside a [`Memo`]'s cached lambda: [`CachedEnv::SelfFrame`] avoids
 /// storing a strong `Rc` back to the owning `LET` frame (breaking the direct `Rc` cycle)
