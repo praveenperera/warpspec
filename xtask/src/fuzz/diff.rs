@@ -576,7 +576,7 @@ fn replayed_dfid_tie(reference: &Run, ws: &Run) -> bool {
         && ws.replay_failure.is_none()
         && matches!(
             ws.trace_check,
-            Some(TraceCheck::Safety | TraceCheck::TemporalPrefix)
+            Some(TraceCheck::Safety | TraceCheck::PropertyPrefix)
         )
 }
 
@@ -870,7 +870,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         return unanswered(Unanswered::Tlc, reference);
     }
     // no replay has shown which of the properties TLC lists the native trace violates
-    if !reference.one_of.is_empty() && matches!(ws.trace_check, None | Some(TraceCheck::Prefix)) {
+    if !reference.one_of.is_empty() && matches!(ws.trace_check, None | Some(TraceCheck::Initial)) {
         return CheckResult::Unanswered {
             why: Unanswered::Tlc,
             detail: format!(
@@ -1481,7 +1481,7 @@ pub fn run_spec(c: &Campaign, index: u64) -> Result<SpecResult> {
         budget,
         minimize_timeout,
     } = *c;
-    let spec_seed = spec::spec_seed(seed, index);
+    let spec_seed = template.case_seed(seed, index);
     let (spec, features) = Case::generate(template, spec_seed);
     let dfid = dfid_depth(spec_seed);
     let dir = work.join(index.to_string());
@@ -2403,11 +2403,11 @@ mod tests {
             };
             assert!(mismatches.iter().any(|m| m.field == Field::Trace));
         };
-        for kind in [None, Some(TraceCheck::Prefix)] {
+        for kind in [None, Some(TraceCheck::Initial)] {
             other.trace_check = kind;
             rejects_trace(Check::Dfid, &other);
         }
-        for kind in [TraceCheck::TemporalPrefix, TraceCheck::Safety] {
+        for kind in [TraceCheck::PropertyPrefix, TraceCheck::Safety] {
             other.trace_check = Some(kind);
             assert_eq!(check(Check::Dfid, &other), CheckResult::Agree);
         }
@@ -2745,7 +2745,7 @@ mod tests {
         let named = |name: &str| Run {
             outcome: Outcome::Invariant(name.into()),
             one_of: vec![],
-            trace_check: Some(TraceCheck::TemporalPrefix),
+            trace_check: Some(TraceCheck::PropertyPrefix),
             ..several.clone()
         };
         assert_eq!(

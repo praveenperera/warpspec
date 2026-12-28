@@ -334,9 +334,8 @@ pub fn validate_report(
     }
 }
 
-/// Validates that the finite trace of a report's `safety_temporal` violation is a path of the
-/// model on which TLC finds the property it names violated, checking that property alone; `work`
-/// holds the TLC run's files. See [`oracle::validate_prefix`]
+/// Validates that TLC finds the reported action or safety-temporal violation on the
+/// given path. `work` holds the TLC run's files. See [`oracle::validate_prefix`]
 pub fn validate_prefix_report(
     oracle: &Oracle,
     spec: &Path,

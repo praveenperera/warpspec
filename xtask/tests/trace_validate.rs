@@ -1227,6 +1227,38 @@ fn pins_an_evaluation_error_on_the_clause_that_raises_it() {
 }
 
 #[test]
+fn an_action_prefix_must_end_on_the_named_failing_step() {
+    let c = Counter::new("INIT Init\nNEXT Next\nPROPERTY Slow\n");
+    let dir = c.dir.path();
+    let check = |property: &str, states: &[i64]| {
+        let report = json!({
+            "result": "violation",
+            "violation": {"kind": "action", "property": property},
+            "trace": steps(&counts(states)),
+        });
+        validate_prefix_report(
+            &oracle(dir),
+            &dir.join("Counter.tla"),
+            &dir.join("Counter.cfg"),
+            &report,
+            &dir.join("work"),
+        )
+    };
+    assert_eq!(
+        check("Slow", &[0, 1, 2]).unwrap(),
+        "TLC confirms the last step of 3 states violates Slow"
+    );
+    for (property, states) in [
+        ("Slow", &[0, 1][..]),
+        ("Slow", &[0, 1, 3]),
+        ("Slow", &[0, 1, 2, 3]),
+        ("SmallStep", &[0, 1, 2]),
+    ] {
+        assert!(matches!(check(property, states), Err(Failure::Refuted(_))));
+    }
+}
+
+#[test]
 fn a_finite_prefix_must_refute_its_property_at_its_last_state() {
     let c = Counter::with_spec(
         "Prefix",

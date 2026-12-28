@@ -86,7 +86,7 @@ use clap::ValueEnum;
 use serde::Serialize;
 
 use super::diff::Check;
-use super::spec::{MODULE, Rng};
+use super::spec::{self, MODULE, Rng};
 
 /// A nested module can inherit an earlier root import or introduce its own
 fn nested_overrides(rng: &mut Rng) -> TextSpec {
@@ -1338,6 +1338,17 @@ impl Template {
         }
     }
 
+    /// Derive the recorded case seed without depending on campaign size or other results
+    pub fn case_seed(self, campaign: u64, index: u64) -> u64 {
+        let seed = spec::spec_seed(campaign, index);
+        if self == Self::Temporal {
+            // cycle the high two bits so every fourth case exercises a wide safety search
+            (seed & !TEMPORAL_STRATUM) | (index << 62)
+        } else {
+            seed
+        }
+    }
+
     /// The case `seed` names, or None for the random generator, whose specs are typed trees
     pub fn generate(self, seed: u64) -> Option<TextSpec> {
         let mut rng = Rng::new(seed);
@@ -1358,6 +1369,9 @@ impl Template {
             Template::InfiniteCompare => infinite_compare_spec(&mut rng),
             Template::Subseq => subseq_spec(&mut rng),
             Template::Community => community_spec(&mut rng),
+            Template::Temporal if seed & TEMPORAL_STRATUM == TEMPORAL_STRATUM => {
+                wide_temporal(&mut rng)
+            }
             Template::Temporal => temporal_spec(&mut rng),
             Template::TlcgetKey => tlcget_key_spec(&mut rng),
             Template::RuntimeClassSet => runtime_class_set_spec(&mut rng),
@@ -1469,9 +1483,9 @@ Inv == /\ ((Min + x) ^^ 2147483647) = -x - 1
     )
 }
 
-// leave the random stream of the other cases unchanged, including the fixed seed fixtures
+// use a modulus coprime to the 11 ordinary widths drawn from the same word
 fn draw_boundary(rng: &mut Rng) -> bool {
-    if matches!(rng.clone().below(11), 0 | 2) {
+    if matches!(rng.clone().below(13), 0 | 7) {
         rng.next_u64();
         true
     } else {
@@ -5127,6 +5141,39 @@ Taut == IF TRUE THEN TRUE ELSE <>FALSE
     }
 }
 
+const TEMPORAL_STRATUM: u64 = 3 << 62;
+
+// full liveness graphs need serial expansion. These state and action properties
+// instead reach a wide frontier before a possible failure on the next step
+fn wide_temporal(rng: &mut Rng) -> TextSpec {
+    let width = rng.range(40, 80);
+    let target = if rng.chance(1, 2) {
+        width + rng.range(1, width)
+    } else {
+        2 * width + 1
+    };
+    let (feature, property) = *rng.pick(&[
+        ("wide_state", "[](x # Target)"),
+        ("wide_action", "[][x' # Target]_x"),
+    ]);
+    TextSpec {
+        module: wrap(
+            "",
+            &format!(
+                r"VARIABLE x
+Target == {target}
+Init == x = 0
+Next == IF x = 0 THEN x' \in 1..{width}
+        ELSE IF x <= {width} THEN x' = x + {width} ELSE UNCHANGED x
+Prop == {property}
+"
+            ),
+        ),
+        cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n".into(),
+        features: BTreeSet::from(["temporal", feature]),
+    }
+}
+
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
 /// `IF` branches and boolean absorption with undefined atoms, nested `IF`s with temporal
@@ -5800,6 +5847,37 @@ mod tests {
             );
         }
         assert_eq!(Template::Random.generate(7), None);
+    }
+
+    #[test]
+    fn ordinary_widths_survive_boundary_sampling() {
+        for template in [Template::BagQueries, Template::InitOrder] {
+            let widths: BTreeSet<u64> = (0..128)
+                .filter_map(|seed| {
+                    template
+                        .generate(seed)
+                        .unwrap()
+                        .module
+                        .lines()
+                        .find_map(|line| line.strip_prefix("N == ").map(|n| n.parse().unwrap()))
+                })
+                .collect();
+            assert_eq!(widths, (2..=12).collect(), "{template:?}");
+        }
+    }
+
+    #[test]
+    fn temporal_campaigns_include_wide_frontiers_at_fixed_indices() {
+        for campaign in [42, 100, 15838, 31676, 55433, 10891816] {
+            let wide: Vec<_> = (0..25)
+                .filter(|&index| {
+                    let seed = Template::Temporal.case_seed(campaign, index);
+                    let case = Template::Temporal.generate(seed).unwrap();
+                    case.features.contains("wide_state") || case.features.contains("wide_action")
+                })
+                .collect();
+            assert_eq!(wide, [3, 7, 11, 15, 19, 23]);
+        }
     }
 
     #[test]

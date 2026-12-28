@@ -834,6 +834,50 @@ fn seeded_walks_keep_tlc_order_and_report_unavailable_modes() {
 }
 
 #[test]
+fn temporal_safety_cases_reach_the_four_worker_interpreter() {
+    let scratch = tempfile::tempdir().unwrap();
+    let oracles = oracles(&scratch.path().join("cache"));
+    for (index, expected) in [
+        (3, Outcome::Pass),
+        (7, Outcome::Invariant("Prop".into())),
+        (15, Outcome::Temporal("Prop".into())),
+    ] {
+        let dir = scratch.path().join(index.to_string());
+        let seed = Template::Temporal.case_seed(15838, index);
+        Case::generate(Template::Temporal, seed)
+            .0
+            .write(&dir)
+            .unwrap();
+        let mut session = Session::for_spec(&oracles, &dir, 3);
+        assert_eq!(session.tlc(TlcMode::Bfs).unwrap().outcome, expected);
+        assert_eq!(
+            session.check(Check::ThreadsInterp).unwrap(),
+            CheckResult::Agree
+        );
+        let run = session.made(WsMode::Threads(CpuBackend::Interp)).unwrap();
+        assert_eq!(run.backend.as_deref(), Some("interp"));
+        assert_eq!(run.threads, Some(4));
+    }
+}
+
+#[test]
+fn temporal_action_conjunct_replays_by_source_location() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let oracles = oracles(&dir.join("cache"));
+    let seed = Template::Temporal.case_seed(31676, 1);
+    let (case, features) = Case::generate(Template::Temporal, seed);
+    assert!(features.contains(&"mixed_step_eventuality"));
+    case.write(dir).unwrap();
+    let mut session = Session::for_spec(&oracles, dir, 3);
+    assert_eq!(
+        session.tlc(TlcMode::Bfs).unwrap().outcome,
+        Outcome::Temporal("line 8, col 9 to line 8, col 23 of module Fuzz".into())
+    );
+    assert_eq!(session.check(Check::Interp).unwrap(), CheckResult::Agree);
+}
+
+#[test]
 fn temporal_template_specs_parse_and_run_in_tlc() {
     // Verify that `Template::Temporal` generates valid TLA+ modules that TLC parses and runs
     // cleanly across safety (exit 12), liveness (exit 13), pass (exit 0), and evaluation-error
@@ -1058,6 +1102,64 @@ fn with_report(dir: &Path, code: i32) -> Oracles {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     oracles.warpspec.bin = WarpspecBin::resolve(&script).unwrap();
     oracles
+}
+
+#[test]
+fn dfid_replays_tied_action_violations_on_the_reported_path() {
+    use serde_json::json;
+    use std::fs;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    fs::write(
+        dir.join("Fork.tla"),
+        r"---- MODULE Fork ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN x' \in {1, 2} ELSE x' = x + 2
+Prop == [][x' < 3]_x
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Fork.cfg"),
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    )
+    .unwrap();
+    let native = oracles(&dir.join("cache"));
+    let mut session = Session::new(&native, dir, "Fork", 5);
+    let reference = session.tlc(TlcMode::Dfid(5)).unwrap();
+    assert_eq!(reference.outcome, Outcome::Temporal("Prop".into()));
+    assert_eq!(reference.trace, Some(3));
+    assert_eq!(session.check(Check::Dfid).unwrap(), CheckResult::Agree);
+
+    // both paths end in a violation, but swapping their final states breaks Next
+    let reports = with_report(dir, 13);
+    for (middle, last, valid) in [
+        ("1", "3", true),
+        ("2", "4", true),
+        ("1", "4", false),
+        ("2", "3", false),
+    ] {
+        let report = json!({
+            "result":"violation","exit_code":13,"cpu_backend":"rustc","mode":"dfid","backend":"cpu","threads":1,
+            "violation":{"kind":"action","property":"Prop"},
+            "trace":[{"action":"Initial predicate","tla":{"x":"0"}},
+                     {"action":"Next","tla":{"x":middle}},
+                     {"action":"Next","tla":{"x":last}}]
+        });
+        fs::write(dir.join("report.json"), report.to_string()).unwrap();
+        let result = Session::new(&reports, dir, "Fork", 5)
+            .check(Check::Dfid)
+            .unwrap();
+        if valid {
+            assert_eq!(result, CheckResult::Agree);
+        } else {
+            assert!(matches!(result, CheckResult::Mismatch { .. }), "{result:?}");
+        }
+    }
 }
 
 #[test]

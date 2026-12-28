@@ -249,7 +249,7 @@ Deterministic breadth-first checks compare every variable in every state, from t
 
 Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 
-TLC selects initial states and successors at random in depth-first search, even with a fixed seed. A different finite failure path is acceptable only if the verdict kind and trace length match and TLC successfully replays the WarpSpec trace. If the invariant name also differs, TLC `-continue` must find that invariant at the same shortest depth.
+TLC selects initial states and successors at random in depth-first search, even with a fixed seed. A different finite failure path is acceptable only if the verdict kind and trace length match and TLC successfully replays the WarpSpec trace. For an action property, TLC must report the same failing clause and the exact sequence of states, including the final step. If the invariant name differs, TLC `-continue` must find that invariant at the same shortest depth.
 
 If the only difference is an evaluation error code and the traces take different paths, the check runs TLC again up to 12 times without the cache. Agreement requires a TLC run with the same state sequence and exit code as warpspec. A missing trace, a shorter prefix, or different codes on the same path leave the mismatch in place. If every run takes a different path from warpspec, the check counts as unanswered.
 
@@ -295,6 +295,8 @@ Every selected check that the template does not skip is mandatory unless `--opti
 - it compared under `--min-coverage` percent of the specs it attempted. The default is 50%, except for `continue-tlc` on `mixed-failures` (25%) and `interp` on `infinite-compare` (20%).
 
 For `threads-interp` on `temporal` and `tlcget-key`, liveness graphs and stateful registers can require serial evaluation. By default the check requires comparisons with the four-worker configuration on at least half the eligible inputs, rounded up, and at least `--min-compared`. An answer with `threads: 1` or an evaluation error before search is ineligible only if it agrees with TLC. It remains `unsupported/no_workers` in the totals. The summary expresses this requirement as a minimum count. An explicit `--min-coverage` applies to all attempts.
+
+Every fourth `temporal` case checks a state or action property without a liveness graph. It creates 40 to 80 states at the second level before a possible failure at the third. This gives each 25-case campaign six wide searches. The seed and index determine these cases before any check runs. A rerun with `--only` generates the same model.
 
 The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing its threshold. A campaign with zero comparisons still fails.
 

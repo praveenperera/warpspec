@@ -137,11 +137,10 @@ pub struct Stats {
 /// How a native counterexample can be checked
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TraceCheck {
-    /// TLC prints the finite prefix of the initial or action property it names
-    Prefix,
-    /// TLC must find that the prefix alone violates the named temporal property, since its own
-    /// report can name others beside it
-    TemporalPrefix,
+    /// Compare the initial state directly with TLC's, without replay
+    Initial,
+    /// TLC must confirm the named action or safety-temporal failure on the exact path
+    PropertyPrefix,
     /// TLC can replay an invariant violation or deadlock
     Safety,
     /// TLC must verify a fair cycle
@@ -452,8 +451,8 @@ impl Tlc {
         let expect = match run.trace_check {
             Some(TraceCheck::Lasso) => Some(Expect::Lasso),
             Some(TraceCheck::Safety) => Some(Expect::Safety),
-            Some(TraceCheck::TemporalPrefix) => None,
-            Some(TraceCheck::Prefix) | None => return run,
+            Some(TraceCheck::PropertyPrefix) => None,
+            Some(TraceCheck::Initial) | None => return run,
         };
         let oracle = Oracle::for_search(
             self.java.clone(),
@@ -1374,8 +1373,9 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
         depth: run.evidence.depth,
     });
     run.trace_check = match (&run.outcome, violation_kind.as_deref()) {
-        (Outcome::Invariant(_), Some("safety_temporal")) => Some(TraceCheck::TemporalPrefix),
-        (Outcome::Temporal(_), Some("action" | "initial")) => Some(TraceCheck::Prefix),
+        (Outcome::Invariant(_), Some("safety_temporal"))
+        | (Outcome::Temporal(_), Some("action")) => Some(TraceCheck::PropertyPrefix),
+        (Outcome::Temporal(_), Some("initial")) => Some(TraceCheck::Initial),
         (Outcome::Invariant(_), None | Some("invariant")) | (Outcome::Deadlock, _) => {
             Some(TraceCheck::Safety)
         }
@@ -1387,7 +1387,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     };
     run.finite_trace = matches!(
         run.trace_check,
-        Some(TraceCheck::Prefix | TraceCheck::TemporalPrefix | TraceCheck::Safety)
+        Some(TraceCheck::Initial | TraceCheck::PropertyPrefix | TraceCheck::Safety)
     );
     run.trace = if run.trace_check == Some(TraceCheck::Lasso) {
         match parse_report(raw) {
@@ -1412,7 +1412,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     }
     if matches!(
         run.trace_check,
-        Some(TraceCheck::Prefix | TraceCheck::TemporalPrefix)
+        Some(TraceCheck::Initial | TraceCheck::PropertyPrefix)
     ) && run.trace.is_none()
     {
         return Run::new(Outcome::Fault, "missing finite property trace");
