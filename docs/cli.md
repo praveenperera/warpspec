@@ -316,7 +316,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 
 `warpspec check Spec.tla --build-only` uses the JIT by default. Use `--cpu-backend rustc` to build a standalone runner instead. A later check can reuse cached code for the same model and settings. A successful build is not a verdict.
 
-Startup runs as it does in a check, but the build writes no file and starts no process. It skips a plain CSV, JSON or CBOR write and treats it as done, since the check that follows makes it. It exits 1 if startup needs a process, another kind of write, or a later read that could depend on a skipped write. It also exits 1 if the model cannot compile. Do not combine `--build-only` with `--no-cache`, `--gpu`, `--gpu-report`, `--simulate`, `--generate` or `--cpu-backend interp`. With a cache limit of zero the JIT can compile but cannot keep its code. The rustc runner needs a cache and stops with exit 1.
+Startup runs as it does in a check, but the build writes no file and starts no process. It skips a plain CSV, JSON or CBOR write and treats it as done, since the check that follows makes it. It exits 1 if startup needs a process, another kind of write, a later read that could depend on a skipped write, or finishes with a verdict or error after skipping a write (since the skipped write would have run in a real check). It also exits 1 if the model cannot compile. Do not combine `--build-only` with `--no-cache`, `--gpu`, `--gpu-report`, `--simulate`, `--generate` or `--cpu-backend interp`. With a cache limit of zero the JIT can compile but cannot keep its code. The rustc runner needs a cache and stops with exit 1.
 
 ## `warpspec gen`
 
