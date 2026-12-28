@@ -631,6 +631,13 @@ struct SpecMark {
     outer: Option<usize>,
 }
 
+/// A proof describes a walk that will run separately. A folded result
+/// replaces the walk, so its argument reads still count
+enum Trial<T> {
+    Proof(T),
+    Folded(T),
+}
+
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
 pub(crate) struct Spec<'a> {
@@ -918,8 +925,20 @@ impl<'a> Spec<'a> {
         (res, reads)
     }
 
-    /// Runs `f` and takes back everything it wrote
+    /// Inspect a walk without performing its reads on the current path
     fn trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.probe(|s| f(s).map(Trial::Proof))
+    }
+
+    /// Only a successful fold replaces the original evaluation
+    fn try_fold<T>(&mut self, f: impl FnOnce(&mut Self) -> R<Option<T>>) -> R<Option<T>> {
+        self.probe(|s| match f(s)? {
+            Some(value) => Ok(Trial::Folded(Some(value))),
+            None => Ok(Trial::Proof(None)),
+        })
+    }
+
+    fn probe<T>(&mut self, f: impl FnOnce(&mut Self) -> R<Trial<T>>) -> R<T> {
         let mark = self.mark();
         let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
         self.open();
@@ -927,8 +946,20 @@ impl<'a> Spec<'a> {
         self.names.truncate(names);
         self.levels.truncate(levels);
         self.entries = entries;
-        self.forget(mark);
-        r
+        match r {
+            Ok(Trial::Folded(value)) => {
+                self.discard_code(mark);
+                Ok(value)
+            }
+            Ok(Trial::Proof(value)) => {
+                self.forget(mark);
+                Ok(value)
+            }
+            Err(h) => {
+                self.forget(mark);
+                Err(h)
+            }
+        }
     }
 
     fn mark(&mut self) -> SpecMark {
@@ -947,15 +978,20 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Undo the discarded walk, including reads through aliases in enclosing scopes
-    fn forget(&mut self, mark: SpecMark) {
+    /// The folded value survives, but none of its temporaries can dominate later uses
+    fn discard_code(&mut self, mark: SpecMark) {
         self.b.rewind(mark.core);
         self.held.retain(|t, _| (t.0 as usize) < mark.core.temps());
+        self.keep(mark);
+    }
+
+    /// Undo the discarded walk, including reads through aliases in enclosing scopes
+    fn forget(&mut self, mark: SpecMark) {
         let changes = self.argument_changes.as_mut().expect("active mark");
         for change in changes.drain(mark.outer.unwrap_or(0)..).rev() {
             change.undo();
         }
-        self.keep(mark);
+        self.discard_code(mark);
     }
 
     /// The number of state variables

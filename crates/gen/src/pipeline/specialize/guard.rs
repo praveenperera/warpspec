@@ -42,27 +42,29 @@ impl<'a> Spec<'a> {
         if rest.is_empty() || st.mode != Mode::Next || !self.only_tests(body, first) {
             return Ok(None);
         }
-        let done = Rc::new(Cont::Passed(st.primed.iter().flatten().count()));
-        let mut factors = Vec::new();
-        for env in std::iter::once(first).chain(rest.iter().rev()) {
-            let paths = self.trial(|s| s.scoped(body, env, done.clone(), st.clone()));
-            let n = match paths {
-                Ok(a) => copies(&a),
-                Err(h @ Halt::Halted(_)) => return Err(h),
-                Err(Halt::Fails(_) | Halt::Decline(_)) => None,
-            };
-            match n {
-                Some(1) => {}
-                Some(n @ 2..) => factors.push(n),
-                _ => return Ok(None),
+        // each member sees the earlier reads, but an ordinary unrolled walk
+        // must start again with the argument uses from before the first member
+        self.try_fold(|s| {
+            let done = Rc::new(Cont::Passed(st.primed.iter().flatten().count()));
+            let mut factors = Vec::new();
+            for env in std::iter::once(first).chain(rest.iter().rev()) {
+                let n = s.try_fold(|s| {
+                    let paths = s.scoped(body, env, done.clone(), st.clone())?;
+                    Ok(copies(&paths))
+                });
+                match n {
+                    Ok(Some(1)) => {}
+                    Ok(Some(n @ 2..)) => factors.push(n),
+                    Err(h @ Halt::Halted(_)) => return Err(h),
+                    Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(None),
+                }
             }
-        }
-        // only overflow delivers one copy to the buffered walk. In-range products
-        // must keep their ordinary slots and the compiler's expansion limit
-        let product = factors
-            .iter()
-            .fold(1, |n, &f| multiply_copies(n, f.cast_unsigned()));
-        Ok((product > MULT_MAX).then_some(factors))
+            // in-range products must keep their ordinary slots and expansion limit
+            let product = factors
+                .iter()
+                .fold(1, |n, &f| multiply_copies(n, f.cast_unsigned()));
+            Ok((product > MULT_MAX).then_some(factors))
+        })
     }
 
     /// The truth of the guard `e`, tested once before the conjuncts of `k` where that is all

@@ -1032,6 +1032,176 @@ Inv == x # 2
     }
 }
 
+#[derive(Clone, Copy)]
+enum FoldGuard {
+    Cached,
+    Resolved,
+    Uncertain,
+}
+
+impl FoldGuard {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Cached => r"(d = TRUE) /\ ",
+            Self::Resolved | Self::Uncertain => "",
+        }
+    }
+}
+
+fn check_fold_guard(name: &str, defs: &str, extra: &str, guard: FoldGuard, want: Answer<'_>) {
+    let dir = tempfile::tempdir().unwrap();
+    let model = format!("---- MODULE {name} ----\nEXTENDS Naturals, TLC\n{defs}\n====\n");
+    let config = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{extra}\n");
+    let (tla, cfg) = write_spec(dir.path(), name, &model, &config);
+    let cache = ["--cache-dir", arg(dir.path())].map(String::from);
+    for backend in [AUTO_COLD, "jit", "auto", "rustc", "interp"] {
+        let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
+        let at = format!("{name} on {backend}");
+        if forced(backend) && matches!(guard, FoldGuard::Uncertain) {
+            assert_declined(
+                &at,
+                code,
+                &v,
+                Decline::Generation("an action argument evaluated as a value on only some paths"),
+            );
+            assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
+            continue;
+        }
+        want.assert(&at, code, &v);
+        if forced(backend) {
+            assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+        }
+        if backend == "auto" && !matches!(guard, FoldGuard::Uncertain) {
+            assert_eq!(v["cache"]["hit"], true, "{at}: {v}");
+        }
+        if want.exit == 12 {
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            assert_eq!(v["trace_rebuild"], "too_many_next_states", "{at}: {v}");
+        } else {
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+        }
+    }
+}
+
+/// Folding a membership test can remove all code for the first read of d
+#[test]
+fn folded_membership_keeps_argument_reads() {
+    use FoldGuard::{Cached, Resolved, Uncertain};
+    let branch = r"x >= 0 \/ x >= 0";
+    let member = r"1 \in {y \in Nat : d \in BOOLEAN}";
+    for (name, test, arg, guard) in [
+        ("FoldMember", member, branch, Uncertain),
+        (
+            "FoldSubset",
+            r"{1} \in SUBSET {y \in Nat : d \in BOOLEAN}",
+            branch,
+            Uncertain,
+        ),
+        (
+            "FoldAssert",
+            member,
+            r#"x >= 0 \/ Assert(FALSE, "boom")"#,
+            Uncertain,
+        ),
+        ("FoldKnown", member, branch, Cached),
+        ("FoldPure", member, "x >= 0", Resolved),
+    ] {
+        let prefix = guard.prefix();
+        let defs = format!(
+            r"VARIABLE x
+P(d) == {prefix}(IF {test} THEN d /\ x' = x+1 ELSE FALSE)
+Init == x = 0
+Next == x < 3 /\ P({arg})"
+        );
+        check_fold_guard(name, &defs, "", guard, Answer::new(0, (4, 4, 4)));
+    }
+    check_fold_guard(
+        "FoldFinite",
+        r"CONSTANT None
+VARIABLES x, v
+P(d) == IF v \in (Nat \cup {IF d \in BOOLEAN THEN None ELSE None})
+        THEN d /\ x' = x+1 /\ v' = IF x = 0 THEN 1 ELSE None ELSE FALSE
+Init == x = 0 /\ v = None
+Next == x < 3 /\ P(x >= 0 \/ x >= 0)",
+        "CONSTANT None = None",
+        Resolved,
+        Answer::new(0, (4, 4, 4)),
+    );
+}
+
+/// An empty runtime set skips its predicate, so d can still have two paths
+#[test]
+fn folded_masks_keep_possible_reads_without_assuming_them() {
+    use FoldGuard::{Cached, Resolved, Uncertain};
+    let branch = r"x >= 0 \/ x >= 0";
+    let mask = r"{y \in s : d \in BOOLEAN} = s";
+    let all = r"s \subseteq {y \in Nat : d \in BOOLEAN}";
+    let partial = r"{y \in s : d \in BOOLEAN /\ y < 3} # {}";
+    for (name, test, initial, arg, guard, counts) in [
+        ("FoldMask", mask, "{1}", branch, Uncertain, (4, 4, 4)),
+        ("FoldPartial", partial, "{1}", branch, Uncertain, (3, 3, 3)),
+        ("FoldAll", all, "{1}", branch, Uncertain, (4, 4, 4)),
+        ("FoldEmpty", mask, "{}", branch, Uncertain, (4, 5, 4)),
+        ("FoldLeftEmpty", all, "{}", branch, Uncertain, (4, 5, 4)),
+        ("FoldMaskKnown", mask, "{1}", branch, Cached, (4, 4, 4)),
+        ("FoldMaskPure", mask, "{1}", "x >= 0", Resolved, (4, 4, 4)),
+    ] {
+        let prefix = guard.prefix();
+        let defs = format!(
+            r"VARIABLES x, s
+P(d) == {prefix}(IF {test} THEN d /\ x' = x+1 /\ s' = IF x = 0 THEN {{2}} ELSE {{3}} ELSE FALSE)
+Init == x = 0 /\ s = {initial}
+Next == x < 3 /\ P({arg})"
+        );
+        check_fold_guard(name, &defs, "", guard, Answer::new(0, counts));
+    }
+}
+
+#[test]
+fn folded_initial_filters_keep_argument_reads() {
+    use FoldGuard::{Cached, Uncertain};
+    // the product exceeds the unrolling limit even though only one pair survives
+    for (name, guard) in [("FoldProduct", Uncertain), ("FoldProductKnown", Cached)] {
+        let prefix = guard.prefix();
+        let defs = format!(
+            r"VARIABLE x
+P(d) == {prefix}({{p \in (0..64) \X (0..64) : d \in BOOLEAN /\ p[1] + p[2] = 0}} = {{<<0,0>>}}) /\ d /\ x = 0
+Init == P(TRUE \/ TRUE)
+Next == UNCHANGED x"
+        );
+        check_fold_guard(name, &defs, "", guard, Answer::new(0, (1, 2, 1)));
+    }
+}
+
+#[test]
+fn folded_universal_guards_keep_only_committed_reads() {
+    use FoldGuard::{Resolved, Uncertain};
+    for (name, bound, body, generated) in [
+        ("FoldFirst", 31, "IF i = 1 THEN d = TRUE ELSE d", 2),
+        ("FoldRetry", 2, "IF i = 1 THEN d ELSE d = TRUE", 3),
+    ] {
+        let defs = format!(
+            r"VARIABLE x
+P(d) == (\A i \in 1..{bound} : {body}) /\ x' = 1
+Init == x = 0
+Next == x = 0 /\ P(TRUE \/ TRUE)"
+        );
+        check_fold_guard(name, &defs, "", Resolved, Answer::new(0, (2, generated, 2)));
+    }
+    check_fold_guard(
+        "FoldFactors",
+        r"VARIABLE x
+P(d) == (\A i \in 1..31 : (d \in BOOLEAN) /\ (TRUE \/ TRUE)) /\ d /\ x' = 1
+Inv == x = 0
+Init == x = 0
+Next == x = 0 /\ P(TRUE \/ TRUE)",
+        "INVARIANT Inv",
+        Uncertain,
+        Answer::new(12, (2, 2, 2)).trace(&["x = 0"]),
+    );
+}
+
 /// Continued searches retain each generated copy for replay on both runners
 #[cfg(target_os = "linux")]
 #[test]

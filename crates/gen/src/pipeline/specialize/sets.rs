@@ -37,8 +37,8 @@ use super::env::{
 use super::value::{Demand, comparable, mixed};
 use super::varying::varies;
 use super::{
-    Halt, MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, static_int,
-    too_large, unsupported,
+    Halt, MAX_UNROLL, R, Raising, Spec, St, Trial, members, model_member, sorts, static_bool,
+    static_int, too_large, unsupported,
 };
 use crate::pipeline::analysis::{
     Application, ExceptUpdate, FuncKind, LazyForm, OperatorCall, Origin, SetClass, SetForm, Shape,
@@ -1253,7 +1253,7 @@ impl<'a> Spec<'a> {
         let _ = local.charge(precharge);
         self.budget = local;
         self.in_fold_trial = true;
-        let res = self.trial(f);
+        let res = self.try_fold(f);
         self.in_fold_trial = saved_in_fold;
         self.budget = saved_budget;
         self.unrolled = saved_unrolled;
@@ -1859,7 +1859,7 @@ impl<'a> Spec<'a> {
             && stmts_pure(self.b.top_stmts())
         {
             self.close();
-            self.forget(mark);
+            self.discard_code(mark);
             return r;
         }
         self.keep(mark);
@@ -2869,11 +2869,12 @@ impl<'a> Spec<'a> {
         };
         let members = self.set_members(&set, id)?;
         if members.len() > MAX_UNROLL && st.mode == super::Mode::Init {
-            // trial discards its fault sites, so no failure can refer back to one
-            let kept = match self.trial(|s| s.filter_initial(members, b, p, env, st)) {
-                Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
-                result => result?,
-            };
+            // the probe discards its fault sites, so no failure can refer back to one
+            let kept =
+                match self.probe(|s| s.filter_initial(members, b, p, env, st).map(Trial::Folded)) {
+                    Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
+                    result => result?,
+                };
             return self.op(self.tree.set(kept), id).map(CoreVal::Static);
         }
         let ctxs = self.contexts(std::slice::from_ref(&set))?;

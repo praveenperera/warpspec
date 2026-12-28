@@ -1880,6 +1880,29 @@ mod tests {
     }
 
     #[test]
+    fn guard_factors_share_argument_reads_across_members() {
+        use warpspec_cranelift::{CompiledModel, StateBuf};
+
+        // the first member forces d, so the other thirty each have one path
+        let tla = r"---- MODULE FoldFirst ----
+EXTENDS Naturals, TLC
+VARIABLE x
+P(d) == (\A i \in 1..31 : IF i = 1 THEN d = TRUE ELSE d) /\ x' = 1
+Init == x = 0
+Next == x = 0 /\ P(TRUE \/ TRUE)
+====";
+        with_core("FoldFirst", tla, |core, control| {
+            let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();
+            let module = verify(m).unwrap();
+            let jit = CompiledModel::compile(&module).unwrap();
+            let mut out = StateBuf::new(jit.words());
+            assert_eq!(jit.successors(&module.meta.init, &mut out), 1);
+            assert_eq!(out.states().len(), 1);
+            assert_eq!(out.overflow_count(), 0);
+        });
+    }
+
+    #[test]
     fn a_chunk_reserves_packed_copies_after_the_previous_chunk() {
         use warpspec_cranelift::{CompiledModel, StateBuf};
 
