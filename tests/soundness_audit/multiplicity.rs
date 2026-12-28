@@ -1257,3 +1257,83 @@ Keep == x < 5
     assert_eq!(v["result"], "ok", "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
 }
+
+/// A variable-length sequence of records with different fields requires an
+/// arena. Replaying every prefix of this row would never reach the limit
+#[cfg(target_os = "linux")]
+#[test]
+fn oversized_arena_replay_can_settle_the_first_candidate() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use crate::harness::{limit_address_space, wait_for_exit, warpspec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = r"---- MODULE MixRow ----
+EXTENDS Naturals, Sequences
+VARIABLES x, q
+Init == x = 0 /\ q = <<[a |-> 0]>>
+Next == x = 0 /\ q' = Append(q, [b |-> x, c |-> 1])
+              /\ \E i \in 1..(3100 + x), j \in 1..3100 : x' = 1
+Inv == x = 0
+====
+";
+    for (backend, invariant, continued) in [
+        ("jit", false, false),
+        ("jit", true, false),
+        ("jit", true, true),
+        ("rustc", false, false),
+    ] {
+        let config = if invariant {
+            CFG
+        } else {
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"
+        };
+        let (tla, cfg) = write_spec(dir.path(), "MixRow", model, config);
+        let mut command = warpspec(&[
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        if continued {
+            command.arg("--continue");
+        }
+        let mut child = limit_address_space(&mut command, 5 << 30)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let seconds = if backend == "jit" { 30 } else { 120 };
+        wait_for_exit(&mut child, Duration::from_secs(seconds));
+        let out = child.wait_with_output().unwrap();
+        let v = json(&out);
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        if invariant && !continued {
+            assert_eq!(out.status.code(), Some(12), "{v}");
+            let totals = closing(&v);
+            assert_eq!(
+                ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_u64()),
+                [2, 2, 0, 2].map(Some),
+                "{v}"
+            );
+            assert_eq!(v["result"], "violation", "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            assert_eq!(v["trace_rebuild"], "too_many_next_states", "{v}");
+            assert_eq!(xs(&v), [0], "{v}");
+            assert_eq!(v["trace"][0]["vars"]["q"], json!([{"a": 0}]), "{v}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert_eq!(v["result"], "stopped", "{v}");
+            assert_eq!(v["error"]["kind"], "runner", "{v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+            for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
+                assert!(v[field].is_null(), "{v}");
+            }
+        }
+    }
+}

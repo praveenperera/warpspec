@@ -274,19 +274,37 @@ impl Storage {
 #[derive(Clone, Copy)]
 pub(crate) enum Batch {
     Unchecked,
-    /// A pure walk can check a row before buffering or restarting it
-    Measure(Storage, ExpansionPolicy),
-    /// Runtime effects and arena allocations cannot run ahead of the requested ordinal
+    /// Ordered replay can measure the row before restarting the walk
+    Measure(Storage, Replay),
+    /// Runtime effects cannot run ahead of the requested ordinal
     Inline(Storage),
 }
 
+/// When the host needs an ordered row, independently of its normal sink
+#[derive(Clone, Copy)]
+pub(crate) enum Replay {
+    AfterOverflow,
+    /// The host orders the first arena row even when later rows can stream
+    ArenaFirst,
+    Record,
+}
+
 impl Batch {
+    /// All slots and chunks of a search share the same budget
+    pub(crate) fn search_storage(self) -> Option<Storage> {
+        match self {
+            Self::Unchecked | Self::Measure(_, Replay::ArenaFirst) => None,
+            Self::Measure(storage, Replay::AfterOverflow | Replay::Record)
+            | Self::Inline(storage) => Some(storage),
+        }
+    }
+
     /// A stopping walk can settle the first build without replaying a prefix.
     /// Continued searches retain the whole row starting with the first slot
     pub(crate) fn check_at(self, slot: usize) -> Option<u64> {
         match self {
-            Self::Measure(_, ExpansionPolicy::Continue) => (slot == 0).then_some(0),
-            Self::Measure(_, ExpansionPolicy::StopOnViolation) => Some(1),
+            Self::Measure(_, Replay::Record) => (slot == 0).then_some(0),
+            Self::Measure(_, Replay::AfterOverflow | Replay::ArenaFirst) => Some(1),
             Self::Unchecked | Self::Inline(_) => None,
         }
     }
@@ -297,18 +315,24 @@ impl Batch {
         sink: SuccessorSink,
         expansion: ExpansionPolicy,
         pure: bool,
+        arena: bool,
     ) -> Self {
-        let storage = match expansion {
-            ExpansionPolicy::StopOnViolation if sink == SuccessorSink::Streaming => {
-                return Self::Unchecked;
+        let replay = match (expansion, sink) {
+            (ExpansionPolicy::Continue, _) => Replay::Record,
+            (ExpansionPolicy::StopOnViolation, SuccessorSink::Buffered) => Replay::AfterOverflow,
+            (ExpansionPolicy::StopOnViolation, SuccessorSink::Streaming) if arena && pure => {
+                Replay::ArenaFirst
             }
-            ExpansionPolicy::StopOnViolation => Storage {
+            (ExpansionPolicy::StopOnViolation, SuccessorSink::Streaming) => return Self::Unchecked,
+        };
+        let storage = match replay {
+            Replay::AfterOverflow | Replay::ArenaFirst => Storage {
                 capacity: 256 * 1024 * 1024 / 8,
                 event: 1,
                 state: words,
             },
             // ordered replay retains a claim entry even for a pruned candidate
-            ExpansionPolicy::Continue => Storage {
+            Replay::Record => Storage {
                 capacity: 64 * 1024 * 1024 / 8,
                 event: size_of::<claim::Emission>().div_ceil(size_of::<u64>()) as u64,
                 state: words,
@@ -331,12 +355,9 @@ impl Batch {
         if total.is_some_and(|n| n <= limit) {
             Self::Unchecked
         } else if pure {
-            Self::Measure(storage, expansion)
+            Self::Measure(storage, replay)
         } else {
-            Self::Inline(Storage {
-                capacity: storage.capacity / slots.len() as u64,
-                ..storage
-            })
+            Self::Inline(storage)
         }
     }
 }

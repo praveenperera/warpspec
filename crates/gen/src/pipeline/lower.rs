@@ -981,7 +981,8 @@ fn module(
             layout.schema.state_words,
             core.layout().program().compilation.successor_sink,
             input.config.expansion,
-            rt.is_none() && !l.u.has_arena(),
+            rt.is_none(),
+            l.u.has_arena(),
         )
     };
     let decoder = decode::layout(l, &layout.schema, &actions)?;
@@ -1219,7 +1220,9 @@ fn slot_fn(
                     mark_site: mark,
                 };
                 let mut cx = Ctx::new(l, role.clone(), s.clone(), Some(t.clone()), Some(cursor));
-                cx.meter = Meter::inline(b, batch)?;
+                if let Batch::Inline(storage) = batch {
+                    cx.meter = Some(Meter::new(b, storage)?);
+                }
                 if let Some(ordinal) = batch.check_at(offset + i) {
                     b.if_then(
                         it.get()
@@ -1486,69 +1489,70 @@ fn successors_fn(
     batch: Batch,
 ) -> LR<()> {
     const CHUNK: usize = 8;
-    let begin = |b: &mut BlockBuilder<'_, '_>, s: &StagedLocal| -> BuildResult<()> {
+    let storage = batch.search_storage();
+    let begin = |b: &mut BlockBuilder<'_, '_>| -> BuildResult<Option<Meter>> {
         if runtime {
             b.host_stmt(HostFn::ExpandBegin, vec![])?;
         }
-        if matches!(batch, Batch::Measure(..)) {
-            let fits = b.call("batch_fits", vec![StagedArg::local_ref(s)])?;
-            b.guard(fits, |b| {
-                b.sink_overflow()?;
-                b.ret(StagedVal::u32(0))
-            })?;
-        }
-        Ok(())
+        storage.map(|s| Meter::new(b, s)).transpose()
     };
     let chunked = l.codecs.pass() == Pass::Value && slots.len() > CHUNK;
     if chunked {
-        let ret_ty = Ty::Tuple(vec![U32, Ty::Bool]);
+        let mut fields = vec![U32, Ty::Bool];
+        if storage.is_some() {
+            fields.push(Ty::Int(Int::U64));
+        }
+        let ret_ty = Ty::Tuple(fields);
         for (g, chunk) in slots.chunks(CHUNK).enumerate() {
             let cname = format!("successors_chunk_{g}");
             carry(|held| {
                 out.func(&cname, ret_ty.clone(), true, |f| {
                     let s = f.param("s", words_ty(words), Pass::Value)?;
                     let count_in = f.param("count_in", U32, Pass::Value)?;
+                    let meter = storage
+                        .map(|storage| {
+                            f.param_typed("retained", Pass::Value)
+                                .map(|used| Meter::resume(storage, used))
+                        })
+                        .transpose()?;
                     let mut b = f.body();
                     let count = b.let_typed("count", TypedVal::<u32>::from_val(count_in.get())?)?;
+                    let sink = SinkWalk {
+                        count,
+                        pruned,
+                        chunked: true,
+                    };
                     for slot in chunk {
                         let s = s.clone();
-                        let count = count.clone();
                         b.block(|b| {
                             let t = b.let_val("t", s.get())?;
-                            let sink = SinkWalk {
-                                count,
-                                pruned,
-                                chunked: true,
-                            };
-                            let mut cx = Ctx::search(l, s, t, sink);
-                            cx.meter = Meter::inline(b, batch)?;
+                            let mut cx = Ctx::search(l, s, t, sink.clone());
+                            cx.meter = meter.clone();
                             held.hold(cx.slot(b, &slot.prefix, &slot.body))
                         })?;
                     }
-                    b.ret(StagedVal::tuple(vec![
-                        count.get().into_val(),
-                        StagedVal::bool(false),
-                    ]))
+                    b.ret(sink.chunk_result(false, meter.as_ref()))
                 })
             })?;
         }
         return Ok(out.func("successors", U32, true, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
-            begin(&mut b, &s)?;
+            let meter = begin(&mut b)?;
             let count = b.let_val("count", StagedVal::u32(0))?;
             let chunks = slots.len().div_ceil(CHUNK);
             for g in 0..chunks {
                 let cname = format!("successors_chunk_{g}");
-                let res = b.let_val(
-                    "chunk",
-                    b.call(
-                        &cname,
-                        vec![StagedArg::local_ref(&s), StagedArg::value(count.get())],
-                    )?,
-                )?;
+                let mut args = vec![StagedArg::local_ref(&s), StagedArg::value(count.get())];
+                if let Some(meter) = &meter {
+                    args.push(StagedArg::value(meter.used.get()));
+                }
+                let res = b.let_val("chunk", b.call(&cname, args)?)?;
                 b.assign_local(&count, res.get().field(0)?)?;
                 b.if_then(res.get().field(1)?, |b| b.ret(count.get()))?;
+                if let Some(meter) = &meter {
+                    b.assign_typed(&meter.used, TypedVal::from_val(res.get().field(2)?)?)?;
+                }
             }
             b.ret(count.get())
         })?);
@@ -1558,7 +1562,7 @@ fn successors_fn(
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
             let count = b.let_typed("count", TypedVal::lit(0u32))?;
-            begin(&mut b, &s)?;
+            let meter = begin(&mut b)?;
             for slot in slots {
                 let s = s.clone();
                 let count = count.clone();
@@ -1570,7 +1574,7 @@ fn successors_fn(
                         chunked: false,
                     };
                     let mut cx = Ctx::search(l, s, t, sink);
-                    cx.meter = Meter::inline(b, batch)?;
+                    cx.meter = meter.clone();
                     held.hold(cx.slot(b, &slot.prefix, &slot.body))
                 })?;
             }
@@ -1840,6 +1844,104 @@ mod tests {
     use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
     use crate::pipeline::{analysis, core_ir, schema, specialize};
 
+    fn with_core(name: &str, tla: &str, test: impl FnOnce(&VerifiedCore<'_, '_>, Polling<'_>)) {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join(format!("{name}.tla"));
+        let config = dir.path().join(format!("{name}.cfg"));
+        fs::write(&spec, tla).unwrap();
+        fs::write(&config, cfg).unwrap();
+        let snapshot = startup(
+            &spec,
+            &config,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| match outcome {
+                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
+                StartupOutcome::Settled(_) => panic!("unexpected settled startup"),
+            },
+        )
+        .unwrap();
+        let input = snapshot
+            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                EffectGrant::Denied,
+            )))
+            .unwrap();
+        let state = PollState::default();
+        let control = Polling::new(&Unbounded, &state);
+        let facts = analysis::analyze_under(&input, Default::default(), control).unwrap();
+        let layout = std::rc::Rc::new(schema::infer_schema(facts).unwrap());
+        let specialized = specialize::specialize_under(layout, 0, control).unwrap();
+        let core = core_ir::verify_core(specialized).unwrap();
+        test(&core, control);
+    }
+
+    #[test]
+    fn a_chunk_reserves_packed_copies_after_the_previous_chunk() {
+        use warpspec_cranelift::{CompiledModel, StateBuf};
+
+        // the ninth slot alone fits exactly. The first eight emissions must
+        // make its reservation fail before it materializes any of its copies
+        let tla = r"---- MODULE ChunkBudget ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Step(v) == x = 0 /\ \E i \in 1..(1+x) : x' = v
+Next ==
+    \/ Step(1)
+    \/ Step(2)
+    \/ Step(3)
+    \/ Step(4)
+    \/ Step(5)
+    \/ Step(6)
+    \/ Step(7)
+    \/ Step(8)
+    \/ /\ x = 0
+       /\ \E a \in 1..256 : TRUE
+       /\ \E b \in 1..256 : TRUE
+       /\ \E c \in 1..256 : TRUE
+       /\ x' = 9
+====";
+        with_core("ChunkBudget", tla, |core, control| {
+            let (m, _, _) = optimized(core, Repeats::Called, control).unwrap();
+            assert_eq!(m.meta.tlc_action_ids.len(), 9);
+            assert!(m.funcs.iter().any(|f| f.name == "successors_chunk_1"));
+            let module = verify(m).unwrap();
+            let jit = CompiledModel::compile(&module).unwrap();
+            let mut out = StateBuf::new(jit.words());
+            assert_eq!(jit.successors(&module.meta.init, &mut out), 8);
+            assert_eq!(out.states().len(), 8);
+            assert_eq!(out.overflow_count(), 1);
+        });
+    }
+
+    #[test]
+    fn ordered_replay_can_measure_an_interned_sequence() {
+        let tla = r"---- MODULE MixTiny ----
+EXTENDS Naturals, Sequences
+VARIABLES x, q
+Init == x = 0 /\ q = <<[a |-> 0]>>
+Next == x = 0 /\ q' = Append(q, [b |-> x, c |-> 1])
+              /\ \E i \in 1..(3 + x), j \in 1..3 : x' = 1
+====";
+        with_core("MixTiny", tla, |core, control| {
+            let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();
+            let mut arena = arena::ArenaSink::new(m.intern.as_ref().expect("interned records"));
+            let interp = Interp::new(&m).unwrap();
+            let word = |n: u64| Value::int(Int::U64, n.into());
+            let state = Value::Array(m.meta.init.iter().copied().map(word).collect());
+            let mut args = [
+                state.clone(),
+                state,
+                Value::int(Int::U32, 0),
+                Value::Array(vec![word(1)]),
+            ];
+            let result = interp.call("build", &mut args, Some(&mut arena)).unwrap();
+            assert_eq!(result.bits(), Some(walk::one(warpspec_abi::BUILT).into()));
+            assert_eq!(args[3], Value::Array(vec![word(2)]));
+            assert!(arena.unanswered().is_none());
+        });
+    }
+
     #[test]
     fn called_regions_handle_narrowing_coercion_without_arena() {
         let tla = r#"---- MODULE CalledNarrowing ----
@@ -1869,70 +1971,47 @@ Next == LET sm == Small(x) IN
            /\ UNCHANGED <<t, x>>
 ====
 "#;
-        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-        let dir = tempfile::tempdir().unwrap();
-        let spec = dir.path().join("CalledNarrowing.tla");
-        let config = dir.path().join("CalledNarrowing.cfg");
-        fs::write(&spec, tla).unwrap();
-        fs::write(&config, cfg).unwrap();
-        let snapshot = startup(
-            &spec,
-            &config,
-            RunConfig::recorded(Options::default(), Limits::default()),
-            |outcome| match outcome {
-                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
-                StartupOutcome::Settled(_) => panic!("unexpected settled startup"),
-            },
-        )
-        .unwrap();
-        let input = snapshot
-            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                EffectGrant::Denied,
-            )))
-            .unwrap();
-        let state = PollState::default();
-        let control = Polling::new(&Unbounded, &state);
-        let facts = analysis::analyze_under(&input, Default::default(), control).unwrap();
-        let layout = std::rc::Rc::new(schema::infer_schema(facts).unwrap());
-        let specialized = specialize::specialize_under(layout.clone(), 0, control).unwrap();
-        let core = core_ir::verify_core(specialized).unwrap();
-        assert!(
-            !layout.plan().schema.uses_intern
-                && !core
-                    .program()
+        with_core("CalledNarrowing", tla, |core, control| {
+            let layout = core.layout();
+            assert!(
+                !layout.plan().schema.uses_intern
+                    && !core
+                        .program()
+                        .temps
+                        .iter()
+                        .any(crate::pipeline::specialize::sorts::has_dynamic),
+                "test must exercise non-arena lowering: uses_intern={} vars={:?} dyn_temps={:?}",
+                layout.plan().schema.uses_intern,
+                layout
+                    .plan()
+                    .schema
+                    .vars
+                    .iter()
+                    .map(|v| (&v.name, &v.sort, &v.repr))
+                    .collect::<Vec<_>>(),
+                core.program()
                     .temps
                     .iter()
-                    .any(crate::pipeline::specialize::sorts::has_dynamic),
-            "test must exercise non-arena lowering: uses_intern={} vars={:?} dyn_temps={:?}",
-            layout.plan().schema.uses_intern,
-            layout
-                .plan()
-                .schema
-                .vars
-                .iter()
-                .map(|v| (&v.name, &v.sort, &v.repr))
-                .collect::<Vec<_>>(),
-            core.program()
-                .temps
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| crate::pipeline::specialize::sorts::has_dynamic(s))
-                .collect::<Vec<_>>(),
-        );
-        let (module, _decoder, _weight) = optimized(&core, Repeats::Called, control)
-            .expect("Repeats::Called must lower narrowing coercion without internal defect");
-        assert!(module.intern.is_none(), "expected no intern arena");
-        assert!(
-            module.funcs.iter().any(|f| {
+                    .enumerate()
+                    .filter(|(_, s)| crate::pipeline::specialize::sorts::has_dynamic(s))
+                    .collect::<Vec<_>>(),
+            );
+            let (module, _decoder, _weight) = optimized(core, Repeats::Called, control)
+                .expect("Repeats::Called must lower narrowing coercion without internal defect");
+            assert!(module.intern.is_none(), "expected no intern arena");
+            let outlined = module.funcs.iter().any(|f| {
                 f.name.contains("part_")
                     && matches!(&f.ret, Ty::Tuple(ts) if matches!(ts.first(), Some(Ty::Int(Int::U32))))
-            }),
-            "expected Repeats::Called to outline a stopping shared region function; funcs: {:?}",
-            module
-                .funcs
-                .iter()
-                .map(|f| (&f.name, &f.ret))
-                .collect::<Vec<_>>()
-        );
+            });
+            assert!(
+                outlined,
+                "expected Repeats::Called to outline a stopping shared region function; funcs: {:?}",
+                module
+                    .funcs
+                    .iter()
+                    .map(|f| (&f.name, &f.ret))
+                    .collect::<Vec<_>>()
+            );
+        });
     }
 }

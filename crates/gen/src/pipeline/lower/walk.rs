@@ -57,7 +57,7 @@ use super::state::{Field, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
 use super::{symmetry, words_ty};
 use crate::pipeline::control::Polling;
-use crate::pipeline::core_ir::emission::{Batch, Emission, Factor, Storage};
+use crate::pipeline::core_ir::emission::{Emission, Factor, Storage};
 use crate::pipeline::core_ir::{
     Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
     FaultSite, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan, Judge, MANY, Seek, SetOp,
@@ -331,15 +331,25 @@ pub struct SinkWalk {
     pub count: TypedLocal<u32>,
     /// The checks TLC makes on a pruned successor, none where the module leaves them out
     pub pruned: Option<PrunedChecks>,
-    /// Whether this walk runs inside an outlined chunk returning `(count, stopped)`
+    /// Whether to return the row's progress to the enclosing search
     pub chunked: bool,
+}
+
+impl SinkWalk {
+    pub(super) fn chunk_result(&self, stopped: bool, meter: Option<&Meter>) -> StagedVal {
+        let mut fields = vec![self.count.get().into_val(), StagedVal::bool(stopped)];
+        if let Some(meter) = meter {
+            fields.push(meter.used.get().into_val());
+        }
+        StagedVal::tuple(fields)
+    }
 }
 
 /// A row's retained words, shared across all alternatives of its walk
 #[derive(Clone)]
 pub(super) struct Meter {
     storage: Storage,
-    used: TypedLocal<u64>,
+    pub(super) used: TypedLocal<u64>,
 }
 
 impl Meter {
@@ -350,11 +360,8 @@ impl Meter {
         })
     }
 
-    pub(super) fn inline(b: &mut BlockBuilder<'_, '_>, batch: Batch) -> BuildResult<Option<Self>> {
-        match batch {
-            Batch::Inline(storage) => Self::new(b, storage).map(Some),
-            Batch::Unchecked | Batch::Measure(..) => Ok(None),
-        }
+    pub(super) fn resume(storage: Storage, used: TypedLocal<u64>) -> Self {
+        Self { storage, used }
     }
 }
 
@@ -1043,15 +1050,16 @@ impl<'m> Ctx<'m> {
         // a buffered search checks invariants only after generation. deliver the first
         // candidate before the fork stop, without materializing the rest of a wide family
         let end = wide.clone().select(TypedVal::lit(1u64), copies.get());
+        // all copies are kept. Reserve the family before allocating its first state
+        self.charge(b, true, end.clone())?;
         if matches!(self.role, Role::Measure) {
-            self.charge(b, true, end)?;
             b.if_then(wide.into_val(), |b| b.ret(StagedVal::bool(true)))?;
             return Ok(());
         }
         carry(|k| {
             b.for_range("copy", TypedVal::lit(0u64), end, |b, _| {
                 k.hold(self.complete(b, repeat.state))?;
-                k.hold(self.emission(b, warpspec_abi::BUILT))
+                k.hold(self.emit_charged(b, warpspec_abi::BUILT))
             })?;
             b.if_then(wide.into_val(), |b| {
                 k.hold(self.fail_kind(b, FaultKind::EncodingLimit))
@@ -1424,10 +1432,7 @@ impl<'m> Ctx<'m> {
             return bug("a search walk without a sink");
         };
         if sink.chunked {
-            Ok(b.ret(StagedVal::tuple(vec![
-                sink.count.get().into_val(),
-                StagedVal::bool(true),
-            ]))?)
+            Ok(b.ret(sink.chunk_result(true, self.meter.as_ref()))?)
         } else {
             Ok(b.ret(sink.count.get().into_val())?)
         }
@@ -1436,9 +1441,13 @@ impl<'m> Ctx<'m> {
     /// An emission: the build returns here when the cursor names it, and the search hands
     /// the successor to its sink
     fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> LR<()> {
+        self.charge(b, outcome == warpspec_abi::BUILT, TypedVal::lit(1u64))?;
+        self.emit_charged(b, outcome)
+    }
+
+    fn emit_charged(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> LR<()> {
         // TLC fingerprints a successor the constraints keep, evaluating its VIEW there
         let keyed = outcome == warpspec_abi::BUILT;
-        self.charge(b, keyed, TypedVal::lit(1u64))?;
         match self.role {
             Role::Measure => Ok(()),
             Role::Search => {
