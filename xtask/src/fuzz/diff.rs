@@ -963,32 +963,42 @@ pub struct DiffArgs {
 impl DiffArgs {
     fn thresholds(&self) -> Thresholds {
         Thresholds {
-            standard: Threshold {
-                min_compared: self.min_compared,
-                min_coverage_pct: self.min_coverage.unwrap_or(50),
-            },
-            defaults_for: self.min_coverage.is_none().then_some(self.template),
+            template: self.template,
+            min_compared: self.min_compared,
+            min_coverage: self.min_coverage,
         }
     }
 }
 
 struct Thresholds {
-    standard: Threshold,
-    defaults_for: Option<Template>,
+    template: Template,
+    min_compared: u64,
+    min_coverage: Option<u8>,
 }
 
 impl Thresholds {
+    fn standard(&self) -> Threshold {
+        Threshold {
+            min_compared: self.min_compared,
+            min_coverage_pct: self.min_coverage.unwrap_or(50),
+        }
+    }
+
     fn for_check(&self, check: Check) -> Threshold {
-        let min_coverage_pct = match (self.defaults_for, check) {
+        let defaults_for = self.min_coverage.is_none().then_some(self.template);
+        let min_coverage_pct = match (defaults_for, check) {
             (Some(Template::MixedFailures), Check::ContinueTlc) => 25,
+            // compiled continuation declines runtime effects. With 93 comparisons
+            // per 500 original cases and a wide quarter, expect about 39% overall
+            (Some(Template::TlcgetKey), Check::Continue) => 35,
             // seven of ten forms can require a comparison the interpreter refuses
             // between a finite set and Nat, Int or Seq(Nat)
             (Some(Template::InfiniteCompare), Check::Interp) => 20,
-            _ => return self.standard,
+            _ => return self.standard(),
         };
         Threshold {
             min_coverage_pct,
-            ..self.standard
+            ..self.standard()
         }
     }
 }
@@ -1265,12 +1275,17 @@ impl Accounting {
             })
             .collect();
         let mut no_workers = 0;
+        let mut wide = BTreeMap::<Check, Tally>::new();
         for r in results {
+            let is_wide = thresholds.template.is_wide(r.spec_seed);
             for (c, rec) in &r.checks {
                 let Some(s) = per_check.get_mut(c) else {
                     continue;
                 };
                 s.outcomes.record(rec.result.terminal());
+                if is_wide {
+                    wide.entry(*c).or_default().record(rec.result.terminal());
+                }
                 if *c == Check::ThreadsInterp
                     && matches!(
                         rec.result,
@@ -1302,9 +1317,10 @@ impl Accounting {
             // serial answers unsupported, and require half the remaining inputs by count
             if *c == Check::ThreadsInterp
                 && no_workers > 0
+                && thresholds.min_coverage.is_none()
                 && matches!(
-                    thresholds.defaults_for,
-                    Some(Template::Temporal | Template::TlcgetKey)
+                    thresholds.template,
+                    Template::Temporal | Template::TlcgetKey
                 )
             {
                 let eligible = s.outcomes.attempted() - no_workers;
@@ -1320,6 +1336,18 @@ impl Accounting {
             }
             if s.mandatory {
                 s.shortfall = s.threshold.shortfall(&s.outcomes);
+                // a wide frontier must not hide wholesale refusals of the original
+                // models. Only the worker check can require exclusively wide inputs
+                if s.shortfall.is_none()
+                    && *c != Check::ThreadsInterp
+                    && let Some(w) = wide.get(c)
+                    && w.attempted() < s.outcomes.attempted()
+                    && w.compared() == s.outcomes.compared()
+                {
+                    s.shortfall = Some(Shortfall::NoOriginalComparisons {
+                        attempted: s.outcomes.attempted() - w.attempted(),
+                    });
+                }
                 if let Some(why) = &s.shortfall {
                     failures.push(format!("{} (mandatory): {why}", c.label()));
                 }
@@ -1329,7 +1357,7 @@ impl Accounting {
             failures.push("no comparisons across the selected checks".into());
         }
         Self {
-            threshold: thresholds.standard,
+            threshold: thresholds.standard(),
             per_check,
             comparisons,
             failures,
@@ -2842,11 +2870,9 @@ mod tests {
 
     fn threshold() -> Thresholds {
         Thresholds {
-            standard: Threshold {
-                min_compared: 1,
-                min_coverage_pct: 50,
-            },
-            defaults_for: None,
+            template: Template::Random,
+            min_compared: 1,
+            min_coverage: None,
         }
     }
 
@@ -2854,18 +2880,63 @@ mod tests {
     fn coverage_exceptions_apply_only_to_the_named_pair_and_default() {
         for (template, exception, pct) in [
             (Template::MixedFailures, Check::ContinueTlc, 25),
+            (Template::TlcgetKey, Check::Continue, 35),
             (Template::InfiniteCompare, Check::Interp, 20),
             (Template::SetQuantifier, Check::Continue, 50),
         ] {
             let policy = Thresholds {
-                defaults_for: Some(template),
+                template,
                 ..threshold()
             };
             for check in Check::all() {
                 let expected = if check == exception { pct } else { 50 };
                 assert_eq!(policy.for_check(check).min_coverage_pct, expected);
-                assert_eq!(threshold().for_check(check).min_coverage_pct, 50);
+                let explicit = Thresholds {
+                    min_coverage: Some(50),
+                    ..policy
+                };
+                assert_eq!(explicit.for_check(check).min_coverage_pct, 50);
             }
+        }
+    }
+
+    #[test]
+    fn wide_matches_cannot_mask_refusals_of_every_original_case() {
+        for (template, check, wide_index) in [
+            (Template::TlcgetKey, Check::Continue, 0),
+            (Template::Temporal, Check::Jit, 3),
+        ] {
+            let row = |index, result| SpecResult {
+                index,
+                spec_seed: template.case_seed(42, index),
+                ..spec([(check, result)])
+            };
+            let mut rows = [
+                row(wide_index, CheckResult::Agree),
+                row(1, unanswered(Unanswered::Backend)),
+            ];
+            let mandatory = mandatory_checks(template, &[check], &[]);
+            let policy = || Thresholds {
+                template,
+                ..threshold()
+            };
+            let account =
+                |rows: &[SpecResult]| Accounting::of(&[check], &mandatory, policy(), rows);
+            let failed = account(&rows);
+            assert!(!failed.passed());
+            assert_eq!(
+                failed.per_check[&check].shortfall,
+                Some(Shortfall::NoOriginalComparisons { attempted: 1 })
+            );
+            assert!(account(&rows[..1]).passed());
+            assert!(Accounting::of(&[check], &BTreeSet::new(), policy(), &rows).passed());
+            let explicit = Thresholds {
+                min_coverage: Some(0),
+                ..policy()
+            };
+            assert!(!Accounting::of(&[check], &mandatory, explicit, &rows).passed());
+            rows[1] = row(1, CheckResult::Agree);
+            assert!(account(&rows).passed());
         }
     }
 
@@ -2879,7 +2950,7 @@ mod tests {
                     &[check],
                     &mandatory,
                     Thresholds {
-                        defaults_for: Some(template),
+                        template,
                         ..threshold()
                     },
                     results,
@@ -2889,12 +2960,21 @@ mod tests {
                 .map(|_| spec([(check, unanswered(Unanswered::NoWorkers))]))
                 .collect();
             assert!(!account(&rows).passed());
-            rows.push(spec([(check, CheckResult::Agree)]));
+            rows.push(SpecResult {
+                spec_seed: template
+                    .case_seed(42, if template == Template::Temporal { 3 } else { 0 }),
+                ..spec([(check, CheckResult::Agree)])
+            });
             let summary = account(&rows);
             assert!(summary.passed());
             assert_eq!(summary.comparisons.matched(), 1);
             assert_eq!(summary.comparisons.count(Terminal::Unsupported), 24);
-            assert!(!Accounting::of(&[check], &mandatory, threshold(), &rows).passed());
+            let explicit = Thresholds {
+                template,
+                min_coverage: Some(50),
+                ..threshold()
+            };
+            assert!(!Accounting::of(&[check], &mandatory, explicit, &rows).passed());
             rows.push(spec([(check, unanswered(Unanswered::Timeout))]));
             rows.push(spec([(check, unanswered(Unanswered::Backend))]));
             let failed = account(&rows);

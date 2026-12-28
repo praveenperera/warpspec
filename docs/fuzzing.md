@@ -292,13 +292,16 @@ Every selected check that the template does not skip is mandatory unless `--opti
 
 - it compared no spec, whatever it attempted, so 40 `bfs` matches beside 40 `continue` timeouts fail;
 - it compared fewer than `--min-compared` specs (default 1);
-- it compared under `--min-coverage` percent of the specs it attempted. The default is 50%, except for `continue-tlc` on `mixed-failures` (25%) and `interp` on `infinite-compare` (20%).
+- it compared under `--min-coverage` percent of the specs it attempted. The default is 50%, except for `continue-tlc` on `mixed-failures` (25%), `interp` on `infinite-compare` (20%) and `continue` on `tlcget-key` (35%).
+- on a mix of wide and original cases, it compared only wide cases. This rule applies even with an explicit percentage. It excludes `threads-interp`, because all original cases can require serial evaluation.
 
 For `threads-interp` on `temporal` and `tlcget-key`, liveness graphs and stateful registers can require serial evaluation. By default the check requires comparisons with the four-worker configuration on at least half the eligible inputs, rounded up, and at least `--min-compared`. An answer with `threads: 1` or an evaluation error before search is ineligible only if it agrees with TLC. It remains `unsupported/no_workers` in the totals. The summary expresses this requirement as a minimum count. An explicit `--min-coverage` applies to all attempts.
 
 Every fourth `temporal` case checks a state or action property without a liveness graph. It creates 40 to 80 states at the second level before a possible failure at the third. This gives each 25-case campaign six wide searches.
 
-Even-numbered `tlcget-key` cases start with 40 to 80 states and can send multiple parents to the same successor. A postcondition checks `TLCGet("level")` and the initial and distinct counts in `TLCGet("stats")` without a shared register. Odd-numbered cases retain the mix of invalid keys, registers and startup effects. Both templates select cases by seed and index before any check runs. A rerun with `--only` generates the same model.
+Every fourth `tlcget-key` case, starting at index 0, starts with 40 to 80 states and can send multiple parents to the same successor. A postcondition checks `TLCGet("level")` and the initial and distinct counts in `TLCGet("stats")` without a shared register. The other cases cycle through groups of invalid keys, registers and startup effects. Both templates select cases by seed and index before any check runs. A rerun with `--only` generates the same model.
+
+Compiled `continue` compared 93 of 500 original `tlcget-key` cases sampled before grouping. Properties and runtime effects required the interpreter in 341 of those 500 cases. With a quarter of the cases wide, the 35% minimum requires at least two original comparisons in a 25-case run and 20 in a 200-case run, even if every wide case matches.
 
 The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing its threshold. A campaign with zero comparisons still fails.
 
