@@ -12,7 +12,7 @@
 //! failed `x \subseteq S` where TLC assigns `x`, listed a function set for a quantifier past
 //! `-maxSetSize`, and dropped TLC's totals for a non-Boolean CONSTRAINT on an initial state
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::gen_error_class::{self, Answer, assert_every_run_declined};
@@ -21,19 +21,16 @@ use crate::support::{
     Expect, Tlc, arg, assert_every_run, assert_report, assert_tlc, check_fixture_with,
 };
 
-/// `want` from tier 0, where no compiled search takes the spec
-fn tier0_only(want: Tlc<'_>) -> Expect<'_> {
-    Expect {
-        tier0: want,
-        compiled: Tlc::Unsupported,
-        compact: Tlc::Unsupported,
-    }
-}
+/// No compiled search takes an ENABLED inside an action
+const NESTED_ENABLED: Decline =
+    Decline::Generation("unsupported feature: an ENABLED outside a predicate over a stored state");
+/// No compiled search reads the level
+const LEVEL: Decline = Decline::Generation(r#"unsupported effect: the named TLC register "level""#);
 
-/// Asserts the fixture `module` gives `want` on tier 0 and the default backend, cold and after
-/// a compiled run, while a compiled search asked for by name stops before it answers, as it
-/// would have to list the `size` members of an interval
-fn assert_interval_too_large(module: &str, size: u64, want: &Tlc) {
+/// Checks the fixture `module` on tier 0 and the default backend, cold and after a compiled
+/// run, asserting each gives `want`, and on every compiled search asked for by name, whose exit
+/// code and report go to `compiled`
+fn check_tier0_only(module: &str, want: &Tlc, compiled: impl Fn(&str, Option<i32>, &Value)) {
     let dir = tempfile::tempdir().expect("a spill directory");
     let spill = dir.path().join("spill");
     let runs: [(&str, &[&str]); 7] = [
@@ -53,25 +50,49 @@ fn assert_interval_too_large(module: &str, size: u64, want: &Tlc) {
             .collect();
         let (code, v) = check_fixture_with(module, &args);
         let at = format!("{module} on {backend} {flags:?}");
-        if !matches!(backend, "jit" | "rustc") {
+        if forces_compiled(backend) {
+            compiled(&at, code, &v);
+        } else {
             assert_report(&at, code, v, want);
-            continue;
         }
+    }
+}
+
+/// Asserts a compiled search declined for `why` with no part of an answer, a simulation's
+/// included
+fn assert_compiled_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
+    assert_declined(at, code, v, why);
+    assert!(v["simulation"].is_null(), "{at}: simulation: {v}");
+}
+
+/// Asserts the fixture `module` gives `want` on tier 0 and the default backend, while every
+/// compiled search asked for by name declines for `why`
+fn assert_tier0_only(module: &str, why: Decline, want: &Tlc) {
+    check_tier0_only(module, want, |at, code, v| {
+        assert_compiled_declined(at, code, v, why);
+    });
+}
+
+/// Asserts the fixture `module` gives `want` on tier 0 and the default backend, while a
+/// compiled search asked for by name stops before it answers, as it would have to list the
+/// `size` members of an interval
+fn assert_interval_too_large(module: &str, size: u64, want: &Tlc) {
+    check_tier0_only(module, want, |at, code, v| {
         assert_eq!(code, Some(1), "{at}: {v}");
         assert_eq!(v["result"], "stopped", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
         let message = format!("an interval of {size} is too large");
         assert_eq!(v["error"]["message"], message, "{at}: {v}");
-        for part in ["stats", "violation", "trace", "lasso_trace"] {
+        assert_eq!(v["prints"], json!([]), "{at}: {v}");
+        for part in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
             assert!(v[part].is_null(), "{at}: {part}: {v}");
         }
-    }
+    });
 }
 
 #[test]
 fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
-    // Test(x') reads its own witness's x', so the ENABLED fails and x = 0 deadlocks. No
-    // compiled search takes an ENABLED inside an action
+    // Test(x') reads its own witness's x', so the ENABLED fails and x = 0 deadlocks
     let deadlock = [json!({ "x": 0 })];
     for module in [
         "NestedEnabledArg",
@@ -81,7 +102,7 @@ fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
         "NestedEnabledParamThunk",
         "NestedEnabledPartial",
     ] {
-        assert_every_run(module, &[], &tier0_only(Tlc::Deadlock(&deadlock)));
+        assert_tier0_only(module, NESTED_ENABLED, &Tlc::Deadlock(&deadlock));
     }
     // an argument the ENABLED reads twice is evaluated once there, printing once
     for backend in ["interp", "auto"] {
@@ -161,29 +182,16 @@ fn a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found() {
 fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
     let init = [json!({ "x": 0 })];
     let step = [json!({ "x": 0 }), json!({ "x": 1 })];
-    // ENABLED primed level reads the current state's level; ordinary Next reads level + 1. No
-    // compiled search reads the register
-    assert_every_run(
-        "EnabledPrimedLevel",
-        &[],
-        &tier0_only(Tlc::Violated("Inv", &init)),
-    );
-    assert_every_run(
-        "EnabledNestedLevel",
-        &[],
-        &tier0_only(Tlc::Passed((1, 2, 1))),
-    );
-    assert_every_run(
-        "NextPrimedLevel",
-        &[],
-        &tier0_only(Tlc::Violated("Inv", &step)),
-    );
+    // ENABLED primed level reads the current state's level; ordinary Next reads level + 1
+    assert_tier0_only("EnabledPrimedLevel", LEVEL, &Tlc::Violated("Inv", &init));
+    assert_tier0_only("EnabledNestedLevel", LEVEL, &Tlc::Passed((1, 2, 1)));
+    assert_tier0_only("NextPrimedLevel", LEVEL, &Tlc::Violated("Inv", &step));
     // [Nat -> {1}] is finite with cardinality 1, which every backend and storage mode counts,
     // though a compiled search holds no such set as a value
-    assert_every_run(
+    assert_tier0_only(
         "FiniteSingletonRange",
-        &[],
-        &tier0_only(Tlc::Violated("Inv", &init)),
+        Decline::InfiniteSet,
+        &Tlc::Violated("Inv", &init),
     );
     assert_every_run(
         "FiniteSingletonRangeCard",
@@ -203,10 +211,10 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
     assert_every_run("UnionMixedHit", &[], &Expect::everywhere(Tlc::Evaluation));
     // `[{} -> Nat \ Nat]` holds one function whatever its codomain, which tier 0 sees without
     // asking whether `Nat \ Nat` is finite, as TLC does
-    assert_every_run(
+    assert_tier0_only(
         "FinitenessUnknownEmpty",
-        &[],
-        &tier0_only(Tlc::Passed((1, 2, 1))),
+        Decline::InfiniteSet,
+        &Tlc::Passed((1, 2, 1)),
     );
     // TLC counts `{} \X 7` and `[a : {}, b : 7]` at their empty first part, as the generator
     // now does too
@@ -228,7 +236,11 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
     }
     // warm and cold auto agree with TLC on ToString(1..3) and CHOOSE over strings
-    assert_every_run("ToStringInterval", &[], &tier0_only(Tlc::Passed((1, 2, 1))));
+    assert_tier0_only(
+        "ToStringInterval",
+        Decline::Generation("unsupported feature: the operator ToString"),
+        &Tlc::Passed((1, 2, 1)),
+    );
     assert_every_run(
         "StringBoundInFunc",
         &[],
@@ -495,7 +507,9 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
     for b in ["jit", "rustc"] {
         let (code, v) = crate::support::check(&ring_spec, &ring_cfg, b, &[]);
         let at = format!("LazyUnionRingBuffer on {b}");
-        assert_report(&at, code, v, &Tlc::Unsupported);
+        let why =
+            Decline::Generation("unsupported feature: the constant {r1, r2} in its use's form");
+        assert_compiled_declined(&at, code, &v, why);
     }
     for b in [AUTO_COLD, "interp"] {
         let (code, v) = crate::support::check(&ring_spec, &ring_cfg, b, &[]);
@@ -580,7 +594,7 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
         for b in [AUTO_COLD, "interp", "jit", "rustc"] {
             let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
             if !compiles && forces_compiled(b) {
-                assert_declined(&format!("{name} on {b}"), code, &v, Decline::InfiniteSet);
+                assert_compiled_declined(&format!("{name} on {b}"), code, &v, Decline::InfiniteSet);
                 continue;
             }
             assert_eq!(code, Some(want_exit), "{name} on {b}: {v}");
