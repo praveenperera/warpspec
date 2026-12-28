@@ -1460,6 +1460,66 @@ Keep == x < 5
     assert_eq!(v["cpu_backend"], "jit", "{v}");
 }
 
+/// The wide function pushes one ordered batch past 256 MiB with few enough
+/// successors for the interpreter to match both observations quickly
+#[test]
+fn conformance_bounds_the_ordered_batch_on_both_compilers() {
+    use crate::harness::{wait_for_exit, warpspec};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "OrderedWide",
+        r"---- MODULE OrderedWide ----
+EXTENDS Naturals
+VARIABLES x, f
+Init == x = 0 /\ f = [i \in 1..15 |-> [j \in 1..60 |-> IF i = j THEN 0 ELSE 2147483647]]
+Next == x = 0 /\ (\E i \in 1..(80000 + x) : x' = i % 3) /\ UNCHANGED f
+====
+",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let log = dir.path().join("observed.jsonl");
+    std::fs::write(&log, "{\"x\":0}\n{\"x\":1}\n").unwrap();
+    for backend in ["jit", "rustc", "auto"] {
+        let mut child = warpspec(&[
+            "conform",
+            arg(&spec),
+            arg(&cfg),
+            arg(&log),
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let seconds = if backend == "rustc" { 120 } else { 30 };
+        wait_for_exit(&mut child, Duration::from_secs(seconds));
+        let out = child.wait_with_output().unwrap();
+        let v = json(&out);
+        if backend == "auto" {
+            assert_eq!(out.status.code(), Some(0), "{v}");
+            assert_eq!(v["verdict"], "conforms", "{v}");
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(v["matched"], 2, "{v}");
+            assert_eq!(v["explored"], 80000, "{v}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert_eq!(v["verdict"], "error", "{v}");
+            assert_eq!(v["cpu_backend"], backend, "{v}");
+            assert_eq!(v["error"]["kind"], "generation", "{v}");
+            assert_eq!(
+                v["error"]["message"], "encoding overflow computing a successor of Next",
+                "{v}"
+            );
+            assert!(v.get("matched").is_none(), "{v}");
+        }
+    }
+}
+
 /// A variable-length sequence of records with different fields requires an
 /// arena. Replaying every prefix of this row would never reach the limit
 #[cfg(target_os = "linux")]
