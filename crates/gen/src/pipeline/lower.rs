@@ -977,6 +977,7 @@ fn module(
         &actions,
         layout.schema.state_words,
         core.layout().program().compilation.successor_sink,
+        input.config.expansion,
     )?;
     let decoder = decode::layout(l, &layout.schema, &actions)?;
     let pruned_checks = *pruned != PrunedChecks::None;
@@ -1098,7 +1099,7 @@ fn module(
     if edge_checks.properties {
         live::pruned_properties(&mut out, l, action_properties, true, words)?;
     }
-    slot_fn(&mut out, l, &actions, words)?;
+    slot_fn(&mut out, l, &actions, words, batch)?;
     if let PrunedChecks::Kept { init: failing } = pruned {
         let vals = failing
             .iter()
@@ -1159,6 +1160,7 @@ fn slot_fn(
     l: &Lowering<'_>,
     slots: &[ExecutableSlot<'_>],
     words: u64,
+    batch: Batch,
 ) -> LR<()> {
     const CHUNK: usize = 16;
     let u64s = Ty::Int(Int::U64);
@@ -1186,6 +1188,7 @@ fn slot_fn(
                 let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
                 let at = b.let_val("at", StagedVal::u64(0))?;
                 let cursor = Cursor {
+                    limit: batch.cursor_limit(&slot.body),
                     it: it.clone(),
                     want,
                     at,

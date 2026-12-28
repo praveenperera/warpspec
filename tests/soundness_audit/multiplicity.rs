@@ -999,3 +999,53 @@ Next == x < 3 /\ P(x >= 0 \/ {alternative})
         }
     }
 }
+
+/// Continued searches retain each generated copy for replay on both runners
+#[cfg(target_os = "linux")]
+#[test]
+fn continued_searches_bound_the_evidence_for_one_parent() {
+    use crate::harness::{limit_address_space, warpspec};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, width, step, bad) in [
+        ("PackedFits", 1023, "x' = 1", 1),
+        ("ExistsCompute1024", 1024, "x' = x + 1", 1),
+        ("ExistsPair1024", 1024, r"x' \in {1,2}", 2),
+        ("PackedSmall", 3, "x' = 1", 1),
+    ] {
+        let forks = WIDE.replace("1024", &width.to_string());
+        let model = forking(name, &forks, &format!("x # {bad}")).replace("x' = 1", step);
+        let (tla, cfg) = write_spec(dir.path(), name, &model, CFG);
+        for backend in ["jit", "rustc"] {
+            let mut command = warpspec(&[
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--continue",
+                "--json",
+            ]);
+            let out = limit_address_space(&mut command, 5 << 30).output().unwrap();
+            let v = json(&out);
+            let at = format!("{name} {backend}: {v}");
+            if width == 3 {
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(crate::harness::counts(&v), (2, 28, 2), "{at}");
+                assert_eq!(xs(&v), [0, 1], "{at}");
+            } else {
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
+                    assert!(v[field].is_null(), "{at}");
+                }
+            }
+        }
+    }
+}

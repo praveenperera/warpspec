@@ -314,6 +314,8 @@ pub enum Role {
 /// The cursor of a slot walk: the emission it returns at and the one it is at
 #[derive(Clone)]
 pub struct Cursor {
+    /// The slot's share of the evidence retained for a continued search
+    pub limit: Option<u64>,
     pub it: StagedLocal,
     pub want: StagedLocal,
     pub at: StagedLocal,
@@ -1017,7 +1019,7 @@ impl<'m> Ctx<'m> {
         // candidate before the fork stop, without materializing the rest of a wide family
         let end = wide.clone().select(TypedVal::lit(1u64), copies.get());
         if let Some(sink) = &self.sink
-            && let Batch::CountUntil(limit) = sink.batch
+            && let Some(limit) = sink.batch.sink_limit()
         {
             // the sum of a u32 count and a packed count always fits in u64
             let total = sink.count.get().cast::<u64>().wrapping_add(end.clone());
@@ -1368,7 +1370,7 @@ impl<'m> Ctx<'m> {
         let Some(sink) = &self.sink else {
             return bug("a search walk without a sink");
         };
-        if let Batch::CountUntil(limit) = sink.batch {
+        if let Some(limit) = sink.batch.sink_limit() {
             self.guard_fail(
                 b,
                 sink.count.get().lt(TypedVal::lit(limit)).into_val(),
@@ -1430,6 +1432,9 @@ impl<'m> Ctx<'m> {
                 let here = c.at.get().eq(c.want.get())?;
                 carry(|k| {
                     b.if_then(here, |b| {
+                        if let Some(limit) = c.limit {
+                            k.hold(self.guard_fail(b, c.at.get().lt(u64v(limit))?, None))?;
+                        }
                         if keyed {
                             k.hold(self.view_checks(b))?;
                         }

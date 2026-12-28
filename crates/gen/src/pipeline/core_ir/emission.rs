@@ -4,6 +4,9 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use warpspec_abi::wire::claim;
+use warpspec_sema::startup::ExpansionPolicy;
+
 use super::{
     Action, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Domain, Generated, Judge,
     LoopPlan, Node, Slot, Sort, Stmt, TempId, needs_runtime,
@@ -141,6 +144,8 @@ pub(crate) struct Factor<'a> {
 /// A Cartesian product of total filters, with one identical emission per success
 pub(crate) struct Repeated<'a> {
     pub(crate) copies: u32,
+    /// Includes the full size of each filtered axis, capped at packed overflow
+    max_copies: u32,
     pub(crate) reads: Vec<&'a Stmt>,
     pub(crate) factors: Vec<Factor<'a>>,
     pub(crate) state: &'a [CoreVal],
@@ -159,6 +164,7 @@ fn repeated(mut body: &Action) -> Option<Repeated<'_>> {
         CoreVal::Dynamic(id, sort) => *sort == Sort::Int && !local.contains(id),
     };
     let mut copies = 1;
+    let mut max_copies = 1;
     let mut factors = Vec::new();
     while let Action::ForEach { plan, body: inner } = body {
         let [bound] = plan.bounds.as_slice() else {
@@ -176,6 +182,7 @@ fn repeated(mut body: &Action) -> Option<Repeated<'_>> {
         local.insert(bound.elem);
         body = inner;
         let size = u32::try_from(members.len()).ok()?;
+        max_copies = warpspec_abi::packed::multiply_copies(max_copies, size);
         if let Action::Do(stmts, rest) = body {
             let (stmt, before) = stmts.split_last()?;
             let Stmt::Let {
@@ -240,13 +247,14 @@ fn repeated(mut body: &Action) -> Option<Repeated<'_>> {
     };
     state.iter().all(|v| outer(v, &local)).then_some(Repeated {
         copies,
+        max_copies,
         reads,
         factors,
         state,
     })
 }
 
-/// Room for packed state words in one parent's buffered successor batch.
+/// Room for state words and any claim entries in one parent's successor batch.
 /// The ABI's multiplicity field bounds a count, not the space for its copies
 const BATCH_WORDS: u32 = 64 * 1024 * 1024 / 8;
 
@@ -256,20 +264,48 @@ const BATCH_WORDS: u32 = 64 * 1024 * 1024 / 8;
 pub(crate) enum Batch {
     Unchecked,
     CountUntil(u32),
+    Recorded { limit: u32, per_slot: u64 },
 }
 
 impl Batch {
+    pub(crate) fn sink_limit(self) -> Option<u32> {
+        match self {
+            Self::Unchecked => None,
+            Self::CountUntil(limit) | Self::Recorded { limit, .. } => Some(limit),
+        }
+    }
+
+    /// Ordered replay visits slots independently, each with its own ordinal
+    pub(crate) fn cursor_limit(self, body: &Emission<'_>) -> Option<u64> {
+        if let Self::Recorded { per_slot, .. } = self
+            && let Emission::Walk(action) = body
+            && emissions(action).is_none()
+        {
+            return Some(per_slot);
+        }
+        None
+    }
+
     pub(crate) fn plan(
         slots: &[ExecutableSlot<'_>],
         words: u64,
         sink: SuccessorSink,
+        expansion: ExpansionPolicy,
     ) -> Result<Self, super::DeclineReason> {
-        if sink == SuccessorSink::Streaming {
-            return Ok(Self::Unchecked);
-        }
+        // continued searches retain a claim entry for every copy, even on a
+        // streaming runner. Their ordered walk bypasses the ordinary sink
+        let words = match expansion {
+            ExpansionPolicy::StopOnViolation if sink == SuccessorSink::Streaming => {
+                return Ok(Self::Unchecked);
+            }
+            ExpansionPolicy::StopOnViolation => words,
+            ExpansionPolicy::Continue => {
+                words.saturating_add(size_of::<claim::Emission>().div_ceil(size_of::<u64>()) as u64)
+            }
+        };
         let limit = BATCH_WORDS / u32::try_from(words).unwrap_or(u32::MAX).max(1);
         let mut total = 0u64;
-        let mut batch = Self::Unchecked;
+        let mut dynamic = 0u64;
         for slot in slots {
             let count = match &slot.body {
                 Emission::Walk(action) => emissions(action),
@@ -277,11 +313,14 @@ impl Batch {
                 // packed slot knows its full count before copying, so even a
                 // large product can wait until the search reaches that slot
                 Emission::Packed(p) if p.copies > warpspec_abi::MULT_MAX => Some(1),
+                Emission::Packed(p) if expansion == ExpansionPolicy::Continue => {
+                    Some(u64::from(p.max_copies))
+                }
                 Emission::Packed(_) => None,
             };
             match count {
                 Some(n) => total = total.saturating_add(n),
-                None => batch = Self::CountUntil(limit),
+                None => dynamic += 1,
             }
         }
         if total > u64::from(limit) {
@@ -291,7 +330,16 @@ impl Batch {
                 ),
             });
         }
-        Ok(batch)
+        if dynamic == 0 {
+            return Ok(Self::Unchecked);
+        }
+        Ok(match expansion {
+            ExpansionPolicy::StopOnViolation => Self::CountUntil(limit),
+            ExpansionPolicy::Continue => Self::Recorded {
+                limit,
+                per_slot: (u64::from(limit) - total) / dynamic,
+            },
+        })
     }
 }
 
