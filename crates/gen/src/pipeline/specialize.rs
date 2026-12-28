@@ -94,6 +94,8 @@ pub(super) const UNROLLS: [usize; 3] = [MAX_UNROLL, 16, 2];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InitExpansion {
     Standard,
+    /// Expansion ran out inside a binding the continuation may only store
+    CanShare,
     ShareStored,
 }
 
@@ -220,7 +222,7 @@ fn initialize<'a>(
             Ok(action) => return Ok((s, action)),
             // register reads may have folded to constants before we see the continuation
             Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))))
-                if *expansion == InitExpansion::Standard
+                if s.init_expansion == InitExpansion::CanShare
                     && !facts.effects.at(init.id()).any()
                     && input
                         .checks

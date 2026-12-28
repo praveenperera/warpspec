@@ -350,7 +350,7 @@ fn ewd840_preserves_initial_order_and_both_temporal_checks() {
 }
 
 #[test]
-fn a_filtered_initial_product_stops_before_a_third_expansion() {
+fn a_filtered_initial_product_needs_no_repeat_expansion() {
     use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
     on_checker_stack(|| {
         let dir = "corpus/examples/specifications/Bakery-Boulangerie";
@@ -362,9 +362,9 @@ fn a_filtered_initial_product_stops_before_a_third_expansion() {
             return;
         }
         let case = Case::repo(dir, "MCBakery", "MCBakery");
-        // two attempts take 484 polls on this input. A third would take over 700
+        // one attempt takes about 240 polls and a second would take over 480
         let control = StopsAfter {
-            left: Cell::new(600),
+            left: Cell::new(350),
             halt: Halt::Deadline,
         };
         assert!(matches!(
