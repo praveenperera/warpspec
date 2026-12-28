@@ -104,7 +104,8 @@ fn agrees(name: &str, tla: &str, cfg: &str, modes: &[&[&str]], tlc: &Tlc) {
                 assert_eq!(totals(&v), c.map(Value::from), "{at}: {v}");
             }
             if let Some(c) = tlc.stats {
-                let got = ["generated", "distinct", "depth"].map(|k| v["stats"][k].clone());
+                let got = ["generated", "distinct", "depth"]
+                    .map(|k| crate::harness::closing(&v)[k].clone());
                 assert_eq!(got, c.map(Value::from), "{at}: {v}");
             }
             if let Some(t) = tlc.trace

@@ -507,7 +507,7 @@ Inv == x = 0
         let trace = [value!({"x": "0"}), value!({"x": "1"})];
         let want = Answer::violated("Inv", (1, 2, 1), &trace).printing(&["\"A\""; 3]);
         assert_answer(b, out.status.code(), &v, &want);
-        assert_eq!(v["stats"]["queue"], 0, "{b}: {v}");
+        assert_eq!(crate::harness::closing(&v)["queue"], 0, "{b}: {v}");
     }
 }
 

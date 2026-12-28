@@ -400,9 +400,9 @@ P == [][x' # 2]_x
             assert_eq!(v["violation"]["kind"], "action", "{at}");
             assert_eq!(v["violation"]["property"], "P", "{at}");
             assert_eq!(trace(&v), [json!(0), json!(2)], "{at}");
-            assert_eq!(v["stats"]["generated"], 4, "{at}");
-            assert_eq!(v["stats"]["distinct"], 3, "{at}");
-            assert_eq!(v["stats"]["depth"], 2, "{at}");
+            assert_eq!(crate::harness::closing(&v)["generated"], 4, "{at}");
+            assert_eq!(crate::harness::closing(&v)["distinct"], 3, "{at}");
+            assert_eq!(crate::harness::closing(&v)["depth"], 2, "{at}");
             assert_eq!(stopped(&v), (4, 3, 1, 2), "{at}");
         }
 
@@ -746,5 +746,60 @@ C == x > 1
             text.contains("The depth of the complete state graph search is 1."),
             "{at}"
         );
+    }
+}
+
+/// Several wide levels with many successors give every backend enough work
+/// to share. A single path never does, even with the same pool size
+#[test]
+fn worker_counts_measure_shared_batches_not_requested_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body, expected) in [
+        (
+            "Wide",
+            r"VARIABLES x, y, z
+Init == x \in 0..31 /\ y \in 0..31 /\ z = 0
+Next == x' \in 0..31 /\ y' = y /\ z' = (z + 1) % 5",
+            (5120, 164864, 5),
+        ),
+        (
+            "Narrow",
+            "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x",
+            (2, 3, 2),
+        ),
+    ] {
+        let tla = format!("---- MODULE {name} ----\nEXTENDS Naturals\n{body}\n====\n");
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", "jit", "rustc"] {
+            for threads in ["1", "4"] {
+                let out = run(&[
+                    "check",
+                    arg(&spec),
+                    arg(&cfg),
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--threads",
+                    threads,
+                    "--json",
+                ]);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(0), "{v}");
+                assert_eq!(v["cpu_backend"], backend, "{v}");
+                assert_eq!(crate::harness::counts(&v), expected, "{v}");
+                let ran = v["workers_ran"].as_u64().expect("measured workers");
+                let batches = v["parallel_batches"].as_u64().expect("measured batches");
+                if name == "Wide" && threads == "4" {
+                    assert!((2..=4).contains(&ran) && batches > 0, "{v}");
+                } else {
+                    assert_eq!((ran, batches), (1, 0), "{v}");
+                }
+            }
+        }
     }
 }

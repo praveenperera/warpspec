@@ -148,7 +148,12 @@ fn check_view((expr, want): (&str, ViewResult)) {
             for (backend, extra) in answers {
                 let (code, v) = run_view(&tla, backend, extra);
                 let at = format!("{expr} on {backend} {extra:?}");
-                Answer::new(75, (0, 1, 1)).assert(&at, code, &v);
+                let mut answer = Answer::new(75, (0, 1, 1));
+                if extra.is_empty() {
+                    answer = answer.trace(&["x = 0"]);
+                }
+                answer.assert(&at, code, &v);
+                assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
                 assert!(v["violation"].is_null(), "{at}: {v}");
             }
         }

@@ -11,13 +11,18 @@ use serde_json::json;
 use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
 
 #[test]
-fn register_reads_and_asserts_exit_as_tlc_exits() {
+fn an_unset_register_fails_in_the_step_and_its_replay() {
     let first = [json!({"x": 0})];
     assert_every_run(
         "GetUnset",
         &[],
         &Expect::everywhere(Tlc::Successor(75, "next_evaluation", &first)),
     );
+}
+
+#[test]
+fn register_reads_and_asserts_exit_as_tlc_exits() {
+    let first = [json!({"x": 0})];
     assert_every_run(
         "BadAssert",
         &[],

@@ -163,6 +163,19 @@ fn safety_temporal_properties_match_tlc_phase_and_exit_code_across_backends() {
                 "--json",
             ]);
             let v = json(&out);
+            if want_exit == 76 {
+                // TLC reports the invariant error and a second, finite counterexample.
+                // A single-error report cannot carry the two traces
+                super::tableau_constants::refused(out.status.code(), &v, backend);
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("second error"),
+                    "{name} [{backend}]: {v}"
+                );
+                continue;
+            }
             assert_eq!(
                 out.status.code(),
                 Some(want_exit),
@@ -187,16 +200,35 @@ fn safety_temporal_properties_match_tlc_phase_and_exit_code_across_backends() {
                     "{name} [{backend}] must not be lasso: {v}"
                 );
                 if let Some((gen_want, dist_want)) = want_counts {
-                    let s = if v["stopped_bfs"].is_object() {
-                        &v["stopped_bfs"]
-                    } else {
-                        &v["stats"]
-                    };
+                    let s = crate::harness::closing(&v);
                     assert_eq!(s["generated"], gen_want, "{name} [{backend}]: {v}");
                     assert_eq!(s["distinct"], dist_want, "{name} [{backend}]: {v}");
                 }
             }
         }
+    }
+
+    // without the second failure every backend must report the first trace in full
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "InvOnly",
+        &format!(
+            "---- MODULE InvOnly ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == {inv_fail}\n====\n"
+        ),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+        assert_eq!(code, Some(76), "{backend}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{backend}: {v}");
+        assert_eq!(counts(&v), (3, 3, 3), "{backend}: {v}");
+        let trace: Vec<_> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["vars"]["x"].as_u64().unwrap())
+            .collect();
+        assert_eq!(trace, [0, 1, 2], "{backend}: {v}");
     }
 
     // Storage mode parity (`--spill <dir> --spill-ram 0`) on `L :: [](x = 0)`
@@ -234,11 +266,7 @@ fn safety_temporal_properties_match_tlc_phase_and_exit_code_across_backends() {
             .map(|s| s["vars"]["x"].as_i64().unwrap())
             .collect();
         assert_eq!(trace, vec![0, 1], "{backend} --spill trace: {v}");
-        let s = if v["stopped_bfs"].is_object() {
-            &v["stopped_bfs"]
-        } else {
-            &v["stats"]
-        };
+        let s = crate::harness::closing(&v);
         assert_eq!(s["generated"], 3, "{backend} --spill counts: {v}");
         assert_eq!(s["distinct"], 3, "{backend} --spill counts: {v}");
     }
@@ -1954,11 +1982,7 @@ fn a_property_that_folds_to_false_is_decided_on_the_first_expansion() {
             assert_eq!(code, Some(exit), "{at}");
             assert_eq!(v["result"], "violation", "{at}");
             assert_eq!(v["violation"]["property"], "Prop", "{at}");
-            let stats = if v["stopped_bfs"].is_object() {
-                &v["stopped_bfs"]
-            } else {
-                &v["stats"]
-            };
+            let stats = crate::harness::closing(&v);
             assert_eq!(
                 (stats["generated"].as_u64(), stats["distinct"].as_u64()),
                 (Some(totals.0), Some(totals.1)),
@@ -2002,9 +2026,8 @@ FalseSpec == Plain /\ Folded
         ("Plain", "Other", 255, 255),
         ("Plain", "Other Taut", 255, 255),
         ("Plain", "Taut Other", 255, 255),
-        // TLC's exit 77 for a tautology, which the interpreter refuses
-        ("FalseSpec", "Other", 1, 0),
-        ("FalseSpec", "Other Folded", 1, 0),
+        ("FalseSpec", "Other", 77, 0),
+        ("FalseSpec", "Other Folded", 77, 0),
     ];
     let simulation = [
         "--simulate",
@@ -2024,7 +2047,7 @@ FalseSpec == Plain /\ Folded
             for backend in BACKENDS.into_iter().chain(["interp"]) {
                 let (code, v) = crate::support::check(&spec, &conf, backend, extra);
                 let at = format!("{behavior} with {props} on {backend} {extra:?}: {v}");
-                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                if exit != 77 && matches!(backend, "jit" | "rustc") && code == Some(1) {
                     assert_eq!(v["result"], "stopped", "{at}");
                     assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                     assert!(v["violation"].is_null() && v["trace"].is_null(), "{at}");
@@ -2036,11 +2059,7 @@ FalseSpec == Plain /\ Folded
                         assert_eq!(v["violation"]["property"], "Folded", "{at}");
                         assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}");
                         assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}");
-                        let stats = if v["stopped_bfs"].is_object() {
-                            &v["stopped_bfs"]
-                        } else {
-                            &v["stats"]
-                        };
+                        let stats = crate::harness::closing(&v);
                         assert_eq!(stats["generated"], 2, "{at}");
                         assert_eq!(stats["distinct"], 2, "{at}");
                     }
@@ -2049,7 +2068,15 @@ FalseSpec == Plain /\ Folded
                         assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
                         assert!(v["trace"].is_null() && v["lasso_trace"].is_null(), "{at}");
                     }
-                    1 => assert_eq!(v["error"]["reason"], "unsupported", "{at}"),
+                    77 => {
+                        assert_eq!(v["error"]["kind"], "tautology", "{at}");
+                        assert!(
+                            v["violation"].is_null()
+                                && v["trace"].is_null()
+                                && v["stats"].is_null(),
+                            "{at}"
+                        );
+                    }
                     _ => assert!(v["violation"].is_null() && v["error"].is_null(), "{at}"),
                 }
             }
@@ -2238,14 +2265,19 @@ fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
             let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".into()]);
             // no compiled value holds a set of an integer and a string, and no compiled search
             // checks a safety-temporal PROPERTY under a VIEW
+            if view.is_empty() && matches!(backend, "jit" | "rustc") {
+                use super::evaluation_order::{Decline, assert_declined};
+                assert_declined(backend, code, &v, Decline::RuntimeSort);
+                continue;
+            }
             let Some(exit) = exit.filter(|_| !matches!(backend, "jit" | "rustc")) else {
                 super::tableau_constants::refused(code, &v, backend);
                 continue;
             };
             assert_eq!(code, Some(exit), "{backend}: {v}");
-            assert_eq!(v["stats"]["generated"], count, "{v}");
-            assert_eq!(v["stats"]["distinct"], count, "{v}");
-            assert_eq!(v["stats"]["queue"], 1, "{v}");
+            assert_eq!(crate::harness::closing(&v)["generated"], count, "{v}");
+            assert_eq!(crate::harness::closing(&v)["distinct"], count, "{v}");
+            assert_eq!(crate::harness::closing(&v)["queue"], 1, "{v}");
             assert_eq!(v["trace"].as_array().unwrap().len(), 1);
             assert_eq!(v["trace"][0]["vars"]["x"], 0);
             assert_eq!(v["prints"], json!([]));
