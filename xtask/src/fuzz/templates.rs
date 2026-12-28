@@ -1175,6 +1175,9 @@ pub struct SkipReason {
     pub detail: &'static str,
 }
 
+const TEMPORAL_STRATUM: u64 = 3 << 62;
+const WIDE_KEY: u64 = 1 << 63;
+
 impl Template {
     /// The adversarial families, without the random generator
     pub const ADVERSARIAL: [Template; 24] = [
@@ -1341,11 +1344,13 @@ impl Template {
     /// Derive the recorded case seed without depending on campaign size or other results
     pub fn case_seed(self, campaign: u64, index: u64) -> u64 {
         let seed = spec::spec_seed(campaign, index);
-        if self == Self::Temporal {
+        match self {
             // cycle the high two bits so every fourth case exercises a wide safety search
-            (seed & !TEMPORAL_STRATUM) | (index << 62)
-        } else {
-            seed
+            Self::Temporal => (seed & !TEMPORAL_STRATUM) | (index << 62),
+            // register writes can also rule out continuation and depth-first comparisons
+            Self::TlcgetKey if index.is_multiple_of(2) => seed | WIDE_KEY,
+            Self::TlcgetKey => seed & !WIDE_KEY,
+            _ => seed,
         }
     }
 
@@ -1373,6 +1378,7 @@ impl Template {
                 wide_temporal(&mut rng)
             }
             Template::Temporal => temporal_spec(&mut rng),
+            Template::TlcgetKey if seed & WIDE_KEY != 0 => wide_tlcget(&mut rng),
             Template::TlcgetKey => tlcget_key_spec(&mut rng),
             Template::RuntimeClassSet => runtime_class_set_spec(&mut rng),
             Template::SetQuantifier => set_quantifier_spec(&mut rng),
@@ -4177,6 +4183,29 @@ Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
     }
 }
 
+// read the final counts after expanding a wide frontier without serializing
+// the search on a register. Several parents may claim the same successor
+fn wide_tlcget(rng: &mut Rng) -> TextSpec {
+    let width = rng.range(40, 80);
+    let targets = rng.range(1, width);
+    let distinct = width + targets;
+    let mut case = small_case(
+        "",
+        format!(
+            r#"Init == x \in 1..{width}
+Next == IF x <= {width} THEN x' = {width} + 1 + (x % {targets}) ELSE UNCHANGED x
+Inv == x \in 1..{distinct}
+Post == TLCGet("level") = 0 /\ TLCGet("stats").initial = {width}
+        /\ TLCGet("stats").distinct = {distinct}"#
+        ),
+        "INVARIANT Inv\nPOSTCONDITION Post\n",
+        false,
+        "tlcget_key",
+    );
+    case.features.insert("wide_stats");
+    case
+}
+
 /// `TLCGet` of an argument that is no string or nonnegative integer, a constant or a value
 /// drawn from the state, read where the state reaches `x = at`: in an invariant on a kept or
 /// a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`. TLC's `TLCGetEval` fails
@@ -5141,8 +5170,6 @@ Taut == IF TRUE THEN TRUE ELSE <>FALSE
     }
 }
 
-const TEMPORAL_STRATUM: u64 = 3 << 62;
-
 // full liveness graphs need serial expansion. These state and action properties
 // instead reach a wide frontier before a possible failure on the next step
 fn wide_temporal(rng: &mut Rng) -> TextSpec {
@@ -5877,6 +5904,27 @@ mod tests {
                 })
                 .collect();
             assert_eq!(wide, [3, 7, 11, 15, 19, 23]);
+        }
+    }
+
+    #[test]
+    fn tlcget_campaigns_include_stateless_wide_searches_at_fixed_indices() {
+        for campaign in [1, 7, 42, 100, 15838] {
+            let template = Template::TlcgetKey;
+            let wide: Vec<_> = (0..200)
+                .filter(|&index| {
+                    let case = template
+                        .generate(template.case_seed(campaign, index))
+                        .unwrap();
+                    if !case.features.contains("wide_stats") {
+                        return false;
+                    }
+                    assert!(case.module.contains(r#"TLCGet("stats").distinct"#));
+                    assert!(!case.module.contains("TLCSet"));
+                    true
+                })
+                .collect();
+            assert_eq!(wide, (0..200).step_by(2).collect::<Vec<_>>());
         }
     }
 

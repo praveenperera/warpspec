@@ -296,7 +296,9 @@ Every selected check that the template does not skip is mandatory unless `--opti
 
 For `threads-interp` on `temporal` and `tlcget-key`, liveness graphs and stateful registers can require serial evaluation. By default the check requires comparisons with the four-worker configuration on at least half the eligible inputs, rounded up, and at least `--min-compared`. An answer with `threads: 1` or an evaluation error before search is ineligible only if it agrees with TLC. It remains `unsupported/no_workers` in the totals. The summary expresses this requirement as a minimum count. An explicit `--min-coverage` applies to all attempts.
 
-Every fourth `temporal` case checks a state or action property without a liveness graph. It creates 40 to 80 states at the second level before a possible failure at the third. This gives each 25-case campaign six wide searches. The seed and index determine these cases before any check runs. A rerun with `--only` generates the same model.
+Every fourth `temporal` case checks a state or action property without a liveness graph. It creates 40 to 80 states at the second level before a possible failure at the third. This gives each 25-case campaign six wide searches.
+
+Even-numbered `tlcget-key` cases start with 40 to 80 states and can send multiple parents to the same successor. A postcondition checks `TLCGet("level")` and the initial and distinct counts in `TLCGet("stats")` without a shared register. Odd-numbered cases retain the mix of invalid keys, registers and startup effects. Both templates select cases by seed and index before any check runs. A rerun with `--only` generates the same model.
 
 The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing its threshold. A campaign with zero comparisons still fails.
 
