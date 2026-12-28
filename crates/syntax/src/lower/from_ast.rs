@@ -1005,13 +1005,59 @@ impl Lowerer<'_> {
 
 /// `f[x \in S, ...] == e`, as [`super::lower`] describes
 fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool) -> Vec<Arc<Def>> {
+    fn binds_name(bs: &[Bound], n: &str) -> bool {
+        bs.iter().any(|b| b.names.iter().any(|x| x == n))
+    }
     fn mentions(a: &Ast, n: &str) -> bool {
         match a {
-            Ast::Ident(x) | Ast::Apply(x, _) if x == n => true,
+            Ast::Ident(x) => x == n,
+            Ast::Apply(x, args) => x == n || args.iter().any(|c| mentions(c, n)),
+            Ast::Quant(_, bs, body) | Ast::FuncCons(bs, body) | Ast::SetMap(body, bs) => {
+                bs.iter().any(|b| mentions(&b.set, n)) || (!binds_name(bs, n) && mentions(body, n))
+            }
+            Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
+                mentions(&b.set, n) || (!b.names.iter().any(|x| x == n) && mentions(body, n))
+            }
+            Ast::Lambda(ps, body) => !ps.iter().any(|p| p == n) && mentions(body, n),
+            Ast::Let(defs, body) => {
+                let mut shadowed = defs.iter().any(|d| d.in_recursive && d.name == n);
+                for d in defs {
+                    if !shadowed && !d.params.iter().any(|p| p == n) && mentions(&d.body, n) {
+                        return true;
+                    }
+                    if d.name == n {
+                        shadowed = true;
+                    }
+                }
+                !shadowed && mentions(body, n)
+            }
+            Ast::LetInstance(inst, body) => {
+                let subs_mention = !inst.params.iter().any(|(p, _)| p == n)
+                    && inst.subs.iter().any(|(_, e)| mentions(e, n));
+                subs_mention || (inst.name != n && mentions(body, n))
+            }
             _ => children(a).into_iter().any(|c| mentions(c, n)),
         }
     }
     fn rewrite(a: &Ast, f: &str, app: &str, whole: &impl Fn(&Name) -> Ast) -> Ast {
+        let map_bounds = |bs: &[Bound]| -> Vec<Bound> {
+            bs.iter()
+                .map(|b| Bound {
+                    names: b.names.clone(),
+                    tuple: b.tuple,
+                    set: rewrite(&b.set, f, app, whole),
+                    shares_set: b.shares_set,
+                })
+                .collect()
+        };
+        let map_bound = |b: &Bound| -> Box<Bound> {
+            Box::new(Bound {
+                names: b.names.clone(),
+                tuple: b.tuple,
+                set: rewrite(&b.set, f, app, whole),
+                shares_set: b.shares_set,
+            })
+        };
         match a {
             Ast::App(g, args) => match &**g {
                 Ast::Ident(x) if x == f => {
@@ -1027,6 +1073,111 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
                 _ => map_children(a, &mut |c| rewrite(c, f, app, whole)),
             },
             Ast::Ident(x) if x == f => whole(x),
+            Ast::Quant(forall, bs, body) => {
+                let new_bs = map_bounds(bs);
+                let new_body = if binds_name(bs, f) {
+                    body.clone()
+                } else {
+                    Box::new(rewrite(body, f, app, whole))
+                };
+                Ast::Quant(*forall, new_bs, new_body)
+            }
+            Ast::FuncCons(bs, body) => {
+                let new_bs = map_bounds(bs);
+                let new_body = if binds_name(bs, f) {
+                    body.clone()
+                } else {
+                    Box::new(rewrite(body, f, app, whole))
+                };
+                Ast::FuncCons(new_bs, new_body)
+            }
+            Ast::SetMap(body, bs) => {
+                let new_body = if binds_name(bs, f) {
+                    body.clone()
+                } else {
+                    Box::new(rewrite(body, f, app, whole))
+                };
+                let new_bs = map_bounds(bs);
+                Ast::SetMap(new_body, new_bs)
+            }
+            Ast::Choose(b, body) => {
+                let new_b = map_bound(b);
+                let new_body = if b.names.iter().any(|x| x == f) {
+                    body.clone()
+                } else {
+                    Box::new(rewrite(body, f, app, whole))
+                };
+                Ast::Choose(new_b, new_body)
+            }
+            Ast::SetFilter(b, body) => {
+                let new_b = map_bound(b);
+                let new_body = if b.names.iter().any(|x| x == f) {
+                    body.clone()
+                } else {
+                    Box::new(rewrite(body, f, app, whole))
+                };
+                Ast::SetFilter(new_b, new_body)
+            }
+            Ast::Lambda(ps, body) => {
+                if ps.iter().any(|p| p == f) {
+                    a.clone()
+                } else {
+                    Ast::Lambda(ps.clone(), Box::new(rewrite(body, f, app, whole)))
+                }
+            }
+            Ast::Let(defs, body) => {
+                let mut shadowed = defs.iter().any(|d| d.in_recursive && d.name == f);
+                let new_defs = defs
+                    .iter()
+                    .map(|d| {
+                        let out = if !shadowed && !d.params.iter().any(|p| p == f) {
+                            Arc::new(Def {
+                                name: d.name.clone(),
+                                params: d.params.clone(),
+                                op_arity: d.op_arity.clone(),
+                                body: rewrite(&d.body, f, app, whole),
+                                in_recursive: d.in_recursive,
+                                instance: d.instance,
+                                origin: d.origin.clone(),
+                            })
+                        } else {
+                            d.clone()
+                        };
+                        if d.name == f {
+                            shadowed = true;
+                        }
+                        out
+                    })
+                    .collect();
+                let new_body = if shadowed {
+                    body.clone()
+                } else {
+                    Box::new(rewrite(body, f, app, whole))
+                };
+                Ast::Let(new_defs, new_body)
+            }
+            Ast::LetInstance(inst, body) => {
+                let new_subs = if inst.params.iter().any(|(p, _)| p == f) {
+                    inst.subs.clone()
+                } else {
+                    inst.subs
+                        .iter()
+                        .map(|(x, e)| (x.clone(), rewrite(e, f, app, whole)))
+                        .collect()
+                };
+                let new_body = if inst.name == f {
+                    body.clone()
+                } else {
+                    Box::new(rewrite(body, f, app, whole))
+                };
+                Ast::LetInstance(
+                    Box::new(Instance {
+                        subs: new_subs,
+                        ..(**inst).clone()
+                    }),
+                    new_body,
+                )
+            }
             _ => map_children(a, &mut |c| rewrite(c, f, app, whole)),
         }
     }
@@ -1099,19 +1250,27 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
             }));
         }
     }
-    let body = if mentions(&body, &name) {
+    let body = if !binds_name(&bounds, &name) && mentions(&body, &name) {
         rewrite(&body, &name, &app, &|x| whole_with(x.copied_as(&app)))
     } else {
         body
     };
-    // an argument outside the domain is an error, as in TLC: a CASE no arm matches
-    let in_domain = Ast::And(
-        bounds
-            .iter()
-            .enumerate()
-            .map(|(j, b)| Ast::Bin("\\in", Box::new(part(j)), Box::new(b.set.clone())))
-            .collect(),
-    );
+    // an argument outside the domain is an error, as in TLC: a CASE no arm matches;
+    // multi-argument functions check membership in the Cartesian product so non-tuples and
+    // wrong-length tuples are rejected
+    let in_domain = if bounds.len() == 1 {
+        Ast::And(vec![Ast::Bin(
+            "\\in",
+            Box::new(arg),
+            Box::new(bounds[0].set.clone()),
+        )])
+    } else {
+        Ast::Bin(
+            "\\in",
+            Box::new(arg),
+            Box::new(Ast::Product(bounds.iter().map(|b| b.set.clone()).collect())),
+        )
+    };
     let app_body = Ast::Case(vec![(in_domain, Ast::Let(lets, Box::new(body)))], None);
     vec![
         Arc::new(Def {

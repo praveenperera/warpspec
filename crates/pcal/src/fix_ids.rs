@@ -128,10 +128,14 @@ impl Fixer<'_> {
                 }
             }
             Stmt::Return(s) => {
-                s.from = self.st.use_this(SymType::Procedure, &s.from, context);
+                if let Some(from) = &mut s.from {
+                    *from = self.st.use_this(SymType::Procedure, from, context);
+                }
             }
             Stmt::CallReturn(s) => {
-                s.from = self.st.use_this(SymType::Procedure, &s.from, context);
+                if let Some(from) = &mut s.from {
+                    *from = self.st.use_this(SymType::Procedure, from, context);
+                }
                 s.to = self.st.use_this(SymType::Procedure, &s.to, context);
                 for arg in &mut s.args {
                     self.fix_expr(arg, context)?;

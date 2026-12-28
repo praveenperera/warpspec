@@ -800,8 +800,7 @@ pair[a, b \in Nat] == a + b
             Box::new(bin("*", id("n"), id("n")))
         )
     );
-    // two bounds take the argument apart as a pair
-    let nth = |i| Ast::App(Box::new(arg.clone()), vec![num(i)]);
+    // two bounds check exact Cartesian product membership and take the argument apart as a pair
     assert_eq!(
         *body(&m, "pair"),
         Ast::FuncCons(
@@ -814,10 +813,7 @@ pair[a, b \in Nat] == a + b
     };
     assert_eq!(
         arms[0].0,
-        Ast::And(vec![
-            bin("\\in", nth(1), nat.clone()),
-            bin("\\in", nth(2), nat)
-        ])
+        bin("\\in", arg, Ast::Product(vec![nat.clone(), nat]))
     );
 }
 
@@ -1108,10 +1104,10 @@ Shadow(F) == F
         "INSTANCE Ops: WITH substitutes F, which Read uses as an operator"
     );
     assert_eq!(ops.constant_arity.get("F"), Some(&1));
-    // F <- F keeps naming the instantiating module's F
+    // F <- F keeps naming the instantiating module's F without emitting a 0-ary helper
     let x = lower::expand(&with(id("F")), std::slice::from_ref(&ops)).unwrap();
-    assert_eq!(x.defs[1].name, "I!Read");
-    assert_eq!(x.defs[1].body, apply("F", vec![num(1)]));
+    assert_eq!(x.defs[0].name, "I!Read");
+    assert_eq!(x.defs[0].body, apply("F", vec![num(1)]));
     // an infix, prefix or postfix operator constant substituted by an operator becomes
     // `I!__sub_op` too, which the applications of its symbol call
     let symbols = lower_src(
@@ -1557,4 +1553,211 @@ fn nested_instance_preserves_substitution_bindings() {
     assert_eq!(out.defs[1].name, "I!J!__sub_c");
     assert_eq!(out.defs[1].instance, InstanceRole::Substitution);
     assert_eq!(out.defs[2].instance, InstanceRole::SubstitutedCopy);
+}
+
+#[test]
+fn function_def_lowering_respects_shadowing_in_all_binders() {
+    let m = lower_src(
+        r#"---- MODULE Shadow ----
+EXTENDS Naturals
+f_let[x \in 1..2] == IF x = 1 THEN 42 ELSE LET f_let == [y \in 1..2 |-> 99] IN f_let[1]
+g_bound[g_bound \in 1..3] == g_bound + 1
+h_tuple[<<h_tuple, y>> \in (1..2) \X (1..2)] == h_tuple + y
+f_seq[x \in 1..2] == IF x = 1 THEN 10 ELSE LET u == f_seq[1]  f_seq == [y \in 1..2 |-> 99]  v == f_seq[1] IN u + v
+f_rec_let[x \in 1..2] == IF x = 1 THEN 10 ELSE LET RECURSIVE f_rec_let(_)  f_rec_let(z) == IF z = 0 THEN 1 ELSE f_rec_let(z - 1) IN f_rec_let(2)
+f_param[x \in 1..2] == IF x = 1 THEN 10 ELSE LET p(f_param) == f_param[1] IN p([y \in 1..2 |-> 99]) + f_param[1]
+f_quant[x \in 1..2] == IF x = 1 THEN {1, 2} ELSE \E f_quant \in f_quant[1] : f_quant = 2
+f_choose[x \in 1..2] == IF x = 1 THEN {1, 2} ELSE CHOOSE f_choose \in f_choose[1] : f_choose = 2
+f_filter[x \in 1..2] == IF x = 1 THEN {1, 2} ELSE {f_filter \in f_filter[1] : f_filter > 1}
+f_map[x \in 1..2] == IF x = 1 THEN {10, 20} ELSE {f_map : f_map \in f_map[1]}
+f_fc[x \in 1..2] == IF x = 1 THEN {1, 2} ELSE [f_fc \in f_fc[1] |-> f_fc + 1]
+f_lam[x \in 1..2] == IF x = 1 THEN 42 ELSE Apply(LAMBDA f_lam : f_lam[1], [y \in 1..2 |-> 99])
+f_linst[x \in 1..2] == IF x = 1 THEN 42 ELSE LET I(f_linst) == INSTANCE Sub WITH c <- f_linst[1] IN f_linst[1]
+===="#,
+    );
+
+    let has_call =
+        |name: &str, callee: &str| lower::pinst::mentions(body(&m, &format!("{name}!app")), callee);
+    let app_inner = |name: &str| -> &Ast {
+        let Ast::Case(arms, None) = body(&m, &format!("{name}!app")) else {
+            panic!("expected CASE for {name}!app")
+        };
+        let Ast::Let(_, inner) = &arms[0].1 else {
+            panic!("expected LET for {name}!app")
+        };
+        inner
+    };
+
+    // shadowed completely: must not rewrite to `!app`
+    assert!(!has_call("f_let", "f_let!app"));
+    assert!(!has_call("g_bound", "g_bound!app"));
+    assert!(!has_call("h_tuple", "h_tuple!app"));
+    assert!(!has_call("f_rec_let", "f_rec_let!app"));
+    assert!(!has_call("f_lam", "f_lam!app"));
+
+    // sequential LET: `u` rewrites to `f_seq!app(1)`, while `v` keeps `f_seq[1]`
+    let Ast::If(_, _, else_branch) = app_inner("f_seq") else {
+        panic!("expected IF for f_seq");
+    };
+    let Ast::Let(defs, _) = else_branch.as_ref() else {
+        panic!("expected LET for f_seq");
+    };
+    assert_eq!(defs[0].body, apply("f_seq!app", vec![num(1)]));
+    assert_eq!(defs[2].body, Ast::App(Box::new(id("f_seq")), vec![num(1)]));
+
+    // LET parameter shadows only inside `p`'s body, not in the LET body
+    let Ast::If(_, _, else_branch) = app_inner("f_param") else {
+        panic!("expected IF for f_param");
+    };
+    let Ast::Let(defs, let_body) = else_branch.as_ref() else {
+        panic!("expected LET for f_param");
+    };
+    assert_eq!(
+        defs[0].body,
+        Ast::App(Box::new(id("f_param")), vec![num(1)])
+    );
+    assert!(lower::pinst::mentions(let_body, "f_param!app"));
+
+    // bound sets evaluate outside the binder while bodies stay shadowed
+    for (name, check) in [
+        (
+            "f_quant",
+            Box::new(|e: &Ast| {
+                let Ast::Quant(false, bs, body) = e else {
+                    panic!("expected Quant: {e:?}");
+                };
+                assert_eq!(bs[0].set, apply("f_quant!app", vec![num(1)]));
+                assert_eq!(**body, bin("=", id("f_quant"), num(2)));
+            }) as Box<dyn Fn(&Ast)>,
+        ),
+        (
+            "f_choose",
+            Box::new(|e: &Ast| {
+                let Ast::Choose(b, body) = e else {
+                    panic!("expected Choose: {e:?}");
+                };
+                assert_eq!(b.set, apply("f_choose!app", vec![num(1)]));
+                assert_eq!(**body, bin("=", id("f_choose"), num(2)));
+            }),
+        ),
+        (
+            "f_filter",
+            Box::new(|e: &Ast| {
+                let Ast::SetFilter(b, body) = e else {
+                    panic!("expected SetFilter: {e:?}");
+                };
+                assert_eq!(b.set, apply("f_filter!app", vec![num(1)]));
+                assert_eq!(**body, bin(">", id("f_filter"), num(1)));
+            }),
+        ),
+        (
+            "f_map",
+            Box::new(|e: &Ast| {
+                let Ast::SetMap(body, bs) = e else {
+                    panic!("expected SetMap: {e:?}");
+                };
+                assert_eq!(bs[0].set, apply("f_map!app", vec![num(1)]));
+                assert_eq!(**body, id("f_map"));
+            }),
+        ),
+        (
+            "f_fc",
+            Box::new(|e: &Ast| {
+                let Ast::FuncCons(bs, body) = e else {
+                    panic!("expected FuncCons: {e:?}");
+                };
+                assert_eq!(bs[0].set, apply("f_fc!app", vec![num(1)]));
+                assert_eq!(**body, bin("+", id("f_fc"), num(1)));
+            }),
+        ),
+    ] {
+        let Ast::If(_, _, else_branch) = app_inner(name) else {
+            panic!("expected IF for {name}");
+        };
+        check(else_branch);
+    }
+
+    // LetInstance param shadows inside WITH substitutions, not in the LET body
+    let Ast::If(_, _, else_branch) = app_inner("f_linst") else {
+        panic!("expected IF for f_linst");
+    };
+    let Ast::LetInstance(inst, let_body) = else_branch.as_ref() else {
+        panic!("expected LetInstance: {else_branch:?}");
+    };
+    assert_eq!(
+        inst.subs[0].1,
+        Ast::App(Box::new(id("f_linst")), vec![num(1)])
+    );
+    assert_eq!(**let_body, apply("f_linst!app", vec![num(1)]));
+}
+
+#[test]
+fn identity_operator_constant_substitution_preserves_higher_order_uses() {
+    let sub = lower_src(
+        r#"---- MODULE Sub ----
+CONSTANT F(_), C
+Apply(Op(_), v) == Op(v)
+Out(v) == Apply(F, v)
+Direct(v) == F(v)
+Val == C
+===="#,
+    );
+    let inst = Instance {
+        name: "I".into(),
+        params: vec![],
+        module: "Sub".into(),
+        subs: vec![("F".into(), id("F")), ("C".into(), id("C"))],
+        local: false,
+    };
+    let x = lower::expand(&inst, std::slice::from_ref(&sub)).unwrap();
+    // 0-ary `C <- C` keeps `I!__sub_C`; operator constant `F <- F` emits no 0-ary `I!__sub_F`
+    assert_eq!(
+        names_of(&x),
+        ["I!__sub_C", "I!Apply", "I!Out", "I!Direct", "I!Val"]
+    );
+    assert_eq!(x.defs[2].body, apply("I!Apply", vec![id("F"), id("v")]));
+    assert_eq!(x.defs[3].body, apply("F", vec![id("v")]));
+    assert_eq!(x.defs[4].body, id("I!__sub_C"));
+}
+
+#[test]
+fn multi_arg_and_tuple_function_domain_guards() {
+    let m = lower_src(
+        r#"---- MODULE MultiDom ----
+EXTENDS Naturals
+f2[x \in 1..2, y \in 3..4] == x + y
+f3[x \in 1..2, y \in 3..4, z \in 5..6] == x + y + z
+ft[<<x, y>> \in (1..2) \X (3..4)] == x + y
+===="#,
+    );
+    let arg = id("$arg");
+    let r = |a, b| bin("..", num(a), num(b));
+
+    let Ast::Case(arms2, None) = body(&m, "f2!app") else {
+        panic!("expected CASE for f2!app")
+    };
+    assert_eq!(
+        arms2[0].0,
+        bin("\\in", arg.clone(), Ast::Product(vec![r(1, 2), r(3, 4)]))
+    );
+
+    let Ast::Case(arms3, None) = body(&m, "f3!app") else {
+        panic!("expected CASE for f3!app")
+    };
+    assert_eq!(
+        arms3[0].0,
+        bin(
+            "\\in",
+            arg.clone(),
+            Ast::Product(vec![r(1, 2), r(3, 4), r(5, 6)])
+        )
+    );
+
+    let Ast::Case(armst, None) = body(&m, "ft!app") else {
+        panic!("expected CASE for ft!app")
+    };
+    assert_eq!(
+        armst[0].0,
+        Ast::And(vec![bin("\\in", arg, Ast::Product(vec![r(1, 2), r(3, 4)]))])
+    );
 }

@@ -385,14 +385,20 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
                 inst.module, inst.module
             ));
         }
-        let name = format!("{owner}!__sub_{x}");
         let arity = constant_arity(group, x);
+        // an identity substitution `F <- F` of an operator constant leaves `F` naming the
+        // instantiating module's operator directly in both calls and higher-order uses, without
+        // emitting a bogus 0-ary `I!__sub_F == F` definition
+        if arity > 0 && matches!(e, Ast::Ident(y) if y == x) {
+            continue;
+        }
+        let name = format!("{owner}!__sub_{x}");
         let (params, body) = match operator_substitute(x, arity, e) {
-            Some((params, body)) if !matches!(e, Ast::Ident(y) if y == x) => {
+            Some((params, body)) => {
                 callable.insert(x.clone());
                 (params, body)
             }
-            _ => (vec![], e.clone()),
+            None => (vec![], e.clone()),
         };
         defs.push(Arc::new(Def {
             name: name.clone(),
