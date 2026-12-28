@@ -665,7 +665,7 @@ impl<'a> Spec<'a> {
                     },
                 )));
             }
-            out.push(Bound::Lazy(LazyArgument::new(a, env)));
+            out.push(Bound::Lazy(LazyArgument::new(a, env, self.loops)));
         }
         Ok(out)
     }

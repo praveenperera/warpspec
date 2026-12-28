@@ -818,7 +818,7 @@ fn assert_full_path(tla: &std::path::Path, cfg: &std::path::Path, backend: &str)
     );
 }
 
-/// A JIT batch must fit before its first candidate can reach the invariant
+/// The first candidate can violate before replay needs a second ordinal
 #[cfg(target_os = "linux")]
 #[test]
 fn existential_products_decline_oversized_successor_batches() {
@@ -846,10 +846,10 @@ fn existential_products_decline_oversized_successor_batches() {
                 let out = limit_address_space(&mut command, 5 << 30).output().unwrap();
                 let v = json(&out);
                 let at = format!("{name} {backend}: {v}");
-                if width == 1024 && backend == "jit" {
+                if width == 1024 && backend == "jit" && bad > 1 {
                     assert_eq!(out.status.code(), Some(1), "{at}");
                     assert_eq!(v["result"], "stopped", "{at}");
-                    assert_eq!(v["error"]["kind"], "generation", "{at}");
+                    assert_eq!(v["error"]["kind"], "runner", "{at}");
                     assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                     for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
                         assert!(v[field].is_null(), "{at}");
@@ -1040,7 +1040,7 @@ fn continued_searches_bound_the_evidence_for_one_parent() {
             } else {
                 assert_eq!(out.status.code(), Some(1), "{at}");
                 assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["kind"], "generation", "{at}");
+                assert_eq!(v["error"]["kind"], "runner", "{at}");
                 assert_eq!(v["error"]["reason"], "unsupported", "{at}");
                 for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
                     assert!(v[field].is_null(), "{at}");
@@ -1048,4 +1048,212 @@ fn continued_searches_bound_the_evidence_for_one_parent() {
             }
         }
     }
+}
+
+/// Generate the device IR only. Neither the JIT's buffer nor a CPU replay
+/// log is part of a device model
+fn gpu_lir(tla: &std::path::Path, cfg: &std::path::Path, name: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(&[
+        "gen",
+        arg(tla),
+        arg(cfg),
+        arg(dir.path()),
+        "--target",
+        "gpu-lir",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
+    let lir = dir.path().join(format!("{name}.gpu.lir"));
+    assert!(lir.metadata().unwrap().len() > 0, "{name}");
+}
+
+#[test]
+fn an_argument_bound_inside_a_loop_is_fresh_on_each_iteration() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, call) in [
+        ("LoopLocal", r"\E i \in s : Send(i = x + 1, i)"),
+        ("LoopShared", r"Across(x >= 0 \/ x >= 0)"),
+    ] {
+        let model = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\ s = {{1, 2, 3}}
+Send(ok, v) == ok /\ x' = IF ok THEN v ELSE x
+Across(ok) == \E i \in s : ok /\ x' = IF i = 1 /\ ok THEN x + 1 ELSE x
+Next == x < 5 /\ s' = s \cup {{x + 4}} /\ {call}
+====
+"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        if name == "LoopLocal" {
+            gpu_lir(&tla, &cfg, name);
+            for backend in [AUTO_COLD, "jit", "rustc"] {
+                let (code, v) = check(&tla, &cfg, backend);
+                Answer::new(0, (6, 6, 6)).assert(backend, code, &v);
+                assert_eq!(v["result"], "ok", "{backend}: {v}");
+            }
+        } else {
+            // the first iteration can cache ok for subsequent action walks
+            for backend in ["jit", "rustc"] {
+                let (code, v) = check(&tla, &cfg, backend);
+                assert_eq!(code, Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped", "{backend}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+                assert!(
+                    v["stats"].is_null() && v["trace"].is_null(),
+                    "{backend}: {v}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn large_domains_only_charge_the_successors_the_search_retains() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, next, constraint, counts) in [
+        (
+            "FilterContinue",
+            r"x = 0 /\ \E a \in 1..1000, b \in 1..1000 : a + b = 7 /\ a > x /\ x' = a",
+            "",
+            (7, 7, 2),
+        ),
+        (
+            "GuardRange",
+            r"x < 10 /\ \E a \in 1..3000, b \in 1..3000 : a + b = 7 /\ a > x /\ x' = a",
+            "",
+            (7, 22, 2),
+        ),
+        (
+            "PrunedRange",
+            r"x < 1 /\ \E a \in 1..3000, b \in 0..2999 : x' = a + 3000 * b",
+            "CONSTRAINT Keep\n",
+            (5, 9_000_001, 2),
+        ),
+        (
+            "DenseRange",
+            r"x < 1 /\ \E a \in 1..(3000 + x), b \in 0..(2999 + x) : x' = a + 3000 * b",
+            "",
+            (9_000_001, 9_000_001, 2),
+        ),
+    ] {
+        let model = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == {next}\nKeep == x < 5\n====\n"
+        );
+        let config = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{constraint}");
+        let (tla, cfg) = write_spec(dir.path(), name, &model, &config);
+        if name == "GuardRange" {
+            gpu_lir(&tla, &cfg, name);
+        }
+        if name == "FilterContinue" {
+            let (code, v) = crate::support::check(&tla, &cfg, "jit", &["--continue".into()]);
+            Answer::new(0, counts).assert(name, code, &v);
+        }
+        if matches!(name, "GuardRange" | "PrunedRange") {
+            let out = run(&[
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--simulate",
+                "--seed",
+                "1",
+                "--num-traces",
+                "1",
+                "--depth",
+                "1",
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name}: {v}");
+            assert_eq!(v["result"], "ok", "{name}: {v}");
+            assert_eq!(v["simulation"]["traces_completed"], 1, "{name}: {v}");
+            let generated = if name == "GuardRange" { 7 } else { 9_000_001 };
+            assert_eq!(
+                v["simulation"]["states_generated"], generated,
+                "{name}: {v}"
+            );
+        }
+        let (code, v) = check(&tla, &cfg, "jit");
+        Answer::new(0, counts).assert(name, code, &v);
+        assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+        assert_eq!(v["result"], "ok", "{name}: {v}");
+    }
+}
+
+/// The packed widths put both rows above 64 MiB. A spill into ordered
+/// replay would restart the dynamic interval for every state
+#[test]
+fn wide_successors_fit_in_one_dynamic_row() {
+    use std::fmt::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, functions, n) in [
+        ("LargeWideEight", 8, 45000),
+        ("LargeWideFifteen", 15, 19000),
+    ] {
+        let fields = (1..=functions).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        let vars = fields.join(",");
+        let mut model = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES x, {vars}\nInit == /\\ x = 0\n"
+        );
+        for field in &fields {
+            writeln!(
+                model,
+                r"        /\ {field} = [j \in 1..60 |-> IF j = 1 THEN 0 ELSE 2147483647]"
+            )
+            .unwrap();
+        }
+        writeln!(
+            model,
+            r"Next == x = 0 /\ (\E i \in 1..({n} + x) : x' = i) /\ UNCHANGED <<{vars}>>"
+        )
+        .unwrap();
+        model.push_str("====\n");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let (code, v) = crate::support::check(&tla, &cfg, "jit", &["--threads".into(), "1".into()]);
+        Answer::new(0, (n + 1, n + 1, 2)).assert(name, code, &v);
+        assert_eq!(v["result"], "ok", "{name}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+    }
+}
+
+/// A pruned edge has an event tag, but no packed state in the JIT buffer.
+/// Keeping all nine million wide states would exceed the row budget
+#[test]
+fn only_kept_successors_need_state_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "PrunedWide",
+        r"---- MODULE PrunedWide ----
+EXTENDS Naturals
+VARIABLES x, f
+Init == x = 0 /\ f = [i \in 1..8 |-> IF i = 1 THEN 0 ELSE 2147483647]
+Next == UNCHANGED f /\ x < 1 /\ \E a \in 1..3000, b \in 0..2999 : x' = a + 3000 * b
+Keep == x < 5
+====
+",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
+    );
+    let (code, v) = check(&tla, &cfg, "jit");
+    Answer::new(0, (5, 9_000_001, 2)).assert("PrunedWide", code, &v);
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
 }

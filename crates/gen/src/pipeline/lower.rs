@@ -46,7 +46,7 @@ use warpspec_abi::InitEffect;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{
-    BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedVal, TypedVal,
+    BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal, TypedVal,
 };
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{HostFn, InitReplay, Int, Pass, RecoveryEffects, Ty};
@@ -62,7 +62,7 @@ use self::rep::{CompoundKeys, Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
 use self::walk::{
-    Ctx, Cursor, FAULT_SHIFT, Lowering, PRUNED_PROPERTIES, PrunedChecks as EdgeChecks, Role,
+    Ctx, Cursor, FAULT_SHIFT, Lowering, Meter, PRUNED_PROPERTIES, PrunedChecks as EdgeChecks, Role,
     SinkWalk, ViewKey, ViewShape, stopped, write_text,
 };
 pub(super) use self::weight::Weight;
@@ -973,12 +973,17 @@ fn module(
     let packed =
         l.view.is_none() && !l.u.has_arena() && l.var_reps.iter().all(|rep| *rep == Rep::Int);
     let actions = executable_slots(program, packed).map_err(DeclineReason::from)?;
-    let batch = Batch::plan(
-        &actions,
-        layout.schema.state_words,
-        core.layout().program().compilation.successor_sink,
-        input.config.expansion,
-    )?;
+    let batch = if input.request.target().is_gpu() {
+        Batch::Unchecked
+    } else {
+        Batch::plan(
+            &actions,
+            layout.schema.state_words,
+            core.layout().program().compilation.successor_sink,
+            input.config.expansion,
+            rt.is_none() && !l.u.has_arena(),
+        )
+    };
     let decoder = decode::layout(l, &layout.schema, &actions)?;
     let pruned_checks = *pruned != PrunedChecks::None;
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
@@ -1099,6 +1104,26 @@ fn module(
     if edge_checks.properties {
         live::pruned_properties(&mut out, l, action_properties, true, words)?;
     }
+    if let Batch::Measure(storage, _) = batch {
+        // the ordered walk restarts the slot at each ordinal. Check room
+        // before restarting, without retaining any candidates
+        carry(|held| {
+            out.func("batch_fits", Ty::Bool, false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Value)?;
+                let mut b = f.body();
+                let meter = Meter::new(&mut b, storage)?;
+                for slot in &actions {
+                    b.block(|b| {
+                        let t = b.let_val("t", s.get())?;
+                        let mut cx = Ctx::new(l, Role::Measure, s.clone(), Some(t), None);
+                        cx.meter = Some(meter.clone());
+                        held.hold(cx.slot(b, &slot.prefix, &slot.body))
+                    })?;
+                }
+                b.ret(StagedVal::bool(true))
+            })
+        })?;
+    }
     slot_fn(&mut out, l, &actions, words, batch)?;
     if let PrunedChecks::Kept { init: failing } = pruned {
         let vals = failing
@@ -1169,10 +1194,10 @@ fn slot_fn(
     let emit_arms = |sw: &mut warpspec_lir::build::SwitchBuilder<'_, '_>,
                      offset: usize,
                      slice: &[ExecutableSlot<'_>],
-                     s: &warpspec_lir::build::StagedLocal,
-                     t: &warpspec_lir::build::StagedLocal,
-                     it: &warpspec_lir::build::StagedLocal,
-                     mark: &warpspec_lir::build::StagedLocal,
+                     s: &StagedLocal,
+                     t: &StagedLocal,
+                     it: &StagedLocal,
+                     mark: &StagedLocal,
                      role: Role,
                      held: &stop::Carry|
      -> warpspec_lir::build::BuildResult<()> {
@@ -1188,13 +1213,24 @@ fn slot_fn(
                 let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
                 let at = b.let_val("at", StagedVal::u64(0))?;
                 let cursor = Cursor {
-                    limit: batch.cursor_limit(&slot.body),
                     it: it.clone(),
                     want,
                     at,
                     mark_site: mark,
                 };
-                let mut cx = Ctx::new(l, role.clone(), s, Some(t.clone()), Some(cursor));
+                let mut cx = Ctx::new(l, role.clone(), s.clone(), Some(t.clone()), Some(cursor));
+                cx.meter = Meter::inline(b, batch)?;
+                if let Some(ordinal) = batch.check_at(offset + i) {
+                    b.if_then(
+                        it.get()
+                            .index(StagedVal::u64(0))?
+                            .eq(StagedVal::u64(ordinal))?,
+                        |b| {
+                            let fits = b.call("batch_fits", vec![StagedArg::local_ref(&s)])?;
+                            b.guard(fits, |b| held.hold(cx.batch_stop(b)))
+                        },
+                    )?;
+                }
                 let exhausted = |b: &mut BlockBuilder<'_, '_>| {
                     b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
                     let ended = StagedVal::u64(warpspec_abi::DISABLED.into());
@@ -1450,6 +1486,19 @@ fn successors_fn(
     batch: Batch,
 ) -> LR<()> {
     const CHUNK: usize = 8;
+    let begin = |b: &mut BlockBuilder<'_, '_>, s: &StagedLocal| -> BuildResult<()> {
+        if runtime {
+            b.host_stmt(HostFn::ExpandBegin, vec![])?;
+        }
+        if matches!(batch, Batch::Measure(..)) {
+            let fits = b.call("batch_fits", vec![StagedArg::local_ref(s)])?;
+            b.guard(fits, |b| {
+                b.sink_overflow()?;
+                b.ret(StagedVal::u32(0))
+            })?;
+        }
+        Ok(())
+    };
     let chunked = l.codecs.pass() == Pass::Value && slots.len() > CHUNK;
     if chunked {
         let ret_ty = Ty::Tuple(vec![U32, Ty::Bool]);
@@ -1467,12 +1516,12 @@ fn successors_fn(
                         b.block(|b| {
                             let t = b.let_val("t", s.get())?;
                             let sink = SinkWalk {
-                                batch,
                                 count,
                                 pruned,
                                 chunked: true,
                             };
                             let mut cx = Ctx::search(l, s, t, sink);
+                            cx.meter = Meter::inline(b, batch)?;
                             held.hold(cx.slot(b, &slot.prefix, &slot.body))
                         })?;
                     }
@@ -1486,10 +1535,7 @@ fn successors_fn(
         return Ok(out.func("successors", U32, true, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
-            if runtime {
-                // the runtime does each numbered effect once per state expanded from here
-                b.host_stmt(HostFn::ExpandBegin, vec![])?;
-            }
+            begin(&mut b, &s)?;
             let count = b.let_val("count", StagedVal::u32(0))?;
             let chunks = slots.len().div_ceil(CHUNK);
             for g in 0..chunks {
@@ -1511,23 +1557,20 @@ fn successors_fn(
         out.func("successors", U32, true, |f| {
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
-            if runtime {
-                // the runtime does each numbered effect once per state expanded from here
-                b.host_stmt(HostFn::ExpandBegin, vec![])?;
-            }
             let count = b.let_typed("count", TypedVal::lit(0u32))?;
+            begin(&mut b, &s)?;
             for slot in slots {
                 let s = s.clone();
                 let count = count.clone();
                 b.block(|b| {
                     let t = b.let_val("t", s.get())?;
                     let sink = SinkWalk {
-                        batch,
                         count,
                         pruned,
                         chunked: false,
                     };
                     let mut cx = Ctx::search(l, s, t, sink);
+                    cx.meter = Meter::inline(b, batch)?;
                     held.hold(cx.slot(b, &slot.prefix, &slot.body))
                 })?;
             }
@@ -1610,7 +1653,7 @@ fn fingerprints(
 
 fn mix(
     b: &mut BlockBuilder<'_, '_>,
-    h: &warpspec_lir::build::StagedLocal,
+    h: &StagedLocal,
     word: StagedVal,
     steps: &[(u32, u64); 2],
     last: u32,

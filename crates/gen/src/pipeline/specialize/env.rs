@@ -90,6 +90,7 @@ pub enum Bound<'a> {
 pub struct LazyArgument<'a> {
     pub expr: &'a Expr,
     pub env: Env<'a>,
+    bound_loop_depth: u32,
     usage: Rc<Cell<ArgumentUse>>,
 }
 
@@ -101,10 +102,11 @@ enum ArgumentUse {
 }
 
 impl<'a> LazyArgument<'a> {
-    pub(super) fn new(expr: &'a Expr, env: &Env<'a>) -> Self {
+    pub(super) fn new(expr: &'a Expr, env: &Env<'a>, bound_loop_depth: u32) -> Self {
         Self {
             expr,
             env: env.clone(),
+            bound_loop_depth,
             usage: Rc::new(Cell::new(ArgumentUse::Unevaluated)),
         }
     }
@@ -120,11 +122,11 @@ impl<'a> LazyArgument<'a> {
         Ok(())
     }
 
-    pub(super) fn needs_value(&self, looped: bool) -> bool {
+    pub(super) fn needs_value(&self, loop_depth: u32) -> bool {
         if matches!(self.usage.get(), ArgumentUse::MayHaveValue) {
             return true;
         }
-        if looped {
+        if loop_depth > self.bound_loop_depth {
             self.usage.set(ArgumentUse::WalkedInLoop);
         }
         false

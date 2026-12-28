@@ -167,6 +167,7 @@ impl<'a> AliasHost<'a> for TargetHost<'a> {
 }
 
 struct UnchangedHost<'a, 'f> {
+    loops: u32,
     input: &'a CompilerInput<'a>,
     frames: &'f mut FrameAlloc,
     init: bool,
@@ -208,7 +209,7 @@ impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
     ) -> Result<Self::Frames, Self::Error> {
         let slots = args
             .iter()
-            .map(|a| Bound::Lazy(LazyArgument::new(a, caller)))
+            .map(|a| Bound::Lazy(LazyArgument::new(a, caller, self.loops)))
             .collect();
         Ok(push(self.frames, callee, slots))
     }
@@ -624,7 +625,7 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         st: St<'a>,
     ) -> A {
-        if st.mode == Mode::Witness || !arg.needs_value(self.loops != 0) {
+        if st.mode == Mode::Witness || !arg.needs_value(self.loops) {
             return self.act(arg.expr, &arg.env, k, st);
         }
         let Some(value) = at
@@ -976,6 +977,7 @@ impl<'a> Spec<'a> {
         };
         let mut parts = Vec::new();
         let mut host = UnchangedHost {
+            loops: self.loops,
             input: self.input,
             frames: &mut self.frames,
             init: st.mode == Mode::Init,

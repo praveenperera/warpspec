@@ -254,36 +254,41 @@ fn repeated(mut body: &Action) -> Option<Repeated<'_>> {
     })
 }
 
-/// Room for state words and any claim entries in one parent's successor batch.
-/// The ABI's multiplicity field bounds a count, not the space for its copies
-const BATCH_WORDS: u32 = 64 * 1024 * 1024 / 8;
+/// Retained words per parent. A pruned successor only needs its event tag or
+/// claim entry. Packed state words belong only to successors the search keeps
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Storage {
+    pub(crate) capacity: u64,
+    pub(crate) event: u64,
+    pub(crate) state: u64,
+}
 
-/// A proven bound needs no run-time check. Dynamic intervals, sets and
-/// filtered products share one counter across all slots of the parent
+impl Storage {
+    pub(crate) fn cost(self, kept: bool) -> u64 {
+        self.event + if kept { self.state } else { 0 }
+    }
+}
+
+/// Only a proven upper bound can remove a check. A large domain says nothing
+/// about how many iterations will reach an emission
 #[derive(Clone, Copy)]
 pub(crate) enum Batch {
     Unchecked,
-    CountUntil(u32),
-    Recorded { limit: u32, per_slot: u64 },
+    /// A pure walk can check a row before buffering or restarting it
+    Measure(Storage, ExpansionPolicy),
+    /// Runtime effects and arena allocations cannot run ahead of the requested ordinal
+    Inline(Storage),
 }
 
 impl Batch {
-    pub(crate) fn sink_limit(self) -> Option<u32> {
+    /// A stopping walk can settle the first build without replaying a prefix.
+    /// Continued searches retain the whole row starting with the first slot
+    pub(crate) fn check_at(self, slot: usize) -> Option<u64> {
         match self {
-            Self::Unchecked => None,
-            Self::CountUntil(limit) | Self::Recorded { limit, .. } => Some(limit),
+            Self::Measure(_, ExpansionPolicy::Continue) => (slot == 0).then_some(0),
+            Self::Measure(_, ExpansionPolicy::StopOnViolation) => Some(1),
+            Self::Unchecked | Self::Inline(_) => None,
         }
-    }
-
-    /// Ordered replay visits slots independently, each with its own ordinal
-    pub(crate) fn cursor_limit(self, body: &Emission<'_>) -> Option<u64> {
-        if let Self::Recorded { per_slot, .. } = self
-            && let Emission::Walk(action) = body
-            && emissions(action).is_none()
-        {
-            return Some(per_slot);
-        }
-        None
     }
 
     pub(crate) fn plan(
@@ -291,55 +296,48 @@ impl Batch {
         words: u64,
         sink: SuccessorSink,
         expansion: ExpansionPolicy,
-    ) -> Result<Self, super::DeclineReason> {
-        // continued searches retain a claim entry for every copy, even on a
-        // streaming runner. Their ordered walk bypasses the ordinary sink
-        let words = match expansion {
+        pure: bool,
+    ) -> Self {
+        let storage = match expansion {
             ExpansionPolicy::StopOnViolation if sink == SuccessorSink::Streaming => {
-                return Ok(Self::Unchecked);
+                return Self::Unchecked;
             }
-            ExpansionPolicy::StopOnViolation => words,
-            ExpansionPolicy::Continue => {
-                words.saturating_add(size_of::<claim::Emission>().div_ceil(size_of::<u64>()) as u64)
-            }
-        };
-        let limit = BATCH_WORDS / u32::try_from(words).unwrap_or(u32::MAX).max(1);
-        let mut total = 0u64;
-        let mut dynamic = 0u64;
-        for slot in slots {
-            let count = match &slot.body {
-                Emission::Walk(action) => emissions(action),
-                // overflow delivers just the first state before stopping. A
-                // packed slot knows its full count before copying, so even a
-                // large product can wait until the search reaches that slot
-                Emission::Packed(p) if p.copies > warpspec_abi::MULT_MAX => Some(1),
-                Emission::Packed(p) if expansion == ExpansionPolicy::Continue => {
-                    Some(u64::from(p.max_copies))
-                }
-                Emission::Packed(_) => None,
-            };
-            match count {
-                Some(n) => total = total.saturating_add(n),
-                None => dynamic += 1,
-            }
-        }
-        if total > u64::from(limit) {
-            return Err(super::DeclineReason::UnsupportedFeature {
-                why: format!(
-                    "a successor batch of up to {total} states exceeds the buffer limit of {limit}"
-                ),
-            });
-        }
-        if dynamic == 0 {
-            return Ok(Self::Unchecked);
-        }
-        Ok(match expansion {
-            ExpansionPolicy::StopOnViolation => Self::CountUntil(limit),
-            ExpansionPolicy::Continue => Self::Recorded {
-                limit,
-                per_slot: (u64::from(limit) - total) / dynamic,
+            ExpansionPolicy::StopOnViolation => Storage {
+                capacity: 256 * 1024 * 1024 / 8,
+                event: 1,
+                state: words,
             },
-        })
+            // ordered replay retains a claim entry even for a pruned candidate
+            ExpansionPolicy::Continue => Storage {
+                capacity: 64 * 1024 * 1024 / 8,
+                event: size_of::<claim::Emission>().div_ceil(size_of::<u64>()) as u64,
+                state: words,
+            },
+        };
+        let limit = storage.capacity / storage.cost(true);
+        let total = slots.iter().try_fold(0u64, |sum, slot| {
+            let n = match &slot.body {
+                Emission::Walk(action) => emissions(action)?,
+                // packed overflow delivers one candidate and then stops
+                Emission::Packed(p)
+                    if p.copies > warpspec_abi::MULT_MAX && p.factors.is_empty() =>
+                {
+                    1
+                }
+                Emission::Packed(p) => u64::from(p.max_copies),
+            };
+            Some(sum.saturating_add(n))
+        });
+        if total.is_some_and(|n| n <= limit) {
+            Self::Unchecked
+        } else if pure {
+            Self::Measure(storage, expansion)
+        } else {
+            Self::Inline(Storage {
+                capacity: storage.capacity / slots.len() as u64,
+                ..storage
+            })
+        }
     }
 }
 

@@ -90,7 +90,7 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
     fn arguments(&self, args: &'a [Expr], caller: &Self) -> Self {
         let args = args
             .iter()
-            .map(|a| Bound::Lazy(LazyArgument::new(a, caller)));
+            .map(|a| Bound::Lazy(LazyArgument::new(a, caller, 0)));
         push_untracked(self, args.collect())
     }
 

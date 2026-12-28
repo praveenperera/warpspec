@@ -57,7 +57,7 @@ use super::state::{Field, expand_mask, scalar_rep};
 use super::stop::{LR, Stop, bug, carry};
 use super::{symmetry, words_ty};
 use crate::pipeline::control::Polling;
-use crate::pipeline::core_ir::emission::{Batch, Emission, Factor};
+use crate::pipeline::core_ir::emission::{Batch, Emission, Factor, Storage};
 use crate::pipeline::core_ir::{
     Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
     FaultSite, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan, Judge, MANY, Seek, SetOp,
@@ -286,6 +286,8 @@ impl Lowering<'_> {
 pub enum Role {
     /// `successors`: each event calls the sink, and every stop returns the count so far
     Search,
+    /// A pure row measured before the first ordered build can restart it
+    Measure,
     /// The walk of `build` and `fault`: a stop leaves its site in `t[0]` and answers an
     /// overflow beside its fault code
     Build,
@@ -314,8 +316,6 @@ pub enum Role {
 /// The cursor of a slot walk: the emission it returns at and the one it is at
 #[derive(Clone)]
 pub struct Cursor {
-    /// The slot's share of the evidence retained for a continued search
-    pub limit: Option<u64>,
     pub it: StagedLocal,
     pub want: StagedLocal,
     pub at: StagedLocal,
@@ -328,12 +328,34 @@ pub struct Cursor {
 /// every stop returns
 #[derive(Clone)]
 pub struct SinkWalk {
-    pub(super) batch: Batch,
     pub count: TypedLocal<u32>,
     /// The checks TLC makes on a pruned successor, none where the module leaves them out
     pub pruned: Option<PrunedChecks>,
     /// Whether this walk runs inside an outlined chunk returning `(count, stopped)`
     pub chunked: bool,
+}
+
+/// A row's retained words, shared across all alternatives of its walk
+#[derive(Clone)]
+pub(super) struct Meter {
+    storage: Storage,
+    used: TypedLocal<u64>,
+}
+
+impl Meter {
+    pub(super) fn new(b: &mut BlockBuilder<'_, '_>, storage: Storage) -> BuildResult<Self> {
+        Ok(Self {
+            storage,
+            used: b.let_typed("retained", TypedVal::lit(0u64))?,
+        })
+    }
+
+    pub(super) fn inline(b: &mut BlockBuilder<'_, '_>, batch: Batch) -> BuildResult<Option<Self>> {
+        match batch {
+            Batch::Inline(storage) => Self::new(b, storage).map(Some),
+            Batch::Unchecked | Batch::Measure(..) => Ok(None),
+        }
+    }
 }
 
 /// The checks TLC makes on a successor a CONSTRAINT prunes, in the order it makes them
@@ -417,6 +439,7 @@ pub struct Ctx<'m> {
     pub t: Option<StagedLocal>,
     pub cursor: Option<Cursor>,
     pub sink: Option<SinkWalk>,
+    pub(super) meter: Option<Meter>,
     /// Whether the walk is past the point its successor was generated (its constraints and
     /// VIEW), where a TLC error stops at the generated site rather than Next's
     generated: bool,
@@ -458,6 +481,7 @@ impl<'m> Ctx<'m> {
             t,
             cursor,
             sink: None,
+            meter: None,
             generated: false,
             found: None,
             temps: HashMap::new(),
@@ -1000,6 +1024,7 @@ impl<'m> Ctx<'m> {
             return carry(|k| {
                 b.if_then(current.clone().lt(copies.get()).into_val(), |b| {
                     let next = current.wrapping_add(TypedVal::lit(1u64));
+                    k.hold(self.charge(b, true, next.clone()))?;
                     let more = next.clone().lt(copies.get()).and(!wide.clone());
                     b.assign(
                         it.place().index(u64v(0))?,
@@ -1018,16 +1043,10 @@ impl<'m> Ctx<'m> {
         // a buffered search checks invariants only after generation. deliver the first
         // candidate before the fork stop, without materializing the rest of a wide family
         let end = wide.clone().select(TypedVal::lit(1u64), copies.get());
-        if let Some(sink) = &self.sink
-            && let Some(limit) = sink.batch.sink_limit()
-        {
-            // the sum of a u32 count and a packed count always fits in u64
-            let total = sink.count.get().cast::<u64>().wrapping_add(end.clone());
-            self.guard_fail(
-                b,
-                total.le(TypedVal::lit(u64::from(limit))).into_val(),
-                None,
-            )?;
+        if matches!(self.role, Role::Measure) {
+            self.charge(b, true, end)?;
+            b.if_then(wide.into_val(), |b| b.ret(StagedVal::bool(true)))?;
+            return Ok(());
         }
         carry(|k| {
             b.for_range("copy", TypedVal::lit(0u64), end, |b, _| {
@@ -1362,6 +1381,30 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    pub(super) fn batch_stop(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
+        if matches!(self.role, Role::Measure) {
+            return Ok(b.ret(StagedVal::bool(false))?);
+        }
+        self.fail_kind(
+            b,
+            FaultKind::new(
+                FaultCause::Trap(warpspec_abi::TrapReason::Unsupported),
+                FaultStage::Next,
+            ),
+        )
+    }
+
+    fn charge(&self, b: &mut BlockBuilder<'_, '_>, kept: bool, copies: TypedVal<u64>) -> LR<()> {
+        let Some(meter) = &self.meter else {
+            return Ok(());
+        };
+        // a copy count is at most 2^30 and a retained state fits in u32 words
+        let cost = copies.wrapping_mul(TypedVal::lit(meter.storage.cost(kept)));
+        b.assign_typed(&meter.used, meter.used.get().wrapping_add(cost))?;
+        let fits = meter.used.get().le(TypedVal::lit(meter.storage.capacity));
+        carry(|k| b.guard(fits.into_val(), |b| k.hold(self.batch_stop(b))))
+    }
+
     /// Counts the successor as generated, where the search counts one
     fn count_generated(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
         if !matches!(self.role, Role::Search) {
@@ -1370,13 +1413,6 @@ impl<'m> Ctx<'m> {
         let Some(sink) = &self.sink else {
             return bug("a search walk without a sink");
         };
-        if let Some(limit) = sink.batch.sink_limit() {
-            self.guard_fail(
-                b,
-                sink.count.get().lt(TypedVal::lit(limit)).into_val(),
-                None,
-            )?;
-        }
         let total = saturating_add_u32(b, sink.count.get(), TypedVal::lit(1u32))?;
         b.assign_typed(&sink.count, total)?;
         Ok(b.sink_generated()?)
@@ -1402,7 +1438,9 @@ impl<'m> Ctx<'m> {
     fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> LR<()> {
         // TLC fingerprints a successor the constraints keep, evaluating its VIEW there
         let keyed = outcome == warpspec_abi::BUILT;
+        self.charge(b, keyed, TypedVal::lit(1u64))?;
         match self.role {
+            Role::Measure => Ok(()),
             Role::Search => {
                 let (Some(sink), Some(t)) = (&self.sink, &self.t) else {
                     return bug("a search walk without a successor");
@@ -1432,9 +1470,6 @@ impl<'m> Ctx<'m> {
                 let here = c.at.get().eq(c.want.get())?;
                 carry(|k| {
                     b.if_then(here, |b| {
-                        if let Some(limit) = c.limit {
-                            k.hold(self.guard_fail(b, c.at.get().lt(u64v(limit))?, None))?;
-                        }
                         if keyed {
                             k.hold(self.view_checks(b))?;
                         }
@@ -1467,7 +1502,8 @@ impl<'m> Ctx<'m> {
                 };
                 Ok(b.ret(StagedVal::tuple(vec![ended, t.get(), c.it.get()]))?)
             }
-            Role::Search
+            Role::Measure
+            | Role::Search
             | Role::Fault
             | Role::LiveAtom(_)
             | Role::InitialView
@@ -1482,6 +1518,7 @@ impl<'m> Ctx<'m> {
     /// stops on with its error
     fn incomplete(&mut self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
         match self.role {
+            Role::Measure => Ok(b.ret(StagedVal::bool(true))?),
             Role::Search => {
                 self.count_generated(b)?;
                 b.sink_overflow()?;
@@ -1655,6 +1692,8 @@ impl<'m> Ctx<'m> {
             0
         };
         match &self.role {
+            // leave faults to the real walk, in order with earlier candidates
+            Role::Measure => Ok(b.ret(StagedVal::bool(true))?),
             // a successor generated before the stop was counted where it was generated
             Role::Search => {
                 b.sink_overflow()?;
