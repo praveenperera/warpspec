@@ -485,6 +485,7 @@ fn init_events(
     const MAX_INIT_STATES: u64 = 1 << 20;
     let mut generated = 0;
     let _ = walk_init(init, HashMap::new(), control, &mut |event| {
+        generated += u64::from(matches!(event, InitEvent::Generated { .. }));
         if generated > MAX_INIT_STATES {
             return Err(DeclineReason::ResourceLimit {
                 expr: None,
@@ -494,7 +495,6 @@ fn init_events(
                 },
             });
         }
-        generated += u64::from(matches!(event, InitEvent::Generated { .. }));
         emit(event)
     })?;
     Ok(())
@@ -1387,6 +1387,54 @@ pub fn needs_runtime(p: &CoreProgram) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_excess_initial_state_never_reaches_the_consumer() {
+        use crate::pipeline::control::{PollState, Unbounded};
+        use crate::pipeline::types::LowerError;
+        use warpspec_value::canon::{NameTable, Tree};
+
+        let tree = Tree::new(NameTable::new([]));
+        let keys = tree.set((0..1024).map(|i| tree.int(i)).collect()).unwrap();
+        let bounds = [TempId(0), TempId(1)].map(|elem| Bound {
+            elem,
+            sort: Sort::Int,
+            domain: Domain::Set(CoreVal::Static(keys.clone())),
+        });
+        let one = Action::Generate(Generated::Complete {
+            state: vec![],
+            judge: Judge::Keep,
+        });
+        let full = Action::ForEach {
+            plan: LoopPlan::Enumerate(IterPlan {
+                bounds: bounds.into(),
+            }),
+            body: Box::new(one.clone()),
+        };
+        let init = Action::Choose(vec![full, one]);
+        let mut received = 0;
+        let result = init_events(
+            &init,
+            Polling::new(&Unbounded, &PollState::default()),
+            |_| {
+                received += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(received, 1_048_576);
+        assert!(matches!(
+            result,
+            Err(ControlledError::Lower(LowerError::Declined(
+                DeclineReason::ResourceLimit {
+                    stop: ResourceStop::TooLarge {
+                        size: 1_048_577,
+                        ..
+                    },
+                    ..
+                }
+            )))
+        ));
+    }
 
     fn x() -> CoreVal {
         CoreVal::Dynamic(TempId(100), Sort::Int)
