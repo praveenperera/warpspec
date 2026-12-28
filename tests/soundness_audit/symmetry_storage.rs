@@ -412,29 +412,218 @@ View == {view}
                 Answer::new(0, totals).assert(&at, code, &v);
                 assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
             } else {
-                assert_eq!(code, Some(1), "{at}: {v}");
-                assert_eq!(v["result"], "stopped", "{at}: {v}");
-                let kind = if backend == "interp" {
-                    "runner"
-                } else {
-                    "generation"
-                };
-                assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
-                if compiled {
-                    assert!(v["cpu_backend"].is_null(), "{at}: {v}");
+                assert_guard_stop(&at, backend, code, &v);
+            }
+        }
+    }
+}
+
+fn assert_guard_stop(at: &str, backend: &str, code: Option<i32>, v: &Value) {
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    let kind = if backend == "interp" {
+        "runner"
+    } else {
+        "generation"
+    };
+    assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+    if matches!(backend, "jit" | "rustc") {
+        assert!(v["cpu_backend"].is_null(), "{at}: {v}");
+    }
+    for key in [
+        "stats",
+        "trace",
+        "lasso_trace",
+        "violation",
+        "compiled_bfs",
+        "stopped_bfs",
+    ] {
+        assert!(v[key].is_null(), "{at}: {v}");
+    }
+    assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
+}
+
+/// TLC enters the original body of a stored lambda even after EXCEPT. Using
+/// the updated Boolean instead can hide the first state that violates Inv
+#[test]
+fn an_application_can_leave_an_interval_guard_unbuilt() {
+    use crate::gen_error_class::Answer;
+    use crate::harness::AUTO_COLD;
+    use crate::support::check;
+
+    enum Guard {
+        Eager,
+        Receiver,
+        SharedName,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let update =
+        r"\E p \in 1..2 : x < 3 /\ flag[p] /\ x' = x + 1 /\ flag' = [flag EXCEPT ![p] = FALSE]";
+    let later = r"IF x = 0 THEN flag' = <<[q \in 1..2 |-> TRUE]>>[1] /\ x' = 1 ELSE \E p \in 1..2 : x < 4 /\ flag[p] /\ x' = x + 1 /\ flag' = [flag EXCEPT ![p] = FALSE]";
+    let frozen = r"x < 3 /\ flag[1] /\ x' = x + 1 /\ UNCHANGED flag";
+    let inv = "x < 3";
+    let plain = r"[p \in 1..2 |-> TRUE]";
+    for (name, def, init, next, predicate, guard) in [
+        // TLC faafd17 violates Inv at 6 generated, 4 distinct, depth 4
+        (
+            "KeepLazyInv",
+            "",
+            r"<<[p \in 1..2 |-> TRUE]>>[1]",
+            update,
+            inv,
+            Guard::Receiver,
+        ),
+        (
+            "ConstKeepLazy",
+            r"C == <<[p \in 1..2 |-> TRUE]>>[1]",
+            "C",
+            update,
+            inv,
+            Guard::Receiver,
+        ),
+        (
+            "KeepLazyAppField",
+            "",
+            r"<<[a |-> [p \in 1..2 |-> TRUE]]>>[1].a",
+            update,
+            inv,
+            Guard::Receiver,
+        ),
+        (
+            "KeepLazyChoose",
+            "",
+            r"(CHOOSE f \in <<{[p \in 1..2 |-> TRUE]}>>[1] : TRUE)",
+            update,
+            inv,
+            Guard::Receiver,
+        ),
+        (
+            "KeepLazyRecord",
+            "",
+            r#"[a |-> [p \in 1..2 |-> TRUE]]["a"]"#,
+            update,
+            inv,
+            Guard::Receiver,
+        ),
+        (
+            "KeepLazyColonGt",
+            "",
+            r"(1 :> [p \in 1..2 |-> TRUE])[1]",
+            update,
+            inv,
+            Guard::Receiver,
+        ),
+        (
+            "LazyParameter",
+            "Wrap(f) == IF f[1] THEN f ELSE f",
+            r"Wrap([p \in 1..2 |-> TRUE])",
+            update,
+            inv,
+            Guard::SharedName,
+        ),
+        (
+            "LazyLocal",
+            "",
+            r"(LET f == [p \in 1..2 |-> TRUE] IN IF f[1] THEN f ELSE f)",
+            update,
+            inv,
+            Guard::SharedName,
+        ),
+        // TLC violates Inv at 7 / 5 / 5 after a lazy primed assignment
+        (
+            "KeepLazyNextInv",
+            "",
+            plain,
+            later,
+            "x < 4",
+            Guard::Receiver,
+        ),
+        // TLC reaches 4 / 4 / 4 even with an update in the frozen initial value
+        (
+            "KeepLazyExceptInit",
+            "",
+            r"<<[[p \in 1..2 |-> TRUE] EXCEPT ![1] = FALSE]>>[1]",
+            frozen,
+            "TRUE",
+            Guard::Receiver,
+        ),
+        (
+            "EagerField",
+            "",
+            r"[a |-> [p \in 1..2 |-> TRUE]].a",
+            update,
+            inv,
+            Guard::Eager,
+        ),
+        (
+            "EagerConst",
+            r"C == [p \in 1..2 |-> TRUE]",
+            "C",
+            update,
+            inv,
+            Guard::Eager,
+        ),
+        (
+            "EagerLocal",
+            "",
+            r"(LET f == [p \in 1..2 |-> TRUE] IN f)",
+            update,
+            inv,
+            Guard::Eager,
+        ),
+        (
+            "EagerParameter",
+            "Wrap(f) == f",
+            r"Wrap([p \in 1..2 |-> TRUE])",
+            update,
+            inv,
+            Guard::Eager,
+        ),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, Sequences, TLC
+VARIABLES flag, x
+{def}
+Init == flag = {init} /\ x = 0
+Next == {next}
+View == x
+Inv == {predicate}
+===="
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        let backends: &[&str] = match guard {
+            Guard::Receiver => &[AUTO_COLD, "interp", "jit", "rustc"],
+            Guard::Eager | Guard::SharedName => &["jit", "rustc"],
+        };
+        for &backend in backends {
+            let spill = dir.path().join(format!("{name}-{backend}"));
+            for options in [
+                vec![],
+                vec![
+                    "--spill".into(),
+                    arg(&spill).into(),
+                    "--spill-ram".into(),
+                    "0".into(),
+                ],
+            ] {
+                let at = format!("{name} {backend} {options:?}");
+                let (code, v) = check(&tla, &cfg, backend, &options);
+                match guard {
+                    Guard::Receiver | Guard::SharedName => {
+                        assert_guard_stop(&at, backend, code, &v)
+                    }
+                    Guard::Eager => {
+                        Answer::new(0, (3, 4, 3)).assert(&at, code, &v);
+                        assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+                    }
                 }
-                for key in [
-                    "stats",
-                    "trace",
-                    "lasso_trace",
-                    "violation",
-                    "compiled_bfs",
-                    "stopped_bfs",
-                ] {
-                    assert!(v[key].is_null(), "{at}: {v}");
-                }
-                assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
             }
         }
     }

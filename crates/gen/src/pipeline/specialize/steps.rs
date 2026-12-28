@@ -8,6 +8,7 @@
 
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, VarId};
+use warpspec_sema::startup::ConstantForm;
 
 use super::apply::Constructor;
 use super::env::{Bound, Callable, Env, Source, lookup};
@@ -109,7 +110,9 @@ enum Name<'a> {
 fn name<'a>(env: &Env<'a>, slot: LocalSlot) -> Name<'a> {
     match lookup(env, slot) {
         Some((Bound::Lazy(scoped), _)) => return Name::Alias(scoped.expr, scoped.env),
-        Some((Bound::Let(def), at)) if def.params.is_empty() => return Name::Alias(&def.body, at),
+        Some((Bound::Let(def), at)) if def.params.is_empty() && !def.recursive => {
+            return Name::Alias(&def.body, at);
+        }
         Some((Bound::Let(_) | Bound::Op(_), _)) => return Name::Operator,
         // the frames of an entry no key was given hold no values
         Some((Bound::Val(_), _)) | None => {}
@@ -158,22 +161,32 @@ impl<'a> Paths<'_, 'a> {
             },
             ExprKind::Except(g, _) => depth == 0 && self.built(g, env),
             ExprKind::Var(v) if self.st.mode.action() && self.spec.input.plan.view.is_some() => {
-                // an EXCEPT on a lazy function can keep the lambda and defer the update.
-                // require the domain proof across Init and every step that can store it
-                (depth == 0 && self.spec.facts.forms.computed_domains(*v))
-                    || self
-                        .spec
-                        .active_frozen()
-                        .and_then(|vars| vars.init_expr(*v))
-                        .is_some_and(|rhs| self.applied(rhs, &Env::global(), depth))
+                // only a direct frozen constructor can use its body alone as
+                // evidence. An extracted lambda can have pending EXCEPT updates
+                (depth == 0
+                    && (self.spec.facts.forms.built_functions(*v)
+                        || self
+                            .spec
+                            .active_frozen()
+                            .and_then(|vars| vars.init_expr(*v))
+                            .is_some_and(|rhs| {
+                                matches!(rhs.kind, ExprKind::FuncCons(..))
+                                    && self.applied(rhs, &Env::global(), 0)
+                            })))
                     || self.built(f, env)
             }
-            ExprKind::Const(_) => true,
+            ExprKind::Const(c) => matches!(
+                self.spec.input.startup.cfg.form(*c),
+                ConstantForm::Scalar | ConstantForm::ScalarSet
+            ),
             ExprKind::Call(op, args) => {
                 let def = &self.spec.input.program.ops[*op];
-                self.called(&def.body, args, |p| {
-                    p.applied(&def.body, &Env::global().arguments(args, env), depth)
-                })
+                !def.recursive
+                    && !def.rec_fn
+                    && def.rec_dom_owner.is_none()
+                    && self.called(&def.body, args, |p| {
+                        p.applied(&def.body, &Env::global().arguments(args, env), depth)
+                    })
             }
             ExprKind::Local(slot) => match name(env, *slot) {
                 Name::Alias(x, at) => self.applied(x, &at, depth),
