@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use warpspec_syntax::ast::{DefKind, Expr, ExprKind, LetItem, Module, OpOrExpr, PathKind, Unit};
 use warpspec_syntax::cfg::Value;
-use warpspec_syntax::resolved::{DefRef, Level, ModuleRef};
+use warpspec_syntax::resolved::{DefRef, Level, ModuleRef, Spec};
 use warpspec_syntax::{Checked, Library, Range, check_file};
 
 use super::cfg::{Behavior, Binding, TlcCfg};
@@ -238,7 +238,7 @@ enum Pending {
 /// Walks PROPERTY formulas as TLC splits them
 struct Splitter<'a> {
     checked: &'a Checked,
-    root: ModuleRef<'a>,
+    spec: Spec<'a>,
     cfg: &'a TlcCfg,
     property: String,
     found: Vec<(String, String, Pending)>,
@@ -251,9 +251,15 @@ impl<'a> Splitter<'a> {
     /// Walks the operator the config names `name`
     fn walk_config_name(&mut self, name: &str) -> Result<(), String> {
         let op = self.cfg.configured(name);
+        let definition = match op.target {
+            Binding::Definition(definition) => definition,
+            Binding::Value(Value::Bool(true)) => return Ok(()),
+            Binding::Value(_) => return Err(format!("{name} is not a true formula")),
+        };
         let def = self
-            .root
-            .definition(op.definition)
+            .spec
+            .root()
+            .definition(definition)
             .ok_or_else(|| format!("cannot find the definition of {name}"))?;
         if def.arity() != 0 {
             return Err(format!("{name} takes arguments"));
@@ -278,7 +284,7 @@ impl<'a> Splitter<'a> {
         let (text, _, body) = self
             .body_of(def)
             .ok_or_else(|| format!("cannot locate the body of {name}"))?;
-        self.walk(body, &Scope::top(text), op.definition, 1)
+        self.walk(body, &Scope::top(text), definition, 1)
     }
 
     fn push(&mut self, name: &str, pending: Pending) {
@@ -286,31 +292,12 @@ impl<'a> Splitter<'a> {
             .push((self.property.clone(), name.to_string(), pending));
     }
 
-    /// Follow calls inside a formula, omitting a clause bound to TRUE as TLC does
-    fn called_definition(&self, name: &str) -> Result<Option<String>, String> {
-        let mut current = name.to_string();
-        for _ in 0..MAX_DEPTH {
-            let home = self
-                .root
-                .definition(&current)
-                .and_then(|d| d.defined_in())
-                .map(|m| m.name().to_string());
-            match self.cfg.binding(&current, home.as_deref()) {
-                None => return Ok(Some(current)),
-                Some(Binding::Replace(by)) => current = by.to_owned(),
-                Some(Binding::Value(Value::Bool(true))) => return Ok(None),
-                Some(Binding::Value(_)) => return Err(format!("{current} is not a true formula")),
-            }
-        }
-        Err(format!("the config replaces {name} in a cycle"))
-    }
-
     /// The source text and body of the definition `name` in scope of the root
     fn definition(
         &self,
         name: &str,
     ) -> Option<(&'a str, &'a [warpspec_syntax::ast::Decl], &'a Expr)> {
-        self.body_of(self.root.definition(name)?)
+        self.body_of(self.spec.root().definition(name)?)
     }
 
     /// The source text and body of a definition that is its own source
@@ -434,15 +421,13 @@ impl<'a> Splitter<'a> {
         if scope.bound.contains(&written) {
             return leaf(self, true);
         }
-        let op = if parts.len() == 1 {
-            let Some(op) = self.called_definition(&written)? else {
-                return Ok(());
-            };
-            op
-        } else {
-            written.clone()
+        let op = match self.cfg.called(&written, self.spec) {
+            None => written.as_str(),
+            Some(Binding::Definition(by)) => by,
+            Some(Binding::Value(Value::Bool(true))) => return Ok(()),
+            Some(Binding::Value(_)) => return Err(format!("{written} is not a true formula")),
         };
-        let Some(def) = self.root.definition(&op) else {
+        let Some(def) = self.spec.root().definition(op) else {
             // a constant or variable
             return leaf(self, op != written);
         };
@@ -455,7 +440,7 @@ impl<'a> Splitter<'a> {
             let text = if op == written {
                 scope.wrap(expr.range)?
             } else {
-                format!("\n{op}")
+                format!("\n{}", self.cfg.configured(op))
             };
             self.push(
                 name,
@@ -477,7 +462,7 @@ impl<'a> Splitter<'a> {
             // the wrapper cannot write the instance's substitutions, so this only looks
             return self.look(source, &BTreeSet::new(), depth + 1);
         }
-        let Some((text, params, body)) = self.definition(&op) else {
+        let Some((text, params, body)) = self.definition(op) else {
             return leaf(self, true);
         };
         let mut inner = Scope::top(text);
@@ -499,7 +484,7 @@ impl<'a> Splitter<'a> {
             }
             inner.frames.push(frame);
         }
-        self.walk(body, &inner, &op, depth + 1)
+        self.walk(body, &inner, op, depth + 1)
     }
 }
 
@@ -730,7 +715,7 @@ impl SpecInfo {
 
         let mut splitter = Splitter {
             checked: &checked,
-            root,
+            spec: resolved,
             cfg,
             property: String::new(),
             found: Vec::new(),
@@ -1007,6 +992,39 @@ ViaValue == Masked
                     "(x < 1)".into()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn inherited_calls_see_the_winning_binding_on_their_body() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Inner.tla"),
+            "---- MODULE Inner ----\nEXTENDS Naturals\nVARIABLE x\nP == [](x < 5)\n====",
+        )
+        .unwrap();
+        let info = load(
+            dir.path(),
+            "Outer",
+            r"---- MODULE Outer ----
+EXTENDS Inner
+Init == x = 0
+Next == x' = x + 1
+Early == [](x < 1)
+Late == [](x < 4)
+Prop == P
+====",
+            "INIT Init NEXT Next PROPERTY Prop
+             CONSTANT P <- [Outer] Late P <- [Outer] Early P = [Outer] TRUE",
+        );
+        assert_eq!(
+            kinds(&info),
+            [(
+                "Prop".into(),
+                "Early".into(),
+                ClauseKind::Invariant,
+                "(x < 1)".into()
+            )]
         );
     }
 

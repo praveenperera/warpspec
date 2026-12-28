@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use warpspec_syntax::cfg::{self, Constant, Value};
+use warpspec_syntax::resolved::Spec;
 
 /// How the config gives the behavior: `INIT` and `NEXT`, or a `SPECIFICATION` formula
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,16 +54,16 @@ fn value(v: &Value) -> String {
 }
 
 /// An override of a whole definition, not a table entry for specific arguments
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Binding<'a> {
-    Replace(&'a str),
+    Definition(&'a str),
     Value(&'a Value),
 }
 
 /// A config entry names a definition, not a call in the root module
 pub(super) struct ConfiguredOp<'a> {
     pub name: &'a str,
-    pub definition: &'a str,
+    pub target: Binding<'a>,
     pub expr: Cow<'a, str>,
 }
 
@@ -76,24 +77,16 @@ impl TlcCfg {
     /// TLC follows global replacements, then checks the body with scoped bindings
     /// in effect only for calls inside that body
     pub(super) fn configured<'a>(&'a self, name: &'a str) -> ConfiguredOp<'a> {
-        let definition = match self.binding(name, None) {
-            Some(Binding::Replace(by)) => by,
-            _ => name,
+        let target = self.global(name).unwrap_or(Binding::Definition(name));
+        let expr = match target {
+            Binding::Value(v) => Cow::Owned(value(v)),
+            Binding::Definition(def) if self.overrides(def).any(|(m, _)| m.is_some()) => {
+                // the selector bypasses all bindings, so never use it for a global value
+                Cow::Owned(format!("{def}!:"))
+            }
+            Binding::Definition(def) => Cow::Borrowed(def),
         };
-        let scoped = self
-            .overrides(definition)
-            .any(|(module, _)| module.is_some());
-        let expr = if scoped {
-            // the whole-body selector bypasses the binding without changing other calls
-            Cow::Owned(format!("{definition}!:"))
-        } else {
-            Cow::Borrowed(definition)
-        };
-        ConfiguredOp {
-            name,
-            definition,
-            expr,
-        }
+        ConfiguredOp { name, target, expr }
     }
 
     /// The state constraints in evaluation order
@@ -116,17 +109,59 @@ impl TlcCfg {
     pub(super) fn action_expr(&self, label: &str) -> String {
         if let Behavior::InitNext { next, .. } = &self.behavior {
             let op = self.configured(next);
-            if label == next || label == op.definition {
+            if label == next || op.target == Binding::Definition(label) {
                 return op.expr.into_owned();
             }
         }
         label.to_owned()
     }
 
-    /// The binding for a call in its original module, or only a global binding without one
-    pub(super) fn binding(&self, name: &str, home: Option<&str>) -> Option<Binding<'_>> {
+    /// TLC keeps separate replacement and value tables. The last entry wins in
+    /// each table, then a replacement takes precedence over a value
+    fn binding(&self, name: &str, scope: Option<&str>) -> Option<Binding<'_>> {
         self.overrides(name)
-            .find_map(|(module, binding)| (module.is_none() || module == home).then_some(binding))
+            .filter_map(|(module, binding)| (module == scope).then_some(binding))
+            .max_by_key(|b| matches!(b, Binding::Definition(_)))
+    }
+
+    fn global(&self, name: &str) -> Option<Binding<'_>> {
+        let binding = self.binding(name, None)?;
+        // the right side of a replacement comes from the global table, not
+        // from a call to the replacement in its defining module
+        if let Binding::Definition(by) = binding
+            && let Some(v @ Binding::Value(_)) = self.binding(by, None)
+        {
+            return Some(v);
+        }
+        Some(binding)
+    }
+
+    /// A call sees the declaration binding first, then bindings on its body
+    /// layers. EXTENDS and bare INSTANCE can expose one body in several modules
+    pub(super) fn called(&self, name: &str, spec: Spec<'_>) -> Option<Binding<'_>> {
+        if let Some(global) = self.global(name) {
+            return Some(global);
+        }
+        let def = spec.root().definition(name)?;
+        for layer in def.body_layers() {
+            // TLC visits modules in analysis order, installing scoped values
+            // before scoped replacements. Equal keys keep the last module
+            let winner = spec
+                .modules()
+                .filter_map(|module| {
+                    let binding = self.binding(name, Some(module.name()))?;
+                    let body = module.definition(name)?.body_layers();
+                    (body.first() == Some(&layer)).then_some(binding)
+                })
+                .max_by_key(|b| matches!(b, Binding::Definition(_)));
+            if let Some(binding) = winner {
+                return Some(match binding {
+                    Binding::Definition(by) => self.global(by).unwrap_or(binding),
+                    Binding::Value(_) => binding,
+                });
+            }
+        }
+        None
     }
 
     fn overrides<'a>(&'a self, name: &str) -> impl Iterator<Item = (Option<&'a str>, Binding<'a>)> {
@@ -135,7 +170,7 @@ impl TlcCfg {
                 return None;
             }
             let (module, binding) = match entry {
-                Constant::Replace { module, by, .. } => (module, Binding::Replace(by.as_str())),
+                Constant::Replace { module, by, .. } => (module, Binding::Definition(by.as_str())),
                 Constant::Value { module, value, .. } => (module, Binding::Value(value)),
                 Constant::Point { .. } => return None,
             };
@@ -202,7 +237,7 @@ pub fn parse_cfg(text: &str) -> Result<TlcCfg, String> {
         (Some(init), Some(next), None) => Behavior::InitNext { init, next },
         _ => return Err("the config has neither SPECIFICATION nor INIT and NEXT".into()),
     };
-    Ok(TlcCfg {
+    let cfg = TlcCfg {
         constants: config.constants,
         behavior,
         invariants: names(&config.invariants),
@@ -212,7 +247,26 @@ pub fn parse_cfg(text: &str) -> Result<TlcCfg, String> {
         view: name(&config.view),
         symmetry: name(&config.symmetry),
         check_deadlock: config.deadlock.unwrap_or(true),
-    })
+    };
+    // TLC rejects a non-TRUE value before search. It is not an invariant
+    // violation or a constraint that prunes the entire state graph
+    for name in cfg
+        .invariants
+        .iter()
+        .chain(&cfg.properties)
+        .chain(&cfg.constraints)
+        .chain(&cfg.action_constraints)
+    {
+        if let Some(Binding::Value(v)) = cfg.global(name)
+            && v != &Value::Bool(true)
+        {
+            return Err(format!(
+                "TLC rejects the configured check {name} = {}",
+                value(v)
+            ));
+        }
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -249,7 +303,7 @@ mod tests {
                 "G = [M] g"
             ]
         );
-        assert_eq!(cfg.configured("F").definition, "Def");
+        assert_eq!(cfg.configured("F").target, Binding::Definition("Def"));
         assert!(!cfg.check_deadlock);
         let plain = parse_cfg("INIT Init NEXT Next").expect("parses");
         assert!(plain.check_deadlock);
@@ -273,6 +327,25 @@ mod tests {
     }
 
     #[test]
+    fn global_checks_use_the_winning_value_or_definition() {
+        let cfg = parse_cfg(
+            "INIT I NEXT N PROPERTY P INVARIANT Inv
+             CONSTANT P = FALSE P = TRUE P = [Outer] FALSE
+             Inv <- [Outer] Scoped Inv <- First Inv <- Last Inv = FALSE",
+        )
+        .unwrap();
+        assert_eq!(cfg.configured("P").expr, "TRUE");
+        assert_eq!(cfg.configured("Inv").expr, "Last");
+        for section in ["PROPERTY", "INVARIANT", "CONSTRAINT", "ACTION_CONSTRAINT"] {
+            let error = parse_cfg(&format!(
+                "INIT I NEXT N {section} P CONSTANT P = TRUE P = FALSE P = [Outer] TRUE"
+            ))
+            .unwrap_err();
+            assert!(error.contains("P = FALSE"), "{section}: {error}");
+        }
+    }
+
+    #[test]
     fn only_the_root_scope_follows_the_replay_module() {
         let cfg = parse_cfg(
             "INIT Init NEXT Next CONSTANTS ++ = [Fuzz] 10 F(1) = [Fuzz] \"[Fuzz]\" \
@@ -291,11 +364,11 @@ mod tests {
         );
         assert_eq!(
             cfg.binding("G", Some("Fuzz")),
-            Some(Binding::Replace("Def"))
+            Some(Binding::Definition("Def"))
         );
         assert_eq!(cfg.binding("G", Some("Inner")), None);
         assert_eq!(cfg.configured("G").expr, "G!:");
-        assert_eq!(cfg.configured("K").expr, "K");
+        assert_eq!(cfg.configured("K").expr, "Fuzz");
         let alias = parse_cfg("INIT I NEXT N CONSTANT Inv <- P P = [Fuzz] TRUE").unwrap();
         assert_eq!(alias.configured("Inv").expr, "P!:");
     }

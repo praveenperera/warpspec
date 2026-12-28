@@ -25,7 +25,9 @@ impl WorkerCoverage {
         self.measured_runs = self.measured_runs.saturating_add(1);
         self.max_workers_ran = self.max_workers_ran.max(Some(workers));
         self.parallel_batches = self.parallel_batches.saturating_add(batches);
-        self.parallel_runs = self.parallel_runs.saturating_add(u64::from(batches > 0));
+        self.parallel_runs = self
+            .parallel_runs
+            .saturating_add(u64::from(workers >= 2 && batches > 0));
     }
 }
 
@@ -334,6 +336,16 @@ impl Threshold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_requires_workers_and_batches_in_the_same_run() {
+        let mut coverage = WorkerCoverage::default();
+        coverage.record(1, 2);
+        coverage.record(4, 0);
+        assert_eq!(coverage.parallel_runs, 0);
+        coverage.record(2, 1);
+        assert_eq!(coverage.parallel_runs, 1);
+    }
 
     const ALL: [Terminal; 7] = [
         Terminal::Matched,

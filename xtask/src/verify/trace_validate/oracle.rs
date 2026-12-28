@@ -1940,6 +1940,120 @@ mod tests {
 
     #[test]
     #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn inherited_and_overlapping_bindings_preserve_the_first_failure() {
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
+        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("Outer.tla");
+        let trace = SafetyTrace {
+            witness: Witness::Deadlock,
+            search: Search::FirstFailure,
+            steps: steps(&[0, 1, 2, 3]),
+        };
+        let check = |imports: &str, bound: u32, checks: &str, exit: i32| {
+            fs::write(
+                work.path().join("Inner.tla"),
+                format!("---- MODULE Inner ----\nEXTENDS Integers\nVARIABLE x\nP == [](x < {bound})\n===="),
+            ).unwrap();
+            let source = format!(
+                r"---- MODULE Outer ----
+{imports}
+Q == [](x < 1)
+R == [](x < 5)
+Prop == P
+Bad == [](x < 0)
+Inv == x < 0
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+===="
+            );
+            fs::write(&path, &source).unwrap();
+            let config = format!("INIT Init NEXT Next {checks}");
+            // run the untouched behavior under the oracle's module name before
+            // asking replay to judge the same four-state deadlock claim
+            let behavior = parse_cfg("INIT Init NEXT Next").unwrap();
+            let original = oracle
+                .run(
+                    &Model {
+                        spec: &path,
+                        cfg: &behavior,
+                    },
+                    &work.path().join("original"),
+                    &source.replace("MODULE Outer", "MODULE _TV"),
+                    &config.replace("[Outer]", "[_TV]"),
+                )
+                .unwrap();
+            assert_eq!(original.exit_code, exit, "{checks}: {:?}", original.error);
+            let cfg = parse_cfg(&config);
+            if exit == 151 {
+                assert!(cfg.unwrap_err().contains("FALSE"));
+                return;
+            }
+            let cfg = cfg.unwrap();
+            let verdict = validate_safety(
+                &oracle,
+                &Model {
+                    spec: &path,
+                    cfg: &cfg,
+                },
+                &trace,
+                work.path(),
+            );
+            match exit {
+                11 => {
+                    assert_eq!((original.error, original.level), (TlcError::Deadlock, 4));
+                    verdict.unwrap();
+                }
+                12 => {
+                    assert_eq!(original.level, 2);
+                    assert!(
+                        matches!(&verdict, Err(Failure::Refuted(why)) if why.contains("state 2 violates")),
+                        "{checks}: {verdict:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        };
+        let extends = "EXTENDS Inner";
+        for imports in [
+            extends,
+            "EXTENDS Integers\nVARIABLE x\nINSTANCE Inner",
+            "EXTENDS Integers\nVARIABLE x\n---- MODULE Z ----\nP == [](x < 5)\n====\nINSTANCE Z",
+        ] {
+            check(imports, 5, "PROPERTY Prop CONSTANT P <- [Outer] Q", 12);
+        }
+        for (bound, bindings, exit) in [
+            (1, "P <- [Outer] R", 11),
+            (5, "P <- [Inner] Q", 12),
+            (1, "P <- [Outer] Q P <- R", 11),
+            (5, "P <- [Outer] R P <- Q", 12),
+            (1, "P <- Q P <- R", 11),
+            (5, "P <- R P <- Q", 12),
+            (5, "P <- [Outer] Q P = [Outer] TRUE", 12),
+            (1, "P <- [Outer] Q P = TRUE", 11),
+            (5, "P <- Q P = TRUE", 12),
+            (1, "P <- [Outer] Q P <- [Outer] R", 11),
+            (5, "P <- Q Q = [Outer] TRUE", 12),
+        ] {
+            check(
+                extends,
+                bound,
+                &format!("PROPERTY Prop CONSTANT {bindings}"),
+                exit,
+            );
+        }
+        for (checks, exit) in [
+            ("INVARIANT Inv CONSTANT Inv = TRUE Inv = [Outer] FALSE", 11),
+            ("PROPERTY Bad CONSTANT Bad = TRUE", 11),
+            ("PROPERTY Bad CONSTANT Bad = FALSE", 151),
+            ("INVARIANT Inv CONSTANT Inv = FALSE", 151),
+        ] {
+            check(extends, 5, checks, exit);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
     fn scoped_bindings_cannot_add_or_remove_reachable_steps() {
         let trace = SafetyTrace {
             witness: Witness::Invariant("Prop".into()),

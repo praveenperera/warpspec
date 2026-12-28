@@ -1524,21 +1524,19 @@ fn draw_boundary(rng: &mut Rng) -> bool {
     }
 }
 
-// exceed the compiled search's serial cutoff even at one successor per parent
+// exceed the compiled search's serial cutoff but fit five levels in 2^14 entries
 fn wide_width(rng: &mut Rng) -> i64 {
-    rng.range(3072, 4096)
+    rng.range(3072, 3200)
 }
 
 // sustain several batches even when a compiled worker finishes the first one alone
 fn layered_search(
-    rng: &mut Rng,
+    width: i64,
     modules: &str,
     body: &str,
     extra: &str,
     feature: &'static str,
 ) -> TextSpec {
-    // five full frontiers must fit the compact check's 2^14 entries
-    let width = rng.range(3072, 3200);
     small_case(
         modules,
         format!(
@@ -1557,7 +1555,7 @@ Next == layer < 4 /\ layer' = layer + 1 /\ (\E i \in 1..16 : Step(i))"
 
 fn malformed_bag(rng: &mut Rng) -> TextSpec {
     layered_search(
-        rng,
+        wide_width(rng),
         ", Bags",
         r"Start == x \in 1..Width
 Step(i) == Move(i)
@@ -1672,7 +1670,7 @@ Next == ({expr}) > 0 /\ UNCHANGED x"
 // unlike ENABLED in Init, overlapping choices also exercise compiled worker pools
 fn wide_init(rng: &mut Rng) -> TextSpec {
     layered_search(
-        rng,
+        wide_width(rng),
         "",
         r"Start == x \in 1..Width \/ x \in Width..(Width + 2)
 Keep == x <= Width
@@ -3104,7 +3102,7 @@ fn argument_action(rng: &mut Rng, wide: bool) -> TextSpec {
     // demanding the value first must not reopen either alternative as an action
     if wide {
         return layered_search(
-            rng,
+            wide_width(rng),
             "",
             r"Start == x \in 1..Width
 Q(t) == t
@@ -4318,18 +4316,18 @@ Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
 fn wide_tlcget(rng: &mut Rng) -> TextSpec {
     let width = wide_width(rng);
     let targets = rng.range(1, width);
-    let distinct = width + targets;
-    let mut case = small_case(
+    let distinct = 4 * width + targets;
+    let mut case = layered_search(
+        width,
         "",
-        format!(
-            r#"Init == x \in 1..{width}
-Next == IF x <= {width} THEN x' = {width} + 1 + (x % {targets}) ELSE UNCHANGED x
-Inv == x \in 1..{distinct}
+        &format!(
+            r#"Start == x \in 1..Width
+Step(i) == IF layer < 3 THEN Move(i) ELSE x' = 1 + ((x + i) % {targets})
+Inv == x \in 1..Width /\ (layer = 4 => x <= {targets})
 Post == TLCGet("level") = 0 /\ TLCGet("stats").initial = {width}
         /\ TLCGet("stats").distinct = {distinct}"#
         ),
         "INVARIANT Inv\nPOSTCONDITION Post\n",
-        false,
         "tlcget_key",
     );
     case.features.insert("wide_stats");
@@ -5360,34 +5358,32 @@ Taut == IF TRUE THEN TRUE ELSE <>FALSE
 }
 
 // full liveness graphs need serial expansion. These state and action properties
-// instead reach a wide frontier before a possible failure on the next step
+// instead complete several wide levels before a possible failure on the last one
 fn wide_temporal(rng: &mut Rng) -> TextSpec {
     let width = wide_width(rng);
     let target = if rng.chance(1, 2) {
-        width + rng.range(1, width)
+        rng.range(1, width)
     } else {
-        2 * width + 1
+        width + 1
     };
     let (feature, property) = *rng.pick(&[
-        ("wide_state", "[](x # Target)"),
-        ("wide_action", "[][x' # Target]_x"),
+        ("wide_state", "[](layer = 4 => x # Target)"),
+        ("wide_action", "[][layer' = 4 => x' # Target]_<<layer, x>>"),
     ]);
-    TextSpec {
-        module: wrap(
-            "",
-            &format!(
-                r"VARIABLE x
+    let mut case = layered_search(
+        width,
+        "",
+        &format!(
+            r"Start == x \in 1..Width
+Step(i) == Move(i)
 Target == {target}
-Init == x = 0
-Next == IF x = 0 THEN x' \in 1..{width}
-        ELSE IF x <= {width} THEN x' = x + {width} ELSE UNCHANGED x
-Prop == {property}
-"
-            ),
+Prop == {property}"
         ),
-        cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n".into(),
-        features: BTreeSet::from(["temporal", feature]),
-    }
+        "PROPERTY Prop\n",
+        feature,
+    );
+    case.features.insert("temporal");
+    case
 }
 
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
