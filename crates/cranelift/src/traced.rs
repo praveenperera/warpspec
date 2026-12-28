@@ -284,12 +284,12 @@ impl TracedImage {
         self.shape.words
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
         out.extend_from_slice(&self.shape.words.to_le_bytes());
         out.extend_from_slice(&self.shape.famw.to_le_bytes());
         out.push(u8::from(self.shape.family));
         out.push(u8::from(self.shape.pruned));
-        self.image.encode(out);
+        self.image.encode(out)
     }
 
     pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, String> {

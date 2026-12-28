@@ -31,7 +31,7 @@
 use std::{collections::BTreeMap, num::NonZeroU64};
 use warpspec_lir::ir::{Intern, Meta};
 
-use crate::image::{Image, Reader, put_bytes, put_u32};
+use crate::image::{Image, Reader, put_bytes, put_len, put_u32};
 use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 
 /// The version of the layout below; a change to it, or to how an image's code reaches its data,
@@ -106,16 +106,16 @@ impl Artifact {
     /// The file's bytes, stamped with this host's CPU target, `key` and the verdict purpose; an
     /// error only when Cranelift has no target for this host, which compiled nothing
     pub fn encode(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        let mut body = body(self.model.parts());
+        let mut body = body(self.model.parts())?;
         match &self.live {
             None => body.push(0),
             Some(l) => {
                 body.push(1);
                 let (image, widths) = l.parts();
                 for w in widths {
-                    put_u32(&mut body, w as u32);
+                    put_len(&mut body, w, "liveness width")?;
                 }
-                image.encode(&mut body);
+                image.encode(&mut body)?;
             }
         }
         frame(ImagePurpose::Verdict, key, &body)
@@ -183,7 +183,7 @@ impl ProbeArtifact {
 
     /// The file's bytes, stamped with this host's CPU target, `key` and the probe purpose
     pub fn encode(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        frame(ImagePurpose::Probe, key, &body(self.probe.parts()))
+        frame(ImagePurpose::Probe, key, &body(self.probe.parts())?)
     }
 
     /// The probe `encode` wrote stamped with `key`; an error for a verdict model's file, an image
@@ -213,33 +213,33 @@ impl ProbeArtifact {
 
 /// The body every image starts with: its metadata, Init's states, its arena seed, whether it
 /// has `invariant_failed`, and its code
-fn body(parts: &ImageParts) -> Vec<u8> {
+fn body(parts: &ImageParts) -> Result<Vec<u8>, String> {
     let mut body = Vec::with_capacity(parts.image.size() + 4096);
     let mut bare = parts.meta.clone();
     let init = std::mem::take(&mut bare.init);
     put_bytes(
         &mut body,
         &serde_json::to_vec(&bare).expect("Meta serializes"),
-    );
-    put_u32(&mut body, init.len() as u32);
+    )?;
+    put_len(&mut body, init.len(), "initial state words")?;
     for w in &init {
         body.extend_from_slice(&w.to_le_bytes());
     }
     put_bytes(
         &mut body,
         &serde_json::to_vec(&parts.intern).expect("Intern serializes"),
-    );
-    put_bytes(&mut body, parts.module_digest.as_bytes());
+    )?;
+    put_bytes(&mut body, parts.module_digest.as_bytes())?;
     body.push(u8::from(parts.one_by_one));
-    parts.image.encode(&mut body);
+    parts.image.encode(&mut body)?;
     match &parts.traced {
         None => body.push(0),
         Some(traced) => {
             body.push(1);
-            traced.encode(&mut body);
+            traced.encode(&mut body)?;
         }
     }
-    body
+    Ok(body)
 }
 
 /// The image [`body`] wrote
@@ -294,8 +294,8 @@ fn frame(purpose: ImagePurpose, key: &[u8], body: &[u8]) -> Result<Vec<u8>, Stri
     out.extend_from_slice(MAGIC);
     put_u32(&mut out, FORMAT);
     out.extend_from_slice(&crate::image::IMPORT_HASH.to_le_bytes());
-    put_bytes(&mut out, target.as_bytes());
-    put_bytes(&mut out, key);
+    put_bytes(&mut out, target.as_bytes())?;
+    put_bytes(&mut out, key)?;
     out.push(purpose.tag());
     out.extend_from_slice(&(body.len() as u64).to_le_bytes());
     out.extend_from_slice(&checksum(body).to_le_bytes());
@@ -389,7 +389,7 @@ mod tests {
 
     /// `parts` written as a file of `purpose`, as a writer that skipped the compilers' checks would
     fn forged(purpose: ImagePurpose, parts: &ImageParts) -> Vec<u8> {
-        let mut body = body(parts);
+        let mut body = body(parts).expect("body encodes");
         if purpose == ImagePurpose::Verdict {
             // no liveness part
             body.push(0);
@@ -414,12 +414,12 @@ mod tests {
 
     fn rejects_bad_meta(change: impl FnOnce(&mut serde_json::Value)) {
         let image = ModelImage::compile(&width(1), false).unwrap();
-        let mut bytes = body(image.parts());
+        let mut bytes = body(image.parts()).expect("body encodes");
         let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         let mut meta: serde_json::Value = serde_json::from_slice(&bytes[4..4 + size]).unwrap();
         change(&mut meta);
         let mut changed = vec![];
-        super::put_bytes(&mut changed, &serde_json::to_vec(&meta).unwrap());
+        super::put_bytes(&mut changed, &serde_json::to_vec(&meta).unwrap()).unwrap();
         changed.extend_from_slice(&bytes.split_off(4 + size));
         changed.push(0);
         let file = frame(ImagePurpose::Verdict, b"key", &changed).unwrap();
@@ -556,5 +556,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn encode_rejects_oversized_liveness_width() {
+        let model = ModelImage::compile(&width(1), false).expect("compile");
+        let live = crate::LiveImage::from_parts(
+            model.parts().image.clone(),
+            [u32::MAX as usize + 1, 0, 0],
+        );
+        let artifact = Artifact {
+            model,
+            live: Some(live),
+        };
+        let err = artifact
+            .encode(b"key")
+            .expect_err("oversized liveness width must fail");
+        assert!(err.contains("exceeds u32::MAX"), "{err}");
     }
 }

@@ -3,8 +3,10 @@
 //! Startup runs as a check's does, since the model is compiled from what it gives, but the
 //! check that follows makes startup's effects itself. So a build makes none of its writes,
 //! runs no process and never shows its prints ([`Withheld`]). A CSV, JSON or CBOR write counts
-//! as made, as its value is `TRUE` either way. What a later read finds would then depend on a
-//! write nobody made, so such a read stops the build rather than guess
+//! as made only so compilation can proceed to a ready model. What a later read finds would
+//! depend on a write nobody made, so such a read stops the build rather than guess, and if
+//! startup settles the check or errors after skipping a write, the build refuses rather than
+//! publish a result computed past an unvalidated or skipped write
 
 use super::{CheckEffects, Engine, Path, Plan, Prepared, Run, eligibility, lower_decline, prepare};
 use crate::cache::{CodeUse, Store};
@@ -76,10 +78,18 @@ impl EffectObserver for Withheld {
     }
 }
 
+/// What [`interp::startup`] came to for `--build-only`
+enum StartupBuild {
+    /// Startup settled the check before reaching a build
+    Settled(report::Completion),
+    /// Startup produced a ready run and handed it to [`build`]
+    Ready(Result<Outcome, Stop>),
+}
+
 /// What a build came to
 enum Outcome {
-    /// The check ended with no build: startup settled it, or nothing here can compile it
-    Settled(report::Completion),
+    /// The rustc runner could not be built because cargo is unavailable
+    NoCargo,
     /// The model compiled, with the cache entry that keeps its code unless the cache is off
     Built(Engine, Option<CodeUse>),
     /// The compiler declined the model
@@ -140,10 +150,16 @@ pub(super) fn run(
         options: r.options,
     };
     let result = interp::startup(&r.spec, &r.cfg, config, |outcome| match outcome {
-        StartupOutcome::Settled(done) => Ok(Outcome::Settled(report::Completion::settled(
+        StartupOutcome::Settled(done) => Ok(StartupBuild::Settled(report::Completion::settled(
             done.without_prints(),
         ))),
-        StartupOutcome::Ready(ready) => build(&ready, engine, r.compile, store, &mut output),
+        StartupOutcome::Ready(ready) => Ok(StartupBuild::Ready(build(
+            &ready,
+            engine,
+            r.compile,
+            store,
+            &mut output,
+        ))),
     });
     if withheld.asked.load(Ordering::Relaxed) {
         return output.misused(
@@ -153,17 +169,31 @@ pub(super) fn run(
             Some("run `warpspec check` on the spec, which performs them and builds the model"),
         );
     }
+    if withheld.wrote.load(Ordering::Relaxed)
+        && matches!(result, Ok(StartupBuild::Settled(_)) | Err(_))
+    {
+        return output.misused(
+            "--build-only cannot report a startup result after skipping a CSV, JSON or CBOR \
+             write, and a build performs no writes",
+            Some("run `warpspec check` on the spec, which performs its writes and checks the spec"),
+        );
+    }
     match result {
-        Ok(Outcome::Built(engine, code)) => {
+        Ok(StartupBuild::Settled(answer)) => output.show(Ok(answer), Vec::new(), &effects),
+        Ok(StartupBuild::Ready(Ok(Outcome::Built(engine, code)))) => {
             output.start(Path::Compiled(engine));
             output.cached(code);
             output.built()
         }
-        Ok(Outcome::Declined(why)) => {
+        Ok(StartupBuild::Ready(Ok(Outcome::Declined(why)))) => {
             output.show(Ok(report::Completion::declined(why)), Vec::new(), &effects)
         }
-        Ok(Outcome::Settled(answer)) => output.show(Ok(answer), Vec::new(), &effects),
-        Err(stop) => output.show(Err(stop.without_prints()), Vec::new(), &effects),
+        Ok(StartupBuild::Ready(Ok(Outcome::NoCargo))) => {
+            output.show(Ok(report::Completion::NoCargo), Vec::new(), &effects)
+        }
+        Ok(StartupBuild::Ready(Err(stop))) | Err(stop) => {
+            output.show(Err(stop.without_prints()), Vec::new(), &effects)
+        }
     }
 }
 
@@ -202,7 +232,7 @@ fn build(
         Ok(prepared) => prepared,
         Err(Run::Declined(why)) => return declined(why),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
-        Err(Run::NoCargo) => return Ok(Outcome::Settled(report::Completion::NoCargo)),
+        Err(Run::NoCargo) => return Ok(Outcome::NoCargo),
     };
     match prepared {
         Prepared::Jit(_, code) => Ok(Outcome::Built(engine, code)),
@@ -218,7 +248,7 @@ fn build(
             let runner = match keyed.runner(&source) {
                 Ok(runner) => runner,
                 Err(e) if e.is::<rustc::NoCargo>() => {
-                    return Ok(Outcome::Settled(report::Completion::NoCargo));
+                    return Ok(Outcome::NoCargo);
                 }
                 Err(e) => return Err(Stop::Fault(format!("build the rustc runner: {e:#}"))),
             };

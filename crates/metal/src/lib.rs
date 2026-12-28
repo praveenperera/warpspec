@@ -17,6 +17,22 @@ use std::num::NonZeroUsize;
 /// Default number of Metal threads per group
 pub const DEFAULT_GROUP: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
+/// Fewest table slots: the slot-relative key encoding needs the probe window of 2^16 slots to
+/// cover at most 2^30 values of a key's top half
+pub const MIN_SLOTS_LOG2: u32 = 18;
+/// Most table slots supported by the Metal visited-set kernels
+pub const MAX_SLOTS_LOG2: u32 = 32;
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn check_live_slots_log2(slots_log2: u32) -> Result<(), String> {
+    if !(MIN_SLOTS_LOG2..=MAX_SLOTS_LOG2).contains(&slots_log2) {
+        return Err(format!(
+            "the Metal liveness visited set needs 2^{MIN_SLOTS_LOG2} to 2^{MAX_SLOTS_LOG2} slots, not 2^{slots_log2}"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn threadgroups(threads: u64, group: NonZeroUsize) -> usize {
     threads.div_ceil(group.get() as u64).max(1) as usize
@@ -334,6 +350,17 @@ mod tests {
         assert_eq!(threadgroups(257, DEFAULT_GROUP), 2);
         assert_eq!(level_depth(u32::MAX - 1), Some(4294967294));
         assert_eq!(level_depth(u32::MAX), None);
+    }
+
+    #[test]
+    fn live_slots_log2_rejects_out_of_range_exponents() {
+        for bad in [0, 1, 17, 33, 64, u32::MAX] {
+            let err = check_live_slots_log2(bad).expect_err("out-of-range slots_log2 must fail");
+            assert!(err.contains(&format!("2^{bad}")), "{err}");
+        }
+        for good in [MIN_SLOTS_LOG2, 20, MAX_SLOTS_LOG2] {
+            assert_eq!(check_live_slots_log2(good), Ok(()));
+        }
     }
 
     #[test]
