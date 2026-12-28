@@ -125,28 +125,37 @@ fn bag_addition_preserves_evaluation_order_and_lazy_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     let trace = [json!({"x": 0})];
-    for (name, condition, expected) in [
+    // a compiled search declines each model with an entry TLC may never build
+    let lazy = Decline::Generation(
+        r"a function entry that fails, which TLC may never build: The second argument of \div is 0.",
+    );
+    let division = Tlc::Successor(255, "next_evaluation", &trace);
+    for (name, condition, expected, declined) in [
         // TLC evaluates the second argument before checking the first bag's counts
         (
             "BagOrder",
             r#"DOMAIN (<<x>> (+) (IF Assert(x /= 0, "right") THEN <<1>> ELSE EmptyBag)) = {}"#,
             Tlc::Successor(14, "assert", &trace),
+            None,
         ),
         (
             "LazyBag",
             r"DOMAIN ([e \in SUBSET {1} |-> 1 \div x] (+) EmptyBag) = {}",
-            Tlc::Refused,
+            division,
+            Some(lazy),
         ),
         // TLC does not force the key to count copies, but comparing two keys raises exit 255
         (
             "BagKey",
             r"BagCardinality(([i \in SUBSET {1} |-> 1 \div x] :> 1)) = 1",
-            Tlc::Refused,
+            Tlc::Passed((1, 2, 1)),
+            Some(lazy),
         ),
         (
             "BagForce",
             r"LET K == [i \in SUBSET {1} |-> 1 \div x] IN BagCardinality((K :> 1) (+) (K :> 1)) = 2",
-            Tlc::Refused,
+            division,
+            Some(lazy),
         ),
     ] {
         let spec = format!(
@@ -155,7 +164,15 @@ fn bag_addition_preserves_evaluation_order_and_lazy_refusal() {
         let (tla, conf) = write_spec(dir.path(), name, &spec, cfg);
         for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
             let (code, report) = check(&tla, &conf, backend, &["--tlc-ints".into()]);
-            assert_report(&format!("{name} on {backend}"), code, report, &expected);
+            let at = format!("{name} on {backend}");
+            match declined {
+                Some(why) if forces_compiled(backend) => {
+                    assert_declined(&at, code, &report, why);
+                }
+                Some(_) | None => {
+                    assert_report(&at, code, report, &expected);
+                }
+            }
         }
     }
 }

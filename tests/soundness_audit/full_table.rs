@@ -1,12 +1,14 @@
 //! A fixed table that fills mid-level: every check after the fill comes later in TLC's order
 //! than every check before it, so a failure found after the fill decides the level only where
-//! none came before it, and an exact, compact or spilling search on one worker reports TLC's
-//! first failure rather than the one a level with room would rank first
+//! none came before it. The interpreter goes on to TLC's first failure where it can, and a
+//! compiled search stops at the discovery the table has no room for, with no answer
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{Decline, assert_declined};
+use crate::gen_error_class::{EVERY_BACKEND, forced};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, stop_totals, write_spec};
 
@@ -170,6 +172,22 @@ fn xys(v: &Value) -> Vec<(i64, i64)> {
         .collect()
 }
 
+/// Asserts a check stopped with its table full and no part of an answer. A compiled search and
+/// the interpreter word it apart
+fn assert_table_full(at: &str, code: Option<i32>, v: &Value, message: &str) {
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
+    assert_eq!(v["error"]["message"], message, "{at}: {v}");
+    for part in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
+        assert!(v[part].is_null(), "{at}: {part}: {v}");
+    }
+    assert_eq!(v["prints"], json!([]), "{at}: {v}");
+}
+
+const COMPILED_FULL: &str = "search capacity exhausted: table_full";
+const INTERP_FULL: &str = "table full";
+
 #[test]
 fn a_full_table_reports_the_first_failure_after_it() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -207,29 +225,28 @@ fn full_stops_halts_level_cleanly_under_symmetry_view_and_runtime() {
     let (view_spec, view_conf) = write_spec(dir.path(), "ViewTblDl", VIEW_TBL_DL, VIEW_TBL_DL_CFG);
     let (rt_spec, rt_conf) = write_spec(dir.path(), "RuntimeTblDl", RUNTIME_TBL_DL, DET_TBL_DL_CFG);
 
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
+        // the interpreter refuses both, so the default backend goes on to the compiled search
+        let full = if b == "interp" {
+            INTERP_FULL
+        } else {
+            COMPILED_FULL
+        };
         for (name, spec, conf) in [
             ("SymTblDl", &sym_spec, &sym_conf),
             ("ViewTblDl", &view_spec, &view_conf),
         ] {
             for threads in ["1", "4"] {
                 let (code, v) = check_threads(spec, conf, b, threads, &["--slots", "64"]);
-                assert_eq!(code, Some(1), "{name} {b} t={threads}: {v}");
-                assert_eq!(
-                    v["error"]["kind"], "capacity",
-                    "{name} {b} t={threads}: {v}"
-                );
-                assert_eq!(
-                    v["error"]["message"], "table full",
-                    "{name} {b} t={threads}: {v}"
-                );
+                assert_table_full(&format!("{name} {b} t={threads}"), code, &v, full);
             }
-            if name == "SymTblDl" && matches!(b, "jit" | "rustc") {
+            if name == "SymTblDl" && forced(b) {
                 let (code, v) =
                     check_threads(spec, conf, b, "1", &["--no-auto-widen", "--int-bits", "5"]);
                 assert_eq!(code, Some(1), "{name} {b}: {v}");
                 assert_eq!(v["error"]["kind"], "encoding_overflow", "{name} {b}: {v}");
-                assert_eq!(v["error"]["cause"]["kind"], "same_level", "{name} {b}: {v}");
+                assert_eq!(v["error"]["cause"]["kind"], "int", "{name} {b}: {v}");
+                assert_eq!(v["error"]["cause"]["at"], "y", "{name} {b}: {v}");
                 assert!(
                     v["trace"].is_null() && v["violation"].is_null(),
                     "{name} {b}: {v}"
@@ -247,10 +264,12 @@ fn full_stops_halts_level_cleanly_under_symmetry_view_and_runtime() {
         }
 
         let (code, v) = check_threads(&rt_spec, &rt_conf, b, "1", &["--slots", "64"]);
-        assert_eq!(code, Some(1), "RuntimeTblDl {b}: {v}");
-        assert_eq!(v["error"]["kind"], "capacity", "RuntimeTblDl {b}: {v}");
-        assert_eq!(v["error"]["message"], "table full", "RuntimeTblDl {b}: {v}");
-        assert_eq!(v["prints"], json!([]), "RuntimeTblDl {b}: {v}");
+        let at = format!("RuntimeTblDl {b}");
+        if forced(b) {
+            assert_declined(&at, code, &v, Decline::Effects);
+        } else {
+            assert_table_full(&at, code, &v, INTERP_FULL);
+        }
     }
 }
 
@@ -265,9 +284,18 @@ fn single_worker_full_table_replay_keeps_dropped_states_and_tlc_totals() {
         DET_TBL_DL_CFG,
     );
 
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for threads in ["1", "4"] {
             let (code, v) = check_threads(&inv_spec, &inv_conf, b, threads, &["--slots", "64"]);
+            if forced(b) {
+                assert_table_full(
+                    &format!("DetTblDl {b} t={threads}"),
+                    code,
+                    &v,
+                    COMPILED_FULL,
+                );
+                continue;
+            }
             assert_eq!(code, Some(12), "DetTblDl {b} t={threads}: {v}");
             assert_eq!(
                 v["violation"],
@@ -293,6 +321,10 @@ fn single_worker_full_table_replay_keeps_dropped_states_and_tlc_totals() {
         }
 
         let (code, v) = check_threads(&dl_spec, &dl_conf, b, "1", &["--slots", "64"]);
+        if forced(b) {
+            assert_table_full(&format!("DetTblDeadlock {b}"), code, &v, COMPILED_FULL);
+            continue;
+        }
         assert_eq!(code, Some(11), "DetTblDeadlock {b}: {v}");
         assert_eq!(v["result"], "deadlock", "DetTblDeadlock {b}: {v}");
         assert_eq!(xys(&v), vec![(0, 0), (1, 1)], "DetTblDeadlock {b}: {v}");

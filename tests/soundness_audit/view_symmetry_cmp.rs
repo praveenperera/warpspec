@@ -34,6 +34,27 @@ fn check_with(
     }
 }
 
+/// A compiled search that stops, giving no part of an answer, where it must order two values
+/// TLC cannot compare
+const UNSETTLED: Tlc = Tlc::Stopped("runner");
+
+/// Asserts a compiled run reports `want`, where [`UNSETTLED`] is the value core's own stop
+fn assert_compiled(at: &str, code: Option<i32>, v: Value, want: &Tlc) {
+    if matches!(want, Tlc::Stopped("runner")) {
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        assert_eq!(v["error"]["reason"], "unsettled", "{at}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.starts_with("the value core declined an operation: "),
+            "{at}: {v}"
+        );
+        for part in ["stats", "violation", "trace", "lasso_trace"] {
+            assert!(v[part].is_null(), "{at}: {part}: {v}");
+        }
+    }
+    assert_report(at, code, v, want);
+}
+
 /// Checks a spec on tier-0 (`interp`, `AUTO_COLD`, and promoted `auto` fallback) where it
 /// must match `tier0_want`, and on compiled backends (`jit`, `rustc`, `--compact`, `--spill`)
 /// where it must match `compiled_want` and `compact_want`.
@@ -52,7 +73,10 @@ fn check_matrix(
     let (code, v) = check_with(&spec, &conf, &["--cpu-backend", "interp"], &[]);
     assert_report(&format!("{name} interp"), code, v, tier0_want);
 
-    let promoted_want = if matches!(compiled_want, Tlc::Refused | Tlc::Unsupported) {
+    let promoted_want = if matches!(
+        compiled_want,
+        Tlc::Refused | Tlc::Unsupported | Tlc::Stopped(_)
+    ) {
         tier0_want
     } else {
         compiled_want
@@ -94,7 +118,7 @@ fn check_auto_and_compiled(
     // 4. Compiled exact: jit and rustc
     for backend in ["jit", "rustc"] {
         let (code, v) = check_with(spec, conf, &["--cpu-backend", backend], &[]);
-        assert_report(&format!("{name} {backend}"), code, v, compiled_want);
+        assert_compiled(&format!("{name} {backend}"), code, v, compiled_want);
     }
 
     // 5. Compiled compact and spill: jit and rustc
@@ -105,7 +129,7 @@ fn check_auto_and_compiled(
             &["--cpu-backend", backend, "--compact", "1024"],
             &[],
         );
-        assert_report(&format!("{name} {backend} compact"), code, v, compact_want);
+        assert_compiled(&format!("{name} {backend} compact"), code, v, compact_want);
 
         let _ = std::fs::remove_dir_all(&spill);
         let (code, v) = check_with(
@@ -123,7 +147,7 @@ fn check_auto_and_compiled(
             ],
             &[],
         );
-        assert_report(&format!("{name} {backend} spill"), code, v, compact_want);
+        assert_compiled(&format!("{name} {backend} spill"), code, v, compact_want);
     }
 }
 
@@ -154,8 +178,8 @@ Next == UNCHANGED x
         scalar_tla,
         scalar_cfg,
         &Tlc::InitEvaluation,
-        &Tlc::Refused,
-        &Tlc::Refused,
+        &UNSETTLED,
+        &UNSETTLED,
     );
 
     // 2. Equal-sized incomparable function domains (FALSE :> 1) vs (0 :> 1): TLC exits 75
@@ -177,8 +201,8 @@ Next == UNCHANGED x
         eq_fun_tla,
         eq_fun_cfg,
         &Tlc::InitEvaluation,
-        &Tlc::Refused,
-        &Tlc::Refused,
+        &UNSETTLED,
+        &UNSETTLED,
     );
 
     // 3. Equal-sized incomparable function domains under VIEW + SYMMETRY: TLC exits 75
@@ -227,7 +251,15 @@ TypeOK == q \in Seq(Seq({F}))
         let tla = dyn_incomp_tla
             .replace("SymDynIncompImg", name)
             .replace(":> FALSE", &format!(":> {value}"));
-        check_matrix(dir.path(), name, &tla, dyn_incomp_cfg, &want, &want, &want);
+        check_matrix(
+            dir.path(),
+            name,
+            &tla,
+            dyn_incomp_cfg,
+            &want,
+            &UNSETTLED,
+            &UNSETTLED,
+        );
     }
 }
 
@@ -261,8 +293,8 @@ Next == UNCHANGED q
             &tla,
             "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
             &Tlc::InitEvaluation,
-            &Tlc::Refused,
-            &Tlc::Refused,
+            &UNSETTLED,
+            &UNSETTLED,
         );
     }
 }
@@ -1229,8 +1261,8 @@ fn symmetry_interned_initial_and_ambiguous_successor() {
         &init,
         cfg,
         &Tlc::InitEvaluation,
-        &Tlc::Refused,
-        &Tlc::Refused,
+        &UNSETTLED,
+        &UNSETTLED,
     );
     let multi = walk
         .replace("SymWalk", "SymMulti")
@@ -1250,7 +1282,7 @@ fn symmetry_interned_initial_and_ambiguous_successor() {
         (&spec, &conf),
         &fault,
         &fault,
-        &Tlc::Refused,
-        &Tlc::Refused,
+        &UNSETTLED,
+        &UNSETTLED,
     );
 }
