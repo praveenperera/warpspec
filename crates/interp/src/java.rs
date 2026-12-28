@@ -2448,7 +2448,7 @@ impl<'p> Machine<'p> {
                 "PickSuccessor cannot be evaluated outside a state",
             ));
         }
-        if cx.control == crate::eval::Control::Enabled {
+        if cx.control.is_enabled() {
             return Err(Fault::eval(
                 "TLCStateFun.fingerPrint: PickSuccessor cannot fingerprint an ENABLED witness state",
             ));

@@ -17,7 +17,7 @@ pub(crate) enum St<'a> {
 }
 
 /// TLC's evaluation control, independent of which state an expression reads
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum Control {
     Clear,
     /// Initial predicate evaluation, including expressions under a prime
@@ -28,6 +28,32 @@ pub(crate) enum Control {
 }
 
 impl Control {
+    /// TLC's `EvalControl.semanticallyEquivalent` ignores Init when reusing a
+    /// lazy value, but keeps Enabled and Primed distinct
+    pub(crate) fn cache_equivalent(self, other: Self) -> bool {
+        match self {
+            Self::Clear | Self::Init => matches!(other, Self::Clear | Self::Init),
+            Self::Enabled => matches!(other, Self::Enabled),
+            Self::WitnessPrimed => matches!(other, Self::WitnessPrimed),
+        }
+    }
+
+    /// Whether TLCGet reads zero instead of the state's level
+    pub(crate) fn reads_zero_level(self) -> bool {
+        match self {
+            Self::Init => true,
+            Self::Clear | Self::Enabled | Self::WitnessPrimed => false,
+        }
+    }
+
+    /// Whether the successor is an ENABLED witness
+    pub(crate) fn is_enabled(self) -> bool {
+        match self {
+            Self::Enabled => true,
+            Self::Clear | Self::Init | Self::WitnessPrimed => false,
+        }
+    }
+
     pub(crate) fn action(witness: bool) -> Self {
         if witness { Self::Enabled } else { Self::Clear }
     }

@@ -3069,6 +3069,54 @@ mod tests {
     }
 
     #[test]
+    fn init_workers_keep_the_initial_state_level_for_enabled() {
+        use crate::load::{LoadMode, Options, load};
+        use crate::startup::{Begun, run_startup};
+
+        let dir = std::env::temp_dir().join(format!("warpspec_init_level_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (spec, cfg) = (dir.join("M.tla"), dir.join("M.cfg"));
+        std::fs::write(
+            &spec,
+            r#"---- MODULE M ----
+EXTENDS TLC, Integers
+VARIABLE x
+Init == x \in 0..2 /\ ENABLED (TLCGet("level") = 1 /\ x' = x)
+Next == UNCHANGED x
+===="#,
+        )
+        .unwrap();
+        std::fs::write(&cfg, "INIT Init NEXT Next").unwrap();
+        let opts = Options {
+            workers: 4,
+            ..Options::default()
+        };
+        let prog = load(&spec, &cfg, &opts, LoadMode::Bfs).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Cutoff::default(),
+            Default::default(),
+            crate::eval::stack_for(None),
+        );
+        let Begun::Searching(started) = run_startup(&m, &mut Vec::new()).unwrap() else {
+            panic!("expected a search");
+        };
+        let pool = ParPool::new(&m, &prog, &started.perms, &Limits::default(), None).unwrap();
+        assert_eq!(pool.handles.len(), 4);
+        // send the choice directly to Claims::next so the serial prefix cannot finish it
+        let members = [0, 1, 2].map(Value::Int);
+        let window = pool.init_window(&m, &prog, &members, false).unwrap();
+        assert_eq!(window.then, WindowEnd::Continue);
+        assert_eq!(window.done.len(), members.len());
+        for (states, member) in window.done.iter().zip(members) {
+            assert_eq!(states.len(), 1);
+            assert!(matches!(states[0].vars.as_slice(), [x] if x.identical(&member)));
+        }
+    }
+
+    #[test]
     fn the_pool_starts_under_every_symmetry_startup_accepts() {
         use crate::load::{LoadMode, Options, load};
         use crate::startup::{Begun, run_startup};

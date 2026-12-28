@@ -766,15 +766,149 @@ fn a_prime_in_init_fails_where_tlc_reaches_it() {
 /// ENABLED and the left action read the state's level instead
 #[test]
 fn init_control_distinguishes_level_zero_from_the_initial_state() {
-    enum Initial {
-        OnlyZero,
-        ViolatesAtOne(u64),
-    }
-    use Initial::{OnlyZero, ViolatesAtOne};
+    use InitResult::{Pass, ViolatesAt};
 
     let prime = "unsupported feature: a primed expression outside an action";
     let compose = "unsupported feature: an action-level or temporal form as a value";
     let enabled = "unsupported feature: an ENABLED outside a predicate over a stored state";
+    for (init, want, decline) in [
+        (
+            r#"x = 0 \/ (x = 1 /\ (TLCGet("level") = 0)')"#,
+            ViolatesAt("1", 2),
+            prime,
+        ),
+        (
+            r#"x = 0 \/ (x = 1 /\ (TLCGet("level") = 1)')"#,
+            Pass(&[]),
+            prime,
+        ),
+        (r#"(TLCGet("level") = 0)' /\ x = 0"#, Pass(&[]), prime),
+        (
+            r#"x = 0 /\ UNCHANGED (IF TLCGet("level") = 0 THEN 0 ELSE 1)"#,
+            Pass(&[]),
+            prime,
+        ),
+        (
+            r#"x = 0 \/ (x = 1 /\ ((TLCGet("level") = 1 /\ x' = 2) \cdot (TLCGet("level") = 0 /\ x = 2)))"#,
+            ViolatesAt("1", 2),
+            compose,
+        ),
+        // the intermediate state has level 2 even though the right operand reads zero
+        (
+            r#"x = 0 \/ (x = 1 /\ ((TLCGet("level") = 1 /\ x' = 2) \cdot (TLCGet("level") = 0 /\ ENABLED (TLCGet("level") = 2 /\ x' = x))))"#,
+            ViolatesAt("1", 2),
+            compose,
+        ),
+        (
+            r#"x = 0 \/ (x = 1 /\ ENABLED (TLCGet("level") = 0 /\ x' = x))"#,
+            Pass(&[]),
+            enabled,
+        ),
+        (
+            r#"x = 0 \/ (x = 1 /\ (ENABLED (TLCGet("level") = 1 /\ x' = 2))')"#,
+            ViolatesAt("1", 2),
+            prime,
+        ),
+        // splitting the initial choice across workers must preserve level 1
+        (
+            r#"x \in 0..2 /\ ENABLED (TLCGet("level") = 1 /\ x' = x)"#,
+            ViolatesAt("1", 3),
+            enabled,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\nInv == x = 0\n====\n"
+        );
+        check_init_control(&tla, want, decline);
+    }
+}
+
+#[test]
+fn init_arguments_share_cached_values_with_callbacks_and_composition() {
+    use InitResult::{Pass, ViolatesAt, WorkerRegister};
+
+    let argument = "unsupported effect: an argument with effects, which TLC evaluates at each use";
+    let level = r#"x = 0 \/ (x = 1 /\ P(TLCGet("level")))"#;
+    let effect = r"P(l) == l /\ SelectSeq(<<1>>, LAMBDA e: l) = <<1>>";
+    for (defs, init, inv, want, decline) in [
+        (
+            r"P(l) == l = 0 /\ SelectSeq(<<1>>, LAMBDA e: l = 0) = <<1>>",
+            level,
+            "x = 0",
+            ViolatesAt("1", 2),
+            argument,
+        ),
+        (
+            r"ASSUME TLCSet(1, 0)
+P(l) == l /\ SelectSeq(<<1>>, LAMBDA e: l) = <<1>>",
+            r"x = 1 /\ P(TLCSet(1, TLCGet(1) + 1))",
+            "TLCGet(1) = 1",
+            WorkerRegister,
+            argument,
+        ),
+        (
+            effect,
+            r#"x = 0 /\ P(PrintT("hit"))"#,
+            "x = 0",
+            Pass(&[r#""hit""#]),
+            argument,
+        ),
+        // the assignment extends the state under which the argument was cached
+        (
+            r"P(l) == x = l /\ SelectSeq(<<1>>, LAMBDA e: l = 0) = <<1>>",
+            r#"P(TLCGet("level")) \/ x = 1"#,
+            "x = 1",
+            ViolatesAt("0", 2),
+            argument,
+        ),
+        (
+            r"P(l) == l = 0 /\ ((l = 0 /\ x' = 2) \cdot (x = 2))",
+            level,
+            "x = 0",
+            ViolatesAt("1", 2),
+            argument,
+        ),
+        (
+            r"P(l) == l = 0 /\ ((l = 1 /\ x' = 2) \cdot (x = 2))",
+            level,
+            "x = 0",
+            Pass(&[]),
+            argument,
+        ),
+        // an ENABLED witness cannot reuse the argument, and a fresh callback
+        // read has no cached argument. Both see the initial state's level
+        (
+            r"P(l) == l = 0 /\ ENABLED (l = 1 /\ x' = x)",
+            level,
+            "x = 0",
+            ViolatesAt("1", 2),
+            argument,
+        ),
+        (
+            "",
+            r#"x = 0 \/ (x = 1 /\ SelectSeq(<<1>>, LAMBDA e: TLCGet("level") = 1) = <<1>>)"#,
+            "x = 0",
+            ViolatesAt("1", 2),
+            r#"unsupported effect: the named TLC register "level""#,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Integers, Sequences\nVARIABLE x\n{defs}\nInit == {init}\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        check_init_control(&tla, want, decline);
+    }
+}
+
+enum InitResult {
+    Pass(&'static [&'static str]),
+    ViolatesAt(&'static str, u64),
+    /// Inv checks that the argument incremented register 1 exactly once
+    WorkerRegister,
+}
+
+fn check_init_control(tla: &str, want: InitResult, decline: &'static str) {
+    use InitResult::{Pass, ViolatesAt, WorkerRegister};
+
     let walk =
         "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
     let dir = tempfile::tempdir().unwrap();
@@ -788,92 +922,62 @@ fn init_control_distinguishes_level_zero_from_the_initial_state() {
         "--seed",
         "1",
     ];
-    for (init, want, decline) in [
-        (
-            r#"x = 0 \/ (x = 1 /\ (TLCGet("level") = 0)')"#,
-            ViolatesAtOne(2),
-            prime,
-        ),
-        (
-            r#"x = 0 \/ (x = 1 /\ (TLCGet("level") = 1)')"#,
-            OnlyZero,
-            prime,
-        ),
-        (r#"(TLCGet("level") = 0)' /\ x = 0"#, OnlyZero, prime),
-        (
-            r#"x = 0 /\ UNCHANGED (IF TLCGet("level") = 0 THEN 0 ELSE 1)"#,
-            OnlyZero,
-            prime,
-        ),
-        (
-            r#"x = 0 \/ (x = 1 /\ ((TLCGet("level") = 1 /\ x' = 2) \cdot (TLCGet("level") = 0 /\ x = 2)))"#,
-            ViolatesAtOne(2),
-            compose,
-        ),
-        // the intermediate state has level 2 even though the right operand reads zero
-        (
-            r#"x = 0 \/ (x = 1 /\ ((TLCGet("level") = 1 /\ x' = 2) \cdot (TLCGet("level") = 0 /\ ENABLED (TLCGet("level") = 2 /\ x' = x))))"#,
-            ViolatesAtOne(2),
-            compose,
-        ),
-        (
-            r#"x = 0 \/ (x = 1 /\ ENABLED (TLCGet("level") = 0 /\ x' = x))"#,
-            OnlyZero,
-            enabled,
-        ),
-        (
-            r#"x = 0 \/ (x = 1 /\ (ENABLED (TLCGet("level") = 1 /\ x' = 2))')"#,
-            ViolatesAtOne(2),
-            prime,
-        ),
-        // splitting the initial choice across workers must preserve level 1
-        (
-            r#"x \in 0..2 /\ ENABLED (TLCGet("level") = 1 /\ x' = x)"#,
-            ViolatesAtOne(3),
-            enabled,
-        ),
-    ] {
-        let tla = format!(
-            "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\nInv == x = 0\n====\n"
-        );
-        let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
-        for args in [&[][..], &["--threads", "4"], &["--dfid", "3"], &simulation] {
-            let extra = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-            for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
-                let (code, v) = crate::support::check(&spec, &conf, b, &extra);
-                let at = format!("{init} {b} {args:?}");
-                if forced(b) {
-                    let why = if args == simulation { walk } else { decline };
-                    audit::assert_declined(&at, code, &v, Stop::Generation(why));
+    let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
+    for args in [&[][..], &["--threads", "4"], &["--dfid", "3"], &simulation] {
+        let extra = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
+            let (code, v) = crate::support::check(&spec, &conf, b, &extra);
+            let at = format!("{tla} {b} {args:?}");
+            if matches!(want, WorkerRegister) && args == ["--dfid", "3"] {
+                // TLC evaluates the assumption before starting its DFID worker
+                assert_eq!(code, Some(10), "{at}: {v}");
+                assert_eq!(v["result"], "error", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "assumption", "{at}: {v}");
+                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                for field in ["stats", "stopped_bfs", "compiled_bfs", "trace", "violation"] {
+                    assert!(v[field].is_null(), "{at}: {v}");
+                }
+                continue;
+            }
+            if forced(b) {
+                let why = if args == simulation { walk } else { decline };
+                audit::assert_declined(&at, code, &v, Stop::Generation(why));
+                continue;
+            }
+            let prints: &[&str] = match want {
+                Pass(lines) => lines,
+                WorkerRegister => &[],
+                ViolatesAt(x, initial) => {
+                    let trace = [json!({"x": x})];
+                    audit::assert_answer(
+                        &at,
+                        code,
+                        &v,
+                        &audit::Answer::violated_initially("Inv", &trace),
+                    );
+                    if args == simulation {
+                        assert_eq!(v["simulation"]["states_generated"], initial, "{at}: {v}");
+                    }
                     continue;
                 }
-                match want {
-                    ViolatesAtOne(initial) => {
-                        let trace = [json!({"x": "1"})];
-                        audit::assert_answer(
-                            &at,
-                            code,
-                            &v,
-                            &audit::Answer::violated_initially("Inv", &trace),
-                        );
-                        if args == simulation {
-                            assert_eq!(v["simulation"]["states_generated"], initial, "{at}: {v}");
-                        }
-                    }
-                    OnlyZero if args == simulation => {
-                        assert_eq!(code, Some(0), "{at}: {v}");
-                        assert_eq!(v["result"], "ok", "{at}: {v}");
-                        assert_eq!(v["simulation"]["states_generated"], 4, "{at}: {v}");
-                        assert_eq!(v["simulation"]["traces_completed"], 1, "{at}: {v}");
-                        assert!(
-                            v["trace"].is_null() && v["violation"].is_null(),
-                            "{at}: {v}"
-                        );
-                    }
-                    OnlyZero => {
-                        audit::assert_answer(&at, code, &v, &audit::Answer::passed((1, 2, 1)))
-                    }
-                }
+            };
+            if args == simulation {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+                assert_eq!(v["prints"], json!(prints), "{at}: {v}");
+                assert_eq!(v["simulation"]["states_generated"], 4, "{at}: {v}");
+                assert_eq!(v["simulation"]["traces_completed"], 1, "{at}: {v}");
+                assert!(
+                    v["trace"].is_null() && v["violation"].is_null(),
+                    "{at}: {v}"
+                );
+            } else {
+                audit::assert_answer(
+                    &at,
+                    code,
+                    &v,
+                    &audit::Answer::passed((1, 2, 1)).printing(prints),
+                );
             }
         }
     }

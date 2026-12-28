@@ -131,10 +131,9 @@ impl Drop for LazyScope<'_, '_> {
 }
 
 /// The value (or lazy function closure) a lazy argument or LET definition keeps, as TLC's
-/// `LazyValue` caches one: with the states and control it was computed under, and reused only
-/// under the same control where each variable those states assigned holds the same value. So a
-/// value computed for one partial successor, or outside an ENABLED, is never read for another
-/// successor or inside an ENABLED's witness
+/// `LazyValue` caches one. `EvalControl.semanticallyEquivalent` lets Init and Clear
+/// share a value but distinguishes ENABLED and primed witness evaluation. Each
+/// variable assigned when the value was computed must still hold the same value
 pub(crate) struct Memo<'p>(pub(super) RefCell<Option<Kept<Cached<'p>>>>);
 
 impl Default for Memo<'_> {
@@ -208,12 +207,14 @@ impl<T: Clone> Kept<T> {
         }
     }
 
-    /// The value, when it may be reused in `cx`: under the same control, where each
-    /// variable it was computed with holds the same value
+    /// Reuse the value when both states extend the saved assignments and the
+    /// controls are cache-equivalent, including reuse between Init and Clear
     pub(super) fn reuse(&self, cx: &Ctx, same: impl Fn(&Value, &Value) -> bool) -> Option<T> {
         let (cur, next) = self.seen.split_at(self.split);
-        (self.control == cx.control && within(cur, cx.cur, &same) && within(next, cx.next, same))
-            .then(|| self.value.clone())
+        (self.control.cache_equivalent(cx.control)
+            && within(cur, cx.cur, &same)
+            && within(next, cx.next, same))
+        .then(|| self.value.clone())
     }
 }
 

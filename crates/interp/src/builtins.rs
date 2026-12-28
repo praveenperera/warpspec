@@ -15,8 +15,7 @@ use crate::check::POSSIBLE_REGISTER;
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Control, Ctx, Effects, Env, Machine, Members, Register, lookup,
-    undefined_java_operand,
+    Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup, undefined_java_operand,
 };
 use crate::execution::Context;
 use crate::value::Atom;
@@ -367,7 +366,7 @@ impl Machine<'_> {
     /// composition overrides it. ALIAS reads the trace levels and POSTCONDITION
     /// has no state and reads zero
     fn frame_level(&self, cx: &Ctx) -> u64 {
-        if cx.control == Control::Init {
+        if cx.control.reads_zero_level() {
             return 0;
         }
         match &*self.context() {
