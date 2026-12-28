@@ -759,6 +759,9 @@ impl<'p> Machine<'p> {
         if let BuiltinId::Java(op) = bi {
             return self.java_gated(op, args, env, cx, crate::java::Taken::Whole);
         }
+        let ev = |i: usize| self.eval(&args[i], env, cx);
+        // TLC evaluates Java method arguments left to right before checking their types
+        let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
         if matches!(
             bi,
             BuiltinId::TlcGet
@@ -772,12 +775,18 @@ impl<'p> Machine<'p> {
                 Effects::Run => {}
                 Effects::Deferred(Deferral::FixedRegisters) if bi == BuiltinId::TlcGet => {}
                 Effects::Deferred(at) => {
+                    // a witness can fail while computing the arguments, before a register
+                    // write is reached. Nested effects remain deferred
+                    if bi == BuiltinId::TlcSet
+                        && matches!(at, Deferral::Verification | Deferral::FixedRegisters)
+                    {
+                        both()?;
+                    }
                     return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
                 }
             }
         }
         let int = |n, op: &dyn Fn() -> String| self.prog.integers.checked(n, op).map(Value::Int);
-        let ev = |i: usize| self.eval(&args[i], env, cx);
         let seq_of = |v: &Value, op: &str| {
             self.sequence_argument(v, op, || {
                 Value::module_fault(
@@ -789,9 +798,6 @@ impl<'p> Machine<'p> {
                 )
             })
         };
-        // TLC evaluates every argument of an operator its Java overrides, left to right, before
-        // the method checks any: a later argument's error comes before an earlier one's type
-        let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
         // `<` and its kin take any values and raise a module `EvalException` on others
         let ints = || -> R<(i64, i64)> {
             let (a, b) = both()?;
@@ -1295,9 +1301,7 @@ impl<'p> Machine<'p> {
                 v => Err(invalid_get_key(&v)),
             },
             BuiltinId::TlcSet => {
-                // TLC evaluates both arguments left-to-right before validating the register key
-                let k = ev(0)?;
-                let v = ev(1)?;
+                let (k, v) = both()?;
                 match k {
                     // only the breadth-first checker has a queue to pause
                     Value::Str(ref name)

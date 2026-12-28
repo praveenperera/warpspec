@@ -322,6 +322,23 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_counts_workers_that_take_pieces_of_the_same_batch() {
+        with_pool(2, |pool| {
+            // a failed spawn must fail the test rather than strand the caller at the barrier
+            pool.ensure_threads(1);
+            assert_eq!(pool.started(), 1);
+            let met = std::sync::Barrier::new(2);
+            let workers = pool.map(2, 2, &|id, _| {
+                met.wait();
+                id
+            });
+            assert_ne!(workers[0], workers[1]);
+            assert_eq!(pool.dispatch.workers_ran(), 2);
+            assert_eq!(pool.dispatch.parallel_batches(), 1);
+        });
+    }
+
+    #[test]
     fn a_batch_is_done_once_and_on_the_threads_the_pool_started() {
         with_pool(4, |pool| {
             // serial batches spawn no helper threads until a parallel batch asks for them
