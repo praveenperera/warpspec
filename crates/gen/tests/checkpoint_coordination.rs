@@ -117,3 +117,22 @@ fn product_domain_bounds_each_interval_and_the_total() {
         );
     }
 }
+
+#[test]
+fn a_view_must_cover_a_stored_guard_with_multiple_paths() {
+    let case = |view: &str| {
+        Case::new("StoredGuard", &format!(r"EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANTS p1, p2
+VARIABLES a, f, x
+Perms == Permutations({{p1, p2}})
+Init == a \in {{p1, p2}} /\ x = 0 /\ f = [S \in SUBSET {{1}} |-> TRUE \/ TRUE]
+Next == x < 3 /\ f[{{}}] /\ x' = x + 1 /\ UNCHANGED <<a, f>>
+View == {view}"),
+            "CONSTANTS p1 = p1 p2 = p2\nINIT Init\nNEXT Next\nSYMMETRY Perms\nVIEW View\nCHECK_DEADLOCK FALSE\n",
+        ).compile_only()
+    };
+    for view in ["x", "<<a, x>>"] {
+        assert_eq!(case(view).err(), Some(Decline::Identity));
+    }
+    case("<<x, f>>").unwrap().checks(End::Pass, (4, 5, 4));
+}

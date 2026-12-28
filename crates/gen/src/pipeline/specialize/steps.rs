@@ -7,17 +7,23 @@
 //! constructed anew right there, or where its body has a single path either way
 
 use warpspec_sema::evaluation::Entry;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, LocalSlot};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, LocalSlot, VarId};
 
 use super::apply::Constructor;
 use super::env::{Bound, Callable, Env, Source, lookup};
 use super::sets::member_frames;
-use super::{Halt, Mode, R, Spec, St};
-use crate::pipeline::analysis::{Application, OperatorCall, ShapeFrames, application};
+use super::{Doubt, Halt, Mode, R, Spec, St};
+use crate::pipeline::analysis::{Application, FuncKind, OperatorCall, ShapeFrames, application};
 use crate::pipeline::types::DeclineReason;
 
 /// How many expressions one answer may visit
 const VISITS: u32 = 4096;
+
+/// An omitted state value affects which paths the compiler must generate
+enum Uncertain {
+    Application(ExprId),
+    OutsideView(ExprId),
+}
 
 /// One question about a body, which ends at the bodies it is already inside
 struct Paths<'s, 'a> {
@@ -28,6 +34,7 @@ struct Paths<'s, 'a> {
     /// The operator bodies being followed, whose arguments may differ from call to call
     calls: Vec<ExprId>,
     left: u32,
+    uncertain: Uncertain,
 }
 
 impl<'a> Spec<'a> {
@@ -64,15 +71,30 @@ impl<'a> Spec<'a> {
             entries: Vec::new(),
             calls: Vec::new(),
             left: VISITS,
+            uncertain: Uncertain::Application(at),
         };
         if holds(&mut paths) {
             return Ok(());
         }
-        Err(Halt::from(DeclineReason::IdentitySensitive {
+        let reason = |expr, why: &str| DeclineReason::IdentitySensitive {
             op: None,
-            expr: Some(at),
-            why: "an action applies a function TLC may or may not have built".into(),
-        }))
+            expr: Some(expr),
+            why: why.into(),
+        };
+        Err(match paths.uncertain {
+            Uncertain::Application(expr) => Halt::from(reason(
+                expr,
+                "an action applies a function TLC may or may not have built",
+            )),
+            // a runtime trap cannot recover paths lost when the action was compiled
+            Uncertain::OutsideView(expr) => Halt::Decline(Doubt {
+                trap: None,
+                reason: reason(
+                    expr,
+                    "a stored function outside VIEW can change the number of action paths",
+                ),
+            }),
+        })
     }
 }
 
@@ -138,6 +160,19 @@ impl<'a> Paths<'_, 'a> {
                 None => true,
             },
             ExprKind::Except(g, _) => depth == 0 && self.built(g, env),
+            ExprKind::Var(v) if self.st.mode.action() && self.spec.input.plan.view.is_some() => {
+                (depth == 0
+                    && matches!(
+                        self.spec.func_kind(self.st, f, env),
+                        FuncKind::Tuple | FuncKind::Record | FuncKind::Interval | FuncKind::Listed
+                    ))
+                    || self
+                        .spec
+                        .active_frozen()
+                        .and_then(|vars| vars.init_expr(*v))
+                        .is_some_and(|rhs| self.applied(rhs, &Env::global(), depth))
+                    || self.built(f, env)
+            }
             ExprKind::Const(_) => true,
             ExprKind::Call(op, args) => {
                 let def = &self.spec.input.program.ops[*op];
@@ -162,19 +197,46 @@ impl<'a> Paths<'_, 'a> {
         }
     }
 
-    /// Whether `e` is part of a current state, all of which TLC built to fingerprint it
+    /// Whether the fingerprint includes the entire stored value
     fn built(&mut self, e: &'a Expr, env: &Env<'a>) -> bool {
         if !self.visit() {
             return false;
         }
         match &e.kind {
-            ExprKind::Var(_) => self.st.mode.action(),
+            // permutation comparisons can stop before reaching a field omitted by VIEW
+            ExprKind::Var(v) if self.st.mode.action() => {
+                if let Some(view) = &self.spec.input.plan.view
+                    && !self.includes(view, *v)
+                {
+                    self.uncertain = Uncertain::OutsideView(e.id());
+                    return false;
+                }
+                true
+            }
             ExprKind::Label(x) | ExprKind::App(x, _) | ExprKind::Field(x, _) => self.built(x, env),
             ExprKind::Local(slot) => match name(env, *slot) {
                 Name::Alias(x, at) => self.built(x, &at),
                 Name::Member(set, at) => self.built(set, &at),
                 Name::Value | Name::Operator => false,
             },
+            _ => false,
+        }
+    }
+
+    /// A direct coordinate fingerprints its entire value even inside a tuple or record
+    fn includes(&mut self, view: &'a Expr, v: VarId) -> bool {
+        if !self.visit() {
+            return false;
+        }
+        match &view.kind {
+            ExprKind::Var(id) => *id == v,
+            ExprKind::Label(x) => self.includes(x, v),
+            ExprKind::Tuple(xs) => xs.iter().any(|x| self.includes(x, v)),
+            ExprKind::Record(xs) => xs.iter().any(|(_, x)| self.includes(x, v)),
+            ExprKind::Call(op, args) if args.is_empty() => {
+                let def = &self.spec.input.program.ops[*op];
+                self.called(&def.body, args, |p| p.includes(&def.body, v))
+            }
             _ => false,
         }
     }

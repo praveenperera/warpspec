@@ -157,3 +157,104 @@ fn a_dropped_successor_makes_no_copy_look_new() {
         }
     }
 }
+
+#[test]
+fn a_view_can_leave_a_stored_action_function_unbuilt() {
+    use crate::gen_error_class::Answer;
+    use crate::harness::AUTO_COLD;
+    use crate::support::check;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Guard {
+        Ambiguous,
+        Stored,
+        Value,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg =
+        "CONSTANTS p1 = p1 p2 = p2\nINIT Init\nNEXT Next\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n";
+    let alternatives = r"TRUE \/ TRUE";
+    for (name, view, body, kind) in [
+        ("Hidden", Some("x"), alternatives, Guard::Ambiguous),
+        ("Partial", Some("<<a, x>>"), alternatives, Guard::Ambiguous),
+        ("ValueGuard", Some("x"), alternatives, Guard::Value),
+        ("OnePath", Some("x"), "TRUE", Guard::Stored),
+        ("FullKey", Some("<<x, f>>"), alternatives, Guard::Stored),
+        ("FullState", None, alternatives, Guard::Stored),
+    ] {
+        let key = view.unwrap_or("x");
+        let guard = if kind == Guard::Value {
+            "f[{}] = TRUE"
+        } else {
+            "f[{}]"
+        };
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANTS p1, p2
+VARIABLES a, f, x
+Perms == Permutations({{p1, p2}})
+Init == a \in {{p1, p2}} /\ x = 0 /\ f = [S \in SUBSET {{1}} |-> {body}]
+Next == x < 3 /\ {guard} /\ x' = x + 1 /\ UNCHANGED <<a, f>>
+View == {key}
+===="
+        );
+        let config = if view.is_some() {
+            format!("{cfg}VIEW View\n")
+        } else {
+            cfg.to_owned()
+        };
+        let (tla, config) = write_spec(dir.path(), name, &tla, &config);
+        for backend in ["jit", "rustc", AUTO_COLD, "interp"] {
+            let compiled = matches!(backend, "jit" | "rustc");
+            // the interpreter can only evaluate the stored guard as a value
+            if !compiled && kind == Guard::Stored {
+                continue;
+            }
+            for (compact, spill) in [(false, false), (true, false), (false, true), (true, true)] {
+                if !compiled && (compact || spill) {
+                    continue;
+                }
+                let mut options = Vec::new();
+                if compact {
+                    options.extend(["--compact", "16"].map(String::from));
+                }
+                if spill {
+                    let path = dir.path().join(format!("{name}-{backend}-{compact}"));
+                    options.extend(["--spill", arg(&path), "--spill-ram", "0"].map(String::from));
+                }
+                let (code, v) = check(&tla, &config, backend, &options);
+                let at = format!("{name} {backend} {options:?}");
+                if !(kind == Guard::Ambiguous || view.is_some() && compact) {
+                    Answer::new(0, (4, 5, 4)).assert(&at, code, &v);
+                    assert_eq!(v["stats"]["init_generated"], 2, "{at}: {v}");
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    if compiled {
+                        assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+                    }
+                    continue;
+                }
+                // TLC generates eight states here and five after renaming a and f
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                if compiled {
+                    assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+                    assert!(v["cpu_backend"].is_null(), "{at}: {v}");
+                }
+                for key in [
+                    "stats",
+                    "violation",
+                    "trace",
+                    "lasso_trace",
+                    "compiled_bfs",
+                    "stopped_bfs",
+                ] {
+                    assert!(v[key].is_null(), "{at}: {v}");
+                }
+                assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
+            }
+        }
+    }
+}
