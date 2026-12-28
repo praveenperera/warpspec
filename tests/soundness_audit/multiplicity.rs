@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::AUTO_COLD;
-use crate::harness::{json, run};
+use crate::harness::{closing, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
@@ -156,6 +156,111 @@ fn nested_choices_count_only_enabled_alternatives() {
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(v["stats"]["generated"], 9, "{v}");
         assert_eq!(v["stats"]["distinct"], 2, "{v}");
+    }
+}
+
+/// A buffered walk must not enumerate billions of copies before checking the first one.
+/// The same continuations on a four-way fork need no packed representation
+#[test]
+fn universal_products_never_buffer_the_whole_fork_before_a_violation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ints = [json!({"x":"0"}), json!({"x":"1"})];
+    for (shape, large, declarations, init, step, config, states) in [
+        // a count that fits still needs the expansion limit: the sink stores every copy
+        ("Limit", 29, "VARIABLE x", "x = 0", "x' = 1", "", &ints),
+        (
+            "Compute",
+            31,
+            "VARIABLE x",
+            "x = 0",
+            "x' = x + 1",
+            "",
+            &ints,
+        ),
+        (
+            "Pair",
+            31,
+            "VARIABLE x",
+            "x = 0",
+            r"x' \in {1,2}",
+            "",
+            &ints,
+        ),
+        (
+            "Bool",
+            31,
+            "VARIABLE x",
+            "x = FALSE",
+            "x' = TRUE",
+            "",
+            &[json!({"x":"FALSE"}), json!({"x":"TRUE"})],
+        ),
+        (
+            "View",
+            31,
+            "VARIABLE x\nKey == x",
+            "x = 0",
+            "x' = 1",
+            "VIEW Key\n",
+            &ints,
+        ),
+        (
+            "Sym",
+            31,
+            "CONSTANTS a,b\nVARIABLES x,y\nSym == Permutations({a,b})",
+            r"x = 0 /\ y = a",
+            r"x' = 1 /\ y' = y",
+            "CONSTANTS a = a b = b\nSYMMETRY Sym\n",
+            &[json!({"x":"0","y":"a"}), json!({"x":"1","y":"a"})],
+        ),
+    ] {
+        let [start, end] = states.each_ref().map(|state| state["x"].as_str().unwrap());
+        for width in [2, large] {
+            let name = format!("Guard{shape}{width}");
+            let model = format!(
+                r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+{declarations}
+Init == {init}
+Next == x = {start} /\ (\A i \in 1..{width} : (TRUE \/ TRUE)) /\ {step}
+Inv == x # {end}
+====
+"
+            );
+            let (tla, cfg) = write_spec(dir.path(), &name, &model, &format!("{CFG}{config}"));
+            for backend in BACKENDS {
+                let (code, v) = check(&tla, &cfg, backend);
+                let at = format!("{name} {backend}: {v}");
+                if width == large && forced(backend) {
+                    assert_eq!(code, Some(1), "{at}");
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert_eq!(v["error"]["kind"], "generation", "{at}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                    for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
+                        assert!(v[field].is_null(), "{at}");
+                    }
+                    continue;
+                }
+                assert_eq!(code, Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                let totals = closing(&v);
+                assert_eq!(
+                    ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_u64()),
+                    [2, 2, 0, 2].map(Some),
+                    "{at}"
+                );
+                let trace = v["trace"].as_array().unwrap();
+                let expected = if width == large {
+                    assert_eq!(v["trace_rebuild"], "too_many_next_states", "{at}");
+                    &states[..1]
+                } else {
+                    assert!(v["trace_rebuild"].is_null(), "{at}");
+                    &states[..]
+                };
+                assert!(trace.iter().map(|s| &s["tla"]).eq(expected), "{at}");
+            }
+        }
     }
 }
 

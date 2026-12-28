@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use warpspec_abi::packed::{MULT_MAX, multiply_copies};
 use warpspec_sema::hir::{Expr, ExprKind, OpId};
 
 use super::action::{Cont, one_path};
@@ -29,7 +30,7 @@ fn copies(action: &Action) -> Option<i32> {
 }
 
 impl<'a> Spec<'a> {
-    /// The nontrivial factors of a universal guard whose contexts all branch without effects
+    /// The factors of an effect-free universal guard proven to overflow the packed count
     pub(super) fn guard_factors(
         &mut self,
         body: &'a Expr,
@@ -55,8 +56,12 @@ impl<'a> Spec<'a> {
                 _ => return Ok(None),
             }
         }
-        // a single choice already has a linear expansion and its own ordered slots
-        Ok((factors.len() > 1).then_some(factors))
+        // only overflow delivers one copy to the buffered walk. In-range products
+        // must keep their ordinary slots and the compiler's expansion limit
+        let product = factors
+            .iter()
+            .fold(1, |n, &f| multiply_copies(n, f.cast_unsigned()));
+        Ok((product > MULT_MAX).then_some(factors))
     }
 
     /// The truth of the guard `e`, tested once before the conjuncts of `k` where that is all

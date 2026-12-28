@@ -244,6 +244,33 @@ pub struct IterPlan {
     pub bounds: Vec<Bound>,
 }
 
+/// How an action may use its iteration domains
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LoopPlan {
+    /// Visit each context in order
+    Enumerate(IterPlan),
+    /// A factor of a universal guard product too large to enumerate
+    FactoredGuard(IterPlan),
+}
+
+impl std::ops::Deref for LoopPlan {
+    type Target = IterPlan;
+
+    fn deref(&self) -> &IterPlan {
+        match self {
+            Self::Enumerate(plan) | Self::FactoredGuard(plan) => plan,
+        }
+    }
+}
+
+impl std::ops::DerefMut for LoopPlan {
+    fn deref_mut(&mut self) -> &mut IterPlan {
+        match self {
+            Self::Enumerate(plan) | Self::FactoredGuard(plan) => plan,
+        }
+    }
+}
+
 /// An action region
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -261,7 +288,7 @@ pub enum Action {
         els: Box<Action>,
     },
     /// The body once per context of the plan, in its order
-    ForEach { plan: IterPlan, body: Box<Action> },
+    ForEach { plan: LoopPlan, body: Box<Action> },
     /// One generated successor, which ends the path
     Generate(Generated),
     /// A witness of the [`Stmt::Witness`] this region belongs to

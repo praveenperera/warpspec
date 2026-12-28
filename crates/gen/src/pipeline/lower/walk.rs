@@ -1251,6 +1251,13 @@ impl<'m> Ctx<'m> {
                 })
             }
             Action::ForEach { plan, body } => {
+                // only repeated can consume a factored guard. The ordinary walk would
+                // buffer the entire product before checking even the first successor
+                let crate::pipeline::core_ir::LoopPlan::Enumerate(plan) = plan else {
+                    return self
+                        .l
+                        .no("a universal guard product without a packed successor");
+                };
                 let step = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>| {
                     let mut inner = cx.clone();
                     cx.searching(b, &mut |b| inner.action(b, body))
