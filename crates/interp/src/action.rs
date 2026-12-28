@@ -1374,6 +1374,16 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                 }
             }
+            // getInitStatesAppl evaluates these as Boolean expressions, not
+            // as actions that can assign variables or generate alternatives
+            ExprKind::Unchanged(_)
+            | ExprKind::SquareAct(..)
+            | ExprKind::AngleAct(..)
+            | ExprKind::Compose(..)
+                if self.walk == Walk::Init =>
+            {
+                self.guard(e, env, k, act)
+            }
             ExprKind::Unchanged(x) => {
                 let parts = self.unchanged_parts(x, env)?;
                 self.unchanged(&parts, k, act)
@@ -1388,9 +1398,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.unchanged(&parts, k, act)
             }
             ExprKind::AngleAct(a, v) => {
-                if self.walk == Walk::Init {
-                    return Err(Fault::unsupported("<<A>>_v in Init"));
-                }
                 let node = Cont::Changed {
                     sub: v,
                     env: env.clone(),
@@ -1398,13 +1405,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 };
                 self.go(a, env, Some(&node), act)
             }
-            ExprKind::Compose(a, b) => {
-                if self.walk == Walk::Init {
-                    self.guard(e, env, k, act)
-                } else {
-                    self.compose(a, b, env, k, act)
-                }
-            }
+            ExprKind::Compose(a, b) => self.compose(a, b, env, k, act),
             ExprKind::App(f, args) => {
                 match self.m.action_application(
                     f,
@@ -1528,24 +1529,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         };
         match part {
             Part::Whole(x, env) => {
-                let same = {
-                    let cx = self.cx();
-                    let now = self.m.eval(
-                        x,
-                        env,
-                        &Ctx {
-                            next: St::None,
-                            ..cx
-                        },
-                    )?;
-                    let pcx = Ctx {
-                        control: cx.control.comparison(),
-                        ..cx.primed()
-                    };
-                    let then = self.m.eval(x, env, &pcx)?;
-                    value::eq(&now, &then, self.m.budget())?
+                let cx = self.cx();
+                let pcx = Ctx {
+                    control: cx.control.comparison(),
+                    ..cx.primed()
                 };
-                if same {
+                if self.m.unchanged_between(x, env, &cx, &pcx)? {
                     self.unchanged(more, k, act)
                 } else {
                     Ok(true)

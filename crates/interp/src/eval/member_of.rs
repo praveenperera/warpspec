@@ -8,7 +8,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef};
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
-use crate::eval::context::Ctx;
+use crate::eval::context::{Ctx, St};
 use crate::eval::env::{Binding, Env, Frame, LetFrom, lookup};
 use crate::eval::filter::FilterSite;
 use crate::eval::lazy::ChainTooLong;
@@ -431,11 +431,30 @@ impl<'p> Machine<'p> {
         ))
     }
 
-    /// Whether `v` is unchanged from the current state to the next
+    /// Tool.eval keeps Enabled when it primes the second operand, unlike
+    /// the witness walk in Tool.enabledUnchanged
     pub(super) fn unchanged_value(&self, v: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
-        let now = self.eval(v, env, cx)?;
-        let pcx = cx.primed();
-        let then = self.eval(v, env, &pcx)?;
+        self.unchanged_between(v, env, cx, &cx.primed())
+    }
+
+    /// TLC evaluates the whole operand in each state separately. The first
+    /// read must not see any of the successor's assignments
+    pub(crate) fn unchanged_between(
+        &self,
+        v: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+        pcx: &Ctx,
+    ) -> R<bool> {
+        let now = self.eval(
+            v,
+            env,
+            &Ctx {
+                next: St::None,
+                ..*cx
+            },
+        )?;
+        let then = self.eval(v, env, pcx)?;
         value::eq(&now, &then, self.budget())
     }
 }

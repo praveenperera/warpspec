@@ -1193,18 +1193,133 @@ Init == P([i \in 1..2 |-> IF i = 1 THEN 0 ELSE 1 \div 0])",
     }
 }
 
+/// Init evaluates an action operator as one Boolean guard, even with
+/// variables left to assign. Only the surrounding walk generates states
+#[test]
+fn init_evaluates_action_operators_as_guards() {
+    use InitResult::{Empty, Error, Pass};
+
+    let square = "unsupported feature: UNCHANGED outside Next";
+    let action = "unsupported feature: an unsupported action entry";
+    let undefined = Error("In evaluation, the identifier y is either undefined");
+    let non_boolean = Error("A non-boolean expression (integer 1)");
+    let cfg = "INIT Init\nNEXT Next\n";
+    for (vars, init, want, decline) in [
+        ("x, y", r"x = 0 /\ [y = 1]_<<>> /\ y = 1", undefined, square),
+        ("x, y", r"x = 0 /\ [x = 0]_y /\ y = 1", Pass(&[]), square),
+        ("x", r"[TRUE]_<<>> /\ x = 0", Pass(&[]), square),
+        ("x, y", r"x = 0 /\ [y = 1]_<<>>", undefined, square),
+        ("x", r"[1]_<<>> /\ x = 0", non_boolean, square),
+        (
+            "x, y",
+            r"<<FALSE>>_y /\ x = 0",
+            Empty,
+            "unsupported feature: no state the search generates gives variable x a value",
+        ),
+        (
+            "x",
+            r"x = 0 /\ <<TRUE>>_<<>>",
+            Empty,
+            "unsupported feature: a primed expression outside an action",
+        ),
+        (
+            "x, y",
+            r"x = 0 /\ <<y = 1>>_<<>> /\ y = 1",
+            undefined,
+            action,
+        ),
+        ("x", r"<<1>>_<<>> /\ x = 0", non_boolean, action),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLES {vars}\nInit == {init}\nNext == UNCHANGED <<{vars}>>\n====\n"
+        );
+        check_init_modes(&tla, cfg, want, decline, decline);
+    }
+    let compose = r"---- MODULE M ----
+EXTENDS TLC, Integers
+VARIABLE x
+Init == ((x' = 1) \cdot (x = 1)) /\ x = 0
+Next == UNCHANGED x
+====";
+    check_init_modes(compose, cfg, Pass(&[]), action, INTERPRETED_WALK);
+}
+
+/// A value read under ENABLED keeps Enabled when primed. The witness
+/// walker uses Primed alone and reports a missing action subscript instead
+#[test]
+fn enabled_distinguishes_an_unchanged_guard_from_a_witness_step() {
+    let cfg = "INIT Init\nNEXT Next\n";
+    let decline = "unsupported feature: an ENABLED outside a predicate over a stored state";
+    for (action, message) in [
+        (
+            "IF UNCHANGED x THEN x' = x ELSE FALSE",
+            "In evaluation, the identifier x is either undefined",
+        ),
+        (
+            "UNCHANGED (x + 0)",
+            "The action formula A appearing in a WF_v(A) or SF_v(A) operator does not specify the primed value of the variable x",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == x = 0 /\\ ENABLED ({action})\nNext == UNCHANGED x\n====\n"
+        );
+        check_init_modes(&tla, cfg, InitResult::Error(message), decline, decline);
+    }
+}
+
+/// Comparing tuple elements one at a time would print a a b b and stop
+/// before the assertion when the register reads differ
+#[test]
+fn init_unchanged_evaluates_the_whole_tuple_in_each_state() {
+    let cfg = "INIT Init\nNEXT Next\n";
+    let decline = "unsupported feature: UNCHANGED outside Next";
+    for (body, want) in [
+        (
+            r#"Init == UNCHANGED <<PrintT("a"), PrintT("b")>> /\ x = 0"#,
+            InitResult::Pass(&[r#""a""#, r#""b""#, r#""a""#, r#""b""#]),
+        ),
+        (
+            r#"ASSUME TLCSet(1, 0)
+Init == UNCHANGED <<TLCSet(1, TLCGet(1) + 1) /\ TLCGet(1) = 1, Assert(FALSE, "boom")>> /\ x = 0"#,
+            InitResult::WorkerError(
+                "The first argument of Assert evaluated to FALSE; the second argument was:\n\"boom\"",
+            ),
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\n{body}\nNext == UNCHANGED x\n====\n"
+        );
+        check_init_modes(&tla, cfg, want, decline, INTERPRETED_WALK);
+    }
+}
+
+#[derive(Clone, Copy)]
 enum InitResult {
     Pass(&'static [&'static str]),
     ViolatesAt(&'static str, u64),
+    Empty,
+    Error(&'static str),
     /// Inv checks that the argument incremented register 1 exactly once
     WorkerRegister,
+    /// The same register assumption precedes an assertion in Init
+    WorkerError(&'static str),
 }
 
 fn check_init_control(tla: &str, want: InitResult, decline: &'static str) {
-    use InitResult::{Pass, ViolatesAt, WorkerRegister};
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    check_init_modes(tla, cfg, want, decline, INTERPRETED_WALK);
+}
+
+fn check_init_modes(
+    tla: &str,
+    cfg: &str,
+    want: InitResult,
+    decline: &'static str,
+    simulation_decline: &'static str,
+) {
+    use InitResult::{Empty, Error, Pass, ViolatesAt, WorkerError, WorkerRegister};
 
     let dir = tempfile::tempdir().unwrap();
-    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let simulation = [
         "--simulate",
         "--num-traces",
@@ -1220,7 +1335,7 @@ fn check_init_control(tla: &str, want: InitResult, decline: &'static str) {
         for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
             let (code, v) = crate::support::check(&spec, &conf, b, &extra);
             let at = format!("{tla} {b} {args:?}");
-            if matches!(want, WorkerRegister) && args == ["--dfid", "3"] {
+            if matches!(want, WorkerRegister | WorkerError(_)) && args == ["--dfid", "3"] {
                 // TLC evaluates the assumption before starting its DFID worker
                 assert_eq!(code, Some(10), "{at}: {v}");
                 assert_eq!(v["result"], "error", "{at}: {v}");
@@ -1233,16 +1348,60 @@ fn check_init_control(tla: &str, want: InitResult, decline: &'static str) {
             }
             if forced(b) {
                 let why = if args == simulation {
-                    INTERPRETED_WALK
+                    simulation_decline
                 } else {
                     decline
                 };
                 audit::assert_declined(&at, code, &v, Stop::Generation(why));
+                assert_eq!(v["error"]["message"], why, "{at}: {v}");
                 continue;
             }
             let prints: &[&str] = match want {
                 Pass(lines) => lines,
                 WorkerRegister => &[],
+                Empty => {
+                    if args == simulation {
+                        // TLC exits 255 with no behavior. WarpSpec stops
+                        // without giving a simulation verdict
+                        let why = "no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";
+                        let stop = if b == "interp" {
+                            Stop::Runner(why)
+                        } else {
+                            Stop::Generation(why)
+                        };
+                        audit::assert_declined(&at, code, &v, stop);
+                    } else {
+                        audit::assert_answer(&at, code, &v, &audit::Answer::passed((0, 0, 0)));
+                    }
+                    continue;
+                }
+                Error(message) | WorkerError(message) => {
+                    assert!(
+                        v["error"]["message"]
+                            .as_str()
+                            .is_some_and(|m| m.starts_with(message)),
+                        "{at}: {v}"
+                    );
+                    if args == simulation {
+                        assert_eq!(code, Some(255), "{at}: {v}");
+                        assert_eq!(v["result"], "error", "{at}: {v}");
+                        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                        assert_eq!(v["simulation"]["states_generated"], 0, "{at}: {v}");
+                        assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                        assert!(
+                            v["trace"].is_null() && v["violation"].is_null(),
+                            "{at}: {v}"
+                        );
+                    } else {
+                        audit::assert_answer(
+                            &at,
+                            code,
+                            &v,
+                            &audit::Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
+                        );
+                    }
+                    continue;
+                }
                 ViolatesAt(x, initial) => {
                     let trace = [json!({"x": x})];
                     audit::assert_answer(
