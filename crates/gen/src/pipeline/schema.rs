@@ -75,7 +75,7 @@ impl<'i, 's> Layout<'i, 's> {
         plan: LayoutPlan,
     ) -> Result<Self, DeclineReason> {
         Ok(Layout {
-            program: crate::pipeline::analysis::checked_facts(input, opts)?,
+            program: crate::pipeline::analysis::checked_facts(input, opts.into())?,
             plan,
             view_values: None,
         })

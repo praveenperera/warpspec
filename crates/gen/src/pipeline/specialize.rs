@@ -45,12 +45,13 @@ mod stored;
 mod value;
 mod varying;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
-use warpspec_sema::evaluation::{AfterAssigned, FunctionTarget};
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, StartupRegister, TemporalAtom, TemporalTest,
@@ -235,6 +236,9 @@ pub(crate) fn specialize_under<'i, 's>(
         view,
         live,
     });
+    // an otherwise valid guard may have a continuation that needs ordinary
+    // enumeration. Decline it before handing the program to the verifier
+    super::core_ir::emission::check_guards(&program).map_err(DeclineReason::from)?;
     // a run replays Init's effects, and recovering a trace replays them again from the
     // registers startup left, which an Init that reads one would see differently
     if init_reads && needs_runtime(&program) {
@@ -417,6 +421,10 @@ pub(crate) enum Mode {
     Init,
     /// Next: an unprimed variable is the current state's, a primed one the successor's
     Next,
+    /// A search for an ENABLED or fairness witness, with its own primed slots
+    Witness,
+    /// Inside a prime in a witness, ordinary variables name witness slots
+    WitnessPrime,
     /// An invariant over one state
     State,
     /// A VIEW over one state, which under SYMMETRY is the state's least image
@@ -437,11 +445,39 @@ pub(crate) enum Mode {
     Post,
 }
 
-/// The successor a path is building: the value it gave each variable it assigned
-#[derive(Clone, Debug)]
-pub(crate) struct St {
-    pub mode: Mode,
-    pub primed: Vec<Option<CoreVal>>,
+impl Mode {
+    fn action(self) -> bool {
+        matches!(self, Self::Next | Self::Witness)
+    }
+}
+
+/// Each branch owns its bindings. Clones share only the observations of a
+/// binding already made before the branch
+#[derive(Clone)]
+pub(crate) struct St<'a> {
+    mode: Mode,
+    primed: Vec<Option<Assignment<'a>>>,
+}
+
+#[derive(Clone)]
+struct Assignment<'a> {
+    value: CoreVal,
+    facts: Binding<'a>,
+}
+
+#[derive(Clone)]
+enum Binding<'a> {
+    Stored,
+    Witness(Rc<WitnessValue<'a>>),
+}
+
+impl<'a> Binding<'a> {
+    fn bind(&self, value: CoreVal) -> Assignment<'a> {
+        Assignment {
+            value,
+            facts: self.clone(),
+        }
+    }
 }
 
 /// What an error raised at a point does to the run
@@ -528,13 +564,16 @@ impl Raising {
     }
 }
 
-impl St {
+impl<'a> St<'a> {
     /// Where `e'` is evaluated from here
-    fn successor(&self) -> R<St> {
+    fn successor(&self) -> R<Self> {
         let mode = match self.mode {
             Mode::Next | Mode::Step => Mode::Primed,
+            Mode::Witness => Mode::WitnessPrime,
             Mode::Edge => Mode::Post,
-            Mode::Primed | Mode::Post => return unsupported("a doubly primed expression"),
+            Mode::Primed | Mode::WitnessPrime | Mode::Post => {
+                return unsupported("a doubly primed expression");
+            }
             Mode::Candidate => return unsupported("a primed expression in a CONSTRAINT"),
             Mode::Init | Mode::State | Mode::View | Mode::Atom => {
                 return unsupported("a primed expression outside an action");
@@ -547,28 +586,41 @@ impl St {
     }
 }
 
-/// The assignments on one ENABLED path. No slot inherits the real action's assignments
-#[derive(Default)]
-struct Witness<'a> {
-    slots: HashMap<VarId, WitnessValue<'a>>,
-    primed: bool,
-}
-
 struct WitnessValue<'a> {
     form: analysis::ValueForm,
     union: Option<WitnessUnion<'a>>,
 }
 
-impl analysis::WitnessForms for Witness<'_> {
+impl analysis::WitnessForms for St<'_> {
     fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
-        self.slots.get(&v).map(|value| value.form)
+        match &self.primed.get(v.index())?.as_ref()?.facts {
+            Binding::Witness(w) => Some(w.form),
+            Binding::Stored => None,
+        }
     }
 }
 
-/// Whether a witness variable still has a provable enumeration order
-enum WitnessUnion<'a> {
-    Fresh(env::Scoped<'a>, St),
+struct WitnessUnion<'a> {
+    source: env::Scoped<'a>,
+    before: St<'a>,
+    order: Cell<UnionOrder>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnionOrder {
+    Fresh,
     Observed,
+}
+
+impl Assignment<'_> {
+    fn observe(&self) -> &CoreVal {
+        if let Binding::Witness(w) = &self.facts
+            && let Some(union) = &w.union
+        {
+            union.order.set(UnionOrder::Observed);
+        }
+        &self.value
+    }
 }
 
 /// One specialization run: the immutable input, the builder it writes and the small state of
@@ -619,10 +671,6 @@ pub(crate) struct Spec<'a> {
     raising: Raising,
     /// The phase of the effects written now
     phase: EffectPhase,
-    /// How the walk of an action takes the conjuncts after the last assignment
-    after_assigned: AfterAssigned,
-    /// Whether the walk searches for a witness of an ENABLED
-    witness: Option<Witness<'a>>,
     /// The guards whose branches the walk has to go on from one by one
     branching: HashSet<ExprId>,
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
@@ -715,8 +763,6 @@ impl<'a> Spec<'a> {
             stage: FaultStage::Next,
             raising: Raising::Own,
             phase: EffectPhase::Init,
-            after_assigned: input.config.after_assigned,
-            witness: None,
             branching: HashSet::new(),
             changing: false,
             in_method: false,
@@ -748,12 +794,12 @@ impl<'a> Spec<'a> {
     }
 
     /// All form queries read the same witness bindings, including queries in membership
-    fn form_scope(&self) -> analysis::FormScope<'_> {
+    fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
         let stored = &self.facts.forms;
-        match &self.witness {
-            None => analysis::FormScope::Stored(stored),
-            Some(w) if w.primed => analysis::FormScope::Primed(stored, w),
-            Some(w) => analysis::FormScope::Witness(stored, w),
+        match st.mode {
+            Mode::WitnessPrime => analysis::FormScope::Primed(stored, st),
+            Mode::Witness => analysis::FormScope::Witness(stored, st),
+            _ => analysis::FormScope::Stored(stored),
         }
     }
 
@@ -1140,7 +1186,7 @@ impl<'a> Spec<'a> {
     fn atom(
         &mut self,
         mode: Mode,
-        f: impl FnOnce(&mut Self, &St) -> R<CoreVal>,
+        f: impl FnOnce(&mut Self, &St<'a>) -> R<CoreVal>,
     ) -> Result<Block, ControlledError> {
         let st = St {
             mode,

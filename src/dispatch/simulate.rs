@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
 use warpspec_gen::pipeline::{
-    self, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
     types::GenerationLimit,
 };
 use warpspec_host::{Registers, SeenStates};
@@ -173,12 +173,13 @@ fn execute(
         Ok(i) => i,
         Err(e) => return decline(ready, e.to_string(), output),
     };
+    let compilation = engine.compilation(opts);
     let wants_cache_key = cache.is_some_and(|store| match engine {
         Engine::Jit => store.keeps_images(),
         Engine::Rustc => store.keeps_runners(),
     });
     let cache_key = wants_cache_key
-        .then(|| cache.and_then(|store| store.input_key(&input, opts)))
+        .then(|| cache.and_then(|store| store.input_key(&input, compilation)))
         .flatten();
     let warm_code_key = matches!(engine, Engine::Jit)
         .then(|| cache_key.as_ref().map(|k| k.key().clone()))
@@ -220,7 +221,7 @@ fn execute(
             let generating = Instant::now();
             #[cfg(test)]
             super::test_support::record(&super::test_support::current_counter());
-            let package = match pipeline::compile(&input, opts) {
+            let package = match compilation.compile(&input) {
                 Ok(p) => p,
                 Err(e) => {
                     let reason = super::lower_decline(e)?;

@@ -415,3 +415,45 @@ fn cpu_modes_keep_the_exit_code_and_the_exact_trace() {
         }
     }
 }
+
+#[test]
+fn missing_outer_field_skips_the_inner_record_key() {
+    on_checker_stack(|| {
+        transition(
+            "NestedAbsent",
+            &format!("[f |-> {RECORD}]"),
+            r#"[x EXCEPT ![IF y THEN "f" ELSE "zz"][a] = 1]"#,
+            "~y",
+            "TRUE",
+        )
+        .compiles(End::NextError, (2, 2, 2));
+    });
+}
+
+#[test]
+fn matching_domains_do_not_make_a_record_a_listed_function() {
+    on_checker_stack(|| {
+        transition(
+            "NestedFunction",
+            &format!(r#"[f |-> {RECORD}, g |-> [i \in {{"a","b"}} |-> 0]]"#),
+            r#"[x EXCEPT ![IF y THEN "f" ELSE "g"][a] = 1]"#,
+            "~y",
+            "TRUE",
+        )
+        .declines(End::NextError, (2, 2, 2), Decline::Identity);
+    });
+}
+
+#[test]
+fn alternating_model_and_record_rejects_a_non_string_key() {
+    on_checker_stack(|| {
+        transition(
+            "Alternating",
+            "a",
+            &format!("IF x = a THEN {RECORD} ELSE IF y THEN {UPDATE} ELSE a"),
+            "~y",
+            "TRUE",
+        )
+        .compiles(End::NextError, (2, 2, 2));
+    });
+}

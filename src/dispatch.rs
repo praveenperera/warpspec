@@ -540,6 +540,17 @@ pub(crate) enum Engine {
 }
 
 impl Engine {
+    fn compilation(self, options: CompileOptions) -> pipeline::CompilePlan {
+        let successor_sink = match self {
+            Self::Jit => pipeline::SuccessorSink::Buffered,
+            Self::Rustc => pipeline::SuccessorSink::Streaming,
+        };
+        pipeline::CompilePlan {
+            options,
+            successor_sink,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Jit => "JIT",
@@ -1040,6 +1051,7 @@ fn execute(
         Policy::PreferJit => Engine::Jit,
         Policy::Require(engine) => engine,
     };
+    let compilation = engine.compilation(opts);
     let wants_cache_key = cache.is_some_and(|store| match engine {
         Engine::Jit => store.keeps_images(),
         Engine::Rustc => store.keeps_runners(),
@@ -1047,7 +1059,7 @@ fn execute(
     let cache_key = match cpu_key {
         CacheKey::Computed(key) => key,
         CacheKey::Uncomputed if wants_cache_key => {
-            cache.and_then(|store| store.input_key(&input, opts))
+            cache.and_then(|store| store.input_key(&input, compilation))
         }
         CacheKey::Uncomputed => None,
     };
@@ -1089,7 +1101,7 @@ fn execute(
         let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
         #[cfg(test)]
         test_support::record(&compile_counter);
-        let mut compiled = pipeline::compile_under(&input, opts, &watch);
+        let mut compiled = compilation.compile_under(&input, &watch);
         if let Some(settled) = watch.into_settled() {
             return settled;
         }
@@ -1108,7 +1120,7 @@ fn execute(
                     generating = Instant::now();
                     #[cfg(test)]
                     test_support::record(&compile_counter);
-                    compiled = pipeline::compile(&input, opts).map_err(ControlledError::Lower);
+                    compiled = compilation.compile(&input).map_err(ControlledError::Lower);
                 }
             }
         }
@@ -1126,9 +1138,12 @@ fn execute(
             }
             Err(ControlledError::Lower(error)) => match lower_decline(error)? {
                 // no state exists for a runner; let the original Init walk report its exact fault
-                DeclineReason::InitialEvaluation => {
-                    if let Some(why) = plan.needs_compiled() {
-                        return initial_only(ready, why.into(), output);
+                d @ DeclineReason::InitialEvaluation => {
+                    if !can_fallback {
+                        let why = plan
+                            .needs_compiled()
+                            .map_or_else(|| d.to_string(), String::from);
+                        return initial_only(ready, why, output);
                     }
                     tier0.give_up();
                     return interpret(ready, plan, None, output);

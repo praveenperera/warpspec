@@ -205,7 +205,11 @@ impl PrimedDeps {
             } => {
                 need.is_none_or(|c| c == changing)
                     && slots.iter().all(|(idx, val)| {
-                        st.primed.get(*idx).and_then(Option::as_ref) == val.as_ref()
+                        st.primed
+                            .get(*idx)
+                            .and_then(Option::as_ref)
+                            .map(|a| &a.value)
+                            == val.as_ref()
                     })
             }
         }
@@ -255,7 +259,15 @@ impl PrimedReads {
         let slots = self
             .slots
             .into_iter()
-            .map(|idx| (idx, st.primed.get(idx).cloned().flatten()))
+            .map(|idx| {
+                (
+                    idx,
+                    st.primed
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .map(|a| a.value.clone()),
+                )
+            })
             .collect();
         PrimedDeps::Slots {
             slots,
@@ -287,7 +299,7 @@ pub(super) struct LookupCtx<'a> {
     pub stage: FaultStage,
     pub phase: EffectPhase,
     pub changing: bool,
-    pub st: &'a St,
+    pub st: &'a St<'a>,
 }
 
 /// A value a name was given where the walk stands, which every later use on the same path
@@ -343,7 +355,7 @@ mod tests {
     };
     use crate::pipeline::core_ir::{EffectPhase, TempId};
     use crate::pipeline::specialize::value::Demand;
-    use crate::pipeline::specialize::{Mode, Raising, St};
+    use crate::pipeline::specialize::{Binding, Mode, Raising, St};
     use crate::pipeline::types::{CoreVal, Sort};
 
     #[test]
@@ -381,19 +393,22 @@ mod tests {
 
         let st_assigned_and_missing = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
         let st_primed_mode = St {
             mode: Mode::Primed,
-            primed: vec![Some(one.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
         let st_slot0_changed = St {
             mode: Mode::Next,
-            primed: vec![Some(two.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(two.clone())), None],
         };
         let st_slot1_assigned = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), Some(two)],
+            primed: vec![
+                Some(Binding::Stored.bind(one.clone())),
+                Some(Binding::Stored.bind(two)),
+            ],
         };
 
         let entry = Named {
@@ -480,7 +495,7 @@ mod tests {
         let one = CoreVal::Static(tree.int(1));
         let st = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
 
         // empty reads become PrimedDeps::None
@@ -544,16 +559,19 @@ mod tests {
         };
         let st_v0_set = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
         let st_both_set = St {
             mode: Mode::Next,
-            primed: vec![Some(one.clone()), Some(two.clone())],
+            primed: vec![
+                Some(Binding::Stored.bind(one.clone())),
+                Some(Binding::Stored.bind(two.clone())),
+            ],
         };
 
         fn make_ctx<'a>(
             frame: FrameId,
-            st: &'a St,
+            st: &'a St<'a>,
             demand: Demand,
             raising: Raising,
             changing: bool,

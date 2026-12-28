@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
-use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
 use warpspec_interp::{
     self as interp, EffectObserver, LiveEffects, ProcessGrant, ReadyRun, RunConfig, StartupOutcome,
     StartupWrite, Stop,
@@ -186,8 +186,9 @@ fn build(
         Ok(input) => input,
         Err(e) => return declined(e.to_string()),
     };
+    let compilation = engine.compilation(opts);
     let generating = Instant::now();
-    let package = match pipeline::compile(&input, opts) {
+    let package = match compilation.compile(&input) {
         Ok(package) => package,
         Err(error) => return declined(lower_decline(error)?.to_string()),
     };
@@ -196,7 +197,7 @@ fn build(
         .bind_input(&input)
         .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
     let request = ready.packed_request(&bound, &package)?;
-    let keyed = store.and_then(|store| store.keyed(&input, opts, &package));
+    let keyed = store.and_then(|store| store.keyed(&input, compilation, &package));
     let prepared = match prepare(engine, &package, &request, None, keyed.as_ref(), output) {
         Ok(prepared) => prepared,
         Err(Run::Declined(why)) => return declined(why),

@@ -45,10 +45,10 @@ pub mod types;
 
 pub use survey::{GpuRefusal, Survey};
 pub use types::{
-    Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
-    CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant, EffectSummary, FaultSite,
-    FaultSiteId, LayoutPlan, ModelPurpose, ProbePlatform, SiteCause, Sort, StateSchema, TempId,
-    Trap, TrapReason, VarLayout, VarRepr, Width,
+    Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
+    CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant,
+    EffectSummary, FaultSite, FaultSiteId, LayoutPlan, ModelPurpose, ProbePlatform, SiteCause,
+    Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarLayout, VarRepr, Width,
 };
 
 use std::rc::Rc;
@@ -77,9 +77,26 @@ pub fn compile_under(
     options: CompileOptions,
     control: &dyn CompileControl,
 ) -> Result<CompiledPackage, ControlledError> {
-    let state = PollState::default();
-    let control = Polling::new(control, &state);
-    package(analysis::analyze_under(input, options, control)?, control)
+    CompilePlan::from(options).compile_under(input, control)
+}
+
+impl CompilePlan {
+    /// Compile an input for this runner
+    pub fn compile(self, input: &CompilerInput<'_>) -> Result<CompiledPackage, LowerError> {
+        self.compile_under(input, &Unbounded)
+            .map_err(ControlledError::unbounded)
+    }
+
+    /// Compile for this runner until completion or cancellation
+    pub fn compile_under(
+        self,
+        input: &CompilerInput<'_>,
+        control: &dyn CompileControl,
+    ) -> Result<CompiledPackage, ControlledError> {
+        let state = PollState::default();
+        let control = Polling::new(control, &state);
+        package(analysis::analyze_under(input, self, control)?, control)
+    }
 }
 
 /// The passes after the analysis, whose first decline is the check's

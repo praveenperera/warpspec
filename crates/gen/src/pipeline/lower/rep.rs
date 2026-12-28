@@ -1322,7 +1322,7 @@ fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
                 }
                 visit_block(body, f);
             }
-            Stmt::Witness { search, .. } => visit_action(search, f),
+            Stmt::Witness { search, .. } => visit_action(&search.body, f),
         }
     }
 }

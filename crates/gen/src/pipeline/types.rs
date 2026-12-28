@@ -15,7 +15,7 @@ use warpspec_lir::ir::LayoutId;
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_lir::{ProbeModule, VerifiedModule};
 use warpspec_sema::hir::{ExprId, OpId, VarId};
-use warpspec_sema::startup::PackedModel;
+use warpspec_sema::startup::{CheckerOptions, PackedModel};
 use warpspec_trace::{Layout, Val};
 use warpspec_value::canon::Tree;
 use warpspec_value::canon::{AdmissionError, CanonValue};
@@ -43,6 +43,48 @@ pub struct CompileOptions {
     pub max_code_bytes: Option<NonZeroU64>,
     /// Largest allowed number of core temporaries
     pub max_temps: Option<GenerationLimit>,
+}
+
+/// How the runner consumes one parent's emitted successors
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SuccessorSink {
+    /// The runner needs the whole batch in memory before checking its first state
+    #[default]
+    Buffered,
+    /// Each state goes directly to the search as it is emitted
+    Streaming,
+}
+
+/// Code generation options paired with the runner's successor contract
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompilePlan {
+    /// Schema and generation limits
+    pub options: CompileOptions,
+    /// Storage required before a successor reaches the search
+    pub successor_sink: SuccessorSink,
+}
+
+impl From<CompileOptions> for CompilePlan {
+    fn from(options: CompileOptions) -> Self {
+        Self {
+            options,
+            successor_sink: SuccessorSink::Buffered,
+        }
+    }
+}
+
+impl CompilePlan {
+    /// Budget ceilings decide whether generation succeeds and never change its output
+    pub fn cache_projection(self) -> Self {
+        Self {
+            options: CompileOptions {
+                max_code_bytes: None,
+                max_temps: None,
+                ..self.options
+            },
+            successor_sink: self.successor_sink,
+        }
+    }
 }
 
 /// Whether a generation limit permits another engine to check the model
@@ -952,6 +994,13 @@ pub enum CompiledArtifact {
     Probe(ProbeModule),
 }
 
+/// The request and sink for which the module was lowered
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompiledFor {
+    pub(crate) request: CompileRequest,
+    pub(crate) successor_sink: SuccessorSink,
+}
+
 /// What lowering gives for one check: its verified module, bound to the request it was
 /// compiled for and the layout plan its states pack by. Only lowering makes one, so a
 /// package never pairs a module with another check's request or layout
@@ -960,7 +1009,7 @@ pub struct CompiledPackage {
     startup: StartupIdentity,
     artifact_id: ArtifactId,
     artifact: CompiledArtifact,
-    request: CompileRequest,
+    target: CompiledFor,
     plan: LayoutPlan,
     decoder: Layout,
     traps: Vec<Trap>,
@@ -986,12 +1035,13 @@ impl CompiledPackage {
     pub(crate) fn new(
         startup: StartupIdentity,
         artifact: CompiledArtifact,
-        request: CompileRequest,
+        target: CompiledFor,
         plan: LayoutPlan,
         decoder: Layout,
         traps: Vec<Trap>,
         temps: usize,
     ) -> Result<Self, LowerError> {
+        let request = target.request;
         let (module, purpose) = match &artifact {
             CompiledArtifact::Verdict(m) => (m.module(), ModelPurpose::VerdictReady),
             CompiledArtifact::Probe(m) => (m.module(), ModelPurpose::Probe),
@@ -1041,7 +1091,7 @@ impl CompiledPackage {
             temps,
             arena: None,
             artifact,
-            request,
+            target,
             plan,
         })
     }
@@ -1112,7 +1162,12 @@ impl CompiledPackage {
 
     /// The request the module was compiled for
     pub fn request(&self) -> CompileRequest {
-        self.request
+        self.target.request
+    }
+
+    /// The successor contract the generated code requires
+    pub fn successor_sink(&self) -> SuccessorSink {
+        self.target.successor_sink
     }
 
     /// The layout plan the module's states pack by
@@ -1131,7 +1186,7 @@ impl PackedModel for CompiledPackage {
         &self.startup
     }
     fn projection(&self) -> CompileRequest {
-        self.request
+        self.target.request
     }
     fn artifact_id(&self) -> ArtifactId {
         self.artifact_id
@@ -1154,12 +1209,23 @@ impl PackedModel for CompiledPackage {
     }
 }
 
+/// Only the scheduler's worker count can vary between runs of the same code.
+/// Expansion policy stays part of the key. Any worker count the model observed
+/// is already in the startup values and registers serialized separately
+fn cache_config(config: &CheckerOptions) -> CheckerOptions {
+    CheckerOptions {
+        workers: 1,
+        ..config.clone()
+    }
+}
+
 /// Feeds every field of `input` that `pipeline::compile` observes into `sink` in a
 /// deterministic byte stream independent of process-global `ExprId` and `TableId` counters,
 /// so cache keys remain stable across runs while invalidating whenever any startup value,
 /// action, check, temporal plan, permutation, or effect changes
 pub fn feed_compiler_input(
     input: &warpspec_sema::startup::CompilerInput<'_>,
+    plan: CompilePlan,
     sink: &mut impl FnMut(&[u8]),
 ) {
     use warpspec_sema::startup::{
@@ -1799,8 +1865,9 @@ pub fn feed_compiler_input(
         bytes(sink, format!("{reg:?}").as_bytes());
         canon_result(sink, val);
     }
-    bytes(sink, format!("{config:?}").as_bytes());
+    bytes(sink, format!("{:?}", cache_config(config)).as_bytes());
     bytes(sink, format!("{request:?}").as_bytes());
+    bytes(sink, format!("{:?}", plan.cache_projection()).as_bytes());
 
     let ActiveChecks {
         invariants,
@@ -1995,7 +2062,10 @@ mod tests {
                     name: "Step".into(),
                 },
                 CompiledArtifact::Verdict(m.clone()),
-                CompileRequest::verdict(target),
+                super::CompiledFor {
+                    request: CompileRequest::verdict(target),
+                    successor_sink: super::SuccessorSink::Buffered,
+                },
                 plan.clone(),
                 decoder.clone(),
                 Vec::new(),
@@ -2032,7 +2102,10 @@ mod tests {
                     name: "Step".into(),
                 },
                 CompiledArtifact::Verdict(pure.clone()),
-                CompileRequest::probe(ProbePlatform::Cpu),
+                super::CompiledFor {
+                    request: CompileRequest::probe(ProbePlatform::Cpu),
+                    successor_sink: super::SuccessorSink::Buffered,
+                },
                 plan.clone(),
                 decoder.clone(),
                 Vec::new(),
@@ -2044,7 +2117,10 @@ mod tests {
                     name: "Step".into(),
                 },
                 CompiledArtifact::Probe(pure.clone().into()),
-                CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
+                super::CompiledFor {
+                    request: CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
+                    successor_sink: super::SuccessorSink::Buffered,
+                },
                 plan.clone(),
                 decoder.clone(),
                 Vec::new(),

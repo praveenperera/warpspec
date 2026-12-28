@@ -36,14 +36,10 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         first: &Env<'a>,
         rest: &[Env<'a>],
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Vec<i32>>> {
         // ENABLED and fairness need one witness, not a packed successor count
-        if rest.is_empty()
-            || st.mode != Mode::Next
-            || self.witness.is_some()
-            || !self.only_tests(body, first)
-        {
+        if rest.is_empty() || st.mode != Mode::Next || !self.only_tests(body, first) {
             return Ok(None);
         }
         let done = Rc::new(Cont::Passed(st.primed.iter().flatten().count()));
@@ -76,7 +72,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         env: &Env<'a>,
         k: &Cont<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<CoreVal>> {
         let branches = matches!(
             e.kind,
@@ -90,7 +86,7 @@ impl<'a> Spec<'a> {
         let short = matches!(k, Cont::Found | Cont::Passed(_));
         if !branches
             || short
-            || st.mode != Mode::Next
+            || !st.mode.action()
             || self.branching.contains(&e.id())
             || !self.only_tests(e, env)
         {
@@ -100,7 +96,7 @@ impl<'a> Spec<'a> {
         let assigned = st.primed.iter().flatten().count();
         let done = Rc::new(Cont::Passed(assigned));
         match self.scoped(e, env, done, st.clone()) {
-            Ok(search) if self.one_test(&search) => {
+            Ok(search) if self.one_test(&search, st.mode) => {
                 return Ok(Some(self.witness(Seek::Any, search)));
             }
             Err(h @ Halt::Halted(_)) => return Err(h),
@@ -113,12 +109,12 @@ impl<'a> Spec<'a> {
 
     /// Whether the rest of a path runs as TLC runs it when it follows one test of whether
     /// `search` finds a witness
-    fn one_test(&self, search: &Action) -> bool {
+    fn one_test(&self, search: &Action, mode: Mode) -> bool {
         // past the first alternative that holds, TLC evaluates another only where the rest
         // failed after it, so an error in one shows only then
         ends(search) > 1
             && !action_needs_runtime(search)
-            && (one_path(search) || self.witness.is_some() && !action_raises(search))
+            && (one_path(search) || mode == Mode::Witness && !action_raises(search))
     }
 
     /// Whether `e` reads no part of a successor, so it assigns no variable: false also where

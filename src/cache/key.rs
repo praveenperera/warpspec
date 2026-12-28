@@ -1,7 +1,7 @@
 use color_eyre::eyre::{Result, eyre};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
-use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
+use warpspec_gen::pipeline::{CompileOptions, CompilePlan, CompiledPackage};
 use warpspec_interp::{CompilerInput, Options, PackedModel};
 use warpspec_syntax::{Library, SearchDir, check_file};
 
@@ -40,6 +40,17 @@ fn field(hash: &mut Sha256, value: impl AsRef<[u8]>) {
     let bytes = value.as_ref();
     hash.update((bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
+}
+
+/// Pure startup can share a source lookup across scheduling choices. Observed
+/// values and registers are part of the compiler input key
+fn feed_source_options(hash: &mut Sha256, opts: &Options) {
+    let projected = Options {
+        workers: 1,
+        worker_choice: warpspec_interp::WorkerChoice::Automatic,
+        ..opts.clone()
+    };
+    field(hash, format!("{projected:?}"));
 }
 
 /// Where a check run with `opts` looks for the modules its spec names
@@ -86,13 +97,7 @@ impl Sources {
         let cfg_digest: [u8; 32] = Sha256::digest(&cfg_bytes).into();
         field(&mut hash, &spec_bytes);
         field(&mut hash, &cfg_bytes);
-        // a compiled model never reads `workers` directly; any startup use of
-        // `TLCGet("config").worker` is already reflected in `input.startup`, so `--threads`
-        // does not fork cache keys between runs with identical startup state
-        let mut key_opts = opts.clone();
-        key_opts.workers = 1;
-        key_opts.worker_choice = warpspec_interp::WorkerChoice::Automatic;
-        field(&mut hash, format!("{key_opts:?}"));
+        feed_source_options(&mut hash, opts);
         Ok(Self {
             hash,
             spec_digest,
@@ -128,52 +133,12 @@ impl Sources {
     pub(crate) fn input_key(
         &self,
         input: &CompilerInput<'_>,
-        flags: CompileOptions,
+        plan: impl Into<CompilePlan>,
     ) -> Result<Key> {
         let mut hash = self.hash.clone();
-        // `feed_compiler_input` hashes `format!("{config:?}")` with an 8-byte little-endian
-        // length prefix, including `workers` which codegen never reads; normalize `workers` to 1
-        // so `--threads 1` and `--threads N` share warm cache entries whenever startup produced
-        // identical values
-        let raw_config = format!("{:?}", input.config);
-        let raw_config_len = (raw_config.len() as u64).to_le_bytes();
-        let mut normalized_config = input.config.clone();
-        normalized_config.workers = 1;
-        let norm_config = format!("{normalized_config:?}");
-        let norm_config_len = (norm_config.len() as u64).to_le_bytes();
-        let mut pending_len: Option<[u8; 8]> = None;
-        let mut normalized_count = 0usize;
-        warpspec_gen::pipeline::types::feed_compiler_input(input, &mut |bytes| {
-            if let Some(len_bytes) = pending_len.take() {
-                if bytes == raw_config.as_bytes() {
-                    hash.update(norm_config_len);
-                    hash.update(norm_config.as_bytes());
-                    normalized_count += 1;
-                    return;
-                }
-                hash.update(len_bytes);
-            }
-            if bytes == raw_config_len {
-                pending_len = Some(raw_config_len);
-            } else {
-                hash.update(bytes);
-            }
+        warpspec_gen::pipeline::types::feed_compiler_input(input, plan.into(), &mut |bytes| {
+            hash.update(bytes)
         });
-        if let Some(len_bytes) = pending_len {
-            hash.update(len_bytes);
-        }
-        debug_assert_eq!(
-            normalized_count, 1,
-            "expected feed_compiler_input to emit CheckerOptions once"
-        );
-        // compile-budget ceilings only decide whether lowering stops and never alter the
-        // compiled model, so `warpspec gen` and `warpspec check` share the same `.wscode` key
-        let key_flags = CompileOptions {
-            max_code_bytes: None,
-            max_temps: None,
-            ..flags
-        };
-        field(&mut hash, format!("{key_flags:?}"));
         field(&mut hash, crate::runner::runtime::Tree::hash());
         field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
         field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
@@ -198,16 +163,9 @@ pub(crate) fn pre_startup_key_from_bytes(
     field(&mut hash, spec_bytes);
     field(&mut hash, cfg.as_os_str().as_encoded_bytes());
     field(&mut hash, cfg_bytes);
-    let mut key_opts = opts.clone();
-    key_opts.workers = 1;
-    key_opts.worker_choice = warpspec_interp::WorkerChoice::Automatic;
-    field(&mut hash, format!("{key_opts:?}"));
-    let key_flags = CompileOptions {
-        max_code_bytes: None,
-        max_temps: None,
-        ..flags
-    };
-    field(&mut hash, format!("{key_flags:?}"));
+    feed_source_options(&mut hash, opts);
+    let plan = CompilePlan::from(flags).cache_projection();
+    field(&mut hash, format!("{plan:?}"));
     field(&mut hash, crate::runner::runtime::Tree::hash());
     field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
     field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
@@ -360,22 +318,24 @@ mod tests {
     }
 
     #[test]
-    fn input_key_shares_across_thread_counts_unless_startup_observes_workers() {
-        let keys_for = |body: &str, worker_counts: &[u32]| {
+    fn input_key_isolates_expansion_and_observable_worker_counts() {
+        let keys_for = |body: &str, requests: &[(u32, bool)]| {
             let dir = tempfile::tempdir().unwrap();
             let tla = dir.path().join("M.tla");
             let cfg = dir.path().join("M.cfg");
             fs::write(&tla, body).unwrap();
             fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
-            worker_counts
+            // hold the source digest fixed so it cannot hide a missing compiler field
+            let sources = Sources::read_rereadable(&tla, &cfg, &Options::default()).unwrap();
+            requests
                 .iter()
-                .map(|&workers| {
+                .map(|&(workers, continue_search)| {
                     let options = Options {
                         workers,
+                        continue_search,
                         worker_choice: warpspec_interp::WorkerChoice::Requested,
                         ..Options::default()
                     };
-                    let sources = Sources::read_rereadable(&tla, &cfg, &options).unwrap();
                     let effects = crate::dispatch::CheckEffects::new().unwrap();
                     startup(
                         &tla,
@@ -395,9 +355,20 @@ mod tests {
                                     EffectGrant::Denied,
                                 )))
                                 .unwrap();
-                            Ok(sources
+                            let buffered = sources
                                 .input_key(&input, CompileOptions::default())
-                                .unwrap())
+                                .unwrap();
+                            let streaming = sources
+                                .input_key(
+                                    &input,
+                                    CompilePlan {
+                                        successor_sink: pipeline::SuccessorSink::Streaming,
+                                        ..Default::default()
+                                    },
+                                )
+                                .unwrap();
+                            assert_ne!(buffered.bytes(), streaming.bytes());
+                            Ok(buffered)
                         },
                     )
                     .unwrap()
@@ -406,7 +377,13 @@ mod tests {
         };
 
         let plain = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n";
-        let plain_keys = keys_for(plain, &[1, 8, 16]);
+        for first in [false, true] {
+            let keys = keys_for(plain, &[(1, first), (1, !first), (16, first), (8, !first)]);
+            assert_ne!(keys[0].bytes(), keys[1].bytes());
+            assert_eq!(keys[0].bytes(), keys[2].bytes());
+            assert_eq!(keys[1].bytes(), keys[3].bytes());
+        }
+        let plain_keys = keys_for(plain, &[(1, false), (8, false), (16, false)]);
         assert_eq!(
             plain_keys[0].bytes(),
             plain_keys[1].bytes(),
@@ -419,7 +396,7 @@ mod tests {
         );
 
         let reads_worker = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME TLCSet(1, TLCGet(\"config\").worker)\nInit == x = TLCGet(1)\nNext == x' = x\n====\n";
-        let worker_keys = keys_for(reads_worker, &[1, 8]);
+        let worker_keys = keys_for(reads_worker, &[(1, false), (8, false)]);
         assert_ne!(
             worker_keys[0].bytes(),
             worker_keys[1].bytes(),

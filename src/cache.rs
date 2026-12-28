@@ -17,8 +17,8 @@ use warpspec_cranelift::{
     wscode::{Artifact, Compatibility},
 };
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
-    types::StartupIdentity,
+    CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
+    SuccessorSink, types::StartupIdentity,
 };
 use warpspec_interp::{CompilerInput, PackedModel};
 use warpspec_lir::{
@@ -769,20 +769,22 @@ impl Store {
     pub(crate) fn input_key(
         &self,
         input: &CompilerInput<'_>,
-        flags: CompileOptions,
+        flags: impl Into<CompilePlan>,
     ) -> Option<InputKey<'_>> {
         let initial = self.initial_digest?;
         let sources = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options).ok()?;
         if sources.digest() != initial {
             return None;
         }
-        let key = sources.input_key(input, flags).ok()?;
+        let plan = flags.into();
+        let key = sources.input_key(input, plan).ok()?;
         // feed_compiler_input hashes CheckerOptions, including expansion policy
         // bind this lookup to that snapshot, not another run of the same sources
         Some(InputKey {
             store: self,
             key,
             startup: input.identity.id,
+            successor_sink: plan.successor_sink,
         })
     }
 
@@ -791,7 +793,7 @@ impl Store {
     pub(crate) fn keyed<'s>(
         &'s self,
         input: &CompilerInput<'_>,
-        flags: CompileOptions,
+        flags: impl Into<CompilePlan>,
         package: &'s CompiledPackage,
     ) -> Option<Keyed<'s>> {
         self.input_key(input, flags)?.bind(input, package)
@@ -978,6 +980,7 @@ pub(crate) struct InputKey<'s> {
     store: &'s Store,
     key: Key,
     startup: StartupId,
+    successor_sink: SuccessorSink,
 }
 
 /// Outcome of probing the warm JIT cache for an input key
@@ -1053,7 +1056,8 @@ impl<'s> InputKey<'s> {
         if !self.store.limits.keeps_images() || opts.max_code_bytes.is_some() {
             return WarmLookup::Miss;
         }
-        if input.identity.id != self.startup
+        if self.successor_sink != SuccessorSink::Buffered
+            || input.identity.id != self.startup
             || input.request != CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied))
         {
             return WarmLookup::Miss;
@@ -1080,7 +1084,10 @@ impl<'s> InputKey<'s> {
     where
         's: 'p,
     {
-        if input.identity.id != self.startup || package.startup() != input.identity {
+        if self.successor_sink != package.successor_sink()
+            || input.identity.id != self.startup
+            || package.startup() != input.identity
+        {
             return None;
         }
         let module = package.lir()?;
@@ -1739,6 +1746,18 @@ mod tests {
                     store
                         .keyed(&input, CompileOptions::default(), &package)
                         .is_some()
+                );
+                let streaming = CompilePlan {
+                    successor_sink: SuccessorSink::Streaming,
+                    ..Default::default()
+                };
+                assert!(store.keyed(&input, streaming, &package).is_none());
+                let streamed = streaming.compile(&input).unwrap();
+                assert!(store.keyed(&input, streaming, &streamed).is_some());
+                assert!(
+                    store
+                        .keyed(&input, CompileOptions::default(), &streamed)
+                        .is_none()
                 );
 
                 // modifying the spec mid-run disables cache reads and writes for this run

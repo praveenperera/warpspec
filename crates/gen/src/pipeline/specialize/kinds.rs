@@ -13,7 +13,7 @@ use warpspec_sema::hir::{Expr, ExprId};
 use super::builtin::holds_set;
 use super::env::Env;
 use super::value::{comparable, contains_model, mixed};
-use super::{CoreVal, R, Spec, sorts};
+use super::{CoreVal, R, Spec, St, sorts};
 use crate::pipeline::types::Sort;
 
 /// The fields of a record sort by name
@@ -83,8 +83,8 @@ fn uniform(s: &Sort) -> bool {
 
 impl<'a> Spec<'a> {
     /// Whether TLC may hold a set it has not listed in the value `v` of `e`
-    pub(super) fn may_be_unlisted(&self, e: &'a Expr, env: &Env<'a>, v: &CoreVal) -> bool {
-        holds_set(&sorts::of(v)) && !self.computed_val(e, env, v)
+    pub(super) fn may_be_unlisted(&self, st: &St, e: &'a Expr, env: &Env<'a>, v: &CoreVal) -> bool {
+        holds_set(&sorts::of(v)) && !self.computed_val(st, e, env, v)
     }
 
     /// Declines a comparison of values of `a` with values of `b` that TLC may end with an
@@ -141,12 +141,17 @@ impl<'a> Spec<'a> {
     /// [`Self::compared`] for the members `vs` of one set, the values of `xs`
     pub(super) fn members_compared(
         &self,
+        st: &St,
         xs: &'a [Expr],
         vs: &[CoreVal],
         env: &Env<'a>,
         id: Option<ExprId>,
     ) -> R<()> {
-        let unlisted = |s: &Self| xs.iter().zip(vs).any(|(x, v)| s.may_be_unlisted(x, env, v));
+        let unlisted = |s: &Self| {
+            xs.iter()
+                .zip(vs)
+                .any(|(x, v)| s.may_be_unlisted(st, x, env, v))
+        };
         let mut sorts: Vec<Sort> = Vec::new();
         for s in vs.iter().map(sorts::of) {
             if !sorts.contains(&s) {

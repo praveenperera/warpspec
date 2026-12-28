@@ -386,7 +386,7 @@ Inv == x \\in {0, 1, 2}
 }
 
 /// 32767 * 32769 = 2^30 - 1 copies, the most `build` packs, all counted as TLC counts them.
-/// Only on the rustc runner: the JIT's sink takes about two minutes for 2^30 emits
+/// Only on the rustc runner: the JIT declines a batch this large
 #[test]
 fn the_widest_packed_fork_counts_every_copy() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -816,4 +816,127 @@ fn assert_full_path(tla: &std::path::Path, cfg: &std::path::Path, backend: &str)
         "State 1:\nx = 0\n\nState 2:\nx = 1\n\n",
         "{backend}"
     );
+}
+
+/// A JIT batch must fit before its first candidate can reach the invariant
+#[cfg(target_os = "linux")]
+#[test]
+fn existential_products_decline_oversized_successor_batches() {
+    use crate::harness::{limit_address_space, warpspec};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (shape, step, bad) in [("Compute", "x' = x + 1", 1), ("Pair", r"x' \in {1,2}", 2)] {
+        for width in [3, 1024] {
+            let name = format!("Exists{shape}{width}");
+            let forks = WIDE.replace("1024", &width.to_string());
+            let model = forking(&name, &forks, &format!("x # {bad}")).replace("x' = 1", step);
+            let (tla, cfg) = write_spec(dir.path(), &name, &model, CFG);
+            for backend in BACKENDS {
+                let mut command = warpspec(&[
+                    "check",
+                    arg(&tla),
+                    arg(&cfg),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    backend,
+                    "--json",
+                ]);
+                let out = limit_address_space(&mut command, 5 << 30).output().unwrap();
+                let v = json(&out);
+                let at = format!("{name} {backend}: {v}");
+                if width == 1024 && backend == "jit" {
+                    assert_eq!(out.status.code(), Some(1), "{at}");
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert_eq!(v["error"]["kind"], "generation", "{at}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                    for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
+                        assert!(v[field].is_null(), "{at}");
+                    }
+                    continue;
+                }
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                let totals = closing(&v);
+                assert_eq!(
+                    ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_i64()),
+                    [bad + 1, bad + 1, bad - 1, 2].map(Some),
+                    "{at}"
+                );
+                if width == 1024 {
+                    assert_eq!(v["trace_rebuild"], "too_many_next_states", "{at}");
+                    assert_eq!(xs(&v), [0], "{at}");
+                } else {
+                    assert!(v["trace_rebuild"].is_null(), "{at}");
+                    assert_eq!(xs(&v), [0, bad], "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// The assertion runs after assignment but before the first successor is complete
+#[test]
+fn a_non_boolean_assertion_stops_before_counting_the_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, condition) in [("BadAssert", "1"), ("StateAssert", "x")] {
+        let model = format!(
+            r#"---- MODULE {name} ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == x' = x /\ Assert({condition}, "bad")
+====
+"#
+        );
+        let (tla, cfg) = write_spec(dir.path(), name, &model, "INIT Init\nNEXT Next\n");
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend);
+            let at = format!("{name} on {backend}: {v}");
+            assert_eq!(code, Some(14), "{at}");
+            assert_eq!(v["error"]["kind"], "assert", "{at}");
+            assert!(
+                v["error"]["message"].as_str().unwrap().contains("bad"),
+                "{at}"
+            );
+            assert_eq!(xs(&v), [0], "{at}");
+            let totals = closing(&v);
+            assert_eq!(
+                ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_u64()),
+                [1, 1, 0, 1].map(Some),
+                "{at}"
+            );
+        }
+    }
+}
+
+/// Evaluating a function's domain can leave another function's entries unbuilt
+#[test]
+fn a_lazy_domain_produces_one_initial_state_on_the_requested_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "LazyInit",
+        r#"---- MODULE LazyInit ----
+EXTENDS Integers, TLC, Sequences
+VARIABLE x
+Variant(tag, val) == [t \in {tag} |-> val]
+Get(tag, v, d) == IF tag \in DOMAIN v THEN v[tag] ELSE d
+V == Get("A", Variant("B", CASE FALSE -> <<0>>), <<1,2,3>>)
+Init == x = LET r[t \in {V}] == Len(t) IN r[<<1,2,3>>]
+Next == UNCHANGED x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend);
+        Answer::new(0, (1, 2, 1)).assert(backend, code, &v);
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        if forced(backend) {
+            assert_eq!(v["cpu_backend"], backend, "{backend}: {v}");
+        }
+    }
 }

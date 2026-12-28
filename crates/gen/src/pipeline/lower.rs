@@ -42,8 +42,6 @@ mod weight;
 
 pub use self::stop::LowerError;
 
-use std::rc::Rc;
-
 use warpspec_abi::InitEffect;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
@@ -70,9 +68,10 @@ use self::walk::{
 pub(super) use self::weight::Weight;
 use super::analysis::{temporal_plan, uncompiled_checks};
 use super::control::{ControlledError, PollState, Polling, Unbounded};
+use super::core_ir::emission::{Batch, ExecutableSlot, Prefix, executable_slots};
 use super::core_ir::{
-    Action, CoreProgram, CoreVal, Effect, InitAction, Slot, Stmt, VerifiedCore, each_search_stmt,
-    invariant_needs_runtime, needs_runtime, prunes,
+    CoreProgram, Effect, InitAction, Stmt, VerifiedCore, each_search_stmt, invariant_needs_runtime,
+    needs_runtime, prunes,
 };
 use super::types::{
     Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
@@ -146,7 +145,10 @@ pub(super) fn lower_under(
     let package = CompiledPackage::new(
         core.layout().input().identity.clone(),
         artifact,
-        request,
+        super::types::CompiledFor {
+            request,
+            successor_sink: core.layout().program().compilation.successor_sink,
+        },
         core.layout().plan().clone(),
         decoder,
         core.program().traps(),
@@ -536,62 +538,6 @@ fn verified(
         ModelPurpose::Probe => verify_probe(m).map(CompiledArtifact::Probe),
     }
     .map_err(malformed)
-}
-
-/// An executable slot retains the original action identity even when its body is split
-struct ExecutableSlot<'a> {
-    source: &'a Slot,
-    prefix: Rc<[Prefix<'a>]>,
-    body: &'a Action,
-}
-
-/// Shared, pure code leading to a static choice
-enum Prefix<'a> {
-    Statements(&'a [Stmt]),
-    Guard(&'a CoreVal),
-}
-
-/// Split static alternatives under pure guards in TLC order. A runtime effect must
-/// execute only once, and a dynamic iteration must keep its cursor across alternatives
-fn executable_slots(program: &CoreProgram, runtime: bool) -> Vec<ExecutableSlot<'_>> {
-    let mut slots = Vec::new();
-    for source in &program.next {
-        let mut prefix = Vec::new();
-        let mut action = &source.body;
-        if !runtime {
-            loop {
-                match action {
-                    Action::Do(stmts, rest) => {
-                        prefix.push(Prefix::Statements(stmts));
-                        action = rest;
-                    }
-                    Action::If { cond, then, els } if **els == Action::Disabled => {
-                        prefix.push(Prefix::Guard(cond));
-                        action = then;
-                    }
-                    _ => break,
-                }
-            }
-        }
-        if !runtime
-            && let Action::Choose(xs) = action
-            && xs.len() > 1
-        {
-            let prefix: Rc<[_]> = prefix.into();
-            slots.extend(xs.iter().map(|body| ExecutableSlot {
-                source,
-                prefix: prefix.clone(),
-                body,
-            }));
-        } else {
-            slots.push(ExecutableSlot {
-                source,
-                prefix: prefix.into(),
-                body: action,
-            });
-        }
-    }
-    slots
 }
 
 /// Checks the layout contract on `schema`: every variable inside the state and apart from
@@ -1024,7 +970,14 @@ fn module(
     let input = core.layout().input();
     let layout = core.layout().plan();
     let program = core.program();
-    let actions = executable_slots(program, rt.is_some());
+    let packed =
+        l.view.is_none() && !l.u.has_arena() && l.var_reps.iter().all(|rep| *rep == Rep::Int);
+    let actions = executable_slots(program, packed).map_err(DeclineReason::from)?;
+    let batch = Batch::plan(
+        &actions,
+        layout.schema.state_words,
+        core.layout().program().compilation.successor_sink,
+    )?;
     let decoder = decode::layout(l, &layout.schema, &actions)?;
     let pruned_checks = *pruned != PrunedChecks::None;
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
@@ -1186,7 +1139,7 @@ fn module(
         })?;
     }
     let sink = checking.then_some(edge_checks);
-    successors_fn(&mut out, l, &actions, words, sink, rt.is_some())?;
+    successors_fn(&mut out, l, &actions, words, sink, rt.is_some(), batch)?;
     fingerprints(&mut out, l, words, layout)?;
     if let Some(program) = &program.live {
         let schedule = temporal_plan(input).map(|p| p.schedule);
@@ -1254,7 +1207,7 @@ fn slot_fn(
                         Prefix::Guard(cond) => b.guard(held.hold(cx.boolean(cond))?, exhausted)?,
                     }
                 }
-                held.hold(cx.slot_body(b, slot.body))?;
+                held.hold(cx.slot_body(b, &slot.body))?;
                 exhausted(b)
             })?;
         }
@@ -1491,6 +1444,7 @@ fn successors_fn(
     words: u64,
     pruned: Option<EdgeChecks>,
     runtime: bool,
+    batch: Batch,
 ) -> LR<()> {
     const CHUNK: usize = 8;
     let chunked = l.codecs.pass() == Pass::Value && slots.len() > CHUNK;
@@ -1510,12 +1464,13 @@ fn successors_fn(
                         b.block(|b| {
                             let t = b.let_val("t", s.get())?;
                             let sink = SinkWalk {
+                                batch,
                                 count,
                                 pruned,
                                 chunked: true,
                             };
                             let mut cx = Ctx::search(l, s, t, sink);
-                            held.hold(cx.slot(b, &slot.prefix, slot.body))
+                            held.hold(cx.slot(b, &slot.prefix, &slot.body))
                         })?;
                     }
                     b.ret(StagedVal::tuple(vec![
@@ -1564,12 +1519,13 @@ fn successors_fn(
                 b.block(|b| {
                     let t = b.let_val("t", s.get())?;
                     let sink = SinkWalk {
+                        batch,
                         count,
                         pruned,
                         chunked: false,
                     };
                     let mut cx = Ctx::search(l, s, t, sink);
-                    held.hold(cx.slot(b, &slot.prefix, slot.body))
+                    held.hold(cx.slot(b, &slot.prefix, &slot.body))
                 })?;
             }
             b.ret(count.get())
@@ -1835,7 +1791,7 @@ mod tests {
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
     use crate::pipeline::control::{PollState, Unbounded};
-    use crate::pipeline::types::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+    use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
     use crate::pipeline::{analysis, core_ir, schema, specialize};
 
     #[test]
@@ -1890,8 +1846,8 @@ Next == LET sm == Small(x) IN
             .unwrap();
         let state = PollState::default();
         let control = Polling::new(&Unbounded, &state);
-        let facts = analysis::analyze_under(&input, CompileOptions::default(), control).unwrap();
-        let layout = Rc::new(schema::infer_schema(facts).unwrap());
+        let facts = analysis::analyze_under(&input, Default::default(), control).unwrap();
+        let layout = std::rc::Rc::new(schema::infer_schema(facts).unwrap());
         let specialized = specialize::specialize_under(layout.clone(), 0, control).unwrap();
         let core = core_ir::verify_core(specialized).unwrap();
         assert!(
