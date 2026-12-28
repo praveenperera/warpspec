@@ -46,6 +46,8 @@ fn alike(a: &Sort, b: &Sort) -> bool {
         (Sort::Function { dom: d, range: r }, Sort::Function { dom: e, range: s }) => {
             alike(d, e) && alike(r, s)
         }
+        (Sort::Symbol, Sort::Symbol | Sort::Model | Sort::Str)
+        | (Sort::Model | Sort::Str, Sort::Symbol) => true,
         (Sort::Bool, Sort::Bool)
         | (Sort::Int, Sort::Int)
         | (Sort::Str, Sort::Str)
@@ -59,7 +61,7 @@ fn alike(a: &Sort, b: &Sort) -> bool {
 /// whose length comes first
 fn partless(a: &Sort, b: &Sort) -> bool {
     let bare = |s: &Sort| match s {
-        Sort::Bool | Sort::Int | Sort::Str | Sort::Model => true,
+        Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model => true,
         Sort::Seq(x) => **x == Sort::Bottom,
         Sort::Tuple(xs) => xs.is_empty(),
         Sort::Set(_)

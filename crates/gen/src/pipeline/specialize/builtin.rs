@@ -296,7 +296,8 @@ impl<'a> Spec<'a> {
             },
             B::Len => {
                 let v = arg(0);
-                if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && *s != Sort::Dynamic) {
+                if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && !matches!(s, Sort::Dynamic | Sort::Symbol))
+                {
                     return unsupported("Len of a value whose sort is no sequence");
                 }
                 self.length(&v, id)
@@ -1189,7 +1190,7 @@ impl<'a> Spec<'a> {
             return self.op(r, id).map(CoreVal::Static);
         }
         let ss = sorts::of(&s);
-        if ss == Sort::Dynamic {
+        if matches!(ss, Sort::Dynamic | Sort::Symbol) {
             let op = if head { ArenaOp::Head } else { ArenaOp::Tail };
             return self.on_arena(op, [s], id);
         }
@@ -1248,7 +1249,7 @@ impl<'a> Spec<'a> {
             });
         }
         let [s, m, n] = vals;
-        if sorts::of(&s) == Sort::Dynamic {
+        if matches!(sorts::of(&s), Sort::Dynamic | Sort::Symbol) {
             let m = self.integer(m, FaultCause::ModuleError, id)?;
             let n = self.integer(n, FaultCause::ModuleError, id)?;
             return self.on_arena(ArenaOp::SubSeq, [s, m, n], id);
@@ -1396,7 +1397,9 @@ impl<'a> Spec<'a> {
             return self.op(r, id).map(CoreVal::Static);
         }
         let (sx, sy) = (sorts::of(&x), sorts::of(&y));
-        if sx == Sort::Dynamic || (!append && sy == Sort::Dynamic) {
+        if matches!(sx, Sort::Dynamic | Sort::Symbol)
+            || (!append && matches!(sy, Sort::Dynamic | Sort::Symbol))
+        {
             let op = if append {
                 ArenaOp::Append
             } else {
@@ -1674,7 +1677,7 @@ fn is_sequence(s: &Sort) -> bool {
 pub(super) fn holds_set(s: &Sort) -> bool {
     match s {
         Sort::Set(_) | Sort::Dynamic => true,
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => false,
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model => false,
         Sort::Seq(e) => holds_set(e),
         Sort::Tuple(xs) => xs.iter().any(holds_set),
         Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(holds_set)),

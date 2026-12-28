@@ -394,6 +394,8 @@ pub enum Sort {
     Int,
     Str,
     Model,
+    /// A string or an untyped model value in a closed domain
+    Symbol,
     Set(Box<Sort>),
     Seq(Box<Sort>),
     Tuple(Vec<Sort>),
@@ -838,6 +840,12 @@ pub enum ArenaOp {
     Eq,
     /// Test the graph directly when the receiver or its counts vary in kind
     IsABag,
+    /// Membership of a whole history in Seq(Nat)
+    InNatSeq,
+    /// Cartesian product membership before checking the individual factors
+    ProductArity(usize),
+    /// Whether a record update has a string key, before checking its domain
+    RecordKey,
     /// Membership of the first operand in the second
     In,
     SubsetEq,
@@ -881,7 +889,9 @@ impl ArenaOp {
         const ANY: Sort = Sort::Dynamic;
         match self {
             Self::Eq | Self::In | Self::SubsetEq | Self::IsEmptySet => (&[ANY, ANY], Sort::Bool),
-            Self::IsABag => (&[ANY], Sort::Bool),
+            Self::IsABag | Self::InNatSeq | Self::ProductArity(_) | Self::RecordKey => {
+                (&[ANY], Sort::Bool)
+            }
             Self::SetSize | Self::Card | Self::TupleLen | Self::Len => (&[ANY], Sort::Int),
             Self::Flatten
             | Self::Power
@@ -916,9 +926,12 @@ impl ArenaOp {
             | Self::First
             | Self::Domain
             | Self::TupleLen
+            | Self::ProductArity(_)
+            | Self::RecordKey
             | Self::Apply
             | Self::Except => FaultCause::EvalError,
-            Self::Card
+            Self::InNatSeq
+            | Self::Card
             | Self::ModuleDomain
             | Self::Len
             | Self::Head

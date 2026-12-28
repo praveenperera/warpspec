@@ -14,6 +14,7 @@
 //! is one presence bit per key of its universe then one value slot per key, zero bits where
 //! the key is absent
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use warpspec_lir::build::state::{Leaf, read, write};
@@ -315,6 +316,7 @@ fn distinct<T: PartialEq>(xs: &[T]) -> bool {
 pub struct EnumValues {
     init: Vec<CanonValue>,
     last: CanonValue,
+    handles: OnceCell<String>,
 }
 
 impl EnumValues {
@@ -324,6 +326,7 @@ impl EnumValues {
         distinct(values).then(|| EnumValues {
             init: init.to_vec(),
             last: last.clone(),
+            handles: OnceCell::new(),
         })
     }
 
@@ -438,7 +441,7 @@ impl Coding {
     fn of(values: &EnumValues, rep: &Rep, u: &Universes) -> Option<Self> {
         let at = |v: &CanonValue| match (rep, v.node()) {
             (Rep::Int, Node::Int(i)) => Some(i64::from(i)),
-            (Rep::Atom(k), _) if Kind::of_value(v) == Some(*k) => i64::try_from(u.index(v)?).ok(),
+            (Rep::Atom(k), _) => i64::try_from(u.values(*k).iter().position(|x| x == v)?).ok(),
             _ => None,
         };
         let places = values.all().map(at).collect::<Option<Vec<i64>>>()?;
@@ -530,6 +533,19 @@ impl Field {
             (Field::Handle(_), Rep::Handle)
             | (Field::Bool(_), Rep::Bool)
             | (Field::Int { .. }, Rep::Int) => Ok(true),
+            (Field::Enum { values, .. }, Rep::Handle) if values.len() >= 4 => {
+                let handles = values
+                    .all()
+                    .map(|v| u.handle(v))
+                    .collect::<BuildResult<Vec<_>>>()?;
+                let Some(seed) = &u.seed else {
+                    return bug("enumerated handles without an arena");
+                };
+                values
+                    .handles
+                    .get_or_init(|| seed.borrow_mut().enum_table(handles));
+                Ok(true)
+            }
             (Field::Enum { values, .. }, r) => {
                 for v in values.all() {
                     if r.konst(v, u)?.is_none() {
@@ -775,6 +791,9 @@ impl Field {
                 .cast(Int::I64)?
                 .wrapping_add(StagedVal::i64(*min))?,
             (Field::Enum { leaf, values }, r) => {
+                if let Some(table) = values.handles.get() {
+                    return Ok(b.const_val(table)?.index(raw(leaf)?)?);
+                }
                 if let Some(Coding::Consecutive { first, .. }) = Coding::of(values, r, u) {
                     let v = (raw(leaf)?.cast(Int::I64)?).wrapping_add(StagedVal::i64(first))?;
                     return Ok(match r {
@@ -1388,7 +1407,7 @@ pub fn scalar_rep(k: Kind) -> Rep {
     match k {
         Kind::Bool => Rep::Bool,
         Kind::Int => Rep::Int,
-        Kind::Str | Kind::Model => Rep::Atom(k),
+        Kind::Str | Kind::Model | Kind::Symbol => Rep::Atom(k),
     }
 }
 

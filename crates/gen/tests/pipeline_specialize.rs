@@ -1393,34 +1393,42 @@ Next == {next}
 }
 
 #[test]
-fn except_with_a_model_value_key_declines_to_the_interpreter() {
-    for (case, init) in [
-        ("tuple", "[<<0>> EXCEPT ![mv] = 2]"),
-        ("record", "[[a |-> 0] EXCEPT ![mv] = 2]"),
-    ] {
+fn except_with_a_model_value_key_preserves_the_constructor() {
+    let check = |case: &str, init: &str| {
         let spec = format!(
             "---- MODULE ExceptMv ----\nEXTENDS Naturals\nCONSTANT mv\nVARIABLE x\nInit == x = {init}\nNext == UNCHANGED x\n====\n"
         );
-        let ran = run(
+        run(
             &format!("except_mv_{case}"),
             &spec,
             "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
             |_| vec![(Sort::Dynamic, VarRepr::Interned)],
             ModelPurpose::VerdictReady,
-        );
-        // TLC fails on both ("Attempted to access tuple at a non integral index: mv", and
-        // "... record by a non-string argument: mv", 0 states generated; TLC 2026.11.28); the
-        // walk declines a key whose kind differs from the domain's, so no compiled path can
-        // pass them
-        assert_eq!(ran.core, Err(Declined::Identity), "{case}");
-        assert!(ran.compiled.is_none(), "{case}: nothing lowers");
-        assert!(
-            !ran.reference
-                .as_ref()
-                .is_ok_and(|r| r.report.verdict == Verdict::Passed),
-            "{case}: the interpreter never passes it"
-        );
-    }
+        )
+    };
+    let tuple = check("tuple", "[<<0>> EXCEPT ![mv] = 2]");
+    assert_eq!(tuple.core, Err(Declined::Identity));
+    assert!(tuple.compiled.is_none());
+    assert!(matches!(
+        reference(&tuple).report.verdict,
+        Verdict::InitError { .. }
+    ));
+
+    // the record constructor proves the key must be a string. Specialization
+    // records the fault and lowering leaves an empty Init prefix to the interpreter
+    let record = check("record", "[[a |-> 0] EXCEPT ![mv] = 2]");
+    let report = &reference(&record).report;
+    assert!(matches!(report.verdict, Verdict::InitError { .. }));
+    assert_eq!(
+        (
+            report.stats.generated,
+            report.stats.distinct,
+            report.stats.depth
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(record.core.as_ref().map(|c| c.fault_labels.len()), Ok(1));
+    assert!(matches!(record.compiled, Some(Err(Declined::Feature))));
 }
 
 const PRUNED: &str = r#"---- MODULE Pruned ----

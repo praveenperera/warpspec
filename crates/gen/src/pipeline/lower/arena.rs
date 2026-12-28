@@ -7,6 +7,7 @@ use warpspec_intern::{
     InternArena, NameOrder, Rt, Unanswered,
     gm::{self, SeedOp, encode_seed, seed_op},
 };
+use warpspec_lir::build::{BuildResult, ModuleBuilder};
 use warpspec_lir::interp::{Error as InterpError, Sink, Value};
 use warpspec_lir::ir::{ArenaFn, Int, Intern, LazySet};
 use warpspec_value::canon::{CanonValue, Node, Read, Reader};
@@ -16,6 +17,8 @@ pub(super) struct Seed {
     order: Vec<String>,
     ops: Vec<(SeedOp, u32)>,
     ids: HashMap<SeedOp, u32>,
+    lazies: Vec<LazySet>,
+    enums: Vec<Vec<u32>>,
 }
 
 impl Seed {
@@ -25,6 +28,8 @@ impl Seed {
             order: order.to_vec(),
             ops: Vec::new(),
             ids: HashMap::new(),
+            lazies: Vec::new(),
+            enums: Vec::new(),
         }
     }
 
@@ -67,12 +72,42 @@ impl Seed {
         self.push(SeedOp::Field(name.into()))
     }
 
+    /// Gives each checked state enumeration one shared handle table
+    pub(super) fn enum_table(&mut self, handles: Vec<u32>) -> String {
+        let id = self
+            .enums
+            .iter()
+            .position(|xs| *xs == handles)
+            .unwrap_or_else(|| {
+                self.enums.push(handles);
+                self.enums.len() - 1
+            });
+        format!("enum_handles_{id}")
+    }
+
+    pub(super) fn declare_enums(&self, out: &mut ModuleBuilder) -> BuildResult<()> {
+        for (i, handles) in self.enums.iter().enumerate() {
+            out.add_u32_table(format!("enum_handles_{i}"), handles)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn lazy_index(&mut self, set: LazySet) -> BuildResult<u32> {
+        if let Some(i) = self.lazies.iter().position(|s| *s == set) {
+            return super::rep::index(i);
+        }
+        let i = super::rep::index(self.lazies.len())?;
+        self.lazies.push(set);
+        Ok(i)
+    }
+
     pub(super) fn descriptor(&self) -> Intern {
         let (seed, seed_strs) = encode_seed(&self.ops);
         Intern {
             order: self.order.clone(),
             seed,
             seed_strs,
+            lazies: self.lazies.clone(),
             ..Intern::default()
         }
     }

@@ -553,7 +553,9 @@ impl LayoutHints<'_> {
     pub(super) fn project(
         mut self,
         maps: Maps,
+        symbols: bool,
     ) -> (Vec<Projected>, Option<Projected>, Option<Vec<CanonValue>>) {
+        self.shapes.symbols = symbols;
         let view_values = self.view.and_then(|v| self.shapes.list(v, MAX_SET_BITS));
         let mut one = |v: ShapeId, exact: Option<ShapeId>, maps: Maps| {
             Some(self.shapes.project_with(v, exact, maps)).filter(|(sort, _)| *sort != Sort::Bottom)

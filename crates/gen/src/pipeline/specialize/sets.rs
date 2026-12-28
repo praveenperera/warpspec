@@ -333,6 +333,7 @@ impl<'a> Spec<'a> {
                 | Sort::Bool
                 | Sort::Int
                 | Sort::Str
+                | Sort::Symbol
                 | Sort::Model
                 | Sort::Seq(_)
                 | Sort::Tuple(_)
@@ -1287,7 +1288,16 @@ impl<'a> Spec<'a> {
         if kept.is_empty() {
             return Ok(Some(CoreVal::Static(mask_val)));
         }
-        let mask = CoreVal::Static(mask_val);
+        // a literal can forget the common symbol sort proved by the base
+        let mask = if sorts::of_value(&mask_val) == Sort::Dynamic {
+            self.produce(
+                SetSource::Listed(kept.iter().cloned().map(CoreVal::Static).collect()),
+                sorts::of(base),
+                id,
+            )?
+        } else {
+            CoreVal::Static(mask_val)
+        };
         let sort = sorts::join(&sorts::of(base), &sorts::of(&mask));
         let set = self.produce(
             SetSource::Combine(SetOp::Intersect, base.clone(), mask),
@@ -1414,6 +1424,7 @@ impl<'a> Spec<'a> {
             | Sort::Record(_)
             | Sort::Variants(_)
             | Sort::Function { .. }
+            | Sort::Symbol
             | Sort::Dynamic => self.layout.has_bitset(elem),
         }
     }
@@ -1790,8 +1801,23 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        // tests that distinguish strings from model values need the original kind
+        let x = if matches!(x, CoreVal::Dynamic(_, Sort::Symbol))
+            && !matches!(s, SetVal::Value(_) | SetVal::Listed(_) | SetVal::Union(_))
+        {
+            self.whole(x, id)
+        } else {
+            x
+        };
         if self.regs.is_some() || matches!(s, SetVal::Value(_) | SetVal::Opaque) {
             return self.member_inner(x, s, x_kind, st, id);
+        }
+        if matches!(x, CoreVal::Dynamic(_, Sort::Dynamic))
+            && !self.in_fold_trial
+            && matches!(s, SetVal::Union(parts) if parts.iter().all(|p| matches!(p, SetVal::Int | SetVal::Nat | SetVal::Value(CoreVal::Static(_)) | SetVal::Listed(_))))
+            && let Some(result) = self.finite_membership(&x, s, x_kind, st, id)?
+        {
+            return Ok(result);
         }
         let mark = self.b.mark();
         self.open();
@@ -1806,6 +1832,38 @@ impl<'a> Spec<'a> {
         }
         self.merge_scope();
         r
+    }
+
+    /// Folds a scalar union only when every stored value gives the same
+    /// answer without evaluating an effect or a failing comparison
+    fn finite_membership(
+        &mut self,
+        x: &CoreVal,
+        set: &SetVal<'a>,
+        kind: FuncKind,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let shape = self.shape(x);
+        let Shape::Atoms(values) = self.shapes.get(shape).clone() else {
+            return Ok(None);
+        };
+        self.fold_trial(|s| {
+            let mut answer = None;
+            for value in values.iter() {
+                s.open();
+                let result = s.member_inner(CoreVal::Static(value.clone()), set, kind, st, id);
+                let stmts = s.close();
+                let Some(inside) = static_bool(&result?) else {
+                    return Ok(None);
+                };
+                if !stmts.is_empty() || answer.is_some_and(|b| b != inside) {
+                    return Ok(None);
+                }
+                answer = Some(inside);
+            }
+            Ok(answer.map(|b| s.bool(b)))
+        })
     }
 
     fn member_inner(
@@ -1857,7 +1915,9 @@ impl<'a> Spec<'a> {
                     Some(false) => Ok(self.bool(false)),
                     Some(true) | None => self.model_fault(&x, id),
                 },
-                Sort::Dynamic => unsupported("a STRING membership of a value of varying shape"),
+                Sort::Symbol | Sort::Dynamic => {
+                    unsupported("a STRING membership of a value of varying shape")
+                }
                 Sort::Bottom
                 | Sort::Bool
                 | Sort::Int
@@ -1944,6 +2004,9 @@ impl<'a> Spec<'a> {
                     return Ok(ok);
                 }
                 if varies(&x) && sorts::of(&x) == Sort::Dynamic {
+                    if matches!(**base, SetVal::Nat) && !self.types.typed() {
+                        return self.on_arena_or_trap(ArenaOp::InNatSeq, [x], id);
+                    }
                     // a model value or string is no sequence, which TLC answers in ways of its own
                     return self.raising(self.raising.entry(), |s| s.whole_seq(x, base, st, id));
                 }
@@ -2233,29 +2296,26 @@ impl<'a> Spec<'a> {
                         Ok(acc)
                     })
                 }
+                (CoreVal::Dynamic(..), Sort::Symbol) => {
+                    unsupported("a product membership of a value of varying shape")
+                }
                 (CoreVal::Dynamic(..), Sort::Model) => match model_member(&x, self.types.typed()) {
                     Some(false) => Ok(self.bool(false)),
                     Some(true) | None => self.model_fault(&x, id),
                 },
                 (CoreVal::Dynamic(..), Sort::Dynamic) if self.has_arena() => {
-                    self.unless_model(&x, id, |s| {
-                        s.raising(s.raising.entry(), |s| {
-                            let len = s.length(&x, id)?;
-                            let want = s.int(factors.len())?;
-                            let same = s.eq(len, want, id)?;
-                            s.short(true, same, |s| {
-                                let mut acc = s.bool(true);
-                                for (i, f) in factors.iter().enumerate() {
-                                    let at = s.int(i + 1)?;
-                                    acc = s.short(true, acc, |s| {
-                                        let part = s.apply(x.clone(), at, id)?;
-                                        s.member(part, f, FuncKind::Unknown, st, id)
-                                    })?;
-                                }
-                                Ok(acc)
-                            })
-                        })
-                    })
+                    // Len accepts strings. The product test rejects them and
+                    // distinguishes non-tuple functions from model values
+                    let mut acc =
+                        self.on_arena(ArenaOp::ProductArity(factors.len()), [x.clone()], id)?;
+                    for (i, f) in factors.iter().enumerate() {
+                        let at = self.int(i + 1)?;
+                        acc = self.short(true, acc, |s| {
+                            let part = s.apply(x.clone(), at, id)?;
+                            s.member(part, f, FuncKind::Unknown, st, id)
+                        })?;
+                    }
+                    Ok(acc)
                 }
                 (CoreVal::Dynamic(..), Sort::Function { .. } | Sort::Dynamic) => {
                     unsupported("membership of a function or dynamic value in a Cartesian product")
@@ -2335,7 +2395,7 @@ impl<'a> Spec<'a> {
             };
             if !matches!(
                 sorts::elem(&sorts::of_value(set)),
-                Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model
+                Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model
             ) {
                 return mixed(
                     id,
@@ -2557,6 +2617,7 @@ impl<'a> Spec<'a> {
                 | Sort::Bool
                 | Sort::Int
                 | Sort::Str
+                | Sort::Symbol
                 | Sort::Model
                 | Sort::Set(_)
                 | Sort::Seq(_)
@@ -2581,7 +2642,7 @@ impl<'a> Spec<'a> {
                 Some(false) => Ok(false),
                 Some(true) | None => self.model_fault(x, id),
             },
-            Sort::Dynamic => {
+            Sort::Symbol | Sort::Dynamic => {
                 unsupported("a set-of-functions membership of a value of varying shape")
             }
             Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Set(_) => self.fail(
@@ -2607,7 +2668,9 @@ impl<'a> Spec<'a> {
                 Some(false) => Ok(None),
                 Some(true) | None => self.model_fault(x, id),
             },
-            Sort::Dynamic => unsupported("an integer membership of a value of varying shape"),
+            Sort::Symbol | Sort::Dynamic => {
+                unsupported("an integer membership of a value of varying shape")
+            }
             Sort::Bottom
             | Sort::Bool
             | Sort::Str

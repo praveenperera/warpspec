@@ -127,9 +127,13 @@ impl Rep {
             (Rep::Handle, _) => Some(i128::from(u.handle(v)?)),
             (Rep::Bool, Node::Bool(b)) => Some(i128::from(b)),
             (Rep::Int, Node::Int(i)) => Some(i128::from(i)),
-            (Rep::Atom(k), _) if Kind::of_value(v) == Some(*k) => {
-                u.index(v).map(index).transpose()?.map(i128::from)
-            }
+            (Rep::Atom(k), _) => u
+                .values(*k)
+                .iter()
+                .position(|x| x == v)
+                .map(index)
+                .transpose()?
+                .map(i128::from),
             (Rep::Set(k), Node::Set(xs)) => {
                 let mut mask = 0u64;
                 for x in xs {

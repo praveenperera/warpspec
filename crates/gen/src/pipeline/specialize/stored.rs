@@ -176,7 +176,13 @@ fn holds_integers(sort: &Sort) -> bool {
         Sort::Record(fs) => fs.values().any(holds_integers),
         Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(holds_integers)),
         Sort::Function { dom, range } => holds_integers(dom) || holds_integers(range),
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => false,
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Dynamic => false,
     }
 }
 
@@ -287,9 +293,12 @@ impl Spec<'_> {
                 let fs = fs.iter().map(|(n, x)| (n.as_str().into(), self.sorted(x)));
                 Shape::Records([Row(fs.collect())].into())
             }
-            Sort::Str | Sort::Model | Sort::Variants(_) | Sort::Function { .. } | Sort::Dynamic => {
-                Shape::Dynamic
-            }
+            Sort::Str
+            | Sort::Symbol
+            | Sort::Model
+            | Sort::Variants(_)
+            | Sort::Function { .. }
+            | Sort::Dynamic => Shape::Dynamic,
         };
         self.shapes.add(shape)
     }
@@ -496,6 +505,9 @@ impl Spec<'_> {
             | ArenaOp::In
             | ArenaOp::SubsetEq
             | ArenaOp::IsEmptySet
+            | ArenaOp::InNatSeq
+            | ArenaOp::ProductArity(_)
+            | ArenaOp::RecordKey
             | ArenaOp::IsABag => {
                 return self.shapes.booleans();
             }

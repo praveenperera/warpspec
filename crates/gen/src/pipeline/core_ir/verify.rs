@@ -592,6 +592,7 @@ impl Verifier<'_> {
             other @ Sort::Bottom
             | other @ Sort::Int
             | other @ Sort::Str
+            | other @ Sort::Symbol
             | other @ Sort::Model
             | other @ Sort::Set(_)
             | other @ Sort::Seq(_)
@@ -890,6 +891,7 @@ impl Verifier<'_> {
                     | Sort::Bool
                     | Sort::Int
                     | Sort::Str
+                    | Sort::Symbol
                     | Sort::Model
                     | Sort::Set(_)
                     | Sort::Seq(_)
@@ -927,6 +929,7 @@ impl Verifier<'_> {
                     | Sort::Bool
                     | Sort::Int
                     | Sort::Str
+                    | Sort::Symbol
                     | Sort::Model
                     | Sort::Set(_)
                     | Sort::Seq(_)
@@ -1103,6 +1106,7 @@ impl Verifier<'_> {
                 | other @ Sort::Bool
                 | other @ Sort::Int
                 | other @ Sort::Str
+                | other @ Sort::Symbol
                 | other @ Sort::Model
                 | other @ Sort::Set(_)
                 | other @ Sort::Seq(_)
