@@ -15,7 +15,7 @@ use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
-use crate::value::{self, Dom, Items, Lazy, LazySet, Value};
+use crate::value::{self, Conversion, Dom, FunctionView, Items, Lazy, LazySet, Value};
 
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
@@ -98,7 +98,7 @@ impl<'p> Machine<'p> {
         &self,
         pending: value::PendingFunction<LazyFunEntry<'p>>,
     ) -> R<Value> {
-        let entry = pending.unconverted("allocating a lazy function")?;
+        let entry = pending.entry();
         let extra = Self::snap_bytes(&entry.ctx.cur)
             .saturating_add(Self::snap_bytes(&entry.ctx.next))
             .saturating_add((entry.sets.len() * std::mem::size_of::<Value>()) as u64)
@@ -304,8 +304,10 @@ impl<'p> Machine<'p> {
             // a cfg constant, a definition SpecProcessor computed at startup, or the result
             // of a module's Java method
             ExprKind::Const(_)
+            | ExprKind::FuncCons(..)
             | ExprKind::Builtin(
-                BuiltinId::Range
+                BuiltinId::ColonGt
+                | BuiltinId::Range
                 | BuiltinId::Nat
                 | BuiltinId::IntSet
                 | BuiltinId::Strings
@@ -532,6 +534,25 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Keep the selected branch as the operand source without evaluating its guard twice
+    pub(super) fn comparison_operand(
+        &self,
+        e: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<(&'p Expr, Value)> {
+        if self.in_diagnostic() && matches!(e.kind, ExprKind::If(..) | ExprKind::Case(..)) {
+            return self.frame(e, || {
+                let _guard = self.enter()?;
+                let Branch::Into { expr, env: None } = self.branch(e, env, cx)? else {
+                    unreachable!("a conditional selects a branch without binding names")
+                };
+                self.comparison_operand(expr, env, cx)
+            });
+        }
+        self.eval(e, env, cx).map(|value| (e, value))
+    }
+
     /// The source an error comparing two operands leaves through. TLC compares through the left
     /// value, `x.equals(y)`, and a scalar there only prints the right one
     pub(super) fn comparison(
@@ -680,7 +701,10 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
         let funs = self.lazy.funs.borrow();
-        let entry = funs[id.0 as usize].unconverted("DOMAIN")?;
+        let entry = match funs[id.0 as usize].view()? {
+            FunctionView::Graph(graph) => return graph.domain(self.budget()),
+            FunctionView::Lambda(entry) => entry,
+        };
         Ok(match entry.sets.as_slice() {
             [set] => set.clone(),
             sets => Value::Lazy(LazySet::new(Lazy::Product(sets.to_vec()))),
@@ -698,10 +722,42 @@ impl<'p> value::LazyEval for Machine<'p> {
 }
 
 impl<'p> Machine<'p> {
+    /// Print deep-copies a lambda before converting it, leaving the original unforced
+    pub(crate) fn print_graph(&self, id: value::LazyFunId) -> R<Value> {
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        if let Some(graph) = pending.graph() {
+            return Ok(graph.clone());
+        }
+        let _g = self.enter()?;
+        self.lazily(self.build_graph(pending), "printing a lazy function")
+    }
+
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        let built = pending.materialize(|entry| {
+        if let Some(graph) = pending.graph() {
+            return Ok(graph.clone());
+        }
+        // a component of a product or record can contribute duplicate or reordered keys
+        let mut indexed = true;
+        for set in &pending.entry().sets {
+            value::visit_lazy_values(set, &mut |l| {
+                if matches!(&**l, Lazy::Cup(..) | Lazy::Union(_) | Lazy::Unreduced(..)) {
+                    indexed = false;
+                }
+            });
+        }
+        let built = self.build_graph(pending)?;
+        self.lazy.funs.borrow()[id.0 as usize].converted(if indexed {
+            Conversion::Indexed(built.clone())
+        } else {
+            Conversion::WholeOnly(built.clone())
+        })?;
+        Ok(built)
+    }
+
+    fn build_graph(&self, pending: value::PendingFunction<LazyFunEntry<'p>>) -> R<Value> {
+        pending.materialize(|entry| {
             let budget = self.budget();
             // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
             // runtime error on non-enumerable domains or 32-bit product overflow
@@ -734,8 +790,6 @@ impl<'p> Machine<'p> {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }
             Ok(built)
-        })?;
-        self.lazy.funs.borrow()[id.0 as usize].mark_materialized();
-        Ok(built)
+        })
     }
 }

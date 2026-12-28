@@ -54,8 +54,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use warpspec_abi::effect_gate::EffectCount;
-use warpspec_sema::hir::OpId;
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId};
 use warpspec_sema::jvm::EnumerableRandom;
+use warpspec_sema::plan::StartupStep;
 pub use warpspec_sema::startup::{
     CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
     ProbePlatform, StartupOutput, StartupRegister,
@@ -209,6 +210,55 @@ fn constant_form(value: &Value) -> ConstantForm {
     }
 }
 
+/// A converted definition can cross machines as a graph when all uses consume the graph.
+/// A binding, action or operator argument could still observe the lambda itself
+fn graph_uses(program: &FrozenProgram, op: OpId) -> bool {
+    let plan = &program.plan;
+    if plan.symmetry.is_some()
+        || plan.alias.is_some()
+        || !plan.postconditions.is_empty()
+        || plan.startup.steps.iter().any(|step| {
+            matches!(
+                step,
+                StartupStep::Constraint(..)
+                    | StartupStep::ActionConstraint(..)
+                    | StartupStep::InstallPossible(_)
+            )
+        })
+    {
+        return false;
+    }
+    fn accepts(e: &Expr, op: OpId, program: &FrozenProgram) -> bool {
+        // an equality with a state variable can bind it rather than compare two values
+        let constant = |e: &Expr| {
+            matches!(&e.kind, ExprKind::Call(id, args)
+            if args.is_empty() && program.hir.ops[*id].constant)
+        };
+        let mentions =
+            |e: &Expr| matches!(&e.kind, ExprKind::Call(id, args) if *id == op && args.is_empty());
+        match &e.kind {
+            ExprKind::Call(id, _) | ExprKind::OpRef(id) if *id == op => false,
+            ExprKind::Builtin(BuiltinId::Domain, args) if args.len() == 1 && mentions(&args[0]) => {
+                true
+            }
+            ExprKind::Eq(a, b) | ExprKind::Neq(a, b) if constant(a) && constant(b) => true,
+            _ => {
+                let mut ok = true;
+                e.each_child(&mut |child| ok = ok && accepts(child, op, program));
+                ok
+            }
+        }
+    }
+    program
+        .hir
+        .ops
+        .iter()
+        .map(|(_, d)| &d.body)
+        .chain(plan.checked_exprs())
+        .chain(program.prop_parts.iter().map(PropPart::expr))
+        .all(|e| accepts(e, op, program))
+}
+
 impl FrozenSemanticStore {
     /// Freezes what `m` holds in one pass over its kept values and registers
     pub(crate) fn freeze(m: &Machine<'_>) -> Result<Self, CompileDecline> {
@@ -255,7 +305,22 @@ impl FrozenSemanticStore {
         let mut roots = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
+            let graph = |v: &Value| -> Result<Option<Value>, CompileDecline> {
+                let Value::LazyFun(id) = v else {
+                    return Ok(None);
+                };
+                let arena = m.lazy.funs.borrow();
+                let Ok(value::FunctionView::Graph(g)) = arena[id.0 as usize].view() else {
+                    return Err(CompileDecline::OpaqueValue);
+                };
+                if !graph_uses(prog, OpId::from_index(idx)) {
+                    return Err(CompileDecline::OpaqueValue);
+                }
+                Ok(Some(g.clone()))
+            };
             memos.push(op.memo.borrow().try_map(|v| {
+                let projected = graph(v)?;
+                let v = projected.as_ref().unwrap_or(v);
                 let hits = shared_in(v);
                 if !hits.is_empty() {
                     shared_cups.push(SharedCups {
@@ -269,6 +334,8 @@ impl FrozenSemanticStore {
                 RootEntry::Definition => FrozenRoot::Definition,
                 RootEntry::Function => FrozenRoot::Function,
                 RootEntry::Value(v) => {
+                    let projected = graph(v)?;
+                    let v = projected.as_ref().unwrap_or(v);
                     let range = encode(&mut buf, v)?;
                     match memos.last() {
                         Some(Fold::Folded(memo)) if buf[memo.clone()] == buf[range.clone()] => {

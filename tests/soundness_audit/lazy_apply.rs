@@ -12,28 +12,32 @@ use crate::evaluation_order::{
     forces_compiled,
 };
 use crate::harness::{counts, json, run};
+use crate::membership::MIXED;
 use crate::support::{
     BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, steps_follow_tlc, write_spec,
 };
 
-// the same key can fail or succeed after TLC converts the shared FcnLambdaValue
-const EXTRA_KEY: Decline = Decline::Runner(
-    "applying a function TLC may hold unbuilt at <<{}, 1, 2>>, outside its domain, which TLC answers by whether it has normalized the function",
-);
-const UNNORMALIZED: Refusals = Refusals::same(EXTRA_KEY);
+// a lazy lambda binds a prefix of a long key but its graph tests the full tuple
 const WRONG_WIDTH: Refusals = Refusals::same(Decline::Runner(
     "applying a function of 2 bounds at a tuple of length 3",
 ));
-pub(crate) const MODEL_KEY: Refusals = Refusals {
-    compiled: Decline::Runner("comparison of mixed value kinds depends on TLC's Java class order"),
+const OPAQUE_WITNESS: Refusals = Refusals {
+    interp: WRONG_WIDTH.interp,
     ..Refusals::same(Decline::Runner(
-        "applying a function TLC may hold unbuilt at m, outside its domain, which TLC answers by whether it has normalized the function",
+        "compiled evidence cannot be compared with the started interpreter: unsupported: evaluating an opaque lazy value outside the interpreter",
     ))
 };
-const SET_ORDER: Refusals = Refusals {
-    compiled: Decline::SetOrder,
-    ..MODEL_KEY
-};
+
+/// Check the exact interpreter answer even when a forced search cannot use the same keys
+fn check_conversion(dir: &Path, name: &str, tla: &str, cfg: &str, why: Decline, want: Answer) {
+    crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| {
+        if crate::gen_error_class::forced_run(at) {
+            assert_declined(at, code, v, why);
+        } else {
+            assert_answer(at, code, v, &want);
+        }
+    });
+}
 
 const UNBUILT: Decline = Decline::Runner("unsupported construct in compiled model");
 const FAILING_ENTRY: Decline = Decline::Generation(
@@ -57,6 +61,84 @@ fn check_steps<'a>(dir: &Path, cases: impl IntoIterator<Item = Step<'a>>) {
             }
         };
         crate::membership::declined_step(dir, case, reason, &[json!({"v":"0"}), json!({"v":"1"})]);
+    }
+}
+
+/// A state-level FALSE fails on the initial state. Only the constant form fails at startup
+#[test]
+fn conversion_changes_the_domain_test_and_lookup_key() {
+    use crate::gen_error_class::{check_every_mode, forced_run};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = [json!({"x":"0"})];
+    let pass = Answer::passed((1, 2, 1));
+    enum Startup<'a> {
+        Opaque(Answer<'a>),
+        Converted(Answer<'a>),
+        False,
+    }
+    use Startup::{Converted, False, Opaque};
+
+    let subset = "CONSTANT m\nF == [s \\in SUBSET {1} |-> 0]";
+    let functions = r"F == [s \in [{1} -> {0}] |-> ToString(DOMAIN s)]";
+    let model = "CONSTANT m = m";
+    for (name, def, cfg, inv, startup) in [
+        (
+            "Power",
+            subset,
+            model,
+            r"m \notin DOMAIN F",
+            Opaque(Answer::invariant_error(75, "Inv", (1, 1, 1), &state)),
+        ),
+        (
+            "PowerForced",
+            subset,
+            model,
+            r"F = F /\ m \notin DOMAIN F",
+            Converted(pass),
+        ),
+        (
+            "Funcs",
+            functions,
+            "",
+            r#"x = 0 /\ F[<<0>>] = "1..1""#,
+            Opaque(pass),
+        ),
+        (
+            "FuncsForced",
+            functions,
+            "",
+            r#"x = 0 /\ F = F /\ F[<<0>>] = "1..1""#,
+            Opaque(Answer::violated_initially("Inv", &state)),
+        ),
+        (
+            "FuncsForcedConst",
+            functions,
+            "",
+            r#"F = F /\ F[<<0>>] = "1..1""#,
+            False,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\n{def}\nInit == x = 0\nNext == x' = x\nInv == {inv}\n====\n"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\n{cfg}\nINVARIANT Inv\n");
+        check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| match &startup {
+            Opaque(_) if forced_run(at) => {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped");
+                assert_eq!(v["error"]["kind"], "generation");
+                assert_eq!(v["error"]["reason"], "unsupported");
+                assert!(v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null());
+                assert_eq!(v["prints"], json!([]));
+            }
+            Opaque(want) | Converted(want) => assert_answer(at, code, v, want),
+            False => {
+                assert_eq!(code, Some(151), "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "config");
+                assert!(v["stats"].is_null() && v["trace"].is_null());
+            }
+        });
     }
 }
 
@@ -1034,12 +1116,23 @@ Inv == IF v = 0 THEN TRUE ELSE [F EXCEPT ![m] = 1][{}] = 0",
                 );
                 continue;
             }
-            "NormalizedFnSubsetExceptUnnorm" => MODEL_KEY,
+            "NormalizedFnSubsetExceptUnnorm" => {
+                let trace = [json!({"v":"0"}), json!({"v":"1"})];
+                check_conversion(
+                    dir.path(),
+                    name,
+                    &tla,
+                    cfg,
+                    MIXED,
+                    Answer::invariant_error(76, "Inv", (2, 2, 2), &trace),
+                );
+                continue;
+            }
             "NormalizedFnFuncSetMem" => Refusals {
                 compiled: UNBUILT,
-                ..UNNORMALIZED
+                ..WRONG_WIDTH
             },
-            "NormalizedFnSetEq" | "NormalizedFnChoose" | "NormalizedFnAlias" => UNNORMALIZED,
+            "NormalizedFnSetEq" | "NormalizedFnChoose" | "NormalizedFnAlias" => WRONG_WIDTH,
             _ => unreachable!(),
         };
         why.check(dir.path(), name, &tla, cfg);
@@ -1073,24 +1166,41 @@ Inv == IF v = 0 THEN TRUE ELSE F[<<{},1,2>>] = 0",
         ),
     ];
     for (name, defs) in pass_cases {
-        let why = match name {
-            "NormalizedFnStateDepControl" => WRONG_WIDTH,
-            "NormalizedFnUnnormSubsetMulti" => UNNORMALIZED,
+        let tla = module(name, defs);
+        match name {
+            "NormalizedFnStateDepControl" | "NormalizedFnUnnormSubsetMulti" => {
+                WRONG_WIDTH.check(dir.path(), name, &tla, cfg)
+            }
             "NormalizedFnSubsetExcept"
             | "NormalizedFnSubsetExceptDomain"
-            | "NormalizedFnLetSubsetExcept" => MODEL_KEY,
+            | "NormalizedFnLetSubsetExcept" => {
+                check_conversion(
+                    dir.path(),
+                    name,
+                    &tla,
+                    cfg,
+                    MIXED,
+                    Answer::passed((2, 2, 2)),
+                );
+            }
             _ => unreachable!(),
-        };
-        why.check(dir.path(), name, &module(name, defs), cfg);
+        }
     }
 
-    // conditional cross-state normalization of a cached lazy constant function refuses cleanly
-    let refusal_tla = module(
-        "NormalizedFnCondRefusal",
+    // the same definition retains its completed conversion across states
+    let across_states = module(
+        "NormalizedFnAcrossStates",
         r"F == [i \in SUBSET {1} |-> 0]
 Inv == IF v = 0 THEN F = F ELSE [F EXCEPT ![m] = 1][{}] = 0",
     );
-    MODEL_KEY.check(dir.path(), "NormalizedFnCondRefusal", &refusal_tla, cfg);
+    check_conversion(
+        dir.path(),
+        "NormalizedFnAcrossStates",
+        &across_states,
+        cfg,
+        MIXED,
+        Answer::passed((2, 2, 2)),
+    );
 }
 
 /// TLC normalizes a cached `FcnLambdaValue` a state variable holds when it fingerprints the
@@ -1120,7 +1230,12 @@ fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
         ("GlobalMemberTuple", r"f \in {<<F>>}"),
     ] {
         let tla = module(name, init, r"F[<<{}, 1, 2>>] = 0", two);
-        UNNORMALIZED.check(dir.path(), name, &tla, cfg);
+        let why = if name == "GlobalMemberEnriched" {
+            WRONG_WIDTH
+        } else {
+            OPAQUE_WITNESS
+        };
+        why.check(dir.path(), name, &tla, cfg);
     }
     let name = "ExceptAfterMemberFingerprint";
     let tla = module(
@@ -1129,7 +1244,14 @@ fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
         r"[F EXCEPT ![m] = 1][{}] = 0",
         r"F == [i \in SUBSET {1} |-> 0]",
     );
-    MODEL_KEY.check(dir.path(), name, &tla, cfg);
+    check_conversion(
+        dir.path(),
+        name,
+        &tla,
+        cfg,
+        MIXED,
+        Answer::passed((2, 2, 2)),
+    );
 }
 
 /// A state's fingerprint normalizes what it stores only once the action that built it and
@@ -1196,19 +1318,40 @@ fn a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain() {
                 compiled: Decline::Generation(
                     "no state the search generates gives variable v a value",
                 ),
-                ..UNNORMALIZED
+                ..WRONG_WIDTH
             },
-            "PreFingerprintNext" => UNNORMALIZED,
-            "ExceptBeforeFingerprint" => Refusals {
-                compiled: Decline::Identity(
-                    "an EXCEPT at a key whose kind TLC tests against a lazy domain",
-                ),
-                ..MODEL_KEY
+            "PreFingerprintNext" => WRONG_WIDTH,
+            "ExceptBeforeFingerprint" | "ExceptBeforeNextFingerprint" => {
+                let trace = [json!({"v":"0","f":"<<>>"})];
+                let (reason, want) = if name == "ExceptBeforeFingerprint" {
+                    (
+                        Decline::Identity(
+                            "an EXCEPT at a key whose kind TLC tests against a lazy domain",
+                        ),
+                        Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
+                    )
+                } else {
+                    (
+                        MIXED,
+                        Answer::error(75, "next_evaluation", (1, 1, 1), &trace),
+                    )
+                };
+                check_conversion(
+                    dir.path(),
+                    name,
+                    &module(name, &defs, init, next),
+                    &cfg,
+                    reason,
+                    want,
+                );
+                continue;
+            }
+            "ExceptBeforeConstraintFingerprint" => Refusals {
+                compiled: Decline::Generation("startup kept a lazy function or filter"),
+                ..Refusals::same(Decline::Runner(
+                    "printing a state containing a lazy function or filter",
+                ))
             },
-            "ExceptBeforeNextFingerprint" => MODEL_KEY,
-            "ExceptBeforeConstraintFingerprint" => Refusals::same(Decline::Generation(
-                "applying a function TLC may hold unbuilt at m, outside its domain, which TLC answers by whether it has normalized the function",
-            )),
             _ => unreachable!(),
         };
         let (spec, conf) = write_spec(dir.path(), name, &module(name, &defs, init, next), &cfg);
@@ -1257,17 +1400,15 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         ("PrintTArgLazy", r"PrintT(f)"),
     ];
     for (name, first) in stay_lazy {
-        let why = match name {
-            "PrintReturn" => Refusals {
-                compiled: Decline::SetOrder,
-                ..Refusals::same(Decline::Runner(
-                    "printing a lazy function or filter whose TLA+ text is not preserved",
-                ))
-            },
-            "PrintTArgLazy" | "FuncDomainNorm" | "SubsetFirstHitNorm" => SET_ORDER,
-            _ => MODEL_KEY,
+        let (why, prints): (_, &[&str]) = match name {
+            "PrintReturn" => (Decline::SetOrder, &["TRUE  ({} :> 0 @@ {1} :> 0)"]),
+            "PrintTArgLazy" => (Decline::SetOrder, &["({} :> 0 @@ {1} :> 0)"]),
+            "FuncDomainNorm" | "SubsetFirstHitNorm" => (Decline::SetOrder, &[]),
+            _ => (MIXED, &[]),
         };
-        why.check(dir.path(), name, &module(name, first), cfg);
+        let trace = [json!({"v":"0"}), json!({"v":"1"})];
+        let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace).printing(prints);
+        check_conversion(dir.path(), name, &module(name, first), cfg, why, want);
     }
     // duplicate 2-element set literals `{f, f}` still trigger `SetEnumValue.normalize` in TLC
     for (name, first) in [
@@ -1275,12 +1416,16 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         ("DupSetQuantNorm", r"\E x \in {f, f} : TRUE"),
         ("DupSetPrintTNorm", r"PrintT({f, f})"),
     ] {
-        let why = if name == "DupSetPrintTNorm" {
-            SET_ORDER
+        let pass = Answer::passed((2, 2, 2));
+        let (why, want) = if name == "DupSetPrintTNorm" {
+            (
+                Decline::SetOrder,
+                pass.printing(&["{({} :> 0 @@ {1} :> 0)}"]),
+            )
         } else {
-            MODEL_KEY
+            (MIXED, pass)
         };
-        why.check(dir.path(), name, &module(name, first), cfg);
+        check_conversion(dir.path(), name, &module(name, first), cfg, why, want);
     }
 }
 
@@ -1327,7 +1472,7 @@ fn container_projections_drop_unused_origins_and_view_normalizes_direct_function
         ("SetMapDropsFunction", r"v = 0 /\ f = {0 : x \in {F}}"),
     ];
     for (name, init) in dropped {
-        UNNORMALIZED.check(dir.path(), name, &module(name, "", init), cfg);
+        WRONG_WIDTH.check(dir.path(), name, &module(name, "", init), cfg);
     }
 
     let view_cfg = format!("{cfg}VIEW View\n");
@@ -1344,7 +1489,12 @@ fn container_projections_drop_unused_origins_and_view_normalizes_direct_function
         for backend in crate::gen_error_class::EVERY_BACKEND {
             let (code, v) =
                 crate::support::check(&spec, &conf, backend, &["--threads".into(), "1".into()]);
-            assert_declined(&format!("{name} {backend}"), code, &v, EXTRA_KEY);
+            let why = if name == "ViewDropsFunction" {
+                OPAQUE_WITNESS
+            } else {
+                WRONG_WIDTH
+            };
+            why.assert(&format!("{name} {backend}"), code, &v);
         }
     }
 }
@@ -1397,7 +1547,15 @@ Next == Print({1, "a"}, PrintT("first")) /\ x' = x
     let two = r"[i \in SUBSET {{1}}, j \in {1} |-> 0]";
     let name = "PrintArgumentOrder";
     let tla = module(name, one, r"Print({f, f}, [f EXCEPT ![m] = 1][{}] = 0)");
-    MODEL_KEY.check(dir.path(), name, &tla, cfg);
+    let trace = [json!({"v":"0"}), json!({"v":"1"})];
+    check_conversion(
+        dir.path(),
+        name,
+        &tla,
+        cfg,
+        MIXED,
+        Answer::invariant_error(76, "Inv", (2, 2, 2), &trace),
+    );
     for (name, f, inv) in [
         (
             "PrintArgumentOrderMulti",
@@ -1410,15 +1568,23 @@ Next == Print({1, "a"}, PrintT("first")) /\ x' = x
             r"PrintT({f, f}) /\ [f EXCEPT ![m] = 1][{}] = 0",
         ),
     ] {
-        let why = if name == "PrintArgumentOrderMulti" {
+        let tla = module(name, f, inv);
+        if name == "PrintArgumentOrderMulti" {
             Refusals {
-                interp: EXTRA_KEY,
+                interp: WRONG_WIDTH.interp,
                 ..Refusals::same(Decline::Runner("Print in compiled witness verification"))
             }
+            .check(dir.path(), name, &tla, cfg);
         } else {
-            SET_ORDER
-        };
-        why.check(dir.path(), name, &module(name, f, inv), cfg);
+            check_conversion(
+                dir.path(),
+                name,
+                &tla,
+                cfg,
+                Decline::SetOrder,
+                Answer::passed((2, 2, 2)).printing(&["{({} :> 0 @@ {{1}} :> 0)}"]),
+            );
+        }
     }
 }
 
@@ -1451,9 +1617,9 @@ fn sorting_a_literal_normalizes_the_functions_it_compares() {
         let why = match name {
             "SortFnTupleAfter" | "SortFnModelThenTuple" => Refusals {
                 compiled: Decline::SetOrder,
-                ..UNNORMALIZED
+                ..WRONG_WIDTH
             },
-            _ => UNNORMALIZED,
+            _ => WRONG_WIDTH,
         };
         why.check(dir.path(), name, &module(name, set), cfg);
     }

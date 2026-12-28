@@ -2,8 +2,7 @@
 //! context holds no values. An override can read a variable that did not
 //! contribute to the level of the written expression
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, PathEl};
-use warpspec_sema::level::{JavaOp, LevelSemantics};
+use warpspec_sema::hir::{Expr, ExprKind, PathEl};
 
 use super::env::{Bound, Callable, Env, lookup};
 use super::sets::member_frames;
@@ -26,90 +25,6 @@ impl StateRead {
         } else {
             self.min(Self::Hidden)
         }
-    }
-}
-
-/// Whether the written definition uses this argument at its own level.
-/// Naturals defines multiplication as TRUE. TLC's Assert uses only its
-/// condition and Print only its return value. For external overrides require
-/// evidence that the argument contributes to the level before relying on it
-fn carries_level(b: BuiltinId, index: usize) -> bool {
-    use BuiltinId as B;
-    if let Some(op) = JavaOp::of_builtin(b) {
-        return op.read(LevelSemantics::SanyLexical).1;
-    }
-    match b {
-        B::Assert => index == 0,
-        B::Print => index == 1,
-        B::Times | B::PrintT | B::TlcGet | B::TlcSet => false,
-        B::Java(j) => matches!(
-            j,
-            JavaNative::IsABag
-                | JavaNative::BagIn
-                | JavaNative::CopiesIn
-                | JavaNative::BagCardinality
-                | JavaNative::BagCup
-                | JavaNative::TlcModelValue
-        ),
-        B::FoldSet
-        | B::FoldFunction
-        | B::FoldSeq
-        | B::FoldFunctionOnSet
-        | B::FoldLeft
-        | B::FoldRight
-        | B::FoldLeftDomain
-        | B::FoldRightDomain
-        | B::Quantify
-        | B::SelectInSeq
-        | B::SelectInSubSeq
-        | B::SelectLastInSeq
-        | B::SelectLastInSubSeq
-        | B::RemoveFirstMatch
-        | B::FoldBag
-        | B::DotDiGraph => false,
-        B::BagMethod(_)
-        | B::Plus
-        | B::Minus
-        | B::Div
-        | B::Mod
-        | B::Pow
-        | B::Lt
-        | B::Gt
-        | B::Le
-        | B::Ge
-        | B::Range
-        | B::Neg
-        | B::Nat
-        | B::IntSet
-        | B::Real
-        | B::Union
-        | B::Intersect
-        | B::SetMinus
-        | B::Subseteq
-        | B::Subset
-        | B::BigUnion
-        | B::Domain
-        | B::Boolean
-        | B::Strings
-        | B::Seq
-        | B::Len
-        | B::Concat
-        | B::Append
-        | B::Head
-        | B::Tail
-        | B::SubSeq
-        | B::SelectSeq
-        | B::IsFiniteSet
-        | B::Cardinality
-        | B::JavaTime
-        | B::ColonGt
-        | B::AtAt
-        | B::Permutations
-        | B::SortSeq
-        | B::RandomElement
-        | B::Any
-        | B::ToString
-        | B::TlcEval => true,
     }
 }
 
@@ -144,7 +59,10 @@ impl<'a> Spec<'a> {
             E::Builtin(b, args) => {
                 let mut read = StateRead::None;
                 for (i, arg) in args.iter().enumerate() {
-                    read = read.max(self.state_read(arg, env)?.through(carries_level(*b, i)));
+                    read = read.max(
+                        self.state_read(arg, env)?
+                            .through(b.facts().carries_level(i)),
+                    );
                 }
                 read
             }

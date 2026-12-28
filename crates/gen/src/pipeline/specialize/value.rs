@@ -14,6 +14,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
+use warpspec_sema::builtin::Replay;
 use warpspec_sema::evaluation::{Constructor, Entry, FunctionTarget, OperatorSource};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
@@ -217,6 +218,11 @@ impl<'a> Spec<'a> {
                 Application::Operator(OperatorCall::Local(slot, args)) => {
                     return self.call_local(slot, args, env, st, d);
                 }
+                // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
+                Application::Builtin(b, args) if b.facts().replay() == Replay::ReadRegister => self
+                    .raising(self.raising.caught().source_demoted(), |s| {
+                        s.builtin(b, args, env, st, e)
+                    })?,
                 Application::Builtin(b, args) => self.builtin(b, args, env, st, e)?,
                 Application::Walk | Application::Predicate | Application::Value => {
                     return unsupported("a call with no value entry");

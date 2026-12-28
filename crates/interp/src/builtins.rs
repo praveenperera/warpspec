@@ -2,6 +2,7 @@
 
 use warpspec_abi::effect_gate::EffectEvent;
 use warpspec_abi::finalization::{SlotWriter, narrow_stat_u64};
+use warpspec_sema::builtin::{GetKey, Replay};
 use warpspec_sema::evaluation::{JavaOperator, OperatorSource, undefined_operator};
 use warpspec_tlc_value::LazySet;
 use warpspec_tlc_value::bags;
@@ -99,18 +100,47 @@ enum Chars {
 
 impl Machine<'_> {
     fn print_operand(&self, x: &Value) -> R<String> {
-        if x.has_opaque_lazy() {
-            return Err(Fault::unsupported(
+        let graph;
+        let x = if let Value::LazyFun(id) = x {
+            graph = self.print_graph(*id)?;
+            &graph
+        } else {
+            x
+        };
+        let opaque = x.has_opaque_lazy();
+        let unprintable = || {
+            Fault::unsupported(
                 "printing a lazy function or filter whose TLA+ text is not preserved",
-            ));
+            )
+        };
+        if opaque && warpspec_tlc_value::set_enum_items(x).is_none() {
+            return Err(unprintable());
         }
-        x.with_print_copy(self.budget(), |x, b| match x.to_tla_string(b) {
-            Err(Fault::Unsupported(_))
-                if !self.expired() && self.limits.memory.stopped().is_none() =>
-            {
-                Ok(x.to_string())
+        x.with_print_copy(self.budget(), |x, b| {
+            // set literals are shared by deepCopy. Sorting can convert a function;
+            // rendering must not force an opaque member that sorting did not reach
+            if opaque && let Some(items) = warpspec_tlc_value::set_enum_items(x) {
+                let arena = self.lazy.funs.borrow();
+                for item in items.iter() {
+                    let value = match item {
+                        Value::LazyFun(id) => {
+                            arena[id.0 as usize].graph().ok_or_else(unprintable)?
+                        }
+                        other => other,
+                    };
+                    if value.has_opaque_lazy() {
+                        return Err(unprintable());
+                    }
+                }
             }
-            result => result,
+            match x.to_tla_string(b) {
+                Err(Fault::Unsupported(_))
+                    if !opaque && !self.expired() && self.limits.memory.stopped().is_none() =>
+                {
+                    Ok(x.to_string())
+                }
+                result => result,
+            }
         })
         .map_err(Fault::wrapped)
     }
@@ -762,28 +792,25 @@ impl<'p> Machine<'p> {
         let ev = |i: usize| self.eval(&args[i], env, cx);
         // TLC evaluates Java method arguments left to right before checking their types
         let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
-        if matches!(
-            bi,
-            BuiltinId::TlcGet
-                | BuiltinId::TlcSet
-                | BuiltinId::RandomElement
-                | BuiltinId::Print
-                | BuiltinId::PrintT
-                | BuiltinId::JavaTime
-        ) {
-            match self.effects() {
-                Effects::Run => {}
-                Effects::Deferred(Deferral::FixedRegisters) if bi == BuiltinId::TlcGet => {}
-                Effects::Deferred(at) => {
-                    // a witness can fail while computing the arguments, before a register
-                    // write is reached. Nested effects remain deferred
-                    if bi == BuiltinId::TlcSet
-                        && matches!(at, Deferral::Verification | Deferral::FixedRegisters)
-                    {
-                        both()?;
+        // EvaluatingValue wraps errors from Tool.eval inside TLCGetEval, unlike TLCSet
+        let get_key = || ev(0).map_err(Fault::wrapped);
+        match (bi.facts().replay(), self.effects()) {
+            (_, Effects::Run) | (Replay::Direct | Replay::Native, _) => {}
+            (Replay::ReadRegister, Effects::Deferred(Deferral::FixedRegisters)) => {}
+            (replay, Effects::Deferred(at)) => {
+                // a witness can fail in the operands before it reaches a register effect
+                if matches!(at, Deferral::Verification | Deferral::FixedRegisters) {
+                    match replay {
+                        Replay::ReadRegister => {
+                            get_key()?;
+                        }
+                        Replay::WriteRegister => {
+                            both()?;
+                        }
+                        _ => {}
                     }
-                    return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
                 }
+                return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
             }
         }
         let int = |n, op: &dyn Fn() -> String| self.prog.integers.checked(n, op).map(Value::Int);
@@ -1159,7 +1186,7 @@ impl<'p> Machine<'p> {
             // TLC raises both errors from its TLCGetEval override, which reach it as a runtime
             // exception (exit 75 in Next) rather than a module EvalException: an argument that
             // is no string or nonnegative integer, and a register never set
-            BuiltinId::TlcGet => match ev(0)? {
+            BuiltinId::TlcGet => match get_key()? {
                 // a partial witness cannot reconstruct counters or worker context
                 ref key
                     if self.effects() == Effects::Deferred(Deferral::FixedRegisters)
@@ -1296,7 +1323,9 @@ impl<'p> Machine<'p> {
                         "TLCGet(\"diameter\") outside a breadth-first search",
                     )),
                 },
-                Value::Str(s) if !TLC_KEYS.contains(&s.as_str()) => Err(undefined_get(s.as_str())),
+                Value::Str(s) if GetKey::literal(s.as_str()).is_none() => {
+                    Err(undefined_get(s.as_str()))
+                }
                 v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
                 v => Err(invalid_get_key(&v)),
             },
@@ -2278,24 +2307,6 @@ fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
         format!("The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"),
     )
 }
-
-/// The strings `TLCGetSet.TLCGetStringValue` gives a value, beside a named register and a Java
-/// system property. TLC raises that any other is undefined
-const TLC_KEYS: [&str; 13] = [
-    "action",
-    "all",
-    "all:named",
-    "config",
-    "diameter",
-    "distinct",
-    "duration",
-    "generated",
-    "level",
-    "queue",
-    "revision",
-    "spec",
-    "stats",
-];
 
 /// TLC's `EvalException(2145)` for a key that holds nothing where it is read
 fn undefined_get(key: &str) -> Fault {

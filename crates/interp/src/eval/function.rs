@@ -11,7 +11,7 @@ use crate::eval::context::{Control, Ctx, SnapCtx};
 use crate::eval::effects::{Deferral, Effects};
 use crate::eval::env::{Binding, Env, destructure_slots, push};
 use crate::eval::members::Members;
-use crate::value::{self, Dom, Items, Lazy, Value};
+use crate::value::{self, Dom, FunctionView, Items, Lazy, Value};
 
 /// Materialize only the outer function for Java's toFcnRcd and toRcd conversions
 pub(crate) fn concrete_function<'v>(v: &'v Value, budget: value::Budget<'_>) -> R<Cow<'v, Value>> {
@@ -58,30 +58,6 @@ pub(crate) struct LazyFunEntry<'p> {
 }
 
 impl<'p> Machine<'p> {
-    /// A stored graph is safe for a finite bound only when listing it preserves
-    /// the walk. A product or record can inherit repetitions from a component
-    fn keep_lazy_bound(&self, set: &Value) -> R<bool> {
-        if value::is_reducible(set) {
-            return Ok(false);
-        }
-        // TLC keeps even a non-set bound until lookup or conversion needs its members
-        if !set.is_set() || matches!(set, Value::Lazy(l) if value::is_unlisted(l)) {
-            return Ok(true);
-        }
-        let mut may_reorder = false;
-        value::visit_lazy_values(set, &mut |l| {
-            may_reorder |= matches!(&**l, Lazy::Cup(..) | Lazy::Union(_) | Lazy::Unreduced(..));
-        });
-        if may_reorder {
-            return Ok(true);
-        }
-        match Members::normalized(set, self.budget()) {
-            Ok(_) => Ok(false),
-            Err(e) if self.expired() || self.limits.memory.stopped().is_some() => Err(e),
-            Err(_) => Ok(true),
-        }
-    }
-
     /// Materializes a function constructor `[binds |-> body]` from already-evaluated bound sets
     /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` until TLC needs to list its bounds
     pub(super) fn build_func_cons(
@@ -92,10 +68,8 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        for set in sets {
-            if !self.keep_lazy_bound(set)? {
-                continue;
-            }
+        // Tool tests Reducible, not whether a finite walk happens to succeed
+        if !sets.iter().all(value::is_reducible) {
             return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
                 binds,
                 sets: sets.to_vec(),
@@ -372,7 +346,10 @@ impl<'p> Machine<'p> {
         };
         if let Value::LazyFun(id) = v {
             let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-            return self.alloc_lazy_fun(pending.update("EXCEPT", |entry| {
+            if let FunctionView::Graph(graph) = pending.view()? {
+                return self.take_except_val(graph, keys, new);
+            }
+            return self.alloc_lazy_fun(pending.update(|entry| {
                 entry.excepts.push(LazyExcept {
                     path: keys.to_vec(),
                     value: new,
@@ -443,7 +420,11 @@ impl<'p> Machine<'p> {
             _ => return Ok(None),
         };
         let arena = self.lazy.funs.borrow();
-        let entry = arena[id.0 as usize].unconverted("tuple conversion")?;
+        let entry = match arena[id.0 as usize].view()? {
+            FunctionView::Graph(Value::Seq(xs, _)) => return Ok(Some(xs.clone())),
+            FunctionView::Graph(_) => return Ok(None),
+            FunctionView::Lambda(entry) => entry,
+        };
         let body = entry.body;
         // TLC can evaluate the whole body again while printing the rejected argument
         let rejected = || {
@@ -494,16 +475,9 @@ impl<'p> Machine<'p> {
     ) -> R<Option<Value>> {
         let _g = self.enter()?;
         let budget = self.budget();
-        let member = |part: &Value, set: &Value| {
-            let found = value::member(part, set, budget);
-            // a bound can reject a model value that a listed graph simply
-            // skips. EXCEPT must not depend on an earlier conversion
-            if matches!(access, LazyAccess::Select) && matches!(part, Value::Model(_)) {
-                self.lazily(found, "selecting a model value from a lazy function")
-            } else {
-                found
-            }
-        };
+        // selection reaches the bound only for an unconverted lambda. Unlike a speculative
+        // listing this is the actual membership test, including its error on a model value
+        let member = |part: &Value, set: &Value| value::member(part, set, budget);
         let mut inner = entry.env.clone();
         let materialized;
         let mut k = k;
@@ -578,13 +552,26 @@ impl<'p> Machine<'p> {
         k: &Value,
         access: LazyAccess,
     ) -> R<Option<Value>> {
-        let entry = self.lazy.funs.borrow()[id.0 as usize]
-            .unconverted("key lookup")?
-            .clone();
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        let entry = match pending.view()? {
+            FunctionView::Graph(graph) => {
+                let binds = pending.entry().binds;
+                if binds.len() > 1
+                    && let Value::Seq(parts, _) = k
+                {
+                    check_key_width(binds, parts.len())?;
+                }
+                return match access {
+                    LazyAccess::Select => self.select_for_except(graph, k),
+                    LazyAccess::Apply(_) => apply(graph, k, self.budget()).map(Some),
+                };
+            }
+            FunctionView::Lambda(entry) => entry,
+        };
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
-            None => match self.eval_lazy_fun_base(&entry, k, access)? {
+            None => match self.eval_lazy_fun_base(entry, k, access)? {
                 Some(v) => v,
                 None => return Ok(None),
             },
@@ -610,9 +597,7 @@ impl<'p> Machine<'p> {
         if let Some(value) = self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))? {
             return Ok(value);
         }
-        let body = self.lazy.funs.borrow()[id.0 as usize]
-            .unconverted("key lookup")?
-            .body;
+        let body = self.lazy.funs.borrow()[id.0 as usize].entry().body;
         Err(self.lambda_miss(Ok(Value::LazyFun(id)), body, k))
     }
 

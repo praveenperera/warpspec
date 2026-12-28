@@ -27,6 +27,7 @@
 pub mod actions;
 pub mod alias;
 pub mod binding;
+pub mod builtin;
 pub mod cfg;
 pub mod evaluation;
 pub mod hir;

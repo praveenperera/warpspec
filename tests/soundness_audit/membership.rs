@@ -1227,8 +1227,12 @@ fn set_and_function_representations_follow_tlc() {
             ..Step::new("LazyExceptMulti", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
         },
     ] {
-        let (tla, cfg) = case.spec();
-        crate::lazy_apply::MODEL_KEY.check(dir.path(), case.name, &tla, &cfg);
+        declined_step(
+            dir.path(),
+            case,
+            MIXED,
+            &[json!({"v": "0"}), json!({"v": "1"})],
+        );
     }
     steps_follow_tlc(
         dir.path(),

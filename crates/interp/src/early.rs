@@ -138,75 +138,7 @@ pub(crate) enum Decided {
 
 /// Whether a builtin's value or effect is the same wherever it is evaluated
 pub(crate) fn pure(bi: BuiltinId) -> bool {
-    match bi {
-        // prints, registers, the level, the clock and randomness
-        BuiltinId::Print
-        | BuiltinId::PrintT
-        | BuiltinId::TlcGet
-        | BuiltinId::TlcSet
-        | BuiltinId::DotDiGraph
-        | BuiltinId::JavaTime
-        | BuiltinId::RandomElement
-        | BuiltinId::Any => false,
-        // operators that may intern a new string, which ranks the strings interned after it
-        BuiltinId::ToString | BuiltinId::Concat | BuiltinId::Tail | BuiltinId::SubSeq => false,
-        // the Java operators, by what they do beyond their value
-        BuiltinId::Java(j) => j.same_everywhere(),
-        BuiltinId::Plus
-        | BuiltinId::Minus
-        | BuiltinId::Times
-        | BuiltinId::Div
-        | BuiltinId::Mod
-        | BuiltinId::Pow
-        | BuiltinId::Lt
-        | BuiltinId::Gt
-        | BuiltinId::Le
-        | BuiltinId::Ge
-        | BuiltinId::Range
-        | BuiltinId::Neg
-        | BuiltinId::Nat
-        | BuiltinId::IntSet
-        | BuiltinId::Real
-        | BuiltinId::Union
-        | BuiltinId::Intersect
-        | BuiltinId::SetMinus
-        | BuiltinId::Subseteq
-        | BuiltinId::Subset
-        | BuiltinId::BigUnion
-        | BuiltinId::Domain
-        | BuiltinId::Boolean
-        | BuiltinId::Strings
-        | BuiltinId::Seq
-        | BuiltinId::Len
-        | BuiltinId::Append
-        | BuiltinId::Head
-        | BuiltinId::SelectSeq
-        | BuiltinId::IsFiniteSet
-        | BuiltinId::Cardinality
-        | BuiltinId::Assert
-        | BuiltinId::ColonGt
-        | BuiltinId::AtAt
-        | BuiltinId::BagMethod(_)
-        | BuiltinId::Permutations
-        | BuiltinId::SortSeq
-        | BuiltinId::TlcEval
-        // the folds apply the operator they are passed, whose reads are the operator's own
-        | BuiltinId::FoldSet
-        | BuiltinId::FoldFunction
-        | BuiltinId::FoldSeq
-        | BuiltinId::FoldFunctionOnSet
-        | BuiltinId::FoldLeft
-        | BuiltinId::FoldRight
-        | BuiltinId::FoldLeftDomain
-        | BuiltinId::FoldRightDomain
-        | BuiltinId::Quantify
-        | BuiltinId::SelectInSeq
-        | BuiltinId::SelectInSubSeq
-        | BuiltinId::SelectLastInSeq
-        | BuiltinId::SelectLastInSubSeq
-        | BuiltinId::RemoveFirstMatch
-        | BuiltinId::FoldBag => true,
-    }
+    bi.facts().early()
 }
 
 /// What an expression reads, through the operators it calls
