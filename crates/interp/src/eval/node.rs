@@ -433,10 +433,7 @@ impl<'p> Machine<'p> {
                 if cx.primed {
                     return Err(Fault::unsupported("UNCHANGED inside a prime"));
                 }
-                let now = self.eval(x, env, cx)?;
-                let pcx = cx.primed();
-                let then = self.eval(x, env, &pcx)?;
-                Ok(Value::Bool(value::eq(&now, &then, self.budget())?))
+                self.unchanged_value(x, env, cx).map(Value::Bool)
             }
             ExprKind::SquareAct(a, v) => {
                 if self.bool(a, env, cx)? {

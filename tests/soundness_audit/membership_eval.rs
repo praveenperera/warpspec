@@ -6,6 +6,7 @@
 use serde_json::json;
 
 use crate::evaluation_order::{Answer, Decline, assert_verdict_declined};
+use crate::membership::{EMPTY_INTERVAL, MIXED};
 use crate::support::{Verdict, assert_verdict};
 
 /// The module `M` checking `Inv == x = 0 /\ inv`, with the constants `a_A` and `u`
@@ -312,8 +313,6 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
         "[i \\in 2..1 |-> x] \\notin [a: {0}]",
         "[i \\in 1..0 |-> x] \\notin [a: {0}]",
         "[i \\in 2..1 |-> 0] \\notin [a: {0}]",
-        "[i \\in 1..x |-> 0] \\notin [a: {0}]",
-        "[i \\in IF x = 0 THEN 2..1 ELSE {\"a\"} |-> x] \\in [a: {0, 1}]",
         "[i \\in CASE x = 0 -> 2..1 [] OTHER -> {} |-> x] \\notin [a: {0}]",
         "LET D == 2..1 IN [i \\in D |-> x] \\notin [a: {0}]",
         "[i \\in {} \\cup (2..1) |-> x] \\notin [a: {0}]",
@@ -324,48 +323,73 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
         "{[i \\in 2..1 |-> 0]} \\notin SUBSET [a: {0}]",
         "[r |-> [i \\in 2..1 |-> 0]] \\notin [r: [a: {0}]]",
     ] {
-        assert_verdict(inv, &two(inv), cfg, &[], Verdict::Error(75));
+        initial_error(inv, &two(inv), cfg, EMPTY_INTERVAL);
+    }
+    for inv in [
+        "[i \\in 1..x |-> 0] \\notin [a: {0}]",
+        "[i \\in IF x = 0 THEN 2..1 ELSE {\"a\"} |-> x] \\in [a: {0, 1}]",
+    ] {
+        initial_error(inv, &two(inv), cfg, MIXED);
     }
 
     // Holds on x = 0 (`{}` has `domain != null`), stops on successor x = 1 (`2..1` has `intv != null`)
-    assert_verdict(
+    assert_verdict_declined(
         "if domain switches to empty interval on successor",
         &two("[i \\in IF x = 0 THEN {} ELSE 2..1 |-> x] \\notin [a: {0}]"),
         cfg,
-        &[],
-        Verdict::ErrorTrace(76, "x", &["0", "1"]),
+        EMPTY_INTERVAL,
+        Answer::invariant_error(76, "Inv", (2, 2, 2), &[json!({"x":"0"}), json!({"x":"1"})]),
     );
 
     // Empty interval-domain function stored in a state variable or record field
-    for (name, tla) in [
+    for (name, tla, why, state) in [
         (
             "var init empty interval",
             "---- MODULE M ----\nEXTENDS Integers\nVARIABLE f\nInit == f = [i \\in 2..1 |-> 0]\nNext == f' = f\nInv == f \\notin [a: {0}]\n====\n",
+            EMPTY_INTERVAL,
+            json!({"f":"<<>>"}),
         ),
         (
             "var init record field empty interval",
             "---- MODULE M ----\nEXTENDS Integers\nVARIABLE r\nInit == r = [f |-> [i \\in 2..1 |-> 0]]\nNext == r' = r\nInv == r \\notin [f: [a: {0}]]\n====\n",
+            EMPTY_INTERVAL,
+            json!({"r":"[f |-> <<>>]"}),
         ),
         (
             "var init funcset empty interval",
             "---- MODULE M ----\nEXTENDS Integers\nVARIABLE f\nInit == f \\in [2..1 -> {0}]\nNext == f' = f\nInv == f \\notin [a: {0}]\n====\n",
+            EMPTY_INTERVAL,
+            json!({"f":"<<>>"}),
         ),
         (
             "var init empty interval then record",
             "---- MODULE M ----\nEXTENDS Integers\nVARIABLE f\nInit == f = [i \\in 2..1 |-> 0]\nNext == f' = [a |-> 0]\nInv == f \\notin [a: {0}]\n====\n",
+            MIXED,
+            json!({"f":"<<>>"}),
         ),
     ] {
-        assert_verdict(name, tla, cfg, &[], Verdict::Error(75));
+        assert_verdict_declined(
+            name,
+            tla,
+            cfg,
+            why,
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &[state]),
+        );
     }
 
     // the successor holds an interval function, so its record conversion fails
     let mixed = "---- MODULE M ----\nEXTENDS Integers\nVARIABLES f, s\nInit == f = <<>> /\\ s = 0\nNext == f' = [i \\in 2..1 |-> 0] /\\ s' = 1\nInv == f \\notin [a: {0}]\n====\n";
-    assert_verdict(
+    assert_verdict_declined(
         "mixed empty tuple and empty interval var",
         mixed,
         cfg,
-        &[],
-        Verdict::ErrorTrace(76, "s", &["0", "1"]),
+        EMPTY_INTERVAL,
+        Answer::invariant_error(
+            76,
+            "Inv",
+            (2, 2, 2),
+            &[json!({"f":"<<>>","s":"0"}), json!({"f":"<<>>","s":"1"})],
+        ),
     );
 }
 

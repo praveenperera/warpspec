@@ -8,10 +8,7 @@ use crate::support::{
     BACKENDS, check, check_all_modes, check_modes, modes, stop_totals, tier0_on, write_spec,
 };
 
-/// Why the compiled search declines a check whose answer rests on TLC's Java state. A forced
-/// compiled backend stops with one of these reasons and gives no part of an answer, while the
-/// default backend gives TLC's. No other refusal can be recorded, so a check the compiler
-/// should answer still fails its test
+/// Why a backend declines a check instead of giving an answer
 #[derive(Clone, Copy, Debug)]
 pub enum Decline {
     /// The compiler cannot plan this operation
@@ -216,9 +213,54 @@ pub fn forces_compiled(backend: &str) -> bool {
     matches!(backend, "jit" | "rustc")
 }
 
-/// Asserts the run `at` of a forced compiled backend declined for `why`, with no part of an
-/// answer
+/// Expected refusals when neither the interpreter nor a compiled search can answer
+#[derive(Clone, Copy)]
+pub(crate) struct Refusals {
+    pub interp: Decline,
+    pub compiled: Decline,
+    pub cold: Decline,
+}
+
+impl Refusals {
+    pub const fn same(reason: Decline) -> Self {
+        Self {
+            interp: reason,
+            compiled: reason,
+            cold: reason,
+        }
+    }
+
+    pub fn assert(self, at: &str, code: Option<i32>, v: &Value) {
+        let why = if crate::gen_error_class::forced_run(at) {
+            self.compiled
+        } else if crate::support::tier0_on(at) {
+            self.cold
+        } else {
+            self.interp
+        };
+        assert_declined(at, code, v, why);
+    }
+
+    pub fn check(self, dir: &Path, name: &str, tla: &str, cfg: &str) {
+        crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| {
+            self.assert(at, code, v);
+        });
+    }
+}
+
+/// Asserts the run declined for `why`, with no part of an answer
 pub fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
+    assert_declined_after(at, code, v, why, &[]);
+}
+
+/// A refusal retains exactly the output of completed startup evaluations
+pub(crate) fn assert_declined_after(
+    at: &str,
+    code: Option<i32>,
+    v: &Value,
+    why: Decline,
+    startup: &[&str],
+) {
     assert_eq!(code, Some(1), "{at}: {v}");
     assert_eq!(v["result"], "stopped", "{at}: {v}");
     let (kind, reason) = match why {
@@ -232,8 +274,15 @@ pub fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
     for phrase in why.phrases() {
         assert!(message.contains(&phrase), "{at}: {why:?}: {v}");
     }
-    assert_eq!(v["prints"], json!([]), "{at}: {v}");
-    for answer in ["stats", "violation", "trace", "lasso_trace"] {
+    assert_eq!(v["prints"], json!(startup), "{at}: {v}");
+    for answer in [
+        "stats",
+        "violation",
+        "trace",
+        "lasso_trace",
+        "simulation",
+        "stopped_bfs",
+    ] {
         assert!(
             v[answer].is_null(),
             "{answer} is part of an answer: {at}: {v}"
