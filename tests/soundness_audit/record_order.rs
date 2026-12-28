@@ -443,6 +443,14 @@ fn a_state_memo_result_keeps_the_order_a_comparison_left() {
 /// whatever order the record prints in
 #[test]
 fn iterating_a_written_record_follows_the_names_order() {
+    // TLC faafd17 prints six more lines before the last assumption fails (exit 10).
+    // WarpSpec stops before the function entries can print out of order:
+    // "a"
+    // "b"
+    // <<"fcn", [a |-> TRUE, b |-> TRUE]>>
+    // <<"range", {1, 2}>>
+    // <<"choose", "a">>
+    // <<"fold", <<1, 2>>>>
     let case = Case {
         name: "OrdObs",
         tla: "EXTENDS Sequences, SequencesExt, Functions, TLC, Naturals\n\
