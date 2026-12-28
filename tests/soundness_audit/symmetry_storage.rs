@@ -419,17 +419,21 @@ View == {view}
 }
 
 fn assert_guard_stop(at: &str, backend: &str, code: Option<i32>, v: &Value) {
+    use crate::harness::AUTO_COLD;
+
     assert_eq!(code, Some(1), "{at}: {v}");
     assert_eq!(v["result"], "stopped", "{at}: {v}");
-    let kind = if backend == "interp" {
-        "runner"
-    } else {
-        "generation"
-    };
-    assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
     assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
-    if matches!(backend, "jit" | "rustc") {
-        assert!(v["cpu_backend"].is_null(), "{at}: {v}");
+    let kind = v["error"]["kind"].as_str();
+    match backend {
+        "jit" | "rustc" => {
+            assert_eq!(kind, Some("generation"), "{at}: {v}");
+            assert!(v["cpu_backend"].is_null(), "{at}: {v}");
+        }
+        "interp" => assert_eq!(kind, Some("runner"), "{at}: {v}"),
+        // either engine can report its refusal first on a cold check
+        AUTO_COLD => assert!(matches!(kind, Some("generation" | "runner")), "{at}: {v}"),
+        _ => panic!("unexpected backend {backend}"),
     }
     for key in [
         "stats",
