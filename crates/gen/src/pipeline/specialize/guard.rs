@@ -38,7 +38,12 @@ impl<'a> Spec<'a> {
         rest: &[Env<'a>],
         st: &St,
     ) -> R<Option<Vec<i32>>> {
-        if rest.is_empty() || st.mode != Mode::Next || !self.only_tests(body, first) {
+        // ENABLED and fairness need one witness, not a packed successor count
+        if rest.is_empty()
+            || st.mode != Mode::Next
+            || self.witness.is_some()
+            || !self.only_tests(body, first)
+        {
             return Ok(None);
         }
         let done = Rc::new(Cont::Passed(st.primed.iter().flatten().count()));

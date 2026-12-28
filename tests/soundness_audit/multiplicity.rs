@@ -159,6 +159,62 @@ fn nested_choices_count_only_enabled_alternatives() {
     }
 }
 
+fn check_witness(name: &str, predicates: &str, config: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let model = format!(
+        r"---- MODULE {name} ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+{predicates}
+====
+"
+    );
+    let (tla, cfg) = write_spec(dir.path(), name, &model, config);
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend);
+        let at = format!("{name} {backend}: {v}");
+        assert_eq!(code, Some(0), "{at}");
+        assert_eq!(v["result"], "ok", "{at}");
+        assert_eq!(
+            ["generated", "distinct", "queue", "depth"].map(|key| v["stats"][key].as_u64()),
+            [4, 4, 0, 4].map(Some),
+            "{at}"
+        );
+    }
+}
+
+#[test]
+fn enabled_needs_one_witness_on_either_side_of_an_assignment() {
+    check_witness(
+        "EnInv",
+        r"Inv == x = 3 \/ ENABLED ((\A i \in 1..31 : (TRUE \/ TRUE)) /\ x' = 1)",
+        CFG,
+    );
+    check_witness(
+        "EnLast",
+        r"Inv == x = 3 \/ ENABLED (x' = 1 /\ (\A i \in 1..31 : (TRUE \/ TRUE)))",
+        CFG,
+    );
+}
+
+/// At x = 3 no witness exists, so enumerating every guard path would take billions of steps
+#[test]
+fn fairness_checks_enabledness_without_counting_guard_paths() {
+    for width in [30, 31] {
+        check_witness(
+            &format!("Fair{width}"),
+            &format!(
+                r"B == (\A i \in 1..{width} : (TRUE \/ TRUE)) /\ x < 3 /\ x' = x + 1
+Spec == Init /\ [][Next]_x /\ WF_x(B)
+Live == <>(x = 3)"
+            ),
+            "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+        );
+    }
+}
+
 /// A buffered walk must not enumerate billions of copies before checking the first one.
 /// The same continuations on a four-way fork need no packed representation
 #[test]
