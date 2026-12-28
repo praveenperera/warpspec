@@ -44,7 +44,7 @@ use std::time::Duration;
 
 use regex::Regex;
 
-use super::cfg::{Behavior, TlcCfg};
+use super::cfg::{Behavior, ConfiguredOp, TlcCfg};
 use super::report::{
     Action, Closing, Lasso, PrefixKind, PropertyPrefix, SafetyTrace, Search, State, Step, Witness,
 };
@@ -580,6 +580,7 @@ fn is_op_name(name: &str) -> bool {
 /// `Err` says why the name cannot be a step of the spec
 fn label_expr(
     label: &str,
+    cfg: &TlcCfg,
     arities: &BTreeMap<String, usize>,
     values: &mut Values,
 ) -> Result<Option<String>, String> {
@@ -600,7 +601,7 @@ fn label_expr(
         .ok_or_else(|| format!("`{label}` names no operator of the spec"))?;
     match args {
         None if arity > 0 => Ok(None),
-        None => Ok(Some(op.to_string())),
+        None => Ok(Some(cfg.action_expr(op))),
         Some(args) => {
             let given = split_args(args).len();
             if given != arity {
@@ -643,7 +644,7 @@ fn var_tuple(state: &State, counter: bool) -> String {
     format!("<<{}>>", names.join(", "))
 }
 
-fn conj(parts: &[String]) -> String {
+fn conj(parts: &[impl std::fmt::Display]) -> String {
     if parts.is_empty() {
         "TRUE".into()
     } else {
@@ -744,7 +745,7 @@ fn state_checks<'a>(model: &'a Model, clauses: &'a [Clause]) -> Vec<StateCheck<'
     let invariants = model.cfg.invariants.iter().map(|i| StateCheck {
         label: i.clone(),
         answers: vec![i.as_str()],
-        text: model.cfg.invariant_expr(i),
+        text: model.cfg.configured(i).expr,
     });
     let boxes = clauses
         .iter()
@@ -806,7 +807,7 @@ fn pinned(tlc_get: &str, upto: usize) -> String {
 
 /// `then` if TLC gets past the `constraints` before it, which it evaluates in order until
 /// one is FALSE: in the step's new state when `primed`
-fn reached(constraints: &[String], then: &str, primed: bool) -> String {
+fn reached(constraints: &[ConfiguredOp<'_>], then: &str, primed: bool) -> String {
     if constraints.is_empty() {
         return format!("({then})");
     }
@@ -967,7 +968,7 @@ pub fn validate_safety(
     let mut unchecked = 0;
     for (k, step) in trace.steps.iter().enumerate().skip(1) {
         if let Action::Named(label) = &step.action {
-            match label_expr(label, &info.arities, &mut values)
+            match label_expr(label, model.cfg, &info.arities, &mut values)
                 .map_err(|why| format!("step {k} -> {}: {why}", k + 1))?
             {
                 Some(e) => labels.push((k, e)),
@@ -1006,8 +1007,10 @@ pub fn validate_safety(
     let mut checks = Checks::default();
     let mut module = base.clone();
     let mut invariants = Vec::new();
-    for (j, c) in model.cfg.constraints.iter().enumerate() {
-        let name = checks.add(format!("{MODULE}_Con{j}"), Check::Constraint(c.clone()));
+    let constraints = model.cfg.state_bounds();
+    let action_constraints = model.cfg.action_bounds();
+    for (j, c) in constraints.iter().enumerate() {
+        let name = checks.add(format!("{MODULE}_Con{j}"), Check::Constraint(c.name.into()));
         let _ = writeln!(module, "{name} == {guarded} => ({c})");
         invariants.push(name);
     }
@@ -1016,19 +1019,15 @@ pub fn validate_safety(
     // FALSE, then, only if none is, the ACTION_CONSTRAINTs the same way. So at a violating
     // last state the ones it reaches must evaluate, whatever their value
     if reach_last {
-        for (j, c) in model.cfg.constraints.iter().enumerate() {
+        for (j, c) in constraints.iter().enumerate() {
             let name = checks.add(
                 format!("{MODULE}_ConEval{j}"),
-                Check::ConstraintEval(c.clone()),
+                Check::ConstraintEval(c.name.into()),
             );
             let _ = writeln!(
                 module,
                 "{name} == {MODULE}_AtLast => {}",
-                reached(
-                    &model.cfg.constraints[..j],
-                    &format!("({c}) \\/ TRUE"),
-                    false
-                )
+                reached(&constraints[..j], &format!("({c}) \\/ TRUE"), false)
             );
             invariants.push(name);
         }
@@ -1060,12 +1059,12 @@ pub fn validate_safety(
     let mut properties = Vec::new();
     if !expanded_steps.is_empty() {
         let steps = expanded_steps.join(" \\/ ");
-        if !model.cfg.action_constraints.is_empty() {
+        if !action_constraints.is_empty() {
             let name = checks.add(format!("{MODULE}_ActCon"), Check::ActionConstraint);
             let _ = writeln!(
                 module,
                 "{name} == [][({steps}) => {}]_{vars}",
-                conj(&model.cfg.action_constraints)
+                conj(&action_constraints)
             );
             properties.push(name);
         }
@@ -1087,15 +1086,15 @@ pub fn validate_safety(
             }
         }
     }
-    if last_step && !model.cfg.action_constraints.is_empty() {
+    if last_step && !action_constraints.is_empty() {
         let name = checks.add(format!("{MODULE}_ActConEval"), Check::ActionConstraintEval);
         let _ = writeln!(
             module,
             "{name} == [][{} => {}]_{vars}",
             pair(n - 1),
             reached(
-                &model.cfg.constraints,
-                &format!("({}) \\/ TRUE", conj(&model.cfg.action_constraints)),
+                &constraints,
+                &format!("({}) \\/ TRUE", conj(&action_constraints)),
                 true
             )
         );
@@ -1431,7 +1430,7 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     let mut labels: Vec<String> = Vec::new();
     let mut unchecked = 0;
     for &(from, to, label) in &named {
-        let expr = label_expr(label, &info.arities, &mut values).map_err(|why| {
+        let expr = label_expr(label, model.cfg, &info.arities, &mut values).map_err(|why| {
             let closing = if from == len { "the closing " } else { "" };
             format!("{closing}step {from} -> {to}: {why}")
         })?;
@@ -1475,15 +1474,19 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
 
     let mut checks = Checks::default();
     let behavior = match &model.cfg.behavior {
-        Behavior::Specification(spec) => spec.clone(),
-        Behavior::InitNext { init, next } => format!("{init} /\\ [][{next}]_{model_vars}"),
+        Behavior::Specification(spec) => model.cfg.configured(spec).to_string(),
+        Behavior::InitNext { init, next } => {
+            let init = model.cfg.configured(init);
+            let next = model.cfg.configured(next);
+            format!("{init} /\\ [][{next}]_{model_vars}")
+        }
     };
     let holds = checks.add(format!("{MODULE}_Holds"), Check::Holds);
     let _ = writeln!(module, "{holds} == {behavior}");
     // TLC checks safety on every state before it looks for a lasso
     let mut invariants = Vec::new();
-    for (j, c) in model.cfg.constraints.iter().enumerate() {
-        let name = checks.add(format!("{MODULE}_Con{j}"), Check::Constraint(c.clone()));
+    for (j, c) in model.cfg.state_bounds().iter().enumerate() {
+        let name = checks.add(format!("{MODULE}_Con{j}"), Check::Constraint(c.name.into()));
         let _ = writeln!(module, "{name} == {c}");
         invariants.push(name);
     }
@@ -1513,12 +1516,13 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     let edges = checks.add(format!("{MODULE}_Edges"), Check::Edges);
     let _ = writeln!(module, "{edges} == [][({next})]_{model_vars}");
     let mut properties = vec![holds, edges];
-    if !model.cfg.action_constraints.is_empty() {
+    let action_constraints = model.cfg.action_bounds();
+    if !action_constraints.is_empty() {
         let name = checks.add(format!("{MODULE}_ActCon"), Check::ActionConstraint);
         let _ = writeln!(
             module,
             "{name} == [][{}]_{model_vars}",
-            conj(&model.cfg.action_constraints)
+            conj(&action_constraints)
         );
         properties.push(name);
     }
@@ -1545,7 +1549,11 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
         properties.push(name);
     }
     let negated = checks.add(format!("{MODULE}_Neg"), Check::Negated);
-    let _ = writeln!(module, "{negated} == ~({})", lasso.property);
+    let _ = writeln!(
+        module,
+        "{negated} == ~({})",
+        model.cfg.configured(&lasso.property)
+    );
     properties.push(negated);
     module.push_str("====\n");
 
@@ -1889,12 +1897,126 @@ fn deadlock_free(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verify::trace_validate::cfg::parse_cfg;
+
+    fn steps(xs: &[u32]) -> Vec<Step> {
+        xs.iter()
+            .enumerate()
+            .map(|(i, x)| Step {
+                action: if i == 0 {
+                    Action::Initial
+                } else {
+                    Action::Named("Next".into())
+                },
+                state: State::new(BTreeMap::from([("x".into(), x.to_string())])).unwrap(),
+            })
+            .collect()
+    }
+
+    fn replay_model(
+        body: &str,
+        config: &str,
+        replay: impl FnOnce(&Oracle, &Model, &Path) -> Verdict,
+    ) -> Verdict {
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
+        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("Fuzz.tla");
+        fs::write(
+            &path,
+            format!("---- MODULE Fuzz ----\nEXTENDS Integers\nVARIABLE x\n{body}\n====\n"),
+        )
+        .unwrap();
+        let cfg = parse_cfg(config).unwrap();
+        replay(
+            &oracle,
+            &Model {
+                spec: &path,
+                cfg: &cfg,
+            },
+            work.path(),
+        )
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn scoped_bindings_cannot_add_or_remove_reachable_steps() {
+        let trace = SafetyTrace {
+            witness: Witness::Invariant("Prop".into()),
+            search: Search::FirstFailure,
+            steps: steps(&[0, 1, 2, 3]),
+        };
+        let replay = |state: &str, action: &str, value: &str| {
+            replay_model(
+                &format!(
+                    r"EnabledHere == FALSE
+Init == EnabledHere /\ x = 0
+Next == x' = x + 1
+Loose == {state}
+Edge == {action}
+Prop == [](x < 3)
+Other == [](x < 1)"
+                ),
+                &format!(
+                    "INIT Init NEXT Next CONSTRAINT Loose ACTION_CONSTRAINT Edge PROPERTY Prop
+CONSTANT EnabledHere = [Fuzz] TRUE Init = [Fuzz] FALSE Next = [Fuzz] FALSE
+Loose = [Fuzz] {value} Edge = [Fuzz] {value} Prop <- [Fuzz] Other"
+                ),
+                |oracle, model, work| validate_safety(oracle, model, &trace, work),
+            )
+        };
+        replay("x < 10", "x' < 10", "FALSE").unwrap();
+        assert!(matches!(replay("x < 2", "x' < 10", "TRUE"),
+            Err(Failure::Refuted(why)) if why.contains("violates CONSTRAINT Loose")));
+        assert!(matches!(replay("x < 10", "x' < 2", "TRUE"),
+            Err(Failure::Refuted(why)) if why.contains("violates the ACTION_CONSTRAINT")));
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn scoped_bindings_preserve_configured_lasso_checks() {
+        let lasso = Lasso {
+            property: "Prop".into(),
+            stem: vec![],
+            cycle: steps(&[0, 1]),
+            closing: Closing::Named("Next".into()),
+        };
+        let replay = |behavior: &str, binding: &str, constraint: &str, goal: u32| {
+            replay_model(
+                &format!(
+                    r"Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x
+Loose == {constraint}
+Edge == x' < 2
+Prop == <>(x = {goal})
+Other == <>(x = 3 - {goal})"
+                ),
+                &format!(
+                    "{behavior} PROPERTY Prop CONSTRAINT Loose ACTION_CONSTRAINT Edge
+CONSTANT {binding} Loose = [Fuzz] FALSE Edge = [Fuzz] FALSE Prop <- [Fuzz] Other"
+                ),
+                |oracle, model, work| validate_lasso(oracle, model, &lasso, work),
+            )
+        };
+        for (behavior, binding) in [
+            (
+                "INIT Init NEXT Next",
+                "Init = [Fuzz] FALSE Next = [Fuzz] FALSE",
+            ),
+            ("SPECIFICATION Spec", "Spec = [Fuzz] FALSE"),
+        ] {
+            replay(behavior, binding, "x < 2", 2).unwrap();
+            assert!(matches!(replay(behavior, binding, "x < 1", 2),
+                Err(Failure::Refuted(why)) if why.contains("violates CONSTRAINT Loose")));
+            assert!(matches!(replay(behavior, binding, "x < 2", 1),
+                Err(Failure::Refuted(why)) if why.contains("the lasso satisfies Prop")));
+        }
+    }
 
     #[test]
     #[ignore = "requires Java and tools/tla2tools.jar"]
     fn scoped_override_replays_only_the_configured_initial_state_and_steps() {
-        use crate::verify::trace_validate::cfg::parse_cfg;
-
         let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
         let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -1931,18 +2053,7 @@ Next == x' = x + 1
             let trace = SafetyTrace {
                 witness: Witness::Invariant("Inv".into()),
                 search: Search::FirstFailure,
-                steps: xs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, x)| Step {
-                        action: if i == 0 {
-                            Action::Initial
-                        } else {
-                            Action::Named("Next".into())
-                        },
-                        state: State::new(BTreeMap::from([("x".into(), x.to_string())])).unwrap(),
-                    })
-                    .collect(),
+                steps: steps(xs),
             };
             validate_safety(&oracle, &model, &trace, work.path())
         };
@@ -2028,7 +2139,8 @@ Next == x' = x + 1
     fn checks_labels_against_arities_and_binds_their_model_values() {
         let arities = BTreeMap::from([("Send".to_string(), 2), ("Inc".to_string(), 0)]);
         let mut values = Values::default();
-        let mut label = |l: &str| label_expr(l, &arities, &mut values);
+        let cfg = parse_cfg("INIT Init NEXT Next").unwrap();
+        let mut label = |l: &str| label_expr(l, &cfg, &arities, &mut values);
         assert_eq!(label("Send(p1,0)"), Ok(Some("Send(_TV_MV_p1,0)".into())));
         assert_eq!(
             label("Send(<<1, 2>>,{3, 4})"),

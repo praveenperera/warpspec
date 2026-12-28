@@ -52,39 +52,94 @@ fn value(v: &Value) -> String {
     }
 }
 
+/// An override of a whole definition, not a table entry for specific arguments
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Binding<'a> {
+    Replace(&'a str),
+    Value(&'a Value),
+}
+
+/// A config entry names a definition, not a call in the root module
+pub(super) struct ConfiguredOp<'a> {
+    pub name: &'a str,
+    pub definition: &'a str,
+    pub expr: Cow<'a, str>,
+}
+
+impl std::fmt::Display for ConfiguredOp<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.expr)
+    }
+}
+
 impl TlcCfg {
-    /// TLC checks the invariant definition's body, not a scoped override of calls to it
-    pub(super) fn invariant_expr<'a>(&self, name: &'a str) -> Cow<'a, str> {
-        let definition = self.replacement(name, None).unwrap_or(name);
-        let scoped = self.constants.iter().any(|entry| {
-            entry.name().as_str() == definition
-                && match entry {
-                    Constant::Value { module, .. }
-                    | Constant::Replace { module, .. }
-                    | Constant::Point { module, .. } => module.is_some(),
-                }
-        });
-        if scoped {
+    /// TLC follows global replacements, then checks the body with scoped bindings
+    /// in effect only for calls inside that body
+    pub(super) fn configured<'a>(&'a self, name: &'a str) -> ConfiguredOp<'a> {
+        let definition = match self.binding(name, None) {
+            Some(Binding::Replace(by)) => by,
+            _ => name,
+        };
+        let scoped = self
+            .overrides(definition)
+            .any(|(module, _)| module.is_some());
+        let expr = if scoped {
             // the whole-body selector bypasses the binding without changing other calls
             Cow::Owned(format!("{definition}!:"))
         } else {
-            Cow::Borrowed(name)
+            Cow::Borrowed(definition)
+        };
+        ConfiguredOp {
+            name,
+            definition,
+            expr,
         }
     }
 
-    /// The definition that replaces `name` in its original module
-    pub(super) fn replacement(&self, name: &str, home: Option<&str>) -> Option<&str> {
-        self.constants.iter().find_map(|entry| match entry {
-            Constant::Replace {
-                name: target,
-                module,
-                by,
-            } if target.as_str() == name
-                && module.as_ref().is_none_or(|m| Some(m.as_str()) == home) =>
-            {
-                Some(by.as_str())
+    /// The state constraints in evaluation order
+    pub(super) fn state_bounds(&self) -> Vec<ConfiguredOp<'_>> {
+        self.constraints
+            .iter()
+            .map(|c| self.configured(c))
+            .collect()
+    }
+
+    /// The action constraints in evaluation order
+    pub(super) fn action_bounds(&self) -> Vec<ConfiguredOp<'_>> {
+        self.action_constraints
+            .iter()
+            .map(|c| self.configured(c))
+            .collect()
+    }
+
+    /// A label can name NEXT itself or an ordinary call inside the next-state action
+    pub(super) fn action_expr(&self, label: &str) -> String {
+        if let Behavior::InitNext { next, .. } = &self.behavior {
+            let op = self.configured(next);
+            if label == next || label == op.definition {
+                return op.expr.into_owned();
             }
-            _ => None,
+        }
+        label.to_owned()
+    }
+
+    /// The binding for a call in its original module, or only a global binding without one
+    pub(super) fn binding(&self, name: &str, home: Option<&str>) -> Option<Binding<'_>> {
+        self.overrides(name)
+            .find_map(|(module, binding)| (module.is_none() || module == home).then_some(binding))
+    }
+
+    fn overrides<'a>(&'a self, name: &str) -> impl Iterator<Item = (Option<&'a str>, Binding<'a>)> {
+        self.constants.iter().filter_map(move |entry| {
+            if entry.name().as_str() != name {
+                return None;
+            }
+            let (module, binding) = match entry {
+                Constant::Replace { module, by, .. } => (module, Binding::Replace(by.as_str())),
+                Constant::Value { module, value, .. } => (module, Binding::Value(value)),
+                Constant::Point { .. } => return None,
+            };
+            Some((module.as_ref().map(cfg::Name::as_str), binding))
         })
     }
 
@@ -194,7 +249,7 @@ mod tests {
                 "G = [M] g"
             ]
         );
-        assert_eq!(cfg.replacement("F", None), Some("Def"));
+        assert_eq!(cfg.configured("F").definition, "Def");
         assert!(!cfg.check_deadlock);
         let plain = parse_cfg("INIT Init NEXT Next").expect("parses");
         assert!(plain.check_deadlock);
@@ -234,12 +289,15 @@ mod tests {
                 "K = Fuzz"
             ]
         );
-        assert_eq!(cfg.replacement("G", Some("Fuzz")), Some("Def"));
-        assert_eq!(cfg.replacement("G", Some("Inner")), None);
-        assert_eq!(cfg.invariant_expr("G"), "G!:");
-        assert_eq!(cfg.invariant_expr("K"), "K");
+        assert_eq!(
+            cfg.binding("G", Some("Fuzz")),
+            Some(Binding::Replace("Def"))
+        );
+        assert_eq!(cfg.binding("G", Some("Inner")), None);
+        assert_eq!(cfg.configured("G").expr, "G!:");
+        assert_eq!(cfg.configured("K").expr, "K");
         let alias = parse_cfg("INIT I NEXT N CONSTANT Inv <- P P = [Fuzz] TRUE").unwrap();
-        assert_eq!(alias.invariant_expr("Inv"), "P!:");
+        assert_eq!(alias.configured("Inv").expr, "P!:");
     }
 
     #[test]

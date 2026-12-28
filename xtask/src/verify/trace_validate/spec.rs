@@ -22,10 +22,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use warpspec_syntax::ast::{DefKind, Expr, ExprKind, LetItem, Module, OpOrExpr, PathKind, Unit};
+use warpspec_syntax::cfg::Value;
 use warpspec_syntax::resolved::{DefRef, Level, ModuleRef};
 use warpspec_syntax::{Checked, Library, Range, check_file};
 
-use super::cfg::{Behavior, TlcCfg};
+use super::cfg::{Behavior, Binding, TlcCfg};
 
 /// The module a level probe writes beside the TLC runs
 const PROBE: &str = "_TV_Probe";
@@ -249,23 +250,35 @@ struct Splitter<'a> {
 impl<'a> Splitter<'a> {
     /// Walks the operator the config names `name`
     fn walk_config_name(&mut self, name: &str) -> Result<(), String> {
-        let id = format!("\n{name}");
-        let range = name_range(name);
-        let expr = Expr {
-            kind: ExprKind::Name(warpspec_syntax::ast::GeneralId {
-                path: vec![warpspec_syntax::ast::PathElem {
-                    kind: PathKind::Name(warpspec_syntax::ast::Ident {
-                        name: name.into(),
-                        range,
-                    }),
-                    args: None,
-                    range,
-                }],
-                range,
-            }),
-            range,
-        };
-        self.walk(&expr, &Scope::top(&id), name, 0)
+        let op = self.cfg.configured(name);
+        let def = self
+            .root
+            .definition(op.definition)
+            .ok_or_else(|| format!("cannot find the definition of {name}"))?;
+        if def.arity() != 0 {
+            return Err(format!("{name} takes arguments"));
+        }
+        if matches!(def.level(), Some(Level::Constant | Level::State)) {
+            self.push(
+                name,
+                Pending::Leaf {
+                    text: format!("\n{op}"),
+                    strict: false,
+                },
+            );
+            return Ok(());
+        }
+        if let Some(source) = def.source() {
+            return if self.through {
+                self.actions_through(source, "", name, 1)
+            } else {
+                self.look(source, &BTreeSet::new(), 1)
+            };
+        }
+        let (text, _, body) = self
+            .body_of(def)
+            .ok_or_else(|| format!("cannot locate the body of {name}"))?;
+        self.walk(body, &Scope::top(text), op.definition, 1)
     }
 
     fn push(&mut self, name: &str, pending: Pending) {
@@ -273,8 +286,8 @@ impl<'a> Splitter<'a> {
             .push((self.property.clone(), name.to_string(), pending));
     }
 
-    /// The definition TLC uses for `name`, after the config's `<-` replacements
-    fn replaced(&self, name: &str) -> Result<String, String> {
+    /// Follow calls inside a formula, omitting a clause bound to TRUE as TLC does
+    fn called_definition(&self, name: &str) -> Result<Option<String>, String> {
         let mut current = name.to_string();
         for _ in 0..MAX_DEPTH {
             let home = self
@@ -282,10 +295,12 @@ impl<'a> Splitter<'a> {
                 .definition(&current)
                 .and_then(|d| d.defined_in())
                 .map(|m| m.name().to_string());
-            let Some(by) = self.cfg.replacement(&current, home.as_deref()) else {
-                return Ok(current);
-            };
-            current = by.to_owned();
+            match self.cfg.binding(&current, home.as_deref()) {
+                None => return Ok(Some(current)),
+                Some(Binding::Replace(by)) => current = by.to_owned(),
+                Some(Binding::Value(Value::Bool(true))) => return Ok(None),
+                Some(Binding::Value(_)) => return Err(format!("{current} is not a true formula")),
+            }
         }
         Err(format!("the config replaces {name} in a cycle"))
     }
@@ -420,7 +435,10 @@ impl<'a> Splitter<'a> {
             return leaf(self, true);
         }
         let op = if parts.len() == 1 {
-            self.replaced(&written)?
+            let Some(op) = self.called_definition(&written)? else {
+                return Ok(());
+            };
+            op
         } else {
             written.clone()
         };
@@ -730,7 +748,7 @@ impl SpecInfo {
         // the next-state action TLC takes from the behavior: NEXT, or the `[][A]_v` clause
         // of the SPECIFICATION, which TLC splits as it splits a PROPERTY
         let next = match &cfg.behavior {
-            Behavior::InitNext { next, .. } => Ok(format!("\n{next}")),
+            Behavior::InitNext { next, .. } => Ok(format!("\n{}", cfg.configured(next))),
             Behavior::Specification(spec) => {
                 splitter.property = spec.clone();
                 splitter.through = true;
@@ -815,17 +833,6 @@ impl SpecInfo {
             .iter()
             .map(|def| probe(std::slice::from_ref(def)).and_then(|c| level(&c, def.0)))
             .collect())
-    }
-}
-
-/// A range for a name the config gives, which `Scope::top` places on its own line
-fn name_range(name: &str) -> Range {
-    let width = name.encode_utf16().count() as u32;
-    Range {
-        begin_line: 2,
-        begin_col: 1,
-        end_line: 2,
-        end_col: width.max(1),
     }
 }
 
@@ -954,6 +961,53 @@ mod tests {
         assert!(head.contains("LOCAL Small == x < 2"));
         assert!(head.contains("_TV_TLC == INSTANCE TLC"));
         assert!(!head.contains("===="));
+    }
+
+    #[test]
+    fn config_names_select_bodies_but_calls_use_scoped_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = load(
+            dir.path(),
+            "Box",
+            r"---- MODULE Box ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Start == x = 0
+Bound == [](x < 3)
+Other == [](x < 1)
+Nested == Bound
+Masked == [](x < 0)
+ViaValue == Masked
+====",
+            "INIT Init NEXT Next PROPERTY Start Bound Nested ViaValue
+             CONSTANT Next = [Box] FALSE Start = [Box] FALSE Bound <- [Box] Other Masked = [Box] TRUE",
+        );
+        assert_eq!(info.next.as_deref().unwrap().trim(), "Next!:");
+        assert_eq!(
+            kinds(&info),
+            [
+                (
+                    "Start".into(),
+                    "Start".into(),
+                    ClauseKind::Init,
+                    "Start!:".into()
+                ),
+                (
+                    "Bound".into(),
+                    "Bound".into(),
+                    ClauseKind::Invariant,
+                    "(x < 3)".into()
+                ),
+                (
+                    "Nested".into(),
+                    "Other".into(),
+                    ClauseKind::Invariant,
+                    "(x < 1)".into()
+                ),
+            ]
+        );
     }
 
     #[test]

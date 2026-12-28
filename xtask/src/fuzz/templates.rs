@@ -1529,18 +1529,41 @@ fn wide_width(rng: &mut Rng) -> i64 {
     rng.range(3072, 4096)
 }
 
-fn malformed_bag(rng: &mut Rng) -> TextSpec {
-    let width = wide_width(rng);
+// sustain several batches even when a compiled worker finishes the first one alone
+fn layered_search(
+    rng: &mut Rng,
+    modules: &str,
+    body: &str,
+    extra: &str,
+    feature: &'static str,
+) -> TextSpec {
+    // five full frontiers must fit the compact check's 2^14 entries
+    let width = rng.range(3072, 3200);
     small_case(
-        ", Bags",
+        modules,
         format!(
-            r"Init == x \in 1..{width}
-Next == x <= 2 * {width} /\ x' = x + {width}
-B == <<x, FALSE>>
-Inv == ~IsABag(B) /\ BagToSet(B) = {{1, 2}}"
+            r"VARIABLE layer
+Width == {width}
+Move(i) == x' = 1 + ((x + i) % Width)
+{body}
+Init == layer = 0 /\ Start
+Next == layer < 4 /\ layer' = layer + 1 /\ (\E i \in 1..16 : Step(i))"
         ),
-        "INVARIANT Inv\n",
+        extra,
         false,
+        feature,
+    )
+}
+
+fn malformed_bag(rng: &mut Rng) -> TextSpec {
+    layered_search(
+        rng,
+        ", Bags",
+        r"Start == x \in 1..Width
+Step(i) == Move(i)
+B == <<x, FALSE>>
+Inv == ~IsABag(B) /\ BagToSet(B) = {1, 2}",
+        "INVARIANT Inv\n",
         "malformed_bag_to_set",
     )
 }
@@ -1648,17 +1671,14 @@ Next == ({expr}) > 0 /\ UNCHANGED x"
 
 // unlike ENABLED in Init, overlapping choices also exercise compiled worker pools
 fn wide_init(rng: &mut Rng) -> TextSpec {
-    let n = wide_width(rng);
-    small_case(
+    layered_search(
+        rng,
         "",
-        format!(
-            r"Init == x \in 1..{n} \/ x \in {n}..({n} + 2)
-Keep == x <= {n}
-Next == \E i \in 1..8 : x' = 1 + ((x + i) % {n})
-Inv == x <= {n} + 2"
-        ),
+        r"Start == x \in 1..Width \/ x \in Width..(Width + 2)
+Keep == x <= Width
+Step(i) == Move(i)
+Inv == x <= Width + 2",
         "CONSTRAINT Keep\nINVARIANT Inv\n",
-        false,
         "wide_init",
     )
 }
@@ -3081,23 +3101,30 @@ fn fork_width(rng: &mut Rng) -> i64 {
 }
 
 fn argument_action(rng: &mut Rng, wide: bool) -> TextSpec {
-    let (feature, init, limit, alternative) = if wide {
-        let n = wide_width(rng);
-        ("argument_paths", format!(r"x \in 1..{n}"), n, "x >= 0")
-    } else {
-        let (feature, alternative) = *rng.pick(&[
-            ("argument_assert", r#"Assert(FALSE, "unreachable")"#),
-            ("argument_print", "PrintT(x)"),
-        ]);
-        (feature, "x = 0".into(), rng.range(2, 6), alternative)
-    };
     // demanding the value first must not reopen either alternative as an action
+    if wide {
+        return layered_search(
+            rng,
+            "",
+            r"Start == x \in 1..Width
+Q(t) == t
+P(d, i) == (d = TRUE) /\ ((d /\ Move(i)) \/ (Q(d) /\ Move(i+1)))
+Step(i) == P(x >= 0 \/ x >= 0, i)",
+            "",
+            "argument_paths",
+        );
+    }
+    let (feature, alternative) = *rng.pick(&[
+        ("argument_assert", r#"Assert(FALSE, "unreachable")"#),
+        ("argument_print", "PrintT(x)"),
+    ]);
+    let limit = rng.range(2, 6);
     small_case(
         "",
         format!(
             r"Q(t) == t
 P(d) == (d = TRUE) /\ ((d /\ x' = x+1) \/ (Q(d) /\ x' = x+2))
-Init == {init}
+Init == x = 0
 Next == x <= {limit} /\ P(x >= 0 \/ {alternative})"
         ),
         "",
