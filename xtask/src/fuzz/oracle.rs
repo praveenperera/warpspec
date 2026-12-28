@@ -70,7 +70,7 @@ pub enum Unanswered {
     Tlc,
     /// A backend, mode or operation explicitly unsupported for this spec
     Backend,
-    /// The interpreter matched TLC serially or evaluation ended before workers started
+    /// The interpreter reported a serial configuration or evaluation ended before search
     NoWorkers,
 }
 
@@ -178,7 +178,7 @@ pub struct Run {
     /// The CPU backend warpspec's report names
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// Worker count reported by the engine, not the CLI request
+    /// Configured worker count after eligibility checks, not the number of threads spawned
     pub threads: Option<u32>,
     /// The interpreter supplied a result after another engine declined the search
     pub fallback: bool,
@@ -372,7 +372,7 @@ impl WsMode {
         }
     }
 
-    // compare wrong answers even on a fallback, but credit only the requested search
+    // the report can show a serial downgrade, not whether a frontier triggered dispatch
     pub(super) fn missing_execution(self, run: &Run) -> Option<(Unanswered, String)> {
         if self.compatibility().is_some() {
             return None;
@@ -382,7 +382,7 @@ impl WsMode {
                 (Some("interp"), Some(1), _) => {
                     return Some((
                         Unanswered::NoWorkers,
-                        "the interpreter ran the search serially".into(),
+                        "the interpreter reported a serial search configuration".into(),
                     ));
                 }
                 (None, None, Outcome::EvalError(_)) => {
@@ -408,7 +408,7 @@ impl WsMode {
             return Some((
                 Unanswered::Backend,
                 format!(
-                    "requested {} workers, reported {:?}",
+                    "requested a {}-worker configuration, reported threads: {:?}",
                     self.threads(),
                     run.threads
                 ),
@@ -1463,7 +1463,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_checks_require_an_engine_and_the_reported_workers() {
+    fn worker_checks_require_the_reported_engine_and_configuration() {
         let mode = WsMode::Threads(CpuBackend::Interp);
         let mut report = serde_json::json!({
             "result":"ok", "exit_code":0, "backend":"cpu","cpu_backend":"interp",

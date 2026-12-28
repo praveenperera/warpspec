@@ -80,6 +80,12 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
 
+      # the dispatch commit can differ from the revision selected for a retry
+      - name: Verify audit checkout ${{ needs.plan.outputs.sha }}
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:

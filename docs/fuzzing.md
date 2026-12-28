@@ -255,7 +255,9 @@ When the checker cannot determine which error TLC encounters first, it stops wit
 
 Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed varies the spec. A walk that cannot reproduce TLC's random draws counts as a refusal. A model that needs an unsupported operation counts as unsupported.
 
-Use `--checks` to select checks. Selecting `threads` also selects `threads-jit` and `threads-interp`. A worker match requires the requested backend, search mode and four workers in the JSON report. A serial answer still goes through the TLC comparison. A wrong answer fails; a correct serial answer does not count as a worker match.
+Use `--checks` to select checks. Selecting `threads` also selects `threads-jit` and `threads-interp`. A match requires the requested backend, search mode and `threads: 4` in the JSON report. This checks that the engine accepted the four-worker configuration. It does not prove that the engine started helper threads or gave them work. A narrow breadth-first search can stay below the dispatch threshold and still report `threads: 4`.
+
+If the interpreter selects a serial search and reports `threads: 1`, the answer still goes through the TLC comparison. A wrong answer fails. A correct answer does not count as a match for the four-worker configuration.
 
 The four backend checks are `bfs,jit,interp,cold-auto`. Each family has these defaults, subject to template skips:
 
@@ -290,7 +292,7 @@ Every selected check that the template does not skip is mandatory unless `--opti
 - it compared fewer than `--min-compared` specs (default 1);
 - it compared under `--min-coverage` percent of the specs it attempted. The default is 50%, except for `continue-tlc` on `mixed-failures` (25%) and `interp` on `infinite-compare` (20%).
 
-For `threads-interp` on `temporal` and `tlcget-key`, liveness graphs and stateful registers can require serial evaluation. By default the check requires four-worker comparisons on at least half the eligible inputs, rounded up, and at least `--min-compared`. A serial answer or an evaluation error before search is ineligible only if it agrees with TLC. It remains `unsupported/no_workers` in the totals. The summary expresses this requirement as a minimum count. An explicit `--min-coverage` applies to all attempts.
+For `threads-interp` on `temporal` and `tlcget-key`, liveness graphs and stateful registers can require serial evaluation. By default the check requires comparisons with the four-worker configuration on at least half the eligible inputs, rounded up, and at least `--min-compared`. An answer with `threads: 1` or an evaluation error before search is ineligible only if it agrees with TLC. It remains `unsupported/no_workers` in the totals. The summary expresses this requirement as a minimum count. An explicit `--min-coverage` applies to all attempts.
 
 The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing its threshold. A campaign with zero comparisons still fails.
 

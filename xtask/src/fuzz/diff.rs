@@ -6,7 +6,7 @@
 //! | Check | Reference | warpspec | Compared |
 //! |---|---|---|---|
 //! | `bfs` | TLC, one worker | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass the distinct and generated states and the depth; on a violation the state sequence and the invariant |
-//! | `threads`, `threads-jit`, `threads-interp` | TLC | four rustc, JIT or interpreter workers | verdict, counts, state sequence, invariant |
+//! | `threads`, `threads-jit`, `threads-interp` | TLC | rustc, JIT or interpreter configured for four workers | verdict, counts, state sequence, invariant |
 //! | `compact` | TLC | `--compact 2^14` | verdict, counts, state sequence, invariant |
 //! | `spill` | TLC | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to disk | verdict, counts, state sequence, invariant |
 //! | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts and every violated invariant with its shortest trace |

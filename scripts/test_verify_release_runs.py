@@ -29,6 +29,41 @@ class ReleaseRuns(unittest.TestCase):
         self.jobs.append({"name": "plan"})
         verify(self.record, "v1", "abc")
 
+    def nightly(self, event="workflow_dispatch"):
+        self.run["name"] = "Nightly soundness"
+        self.actual.update(name=self.run["name"], path=".github/workflows/nightly-soundness.yml",
+                           event=event)
+        for job in self.jobs:
+            job["name"] = "audit / " + job["name"]
+            job["steps"] = [{"name": "Verify audit checkout abc", "status": "completed",
+                             "conclusion": "success"}]
+
+    def test_manual_nightly_requires_all_shards_in_one_attempt(self):
+        self.nightly()
+        verify(self.record, "v1", "abc")
+        del self.jobs[1:]
+        with self.assertRaisesRegex(ValueError, "missing"):
+            verify(self.record, "v1", "abc")
+
+    def test_manual_nightly_requires_proof_of_the_audited_commit(self):
+        self.nightly()
+        step = self.jobs[0]["steps"][0]
+        for steps in [[], [step | {"name": "Verify audit checkout other"}],
+                      [step | {"conclusion": "skipped"}], [step, step]]:
+            with self.subTest(steps=steps), self.assertRaisesRegex(ValueError, "unverified checkout"):
+                self.jobs[0]["steps"] = steps
+                verify(self.record, "v1", "abc")
+
+    def test_scheduled_nightly_rejects_failed_and_duplicate_shards(self):
+        self.nightly("schedule")
+        verify(self.record, "v1", "abc")
+        self.jobs[0]["conclusion"] = "cancelled"
+        with self.assertRaisesRegex(ValueError, "invalid audit job"):
+            verify(self.record, "v1", "abc")
+        self.jobs[0] = self.jobs[1]
+        with self.assertRaisesRegex(ValueError, "invalid audit job"):
+            verify(self.record, "v1", "abc")
+
     def test_wrong_workflow(self):
         self.actual["path"] = ".github/workflows/ci.yml"
         with self.assertRaises(ValueError):
