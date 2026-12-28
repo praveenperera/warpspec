@@ -395,7 +395,8 @@ impl ConstProps {
             },
             Node::Rec(fs) => Self {
                 enum_sets: fs.iter().all(|(_, x)| Self::of_value(x).enum_sets),
-                listed: fs.iter().all(|(_, x)| Self::of_value(x).listed),
+                // canonical fields alone do not identify the constructor
+                listed: false,
                 non_interval: fs.iter().all(|(_, x)| Self::of_value(x).non_interval),
             },
             Node::Fun(kv) => Self {
@@ -424,8 +425,10 @@ enum Asked {
     /// function on `1..n`, which it refuses to bind
     Tuples,
     /// Every set in it is a `SetEnumValue` (never an `IntervalValue` or lazy set) and every
-    /// function in it has a listed or record domain (never a tuple, interval, or lazy domain)
+    /// function in it has a listed domain, so EXCEPT compares keys by value
     Listed,
+    /// As for listed domains, but every function is a record and requires string keys
+    Records,
     /// Every set in it is a `SetEnumValue` (never an `IntervalValue` or lazy set), regardless of
     /// tuples or functions inside
     EnumSets,
@@ -441,6 +444,7 @@ pub(crate) struct VarForms<T = Holders> {
     keyed: T,
     tuples: T,
     listed: T,
+    records: T,
     enum_sets: T,
     non_interval: T,
 }
@@ -452,6 +456,7 @@ impl<T> VarForms<T> {
             keyed: f(Asked::Keyed),
             tuples: f(Asked::Tuples),
             listed: f(Asked::Listed),
+            records: f(Asked::Records),
             enum_sets: f(Asked::EnumSets),
             non_interval: f(Asked::NonInterval),
         }
@@ -463,6 +468,7 @@ impl<T> VarForms<T> {
             Asked::Keyed => &self.keyed,
             Asked::Tuples => &self.tuples,
             Asked::Listed => &self.listed,
+            Asked::Records => &self.records,
             Asked::EnumSets => &self.enum_sets,
             Asked::NonInterval => &self.non_interval,
         }
@@ -938,6 +944,8 @@ impl<'a, 'v> Forms<'a, 'v> {
     ) -> FuncKind {
         if self.settled_as(Asked::Listed, e, frames, depth) {
             FuncKind::Listed
+        } else if self.settled_as(Asked::Records, e, frames, depth) {
+            FuncKind::Record
         } else if self.settled_as(Asked::NonInterval, e, frames, depth) {
             FuncKind::NonInterval
         } else {
@@ -1680,7 +1688,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         let of = |x: &'a Expr| self.settled(x, frames, next);
         let all = |xs: &'a [Expr]| xs.iter().all(&of);
         let tuples = self.asked == Asked::Tuples;
-        let listed = self.asked == Asked::Listed;
+        let listed = matches!(self.asked, Asked::Listed | Asked::Records);
         let enum_sets = self.asked == Asked::EnumSets;
         let non_interval = self.asked == Asked::NonInterval;
         match &e.kind {
@@ -1707,7 +1715,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Origin::Constant(props) => match self.asked {
                     Asked::Computed | Asked::Keyed => true,
                     Asked::Tuples => false,
-                    Asked::Listed => props.listed,
+                    Asked::Listed | Asked::Records => props.listed,
                     Asked::EnumSets => props.enum_sets,
                     Asked::NonInterval => props.non_interval,
                 },
@@ -1746,7 +1754,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             }
             ExprKind::SetEnum(xs) => all(xs),
             ExprKind::Tuple(xs) => !listed && all(xs),
-            ExprKind::Record(fs) => fs.iter().all(|(_, x)| of(x)),
+            ExprKind::Record(fs) => self.asked != Asked::Listed && fs.iter().all(|(_, x)| of(x)),
             // TLC lists none of these when it builds one
             ExprKind::Product(xs) => (tuples || non_interval) && all(xs),
             ExprKind::RecordSet(fs) => (tuples || non_interval) && fs.iter().all(|(_, x)| of(x)),
@@ -1755,7 +1763,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Asked::NonInterval => {
                     self.class(d, frames, next) == SetClass::Enumerated && of(d) && of(r)
                 }
-                Asked::Computed | Asked::Keyed | Asked::Listed | Asked::EnumSets => false,
+                Asked::Computed
+                | Asked::Keyed
+                | Asked::Listed
+                | Asked::Records
+                | Asked::EnumSets => false,
             },
             ExprKind::Choose(b, _) => self.settled_parts(&b.set, frames, next),
             ExprKind::SetFilter(b, _) => {
@@ -1785,6 +1797,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                         matches!(binds.as_slice(), [b] if !b.tuple && b.n == 1 && computed(b))
                     }
                     Asked::Tuples => binds.len() > 1 || self.no_sequence(&binds[0].set),
+                    Asked::Records => false,
                     Asked::Listed => {
                         binds.len() > 1
                             || self.class(&binds[0].set, frames, next) == SetClass::Enumerated
@@ -1841,7 +1854,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     }
                 }
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
-                B::ColonGt | B::AtAt => !tuples && all(args),
+                B::ColonGt | B::AtAt => !tuples && self.asked != Asked::Records && all(args),
                 B::Domain => {
                     if enum_sets {
                         self.domain_class(&args[0], frames, next) == SetClass::Enumerated
@@ -1858,6 +1871,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     (tuples || non_interval || self.enumerates_sets(&args[0], frames, next))
                         && of(&args[0])
                 }
+                B::Permutations if self.asked == Asked::Records => false,
                 B::Permutations if non_interval || listed || enum_sets => args
                     .first()
                     .is_some_and(|x| self.is_empty_enum(x, frames, next)),
@@ -2365,6 +2379,7 @@ impl<'a> Forms<'a, '_> {
                     Asked::Keyed => of(d),
                     Asked::Tuples => self.no_sequence(d),
                     Asked::Listed => self.class(d, frames, next) == SetClass::Enumerated && of(d),
+                    Asked::Records => false,
                     Asked::NonInterval => {
                         matches!(
                             self.class(d, frames, next),
@@ -2374,15 +2389,19 @@ impl<'a> Forms<'a, '_> {
                 };
                 keys && of(r)
             }
-            ExprKind::RecordSet(fs) => fs.iter().all(|(_, x)| of(x)),
-            ExprKind::Product(xs) => self.asked != Asked::Listed && xs.iter().all(of),
+            ExprKind::RecordSet(fs) => self.asked != Asked::Listed && fs.iter().all(|(_, x)| of(x)),
+            ExprKind::Product(xs) => {
+                !matches!(self.asked, Asked::Listed | Asked::Records) && xs.iter().all(of)
+            }
             ExprKind::SetFilter(b, _) => of(&b.set),
             ExprKind::Builtin(b, args) => match (b, args.as_slice()) {
                 (BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings | BuiltinId::Range, _) => {
                     true
                 }
                 (BuiltinId::Subset, [x]) => of(x),
-                (BuiltinId::Seq, [x]) => self.asked != Asked::Listed && of(x),
+                (BuiltinId::Seq, [x]) => {
+                    !matches!(self.asked, Asked::Listed | Asked::Records) && of(x)
+                }
                 (BuiltinId::Union, [a, b]) => of(a) && of(b),
                 (BuiltinId::Intersect, [a, b]) => {
                     self.intersection_sources(a, b, frames, next).all(of)
@@ -2415,6 +2434,7 @@ impl<'a> Scan<'a> {
                 Asked::EnumSets,
                 Asked::NonInterval,
                 Asked::Listed,
+                Asked::Records,
                 Asked::Keyed,
                 Asked::Computed,
                 Asked::Tuples,
@@ -2450,6 +2470,7 @@ impl<'a> Scan<'a> {
             Asked::Keyed => &mut all.keyed,
             Asked::Tuples => &mut all.tuples,
             Asked::Listed => &mut all.listed,
+            Asked::Records => &mut all.records,
             Asked::EnumSets => &mut all.enum_sets,
             Asked::NonInterval => &mut all.non_interval,
         };

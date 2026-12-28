@@ -1198,7 +1198,13 @@ impl<'a> Spec<'a> {
         }
         match self.compares(&a, &b) {
             Compared::Never => return Ok(self.bool(false)),
-            Compared::Sometimes => {}
+            // listing the possibilities proves equality can hold, but does not
+            // make a tuple's other elements fit the literal's register sort
+            Compared::Sometimes => {
+                if self.has_arena() && !comparable(&sorts::of(&a), &sorts::of(&b), self.types) {
+                    return self.on_arena(ArenaOp::Eq, [a, b], id);
+                }
+            }
             Compared::Unknown => {
                 let (sa, sb) = (sorts::of(&a), sorts::of(&b));
                 if let (Some(ca), Some(cb)) = (disjoint_value_class(&sa), disjoint_value_class(&sb))
@@ -1495,7 +1501,7 @@ impl<'a> Spec<'a> {
             Sort::Variants(_) => Sort::Str,
             Sort::Seq(_) => Sort::Int,
             Sort::Function { dom, .. } => (**dom).clone(),
-            Sort::Dynamic if self.has_arena() => {
+            Sort::Dynamic | Sort::Symbol if self.has_arena() => {
                 return self.on_arena(ArenaOp::Domain, [f], id);
             }
             Sort::Bottom
@@ -1520,7 +1526,7 @@ impl<'a> Spec<'a> {
             return self.op(r, id).map(CoreVal::Static);
         }
         let fs = sorts::of(&f);
-        if fs == Sort::Dynamic {
+        if matches!(fs, Sort::Dynamic | Sort::Symbol) {
             return self.whole_apply(f, k, id);
         }
         if !fs.is_function() {
@@ -1652,7 +1658,7 @@ impl<'a> Spec<'a> {
         }
         let fv = self.lazy_target(|s| s.value(f, env, st))?;
         let fs = sorts::of(&fv);
-        if !fs.is_function() && fs != Sort::Dynamic {
+        if !fs.is_function() && !matches!(fs, Sort::Dynamic | Sort::Symbol) {
             return unsupported("an application of a value whose sort is no function");
         }
         let k = self.key(args, env, st, id)?;
@@ -1703,6 +1709,14 @@ impl<'a> Spec<'a> {
         if literal {
             return unsupported("SelectSeq with a literal instead of an operator");
         }
+        // SelectSeq requires a tuple even though Len accepts a string
+        if matches!(value, CoreVal::Dynamic(_, Sort::Symbol)) {
+            return self.fail(
+                FaultCause::ModuleError,
+                "SelectSeq expected a sequence".into(),
+                id,
+            );
+        }
         if !matches!(
             sorts::of(&value),
             Sort::Seq(_) | Sort::Tuple(_) | Sort::Dynamic
@@ -1750,7 +1764,7 @@ impl<'a> Spec<'a> {
     pub(super) fn length(&mut self, s: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let c = match s {
             CoreVal::Static(c) => c,
-            CoreVal::Dynamic(_, Sort::Dynamic) => {
+            CoreVal::Dynamic(_, Sort::Dynamic | Sort::Symbol) => {
                 return self.on_arena(ArenaOp::Len, [s.clone()], id);
             }
             CoreVal::Dynamic(..) => {
@@ -1885,7 +1899,21 @@ impl<'a> Spec<'a> {
             return unsupported("an EXCEPT with an empty path");
         };
         let f_kind = self.func_kind_at(clause, env, clause.path.len() - keys.len());
-        let key = match varies(k) {
+        // RecordValue.select checks the key before looking for the field.
+        // A function with the same string domain compares by value instead
+        let f = if f_kind == FuncKind::Record && sorts::of(k) != Sort::Str {
+            let label = "Attempted to access record by a non-string argument";
+            if !matches!(k, CoreVal::Dynamic(_, Sort::Symbol | Sort::Dynamic)) {
+                return self.fail(FaultCause::EvalError, label.into(), id);
+            }
+            let string = self.on_arena(ArenaOp::RecordKey, [k.clone()], id)?;
+            self.check(string, FaultCause::EvalError, label.into(), id)?;
+            // a computed string outside the packed universe is a valid missing field
+            self.whole(f, id)
+        } else {
+            f
+        };
+        let key = match varies(k) && f_kind != FuncKind::Record {
             true => self.key_as(&sorts::of(&f), k.clone(), id),
             false => None,
         };
@@ -1916,9 +1944,6 @@ impl<'a> Spec<'a> {
             match f_kind {
                 FuncKind::Tuple if !matches!(key.node(), Node::Int(_)) => {
                     return mixed(id, "an EXCEPT at a non-integer key of a tuple".into());
-                }
-                FuncKind::Record if !matches!(key.node(), Node::Str(_)) => {
-                    return mixed(id, "an EXCEPT at a non-string key of a record".into());
                 }
                 FuncKind::Listed => {
                     if matches!(g.node(), Node::Seq(xs) if xs.is_empty()) {
@@ -2005,10 +2030,9 @@ impl<'a> Spec<'a> {
                     );
                 }
             }
-            FuncKind::Record => {
-                if ks != Sort::Str {
-                    return mixed(id, "an EXCEPT at a non-string key of a record".into());
-                }
+            FuncKind::Record if ks != Sort::Str => {
+                let dom = self.domain(f.clone(), id)?;
+                return self.on_arena(ArenaOp::In, [k.clone(), dom], id);
             }
             FuncKind::Listed => {
                 if ks == Sort::Model
@@ -2040,7 +2064,10 @@ impl<'a> Spec<'a> {
                     );
                 }
             }
-            FuncKind::NonInterval | FuncKind::NotFunction | FuncKind::Unknown => {}
+            FuncKind::Record
+            | FuncKind::NonInterval
+            | FuncKind::NotFunction
+            | FuncKind::Unknown => {}
         }
         // a tuple or record fails on a key of another kind where a function with the same
         // graph compares it, and the sort does not say which form TLC holds

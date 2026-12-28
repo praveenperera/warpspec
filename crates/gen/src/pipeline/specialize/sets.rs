@@ -2304,24 +2304,18 @@ impl<'a> Spec<'a> {
                     Some(true) | None => self.model_fault(&x, id),
                 },
                 (CoreVal::Dynamic(..), Sort::Dynamic) if self.has_arena() => {
-                    self.unless_model(&x, id, |s| {
-                        s.raising(s.raising.entry(), |s| {
-                            let len = s.length(&x, id)?;
-                            let want = s.int(factors.len())?;
-                            let same = s.eq(len, want, id)?;
-                            s.short(true, same, |s| {
-                                let mut acc = s.bool(true);
-                                for (i, f) in factors.iter().enumerate() {
-                                    let at = s.int(i + 1)?;
-                                    acc = s.short(true, acc, |s| {
-                                        let part = s.apply(x.clone(), at, id)?;
-                                        s.member(part, f, FuncKind::Unknown, st, id)
-                                    })?;
-                                }
-                                Ok(acc)
-                            })
-                        })
-                    })
+                    // Len accepts strings. The product test rejects them and
+                    // distinguishes non-tuple functions from model values
+                    let mut acc =
+                        self.on_arena(ArenaOp::ProductArity(factors.len()), [x.clone()], id)?;
+                    for (i, f) in factors.iter().enumerate() {
+                        let at = self.int(i + 1)?;
+                        acc = self.short(true, acc, |s| {
+                            let part = s.apply(x.clone(), at, id)?;
+                            s.member(part, f, FuncKind::Unknown, st, id)
+                        })?;
+                    }
+                    Ok(acc)
                 }
                 (CoreVal::Dynamic(..), Sort::Function { .. } | Sort::Dynamic) => {
                     unsupported("membership of a function or dynamic value in a Cartesian product")

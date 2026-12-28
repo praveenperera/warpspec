@@ -506,6 +506,8 @@ impl Spec<'_> {
             | ArenaOp::SubsetEq
             | ArenaOp::IsEmptySet
             | ArenaOp::InNatSeq
+            | ArenaOp::ProductArity(_)
+            | ArenaOp::RecordKey
             | ArenaOp::IsABag => {
                 return self.shapes.booleans();
             }

@@ -61,16 +61,18 @@ impl Ctx<'_> {
             .map(|(v, sort)| self.operand_in(b, v, &Rep::of(sort, self.u())?))
             .collect::<LR<Vec<_>>>()?;
         let site = Some(site);
+        let mut membership = |set| -> LR<ArenaFn> {
+            let Some(seed) = &self.u().seed else {
+                return bug("lazy membership without an arena");
+            };
+            xs.push(StagedVal::u32(seed.borrow_mut().lazy_index(set)?));
+            Ok(ArenaFn::MemLazy)
+        };
         let f = match op {
             ArenaOp::Eq => ArenaFn::Eq,
-            ArenaOp::InNatSeq => {
-                let Some(seed) = &self.u().seed else {
-                    return bug("sequence membership without an arena");
-                };
-                let set = LazySet::Seq(Box::new(LazySet::Nat));
-                xs.push(StagedVal::u32(seed.borrow_mut().lazy_index(set)?));
-                ArenaFn::MemLazy
-            }
+            ArenaOp::InNatSeq => membership(LazySet::Seq(Box::new(LazySet::Nat)))?,
+            ArenaOp::ProductArity(n) => membership(LazySet::Product(vec![LazySet::Any; n]))?,
+            ArenaOp::RecordKey => membership(LazySet::Str)?,
             ArenaOp::IsABag => ArenaFn::IsABag,
             ArenaOp::In => ArenaFn::Mem,
             ArenaOp::SubsetEq => ArenaFn::Subseteq,
