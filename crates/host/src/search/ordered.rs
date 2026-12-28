@@ -427,8 +427,13 @@ impl<P: Spec> Search<'_, P> {
                     )),
                     RowStop::Encoding { site, origin, reason } => {
                         self.seen.encoding = Some(origin);
+                        let reason = if site.get() == warpspec_abi::FORK_SITE && dfid.is_none() {
+                            Stop::Fork { path: self.fork_path(index, &state)? }
+                        } else {
+                            Stop::Encoding { site, reason }
+                        };
                         Ok(SearchExit::Stopped(EngineStop {
-                            reason: Stop::Encoding { site, reason },
+                            reason,
                             progress: progress(VisitEnd::Settled)
                                 .filter(|counts| counts.reachable())
                                 .map_or(Progress::Unavailable, Progress::WorkerStop),
@@ -579,6 +584,30 @@ impl<P: Spec> Search<'_, P> {
                 BfsExit::Finished { totals, roots: prefix.inserted }
             })
         })
+    }
+
+    /// The fork stopped generation at its parent, before any copy could be counted
+    fn fork_path(&self, index: usize, state: &P::St) -> Result<claim::Path> {
+        let path = self.lineage.path(index as u64)?;
+        if !self.rows.listed {
+            let stem = lineage::replay::<P>(&path, self.table, Some(state))?;
+            return Ok(claim::Path {
+                initial: claim::Initial { ordinal: stem.root, state: stem.root_state },
+                steps: stem.steps,
+            });
+        }
+        // listed rows can have effects, so read their original emissions rather than replaying
+        let mut parent = path.root_id;
+        let mut steps = Vec::with_capacity(path.steps.len());
+        for (kept, child) in path.steps {
+            let emission = self.history.row_of(parent)
+                .and_then(|row| row.emissions.iter().filter(|e| e.candidate.admission.kept()).nth(kept as usize))
+                .ok_or_else(|| eyre!("missing fork path emission"))?;
+            steps.push(claim::Step { occurrence: emission.occurrence.clone(), state: emission.candidate.state.clone() });
+            parent = child;
+        }
+        let root = self.history.roots.get(path.root as usize).ok_or_else(|| eyre!("missing fork path root"))?;
+        Ok(claim::Path { initial: claim::Initial { ordinal: path.root, state: root.state.clone() }, steps })
     }
 
     /// The exit of a search that `failure` stopped on `state`, the last row. `step` makes TLC's

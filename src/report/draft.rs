@@ -3,7 +3,7 @@
 //! A report starts with no part of an answer. Only [`close_stop`] makes a `"stopped"` one, and it
 //! takes a [`StopTranscript`], so whatever a check had found when it stopped cannot reach it
 use super::render::lines;
-use super::stop::{StopCause, StopExtras};
+use super::stop::{OverflowCause, StopCause, StopExtras};
 use super::transcript::StopTranscript;
 use super::{Answerer, Halt, Output, Started, TraceDisplay, answer::AnswerKind, totals};
 use crate::dispatch::{Engine, Path};
@@ -109,16 +109,28 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
             }
         }
         StopExtras::Overflow(overflow) => {
-            out["error"]["invariant"] = json!(overflow.name);
-            out["error"]["cause"] = match overflow.reason {
-                Some(trap) => json!({
-                    "kind": "limit",
-                    "at": trap.as_wire(),
-                    "detail": trap.description(),
-                }),
-                None => Value::Null,
-            };
-            out["compiled_bfs"] = totals::at_stop(&overflow.stats);
+            match &overflow.cause {
+                OverflowCause::Fork => {
+                    out["error"]["invariant"] = Value::Null;
+                    out["error"]["cause"] = json!({"kind":"fork"});
+                }
+                OverflowCause::Invariant {
+                    name,
+                    reason,
+                    stats,
+                } => {
+                    out["error"]["invariant"] = json!(name);
+                    out["error"]["cause"] = match reason {
+                        Some(trap) => json!({
+                            "kind": "limit",
+                            "at": trap.as_wire(),
+                            "detail": trap.description(),
+                        }),
+                        None => Value::Null,
+                    };
+                    out["compiled_bfs"] = totals::at_stop(stats);
+                }
+            }
             let display = overflow.display(output);
             if display == TraceDisplay::Shown {
                 out["trace"] = overflow.path.json["trace"].clone();

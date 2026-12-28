@@ -434,6 +434,7 @@ impl Failure {
             {
                 Ok(Self::Init)
             }
+            Stop::Fork { .. } => Ok(Self::Stop(Cause::Overflow)),
             Stop::Encoding { .. } => match encoding {
                 Some(EncodingOrigin::Property) if properties == Properties::Checked && P::LIVE => {
                     Ok(Self::Property(PropertyFailure::Other))

@@ -3160,8 +3160,13 @@ impl WithModel for ClaimSearch<'_> {
             },
         };
         let claim = ExitClaim::new(request.clone(), outcome)?;
-        if matches!(claim.outcome(), SearchExit::Stopped(_)) {
-            return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {});
+        if let SearchExit::Stopped(stop) = claim.outcome() {
+            let arena = match stop.reason {
+                Stop::Fork { .. } => meta.intern.map(|h| (h.export)()),
+                _ => None,
+            };
+            return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
+                .with_state(arena, None));
         }
         // the search records the index it ended with wherever it opened a checkpoint
         let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));

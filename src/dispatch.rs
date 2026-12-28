@@ -725,6 +725,10 @@ fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
             "search capacity exhausted: {}",
             limit.as_wire()
         ))),
+        ClaimStop::Fork { .. } => Ok(Retry::Encoding {
+            message: "Successor multiplicity exceeds the compiled encoding".into(),
+            reason: None,
+        }),
         ClaimStop::Encoding {
             reason: Some(trap), ..
         } => Ok(Retry::Encoding {
@@ -1008,6 +1012,7 @@ fn execute(
         Cpu::Jit => Policy::Require(Engine::Jit),
         Cpu::Rustc => Policy::Require(Engine::Rustc),
     };
+    let can_fallback = policy.permits_fallback() && plan.needs_compiled().is_none();
     let fallback = |ready, why, tier0: &mut tier0::Race, output: &mut report::Output| {
         policy.decline(ready, plan, Retry::Declined(why), tier0, output)
     };
@@ -1079,9 +1084,7 @@ fn execute(
         {
             tier0.give_up();
         }
-        let deadline = (policy.permits_fallback() && plan.needs_compiled().is_none())
-            .then_some(compile_deadline)
-            .flatten();
+        let deadline = can_fallback.then_some(compile_deadline).flatten();
         let mut generating = Instant::now();
         let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
         #[cfg(test)]
@@ -1142,15 +1145,12 @@ fn execute(
                         GenerationLimit::Requested(_) => Err(Stop::Limit(why)),
                     };
                 }
-                DeclineReason::ResourceLimit { stop, .. }
-                    if !policy.permits_fallback() || plan.needs_compiled().is_some() =>
-                {
+                DeclineReason::ResourceLimit { stop, .. } if !can_fallback => {
                     return Err(Stop::Limit(stop.to_string()));
                 }
                 d @ (DeclineReason::UnsupportedEffect { .. }
                 | DeclineReason::UnsupportedFeature { .. })
-                    if (!policy.permits_fallback() || plan.needs_compiled().is_some())
-                        && ready.checks_initial_registers() =>
+                    if !can_fallback && ready.checks_initial_registers() =>
                 {
                     return initial_only(ready, d.to_string(), output);
                 }
@@ -1158,7 +1158,7 @@ fn execute(
                 // settles with TLC's exact fault
                 d @ DeclineReason::UnboundedSet {
                     entries: Some(_), ..
-                } if !policy.permits_fallback() || plan.needs_compiled().is_some() => {
+                } if !can_fallback => {
                     return initial_only(ready, d.to_string(), output);
                 }
                 d => return fallback(ready, d.to_string(), tier0, output),
@@ -1260,6 +1260,24 @@ fn execute(
     // after execution only the runner's own typed stop or a verified encoding limit may fall
     // back; a damaged runner or undecodable evidence stops rather than retry
     if let SearchExit::Stopped(stop) = claim.outcome() {
+        if let ClaimStop::Fork { path } = &stop.reason {
+            if !exec_model.matches_slots(&claim) {
+                return Err(Stop::Fault("invalid fork path slots".into()));
+            }
+            exec_model
+                .install_arena(arena_bytes.as_deref())
+                .map_err(Stop::Fault)?;
+            if !can_fallback {
+                return match &exec_model {
+                    ExecModel::Compiled(p) => {
+                        report::fork_overflow(p.layout(), &|id| p.resolve_handle(id), path)
+                    }
+                    ExecModel::Cached(c) => {
+                        report::fork_overflow(&c.layout, &|id| c.resolve_handle(id), path)
+                    }
+                };
+            }
+        }
         if matches!(stop.reason, ClaimStop::Capacity { .. }) && storage.slots.is_some() {
             output.hint = Some("Increase --slots or use a growing table");
         }
@@ -1272,7 +1290,7 @@ fn execute(
         path,
     }) = invariant_overflow(&claim, &exec_model)?
     {
-        if policy.permits_fallback() {
+        if can_fallback {
             let message = match reason {
                 Some(trap) => format!(
                     "Encoding overflow evaluating invariant {} ({trap})",

@@ -42,7 +42,7 @@ use super::{
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
-    Generated, IterPlan, Judge, MANY, Seek, Sort, Stmt, each_action_stmt,
+    Generated, IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, each_action_stmt,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -718,9 +718,9 @@ impl<'a> Spec<'a> {
                 let (bound, x) = self.bound(Domain::Set(set));
                 let body = self.looped(|s| s.region(|s| s.assign(v, x, k, st)))?;
                 Ok(Action::ForEach {
-                    plan: IterPlan {
+                    plan: LoopPlan::Enumerate(IterPlan {
                         bounds: vec![bound],
-                    },
+                    }),
                     body: Box::new(body),
                 })
             }
@@ -756,13 +756,13 @@ impl<'a> Spec<'a> {
         }
         match body {
             Ok(body) if plain => Ok(Some(Action::ForEach {
-                plan: IterPlan {
+                plan: LoopPlan::Enumerate(IterPlan {
                     bounds: vec![PlanBound {
                         elem,
                         sort,
                         domain: Domain::Set(set),
                     }],
-                },
+                }),
                 body: Box::new(body),
             })),
             Err(h @ Halt::Halted(_)) => Err(h),
@@ -818,7 +818,7 @@ impl<'a> Spec<'a> {
                     })
                 })?;
                 Ok(Action::ForEach {
-                    plan,
+                    plan: LoopPlan::Enumerate(plan),
                     body: Box::new(body),
                 })
             }
@@ -856,6 +856,21 @@ impl<'a> Spec<'a> {
         let Some((first, rest)) = envs.split_first() else {
             return self.next_conj(k, st);
         };
+        if let Some(factors) = self.guard_factors(body, first, rest, &st)? {
+            // share the continuation instead of cloning it once per combination. Keep
+            // the factors separate so the slot walk owns packed multiplicity and overflow
+            let mut action = self.looped(|s| s.region(|s| s.next_conj(k, st)))?;
+            for n in factors.into_iter().rev() {
+                let ordinals = (0..n).map(|i| self.tree.int(i)).collect();
+                let set = self.op(self.tree.set(ordinals), id)?;
+                let (plan, _) = self.plan(vec![Domain::Set(CoreVal::Static(set))]);
+                action = Action::ForEach {
+                    plan: LoopPlan::FactoredGuard(plan),
+                    body: Box::new(action),
+                };
+            }
+            return Ok(action);
+        }
         // consing the others in enumeration order leaves the last innermost-first
         let k = rest
             .iter()
@@ -932,9 +947,9 @@ impl<'a> Spec<'a> {
         let (bound, _) = self.bound(Domain::Interval { lo, hi: ways });
         let body = self.looped(|s| s.region(|s| s.next_conj(k, st)))?;
         Ok(Action::ForEach {
-            plan: IterPlan {
+            plan: LoopPlan::Enumerate(IterPlan {
                 bounds: vec![bound],
-            },
+            }),
             body: Box::new(body),
         })
     }

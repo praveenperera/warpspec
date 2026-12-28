@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use warpspec_abi::packed::{MULT_MAX, multiply_copies};
 use warpspec_sema::hir::{Expr, ExprKind, OpId};
 
 use super::action::{Cont, one_path};
@@ -14,7 +15,60 @@ use super::env::{Bound, Callable, Env, FrameId};
 use super::{Halt, Mode, R, Spec, St};
 use crate::pipeline::core_ir::{Action, CoreVal, Seek, action_needs_runtime, action_raises};
 
+/// The number of unconditional paths, only when no statement, test or fault intervenes
+fn copies(action: &Action) -> Option<i32> {
+    match action {
+        Action::Disabled => Some(0),
+        Action::Found => Some(1),
+        Action::Choose(xs) => xs.iter().try_fold(0i32, |n, x| n.checked_add(copies(x)?)),
+        Action::Do(..)
+        | Action::If { .. }
+        | Action::ForEach { .. }
+        | Action::Raise(_)
+        | Action::Generate(_) => None,
+    }
+}
+
 impl<'a> Spec<'a> {
+    /// The factors of an effect-free universal guard proven to overflow the packed count
+    pub(super) fn guard_factors(
+        &mut self,
+        body: &'a Expr,
+        first: &Env<'a>,
+        rest: &[Env<'a>],
+        st: &St,
+    ) -> R<Option<Vec<i32>>> {
+        // ENABLED and fairness need one witness, not a packed successor count
+        if rest.is_empty()
+            || st.mode != Mode::Next
+            || self.witness.is_some()
+            || !self.only_tests(body, first)
+        {
+            return Ok(None);
+        }
+        let done = Rc::new(Cont::Passed(st.primed.iter().flatten().count()));
+        let mut factors = Vec::new();
+        for env in std::iter::once(first).chain(rest.iter().rev()) {
+            let paths = self.trial(|s| s.scoped(body, env, done.clone(), st.clone()));
+            let n = match paths {
+                Ok(a) => copies(&a),
+                Err(h @ Halt::Halted(_)) => return Err(h),
+                Err(Halt::Fails(_) | Halt::Decline(_)) => None,
+            };
+            match n {
+                Some(1) => {}
+                Some(n @ 2..) => factors.push(n),
+                _ => return Ok(None),
+            }
+        }
+        // only overflow delivers one copy to the buffered walk. In-range products
+        // must keep their ordinary slots and the compiler's expansion limit
+        let product = factors
+            .iter()
+            .fold(1, |n, &f| multiply_copies(n, f.cast_unsigned()));
+        Ok((product > MULT_MAX).then_some(factors))
+    }
+
     /// The truth of the guard `e`, tested once before the conjuncts of `k` where that is all
     /// the path from it needs, or none where the walk has to go on from each of its branches
     pub(super) fn guard_test(
