@@ -8,10 +8,11 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::evaluation_order::{Decline, assert_declined};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::AUTO_COLD;
 use crate::harness::{closing, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, check_all_modes, stop_totals, write_spec};
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
@@ -159,7 +160,9 @@ fn nested_choices_count_only_enabled_alternatives() {
     }
 }
 
-fn check_witness(name: &str, predicates: &str, config: &str) {
+/// Checks `Next == x < 3 /\ x' = x + 1` with `predicates` on every backend and storage mode,
+/// expecting the violation of `Inv` whose trace is `violated`, or no error where it is `None`
+fn check_witness(name: &str, predicates: &str, config: &str, violated: Option<&[u64]>) {
     let dir = tempfile::tempdir().unwrap();
     let model = format!(
         r"---- MODULE {name} ----
@@ -171,18 +174,31 @@ Next == x < 3 /\ x' = x + 1
 ====
 "
     );
-    let (tla, cfg) = write_spec(dir.path(), name, &model, config);
-    for backend in BACKENDS {
-        let (code, v) = check(&tla, &cfg, backend);
-        let at = format!("{name} {backend}: {v}");
-        assert_eq!(code, Some(0), "{at}");
-        assert_eq!(v["result"], "ok", "{at}");
-        assert_eq!(
-            ["generated", "distinct", "queue", "depth"].map(|key| v["stats"][key].as_u64()),
-            [4, 4, 0, 4].map(Some),
-            "{at}"
-        );
-    }
+    check_all_modes(dir.path(), name, &model, config, |at, code, v| {
+        let at = format!("{at}: {v}");
+        let (exit, result, states) = match violated {
+            None => (0, "ok", 4),
+            Some(trace) => (12, "violation", trace.len()),
+        };
+        assert_eq!(code, Some(exit), "{at}");
+        assert_eq!(v["result"], result, "{at}");
+        if let Some(trace) = violated {
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), trace.len(), "{at}");
+            for (step, x) in trace.iter().enumerate() {
+                assert_eq!(v["trace"][step]["vars"]["x"], *x, "{at}");
+            }
+        }
+        let totals = stop_totals(v);
+        for (key, want) in [
+            ("generated", states),
+            ("distinct", states),
+            ("queue", 0),
+            ("depth", states),
+        ] {
+            assert_eq!(totals[key], want, "{key}: {at}");
+        }
+    });
 }
 
 #[test]
@@ -191,26 +207,41 @@ fn enabled_needs_one_witness_on_either_side_of_an_assignment() {
         "EnInv",
         r"Inv == x = 3 \/ ENABLED ((\A i \in 1..31 : (TRUE \/ TRUE)) /\ x' = 1)",
         CFG,
+        None,
     );
     check_witness(
         "EnLast",
         r"Inv == x = 3 \/ ENABLED (x' = 1 /\ (\A i \in 1..31 : (TRUE \/ TRUE)))",
         CFG,
+        None,
+    );
+}
+
+/// A witness that exists must also fail an invariant denying it (TLC 2026.12.01: exit 12 at
+/// x = 2 with 3 states generated, 3 distinct and depth 3)
+#[test]
+fn an_enabled_witness_fails_an_invariant_that_denies_it() {
+    check_witness(
+        "EnFail",
+        r"Inv == x < 2 \/ ~ENABLED ((\A i \in 1..31 : (TRUE \/ TRUE)) /\ x' = 1)",
+        CFG,
+        Some(&[0, 1, 2]),
     );
 }
 
 /// At x = 3 no witness exists, so enumerating every guard path would take billions of steps
 #[test]
 fn fairness_checks_enabledness_without_counting_guard_paths() {
-    for width in [30, 31] {
+    for (fairness, width) in [("WF", 30), ("WF", 31), ("SF", 31)] {
         check_witness(
-            &format!("Fair{width}"),
+            &format!("{fairness}{width}"),
             &format!(
                 r"B == (\A i \in 1..{width} : (TRUE \/ TRUE)) /\ x < 3 /\ x' = x + 1
-Spec == Init /\ [][Next]_x /\ WF_x(B)
+Spec == Init /\ [][Next]_x /\ {fairness}_x(B)
 Live == <>(x = 3)"
             ),
             "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+            None,
         );
     }
 }
@@ -399,7 +430,8 @@ fn slots_counting_past_a_u32_are_no_deadlock() {
 
 /// TLC's integers are 32-bit, and `-2147483648 \div -1` leaves them: an ASSUME fails (exit
 /// 10), and Next stops the run with the Integers module's error, exit 255 as in TLC
-/// 2026.11.28 with --tlc-ints
+/// 2026.11.28 with --tlc-ints. Without it the quotient is 2147483648: the interpreter and the
+/// default backend compute it, and a compiled search, whose values are 32-bit, stops
 #[test]
 fn min_int_div_minus_one_is_tlc_s_overflow() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -434,10 +466,20 @@ fn min_int_div_minus_one_is_tlc_s_overflow() {
         "---- MODULE DivRuntime ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x \\in {-2147483647 - 1, 0} /\\ y \\in {-1, 1}\nNext == x' = (IF (x \\div y) > 0 THEN 0 ELSE x) /\\ UNCHANGED y\n====\n",
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in BACKENDS {
+    for backend in EVERY_BACKEND {
         let (code, v) = check(&tla, &cfg, backend);
-        assert_eq!(code, Some(0), "{backend}: {v}");
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        if forced(backend) {
+            assert_eq!(code, Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
+            assert_eq!(v["error"]["cause"]["kind"], "limit", "{backend}: {v}");
+            assert_eq!(v["error"]["cause"]["at"], "capacity", "{backend}: {v}");
+            for part in ["stats", "violation", "trace", "lasso_trace"] {
+                assert!(v[part].is_null(), "{backend} {part}: {v}");
+            }
+        } else {
+            Answer::new(0, (4, 8, 1)).assert(backend, code, &v);
+        }
         let out = run(&[
             "check",
             arg(&tla),
@@ -490,9 +532,11 @@ const INIT_COPIES: [(&str, &str, (u64, u64, u64)); 8] = [
     ),
 ];
 
-/// `_Possible` counts its witnesses in registers it reads through `TLCGetOrDefault`, a Java
-/// method whose operand order the compiled search has not proven
-const POSSIBLE_COUNTS: Decline = Decline::JavaMethod("TLCExt!TLCGetOrDefault");
+/// `_Possible` counts its witnesses in registers, and passes a read of one as an argument that
+/// TLC evaluates at each use, which the compiled search does not reproduce
+const POSSIBLE_COUNTS: Decline = Decline::Generation(
+    "unsupported effect: an argument with effects, which TLC evaluates at each use",
+);
 
 #[test]
 fn init_forks_copies_only_until_every_variable_is_assigned() {
@@ -518,7 +562,12 @@ fn init_forks_copies_only_until_every_variable_is_assigned() {
             ]);
             let v = json(&out);
             if forced(b) {
-                POSSIBLE_COUNTS.assert(&format!("{b} {init}"), out.status.code(), &v);
+                assert_declined(
+                    &format!("{b} {init}"),
+                    out.status.code(),
+                    &v,
+                    POSSIBLE_COUNTS,
+                );
                 continue;
             }
             Answer::new(11, *totals)
@@ -579,7 +628,12 @@ C == PrintT(_Counts)
         ]);
         let v = json(&out);
         if forced(b) {
-            POSSIBLE_COUNTS.assert(&format!("{b} CountVerdict"), out.status.code(), &v);
+            assert_declined(
+                &format!("{b} CountVerdict"),
+                out.status.code(),
+                &v,
+                POSSIBLE_COUNTS,
+            );
         } else {
             let at = format!("{b} CountVerdict");
             Answer::new(10, (1, 5, 1)).assert(&at, out.status.code(), &v);
@@ -599,7 +653,12 @@ C == PrintT(_Counts)
         ]);
         let v = json(&out);
         if forced(b) {
-            POSSIBLE_COUNTS.assert(&format!("{b} InitialBranchCount"), out.status.code(), &v);
+            assert_declined(
+                &format!("{b} InitialBranchCount"),
+                out.status.code(),
+                &v,
+                POSSIBLE_COUNTS,
+            );
             continue;
         }
         let answer = Answer::new(0, (1, 5, 1)).prints(&["[P |-> 5]"]);
@@ -633,6 +692,13 @@ fn default_successor_overflow_keeps_the_module_exit_and_trace() {
                 "--json",
             ]);
             let v = json(&out);
+            if cfg == "Level" && forced(backend) {
+                // Level picks its branch by TLCGet("level"), which no compiled search reads
+                let why =
+                    Decline::Generation(r#"unsupported effect: the named TLC register "level""#);
+                assert_declined(&format!("{backend} {cfg}"), out.status.code(), &v, why);
+                continue;
+            }
             assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
             assert_eq!(v["error"]["kind"], "int_overflow", "{v}");
             assert_eq!(v["error"]["computing"], computing, "{v}");

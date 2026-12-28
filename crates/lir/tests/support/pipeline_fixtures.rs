@@ -252,12 +252,17 @@ pub fn try_module(name: &str) -> Result<VerifiedModule, LowerError> {
 
 /// Request probe code without converting a declined verdict to a probe
 pub fn probe(name: &str) -> ProbeModule {
+    try_probe(name).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// [`probe`], keeping why the pipeline declines it
+pub fn try_probe(name: &str) -> Result<ProbeModule, LowerError> {
     on_fixture_stack(name, || {
-        let package = compile(name, CompileRequest::probe(ProbePlatform::Cpu));
+        let package = try_compile(name, CompileRequest::probe(ProbePlatform::Cpu))?;
         let CompiledArtifact::Probe(m) = package.artifact() else {
             panic!("{name}: expected a probe")
         };
-        m.clone()
+        Ok(m.clone())
     })
 }
 

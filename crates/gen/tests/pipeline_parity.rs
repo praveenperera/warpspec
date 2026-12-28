@@ -362,7 +362,7 @@ fn an_error_in_init_keeps_the_states_before_it() {
         ),
         (
             "InitConstraintFault",
-            Answer::Declines(End::InitError, (1, 2, 1), Decline::Feature),
+            Answer::Compiles(End::InitError, (1, 2, 1)),
             "x = 0",
             "CONSTRAINT Bound",
         ),
@@ -392,7 +392,7 @@ Bound == Key > 0"
         "EXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2\nNext == UNCHANGED x\nKeep == IF x = 2 THEN Assert(FALSE, \"l\u{e9}te\") ELSE TRUE\nInv == TRUE",
         "CONSTRAINT Keep\nINVARIANT Inv",
     )
-    .declines(End::InitError, (2, 3, 1), Decline::Feature);
+    .compiles(End::InitError, (2, 3, 1));
     case(
         "InitUndisturbed",
         r"EXTENDS Integers
@@ -1051,7 +1051,8 @@ All == \A i \in x : i # 3",
 }
 
 /// 2^31 copies of one successor, which neither TLC nor an engine can list, and the counts
-/// either side of the 30 bits a packed count takes
+/// either side of the 30 bits a packed count takes. A universal guard past them compiles as
+/// one factored count, so the first copy is checked before the count overflows
 #[test]
 fn a_fork_past_the_packed_count() {
     let fork = |n: u32| {
@@ -1060,7 +1061,14 @@ fn a_fork_past_the_packed_count() {
             .collect::<Vec<_>>()
             .join("\n    ")
     };
-    for (name, forks) in [("ForkWide", fork(1024)), ("ForkFits", fork(1023))] {
+    for (name, forks) in [
+        ("ForkWide", fork(1024)),
+        ("ForkFits", fork(1023)),
+        (
+            "ForkNested",
+            r"/\ \A i \in 1..31 : (TRUE \/ TRUE)".to_owned(),
+        ),
+    ] {
         let r = case(
             name,
             &format!(
@@ -1071,13 +1079,6 @@ fn a_fork_past_the_packed_count() {
         .compile_only();
         assert!(r.is_ok(), "{name}: {:?}", r.err());
     }
-    let r = case(
-        "ForkNested",
-        "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext ==\n    /\\ \\A i \\in 1..31 : (TRUE \\/ TRUE)\n    /\\ x' = 1\nInv == x = 0",
-        "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
-    )
-    .compile_only();
-    assert_eq!(r.err(), Some(Decline::Budget), "ForkNested");
 }
 
 /// Actions of one name keep their own TLC index
@@ -1276,7 +1277,7 @@ fn regression_specs() {
         ),
         (
             "InternLazyProduct",
-            Answer::Stops(End::Pass, (2, 2, 2), Some(TrapReason::Unsupported)),
+            Answer::Stops(End::Pass, (2, 2, 2), Some(TrapReason::MixedKinds)),
         ),
         ("InternShapes", Answer::Compiles(End::Pass, (107, 152, 9))),
         ("FamilyLoops", Answer::Compiles(End::Pass, (42, 1476, 11))),

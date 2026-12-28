@@ -548,7 +548,6 @@ fn cuda_and_msl_host_builds_agree() {
             "init_prop_error_pruned",
             "live_ewd998_atd",
             "live_init_prune_div",
-            "lm_n4c3",
             "pruned_seq_guard_elem",
             "pruned_seq_guard_fold",
             "pruned_seq_guard_fork",
@@ -556,21 +555,13 @@ fn cuda_and_msl_host_builds_agree() {
         ]
     );
     for (name, reason) in declined.iter() {
-        match *name {
-            "lm_n4c3" => assert!(
-                matches!(reason, DeclineReason::Expansion(_)),
-                "{name}: {reason}"
+        assert!(
+            matches!(
+                reason,
+                DeclineReason::DeviceLiveness(warpspec_lir::meta::ChecksRefusal::PrunedLiveness)
             ),
-            _ => assert!(
-                matches!(
-                    reason,
-                    DeclineReason::DeviceLiveness(
-                        warpspec_lir::meta::ChecksRefusal::PrunedLiveness
-                    )
-                ),
-                "{name}: {reason}"
-            ),
-        }
+            "{name}: {reason}"
+        );
     }
     let compared = compared.into_inner();
     assert!(compared >= 20);
