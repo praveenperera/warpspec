@@ -33,6 +33,7 @@
 //! bound to a wrapper constant of its own (`_TV_MV_p1 = p1`), so no identifier in a value can
 //! name a constant or definition of the spec
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -734,7 +735,7 @@ struct StateCheck<'a> {
     /// The names a report may give it by
     answers: Vec<&'a str>,
     /// Its formula as wrapper text
-    text: &'a str,
+    text: Cow<'a, str>,
 }
 
 /// What TLC checks at every state, in its order: each INVARIANT, then each `[]P` clause of
@@ -743,7 +744,7 @@ fn state_checks<'a>(model: &'a Model, clauses: &'a [Clause]) -> Vec<StateCheck<'
     let invariants = model.cfg.invariants.iter().map(|i| StateCheck {
         label: i.clone(),
         answers: vec![i.as_str()],
-        text: i.as_str(),
+        text: model.cfg.invariant_expr(i),
     });
     let boxes = clauses
         .iter()
@@ -751,7 +752,7 @@ fn state_checks<'a>(model: &'a Model, clauses: &'a [Clause]) -> Vec<StateCheck<'
         .map(|c| StateCheck {
             label: clause_label(c),
             answers: vec![c.name.as_str(), c.property.as_str()],
-            text: c.text.as_str(),
+            text: Cow::Borrowed(&c.text),
         });
     invariants.chain(boxes).collect()
 }
@@ -851,10 +852,10 @@ fn header(info: &SpecInfo, values: &Values) -> String {
 }
 
 /// The config's constants, then the model values, then the behavior unless `own_spec`
-fn cfg_header(model: &Model, values: &Values, own_spec: bool) -> String {
+fn cfg_header(model: &Model, info: &SpecInfo, values: &Values, own_spec: bool) -> String {
     let mut out = String::new();
-    for body in &model.cfg.constants {
-        let _ = writeln!(out, "CONSTANTS\n{}", body.trim_end());
+    for body in model.cfg.bindings(&info.root_name, MODULE) {
+        let _ = writeln!(out, "CONSTANTS\n{body}");
     }
     if !values.0.is_empty() {
         out.push_str("CONSTANTS\n");
@@ -1121,7 +1122,7 @@ pub fn validate_safety(
         }
     }
     module.push_str("====\n");
-    let mut cfg = cfg_header(model, &values, false);
+    let mut cfg = cfg_header(model, &info, &values, false);
     let _ = writeln!(cfg, "CONSTRAINT {MODULE}_Pinned");
     if !invariants.is_empty() {
         let _ = writeln!(cfg, "INVARIANT {}", invariants.join(" "));
@@ -1198,7 +1199,7 @@ pub fn validate_safety(
 
     // run 2: the witness at state N
     let mut module = base;
-    let mut cfg = cfg_header(model, &values, false);
+    let mut cfg = cfg_header(model, &info, &values, false);
     let _ = writeln!(cfg, "CONSTRAINT {MODULE}_Pinned");
     let Some(at) = target else {
         let checks = Checks::default();
@@ -1548,7 +1549,7 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     properties.push(negated);
     module.push_str("====\n");
 
-    let mut cfg = cfg_header(model, &values, true);
+    let mut cfg = cfg_header(model, &info, &values, true);
     if !invariants.is_empty() {
         let _ = writeln!(cfg, "INVARIANT {}", invariants.join(" "));
     }
@@ -1754,7 +1755,7 @@ pub fn validate_prefix(
         "{MODULE}_Pinned == {}\n====",
         pinned_and_after(info.tlc_get, states.len())
     );
-    let mut cfg = cfg_header(model, &values, false);
+    let mut cfg = cfg_header(model, &info, &values, false);
     let _ = writeln!(cfg, "CONSTRAINT {MODULE}_Pinned");
     for (section, names) in [
         ("CONSTRAINT", model.cfg.constraints.as_slice()),
@@ -1865,7 +1866,7 @@ fn deadlock_free(
         pinned(info.tlc_get, path.len())
     );
     module.push_str("====\n");
-    let mut cfg = cfg_header(model, values, false);
+    let mut cfg = cfg_header(model, info, values, false);
     let _ = writeln!(cfg, "CONSTRAINT {MODULE}_Pinned\nCHECK_DEADLOCK TRUE");
     let run = oracle.run(model, dir, &module, &cfg)?;
     let at = location(&run);
@@ -1888,6 +1889,86 @@ fn deadlock_free(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn scoped_override_replays_only_the_configured_initial_state_and_steps() {
+        use crate::verify::trace_validate::cfg::parse_cfg;
+
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
+        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("Fuzz.tla");
+        let replay = |inv: &str, binding: &str, xs: &[u32]| {
+            let cfg = parse_cfg(&format!(
+                "INIT Init NEXT Next INVARIANT Inv CONSTANT ++ = [Fuzz] 10 {binding}"
+            ))
+            .unwrap();
+            let model = Model {
+                spec: &path,
+                cfg: &cfg,
+            };
+            fs::write(
+                &path,
+                format!(
+                    r#"---- MODULE Fuzz ----
+EXTENDS Naturals, TLC
+---- MODULE Z ----
+a ++ b == b
+Out == 1 ++ 2
+====
+INSTANCE Z
+VARIABLE x
+TrueDef == TRUE
+Inv == {inv}
+Init == x = (PrintT("arg") ++ 2)
+Next == x' = x + 1
+====
+"#
+                ),
+            )
+            .unwrap();
+            let trace = SafetyTrace {
+                witness: Witness::Invariant("Inv".into()),
+                search: Search::FirstFailure,
+                steps: xs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| Step {
+                        action: if i == 0 {
+                            Action::Initial
+                        } else {
+                            Action::Named("Next".into())
+                        },
+                        state: State::new(BTreeMap::from([("x".into(), x.to_string())])).unwrap(),
+                    })
+                    .collect(),
+            };
+            validate_safety(&oracle, &model, &trace, work.path())
+        };
+        replay(r"x = 2 /\ Out = 2", "", &[10]).unwrap();
+        for binding in ["Inv = [Fuzz] TRUE", "Inv <- [Fuzz] TrueDef"] {
+            replay("FALSE", binding, &[10]).unwrap();
+        }
+        for binding in [
+            "Inv = [Fuzz] FALSE",
+            "Inv <- TrueDef TrueDef = [Fuzz] FALSE",
+        ] {
+            assert!(matches!(
+                replay("x = 10", binding, &[10]),
+                Err(Failure::Refuted(_))
+            ));
+        }
+        assert!(matches!(
+            replay("x = 0", "", &[2]),
+            Err(Failure::Refuted(_))
+        ));
+        replay("x = 10", "", &[10, 11]).unwrap();
+        assert!(matches!(
+            replay("x = 10", "", &[10, 12]),
+            Err(Failure::Refuted(_))
+        ));
+    }
 
     #[test]
     fn classifies_tlc_verdicts() {

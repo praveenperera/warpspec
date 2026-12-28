@@ -58,7 +58,7 @@ use super::templates::Template;
 use crate::util;
 use crate::verify::suites;
 use crate::verify::trace_validate::oracle::Failure;
-use coverage::{Shortfall, Tally, Terminal, Threshold};
+use coverage::{Shortfall, Tally, Terminal, Threshold, WorkerCoverage};
 
 /// One comparison between a reference run and a warpspec run
 #[derive(
@@ -988,8 +988,8 @@ impl Thresholds {
         let defaults_for = self.min_coverage.is_none().then_some(self.template);
         let min_coverage_pct = match (defaults_for, check) {
             (Some(Template::MixedFailures), Check::ContinueTlc) => 25,
-            // compiled continuation declines runtime effects. With 93 comparisons
-            // per 500 original cases and a wide quarter, expect about 39% overall
+            // compiled continuation declines runtime effects. Cycling through the
+            // original groups with a wide quarter gives about 47–48% coverage
             (Some(Template::TlcgetKey), Check::Continue) => 35,
             // seven of ten forms can require a comparison the interpreter refuses
             // between a finite set and Nat, Int or Seq(Nat)
@@ -1113,6 +1113,8 @@ pub enum RunFacts {
         /// The CPU backend the report names
         backend: Option<String>,
         threads: Option<u32>,
+        workers_ran: Option<u32>,
+        parallel_batches: Option<u64>,
         cache: CacheState,
     },
 }
@@ -1136,6 +1138,8 @@ impl RunFacts {
             Some(r) => RunFacts::Ran {
                 backend: r.backend.clone(),
                 threads: r.threads,
+                workers_ran: r.workers_ran,
+                parallel_batches: r.parallel_batches,
                 cache: r.cache,
             },
         }
@@ -1243,6 +1247,8 @@ pub struct Accounting {
     pub per_check: BTreeMap<Check, CheckSummary>,
     /// Every check's outcomes together
     pub comparisons: Tally,
+    /// Participation on matched runs of each multi-worker check
+    pub workers: BTreeMap<Check, WorkerCoverage>,
     /// Why the campaign fails: each mismatching check, and each mandatory check under the
     /// threshold
     pub failures: Vec<String>,
@@ -1275,6 +1281,11 @@ impl Accounting {
             })
             .collect();
         let mut no_workers = 0;
+        let mut workers: BTreeMap<_, _> = per_check
+            .iter()
+            .filter(|(_, s)| s.mode.threads.is_some_and(|n| n > 1))
+            .map(|(&c, _)| (c, WorkerCoverage::default()))
+            .collect();
         let mut wide = BTreeMap::<Check, Tally>::new();
         for r in results {
             let is_wide = thresholds.template.is_wide(r.spec_seed);
@@ -1302,6 +1313,15 @@ impl Accounting {
                 }
                 *s.actual_backend.entry(rec.run.backend_label()).or_default() += 1;
                 if rec.result.terminal() == Terminal::Matched {
+                    if let RunFacts::Ran {
+                        workers_ran: Some(peak),
+                        parallel_batches: Some(batches),
+                        ..
+                    } = rec.run
+                        && let Some(coverage) = workers.get_mut(c)
+                    {
+                        coverage.record(peak, batches);
+                    }
                     *s.matched_backend
                         .entry(rec.run.backend_label())
                         .or_default() += 1;
@@ -1336,6 +1356,18 @@ impl Accounting {
             }
             if s.mandatory {
                 s.shortfall = s.threshold.shortfall(&s.outcomes);
+                // a helper can miss a short batch, so require sharing across the
+                // campaign, not on any particular model
+                if s.shortfall.is_none()
+                    && let Some(coverage) = workers.get(c)
+                    && let Some(w) = wide.get(c)
+                    && w.attempted() > 0
+                    && coverage.parallel_runs == 0
+                {
+                    s.shortfall = Some(Shortfall::NoParallelDispatch {
+                        wide_attempts: w.attempted(),
+                    });
+                }
                 // a wide frontier must not hide wholesale refusals of the original
                 // models. Only the worker check can require exclusively wide inputs
                 if s.shortfall.is_none()
@@ -1360,6 +1392,7 @@ impl Accounting {
             threshold: thresholds.standard(),
             per_check,
             comparisons,
+            workers,
             failures,
         }
     }
@@ -1896,6 +1929,17 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         c.skipped(),
         summary["totals"]
     ));
+    for (check, workers) in &accounting.workers {
+        util::say(&format!(
+            "fuzz diff: {check}: {} measured matches, {} parallel runs, {} shared batches, peak workers {}",
+            workers.measured_runs,
+            workers.parallel_runs,
+            workers.parallel_batches,
+            workers
+                .max_workers_ran
+                .map_or_else(|| "unmeasured".into(), |n| n.to_string())
+        ));
+    }
     for f in &accounting.failures {
         util::say(&format!("fuzz diff: FAIL {f}"));
     }
@@ -1953,6 +1997,7 @@ fn summarize(
         "failures": accounting.failures,
         "threshold": accounting.threshold,
         "comparisons": accounting.comparisons,
+        "workers": accounting.workers,
         "totals": totals,
         "per_check": accounting.per_check,
         "features": features,
@@ -2941,6 +2986,65 @@ mod tests {
     }
 
     #[test]
+    fn worker_coverage_requires_a_shared_batch_per_backend_not_per_spec() {
+        let template = Template::Temporal;
+        for check in [Check::Threads, Check::ThreadsJit, Check::ThreadsInterp] {
+            let account = |rows: &[SpecResult]| {
+                Accounting::of(
+                    &[check],
+                    &BTreeSet::from([check]),
+                    Thresholds {
+                        template,
+                        ..threshold()
+                    },
+                    rows,
+                )
+            };
+            let row = |index, peak, batches| {
+                let mut row = spec([(check, CheckResult::Agree)]);
+                row.spec_seed = template.case_seed(42, index);
+                row.checks.get_mut(&check).unwrap().run = RunFacts::Ran {
+                    backend: Some(check.mode().requested_backend.name().into()),
+                    threads: Some(4),
+                    workers_ran: Some(peak),
+                    parallel_batches: Some(batches),
+                    cache: CacheState::Unreported,
+                };
+                row
+            };
+            let mut rows = vec![row(1, 1, 0)];
+            assert!(account(&rows).passed());
+            rows.push(row(3, 1, 0));
+            let serial = account(&rows);
+            assert!(!serial.passed());
+            assert_eq!(
+                serial.per_check[&check].shortfall,
+                Some(Shortfall::NoParallelDispatch { wide_attempts: 1 })
+            );
+            rows.push(row(7, 3, 5));
+            rows.push(row(11, 2, 1));
+            let shared = account(&rows);
+            assert!(shared.passed());
+            assert_eq!(
+                shared.workers[&check],
+                WorkerCoverage {
+                    measured_runs: 4,
+                    parallel_runs: 2,
+                    max_workers_ran: Some(3),
+                    parallel_batches: 6,
+                }
+            );
+            for row in &mut rows[2..] {
+                row.checks.get_mut(&check).unwrap().result = unanswered(Unanswered::Tlc);
+            }
+            assert_eq!(
+                account(&rows).per_check[&check].shortfall,
+                Some(Shortfall::NoParallelDispatch { wide_attempts: 3 })
+            );
+        }
+    }
+
+    #[test]
     fn serial_searches_never_satisfy_the_worker_count() {
         let check = Check::ThreadsInterp;
         for template in [Template::Temporal, Template::TlcgetKey] {
@@ -2965,6 +3069,13 @@ mod tests {
                     .case_seed(42, if template == Template::Temporal { 3 } else { 0 }),
                 ..spec([(check, CheckResult::Agree)])
             });
+            rows.last_mut().unwrap().checks.get_mut(&check).unwrap().run = RunFacts::Ran {
+                backend: Some("interp".into()),
+                threads: Some(4),
+                workers_ran: Some(2),
+                parallel_batches: Some(1),
+                cache: CacheState::Unreported,
+            };
             let summary = account(&rows);
             assert!(summary.passed());
             assert_eq!(summary.comparisons.matched(), 1);

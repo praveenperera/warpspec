@@ -1,6 +1,8 @@
 //! The parts of a TLC config the trace validator keeps, rewrites or drops, read with
 //! `warpspec-syntax`'s config parser, which reads a config as TLC does
 
+use std::borrow::Cow;
+
 use warpspec_syntax::cfg::{self, Constant, Value};
 
 /// How the config gives the behavior: `INIT` and `NEXT`, or a `SPECIFICATION` formula
@@ -10,22 +12,10 @@ pub enum Behavior {
     Specification(String),
 }
 
-/// A `CONSTANT name <- by` entry, which makes TLC use the definition of `by` for `name`
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Replacement {
-    pub name: String,
-    /// The module whose `name` it replaces, for `name <- [M] by`
-    pub module: Option<String>,
-    pub by: String,
-}
-
 /// The parts of a TLC config the validator needs
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlcCfg {
-    /// Each `CONSTANT` entry, written back as config text
-    pub constants: Vec<String>,
-    /// The `<-` entries among the constants
-    pub replacements: Vec<Replacement>,
+    constants: Vec<Constant>,
     pub behavior: Behavior,
     /// `INVARIANT` names in config order
     pub invariants: Vec<String>,
@@ -62,12 +52,57 @@ fn value(v: &Value) -> String {
     }
 }
 
-fn scope(module: Option<&cfg::Name>) -> String {
-    module.map_or_else(String::new, |m| format!("[{}] ", m.name))
+impl TlcCfg {
+    /// TLC checks the invariant definition's body, not a scoped override of calls to it
+    pub(super) fn invariant_expr<'a>(&self, name: &'a str) -> Cow<'a, str> {
+        let definition = self.replacement(name, None).unwrap_or(name);
+        let scoped = self.constants.iter().any(|entry| {
+            entry.name().as_str() == definition
+                && match entry {
+                    Constant::Value { module, .. }
+                    | Constant::Replace { module, .. }
+                    | Constant::Point { module, .. } => module.is_some(),
+                }
+        });
+        if scoped {
+            // the whole-body selector bypasses the binding without changing other calls
+            Cow::Owned(format!("{definition}!:"))
+        } else {
+            Cow::Borrowed(name)
+        }
+    }
+
+    /// The definition that replaces `name` in its original module
+    pub(super) fn replacement(&self, name: &str, home: Option<&str>) -> Option<&str> {
+        self.constants.iter().find_map(|entry| match entry {
+            Constant::Replace {
+                name: target,
+                module,
+                by,
+            } if target.as_str() == name
+                && module.as_ref().is_none_or(|m| Some(m.as_str()) == home) =>
+            {
+                Some(by.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    /// Render bindings for a renamed root without changing imported modules or values
+    pub(super) fn bindings(&self, root: &str, wrapper: &str) -> impl Iterator<Item = String> {
+        self.constants
+            .iter()
+            .map(move |c| constant(c, root, wrapper))
+    }
 }
 
 /// A `CONSTANT` entry as config text
-fn constant(c: &Constant) -> String {
+fn constant(c: &Constant, root: &str, wrapper: &str) -> String {
+    let scope = |module: Option<&cfg::Name>| match module {
+        Some(m) if m.as_str() == root => format!("[{wrapper}] "),
+        Some(m) => format!("[{m}] "),
+        None => String::new(),
+    };
     match c {
         Constant::Value {
             name,
@@ -113,19 +148,7 @@ pub fn parse_cfg(text: &str) -> Result<TlcCfg, String> {
         _ => return Err("the config has neither SPECIFICATION nor INIT and NEXT".into()),
     };
     Ok(TlcCfg {
-        constants: config.constants.iter().map(constant).collect(),
-        replacements: config
-            .constants
-            .iter()
-            .filter_map(|c| match c {
-                Constant::Replace { name, module, by } => Some(Replacement {
-                    name: name.name.clone(),
-                    module: module.as_ref().map(|m| m.name.clone()),
-                    by: by.name.clone(),
-                }),
-                _ => None,
-            })
-            .collect(),
+        constants: config.constants,
         behavior,
         invariants: names(&config.invariants),
         properties: names(&config.properties),
@@ -162,7 +185,7 @@ mod tests {
         assert_eq!(cfg.symmetry.as_deref(), Some("Perms"));
         assert_eq!(cfg.view.as_deref(), Some("Seen"));
         assert_eq!(
-            cfg.constants,
+            cfg.bindings("Root", "_TV").collect::<Vec<_>>(),
             [
                 "Procs = {p1, p2}",
                 "N = 3",
@@ -171,14 +194,7 @@ mod tests {
                 "G = [M] g"
             ]
         );
-        assert_eq!(
-            cfg.replacements,
-            [Replacement {
-                name: "F".into(),
-                module: None,
-                by: "Def".into()
-            }]
-        );
+        assert_eq!(cfg.replacement("F", None), Some("Def"));
         assert!(!cfg.check_deadlock);
         let plain = parse_cfg("INIT Init NEXT Next").expect("parses");
         assert!(plain.check_deadlock);
@@ -188,7 +204,10 @@ mod tests {
     #[test]
     fn reads_a_keyword_after_an_equals_sign_as_a_model_value() {
         let cfg = parse_cfg("CONSTANT A = NEXT\nINIT Init\nNEXT Next\n").expect("parses");
-        assert_eq!(cfg.constants, ["A = NEXT"]);
+        assert_eq!(
+            cfg.bindings("Root", "_TV").collect::<Vec<_>>(),
+            ["A = NEXT"]
+        );
         assert_eq!(
             cfg.behavior,
             Behavior::InitNext {
@@ -196,6 +215,31 @@ mod tests {
                 next: "Next".into()
             }
         );
+    }
+
+    #[test]
+    fn only_the_root_scope_follows_the_replay_module() {
+        let cfg = parse_cfg(
+            "INIT Init NEXT Next CONSTANTS ++ = [Fuzz] 10 F(1) = [Fuzz] \"[Fuzz]\" \
+             G <- [Fuzz] Def H <- [Inner] Fuzz K = Fuzz",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.bindings("Fuzz", "_TV").collect::<Vec<_>>(),
+            [
+                "++ = [_TV] 10",
+                "F(1) = [_TV] \"[Fuzz]\"",
+                "G <- [_TV] Def",
+                "H <- [Inner] Fuzz",
+                "K = Fuzz"
+            ]
+        );
+        assert_eq!(cfg.replacement("G", Some("Fuzz")), Some("Def"));
+        assert_eq!(cfg.replacement("G", Some("Inner")), None);
+        assert_eq!(cfg.invariant_expr("G"), "G!:");
+        assert_eq!(cfg.invariant_expr("K"), "K");
+        let alias = parse_cfg("INIT I NEXT N CONSTANT Inv <- P P = [Fuzz] TRUE").unwrap();
+        assert_eq!(alias.invariant_expr("Inv"), "P!:");
     }
 
     #[test]

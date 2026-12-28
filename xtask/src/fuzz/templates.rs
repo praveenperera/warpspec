@@ -1347,6 +1347,8 @@ impl Template {
         match self {
             // cycle the high two bits so every fourth case exercises a wide safety search
             Self::Temporal => (seed & !TEMPORAL_STRATUM) | (index << 62),
+            // reserve one in eight cases for a wide search on all three backends
+            Self::InitOrder | Self::Multiplicity | Self::BagQueries => (seed & !7) | (index & 7),
             Self::TlcgetKey if index.is_multiple_of(4) => seed | WIDE_KEY,
             Self::TlcgetKey => {
                 // cycle through the original groups independently of the wide cases.
@@ -1365,6 +1367,7 @@ impl Template {
         match self {
             Self::Temporal => seed & TEMPORAL_STRATUM == TEMPORAL_STRATUM,
             Self::TlcgetKey => seed & WIDE_KEY != 0,
+            Self::InitOrder | Self::Multiplicity | Self::BagQueries => seed % 8 == 3,
             _ => false,
         }
     }
@@ -1383,6 +1386,8 @@ impl Template {
             Template::ModuleOverrides => module_overrides_spec(&mut rng),
             Template::Symmetry => symmetry_spec(&mut rng),
             Template::HostileText => hostile_spec(&mut rng),
+            Template::Multiplicity if self.is_wide(seed) => argument_action(&mut rng, true),
+            Template::Multiplicity if seed % 8 == 4 => argument_action(&mut rng, false),
             Template::Multiplicity => multiplicity_spec(&mut rng),
             Template::RuntimeSetTuple => runtime_set_tuple_spec(&mut rng),
             Template::LazyFunction => lazy_function_spec(&mut rng),
@@ -1400,8 +1405,11 @@ impl Template {
             Template::RuntimeClassSet => runtime_class_set_spec(&mut rng),
             Template::SetQuantifier => set_quantifier_spec(&mut rng),
             Template::Bitwise => bitwise(&mut rng),
+            Template::BagQueries if self.is_wide(seed) => malformed_bag(&mut rng),
+            Template::BagQueries if seed % 8 == 4 => discarded_bag(&mut rng),
             Template::BagQueries => bag_queries(&mut rng),
             Template::QueryOverflow => query_overflow(&mut rng),
+            Template::InitOrder if self.is_wide(seed) => wide_init(&mut rng),
             Template::InitOrder => init_order(&mut rng),
             Template::PrunedAction => pruned_action(&mut rng),
             Template::FilterFault => filter_fault(&mut rng),
@@ -1516,6 +1524,41 @@ fn draw_boundary(rng: &mut Rng) -> bool {
     }
 }
 
+// exceed the compiled search's serial cutoff even at one successor per parent
+fn wide_width(rng: &mut Rng) -> i64 {
+    rng.range(3072, 4096)
+}
+
+fn malformed_bag(rng: &mut Rng) -> TextSpec {
+    let width = wide_width(rng);
+    small_case(
+        ", Bags",
+        format!(
+            r"Init == x \in 1..{width}
+Next == x <= 2 * {width} /\ x' = x + {width}
+B == <<x, FALSE>>
+Inv == ~IsABag(B) /\ BagToSet(B) = {{1, 2}}"
+        ),
+        "INVARIANT Inv\n",
+        false,
+        "malformed_bag_to_set",
+    )
+}
+
+fn discarded_bag(rng: &mut Rng) -> TextSpec {
+    let bound = rng.pick(&["x", "<<x>>", r#""s""#, r"{1}, j \in x"]);
+    small_case(
+        ", Sequences, Bags",
+        format!(
+            r"Init == x = 1
+Next == x' = Head(<<1, BagToSet([i \in {bound} |-> 1])>>)"
+        ),
+        "",
+        false,
+        "non_set_bag_step",
+    )
+}
+
 fn bag_queries(rng: &mut Rng) -> TextSpec {
     if draw_boundary(rng) {
         let (bound, domain) =
@@ -1601,6 +1644,23 @@ Next == ({expr}) > 0 /\ UNCHANGED x"
     spec.features
         .insert(if overflow { "overflow" } else { "exact_fit" });
     spec
+}
+
+// unlike ENABLED in Init, overlapping choices also exercise compiled worker pools
+fn wide_init(rng: &mut Rng) -> TextSpec {
+    let n = wide_width(rng);
+    small_case(
+        "",
+        format!(
+            r"Init == x \in 1..{n} \/ x \in {n}..({n} + 2)
+Keep == x <= {n}
+Next == \E i \in 1..8 : x' = 1 + ((x + i) % {n})
+Inv == x <= {n} + 2"
+        ),
+        "CONSTRAINT Keep\nINVARIANT Inv\n",
+        false,
+        "wide_init",
+    )
 }
 
 fn init_order(rng: &mut Rng) -> TextSpec {
@@ -3020,6 +3080,32 @@ fn fork_width(rng: &mut Rng) -> i64 {
     rng.range(bits - 1, bits + 1)
 }
 
+fn argument_action(rng: &mut Rng, wide: bool) -> TextSpec {
+    let (feature, init, limit, alternative) = if wide {
+        let n = wide_width(rng);
+        ("argument_paths", format!(r"x \in 1..{n}"), n, "x >= 0")
+    } else {
+        let (feature, alternative) = *rng.pick(&[
+            ("argument_assert", r#"Assert(FALSE, "unreachable")"#),
+            ("argument_print", "PrintT(x)"),
+        ]);
+        (feature, "x = 0".into(), rng.range(2, 6), alternative)
+    };
+    // demanding the value first must not reopen either alternative as an action
+    small_case(
+        "",
+        format!(
+            r"Q(t) == t
+P(d) == (d = TRUE) /\ ((d /\ x' = x+1) \/ (Q(d) /\ x' = x+2))
+Init == {init}
+Next == x <= {limit} /\ P(x >= 0 \/ {alternative})"
+        ),
+        "",
+        false,
+        feature,
+    )
+}
+
 fn multiplicity_spec(rng: &mut Rng) -> TextSpec {
     if draw_boundary(rng) {
         let width = fork_width(rng);
@@ -4203,7 +4289,7 @@ Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
 // read the final counts after expanding a wide frontier without serializing
 // the search on a register. Several parents may claim the same successor
 fn wide_tlcget(rng: &mut Rng) -> TextSpec {
-    let width = rng.range(40, 80);
+    let width = wide_width(rng);
     let targets = rng.range(1, width);
     let distinct = width + targets;
     let mut case = small_case(
@@ -5249,7 +5335,7 @@ Taut == IF TRUE THEN TRUE ELSE <>FALSE
 // full liveness graphs need serial expansion. These state and action properties
 // instead reach a wide frontier before a possible failure on the next step
 fn wide_temporal(rng: &mut Rng) -> TextSpec {
-    let width = rng.range(40, 80);
+    let width = wide_width(rng);
     let target = if rng.chance(1, 2) {
         width + rng.range(1, width)
     } else {
@@ -5970,6 +6056,25 @@ mod tests {
     }
 
     #[test]
+    fn worker_campaigns_keep_wide_and_original_cases() {
+        for (template, feature) in [
+            (Template::InitOrder, "wide_init"),
+            (Template::Multiplicity, "argument_paths"),
+            (Template::BagQueries, "malformed_bag_to_set"),
+        ] {
+            let wide: Vec<_> = (0..25)
+                .filter(|&index| {
+                    let seed = template.case_seed(7919, index);
+                    let case = template.generate(seed).unwrap();
+                    assert_eq!(template.is_wide(seed), case.features.contains(feature));
+                    template.is_wide(seed)
+                })
+                .collect();
+            assert_eq!(wide, [3, 11, 19]);
+        }
+    }
+
+    #[test]
     fn temporal_campaigns_include_wide_frontiers_at_fixed_indices() {
         for campaign in [42, 100, 15838, 31676, 55433, 10891816] {
             let wide: Vec<_> = (0..25)
@@ -6237,6 +6342,9 @@ mod tests {
         assert!(features(Template::RuntimeClassSet).contains("empty_interval_record"));
         let m = features(Template::Multiplicity);
         for f in [
+            "argument_paths",
+            "argument_assert",
+            "argument_print",
             "packed_successor",
             "packed_disabled",
             "packed_enabled",
@@ -6277,6 +6385,8 @@ mod tests {
             (
                 Template::BagQueries,
                 &[
+                    "malformed_bag_to_set",
+                    "non_set_bag_step",
                     "bag_to_set",
                     "discarded_bag_to_set",
                     "bag_lookup",

@@ -11,6 +11,24 @@ use std::fmt;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Measured worker participation on matching runs, excluding unmeasured startup results
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct WorkerCoverage {
+    pub measured_runs: u64,
+    pub max_workers_ran: Option<u32>,
+    pub parallel_batches: u64,
+    pub parallel_runs: u64,
+}
+
+impl WorkerCoverage {
+    pub(super) fn record(&mut self, workers: u32, batches: u64) {
+        self.measured_runs = self.measured_runs.saturating_add(1);
+        self.max_workers_ran = self.max_workers_ran.max(Some(workers));
+        self.parallel_batches = self.parallel_batches.saturating_add(batches);
+        self.parallel_runs = self.parallel_runs.saturating_add(u64::from(batches > 0));
+    }
+}
+
 /// How one comparison ended
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -241,6 +259,10 @@ pub enum Shortfall {
     NoOriginalComparisons {
         attempted: u64,
     },
+    /// Wide searches ran but no matching run shared work
+    NoParallelDispatch {
+        wide_attempts: u64,
+    },
     TooFewComparisons {
         compared: u64,
         min: u64,
@@ -264,6 +286,10 @@ impl fmt::Display for Shortfall {
                     "0 comparisons of {attempted} original cases; only wide searches compared"
                 )
             }
+            Shortfall::NoParallelDispatch { wide_attempts } => write!(
+                f,
+                "{wide_attempts} wide searches attempted, no matching run reported workers_ran >= 2 and parallel_batches > 0"
+            ),
             Shortfall::TooFewComparisons { compared, min } => {
                 write!(f, "{compared} comparisons, fewer than the minimum {min}")
             }

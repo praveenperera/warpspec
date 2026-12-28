@@ -75,6 +75,8 @@ struct RootCopy {
 /// The spec's variables, operators, PROPERTY clauses and root module
 #[derive(Clone, Debug)]
 pub struct SpecInfo {
+    /// Original module name used by scoped configuration bindings
+    pub(super) root_name: String,
     /// Every variable in scope of the root module
     pub variables: BTreeSet<String>,
     /// Each operator in scope with its arity
@@ -280,12 +282,10 @@ impl<'a> Splitter<'a> {
                 .definition(&current)
                 .and_then(|d| d.defined_in())
                 .map(|m| m.name().to_string());
-            let Some(r) = self.cfg.replacements.iter().find(|r| {
-                r.name == current && (r.module.is_none() || r.module.as_ref() == home.as_ref())
-            }) else {
+            let Some(by) = self.cfg.replacement(&current, home.as_deref()) else {
                 return Ok(current);
             };
-            current = r.by.clone();
+            current = by.to_owned();
         }
         Err(format!("the config replaces {name} in a cycle"))
     }
@@ -755,6 +755,7 @@ impl SpecInfo {
         };
 
         let mut info = Self {
+            root_name: root.name().to_string(),
             variables: root.variables().into_iter().map(|v| v.name).collect(),
             arities: root
                 .definitions()
