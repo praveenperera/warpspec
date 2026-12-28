@@ -737,8 +737,21 @@ fn a_prime_in_init_fails_where_tlc_reaches_it() {
         )
     };
     let cfg = "INIT Init\nNEXT Next\n";
-    for part in ["~(x' = 1)", "IF x' = 1 THEN TRUE ELSE TRUE", "UNCHANGED x"] {
-        assert_stops(&spec(part), cfg, &[], 75);
+    for (part, why) in [
+        ("~(x' = 1)", "a primed variable outside an action"),
+        (
+            "IF x' = 1 THEN TRUE ELSE TRUE",
+            "a primed variable outside an action",
+        ),
+        ("UNCHANGED x", "a primed expression outside an action"),
+    ] {
+        audit::assert_verdict_declined(
+            part,
+            &spec(part),
+            cfg,
+            Stop::Generation(why),
+            audit::Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
+        );
     }
     for part in ["x = 1 => x' = 1", "x = 1 => UNCHANGED x"] {
         for b in BACKENDS {

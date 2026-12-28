@@ -1155,6 +1155,13 @@ impl<'p> Machine<'p> {
             // exception (exit 75 in Next) rather than a module EvalException: an argument that
             // is no string or nonnegative integer, and a register never set
             BuiltinId::TlcGet => match ev(0)? {
+                // constants and assumptions have no incoming action (TLCGetSet.Action.UNKNOWN)
+                Value::Str(s)
+                    if s.as_str() == "action"
+                        && self.stage.get() == crate::eval::Stage::Startup =>
+                {
+                    self.spec_entry_record(&crate::java::unnamed_action())
+                }
                 Value::Str(s) if self.startup.splitting.get() && s.as_str() == "duration" => {
                     Ok(Value::Int(0))
                 }

@@ -768,7 +768,7 @@ impl<'a> Step<'a> {
     }
 
     /// The spec's `.tla` and `.cfg`
-    fn spec(&self) -> (String, String) {
+    pub(crate) fn spec(&self) -> (String, String) {
         let (vars, init, next) = match self.f {
             None => ("v".to_string(), "v = 0".to_string(), "v' = 1".to_string()),
             Some((f0, f1)) => (

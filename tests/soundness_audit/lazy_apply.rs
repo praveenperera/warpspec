@@ -8,12 +8,31 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{
-    Answer, Decline, assert_answer, assert_declined, check_all_modes_declined, forces_compiled,
+    Answer, Decline, Refusals, assert_answer, assert_declined, check_all_modes_declined,
+    forces_compiled,
 };
 use crate::harness::{counts, json, run};
 use crate::support::{
-    BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, check_all_modes_printing,
-    steps_follow_tlc, write_spec,
+    BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, steps_follow_tlc, write_spec,
+};
+
+// the same key can fail or succeed after TLC converts the shared FcnLambdaValue
+const EXTRA_KEY: Decline = Decline::Runner(
+    "applying a function TLC may hold unbuilt at <<{}, 1, 2>>, outside its domain, which TLC answers by whether it has normalized the function",
+);
+const UNNORMALIZED: Refusals = Refusals::same(EXTRA_KEY);
+const WRONG_WIDTH: Refusals = Refusals::same(Decline::Runner(
+    "applying a function of 2 bounds at a tuple of length 3",
+));
+pub(crate) const MODEL_KEY: Refusals = Refusals {
+    compiled: Decline::Runner("comparison of mixed value kinds depends on TLC's Java class order"),
+    ..Refusals::same(Decline::Runner(
+        "applying a function TLC may hold unbuilt at m, outside its domain, which TLC answers by whether it has normalized the function",
+    ))
+};
+const SET_ORDER: Refusals = Refusals {
+    compiled: Decline::SetOrder,
+    ..MODEL_KEY
 };
 
 const UNBUILT: Decline = Decline::Runner("unsupported construct in compiled model");
@@ -782,14 +801,13 @@ fn applications_through_except_and_nesting_stay_lazy() {
 #[test]
 fn a_long_tuple_applies_the_first_keys_of_a_lazy_function() {
     let dir = tempfile::tempdir().unwrap();
-    steps_follow_tlc(
-        dir.path(),
-        &[Step::new(
-            "ApplyLazyListDomainWrongLength",
-            r"[i \in {1}, j \in {2} |-> 1][<<1,2,v>>] = 1",
-            Tlc::Holds((2, 3, 2)),
-        )],
+    let case = Step::new(
+        "ApplyLazyListDomainWrongLength",
+        r"[i \in {1}, j \in {2} |-> 1][<<1,2,v>>] = 1",
+        Tlc::Holds((2, 3, 2)),
     );
+    let (tla, cfg) = case.spec();
+    WRONG_WIDTH.check(dir.path(), case.name, &tla, &cfg);
 }
 
 /// TLC 2.19 evaluates a function constructor's lazy bound expression once and reuses that
@@ -1000,16 +1018,31 @@ Inv == IF v = 0 THEN TRUE ELSE [F EXCEPT ![m] = 1][{}] = 0",
         ),
     ];
     for (name, defs) in eval_err_cases {
-        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
-            assert_eq!(code, Some(76), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("trace");
-            assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
-        });
+        let tla = module(name, defs);
+        let why = match name {
+            "NormalizedFnRepro" | "NormalizedFnLet" => {
+                let trace = [json!({"v":"0"}), json!({"v":"1"})];
+                let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+                crate::gen_error_class::check_every_mode(
+                    dir.path(),
+                    name,
+                    &tla,
+                    cfg,
+                    |at, code, v| {
+                        assert_answer(at, code, v, &want);
+                    },
+                );
+                continue;
+            }
+            "NormalizedFnSubsetExceptUnnorm" => MODEL_KEY,
+            "NormalizedFnFuncSetMem" => Refusals {
+                compiled: UNBUILT,
+                ..UNNORMALIZED
+            },
+            "NormalizedFnSetEq" | "NormalizedFnChoose" | "NormalizedFnAlias" => UNNORMALIZED,
+            _ => unreachable!(),
+        };
+        why.check(dir.path(), name, &tla, cfg);
     }
 
     // cases where TLC exits 0 (2 distinct, 2 generated, depth 2)
@@ -1040,11 +1073,15 @@ Inv == IF v = 0 THEN TRUE ELSE F[<<{},1,2>>] = 0",
         ),
     ];
     for (name, defs) in pass_cases {
-        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(v["result"], "ok", "{at}: {v}");
-            assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
-        });
+        let why = match name {
+            "NormalizedFnStateDepControl" => WRONG_WIDTH,
+            "NormalizedFnUnnormSubsetMulti" => UNNORMALIZED,
+            "NormalizedFnSubsetExcept"
+            | "NormalizedFnSubsetExceptDomain"
+            | "NormalizedFnLetSubsetExcept" => MODEL_KEY,
+            _ => unreachable!(),
+        };
+        why.check(dir.path(), name, &module(name, defs), cfg);
     }
 
     // conditional cross-state normalization of a cached lazy constant function refuses cleanly
@@ -1053,21 +1090,7 @@ Inv == IF v = 0 THEN TRUE ELSE F[<<{},1,2>>] = 0",
         r"F == [i \in SUBSET {1} |-> 0]
 Inv == IF v = 0 THEN F = F ELSE [F EXCEPT ![m] = 1][{}] = 0",
     );
-    let (spec, conf) = write_spec(dir.path(), "NormalizedFnCondRefusal", &refusal_tla, cfg);
-    for b in BACKENDS {
-        let out = run(&[
-            "check",
-            arg(&spec),
-            arg(&conf),
-            "--cpu",
-            "--cpu-backend",
-            b,
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "cond refusal {b}: {v}");
-        assert_eq!(v["result"], "stopped", "cond refusal {b}: {v}");
-    }
+    MODEL_KEY.check(dir.path(), "NormalizedFnCondRefusal", &refusal_tla, cfg);
 }
 
 /// TLC normalizes a cached `FcnLambdaValue` a state variable holds when it fingerprints the
@@ -1091,29 +1114,13 @@ fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
         )
     };
     let two = r"F == [i \in SUBSET {1}, j \in {1} |-> 0]";
-    let fv = "(<<{}, 1>> :> 0 @@ <<{1}, 1>> :> 0)";
-    let errs = [
-        ("GlobalKeepMember", r"f \in {F}", fv.to_string()),
-        (
-            "GlobalMemberEnriched",
-            r"f \in {F, <<>>}",
-            "<<>>".to_string(),
-        ),
-        ("GlobalMemberTuple", r"f \in {<<F>>}", format!("<<{fv}>>")),
-    ];
-    for (name, init, f0) in errs {
+    for (name, init) in [
+        ("GlobalKeepMember", r"f \in {F}"),
+        ("GlobalMemberEnriched", r"f \in {F, <<>>}"),
+        ("GlobalMemberTuple", r"f \in {<<F>>}"),
+    ] {
         let tla = module(name, init, r"F[<<{}, 1, 2>>] = 0", two);
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            assert_eq!(code, Some(76), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("trace");
-            assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["f"], json!(f0), "{at}: {v}");
-        });
+        UNNORMALIZED.check(dir.path(), name, &tla, cfg);
     }
     let name = "ExceptAfterMemberFingerprint";
     let tla = module(
@@ -1122,11 +1129,7 @@ fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
         r"[F EXCEPT ![m] = 1][{}] = 0",
         r"F == [i \in SUBSET {1} |-> 0]",
     );
-    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-        assert_eq!(code, Some(0), "{at}: {v}");
-        assert_eq!(v["result"], "ok", "{at}: {v}");
-        assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
-    });
+    MODEL_KEY.check(dir.path(), name, &tla, cfg);
 }
 
 /// A state's fingerprint normalizes what it stores only once the action that built it and
@@ -1135,7 +1138,6 @@ fn a_member_a_state_stores_is_normalized_when_the_state_is_fingerprinted() {
 /// The first application must see the original domain even if the same function is stored
 #[test]
 fn a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain() {
-    use crate::gen_error_class::Answer as Expected;
     let dir = tempfile::tempdir().expect("temp dir");
     let module = |name: &str, defs: &str, init: &str, next: &str| {
         format!(
@@ -1189,21 +1191,30 @@ fn a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain() {
         let cfg = format!(
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n{extra}"
         );
-        let (spec, conf) = write_spec(dir.path(), name, &module(name, &defs, init, next), &cfg);
-        let expected = match name {
-            "PreFingerprintInit" | "PreFingerprintNext" => Expected::new(0, (2, 2, 2)),
-            "ExceptBeforeFingerprint" => Expected::new(75, (0, 0, 0)),
-            "ExceptBeforeNextFingerprint" => {
-                Expected::new(75, (1, 1, 1)).trace(&["f = <<>>, v = 0"])
-            }
-            "ExceptBeforeConstraintFingerprint" => {
-                Expected::new(255, (1, 1, 1)).trace(&["f = ({} :> 0 @@ {1} :> 0), v = 0"])
-            }
+        let why = match name {
+            "PreFingerprintInit" => Refusals {
+                compiled: Decline::Generation(
+                    "no state the search generates gives variable v a value",
+                ),
+                ..UNNORMALIZED
+            },
+            "PreFingerprintNext" => UNNORMALIZED,
+            "ExceptBeforeFingerprint" => Refusals {
+                compiled: Decline::Identity(
+                    "an EXCEPT at a key whose kind TLC tests against a lazy domain",
+                ),
+                ..MODEL_KEY
+            },
+            "ExceptBeforeNextFingerprint" => MODEL_KEY,
+            "ExceptBeforeConstraintFingerprint" => Refusals::same(Decline::Generation(
+                "applying a function TLC may hold unbuilt at m, outside its domain, which TLC answers by whether it has normalized the function",
+            )),
             _ => unreachable!(),
         };
-        for backend in ["interp", crate::harness::AUTO_COLD, "jit", "rustc"] {
+        let (spec, conf) = write_spec(dir.path(), name, &module(name, &defs, init, next), &cfg);
+        for backend in crate::gen_error_class::EVERY_BACKEND {
             let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
-            expected.assert(&format!("{name} {backend}"), code, &v);
+            why.assert(&format!("{name} {backend}"), code, &v);
         }
     }
 }
@@ -1246,34 +1257,17 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         ("PrintTArgLazy", r"PrintT(f)"),
     ];
     for (name, first) in stay_lazy {
-        let assert_case = |at: &str, code: Option<i32>, v: &Value| {
-            assert_eq!(code, Some(76), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            if first.contains("Print") {
-                let line = if name == "PrintReturn" {
-                    "TRUE  ({} :> 0 @@ {1} :> 0)"
-                } else {
-                    "({} :> 0 @@ {1} :> 0)"
-                };
-                assert_eq!(v["prints"], json!([line]), "{at}: {v}");
-                let totals = crate::support::stop_totals(v);
-                assert_eq!(totals["generated"], 2, "{at}: {v}");
-                assert_eq!(totals["distinct"], 2, "{at}: {v}");
-            }
-            let trace = v["trace"].as_array().expect("trace");
-            assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+        let why = match name {
+            "PrintReturn" => Refusals {
+                compiled: Decline::SetOrder,
+                ..Refusals::same(Decline::Runner(
+                    "printing a lazy function or filter whose TLA+ text is not preserved",
+                ))
+            },
+            "PrintTArgLazy" | "FuncDomainNorm" | "SubsetFirstHitNorm" => SET_ORDER,
+            _ => MODEL_KEY,
         };
-        let tla = module(name, first);
-        // the Print cases print as the search checks Inv, which --spill refuses
-        if first.contains("Print") {
-            check_all_modes_printing(dir.path(), name, &tla, cfg, assert_case);
-        } else {
-            check_all_modes(dir.path(), name, &tla, cfg, assert_case);
-        }
+        why.check(dir.path(), name, &module(name, first), cfg);
     }
     // duplicate 2-element set literals `{f, f}` still trigger `SetEnumValue.normalize` in TLC
     for (name, first) in [
@@ -1281,17 +1275,12 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         ("DupSetQuantNorm", r"\E x \in {f, f} : TRUE"),
         ("DupSetPrintTNorm", r"PrintT({f, f})"),
     ] {
-        let assert_case = |at: &str, code: Option<i32>, v: &Value| {
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(v["result"], "ok", "{at}: {v}");
-            assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
-        };
-        let tla = module(name, first);
-        if first.contains("Print") {
-            check_all_modes_printing(dir.path(), name, &tla, cfg, assert_case);
+        let why = if name == "DupSetPrintTNorm" {
+            SET_ORDER
         } else {
-            check_all_modes(dir.path(), name, &tla, cfg, assert_case);
-        }
+            MODEL_KEY
+        };
+        why.check(dir.path(), name, &module(name, first), cfg);
     }
 }
 
@@ -1338,69 +1327,26 @@ fn container_projections_drop_unused_origins_and_view_normalizes_direct_function
         ("SetMapDropsFunction", r"v = 0 /\ f = {0 : x \in {F}}"),
     ];
     for (name, init) in dropped {
-        check_all_modes(
-            dir.path(),
-            name,
-            &module(name, "", init),
-            cfg,
-            |at, code, v| {
-                assert_eq!(code, Some(0), "{at}: {v}");
-                assert_eq!(v["result"], "ok", "{at}: {v}");
-                assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
-            },
-        );
+        UNNORMALIZED.check(dir.path(), name, &module(name, "", init), cfg);
     }
 
     let view_cfg = format!("{cfg}VIEW View\n");
-    for (name, view_def) in [
-        ("ViewDirectFunction", "View == <<v, F>>"),
-        ("ViewFilterWithFunction", "View == <<v, {F}>>"),
+    for (name, view_def, init) in [
+        ("ViewDirectFunction", "View == <<v, F>>", r"v = 0 /\ f = 0"),
+        (
+            "ViewFilterWithFunction",
+            "View == <<v, {F}>>",
+            r"v = 0 /\ f = 0",
+        ),
+        ("ViewDropsFunction", "View == <<v, 0>>", r"v = 0 /\ f = F"),
     ] {
-        let (spec, conf) = write_spec(
-            dir.path(),
-            name,
-            &module(name, view_def, "v = 0 /\\ f = 0"),
-            &view_cfg,
-        );
-        let out = run(&[
-            "check",
-            arg(&spec),
-            arg(&conf),
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--threads",
-            "1",
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(76), "{name}: {v}");
-        assert_eq!(v["result"], "error", "{name}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "{name}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{name}: {v}");
+        let (spec, conf) = write_spec(dir.path(), name, &module(name, view_def, init), &view_cfg);
+        for backend in crate::gen_error_class::EVERY_BACKEND {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--threads".into(), "1".into()]);
+            assert_declined(&format!("{name} {backend}"), code, &v, EXTRA_KEY);
+        }
     }
-
-    let (spec, conf) = write_spec(
-        dir.path(),
-        "ViewDropsFunction",
-        &module("ViewDropsFunction", "View == <<v, 0>>", "v = 0 /\\ f = F"),
-        &view_cfg,
-    );
-    let out = run(&[
-        "check",
-        arg(&spec),
-        arg(&conf),
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--threads",
-        "1",
-        "--json",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "ViewDropsFunction: {v}");
-    assert_eq!(v["result"], "ok", "ViewDropsFunction: {v}");
-    assert_eq!(counts(&v), (2, 2, 2), "ViewDropsFunction: {v}");
 }
 
 /// TLC 2026.11.28 evaluates both arguments of `Print(out, val)` before it formats `out`,
@@ -1451,16 +1397,7 @@ Next == Print({1, "a"}, PrintT("first")) /\ x' = x
     let two = r"[i \in SUBSET {{1}}, j \in {1} |-> 0]";
     let name = "PrintArgumentOrder";
     let tla = module(name, one, r"Print({f, f}, [f EXCEPT ![m] = 1][{}] = 0)");
-    check_all_modes_printing(dir.path(), name, &tla, cfg, |at, code, v| {
-        assert_eq!(v["prints"], json!([]), "{at}: {v}");
-        assert_eq!(code, Some(76), "{at}: {v}");
-        assert_eq!(v["result"], "error", "{at}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        let trace = v["trace"].as_array().expect("trace");
-        assert_eq!(trace.len(), 2, "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
-    });
+    MODEL_KEY.check(dir.path(), name, &tla, cfg);
     for (name, f, inv) in [
         (
             "PrintArgumentOrderMulti",
@@ -1473,17 +1410,15 @@ Next == Print({1, "a"}, PrintT("first")) /\ x' = x
             r"PrintT({f, f}) /\ [f EXCEPT ![m] = 1][{}] = 0",
         ),
     ] {
-        check_all_modes_printing(
-            dir.path(),
-            name,
-            &module(name, f, inv),
-            cfg,
-            |at, code, v| {
-                assert_eq!(code, Some(0), "{at}: {v}");
-                assert_eq!(v["result"], "ok", "{at}: {v}");
-                assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
-            },
-        );
+        let why = if name == "PrintArgumentOrderMulti" {
+            Refusals {
+                interp: EXTRA_KEY,
+                ..Refusals::same(Decline::Runner("Print in compiled witness verification"))
+            }
+        } else {
+            SET_ORDER
+        };
+        why.check(dir.path(), name, &module(name, f, inv), cfg);
     }
 }
 
@@ -1509,37 +1444,19 @@ fn sorting_a_literal_normalizes_the_functions_it_compares() {
         ("SortFnFirst", "{f, m}"),
         ("SortFnThree", "{f, m, m}"),
         ("SortFnSingle", "{f}"),
+        ("SortFnLast", "{m, f}"),
+        ("SortFnTupleAfter", "{f, <<1>>}"),
+        ("SortFnModelThenTuple", "{f, m, <<1>>}"),
     ] {
-        check_all_modes(dir.path(), name, &module(name, set), cfg, |at, code, v| {
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(v["result"], "ok", "{at}: {v}");
-            assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
-        });
+        let why = match name {
+            "SortFnTupleAfter" | "SortFnModelThenTuple" => Refusals {
+                compiled: Decline::SetOrder,
+                ..UNNORMALIZED
+            },
+            _ => UNNORMALIZED,
+        };
+        why.check(dir.path(), name, &module(name, set), cfg);
     }
-    for (name, set) in [("SortFnLast", "{m, f}"), ("SortFnTupleAfter", "{f, <<1>>}")] {
-        check_all_modes(dir.path(), name, &module(name, set), cfg, |at, code, v| {
-            assert_eq!(code, Some(76), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("trace");
-            assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
-        });
-    }
-    let name = "SortFnModelThenTuple";
-    check_all_modes(
-        dir.path(),
-        name,
-        &module(name, "{f, m, <<1>>}"),
-        cfg,
-        |at, code, v| {
-            assert_eq!(code, Some(1), "{at}: {v}");
-            assert_eq!(v["result"], "stopped", "{at}: {v}");
-            let msg = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(msg.contains("conditionally normalized"), "{at}: {v}");
-        },
-    );
 }
 
 /// TLC keeps an EXCEPT update's value lazy, so an update whose key a later one overwrites is
@@ -2409,7 +2326,15 @@ Next == G[1][{}] /\ y' = y
 ====
 ",
             "INIT Init\nNEXT Next\n",
-            (1u64, 3u64, 1u64),
+            Refusals {
+                interp: Decline::Runner("an action through a stored unbuilt function"),
+                cold: Decline::Generation(
+                    "an action through a stored unbuilt function. Compilation stopped because identity-sensitive: an action applies a function TLC may or may not have built",
+                ),
+                compiled: Decline::Identity(
+                    "an action applies a function TLC may or may not have built",
+                ),
+            },
         ),
         (
             "StoredUnbuilt",
@@ -2422,19 +2347,19 @@ Next == x = 0 /\ F[{1}] /\ x' = 1
 ====
 ",
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-            (2u64, 3u64, 2u64),
+            Refusals {
+                compiled: Decline::SetOrder,
+                ..Refusals::same(Decline::Runner(
+                    "an action through a stored unbuilt function",
+                ))
+            },
         ),
     ];
-    for (name, tla, cfg, expected_counts) in stored_unbuilt_cases {
+    for (name, tla, cfg, why) in stored_unbuilt_cases {
         let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
         for backend in ["interp", crate::harness::AUTO_COLD, "jit", "rustc"] {
             let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
-            assert_answer(
-                &format!("{name} on {backend}"),
-                code,
-                &v,
-                &Answer::passed(expected_counts),
-            );
+            why.assert(&format!("{name} on {backend}"), code, &v);
         }
     }
 }

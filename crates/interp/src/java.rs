@@ -54,7 +54,7 @@ enum StepAction<'a> {
 }
 
 /// TLC's `Action.UNKNOWN`, which it records for a step no action took
-fn unnamed_action() -> SpecEntry {
+pub(crate) fn unnamed_action() -> SpecEntry {
     SpecEntry {
         name: "UnnamedAction".into(),
         loc: SpecLoc {

@@ -443,7 +443,7 @@ fn a_state_memo_result_keeps_the_order_a_comparison_left() {
 /// whatever order the record prints in
 #[test]
 fn iterating_a_written_record_follows_the_names_order() {
-    follows_tlc(&Case {
+    let case = Case {
         name: "OrdObs",
         tla: "EXTENDS Sequences, SequencesExt, Functions, TLC, Naturals\n\
               Ord == [a |-> 0, b |-> 0]\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n\
@@ -459,7 +459,7 @@ fn iterating_a_written_record_follows_the_names_order() {
               ASSUME PrintT(<<\"err\", \\A k \\in DOMAIN R : k = \"b\" => 1 \\div 0 = 0>>)",
         cfg: "INIT Init\nNEXT Next\n",
         args: &[],
-        exit: 10,
+        exit: 1,
         prints: &[
             r#"<<"seq", <<"a", "b">>>>"#,
             r#"<<"dom", {"a", "b"}>>"#,
@@ -468,16 +468,19 @@ fn iterating_a_written_record_follows_the_names_order() {
             r#""a""#,
             r#""b""#,
             r#"<<"map", {TRUE}>>"#,
-            r#""a""#,
-            r#""b""#,
-            r#"<<"fcn", [a |-> TRUE, b |-> TRUE]>>"#,
-            r#"<<"range", {1, 2}>>"#,
-            r#"<<"choose", "a">>"#,
-            r#"<<"fold", <<1, 2>>>>"#,
         ],
         totals: None,
         trace: None,
-    });
+    };
+    let why = "PrintT in the entries of a function built in full, which TLC evaluates only at the entries it applies";
+    let dir = tempfile::tempdir().unwrap();
+    let tla = format!("---- MODULE {} ----\n{}\n====\n", case.name, case.tla);
+    let (spec, cfg) = write_spec(dir.path(), case.name, &tla, case.cfg);
+    for backend in EVERY_BACKEND {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        audit::assert_declined_after(backend, code, &v, Stop::Generation(why), case.prints);
+    }
+    follows_tlc(&case);
 }
 
 const PARTS: Stop =

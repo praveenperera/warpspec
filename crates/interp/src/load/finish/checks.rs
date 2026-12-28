@@ -512,13 +512,15 @@ impl<'a> Resolved<'a> {
                 }
                 (init, next)
             };
+            // an explicit INIT has no next state. Let evaluation report a primed read
+            // only if the initial predicate reaches it
             if cfg.specification.is_none()
-                && raw_init.as_ref().is_some_and(|i| level(i) > Level::State)
+                && raw_init.as_ref().is_some_and(|i| level(i) > Level::Action)
             {
                 fields
                     .behavior
                     .push(StartupStep::Fail(StartupError::Unsupported(
-                        "an initial predicate that is not a state predicate".into(),
+                        "a temporal initial predicate".into(),
                     )));
             }
             // keep a missing Init distinct until startup knows which checks still require it

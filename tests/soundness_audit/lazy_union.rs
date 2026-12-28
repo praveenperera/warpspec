@@ -9,11 +9,11 @@
 
 use serde_json::json;
 
-use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
-use crate::harness::{AUTO_COLD, counts, run};
-use crate::support::{
-    BACKENDS, Ends, arg, assert_spill_refuses_prints, check, ends_as, modes, write_spec,
+use crate::evaluation_order::{
+    Answer, Decline, Refusals, assert_answer, assert_declined, forces_compiled,
 };
+use crate::harness::{AUTO_COLD, counts};
+use crate::support::{BACKENDS, Ends, check, ends_as, modes, write_spec};
 
 const LAZY_UNION: Decline =
     Decline::Identity("an assignment from a union TLC may or may not keep lazily");
@@ -23,6 +23,49 @@ const UNBUILT: Decline = Decline::Identity(
 const SHARED: Decline =
     Decline::Identity("walking a constant definition whose set may repeat members");
 const RUNTIME: Decline = Decline::Runner("unsupported construct in compiled model");
+
+const SHARED_S: Decline = Decline::Runner(
+    "walking the constant definition S, an unbuilt union with a member on both sides",
+);
+const SHARED_R: Decline = Decline::Runner(
+    "walking the constant definition R, an unbuilt union with a member on both sides",
+);
+const FILTER_READ: &str = "TlcGet in the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches";
+const FILTER_WRITE: &str = "TlcSet in the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches";
+const FILTER_PRINT: &str = "PrintT in the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches";
+
+fn filter_effect(effect: &'static str, compiled: Decline) -> Refusals {
+    Refusals {
+        interp: Decline::Runner(effect),
+        cold: Decline::Generation(effect),
+        compiled,
+    }
+}
+
+/// An explicit storage mode forces compilation even on the default backend
+fn refused(tla: &std::path::Path, cfg: &std::path::Path, why: Refusals) {
+    let name = tla.file_stem().unwrap().to_str().unwrap();
+    for backend in crate::gen_error_class::EVERY_BACKEND {
+        for mode in modes(tla.parent().unwrap(), name) {
+            let (code, v) = check(tla, cfg, backend, &mode);
+            let at = format!("{name} {backend} {mode:?}");
+            if mode.is_empty() {
+                why.assert(&at, code, &v);
+            } else if backend == "interp" {
+                assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    Decline::Runner(
+                        "compact tables, spill budgets and fixed frontiers require a compiled CPU search",
+                    ),
+                );
+            } else {
+                assert_declined(&at, code, &v, why.compiled);
+            }
+        }
+    }
+}
 
 fn verify(tla: &std::path::Path, cfg: &std::path::Path, why: Option<Decline>, want: Answer) {
     verify_storage(tla, cfg, why, why, want);
@@ -183,13 +226,34 @@ fn shared_unions_observe_when_their_members_are_listed() {
     ];
     for (name, tla, cfg_src) in cases {
         let (spec, cfg) = write_spec(dir.path(), name, &tla, cfg_src);
-        let totals = match name {
-            "CupCounted" | "RcdOverlapCounted" => (4, 4, 2),
-            "MixedIfOverlap" => (6, 13, 1),
-            "CupSharedNested" => (5, 6, 2),
+        let why = match name {
+            "CupCounted" => Refusals {
+                compiled: Decline::Generation(
+                    "startup definition S is not canonical: TLC holds this value in a form that matters: TLC keeps this SetCup unlisted or unbuilt",
+                ),
+                ..Refusals::same(SHARED_S)
+            },
+            "RcdOverlapCounted" => Refusals {
+                compiled: Decline::Generation(
+                    "startup definition R is not canonical: TLC holds this value in a form that matters: TLC keeps this SetCup unlisted or unbuilt",
+                ),
+                ..Refusals::same(SHARED_R)
+            },
+            "MixedIfOverlap" => {
+                let why = "which TLC walks with repeats or out of order until it converts it in place to its sorted listing";
+                Refusals {
+                    interp: Decline::Runner(why),
+                    cold: Decline::Generation(why),
+                    compiled: SHARED,
+                }
+            }
+            "CupSharedNested" => Refusals {
+                compiled: Decline::SetOrder,
+                ..Refusals::same(SHARED_S)
+            },
             _ => unreachable!(),
         };
-        verify(&spec, &cfg, None, Answer::passed(totals));
+        refused(&spec, &cfg, why);
     }
 }
 
@@ -384,11 +448,38 @@ fn a_shared_union_only_enumerated_keeps_tlcs_repeats() {
     ];
     for (name, tla, cfg_src, want) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, &tla, cfg_src);
-        let why = match name {
-            "ProdUnion" | "NamedSeqSet" | "MixedIfApart" => Some(SHARED),
-            _ => None,
-        };
-        verify(&tla, &cfg, why, Answer::passed(want));
+        match name {
+            "CupShared" | "RcdOverlap" => {
+                let reason = if name == "CupShared" {
+                    SHARED_S
+                } else {
+                    SHARED_R
+                };
+                refused(
+                    &tla,
+                    &cfg,
+                    Refusals {
+                        compiled: Decline::SetOrder,
+                        ..Refusals::same(reason)
+                    },
+                );
+            }
+            "CupSharedInit" => refused(
+                &tla,
+                &cfg,
+                Refusals {
+                    interp: SHARED_S,
+                    compiled: SHARED,
+                    cold: Decline::Generation(
+                        "walking the constant definition S, an unbuilt union with a member on both sides",
+                    ),
+                },
+            ),
+            "ProdUnion" | "NamedSeqSet" | "MixedIfApart" => {
+                verify(&tla, &cfg, Some(SHARED), Answer::passed(want))
+            }
+            _ => verify(&tla, &cfg, None, Answer::passed(want)),
+        }
     }
 }
 
@@ -887,20 +978,16 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
-        for (i, mode) in modes(dir.path(), "FilterReadsRightWrite")
-            .iter()
-            .enumerate()
-        {
-            let (code, v) = check(&tla, &cfg, backend, mode);
-            if i > 0 {
-                assert_eq!(code, Some(1), "mode {i} {backend}: {v}");
-                continue;
-            }
-            assert_eq!(code, Some(12), "{backend}: {v}");
-            assert_eq!(v["trace"][0]["tla"]["x"], "<<0, 0>>", "{backend}: {v}");
-        }
-    }
+    refused(
+        &tla,
+        &cfg,
+        filter_effect(
+            FILTER_READ,
+            Decline::Identity(
+                "an assignment from a union whose lazy left operand has effects that may interleave with enumerating the right operand",
+            ),
+        ),
+    );
 
     // FilterInterleaves: continuation sets reg 0 to 1 after <<0,0>>, so <<1,1>> is rejected
     let (tla, cfg) = write_spec(
@@ -915,17 +1002,16 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
-        for (i, mode) in modes(dir.path(), "FilterInterleaves").iter().enumerate() {
-            let (code, v) = check(&tla, &cfg, backend, mode);
-            if i > 0 {
-                assert_eq!(code, Some(1), "mode {i} {backend}: {v}");
-                continue;
-            }
-            assert_eq!(code, Some(0), "{backend}: {v}");
-            assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
-        }
-    }
+    refused(
+        &tla,
+        &cfg,
+        filter_effect(
+            FILTER_READ,
+            Decline::Generation(
+                "unsupported feature: a filter with effects TLC runs as it enumerates a lazy set",
+            ),
+        ),
+    );
 }
 
 #[test]
@@ -974,7 +1060,29 @@ fn a_lazy_filter_tests_only_the_candidate() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(&tla, &cfg, None, Answer::passed((2, 2, 2)));
+    // the compiled member test needs only the candidate. The interpreter
+    // retains a failed filter without enough information to replay that test
+    for backend in crate::gen_error_class::EVERY_BACKEND {
+        for mode in modes(dir.path(), "FilterRightMember") {
+            if backend == "interp" && !mode.is_empty() {
+                continue;
+            }
+            let (code, v) = check(&tla, &cfg, backend, &mode);
+            let at = format!("{backend} {mode:?}");
+            if backend == "interp" {
+                assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    Decline::Runner(
+                        r"testing membership in {x \in {<<0, 0>>, <<1, 1>>} : P}, whose predicate fails on a member",
+                    ),
+                );
+            } else {
+                assert_answer(&at, code, &v, &Answer::passed((2, 2, 2)));
+            }
+        }
+    }
 }
 
 /// Repeated operator calls through constant or non-constant `IF` branches stay linear via
@@ -1124,24 +1232,7 @@ fn a_universal_instance_runs_before_a_filter_tests_its_next_candidate() {
             &tla.replace("MODULE ForallFilter ", &format!("MODULE {name} ")),
             cfg_src,
         );
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
-            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
-                let (code, v) = check(&tla, &cfg, backend, mode);
-                if i > 0 {
-                    assert_eq!(code, Some(1), "{name} mode {i} {backend}: {v}");
-                    continue;
-                }
-                if name == "ForallFilterInv" {
-                    assert_eq!(code, Some(12), "{name} {backend}: {v}");
-                    let state = &v["trace"][0]["tla"];
-                    assert_eq!(state["x"], "<<2, 0>>", "{name} {backend}: {v}");
-                    assert_eq!(state["y"], "0", "{name} {backend}: {v}");
-                } else {
-                    assert_eq!(code, Some(0), "{name} {backend}: {v}");
-                    assert_eq!(counts(&v), (2, 4, 1), "{name} {backend}: {v}");
-                }
-            }
-        }
+        refused(&tla, &cfg, filter_effect(FILTER_READ, Decline::Effects));
     }
 }
 
@@ -1331,50 +1422,42 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
             "CapOrder",
             "ASSUME TLCSet(0, 0)\nInit == x \\in ({<<2,0>>, <<1,0>>} \\cap {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            0,
+            FILTER_READ,
         ),
         (
             "DiffOrder",
             "ASSUME TLCSet(0, 0)\nInit == x \\in ({<<2,0>>, <<1,0>>} \\ {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN ~TLCSet(0, 1) ELSE TLCGet(0) = 0})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            0,
+            FILTER_READ,
         ),
         (
             "CapRightBuilt",
             "ASSUME TLCSet(0, 0)\nInit == x \\in ({t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1} \\cap {<<2,0>>, <<1,0>>})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            0,
+            FILTER_READ,
         ),
         (
             "CapDupOrder",
             "ASSUME TLCSet(0, 0)\nInit == x \\in ({<<1,0>>, <<1,0>>} \\cap {t \\in ((1..2) \\X {0}) : TLCSet(0, TLCGet(0) + 1) /\\ TLCGet(0) = 2})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            0,
+            FILTER_WRITE,
         ),
         (
             "CapCupOrder",
             "ASSUME TLCSet(0, 0)\nInit == x \\in (({<<2,0>>, <<1,0>>} \\cup {<<3,0>>}) \\cap {t \\in ((1..3) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            0,
+            FILTER_READ,
         ),
         (
             "CapOrderNext",
             "ASSUME TLCSet(0, 0)\nInit == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in ({<<2,0>>, <<1,0>>} \\cap {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nInv == x # <<1,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            1,
+            FILTER_READ,
         ),
     ];
-    for (name, defs, cfg_src, trace_idx) in violations {
+    for (name, defs, cfg_src, effect) in violations {
         let (tla, cfg) = write_spec(dir.path(), name, &spec_tlc(name, "x", defs), cfg_src);
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
-            let (code, v) = check(&tla, &cfg, backend, &[]);
-            assert_eq!(code, Some(12), "{name} {backend}: {v}");
-            assert_eq!(v["result"], "violation", "{name} {backend}: {v}");
-            assert_eq!(
-                v["trace"][trace_idx]["tla"]["x"], "<<1, 0>>",
-                "{name} {backend}: {v}"
-            );
-        }
+        refused(&tla, &cfg, filter_effect(effect, Decline::Effects));
     }
 
     // `{t \in {<<2,0>>, <<1,0>>} : ...}` normalizes the built set first in TLC (`OPCODE_sso`),
@@ -1674,12 +1757,12 @@ fn nested_lazy_intersection_respects_outer_enumerable_class() {
 /// TLC's `SetEnumValue.cup` returns `b` directly when `a` is empty (`{} \cup s'` aliases `s'`),
 /// normalizes `b` in place when `a` is non-empty (`{e} \cup s'`), and copies `a.elems` into a new
 /// `SetEnumValue` (`s' \cup {}` does not alias `s'`). Fingerprinting a sibling disjunct's
-/// successor also normalizes `s'` in place. Confirmed against TLC 2026.11.28. `--spill` refuses
-/// the passing models, which print as Next runs
+/// successor also normalizes `s'` in place. Refuse effectful filters rather than guess
+/// which visits print or write a register
 #[test]
 fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let refused = [
+    let aliases = [
         (
             "UnionAliasPrint",
             "VARIABLES x, s, u\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>, <<1,0>>, <<2,0>>}\n        /\\ u' = {} \\cup s'\n        /\\ Cardinality(s') = 2\n        /\\ x' \\in (u' \\cap {m \\in ((1..2) \\X {0}) : PrintT(m)})",
@@ -1723,7 +1806,7 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
         "LazyCupEmptyAlias",
         "ForkLazyFingerprintTouch",
     ];
-    for (name, body, cfg_src) in refused {
+    for (name, body, cfg_src) in aliases {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
@@ -1738,23 +1821,18 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
                 Answer::passed((3, 3, 2)),
             );
         } else {
-            let totals = if name == "ForkFingerprintTouch" {
-                (4, 4, 2)
+            let effect = if name == "UnionAliasVerdict" {
+                FILTER_WRITE
             } else {
-                (3, 3, 2)
+                FILTER_PRINT
             };
-            let prints: &[&str] = if name == "UnionAliasVerdict" {
-                &[]
-            } else {
-                &["<<1, 0>>", "<<2, 0>>"]
-            };
-            verify(&tla, &cfg, None, Answer::passed(totals).printing(prints));
+            refused(&tla, &cfg, filter_effect(effect, Decline::Effects));
         }
     }
 
     // without normalizing `s'`, `{} \cup s'` keeps `s'`'s exact stored order and repeats; and
     // `s' \cup {}` copies `s'.elems` into a distinct SetEnumValue unaffected by `Cardinality(s')`
-    let passing = [
+    let copies = [
         (
             "UnionAliasNoCard",
             "VARIABLES x, s, u\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>, <<1,0>>, <<2,0>>}\n        /\\ u' = {} \\cup s'\n        /\\ x' \\in (u' \\cap {m \\in ((1..2) \\X {0}) : PrintT(m)})",
@@ -1764,59 +1842,27 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
             "VARIABLES x, s, u\nInit == x = <<0,0>> /\\ s = {} /\\ u = {}\nNext == /\\ x = <<0,0>>\n        /\\ s' = {<<2,0>>, <<1,0>>, <<2,0>>}\n        /\\ u' = s' \\cup {}\n        /\\ Cardinality(s') = 2\n        /\\ x' \\in (u' \\cap {m \\in ((1..2) \\X {0}) : PrintT(m)})",
         ),
     ];
-    for (name, body) in passing {
+    for (name, body) in copies {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
             &format!("---- MODULE {name} ----\nEXTENDS Integers, TLC, FiniteSets\n{body}\n====\n"),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
+        let why = filter_effect(FILTER_PRINT, Decline::Effects);
+        refused(&tla, &cfg, why);
         for backend in BACKENDS {
-            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
-                let (code, v) = check(&tla, &cfg, backend, mode);
-                let what = format!("{name} mode {i} {backend}: {v}");
-                // the spill tier refuses a model that prints as it searches
-                if mode.iter().any(|a| a == "--spill") {
-                    assert_spill_refuses_prints(&what, code, &v);
-                } else {
-                    assert_eq!(code, Some(0), "{what}");
-                    assert_eq!(counts(&v), (3, 3, 2), "{what}");
-                }
-                let mut args = vec![
-                    "check",
-                    arg(&tla),
-                    arg(&cfg),
-                    "--cpu",
-                    "--cpu-backend",
-                    backend,
-                    "--threads",
-                    "1",
-                ];
-                args.extend(mode.iter().map(String::as_str));
-                let out = run(&args);
-                // on one worker --compact and --spill check a level's successors out of TLC's
-                // order, so they refuse a model that prints as it searches
-                if !mode.is_empty() {
-                    let said = format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    assert_eq!(out.status.code(), Some(1), "{what}: {said}");
-                    assert!(
-                        said.contains("Print or PrintT as it searches on one worker"),
-                        "{what}: {said}"
-                    );
-                    continue;
-                }
-                assert_eq!(out.status.code(), Some(0), "{what}");
-                let printed: Vec<&str> = std::str::from_utf8(&out.stdout)
-                    .unwrap()
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| l.starts_with("<<"))
-                    .collect();
-                assert_eq!(printed, vec!["<<2, 0>>", "<<1, 0>>", "<<2, 0>>"], "{what}");
+            for mut mode in modes(dir.path(), name) {
+                let compiled = !mode.is_empty() || forces_compiled(backend);
+                mode.extend(["--threads".into(), "1".into()]);
+                let (code, v) = check(&tla, &cfg, backend, &mode);
+                let at = format!("{name} {backend} {mode:?}");
+                assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    if compiled { why.compiled } else { why.cold },
+                );
             }
         }
     }
@@ -2301,7 +2347,7 @@ fn except_preserves_the_bound_sets_repeated_keys() {
         ),
         "INIT Init\nNEXT Next\n",
     );
-    verify(&tla, &cfg, None, Answer::passed((4, 33, 2)));
+    verify(&tla, &cfg, Some(UNBUILT), Answer::passed((4, 33, 2)));
 }
 
 /// A state set reads as its assignment built it only where nothing TLC does to it later can

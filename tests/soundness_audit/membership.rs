@@ -42,7 +42,10 @@ fn first(v: &Value) -> Value {
 }
 
 const UNBUILT: Stop = Stop::Runner("unsupported construct in compiled model");
-const MIXED: Stop =
+pub(crate) const EMPTY_INTERVAL: Stop = Stop::Identity(
+    "testing an empty function whose domain may be an interval against a record set",
+);
+pub(crate) const MIXED: Stop =
     Stop::Runner("comparison of mixed value kinds depends on TLC's Java class order");
 
 fn declined(dir: &Path, name: &str, tla: &str, cfg: &str, why: Stop, want: audit::Answer) {
@@ -983,30 +986,13 @@ fn union_with_infinite_set_preserves_tlc_order() {
 
 /// Check a step whose compiled execution must stop before producing an answer
 pub(crate) fn declined_step(dir: &Path, case: Step, why: Stop, trace: &[Value]) {
-    let Step {
-        name,
-        defs,
-        inv,
-        f,
-        want,
-    } = case;
-    let (vars, init, next) = match f {
-        None => ("v", String::new(), String::new()),
-        Some((first, second)) => (
-            "v, f",
-            format!(" /\\ f = {first}"),
-            format!(" /\\ f' = {second}"),
-        ),
-    };
-    let tla = format!(
-        "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS m, n, t\nVARIABLES {vars}\n{defs}\nInit == v = 0{init}\nNext == v' = 1{next}\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
-    );
-    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS m = m n = n t = A_t\n";
+    let (tla, cfg) = case.spec();
+    let Step { name, want, .. } = case;
     let answer = match want {
         Tlc::Holds(n) => audit::Answer::passed(n),
         Tlc::Errs | Tlc::StopsUnsure => audit::Answer::invariant_error(76, "Inv", (2, 2, 2), trace),
     };
-    declined(dir, name, &tla, cfg, why, answer);
+    declined(dir, name, &tla, &cfg, why, answer);
 }
 
 #[test]
@@ -1222,6 +1208,25 @@ fn except_if_empty_stops_unsettled_and_falls_back_to_tlc() {
 #[test]
 fn set_and_function_representations_follow_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
+    for case in [
+        // EXCEPT distinguishes lazy FcnLambdaValue from stored FcnRcdValue
+        Step {
+            defs: r"F == [i \in SUBSET {1} |-> v]",
+            ..Step::new("LazyExceptPower", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
+        },
+        Step {
+            defs: r"F == [i \in SUBSET {1} |-> 0]",
+            f: Some(("F", "f")),
+            ..Step::new("LazyExceptPowerStored", r"[f EXCEPT ![m] = 2] = f", STEP)
+        },
+        Step {
+            defs: r"F == [i \in SUBSET {1}, j \in {1} |-> v]",
+            ..Step::new("LazyExceptMulti", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
+        },
+    ] {
+        let (tla, cfg) = case.spec();
+        crate::lazy_apply::MODEL_KEY.check(dir.path(), case.name, &tla, &cfg);
+    }
     steps_follow_tlc(
         dir.path(),
         &[
@@ -1301,20 +1306,6 @@ fn set_and_function_representations_follow_tlc() {
                 r"m \notin {q \in (SUBSET {1}) : TRUE}",
                 Tlc::Errs,
             ),
-            // EXCEPT distinguishes lazy FcnLambdaValue from stored FcnRcdValue
-            Step {
-                defs: r"F == [i \in SUBSET {1} |-> v]",
-                ..Step::new("LazyExceptPower", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
-            },
-            Step {
-                defs: r"F == [i \in SUBSET {1} |-> 0]",
-                f: Some(("F", "f")),
-                ..Step::new("LazyExceptPowerStored", r"[f EXCEPT ![m] = 2] = f", STEP)
-            },
-            Step {
-                defs: r"F == [i \in SUBSET {1}, j \in {1} |-> v]",
-                ..Step::new("LazyExceptMulti", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
-            },
             // listed membership follows written order and does not guess powersets from contents
             Step::new("MixedListedOrder", r#"v \in {v, "a"}"#, STEP),
             Step::new(
@@ -1511,19 +1502,22 @@ fn membership_keeps_set_representation_and_comparison_order() {
 #[test]
 fn lazy_except_uses_the_application_key() {
     let dir = tempfile::tempdir().expect("temp dir");
-    declined_step(
-        dir.path(),
-        Step {
-            defs: r"F == [i \in SUBSET {1} |-> v]",
-            ..Step::new(
-                "LazyExceptPowerApplied",
-                r"[F EXCEPT ![m] = 2][{}] = v",
-                Tlc::Errs,
-            )
-        },
-        MIXED,
-        &[json!({"v":"0"}), json!({"v":"1"})],
-    );
+    let case = Step {
+        defs: r"F == [i \in SUBSET {1} |-> v]",
+        ..Step::new(
+            "LazyExceptPowerApplied",
+            r"[F EXCEPT ![m] = 2][{}] = v",
+            Tlc::Errs,
+        )
+    };
+    let (tla, cfg) = case.spec();
+    let why = audit::Refusals {
+        compiled: MIXED,
+        ..audit::Refusals::same(Stop::Runner(
+            "an error in selecting a model value from a lazy function, which TLC evaluates only where it is used: Attempted to check if the non-enumerable value m is element of {{}, {1}}",
+        ))
+    };
+    why.check(dir.path(), case.name, &tla, &cfg);
     declined_step(
         dir.path(),
         Step {
@@ -1624,27 +1618,12 @@ Init == x = 0
 Next == UNCHANGED x
 Inv == [i \in 2..1 |-> x] \notin [a: {0}]
 ====";
-    let (spec, cfg) = write_spec(
+    declined(
         dir.path(),
         "EmptyDomain",
         tla,
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        EMPTY_INTERVAL,
+        audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x":"0"})]),
     );
-    // TLC exits 75 at x = 0 (one generated and one distinct). No backend can
-    // report that error yet, so it must refuse without a verdict or partial trace
-    for backend in BACKENDS.into_iter().chain(["interp"]) {
-        let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
-        assert_eq!(code, Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(
-            v["error"]["kind"],
-            crate::harness::refusal_kind(&v),
-            "{backend}: {v}"
-        );
-        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
-        assert!(
-            v["stats"].is_null() && v["trace"].is_null(),
-            "{backend}: {v}"
-        );
-    }
 }
