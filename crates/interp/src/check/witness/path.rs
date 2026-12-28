@@ -187,12 +187,6 @@ impl WireReplay {
         let mut states = vec![root.values];
         let mut labels = HashMap::new();
         let mut cycle = Vec::new();
-        let atoms = plan
-            .tableau_atoms
-            .iter()
-            .chain(&plan.source_atoms)
-            .copied()
-            .collect::<Vec<_>>();
         let bit = |bits: &[u64], k: usize| bits[k / 64] & (1 << (k % 64)) != 0;
         for (i, node) in l.nodes.iter().enumerate() {
             let next = if i + 1 == walk.len() { close } else { i + 1 };
@@ -233,7 +227,7 @@ impl WireReplay {
                     next_tableau: l.nodes[next].tableau,
                 },
             )?;
-            let state = Recorder::eval_state_atoms(s.m, plan, &atoms, from)?;
+            let state = Recorder::witness_state_bits(s.m, plan, &q.lits, from)?;
             let step = Recorder::eval_step_bits(s.m, plan, from, to)?;
             for &raw in &q.lits {
                 let lit = Literal::decode(raw);

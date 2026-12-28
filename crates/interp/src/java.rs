@@ -54,7 +54,7 @@ enum StepAction<'a> {
 }
 
 /// TLC's `Action.UNKNOWN`, which it records for a step no action took
-fn unnamed_action() -> SpecEntry {
+pub(crate) fn unnamed_action() -> SpecEntry {
     SpecEntry {
         name: "UnnamedAction".into(),
         loc: SpecLoc {
@@ -2448,7 +2448,7 @@ impl<'p> Machine<'p> {
                 "PickSuccessor cannot be evaluated outside a state",
             ));
         }
-        if cx.control == crate::eval::Control::Enabled {
+        if cx.control.is_enabled() {
             return Err(Fault::eval(
                 "TLCStateFun.fingerPrint: PickSuccessor cannot fingerprint an ENABLED witness state",
             ));

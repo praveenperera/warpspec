@@ -810,14 +810,31 @@ fn liveness_atom_errors_keep_each_solutions_checks_together() {
 
 #[test]
 fn reading_the_level_keeps_the_first_failing_liveness_atom() {
-    check_atom_order(&[(
-        "NextLevel",
-        "StateGoal StepGoal",
-        "StateGoal: state predicate 0",
-        2,
-        2,
-        1,
-    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let spill = dir.path().join("spill");
+    let cfg = "INIT Init\nNEXT NextLevel\nPROPERTIES StateGoal StepGoal\n";
+    for b in ["interp", "auto", AUTO_COLD, "jit", "rustc"] {
+        for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"]] {
+            if b == "interp" && !extra.is_empty() {
+                continue;
+            }
+            let (code, v) = check(dir.path(), "AtomOrder", ATOM_ORDER, cfg, b, extra);
+            let at = format!("NextLevel {b} {extra:?}");
+            // spill requires a compiled search even under automatic selection
+            if forces_compiled(b) || !extra.is_empty() {
+                let message = if forces_compiled(b) {
+                    r#"unsupported effect: the named TLC register "level""#
+                } else {
+                    r#"compact tables, spill budgets and fixed frontiers require a compiled CPU search. Compilation stopped because unsupported effect: the named TLC register "level""#
+                };
+                assert_declined(&at, code, &v, Decline::Generation(message));
+                assert_eq!(v["error"]["message"], message, "{at}: {v}");
+            } else {
+                assert_atom_error(&at, code, &v, "StateGoal: state predicate 0", (2, 2, 1));
+                assert_eq!(closing(&v)["depth"], 2, "{at}: {v}");
+            }
+        }
+    }
 }
 
 fn check_atom_order(cases: &[(&str, &str, &str, u64, u64, u64)]) {
@@ -829,22 +846,29 @@ fn check_atom_order(cases: &[(&str, &str, &str, u64, u64, u64)]) {
             for &(next, props, want, generated, dist, queue) in cases {
                 let cfg = format!("INIT Init\nNEXT {next}\nPROPERTIES {props}\n");
                 let (code, v) = check(dir.path(), "AtomOrder", ATOM_ORDER, &cfg, b, extra);
-                let at = format!("{next} [{props}] {b} {extra:?}: {v}");
-                assert_eq!(code, Some(14), "{at}");
-                assert_eq!(v["result"], "error", "{at}");
-                assert_eq!(v["error"]["kind"], "liveness_assert", "{at}");
-                assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
-                assert!(v["violation"].is_null(), "{at}");
-                assert_eq!(v["error"]["atom"], want, "{at}");
-                // unordered runs record exact stopped_bfs counts from replay_level
-                if next != "NextLevel" {
-                    assert_eq!(closing(&v)["generated"], generated, "{at}");
-                    assert_eq!(closing(&v)["distinct"], dist, "{at}");
-                    assert_eq!(closing(&v)["queue"], queue, "{at}");
-                }
+                let at = format!("{next} [{props}] {b} {extra:?}");
+                assert_atom_error(&at, code, &v, want, (generated, dist, queue));
             }
         }
     }
+}
+
+fn assert_atom_error(
+    at: &str,
+    code: Option<i32>,
+    v: &Value,
+    want: &str,
+    (generated, distinct, queue): (u64, u64, u64),
+) {
+    assert_eq!(code, Some(14), "{at}: {v}");
+    assert_eq!(v["result"], "error", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], "liveness_assert", "{at}: {v}");
+    assert_eq!(trace(v), [json!({"x": 0})], "{at}: {v}");
+    assert!(v["violation"].is_null(), "{at}: {v}");
+    assert_eq!(v["error"]["atom"], want, "{at}: {v}");
+    assert_eq!(closing(v)["generated"], generated, "{at}: {v}");
+    assert_eq!(closing(v)["distinct"], distinct, "{at}: {v}");
+    assert_eq!(closing(v)["queue"], queue, "{at}: {v}");
 }
 
 /// Trace reconstruction selects whichever failing successor `Next` emitted first on the

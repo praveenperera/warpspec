@@ -61,9 +61,7 @@ impl<'p> Machine<'p> {
                 if !d.params.is_empty() {
                     return Err(Fault::unsupported("an operator used as a value"));
                 }
-                // an expression's LET keeps every value, as TLC keeps it, effects and all;
-                // one an action walks keeps only a value that cannot differ between uses
-                let keep = d.memo || from.keeps_values();
+                let keep = from.keeps_definition(d);
                 if keep {
                     match memo.get_callable(cx, self.budget(), Some(frame)) {
                         Some(Callable::Val(v, _)) => return Ok(v),

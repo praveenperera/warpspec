@@ -5653,11 +5653,8 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             }
             // TLC asks a function or tuple for its record form, which it has only on strings:
             // the empty tuple and an empty function on a listed set are the empty record, and
-            // an empty function on an interval has none, which stops TLC
+            // an interval function has no record form even when empty (FcnRcdValue.toRcd)
             Value::Seq(xs, Dom::Tuple | Dom::Listed | Dom::Unbuilt) if xs.is_empty() => Ok(false),
-            Value::Seq(xs, Dom::Interval) if xs.is_empty() => Err(Fault::unsupported(format!(
-                "testing the empty interval function {x} against the set of records {s}"
-            ))),
             _ if x.is_fcn() => Err(Fault::eval(format!(
                 "Attempted to check if non-record\n{x}\nis in the set of records:\n{s}"
             ))),

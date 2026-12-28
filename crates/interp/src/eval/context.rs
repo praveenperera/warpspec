@@ -17,15 +17,52 @@ pub(crate) enum St<'a> {
 }
 
 /// TLC's evaluation control, independent of which state an expression reads
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum Control {
     Clear,
+    /// Initial predicate evaluation, including expressions under a prime
+    Init,
     Enabled,
     /// TLC's Primed control with Enabled clear, used for the second witness operand
     WitnessPrimed,
 }
 
 impl Control {
+    /// Init and Next consult a lazy predicate's cache before walking its body.
+    /// TLC's ENABLED witness search always walks the body
+    pub(super) fn reads_action_cache(self) -> bool {
+        match self {
+            Self::Clear | Self::Init => true,
+            Self::Enabled | Self::WitnessPrimed => false,
+        }
+    }
+
+    /// TLC's `EvalControl.semanticallyEquivalent` ignores Init when reusing a
+    /// lazy value, but keeps Enabled and Primed distinct
+    pub(crate) fn cache_equivalent(self, other: Self) -> bool {
+        match self {
+            Self::Clear | Self::Init => matches!(other, Self::Clear | Self::Init),
+            Self::Enabled => matches!(other, Self::Enabled),
+            Self::WitnessPrimed => matches!(other, Self::WitnessPrimed),
+        }
+    }
+
+    /// Whether TLCGet reads zero instead of the state's level
+    pub(crate) fn reads_zero_level(self) -> bool {
+        match self {
+            Self::Init => true,
+            Self::Clear | Self::Enabled | Self::WitnessPrimed => false,
+        }
+    }
+
+    /// Whether the successor is an ENABLED witness
+    pub(crate) fn is_enabled(self) -> bool {
+        match self {
+            Self::Enabled => true,
+            Self::Clear | Self::Init | Self::WitnessPrimed => false,
+        }
+    }
+
     pub(crate) fn action(witness: bool) -> Self {
         if witness { Self::Enabled } else { Self::Clear }
     }
@@ -33,7 +70,7 @@ impl Control {
     /// The control TLC passes when comparing the witness against the current state
     pub(crate) fn comparison(self) -> Self {
         match self {
-            Self::Clear => Self::Clear,
+            Self::Clear | Self::Init => self,
             Self::Enabled | Self::WitnessPrimed => Self::WitnessPrimed,
         }
     }
@@ -43,7 +80,7 @@ impl Control {
     pub(crate) fn java_callback(self) -> Self {
         match self {
             Self::Enabled => Self::Enabled,
-            Self::Clear | Self::WitnessPrimed => Self::Clear,
+            Self::Clear | Self::Init | Self::WitnessPrimed => Self::Clear,
         }
     }
 
@@ -51,7 +88,7 @@ impl Control {
     pub(crate) fn missing_variable(self, name: &str, prime: &str) -> Fault {
         match self {
             Self::WitnessPrimed => Fault::eval(subscript_unassigned(name)),
-            Self::Clear | Self::Enabled => Fault::undefined(format!(
+            Self::Clear | Self::Init | Self::Enabled => Fault::undefined(format!(
                 "In evaluation, the identifier {name}{prime} is either undefined or not an operator"
             )),
         }

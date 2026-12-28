@@ -37,6 +37,7 @@ use warpspec_abi::RaisedKind;
 use warpspec_sema::hir::Expr;
 
 use warpspec_tableau::gba::Untested;
+use warpspec_tableau::product::{Literal, Site};
 use warpspec_tableau::tlc_graph::{Expand, TlcGraph};
 use warpspec_tableau::tlc_schedule::Solution;
 
@@ -476,7 +477,6 @@ impl<'p> Plan<'p> {
     /// already: some run of its tableau over the states, which may stutter, reaches the
     /// accepting sink
     pub(crate) fn ends_badly(&self, m: &Machine<'p>, index: usize, states: &[&[Value]]) -> bool {
-        use warpspec_tableau::product::Literal;
         let Some(tableau) = self.checks.get(index).map(|c| &c.tableau) else {
             return false;
         };
@@ -685,17 +685,38 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
-    /// Evaluates the specified subset of liveness state atoms for `t` under `plan`, returning
-    /// `sw` bit-words.
-    pub fn eval_state_atoms(
+    /// Replay only the predicates the claimed node reads. A different particle can
+    /// short-circuit before reaching an atom that raises on this state
+    pub fn witness_state_bits(
         m: &Machine<'p>,
         plan: &Plan<'p>,
-        atoms: &[usize],
+        literals: &[u32],
+        state: &[Value],
+    ) -> R<Vec<u64>> {
+        let required = literals.iter().filter_map(|&raw| {
+            let lit = Literal::decode(raw);
+            match lit.site(false, |_| false) {
+                Site::State | Site::Reached => Some(lit.atom() as usize),
+                Site::Step => None,
+            }
+        });
+        Self::eval_state_atoms(
+            m,
+            plan,
+            required.chain(plan.fair.iter().map(|f| f.enabled)),
+            state,
+        )
+    }
+
+    fn eval_state_atoms(
+        m: &Machine<'p>,
+        plan: &Plan<'p>,
+        atoms: impl IntoIterator<Item = usize>,
         t: &[Value],
     ) -> R<Vec<u64>> {
         let sw = plan.state.len().div_ceil(64).max(1);
         let mut bits = vec![0u64; sw];
-        for &k in atoms {
+        for k in atoms {
             if eval_state(m, &plan.state[k], t)? {
                 bits[k / 64] |= 1 << (k % 64);
             }
@@ -1165,7 +1186,12 @@ impl<'p> Recorder<'p> {
         }
         let _deferred = m.defer_as(Deferral::Liveness);
         if !self.plan.tableau_atoms.is_empty() {
-            let arrival = match Self::eval_state_atoms(m, &self.plan, &self.plan.tableau_atoms, s) {
+            let arrival = match Self::eval_state_atoms(
+                m,
+                &self.plan,
+                self.plan.tableau_atoms.iter().copied(),
+                s,
+            ) {
                 Ok(bits) => bits,
                 Err(f @ Fault::Internal(_)) => return Err(f),
                 Err(_) => {

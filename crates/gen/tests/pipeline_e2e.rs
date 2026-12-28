@@ -168,9 +168,29 @@ Inv == x \in 0..1 /\ ([i \in 2..1 |-> x] \notin [a: {0}])
             .output()
             .unwrap();
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["prints"], json!([]), "{backend}: {result}");
+        assert!(result["violation"].is_null() && result["lasso_trace"].is_null());
+        if backend == "auto" {
+            assert_eq!(out.status.code(), Some(75), "{backend}: {result}");
+            assert_eq!(result["result"], "error");
+            assert_eq!(result["error"]["kind"], "evaluation");
+            assert_eq!(result["error"]["invariant"], "Inv");
+            assert_counts(&result, 1, 1, 1);
+            assert_eq!(search_counts(&result)["queue"], 1);
+            let trace = result["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), 1);
+            assert_eq!(trace[0]["vars"], json!({"x": 0}));
+            continue;
+        }
         assert_eq!(out.status.code(), Some(1), "{backend}: {result}");
         assert_eq!(result["result"], "stopped");
+        assert_eq!(result["error"]["kind"], "generation");
         assert_eq!(result["error"]["reason"], "unsupported");
+        assert_eq!(
+            result["error"]["message"],
+            "identity-sensitive: testing an empty function whose domain may be an interval against a record set"
+        );
+        assert!(result["trace"].is_null());
         assert_eq!(result.get("stats"), Some(&Value::Null));
     }
 }

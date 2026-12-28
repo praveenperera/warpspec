@@ -44,8 +44,10 @@ impl Uses {
     pub(crate) const CONTEXT: Self = Self(1 << 7);
     /// Reads the behavior leading to the state (`Trace`)
     pub(crate) const TRACE: Self = Self(1 << 8);
+    /// Reads the level of the state being expanded
+    const LEVEL: Self = Self(1 << 9);
     /// Every kind, for what the analysis cannot see into
-    pub(crate) const ALL: Self = Self((1 << 9) - 1);
+    pub(crate) const ALL: Self = Self((1 << 10) - 1);
 
     /// Both sets' kinds
     pub(crate) const fn with(self, other: Self) -> Self {
@@ -82,7 +84,7 @@ impl Uses {
     /// or reads the host, the run's context or the behavior
     pub(crate) const fn varies(self) -> bool {
         self.any_of(Self(
-            Self::DRAWS.0 | Self::READS_HOST.0 | Self::CONTEXT.0 | Self::TRACE.0,
+            Self::DRAWS.0 | Self::READS_HOST.0 | Self::CONTEXT.0 | Self::TRACE.0 | Self::LEVEL.0,
         ))
     }
 
@@ -323,9 +325,16 @@ impl Analysis {
             _ => false,
         };
         let own = match &e.kind {
-            ExprKind::Builtin(BuiltinId::TlcGet, args) if matches!(args.as_slice(), [key] if numbered(key)) => {
-                Uses::READS_REGISTERS
-            }
+            ExprKind::Builtin(BuiltinId::TlcGet, args) => match args.as_slice() {
+                [key] if numbered(key) => Uses::READS_REGISTERS,
+                [
+                    Expr {
+                        kind: ExprKind::Lit(Literal::Str(s)),
+                        ..
+                    },
+                ] if self.names.text(*s) == "level" => Uses::LEVEL,
+                _ => Uses::of_builtin(BuiltinId::TlcGet),
+            },
             ExprKind::Builtin(bi, _) => Uses::of_builtin(*bi),
             ExprKind::Call(id, _) | ExprKind::OpRef(id) => self.ops[id.index()],
             _ => Uses::NONE,
@@ -557,9 +566,10 @@ impl ExecutionPlan {
     /// part of the answer, but it can fail where the search's did not, and change TLC's exit,
     /// where Next or a successor check reads what an evaluation since can change
     pub(crate) fn diagnostic_expansion(&self) -> Result<(), PlanRefusal> {
-        // the expansion itself, the trace walk, the tableau and the finalizers have run since
-        // the search's expansion of the state
-        match self.may_differ(self.successors, self.all_phases()) {
+        // the diagnostic retry expands the same state at the same level, unlike
+        // counterexample recovery. Other reads can change after expansion, trace
+        // recovery, the tableau and the finalizers
+        match self.may_differ(self.successors.without(Uses::LEVEL), self.all_phases()) {
             true => Err(PlanRefusal::DiagnosticExpansion),
             false => Ok(()),
         }
@@ -600,6 +610,25 @@ mod tests {
         assert!(Uses::of_builtin(BuiltinId::Java(JavaNative::Trace)).varies());
         assert!(!Uses::READS_REGISTERS.varies());
         assert!(Uses::DRAWS.observable() && Uses::DRAWS.varies());
+    }
+
+    #[test]
+    fn only_a_retry_of_the_same_expansion_preserves_the_level() {
+        let plan = ExecutionPlan {
+            successors: Uses::LEVEL,
+            recovery: Uses::LEVEL,
+            ..ExecutionPlan::default()
+        };
+        assert_eq!(plan.diagnostic_expansion(), Ok(()));
+        assert_eq!(plan.unwalked_recovery(), Err(PlanRefusal::Recovery));
+        let mixed = ExecutionPlan {
+            successors: Uses::LEVEL.with(Uses::CONTEXT),
+            ..plan
+        };
+        assert_eq!(
+            mixed.diagnostic_expansion(),
+            Err(PlanRefusal::DiagnosticExpansion)
+        );
     }
 
     #[test]

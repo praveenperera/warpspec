@@ -884,30 +884,22 @@ fn lazy_after_except_preserves_the_error_in_the_second_update() {
         lazy_after_except,
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
+    // DOMAIN @ can name either the original listed domain or the first update's
+    // unbuilt powerset. Refuse rather than force an entry ahead of its use
+    let why = evaluation_order::Refusals {
+        compiled: evaluation_order::Decline::Generation(
+            r"a function entry that fails, which TLC may never build: The second argument of \div is 0.",
+        ),
+        interp: evaluation_order::Decline::Runner(
+            r"an error in a function over an indirect domain, which TLC evaluates only where it is used: The second argument of \div is 0.",
+        ),
+        cold: evaluation_order::Decline::Generation(
+            r"an error in a function over an indirect domain, which TLC evaluates only where it is used: The second argument of \div is 0.. Compilation stopped because unsupported feature: a function entry that fails, which TLC may never build: The second argument of \div is 0.",
+        ),
+    };
     for b in EVERY_BACKEND {
         let (code, v) = check(&p, &c, b, &[]);
-        if forced(b) {
-            assert_declined(
-                b,
-                code,
-                &v,
-                evaluation_order::Decline::Generation(
-                    "a function entry that fails, which TLC may never build",
-                ),
-            );
-        } else {
-            evaluation_order::assert_answer(
-                b,
-                code,
-                &v,
-                &evaluation_order::Answer::error(
-                    255,
-                    "next_evaluation",
-                    (1, 2, 1),
-                    &[serde_json::json!({"f":"(0 :> <<0>> @@ 1 :> <<0>>)"})],
-                ),
-            );
-        }
+        why.assert(b, code, &v);
     }
 }
 
