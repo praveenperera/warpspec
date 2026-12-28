@@ -45,6 +45,7 @@ pub enum Kind {
     Int,
     Str,
     Model,
+    Symbol,
 }
 
 impl Kind {
@@ -55,7 +56,8 @@ impl Kind {
             Sort::Int => Some(Kind::Int),
             Sort::Str => Some(Kind::Str),
             Sort::Model => Some(Kind::Model),
-            Sort::Bottom
+            Sort::Symbol
+            | Sort::Bottom
             | Sort::Set(_)
             | Sort::Seq(_)
             | Sort::Tuple(_)
@@ -116,6 +118,7 @@ pub struct Universes {
     int_keys: Vec<CanonValue>,
     strs: Vec<CanonValue>,
     models: Vec<CanonValue>,
+    symbols: Vec<CanonValue>,
     compounds: Vec<Compounds>,
     /// The universes sets are held as bits over, each after those its members' forms name
     listed: Vec<Universe>,
@@ -318,7 +321,12 @@ impl Universes {
                 );
             }
         }
-        let needs_arena = layout.schema.uses_intern
+        let needs_arena = layout
+            .schema
+            .vars
+            .iter()
+            .any(|v| sorts::has_dynamic(&v.sort))
+            || layout.schema.uses_intern
             || layout.view.as_ref().is_some_and(|v| v.uses_intern)
             || program.temps.iter().any(sorts::has_dynamic);
         // resolved records can be compared as functions, whose keys use startup order
@@ -347,6 +355,7 @@ impl Universes {
             )?,
             strs: Vec::new(),
             models: Vec::new(),
+            symbols: Vec::new(),
             compounds: Vec::new(),
             listed: Vec::new(),
             rooms,
@@ -360,6 +369,20 @@ impl Universes {
                 .cloned()
                 .collect();
             *u.values_mut(k) = canonical(xs, tree)?;
+        }
+        if layout
+            .schema
+            .vars
+            .iter()
+            .any(|v| sorts::contains(&v.sort, &Sort::Symbol))
+        {
+            // the register conversion keeps model ranks and offsets string ranks
+            let symbols: Vec<_> = u.models.iter().chain(&u.strs).cloned().collect();
+            if canonical(symbols.clone(), tree)? != symbols {
+                return Err(unsupported("mixed symbols without a common order".into()));
+            }
+            index(symbols.len()).map_err(|_| unsupported("too many scalar symbols".into()))?;
+            u.symbols = symbols;
         }
         let mut domains = Vec::new();
         for sort in program
@@ -418,6 +441,7 @@ impl Universes {
                 | Sort::Bool
                 | Sort::Int
                 | Sort::Str
+                | Sort::Symbol
                 | Sort::Model
                 | Sort::Set(_)
                 | Sort::Seq(_)
@@ -507,10 +531,12 @@ impl Universes {
     /// of every atom and key where the module has an arena
     pub fn declare(&self, out: &mut warpspec_lir::build::ModuleBuilder) -> BuildResult<()> {
         self.listed.iter().try_for_each(|u| u.declare(out))?;
-        if self.seed.is_none() {
+        let Some(seed) = &self.seed else {
             return Ok(());
-        }
-        let scalars = [Kind::Bool, Kind::Int, Kind::Str, Kind::Model].map(Keys::Scalar);
+        };
+        seed.borrow().declare_enums(out)?;
+        let scalars =
+            [Kind::Bool, Kind::Int, Kind::Str, Kind::Model, Kind::Symbol].map(Keys::Scalar);
         for keys in (scalars.into_iter()).chain((0..self.compounds.len()).map(Keys::Compound)) {
             let Some(name) = self.handles(keys) else {
                 continue;
@@ -570,6 +596,7 @@ impl Universes {
             Kind::Int => &mut self.ints,
             Kind::Str => &mut self.strs,
             Kind::Model => &mut self.models,
+            Kind::Symbol => &mut self.symbols,
         }
     }
 
@@ -580,6 +607,7 @@ impl Universes {
             Kind::Int => &self.ints,
             Kind::Str => &self.strs,
             Kind::Model => &self.models,
+            Kind::Symbol => &self.symbols,
         }
     }
 
@@ -599,7 +627,9 @@ impl Universes {
     pub fn keys(&self, k: Keys) -> &[CanonValue] {
         match k {
             Keys::Scalar(Kind::Int) => &self.int_keys,
-            Keys::Scalar(k @ (Kind::Bool | Kind::Str | Kind::Model)) => self.values(k),
+            Keys::Scalar(k @ (Kind::Bool | Kind::Str | Kind::Model | Kind::Symbol)) => {
+                self.values(k)
+            }
             Keys::Compound(i) => &self.compounds[i].keys,
         }
     }
@@ -618,6 +648,7 @@ impl Universes {
     /// Whether TLC compares a value of sort `key` with the keys of `k`
     pub fn comparable_key(&self, k: Keys, key: &Sort) -> bool {
         match k {
+            Keys::Scalar(Kind::Str | Kind::Model) if *key == Sort::Symbol => true,
             Keys::Scalar(k) => Kind::of(key) == Some(k),
             Keys::Compound(i) => !sorts::has_dynamic(&sorts::join(&self.compounds[i].sort, key)),
         }
@@ -649,7 +680,13 @@ pub fn ints(xs: &[CanonValue]) -> Vec<i64> {
 /// Every compound sort a function of `sort`, or inside it, has keys of
 fn compound_domains(sort: &Sort, out: &mut Vec<Sort>) {
     match sort {
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => {}
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Dynamic => {}
         Sort::Set(e) | Sort::Seq(e) => compound_domains(e, out),
         Sort::Tuple(xs) => xs.iter().for_each(|x| compound_domains(x, out)),
         Sort::Record(fs) => fs.values().for_each(|x| compound_domains(x, out)),
@@ -701,7 +738,13 @@ fn nested<'v>(v: &'v CanonValue, out: &mut Vec<&'v CanonValue>) {
 /// How many sorts nest in `sort`
 fn depth(sort: &Sort) -> usize {
     let below = match sort {
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => {
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Dynamic => {
             return 0;
         }
         Sort::Set(e) | Sort::Seq(e) => depth(e),
@@ -952,9 +995,13 @@ fn variant_names(sort: &Sort) -> Vec<&String> {
             names.extend(variant_names(range));
             names
         }
-        Sort::Bottom | Sort::Int | Sort::Bool | Sort::Str | Sort::Model | Sort::Dynamic => {
-            Vec::new()
-        }
+        Sort::Bottom
+        | Sort::Int
+        | Sort::Bool
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Dynamic => Vec::new(),
     }
 }
 
@@ -1074,6 +1121,9 @@ pub(super) fn meet_rep(ra: Rep, rb: Rep, allow_handle: bool) -> Rep {
         return ra;
     }
     match (ra, rb) {
+        (Rep::Atom(Kind::Symbol), Rep::Atom(_)) | (Rep::Atom(_), Rep::Atom(Kind::Symbol)) => {
+            Rep::Atom(Kind::Symbol)
+        }
         (Rep::Handle, _) => Rep::Handle,
         (_, Rep::Handle) if allow_handle => Rep::Handle,
         // `Sort::Bottom` elements of empty sets and sequences pad as `Rep::Bool`, so a
@@ -1412,6 +1462,7 @@ impl Rep {
             Sort::Int => Rep::Int,
             Sort::Str => Rep::Atom(Kind::Str),
             Sort::Model => Rep::Atom(Kind::Model),
+            Sort::Symbol => Rep::Atom(Kind::Symbol),
             Sort::Set(e) => {
                 let mut cap = u.rooms.get(sort);
                 match Kind::of(e) {
@@ -1660,6 +1711,7 @@ mod tests {
             int_keys: Vec::new(),
             strs: Vec::new(),
             models: Vec::new(),
+            symbols: Vec::new(),
             compounds: vec![Compounds {
                 sort: Sort::Tuple(vec![Sort::Int]),
                 keys: Vec::new(),

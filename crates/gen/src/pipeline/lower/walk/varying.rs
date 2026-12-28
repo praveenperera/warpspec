@@ -6,7 +6,7 @@
 //! gave out. The way back checks at each part that the value has the form asked for
 
 use warpspec_lir::build::{BlockBuilder, StagedLocal, StagedVal};
-use warpspec_lir::ir::{ArenaFn, Int};
+use warpspec_lir::ir::{ArenaFn, Int, LazySet};
 
 use super::{CoreVal, Ctx, FaultSiteId, LR, Role, bug, carry, u64v};
 use crate::pipeline::core_ir::{ArenaOp, SetOp};
@@ -57,12 +57,20 @@ impl Ctx<'_> {
         args: &[CoreVal],
         site: FaultSiteId,
     ) -> LR<StagedVal> {
-        let xs = (args.iter().zip(op.sorts().0))
+        let mut xs = (args.iter().zip(op.sorts().0))
             .map(|(v, sort)| self.operand_in(b, v, &Rep::of(sort, self.u())?))
             .collect::<LR<Vec<_>>>()?;
         let site = Some(site);
         let f = match op {
             ArenaOp::Eq => ArenaFn::Eq,
+            ArenaOp::InNatSeq => {
+                let Some(seed) = &self.u().seed else {
+                    return bug("sequence membership without an arena");
+                };
+                let set = LazySet::Seq(Box::new(LazySet::Nat));
+                xs.push(StagedVal::u32(seed.borrow_mut().lazy_index(set)?));
+                ArenaFn::MemLazy
+            }
             ArenaOp::IsABag => ArenaFn::IsABag,
             ArenaOp::In => ArenaFn::Mem,
             ArenaOp::SubsetEq => ArenaFn::Subseteq,

@@ -1124,6 +1124,12 @@ Recovery restores the visited keys directly into the new run's own storage, so a
 
 ## Interned values
 
+For a closed domain of strings and untyped model values, the CPU compiler can store a rank that retains the value's kind. A model value and a string with the same name have different ranks. The compiler checks the order against the canonical values before it uses these ranks. Numeric operators still require integers. Typed model values keep their existing comparison checks.
+
+A small enumeration can also contain an untyped model value alongside integers or records. The CPU stores the index in the state and uses the corresponding arena handle for operations on the value. Each store checks the domain. Open histories can still grow in the arena. Membership in `Seq(Nat)` checks their elements in sequence order and stops at the first failure.
+
+For small symmetry groups without a `VIEW`, the compiler can compute an orbit key directly from packed fields. It verifies that the permutations preserve the domain and that the values can be compared. It renames only live sequence entries and leaves unused slots at zero. The search still explores the first state that it discovers in the orbit.
+
 `intern/` (`warpspec-intern`) holds values whose shape the generator cannot fix when it packs a state, such as `Seq(Seq(Node))`, a set of sequences or a function whose domain changes from state to state. It is a CPU runtime with no dependencies of its own. The generator uses it for the variables no packed layout holds, as described under [Interned state variables](#interned-state-variables).
 
 An `InternArena` hash-conses immutable values and names each with a 32-bit `Handle`. Every value is stored in one canonical form, so two equal TLA+ values always get the same handle:

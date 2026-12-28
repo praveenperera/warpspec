@@ -101,7 +101,7 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     }
     let mut vars = Vec::with_capacity(input.program.vars.len());
     let mut end = Width::ZERO;
-    let (shapes, view, view_values) = hints.project(maps(input));
+    let (shapes, view, view_values) = hints.project(maps(input), symbols(input));
     for (i, (name, shape)) in (input.program.vars.iter()).zip(shapes).enumerate() {
         let var = VarId::from_index(i);
         let Some(shape) = shape else {
@@ -169,6 +169,17 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     })
 }
 
+/// Only plain CPU layouts without typed model values can share symbol ranks
+fn symbols(input: &CompilerInput<'_>) -> bool {
+    maps(input) == Maps::Stored
+        && input.plan.view.is_none()
+        && input
+            .names
+            .iter()
+            .chain(input.made_models)
+            .all(|name| warpspec_value::canon::model_type(name).is_none())
+}
+
 /// How the states of `input` hold functions on several domains
 fn maps(input: &CompilerInput<'_>) -> Maps {
     match input.plan.symmetry.is_some() || input.request.target().is_gpu() {
@@ -210,21 +221,25 @@ pub(super) fn unpacked(facts: PipelineFacts<'_, '_>) -> Vec<DeclineReason> {
     let (program, hints) = facts.into_parts();
     let input = program.input();
     let tree = &input.startup.tree;
-    (input.program.vars.iter().zip(hints.project(maps(input)).0))
-        .enumerate()
-        .filter_map(|(i, (name, shape))| {
-            let var = VarId::from_index(i);
-            let (sort, bounds) = shape?;
-            match repr::repr_of(&sort, &bounds, program.options(), input, tree, Some(var)) {
-                Ok((repr, _)) if !repr.uses_intern() => None,
-                Ok(_) => Some(DeclineReason::InternedHandle {
-                    variable: Some((var, name.to_string())),
-                }),
-                Err(reason @ DeclineReason::InternedHandle { .. }) => Some(reason),
-                Err(_) => None,
-            }
-        })
-        .collect()
+    (input
+        .program
+        .vars
+        .iter()
+        .zip(hints.project(maps(input), symbols(input)).0))
+    .enumerate()
+    .filter_map(|(i, (name, shape))| {
+        let var = VarId::from_index(i);
+        let (sort, bounds) = shape?;
+        match repr::repr_of(&sort, &bounds, program.options(), input, tree, Some(var)) {
+            Ok((repr, _)) if !repr.uses_intern() => None,
+            Ok(_) => Some(DeclineReason::InternedHandle {
+                variable: Some((var, name.to_string())),
+            }),
+            Err(reason @ DeclineReason::InternedHandle { .. }) => Some(reason),
+            Err(_) => None,
+        }
+    })
+    .collect()
 }
 
 /// One variable placed after the preceding ones

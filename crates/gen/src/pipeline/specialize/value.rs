@@ -842,6 +842,7 @@ impl<'a> Spec<'a> {
                 _,
                 Sort::Int
                 | Sort::Str
+                | Sort::Symbol
                 | Sort::Model
                 | Sort::Set(_)
                 | Sort::Seq(_)
@@ -882,6 +883,7 @@ impl<'a> Spec<'a> {
                 _,
                 Sort::Int
                 | Sort::Str
+                | Sort::Symbol
                 | Sort::Model
                 | Sort::Set(_)
                 | Sort::Seq(_)
@@ -1131,7 +1133,7 @@ impl<'a> Spec<'a> {
             {
                 Ok(self.bool(false))
             }
-            Comparison::ModuleSet if sorts::of(&x) == Sort::Dynamic => {
+            Comparison::ModuleSet if matches!(sorts::of(&x), Sort::Dynamic | Sort::Symbol) => {
                 unsupported("a module set compared with a value of varying kind")
             }
             Comparison::ModuleSet => self.fail(
@@ -1260,6 +1262,7 @@ impl<'a> Spec<'a> {
             | Sort::Bool
             | Sort::Int
             | Sort::Str
+            | Sort::Symbol
             | Sort::Model
             | Sort::Set(_)
             | Sort::Record(_)
@@ -1434,6 +1437,7 @@ impl<'a> Spec<'a> {
                 _,
                 Sort::Bool
                 | Sort::Str
+                | Sort::Symbol
                 | Sort::Model
                 | Sort::Set(_)
                 | Sort::Seq(_)
@@ -1498,6 +1502,7 @@ impl<'a> Spec<'a> {
             | Sort::Bool
             | Sort::Int
             | Sort::Str
+            | Sort::Symbol
             | Sort::Model
             | Sort::Set(_)
             | Sort::Dynamic => return unsupported("DOMAIN of a value whose sort is no function"),
@@ -1533,7 +1538,10 @@ impl<'a> Spec<'a> {
         if !matches!(&k, CoreVal::Static(name) if self.shapes.every_row_has(shape, name)) {
             let dom = self.domain(f.clone(), id)?;
             let member = sorts::elem(&sorts::of(&dom));
-            if self.has_arena() && !comparable(&sorts::of(&k), &member, self.types) {
+            if self.has_arena()
+                && !matches!((&fs, &k, &dom), (Sort::Function {dom, ..}, CoreVal::Static(_), CoreVal::Static(_)) if **dom == Sort::Symbol)
+                && !comparable(&sorts::of(&k), &member, self.types)
+            {
                 return self.whole_apply(f, k, id);
             }
             self.check_domain(k.clone(), dom, id)?;
@@ -1721,6 +1729,7 @@ impl<'a> Spec<'a> {
                 }
                 Sort::Int
                 | Sort::Str
+                | Sort::Symbol
                 | Sort::Model
                 | Sort::Set(_)
                 | Sort::Seq(_)
@@ -2014,7 +2023,10 @@ impl<'a> Spec<'a> {
                 if let Sort::Function { dom, .. } = &fs
                     && ks == Sort::Model
                     && model_member(k, self.types.typed()) == Some(false)
-                    && !matches!(**dom, Sort::Model | Sort::Dynamic | Sort::Bottom)
+                    && !matches!(
+                        **dom,
+                        Sort::Model | Sort::Symbol | Sort::Dynamic | Sort::Bottom
+                    )
                 {
                     return Ok(self.bool(false));
                 }
@@ -2084,6 +2096,7 @@ impl<'a> Spec<'a> {
             | Sort::Bool
             | Sort::Int
             | Sort::Str
+            | Sort::Symbol
             | Sort::Model
             | Sort::Set(_)
             | Sort::Dynamic => false,
@@ -3004,6 +3017,7 @@ fn except_sort(f: &Sort, k: &CoreVal, v: &Sort) -> Option<Sort> {
         | Sort::Bool
         | Sort::Int
         | Sort::Str
+        | Sort::Symbol
         | Sort::Model
         | Sort::Set(_)
         | Sort::Variants(_)
@@ -3033,7 +3047,7 @@ fn disjoint_value_class(s: &Sort) -> Option<u8> {
         | Sort::Record(_)
         | Sort::Variants(_)
         | Sort::Function { .. } => Some(4),
-        Sort::Bottom | Sort::Model | Sort::Dynamic => None,
+        Sort::Bottom | Sort::Symbol | Sort::Model | Sort::Dynamic => None,
     }
 }
 
@@ -3079,7 +3093,7 @@ fn selection<'a>(f: &'a Expr, args: &[Expr]) -> Option<(Vec<&'a Expr>, usize)> {
 /// Whether a sort holds model values anywhere
 pub(super) fn contains_model(s: &Sort) -> bool {
     match s {
-        Sort::Model | Sort::Dynamic => true,
+        Sort::Symbol | Sort::Model | Sort::Dynamic => true,
         Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str => false,
         Sort::Set(e) | Sort::Seq(e) => contains_model(e),
         Sort::Tuple(xs) => xs.iter().any(contains_model),

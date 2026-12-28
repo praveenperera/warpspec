@@ -784,7 +784,13 @@ fn scanned(within: &CoreVal, key: &CoreVal) -> usize {
 /// one loop
 fn leaves(sort: &Sort) -> usize {
     match sort {
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Dynamic => 1,
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Dynamic => 1,
         Sort::Set(e) | Sort::Seq(e) => 4 + leaves(e),
         Sort::Tuple(xs) => xs.iter().map(leaves).sum(),
         Sort::Record(fs) => fs.values().map(leaves).sum(),

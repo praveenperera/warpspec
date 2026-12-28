@@ -933,7 +933,7 @@ impl<'m> Ctx<'m> {
     fn member(&self, k: Kind, i: &StagedVal) -> BuildResult<StagedVal> {
         match k {
             Kind::Bool => i.clone().ne(u64v(0)),
-            Kind::Str | Kind::Model => i.clone().cast(Int::U32),
+            Kind::Str | Kind::Model | Kind::Symbol => i.clone().cast(Int::U32),
             Kind::Int => {
                 let ints = ints(self.u().values(Kind::Int));
                 let mut acc = StagedVal::i64(*ints.last().unwrap_or(&0));
@@ -2053,6 +2053,10 @@ impl<'m> Ctx<'m> {
             return Ok(rep.zero(self.u())?);
         }
         match (from, rep) {
+            (Rep::Atom(Kind::Model), Rep::Atom(Kind::Symbol)) => Ok(val),
+            (Rep::Atom(Kind::Str), Rep::Atom(Kind::Symbol)) => Ok(val.wrapping_add(
+                StagedVal::u32(super::rep::index(self.u().values(Kind::Model).len())?),
+            )?),
             (Rep::Members(..), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..)) if matches!(sort, Sort::Set(e) if **e == Sort::Bottom) => {
                 Ok(rep.zero(self.u())?)
             }
@@ -2296,8 +2300,22 @@ impl<'m> Ctx<'m> {
         let v = self.operand(x, &rep)?;
         match (k, &rep) {
             (Kind::Bool, Rep::Bool) => Ok((StagedVal::bool(true), v.cast(Int::U64)?)),
-            (Kind::Str | Kind::Model, Rep::Atom(j)) if *j == k => {
+            (Kind::Str | Kind::Model | Kind::Symbol, Rep::Atom(j)) if *j == k => {
                 Ok((StagedVal::bool(true), v.cast(Int::U64)?))
+            }
+            (Kind::Model | Kind::Str, Rep::Atom(Kind::Symbol)) => {
+                // a symbol of the other kind is absent even when the names match
+                let at = v.cast(Int::U64)?;
+                let first_string = u64v(self.u().values(Kind::Model).len() as u64);
+                let (found, rank) = if k == Kind::Model {
+                    (at.clone().lt(first_string)?, at)
+                } else {
+                    (
+                        at.clone().ge(first_string.clone())?,
+                        at.wrapping_sub(first_string)?,
+                    )
+                };
+                Ok((found.clone(), StagedVal::select(found, rank, u64v(0))?))
             }
             (Kind::Int, Rep::Int) => {
                 let ints = ints(self.u().keys(Keys::Scalar(Kind::Int)));
@@ -2857,8 +2875,8 @@ impl<'m> Ctx<'m> {
         let id = match set.as_set() {
             Some(SetRep::Bits(k)) => {
                 let (found, at) = self.position(b, x, k)?;
-                // every atom a register holds is in its kind's universe
-                let sure = matches!(x, CoreVal::Dynamic(..));
+                // a mixed symbol may name an atom outside this kind
+                let sure = matches!(x, CoreVal::Dynamic(_, sort) if Kind::of(sort) == Some(k));
                 return Ok(((!sure).then_some(found), at));
             }
             Some(SetRep::Mask(id)) => id,

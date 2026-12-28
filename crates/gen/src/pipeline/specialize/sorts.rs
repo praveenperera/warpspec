@@ -67,7 +67,23 @@ pub fn of(v: &CoreVal) -> Sort {
 
 /// The least sort both `a` and `b` belong to: `Dynamic` where their shapes differ
 pub fn join(a: &Sort, b: &Sort) -> Sort {
+    combine(a, b, false)
+}
+
+/// Joins a closed list after the layout has proved that every model value is untyped
+pub fn listed(values: &[CanonValue], symbols: bool) -> Sort {
+    values
+        .iter()
+        .fold(Sort::Bottom, |a, v| combine(&a, &of_value(v), symbols))
+}
+
+fn combine(a: &Sort, b: &Sort, symbols: bool) -> Sort {
+    let join = |a: &Sort, b: &Sort| combine(a, b, symbols);
     match (a, b) {
+        (Sort::Symbol, Sort::Str | Sort::Model) | (Sort::Str | Sort::Model, Sort::Symbol) => {
+            Sort::Symbol
+        }
+        (Sort::Str, Sort::Model) | (Sort::Model, Sort::Str) if symbols => Sort::Symbol,
         (Sort::Bottom, x) | (x, Sort::Bottom) => x.clone(),
         (x, y) if x == y => x.clone(),
         (Sort::Set(x), Sort::Set(y)) => set(join(x, y)),
@@ -135,6 +151,7 @@ pub fn rows(s: &Sort) -> &[BTreeMap<String, Sort>] {
         | Sort::Bool
         | Sort::Int
         | Sort::Str
+        | Sort::Symbol
         | Sort::Model
         | Sort::Set(_)
         | Sort::Seq(_)
@@ -178,17 +195,27 @@ pub fn elem(s: &Sort) -> Sort {
     }
 }
 
-/// Whether a sort holds values of varying shape anywhere, which TLC compares by receiver and
-/// no layout places
+/// Whether a sort holds values whose operations require an arena
 pub fn has_dynamic(s: &Sort) -> bool {
+    contains(s, &Sort::Dynamic)
+}
+
+/// Whether a sort includes the given leaf, including within a record alternative
+pub fn contains(s: &Sort, leaf: &Sort) -> bool {
+    let has = |part: &Sort| contains(part, leaf);
     match s {
-        Sort::Dynamic => true,
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => false,
-        Sort::Set(e) | Sort::Seq(e) => has_dynamic(e),
-        Sort::Tuple(xs) => xs.iter().any(has_dynamic),
-        Sort::Record(fs) => fs.values().any(has_dynamic),
-        Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(has_dynamic)),
-        Sort::Function { dom, range } => has_dynamic(dom) || has_dynamic(range),
+        Sort::Dynamic
+        | Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model => s == leaf,
+        Sort::Set(e) | Sort::Seq(e) => has(e),
+        Sort::Tuple(xs) => xs.iter().any(has),
+        Sort::Record(fs) => fs.values().any(has),
+        Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(has)),
+        Sort::Function { dom, range } => has(dom) || has(range),
     }
 }
 

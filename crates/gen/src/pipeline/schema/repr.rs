@@ -130,7 +130,18 @@ pub(crate) fn repr_of(
             var,
         ),
         (Sort::Int, _) => int_repr((0, 0), (true, true), opts, input.config.integers, var),
-        (Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(values)) => {
+        (Sort::Dynamic, Bounds::FiniteDomain(_))
+            if input.request.target().is_gpu()
+                || input.plan.view.is_some()
+                || opts.seq_words.is_some()
+                || opts.no_auto_widen =>
+        {
+            interned()
+        }
+        (
+            Sort::Str | Sort::Symbol | Sort::Model | Sort::Variants(_) | Sort::Dynamic,
+            Bounds::FiniteDomain(values),
+        ) => {
             let bits = Width::try_bits_for_count(values.len() as u64, var)?;
             Ok((
                 VarRepr::Enum {

@@ -140,7 +140,7 @@ pub(crate) enum Shape {
     Bottom,
     /// This value
     Value(CanonValue),
-    /// Any of these Booleans, strings or model values
+    /// A finite list, including mixtures of model values and other values
     Atoms(Rc<[CanonValue]>),
     Int(Span),
     /// Sets of members of `elem`, at most `card` where that is known
@@ -188,6 +188,7 @@ pub(crate) fn joined(mut keys: Vec<CanonValue>, more: &[CanonValue]) -> Vec<Cano
 
 /// Every shape one inference made
 pub(crate) struct Shapes<'t> {
+    pub(super) symbols: bool,
     pub tree: &'t Tree,
     all: Vec<Shape>,
     ids: HashMap<Shape, ShapeId>,
@@ -200,6 +201,7 @@ impl<'t> Shapes<'t> {
     pub fn over(self, tree: &Tree) -> Shapes<'_> {
         Shapes {
             tree,
+            symbols: self.symbols,
             all: self.all,
             ids: self.ids,
             opened: self.opened,
@@ -213,6 +215,7 @@ impl<'t> Shapes<'t> {
     pub fn new(tree: &'t Tree) -> Self {
         let mut s = Shapes {
             tree,
+            symbols: false,
             all: Vec::new(),
             ids: HashMap::new(),
             opened: HashMap::new(),
@@ -1108,13 +1111,36 @@ impl<'t> Shapes<'t> {
             Shape::Bottom => nothing,
             Shape::Value(_) | Shape::Dynamic => dynamic,
             Shape::Atoms(vs) => {
-                let sort = sorts::join_all(vs.iter().map(sorts::of_value));
+                let sort = sorts::listed(&vs, self.symbols);
                 match self.sorted(vs.to_vec()) {
                     Some(vs)
                         if matches!(
                             sort,
-                            Sort::Bool | Sort::Str | Sort::Model | Sort::Variants(_)
+                            Sort::Bool | Sort::Str | Sort::Symbol | Sort::Model | Sort::Variants(_)
                         ) =>
+                    {
+                        (sort, Bounds::FiniteDomain(vs))
+                    }
+                    // a model value can stand for an empty cell beside an integer or
+                    // record. keep the checked list even when operations need the arena
+                    Some(vs)
+                        if sort == Sort::Dynamic
+                            && vs.len() <= 64
+                            && vs.iter().any(|v| matches!(v.node(), Node::Model(_)))
+                            && vs.iter().all(|v| match v.node() {
+                                Node::Model(m) => m.model_type().is_none(),
+                                Node::Int(_) => true,
+                                Node::Rec(fs) => fs.iter().all(|(_, x)| {
+                                    matches!(
+                                        x.node(),
+                                        Node::Int(_)
+                                            | Node::Model(_)
+                                            | Node::Str(_)
+                                            | Node::Bool(_)
+                                    )
+                                }),
+                                _ => false,
+                            }) =>
                     {
                         (sort, Bounds::FiniteDomain(vs))
                     }
@@ -1167,7 +1193,7 @@ impl<'t> Shapes<'t> {
                         // the ints of a set keep their range, which orders them as their universe
                         (shape @ (Sort::Int | Sort::Bottom, _), _) | (shape, None) => shape,
                         (_, Some(vs)) => {
-                            let sort = sorts::join_all(vs.iter().map(sorts::of_value));
+                            let sort = sorts::listed(&vs, self.symbols);
                             match sorts::has_dynamic(&sort) {
                                 true => return dynamic,
                                 false => (sort, Bounds::FiniteDomain(vs)),
@@ -1279,7 +1305,7 @@ impl<'t> Shapes<'t> {
                     Shape::Fun { range, .. } | Shape::Map { range, .. } => Some(*range),
                     _ => None,
                 });
-                let dom = sorts::join_all(keys.iter().map(sorts::of_value));
+                let dom = sorts::listed(&keys, self.symbols);
                 let (range, bounds) = self.project_with(range, exact_range, maps);
                 if range == Sort::Bottom {
                     return nothing;
@@ -1300,7 +1326,7 @@ impl<'t> Shapes<'t> {
                     Shape::Fun { range, .. } | Shape::Map { range, .. } => Some(*range),
                     _ => None,
                 });
-                let dom = sorts::join_all(keys.iter().map(sorts::of_value));
+                let dom = sorts::listed(&keys, self.symbols);
                 let (range, bounds) = self.project_with(range, exact_range, Maps::Interned);
                 match self.sorted(keys.to_vec()) {
                     Some(universe)

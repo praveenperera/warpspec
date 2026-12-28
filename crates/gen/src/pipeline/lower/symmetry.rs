@@ -8,12 +8,15 @@
 //! image whatever state of it the search met. Where TLC's own choice depends on the order of
 //! SANY's symbol table, the analysis has shown that the key does not
 //!
-//! The members run as one loop over a table of where each sends each model value, so the
+//! A small closed group without a VIEW can instead use the least packed word vector.
+//! Other members run as one loop over a table of where each sends each model value, so the
 //! code does not grow with the group. An image is built in the canonical form of its register:
 //! a mask is remapped, a function is keyed by the images of its keys, a set held as its members
 //! is sorted again, and every slot past a length or count stays zero. A handle's image and
 //! order come from the interned-value arena, so a module without one calls no arena function
 //! and runs on a GPU
+
+mod packed;
 
 use warpspec_lir::build::state::{Leaf, read as read_leaf, write as write_leaf};
 use warpspec_lir::build::{
@@ -332,6 +335,9 @@ pub(super) fn canon(
                 b.ret(t.get())
             })
         });
+    }
+    if let Some(result) = packed::emit(out, l, group, &moving, words) {
+        return Ok(result?);
     }
     let images = if moving.is_empty() {
         None

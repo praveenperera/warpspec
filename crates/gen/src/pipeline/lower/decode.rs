@@ -592,11 +592,6 @@ impl Visit<'_> {
             Rep::Bool => Self::host(b, HostFn::VisitBool, vec![x]),
             Rep::Int => Self::host(b, HostFn::VisitInt, vec![x]),
             Rep::Atom(k) => {
-                let host = if *k == Kind::Str {
-                    HostFn::VisitString
-                } else {
-                    HostFn::VisitModelValue
-                };
                 let names = u
                     .values(*k)
                     .iter()
@@ -608,6 +603,11 @@ impl Visit<'_> {
                 // the Rust visitor takes a static string, not a runtime string index
                 b.switch_unit(x, |cases| {
                     for (j, name) in names.into_iter().enumerate() {
+                        let host = if matches!(u.values(*k)[j].node(), Node::Str(_)) {
+                            HostFn::VisitString
+                        } else {
+                            HostFn::VisitModelValue
+                        };
                         cases.arm(&[j as i128], |b| b.host_stmt(host, vec![name]))?;
                     }
                     cases.default(|b| {
@@ -720,7 +720,8 @@ impl Visit<'_> {
             Keys::Scalar(Kind::Int) => (1i32..)
                 .map_while(|i| u.key_index(k, &self.l.tree.int(i)))
                 .collect(),
-            Keys::Scalar(Kind::Bool | Kind::Str | Kind::Model) | Keys::Compound(_) => Vec::new(),
+            Keys::Scalar(Kind::Bool | Kind::Str | Kind::Model | Kind::Symbol)
+            | Keys::Compound(_) => Vec::new(),
         };
         let mut seq = mask.get().eq(u64v(0))?;
         let mut prefix = 0u64;

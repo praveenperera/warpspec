@@ -1674,7 +1674,7 @@ fn is_sequence(s: &Sort) -> bool {
 pub(super) fn holds_set(s: &Sort) -> bool {
     match s {
         Sort::Set(_) | Sort::Dynamic => true,
-        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Model => false,
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model => false,
         Sort::Seq(e) => holds_set(e),
         Sort::Tuple(xs) => xs.iter().any(holds_set),
         Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(holds_set)),
