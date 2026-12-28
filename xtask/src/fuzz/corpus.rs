@@ -345,7 +345,7 @@ impl Mismatch {
 
 /// Which of TLC's 32-bit integer limits a failure names
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IntLimit {
+pub(super) enum IntLimit {
     /// A literal too big: "TLC can't handle a number this big."
     Literal,
     /// Arithmetic past the limit: "Overflow when computing ..."
@@ -363,7 +363,7 @@ fn limit_code(code: Option<i64>) -> Option<i64> {
 
 /// Which integer limit a checker's failure names, a limit of TLC rather than an answer about
 /// the spec
-fn tlc_integer_limit(says: &str) -> Option<IntLimit> {
+pub(super) fn tlc_integer_limit(says: &str) -> Option<IntLimit> {
     if says.contains("TLC can't handle a number this big") {
         Some(IntLimit::Literal)
     } else if says.contains("Overflow when computing") {

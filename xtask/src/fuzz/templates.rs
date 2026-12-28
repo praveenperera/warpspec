@@ -86,7 +86,7 @@ use clap::ValueEnum;
 use serde::Serialize;
 
 use super::diff::Check;
-use super::spec::{MODULE, Rng};
+use super::spec::{self, MODULE, Rng};
 
 /// A nested module can inherit an earlier root import or introduce its own
 fn nested_overrides(rng: &mut Rng) -> TextSpec {
@@ -1175,6 +1175,9 @@ pub struct SkipReason {
     pub detail: &'static str,
 }
 
+const TEMPORAL_STRATUM: u64 = 3 << 62;
+const WIDE_KEY: u64 = 1 << 63;
+
 impl Template {
     /// The adversarial families, without the random generator
     pub const ADVERSARIAL: [Template; 24] = [
@@ -1302,10 +1305,28 @@ impl Template {
         use Check::*;
         match self {
             Self::SimulationOrder => vec![Simulate, Generate],
-            // only the compatibility CLI checks arithmetic at TLC's signed 32-bit limit
+            // check the compatibility CLI's exit code after a continued overflow
             Self::QueryOverflow => vec![ContinueTlc],
-            Self::InitOrder => vec![Bfs, Jit, Interp, ColdAuto, Threads],
-            Self::PrunedAction => vec![Bfs, Jit, Interp, ColdAuto, Threads, Compact, Spill],
+            Self::InitOrder => vec![
+                Bfs,
+                Jit,
+                Interp,
+                ColdAuto,
+                Threads,
+                ThreadsJit,
+                ThreadsInterp,
+            ],
+            Self::PrunedAction => vec![
+                Bfs,
+                Jit,
+                Interp,
+                ColdAuto,
+                Threads,
+                ThreadsJit,
+                ThreadsInterp,
+                Compact,
+                Spill,
+            ],
             Self::ContinuedDeadlock => {
                 vec![Bfs, Jit, Interp, ColdAuto, ContinueDeadlock, ContinueTlc]
             }
@@ -1313,8 +1334,38 @@ impl Template {
             Self::CommunityIo | Self::StatementCache => vec![Bfs, Jit, Interp, ColdAuto],
             _ => Check::all()
                 .into_iter()
+                // the typed generator bounds its arithmetic; adversarial families deliberately overflow
+                .filter(|c| *c != DefaultInts || self == Self::Random)
                 .filter(|c| !matches!(c, Simulate | Generate | ContinueDeadlock | ContinueTlc))
                 .collect(),
+        }
+    }
+
+    /// Derive the recorded case seed without depending on campaign size or other results
+    pub fn case_seed(self, campaign: u64, index: u64) -> u64 {
+        let seed = spec::spec_seed(campaign, index);
+        match self {
+            // cycle the high two bits so every fourth case exercises a wide safety search
+            Self::Temporal => (seed & !TEMPORAL_STRATUM) | (index << 62),
+            Self::TlcgetKey if index.is_multiple_of(4) => seed | WIDE_KEY,
+            Self::TlcgetKey => {
+                // cycle through the original groups independently of the wide cases.
+                // the remainder selects the group and the high bit stays clear
+                let count = KEY_FORMS.len() as u64;
+                let original = index - index / 4 - 1;
+                let form = (campaign % count + original) % count;
+                seed % (WIDE_KEY / count) * count + form
+            }
+            _ => seed,
+        }
+    }
+
+    /// Whether this recorded case seed selects a wide search
+    pub(super) fn is_wide(self, seed: u64) -> bool {
+        match self {
+            Self::Temporal => seed & TEMPORAL_STRATUM == TEMPORAL_STRATUM,
+            Self::TlcgetKey => seed & WIDE_KEY != 0,
+            _ => false,
         }
     }
 
@@ -1338,8 +1389,14 @@ impl Template {
             Template::InfiniteCompare => infinite_compare_spec(&mut rng),
             Template::Subseq => subseq_spec(&mut rng),
             Template::Community => community_spec(&mut rng),
+            Template::Temporal if self.is_wide(seed) => wide_temporal(&mut rng),
             Template::Temporal => temporal_spec(&mut rng),
-            Template::TlcgetKey => tlcget_key_spec(&mut rng),
+            Template::TlcgetKey if self.is_wide(seed) => wide_tlcget(&mut rng),
+            Template::TlcgetKey => {
+                let form = KEY_FORMS[(seed % KEY_FORMS.len() as u64) as usize];
+                let shape = *rng.pick(form);
+                tlcget_key_spec(&mut rng, shape)
+            }
             Template::RuntimeClassSet => runtime_class_set_spec(&mut rng),
             Template::SetQuantifier => set_quantifier_spec(&mut rng),
             Template::Bitwise => bitwise(&mut rng),
@@ -1449,7 +1506,40 @@ Inv == /\ ((Min + x) ^^ 2147483647) = -x - 1
     )
 }
 
+// use a modulus coprime to the 11 ordinary widths drawn from the same word
+fn draw_boundary(rng: &mut Rng) -> bool {
+    if matches!(rng.clone().below(13), 0 | 7) {
+        rng.next_u64();
+        true
+    } else {
+        false
+    }
+}
+
 fn bag_queries(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let (bound, domain) =
+            *rng.pick(&[("0", "non_set"), ("Nat", "infinite"), ("1..3", "finite")]);
+        let (use_bag, feature) = if rng.chance(1, 2) {
+            ("BagToSet(B) = 1..3", "bag_to_set")
+        } else {
+            ("<<BagToSet(B), TRUE>>[2]", "discarded_bag_to_set")
+        };
+        let mut case = small_case(
+            ", Bags",
+            format!(
+                r"Init == x = 1
+B == [i \in {bound} |-> x]
+Next == UNCHANGED x
+Inv == {use_bag}"
+            ),
+            "INVARIANT Inv\n",
+            false,
+            feature,
+        );
+        case.features.insert(domain);
+        return case;
+    }
     let n = rng.range(2, 12);
     let (feature, next, check) = match rng.below(6) {
         0 => ("bad_total", "BagCardinality(<<N, x>>)", "~IsABag(<<N, x>>)"),
@@ -1514,6 +1604,29 @@ Next == ({expr}) > 0 /\ UNCHANGED x"
 }
 
 fn init_order(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        // more than one full worker window, without VIEW, symmetry or a time bound
+        let n = rng.range(2048, 3072);
+        let (feature, action) = *rng.pick(&[
+            ("init_enabled", r"x' = x /\ L = 1"),
+            ("init_prime", r"x' = x /\ L' = 1"),
+            ("init_unchanged", r"UNCHANGED x /\ L' = 1"),
+            ("init_composition", r"(x' = x) \cdot (x' = x /\ L' = 1)"),
+            ("init_nested", r"x' = x /\ ENABLED (x' = x /\ L' = 1)"),
+        ]);
+        return small_case(
+            "",
+            format!(
+                r#"L == TLCGet("level")
+Init == x \in 1..{n} /\ ENABLED ({action})
+Next == UNCHANGED x
+Inv == x > 0"#
+            ),
+            "INVARIANT Inv\n",
+            false,
+            feature,
+        );
+    }
     let n = rng.range(2, 12);
     let (feature, init, check, config) = match rng.below(8) {
         0 => (
@@ -2148,6 +2261,38 @@ enum KeyClass {
 }
 
 fn override_spec(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let (feature, key, update, expected) = *rng.pick(&[
+            (
+                "alternating_update",
+                r#""b""#,
+                r#"[v EXCEPT !["a"]["b"] = @ + 1]"#,
+                "x",
+            ),
+            (
+                "missing_outer",
+                r#""b""#,
+                r#"[v EXCEPT !["absent"][0] = 1]"#,
+                "0",
+            ),
+            ("model_key", "m", r#"[v EXCEPT !["a"][m] = @ + 1]"#, "x"),
+        ]);
+        let body = format!(
+            r#"CONSTANT m
+VARIABLES x, v
+Init == x = 0 /\ v = [a |-> ({key} :> 0)]
+Next == x < 3 /\ x' = x + 1
+        /\ v' = IF x % 2 = 0 THEN ("a" :> ({update}).a)
+                ELSE [a |-> ({update})["a"]]
+Inv == DOMAIN v = {{"a"}} /\ v.a[{key}] = {expected}
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&["m = m".into()], &["Inv".into()], "", false),
+            features: BTreeSet::from(["override", feature]),
+        };
+    }
     let mut features = BTreeSet::from(["override"]);
     if rng.chance(1, 12) {
         let (feature, init_n, inv) = match rng.below(6) {
@@ -2870,7 +3015,55 @@ fn hostile_spec(rng: &mut Rng) -> TextSpec {
     }
 }
 
+fn fork_width(rng: &mut Rng) -> i64 {
+    let bits = i64::from(warpspec_abi::packed::MULT_MAX.ilog2()) + 1;
+    rng.range(bits - 1, bits + 1)
+}
+
 fn multiplicity_spec(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let width = fork_width(rng);
+        // an invariant error stops even -continue on the first of the wide fork's copies
+        let (feature, choice, next, inv) = *rng.pick(&[
+            (
+                "packed_successor",
+                r"(TRUE \/ TRUE)",
+                r"x = 0 /\ Fork /\ x' \in {1, 2}",
+                r"1 \div (1 - x) > 0",
+            ),
+            (
+                "packed_disabled",
+                r"(i < Width /\ (i <= 3 \/ i > 3 \/ i <= 3))",
+                r"x = 0 /\ x' = 1 /\ Fork",
+                "x = 0",
+            ),
+            (
+                "packed_enabled",
+                r"(TRUE \/ TRUE)",
+                r"x < 2 /\ x' = x + 1",
+                r"x < 2 \/ ~ENABLED (Fork /\ x' = 1)",
+            ),
+            (
+                "packed_after",
+                r"(TRUE \/ TRUE)",
+                r"x < 2 /\ x' = x + 1",
+                r"ENABLED (x' = 1 /\ Fork)",
+            ),
+        ]);
+        return small_case(
+            "",
+            format!(
+                r"Width == {width}
+Fork == \A i \in 1..Width : {choice}
+Init == x = 0
+Next == {next}
+Inv == {inv}"
+            ),
+            "INVARIANT Inv\n",
+            false,
+            feature,
+        );
+    }
     let mut features = BTreeSet::from(["multiplicity"]);
     if rng.chance(1, 8) {
         // fingerprinting normalizes a state's enumerations and keeps a lazy union lazy, and a
@@ -3160,6 +3353,24 @@ fn runtime_set(rng: &mut Rng, elems: SetElems) -> String {
 /// Tuples of runtime sets lengthened by `\o` and `Append` (#450), whose length the
 /// generated model must not fix from `Init`'s tuple
 fn runtime_set_tuple_spec(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let inv = rng.pick(&[
+            r#"x \in {"ab"}"#,
+            r#""ab" \in {x}"#,
+            r#"x \in {<<"a","b">>}"#,
+        ]);
+        return small_case(
+            "",
+            format!(
+                r#"Init == x = <<"a","b">>
+Next == UNCHANGED x
+Inv == {inv}"#
+            ),
+            "INVARIANT Inv\n",
+            false,
+            "tuple_string_membership",
+        );
+    }
     let mut features = BTreeSet::from(["runtime_set_tuple"]);
     if rng.chance(1, 5) {
         // a nested sequence makes the outer tuple intern its packed sets
@@ -3989,126 +4200,198 @@ Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
     }
 }
 
+// read the final counts after expanding a wide frontier without serializing
+// the search on a register. Several parents may claim the same successor
+fn wide_tlcget(rng: &mut Rng) -> TextSpec {
+    let width = rng.range(40, 80);
+    let targets = rng.range(1, width);
+    let distinct = width + targets;
+    let mut case = small_case(
+        "",
+        format!(
+            r#"Init == x \in 1..{width}
+Next == IF x <= {width} THEN x' = {width} + 1 + (x % {targets}) ELSE UNCHANGED x
+Inv == x \in 1..{distinct}
+Post == TLCGet("level") = 0 /\ TLCGet("stats").initial = {width}
+        /\ TLCGet("stats").distinct = {distinct}"#
+        ),
+        "INVARIANT Inv\nPOSTCONDITION Post\n",
+        false,
+        "tlcget_key",
+    );
+    case.features.insert("wide_stats");
+    case
+}
+
+#[derive(Clone, Copy)]
+enum KeyShape {
+    Recovery,
+    StartupReplay,
+    PendingDependency,
+    RepeatedTarget,
+    SplitLevel,
+    SubstitutedInvariant,
+    Overflow,
+    FailingSubstitution,
+    RegisterSubstitution,
+    Replay,
+    Quit,
+    InitBranches,
+    StartupWrite,
+    GuardedExit,
+    DefaultRead,
+    PostRegister,
+    CachedExit,
+    DirectExit,
+    InvalidKey,
+}
+
+// cover startup, replay and register effects even in a short campaign. Invalid keys
+// get several draws because both the type and the read site vary independently
+const KEY_FORMS: &[&[KeyShape]] = {
+    use KeyShape::*;
+    &[
+        &[Recovery],
+        &[StartupReplay],
+        &[PendingDependency],
+        &[RepeatedTarget],
+        &[SplitLevel, SubstitutedInvariant],
+        &[Overflow],
+        &[FailingSubstitution, RegisterSubstitution],
+        &[Replay],
+        &[Quit],
+        &[InitBranches],
+        &[StartupWrite, DirectExit],
+        &[GuardedExit],
+        &[DefaultRead, PostRegister],
+        &[CachedExit],
+        &[InvalidKey],
+        &[InvalidKey],
+        &[InvalidKey],
+    ]
+};
+
 /// `TLCGet` of an argument that is no string or nonnegative integer, a constant or a value
 /// drawn from the state, read where the state reaches `x = at`: in an invariant on a kept or
 /// a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`. TLC's `TLCGetEval` fails
 /// on it with its core EvalException before it reads any register
-fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
+fn tlcget_key_spec(rng: &mut Rng, shape: KeyShape) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
-    let slot = rng.below(30);
-    if slot == 3 {
-        // the empty state's level belongs to the argument, not to later uses of L
-        features.insert("split_level");
-        let next = rng.pick(&["Step(L)", r"\E i \in {L} : Step(i)"]);
-        let body = format!(
-            r#"VARIABLE x
+    use KeyShape::*;
+    match shape {
+        SplitLevel => {
+            // the empty state's level belongs to the argument, not to later uses of L
+            features.insert("split_level");
+            let next = rng.pick(&["Step(L)", r"\E i \in {L} : Step(i)"]);
+            let body = format!(
+                r#"VARIABLE x
 L == TLCGet("level")
 Init == x = 0
 Step(v) == x' = v
 Next == {next}
 Inv == L = 1
 "#
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&[], &["Inv".into()], "", false),
-            features,
-        };
-    }
-    if slot < 3 {
-        let (feature, defs, invariants) = match slot {
-            0 => (
-                "pending_dependency",
-                "F == 1\nA == PrintT(\"A\")\nG == A",
-                vec![],
-            ),
-            1 => ("repeated_target", "G == PrintT(\"A\")\nF == 1", vec![]),
-            _ => (
-                "substituted_invariant",
-                "E == INSTANCE TLCExt\nG == E!TLCGetOrDefault(1, 0)\nF == 0\nASSUME TLCSet(1, 1)\nInv == F = 1",
-                vec!["Inv".to_string()],
-            ),
-        };
-        features.insert(feature);
-        let body = format!("VARIABLE x\n{defs}\nInit == x = 0\nNext == UNCHANGED x\n");
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&["F <- G".into()], &invariants, "", false),
-            features,
-        };
-    }
-    if rng.chance(1, 16) {
-        // TLC drops a failure computing a constant-level substitution at startup and keeps
-        // no value, so the error is raised only where C is used
-        let used = rng.chance(1, 2);
-        features.insert(if used {
-            "failing_substitution_used"
-        } else {
-            "failing_substitution_unused"
-        });
-        let init = if used { r"x = 0 /\ C" } else { "x = 0" };
-        let body = format!(
-            r#"CONSTANTS C
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &["Inv".into()], "", false),
+                features,
+            };
+        }
+        PendingDependency | RepeatedTarget | SubstitutedInvariant => {
+            let (feature, defs, invariants) = match shape {
+                PendingDependency => (
+                    "pending_dependency",
+                    "F == 1\nA == PrintT(\"A\")\nG == A",
+                    vec![],
+                ),
+                RepeatedTarget => ("repeated_target", "G == PrintT(\"A\")\nF == 1", vec![]),
+                _ => (
+                    "substituted_invariant",
+                    "E == INSTANCE TLCExt\nG == E!TLCGetOrDefault(1, 0)\nF == 0\nASSUME TLCSet(1, 1)\nInv == F = 1",
+                    vec!["Inv".to_string()],
+                ),
+            };
+            features.insert(feature);
+            let body = format!("VARIABLE x\n{defs}\nInit == x = 0\nNext == UNCHANGED x\n");
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&["F <- G".into()], &invariants, "", false),
+                features,
+            };
+        }
+        FailingSubstitution => {
+            // TLC drops a failure computing a constant-level substitution at startup and keeps
+            // no value, so the error is raised only where C is used
+            let used = rng.chance(1, 2);
+            features.insert(if used {
+                "failing_substitution_used"
+            } else {
+                "failing_substitution_unused"
+            });
+            let init = if used { r"x = 0 /\ C" } else { "x = 0" };
+            let body = format!(
+                r#"CONSTANTS C
 VARIABLE x
 D == PrintT("d") /\ 1 \div 0 = 1
 Init == {init}
 Next == x' = (x + 1) % 2
 "#
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&["C <- D".into()], &[], "", false),
-            features,
-        };
-    }
-    if rng.chance(1, 16) {
-        // reusing D's startup value instead of running C leaves 2 in the register
-        let (key, feature) = *rng.pick(&[
-            ("1", "numeric_substitution"),
-            (r#""s:d""#, "named_substitution"),
-        ]);
-        features.insert(feature);
-        let body = format!(
-            r"CONSTANTS C
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&["C <- D".into()], &[], "", false),
+                features,
+            };
+        }
+        RegisterSubstitution => {
+            // reusing D's startup value instead of running C leaves 2 in the register
+            let (key, feature) = *rng.pick(&[
+                ("1", "numeric_substitution"),
+                (r#""s:d""#, "named_substitution"),
+            ]);
+            features.insert(feature);
+            let body = format!(
+                r"CONSTANTS C
 VARIABLE x
 D == TLCSet({key}, 1)
 Init == x = 0
 Next == TLCSet({key}, 2) /\ C /\ x' = TLCGet({key})
 Inv == x # 2
 "
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&["C <- D".into()], &["Inv".into()], "", false),
-            features,
-        };
-    }
-    if rng.chance(1, 12) {
-        features.insert("overflow_before_exit");
-        return TextSpec {
-            module: wrap(
-                "",
-                r#"VARIABLE x
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&["C <- D".into()], &["Inv".into()], "", false),
+                features,
+            };
+        }
+        Overflow => {
+            features.insert("overflow_before_exit");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    r#"VARIABLE x
 Init == x = 2147483647
 Next == \/ x' = x + 1
         \/ TLCSet("exit", TRUE) /\ x' = x
 "#,
-            ),
-            cfg: cfg(&[], &[], "", true),
-            features,
-        };
-    }
-    if rng.chance(1, 12) {
-        // a trace walk changes the register before TLC expands the failed parent again
-        let write = r"TLCSet(1, TLCGet(1) + 1) /\ ";
-        let (init, next, feature) = *rng.pick(&[
-            (write, "", "replay_init_register"),
-            ("", write, "replay_next_register"),
-        ]);
-        features.insert(feature);
-        let n = rng.range(2, 8);
-        let body = format!(
-            r#"VARIABLE x
+                ),
+                cfg: cfg(&[], &[], "", true),
+                features,
+            };
+        }
+        Replay => {
+            // a trace walk changes the register before TLC expands the failed parent again
+            let write = r"TLCSet(1, TLCGet(1) + 1) /\ ";
+            let (init, next, feature) = *rng.pick(&[
+                (write, "", "replay_init_register"),
+                ("", write, "replay_next_register"),
+            ]);
+            features.insert(feature);
+            let n = rng.range(2, 8);
+            let body = format!(
+                r#"VARIABLE x
 ASSUME TLCSet(1, 0)
 Init == {init}x = 0
 A == x = 0 /\ {next}x' = 1
@@ -4117,177 +4400,187 @@ C == x = 1 /\ TLCGet(1) > 1 /\ x' = {n} + 1
 D == x = 1 /\ Assert(FALSE, "stop") /\ x' = x
 Next == A \/ B \/ C \/ D
 "#
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&[], &[], "", true),
-            features,
-        };
-    }
-    if rng.chance(1, 10) {
-        features.insert("recovery_register");
-        let limit = rng.range(2, 4);
-        let body = format!(
-            r#"VARIABLE x
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "", true),
+                features,
+            };
+        }
+        Recovery => {
+            features.insert("recovery_register");
+            let limit = rng.range(2, 4);
+            let body = format!(
+                r#"VARIABLE x
 ASSUME TLCSet(1, 0)
 Init == x = 0
 Next == IF x = 0 THEN x' \in 1..{limit} /\ (x' = 1 \/ Assert(TLCGet(1) = 0, "late"))
         ELSE x = 1 /\ TLCSet(1, 1) /\ x' = {limit} + 1
 Inv == x <= {limit}
 "#
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&[], &["Inv".into()], "", false),
-            features,
-        };
-    }
-    if rng.chance(1, 10) {
-        // -continue can reach Quit even after Early fails. Only FALSE
-        // permits the search to reach Late
-        let (stop, feature, invariants) = *rng.pick(&[
-            ("TRUE", "quit_before_late", &["Quit", "Late"][..]),
-            ("FALSE", "no_quit_before_late", &["Quit", "Late"][..]),
-            ("TRUE", "early_then_quit", &["Early", "Quit", "Late"][..]),
-        ]);
-        features.insert(feature);
-        let body = format!(
-            r#"VARIABLE x
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &["Inv".into()], "", false),
+                features,
+            };
+        }
+        Quit => {
+            // -continue can reach Quit even after Early fails. Only FALSE
+            // permits the search to reach Late
+            let (stop, feature, invariants) = *rng.pick(&[
+                ("TRUE", "quit_before_late", &["Quit", "Late"][..]),
+                ("FALSE", "no_quit_before_late", &["Quit", "Late"][..]),
+                ("TRUE", "early_then_quit", &["Early", "Quit", "Late"][..]),
+            ]);
+            features.insert(feature);
+            let body = format!(
+                r#"VARIABLE x
 Init == x = 0
 Next == x' = (x + 1) % 6
 Early == x # 1
 Quit == x # 2 \/ TLCSet("exit", {stop})
 Late == x # 4
 "#
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(
-                &[],
-                &invariants.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
-                "",
-                false,
-            ),
-            features,
-        };
-    }
-    if rng.chance(1, 10) {
-        // only the named write folds to TRUE before Init. Numeric writes
-        // keep both initial branches, so TLC generates three states vs two
-        let (key, feature) = *rng.pick(&[
-            ("1", "numeric_init_branches"),
-            (r#""s:d""#, "named_init_branches"),
-        ]);
-        features.insert(feature);
-        let body = format!(
-            r"VARIABLE x
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(
+                    &[],
+                    &invariants.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                    "",
+                    false,
+                ),
+                features,
+            };
+        }
+        InitBranches => {
+            // only the named write folds to TRUE before Init. Numeric writes
+            // keep both initial branches, so TLC generates three states vs two
+            let (key, feature) = *rng.pick(&[
+                ("1", "numeric_init_branches"),
+                (r#""s:d""#, "named_init_branches"),
+            ]);
+            features.insert(feature);
+            let body = format!(
+                r"VARIABLE x
 Write == TLCSet({key}, 3) \/ TLCSet({key}, 4)
 Init == Write /\ x = 0
 Next == UNCHANGED x
 "
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&[], &[], "", false),
-            features,
-        };
-    }
-    if rng.chance(1, 10) {
-        // the draw partitions six emissions between Init and Next. Only the
-        // split changes, so even different draws give the same total and depth
-        let (op, feature) = *rng.pick(&[("=", "startup_replay"), ("#", "startup_replay_inverse")]);
-        features.insert(feature);
-        let body = format!(
-            r#"VARIABLE x
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "", false),
+                features,
+            };
+        }
+        StartupReplay => {
+            // the draw partitions six emissions between Init and Next. Only the
+            // split changes, so even different draws give the same total and depth
+            let (op, feature) =
+                *rng.pick(&[("=", "startup_replay"), ("#", "startup_replay_inverse")]);
+            features.insert(feature);
+            let body = format!(
+                r#"VARIABLE x
 Pick == RandomElement(1..5)
 Init == \E i \in 1..Pick : x = 0
 Next == \E j \in (Pick + 1)..6 : UNCHANGED x
 Post == TLCGet("stats").initial {op} Pick
 "#
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&[], &[], "POSTCONDITION Post\n", false),
-            features,
-        };
-    }
-    if rng.chance(1, 8) {
-        let (feature, setup) = *rng.pick(&[
-            (
-                "startup_named",
-                r#"Dropped == TLCSet("s:k", 3)
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "POSTCONDITION Post\n", false),
+                features,
+            };
+        }
+        StartupWrite | GuardedExit => {
+            let (feature, setup) = if matches!(shape, GuardedExit) {
+                ("guarded_exit", r#"ASSUME TRUE \/ TLCSet("exit", TRUE)"#)
+            } else {
+                *rng.pick(&[
+                    (
+                        "startup_named",
+                        r#"Dropped == TLCSet("s:k", 3)
 ASSUME Dropped /\ TLCGet("s:k") = 3"#,
-            ),
-            ("assume_exit", r#"ASSUME TLCSet("exit", TRUE)"#),
-            ("guarded_exit", r#"ASSUME TRUE \/ TLCSet("exit", TRUE)"#),
-        ]);
-        features.insert(feature);
-        let body = format!("VARIABLE x\n{setup}\nInit == x = 0\nNext == UNCHANGED x\n");
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&[], &[], "", false),
-            features,
-        };
-    }
-    if rng.chance(1, 8) {
-        let (read, substitutions) = if rng.chance(1, 2) {
-            features.insert("substituted_default");
-            ("F", vec!["F <- A".to_string()])
-        } else {
-            features.insert("startup_default");
-            ("A", vec![])
-        };
-        let expected = rng.below(2);
-        let body = format!(
-            "VARIABLE x\nE == INSTANCE TLCExt\nA == E!TLCGetOrDefault(1, 0)\nF == 0\n\
+                    ),
+                    ("assume_exit", r#"ASSUME TLCSet("exit", TRUE)"#),
+                ])
+            };
+            features.insert(feature);
+            let body = format!("VARIABLE x\n{setup}\nInit == x = 0\nNext == UNCHANGED x\n");
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "", false),
+                features,
+            };
+        }
+        DefaultRead => {
+            let (read, substitutions) = if rng.chance(1, 2) {
+                features.insert("substituted_default");
+                ("F", vec!["F <- A".to_string()])
+            } else {
+                features.insert("startup_default");
+                ("A", vec![])
+            };
+            let expected = rng.below(2);
+            let body = format!(
+                "VARIABLE x\nE == INSTANCE TLCExt\nA == E!TLCGetOrDefault(1, 0)\nF == 0\n\
              ASSUME TLCSet(1, 1)\nASSUME {read} = {expected}\nInit == x = 0\nNext == UNCHANGED x\n"
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&substitutions, &[], "", false),
-            features,
-        };
-    }
-    if rng.below(8) == 0 {
-        features.insert("post_register");
-        let expected = if rng.below(2) == 0 { 3 } else { 5 };
-        let body = format!(
-            r"VARIABLE x
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&substitutions, &[], "", false),
+                features,
+            };
+        }
+        PostRegister => {
+            features.insert("post_register");
+            let expected = if rng.below(2) == 0 { 3 } else { 5 };
+            let body = format!(
+                r"VARIABLE x
 ASSUME TLCSet(1, 3)
 Init == x = 0
 Next == UNCHANGED x
 Post == TLCSet(1, 5) /\ TLCGet(1) = {expected}
 "
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&[], &[], "POSTCONDITION Post\n", false),
-            features,
-        };
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "POSTCONDITION Post\n", false),
+                features,
+            };
+        }
+        CachedExit | DirectExit => {
+            let m = rng.range(2, 4);
+            // a cached stop precedes the checker, a direct call stops the next dequeue
+            let (pre, guard, site) = if matches!(shape, CachedExit) {
+                (
+                    r#"Stop == TLCSet("exit", TRUE)
+ASSUME Stop"#,
+                    "TRUE",
+                    "cached_exit",
+                )
+            } else {
+                *rng.pick(&[
+                    (r#"ASSUME TLCSet("exit", TRUE)"#, "TRUE", "assume_exit"),
+                    ("", r#"TLCSet("exit", TRUE)"#, "next_exit"),
+                ])
+            };
+            features.insert(site);
+            let body = format!(
+                "VARIABLE x\n{pre}\nInit == x = 0\nNext == x < {m} /\\ x' \\in {{x+1,x+2}} /\\ ({guard})\n"
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "", false),
+                features,
+            };
+        }
+        InvalidKey => {}
     }
     let m = rng.range(2, 4);
-    // a cached stop precedes the checker, a direct call stops the next dequeue
-    if rng.below(4) == 0 {
-        let (pre, guard, site) = match rng.below(3) {
-            0 => (
-                r#"Stop == TLCSet("exit", TRUE)
-ASSUME Stop"#,
-                "TRUE",
-                "cached_exit",
-            ),
-            1 => (r#"ASSUME TLCSet("exit", TRUE)"#, "TRUE", "assume_exit"),
-            _ => ("", r#"TLCSet("exit", TRUE)"#, "next_exit"),
-        };
-        features.insert(site);
-        let body = format!(
-            "VARIABLE x\n{pre}\nInit == x = 0\nNext == x < {m} /\\ x' \\in {{x+1,x+2}} /\\ ({guard})\n"
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&[], &[], "", false),
-            features,
-        };
-    }
     let at = rng.range(1, m - 1);
     let (key, key_feature) = match rng.below(7) {
         0 => ("TRUE".to_string(), "key_bool"),
@@ -4953,6 +5246,37 @@ Taut == IF TRUE THEN TRUE ELSE <>FALSE
     }
 }
 
+// full liveness graphs need serial expansion. These state and action properties
+// instead reach a wide frontier before a possible failure on the next step
+fn wide_temporal(rng: &mut Rng) -> TextSpec {
+    let width = rng.range(40, 80);
+    let target = if rng.chance(1, 2) {
+        width + rng.range(1, width)
+    } else {
+        2 * width + 1
+    };
+    let (feature, property) = *rng.pick(&[
+        ("wide_state", "[](x # Target)"),
+        ("wide_action", "[][x' # Target]_x"),
+    ]);
+    TextSpec {
+        module: wrap(
+            "",
+            &format!(
+                r"VARIABLE x
+Target == {target}
+Init == x = 0
+Next == IF x = 0 THEN x' \in 1..{width}
+        ELSE IF x <= {width} THEN x' = x + {width} ELSE UNCHANGED x
+Prop == {property}
+"
+            ),
+        ),
+        cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n".into(),
+        features: BTreeSet::from(["temporal", feature]),
+    }
+}
+
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
 /// `IF` branches and boolean absorption with undefined atoms, nested `IF`s with temporal
@@ -4967,6 +5291,28 @@ Taut == IF TRUE THEN TRUE ELSE <>FALSE
 /// and a printing Next a safety-temporal check runs again on a state it revisits, beside
 /// `Next` and `Inv` evaluation errors
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
+    if draw_boundary(rng) {
+        let width = fork_width(rng);
+        let fairness = rng.pick(&["WF", "SF"]);
+        let action = rng.pick(&[r"Fork /\ x' = x + 1", r"x' = x + 1 /\ Fork"]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    r"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Fork == \A i \in 1..{width} : (TRUE \/ TRUE)
+Step == x < 2 /\ {action}
+Spec == Init /\ [][Next]_x /\ {fairness}_x(Step)
+Live == <>(x = 2)
+"
+                ),
+            ),
+            cfg: "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n".into(),
+            features: BTreeSet::from(["temporal", "packed_fairness"]),
+        };
+    }
     if rng.clone().below(24) == 5 {
         rng.next_u64();
         return folded_beside_action(rng);
@@ -5607,6 +5953,70 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_widths_survive_boundary_sampling() {
+        for template in [Template::BagQueries, Template::InitOrder] {
+            let widths: BTreeSet<u64> = (0..128)
+                .filter_map(|seed| {
+                    template
+                        .generate(seed)
+                        .unwrap()
+                        .module
+                        .lines()
+                        .find_map(|line| line.strip_prefix("N == ").map(|n| n.parse().unwrap()))
+                })
+                .collect();
+            assert_eq!(widths, (2..=12).collect(), "{template:?}");
+        }
+    }
+
+    #[test]
+    fn temporal_campaigns_include_wide_frontiers_at_fixed_indices() {
+        for campaign in [42, 100, 15838, 31676, 55433, 10891816] {
+            let wide: Vec<_> = (0..25)
+                .filter(|&index| {
+                    let seed = Template::Temporal.case_seed(campaign, index);
+                    let case = Template::Temporal.generate(seed).unwrap();
+                    case.features.contains("wide_state") || case.features.contains("wide_action")
+                })
+                .collect();
+            assert_eq!(wide, [3, 7, 11, 15, 19, 23]);
+        }
+    }
+
+    #[test]
+    fn tlcget_campaigns_include_stateless_wide_searches_at_fixed_indices() {
+        for campaign in [1, 7, 42, 100, 15838] {
+            let template = Template::TlcgetKey;
+            let wide: Vec<_> = (0..200)
+                .filter(|&index| {
+                    let case = template
+                        .generate(template.case_seed(campaign, index))
+                        .unwrap();
+                    if !case.features.contains("wide_stats") {
+                        return false;
+                    }
+                    assert!(case.module.contains(r#"TLCGet("stats").distinct"#));
+                    assert!(!case.module.contains("TLCSet"));
+                    true
+                })
+                .collect();
+            assert_eq!(wide, (0..200).step_by(4).collect::<Vec<_>>());
+            let nightly: BTreeSet<_> = (0..25)
+                .flat_map(|index| {
+                    template
+                        .generate(template.case_seed(campaign, index))
+                        .unwrap()
+                        .features
+                })
+                .collect();
+            for feature in ["recovery_register", "overflow_before_exit", "cached_exit"] {
+                assert!(nightly.contains(feature), "{campaign}: missing {feature}");
+            }
+            assert!(nightly.iter().any(|feature| feature.starts_with("key_")));
+        }
+    }
+
+    #[test]
     fn every_cfg_name_is_defined_in_its_module() {
         let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/modules");
         let library = Library::new(vec![
@@ -5649,6 +6059,7 @@ mod tests {
                 Template::Override => 8192,
                 Template::ModuleOverrides
                 | Template::Temporal
+                | Template::TlcgetKey
                 | Template::Multiplicity
                 | Template::Symmetry
                 | Template::LazyFunction
@@ -5745,6 +6156,9 @@ mod tests {
         );
         let o = features(Template::Override);
         for f in [
+            "alternating_update",
+            "model_key",
+            "missing_outer",
             "compound_domain",
             "override_membership",
             "override_print",
@@ -5823,6 +6237,10 @@ mod tests {
         assert!(features(Template::RuntimeClassSet).contains("empty_interval_record"));
         let m = features(Template::Multiplicity);
         for f in [
+            "packed_successor",
+            "packed_disabled",
+            "packed_enabled",
+            "packed_after",
             "bare_union",
             "mixed_union",
             "named_union",
@@ -5859,6 +6277,8 @@ mod tests {
             (
                 Template::BagQueries,
                 &[
+                    "bag_to_set",
+                    "discarded_bag_to_set",
                     "bag_lookup",
                     "bad_count",
                     "bad_total",
@@ -5873,6 +6293,11 @@ mod tests {
             (
                 Template::InitOrder,
                 &[
+                    "init_enabled",
+                    "init_prime",
+                    "init_nested",
+                    "init_composition",
+                    "init_unchanged",
                     "late_init",
                     "eval_init",
                     "pruned_invariant",
@@ -5969,6 +6394,7 @@ mod tests {
             (
                 Template::RuntimeSetTuple,
                 &[
+                    "tuple_string_membership",
                     "append",
                     "concat",
                     "tail",
@@ -6064,6 +6490,7 @@ mod tests {
             (
                 Template::Temporal,
                 &[
+                    "packed_fairness",
                     "print_before_fault",
                     "printing_faults",
                     "failing_writes",

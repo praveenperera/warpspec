@@ -1,6 +1,12 @@
 # Pre-release soundness_audit suite, sharded across Linux runners by scripts/ci_tests.py.
 #
-# Run all shards for labelled pull requests, manual runs, nightly checks and release tags
+# Apply soundness-audit (or cloudlease-ci) before opening, reopening or pushing to a PR.
+# Label changes alone must not cancel a running audit and replace it with skipped jobs.
+# To check the current commit immediately, dispatch this workflow on the branch.
+# "Re-run failed jobs" downloads receipts from the current attempt only. It cannot
+# certify the full matrix. To retry a single shard, dispatch Nightly soundness
+# with the original commit SHA in ref and the shard number in shards.
+# All shards use standard Linux runners.
 
 name: Soundness audit
 
@@ -9,17 +15,20 @@ permissions:
 
 on:
   workflow_call:
+    inputs:
+      ref:
+        type: string
+      shards:
+        type: string
+    outputs:
+      summary:
+        value: ${{ jobs.inventory.outputs.summary }}
   pull_request:
     branches: [master]
   workflow_dispatch:
-    inputs:
-      use_cloudlease:
-        description: Use Linux Spot runners
-        type: boolean
-        default: false
 
 concurrency:
-  group: soundness-audit-${{ github.event.pull_request.number || github.run_id }}
+  group: soundness-audit-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -28,65 +37,54 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  choose-runner:
+  plan:
     if: >-
       github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'soundness-audit') ||
       contains(github.event.pull_request.labels.*.name, 'cloudlease-ci')
-    runs-on: ubuntu-24.04
-    permissions: {}
-    outputs:
-      runs-on: ${{ steps.pick.outputs.ci }}
-      small: ${{ steps.pick.outputs.small }}
-      audit: ${{ steps.pick.outputs.audit }}
-    steps:
-      - id: pick
-        env:
-          OPT_IN: >-
-            ${{ github.repository == 'praveenperera/warpspec' &&
-                github.actor == 'praveenperera' &&
-                github.triggering_actor == 'praveenperera' &&
-                ((github.event_name == 'pull_request' &&
-                  github.event.pull_request.head.repo.full_name == github.repository &&
-                  github.event.pull_request.user.login == 'praveenperera' &&
-                  contains(github.event.pull_request.labels.*.name, 'cloudlease-ci')) ||
-                 (github.event_name == 'workflow_dispatch' && inputs.use_cloudlease == true)) }}
-        run: |
-          if [ "$OPT_IN" = true ]; then
-            echo 'ci=["self-hosted","linux","cloudlease-16c"]'
-            echo 'small=["self-hosted","linux","cloudlease-8c"]'
-            echo 'audit=["self-hosted","linux","cloudlease-8c"]'
-          else
-            echo 'ci=["ubuntu-24.04"]'
-            echo 'small=["ubuntu-24.04"]'
-            echo 'audit=["ubuntu-24.04"]'
-          fi >> "$GITHUB_OUTPUT"
-
-  plan:
-    needs: choose-runner
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      sha: ${{ steps.revision.outputs.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       - id: plan
-        run: python3 scripts/ci_tests.py matrix --soundness-only >> "$GITHUB_OUTPUT"
+        env:
+          SHARDS: ${{ inputs.shards }}
+        run: python3 scripts/ci_tests.py matrix --soundness-only "$SHARDS" >> "$GITHUB_OUTPUT"
+
+      # use the current planner even when retrying a commit that predates selection
+      - if: inputs.ref != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - id: revision
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   shards:
     name: test (${{ matrix.name }})
-    needs: [plan, choose-runner]
+    needs: plan
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: ${{ fromJSON(needs.choose-runner.outputs.audit) }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
+
+      # the dispatch commit can differ from the revision selected for a retry
+      - name: Verify audit checkout ${{ needs.plan.outputs.sha }}
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -112,29 +110,43 @@ jobs:
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           python3 scripts/ci_tests.py run "$PART" "$SHARD"
-          mkdir -p "$RUNNER_TEMP/results"
-          echo "$SHARD" > "$RUNNER_TEMP/results/${{ strategy.job-index }}"
+
+      - name: Record the shard outcome
+        if: always()
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+          SHARD: ${{ matrix.shard }}
+          RESULT: ${{ job.status }}
+        run: printf '%s %s %s\n' "$SHA" "$SHARD" "$RESULT" > "$RUNNER_TEMP/result"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: audit-result-${{ strategy.job-index }}
-          path: ${{ runner.temp }}/results/
+          name: audit-result-${{ github.run_attempt }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/result
           if-no-files-found: error
-          overwrite: true
 
   inventory:
-    needs: [choose-runner, plan, shards]
-    if: always() && needs.choose-runner.result != 'skipped'
+    needs: [plan, shards]
+    if: always() && needs.plan.result != 'skipped'
     runs-on: ubuntu-24.04
+    outputs:
+      summary: ${{ steps.count.outputs.summary }}
     steps:
-      - run: test "${{ needs.plan.result }}" = success && test "${{ needs.shards.result }}" = success
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: audit-result-*
-          path: results
-          merge-multiple: true
-      - name: Require one successful result for each shard
+          pattern: audit-result-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/results
+      - id: count
+        if: always()
+        shell: bash
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+          SHARDS: ${{ inputs.shards }}
         run: |
-          seq -f '%.0f/18' 1 18 > expected
-          cat results/* | sort -n > actual
-          diff -u expected actual
+          python3 scripts/ci_tests.py audit-summary "$RUNNER_TEMP/results" "$SHA" "$SHARDS" |
+            tee -a "$GITHUB_STEP_SUMMARY" | sed 's/^/summary=/' >> "$GITHUB_OUTPUT"
+          test "${{ needs.plan.result }}" = success && test "${{ needs.shards.result }}" = success

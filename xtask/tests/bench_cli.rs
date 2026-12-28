@@ -546,9 +546,9 @@ fn coverage_checks_engines_answers_and_newly_answered_models() {
     assert_eq!(of(on(), on(), None), Coverage::Kept);
     // same answer moving from interpreter to JIT -> Gained
     assert_eq!(of(interp_pass(), on(), None), Coverage::Gained);
-    // neither ran on JIT, both stopped or both same answer off-JIT -> Never
-    assert_eq!(of(stopped(), stopped(), None), Coverage::Never);
-    assert_eq!(of(interp_pass(), interp_pass(), None), Coverage::Never);
+    // two refusals provide no evidence of agreement
+    assert_eq!(of(stopped(), stopped(), None), Coverage::BothStopped);
+    assert_eq!(of(interp_pass(), interp_pass(), None), Coverage::OffJit);
     // baseline JIT -> candidate stopped or interpreter with matching answer -> Lost / Excused
     assert_eq!(of(on(), stopped(), None), Coverage::Lost(stop()));
     assert_eq!(
@@ -609,10 +609,18 @@ fn coverage_checks_engines_answers_and_newly_answered_models() {
         }
     );
 
-    // two violations with the same verdict/counts/property but different traces agree in summary
+    // the property and counts alone cannot establish witness parity
     let mut other_trace = viol.clone();
     other_trace["trace"][1]["tla"]["lane"] = json!("99");
-    assert_eq!(of(jit(&viol), jit(&other_trace), None), Coverage::Kept);
+    assert_eq!(
+        of(jit(&viol), jit(&other_trace), None),
+        Coverage::AnswerMismatch {
+            baseline_engine: EngineOutcome::Ran(CpuEngine::Jit),
+            baseline: Box::new(ran(&viol).answer),
+            candidate_engine: EngineOutcome::Ran(CpuEngine::Jit),
+            candidate: Box::new(ran(&other_trace).answer),
+        }
+    );
 
     // baseline answered off-JIT (OtherEngine or Settled) -> candidate non-answer -> AnswerLost
     // (never excused by a jit_exception)
@@ -1167,14 +1175,15 @@ exit "$(cat "$0.$name.exit")"
     let pass = fixture("master-pass.json");
     let interp_report = fixture("master-interp.json");
     let stopped = fixture("master-stopped.json");
-    let mut wrong_count = pass.clone();
-    wrong_count["stats"]["generated"] = json!(896_763);
-
+    // the trace alone must change the decision, not only its displayed digest
+    let violation = fixture("master-violation.json");
+    let mut changed = violation.clone();
+    changed["trace"][1]["tla"]["lane"] = json!("99");
     let baseline = write_bin(
         "base-cov",
         &[
             ("Kept", pass.clone()),
-            ("Diff", pass.clone()),
+            ("Diff", violation),
             ("Newly", stopped.clone()),
             ("Lost", pass.clone()),
             ("Allowed", pass.clone()),
@@ -1186,7 +1195,7 @@ exit "$(cat "$0.$name.exit")"
         "cand-cov",
         &[
             ("Kept", pass.clone()),
-            ("Diff", wrong_count),
+            ("Diff", changed),
             ("Newly", pass.clone()),
             ("Lost", stopped.clone()),
             ("Allowed", stopped.clone()),
@@ -1240,7 +1249,7 @@ exit "$(cat "$0.$name.exit")"
         "{shown}"
     );
     assert!(
-        shown.contains("7 models: 1 kept the JIT, 0 gained it, 1 newly answered, 0 never had it, 1 allowed off it, 1 mismatched, 1 answer lost, 1 faulted, 1 lost, 0 unknown"),
+        shown.contains("7 models: 1 kept the JIT, 0 gained it, 1 newly answered, 0 agreed off JIT, 0 both stopped, 1 allowed off it, 1 mismatched, 1 answer lost, 1 faulted, 1 lost, 0 unknown"),
         "{shown}"
     );
     assert!(

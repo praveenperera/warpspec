@@ -11,6 +11,36 @@ from unittest.mock import patch
 import ci_tests as ci
 
 
+class AuditReceipts(unittest.TestCase):
+    def test_retry_requires_one_current_success_per_requested_shard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flat = root / "result"
+            nested = root / "audit-result-2-0" / "result"
+            nested.parent.mkdir()
+
+            def summary(ids):
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                    ci.audit_summary(root, "head", ids)
+                return output.getvalue()
+
+            for receipt in (flat, nested):
+                for invalid in ("head 4/18", "head 4/18 cancelled", "base 4/18 success",
+                                "head 4/18 failure", "head 3/18 success"):
+                    receipt.write_text(invalid)
+                    with self.subTest(receipt=receipt, invalid=invalid), self.assertRaises(SystemExit):
+                        summary("4")
+                receipt.write_text("head 4/18 success\n")
+                self.assertIn("completed 1, failed 0, missing 17", summary("4"))
+                with self.assertRaises(SystemExit):
+                    summary("4,5")
+                receipt.unlink()
+            flat.write_text("head 4/18 success")
+            nested.write_text("head 4/18 success")
+            with self.assertRaises(SystemExit):
+                summary("4")
+
+
 class WindowsShards(unittest.TestCase):
     def matrix(self, *args):
         with redirect_stdout(io.StringIO()) as output:

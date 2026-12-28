@@ -9,6 +9,10 @@ on:
     branches: [master]
     paths: ['crates/abi/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/trace/**', 'crates/gpu/**', 'crates/store/**', '.github/workflows/kani.yml']
 
+concurrency:
+  group: kani-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

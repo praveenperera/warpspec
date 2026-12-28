@@ -118,9 +118,19 @@ pub struct SafetyTrace {
     pub steps: Vec<Step>,
 }
 
-/// A finite path said to violate a temporal property whatever follows it
+/// Which failure TLC must report at the end of a finite path
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixKind {
+    /// A step violates an implied action
+    Action,
+    /// No continuation can satisfy the temporal property
+    SafetyTemporal,
+}
+
+/// A finite path said to violate a property whatever follows it
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropertyPrefix {
+    pub kind: PrefixKind,
     pub property: String,
     /// Never empty; the first step is [`Action::Initial`] and no other is
     pub steps: Vec<Step>,
@@ -355,18 +365,21 @@ fn parse_continued(list: &[Value]) -> Result<Parsed, String> {
     })
 }
 
-/// Reads the prefix a report's `safety_temporal` violation claims; an `Err` names what is
-/// malformed about it
+/// Reads the finite prefix of an action or safety-temporal violation
 pub fn parse_prefix(report: &Value) -> Result<PropertyPrefix, String> {
-    let violation = field(report, "violation")
-        .filter(|v| text(v, "kind") == Some("safety_temporal"))
-        .ok_or("the report claims no safety-temporal violation")?;
+    let violation = field(report, "violation").ok_or("the report claims no violation")?;
+    let kind = match text(violation, "kind") {
+        Some("action") => PrefixKind::Action,
+        Some("safety_temporal") => PrefixKind::SafetyTemporal,
+        _ => return Err("the report claims no action or safety-temporal violation".into()),
+    };
     let property = text(violation, "property").ok_or("the violation names no property")?;
     let steps = field(report, "trace")
         .and_then(Value::as_array)
         .filter(|steps| !steps.is_empty())
         .ok_or("the violation has no trace")?;
     Ok(PropertyPrefix {
+        kind,
         property: property.to_string(),
         steps: parse_steps(steps, 1)?,
     })

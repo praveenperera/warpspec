@@ -26,6 +26,8 @@
 //! successor with the last state's fingerprint can be what fails, and TLC prints no state for it.
 //! TLC exits 12 at the last state only when no continuation can satisfy the property: one that
 //! merely fails when the last state repeats forever is a liveness violation, which exits 13.
+//! An action property also exits 13, but TLC names the failing clause and prints a finite
+//! trace. Replay must reproduce both, including the last step
 //!
 //! Every state must give exactly the spec's variables, and each model value a trace prints is
 //! bound to a wrapper constant of its own (`_TV_MV_p1 = p1`), so no identifier in a value can
@@ -43,7 +45,7 @@ use regex::Regex;
 
 use super::cfg::{Behavior, TlcCfg};
 use super::report::{
-    Action, Closing, Lasso, PropertyPrefix, SafetyTrace, Search, State, Step, Witness,
+    Action, Closing, Lasso, PrefixKind, PropertyPrefix, SafetyTrace, Search, State, Step, Witness,
 };
 use super::spec::{Clause, ClauseKind, SpecInfo};
 use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
@@ -1713,10 +1715,24 @@ pub fn validate_prefix(
     prefix: &PropertyPrefix,
     work: &Path,
 ) -> Verdict {
-    let PropertyPrefix { property, steps } = prefix;
-    if !model.cfg.properties.contains(property) {
-        return refuted(format!("{property} is not a PROPERTY of the config"));
-    }
+    let PropertyPrefix {
+        kind,
+        property,
+        steps,
+    } = prefix;
+    // TLC can name an action conjunct by source location instead of the enclosing
+    // PROPERTY. Keep the configured properties and check the reported clause below
+    let properties = match kind {
+        PrefixKind::Action if model.cfg.properties.is_empty() => {
+            return refuted("the config has no PROPERTY".into());
+        }
+        PrefixKind::Action => model.cfg.properties.join(" "),
+        // a tableau may name several properties together, so check this one alone
+        PrefixKind::SafetyTemporal if model.cfg.properties.contains(property) => property.clone(),
+        PrefixKind::SafetyTemporal => {
+            return refuted(format!("{property} is not a PROPERTY of the config"));
+        }
+    };
     let info = spec_info(oracle, model, work).map_err(Failure::Unavailable)?;
     check_variables(steps.iter(), &info.variables)?;
     let mut values = Values::default();
@@ -1738,8 +1754,6 @@ pub fn validate_prefix(
         "{MODULE}_Pinned == {}\n====",
         pinned_and_after(info.tlc_get, states.len())
     );
-    // the property is checked by itself, since TLC names each one beside it that fails when the
-    // last state repeats forever
     let mut cfg = cfg_header(model, &values, false);
     let _ = writeln!(cfg, "CONSTRAINT {MODULE}_Pinned");
     for (section, names) in [
@@ -1752,10 +1766,32 @@ pub fn validate_prefix(
             let _ = writeln!(cfg, "{section} {}", names.join(" "));
         }
     }
-    let _ = writeln!(cfg, "PROPERTY {property}\nCHECK_DEADLOCK FALSE");
+    let _ = writeln!(cfg, "PROPERTY {properties}\nCHECK_DEADLOCK FALSE");
     let run = oracle.run(model, &work.join("prefix"), &module, &cfg)?;
     let at = location(&run);
     let len = plural(steps.len(), "state", "states");
+    // an action violation exits 13 like a lasso, but must name the action
+    // property and show the exact offending step, even on a pruned successor
+    if *kind == PrefixKind::Action {
+        let mut expected = property.clone();
+        if let Some((span, root)) = property.rsplit_once(" of module ")
+            && model.spec.file_stem().and_then(|s| s.to_str()) == Some(root)
+        {
+            expected = format!("{span} of module {MODULE}");
+        }
+        return match (&run.error, run.exit_code) {
+            (TlcError::ActionProperty(name), 13)
+                if *name == expected && steps.len() >= 2 && same_trace(&run.trace, steps) =>
+            {
+                Ok(format!(
+                    "TLC confirms the last step of {len} violates {property}"
+                ))
+            }
+            _ => refuted(format!(
+                "TLC did not confirm that the last step of {len} violates action property {property}{at}"
+            )),
+        };
+    }
     match (&run.error, run.exit_code) {
         (TlcError::Temporal(_) | TlcError::TemporalProperties | TlcError::Invariant(_), 12) => {
             match run.level.cmp(&steps.len()) {
