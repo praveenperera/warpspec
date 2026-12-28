@@ -374,9 +374,13 @@ fn catalog() -> &'static Catalog {
                             probes.push((name.clone(), p.clone()));
                             probe_only.push((name, p));
                         }
-                        (Some(_), None) => {
-                            gpu_ineligible
-                                .push(format!("{name}: verdict compiled on GPU but probe did not"));
+                        // a probe never takes a bound from an invariant, so its layout can pass a
+                        // size limit the verdict keeps. `probe_declined` names every such model,
+                        // and the verdict's own module stands in for its probe
+                        (Some(v), None) => {
+                            let p: ProbeModule = v.clone().into();
+                            probes.push((name.clone(), p.clone()));
+                            models.push((name, v, p));
                         }
                         (None, None) => {}
                     }
@@ -463,13 +467,10 @@ fn catalog() -> &'static Catalog {
     &MODELS
 }
 
-const EXPECTED_VERDICT_DECLINED: [&str; 14] = [
+const EXPECTED_VERDICT_DECLINED: [&str; 11] = [
     "init_prop_error_pruned",
     "live_ewd998_atd",
     "live_init_prune_div",
-    "lm_n4c3",
-    "lm_n4c4",
-    "lm_n4c5",
     "membership_guards",
     "normalized_fn",
     "pruned_seq_guard_elem",
@@ -480,20 +481,18 @@ const EXPECTED_VERDICT_DECLINED: [&str; 14] = [
     "varying_domain",
 ];
 
-const EXPECTED_PROBE_DECLINED: [&str; 4] = [
+const EXPECTED_PROBE_DECLINED: [&str; 5] = [
+    "lm_n4c3",
     "membership_guards",
     "normalized_fn",
     "variant_msgs",
     "varying_domain",
 ];
 
-pub const EXPECTED_PROBE_ONLY: [&str; 10] = [
+pub const EXPECTED_PROBE_ONLY: [&str; 7] = [
     "init_prop_error_pruned",
     "live_ewd998_atd",
     "live_init_prune_div",
-    "lm_n4c3",
-    "lm_n4c4",
-    "lm_n4c5",
     "pruned_seq_guard_elem",
     "pruned_seq_guard_fold",
     "pruned_seq_guard_fork",
@@ -523,8 +522,7 @@ pub fn compiled_models() -> &'static [Model] {
     &catalog().models
 }
 
-/// GPU probes whose verdict declined (e.g. liveness + pruned-state models and verdicts over the
-/// node limit)
+/// GPU probes whose verdict declined, such as models with liveness and pruned states
 pub fn probe_only_models() -> &'static [ProbeEntry] {
     &catalog().probe_only
 }

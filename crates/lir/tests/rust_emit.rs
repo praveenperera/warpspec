@@ -11,6 +11,7 @@ use std::process::Command;
 #[path = "../../../tests/support/pipeline.rs"]
 mod pipeline;
 use fixtures::{module, probe};
+use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
 use warpspec_lir::build::{ModuleBuilder, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
@@ -237,25 +238,30 @@ fn every_checked_in_model_emits_warning_free_rust() {
             .map(|name| {
                 let dir = &dir;
                 s.spawn(move || -> Option<String> {
-                    let mut m = probe(name);
-                    if m.meta.pruned_checks {
-                        // A verdict module never skips pruned-state checks, so a pruned
-                        // invariant failure can never silently become a pass.
-                        if verify(m.clone().into_module()).is_ok() {
-                            return Some(format!(
-                                "{name}: verify must refuse pruned_checks=true, pruned_lowered=false"
-                            ));
+                    let m = match fixtures::try_probe(name) {
+                        Ok(m) if m.meta.pruned_checks => {
+                            // A verdict module never skips pruned-state checks, so a pruned
+                            // invariant failure can never silently become a pass.
+                            if verify(m.into_module()).is_ok() {
+                                return Some(format!(
+                                    "{name}: verify must refuse pruned_checks=true, pruned_lowered=false"
+                                ));
+                            }
+                            fixtures::try_module(name).map(Into::into)
                         }
-                        match fixtures::try_module(name) {
-                            Ok(verdict) => m = verdict.into(),
-                            // The verdict hits the expansion limit on these configurations.
-                            // The probe still has to emit warning-free Rust.
-                            Err(warpspec_gen::pipeline::lower::LowerError::Declined(
-                                warpspec_gen::pipeline::DeclineReason::Expansion(_),
-                            )) if matches!(name.as_str(), "lm_n4c3" | "lm_n4c4" | "lm_n4c5") => {}
-                            Err(e) => return Some(format!("{name}: {e}")),
+                        // with no bound from its invariants this probe's layout passes the size
+                        // limit, so only its verdict is emitted
+                        Err(LowerError::Declined(DeclineReason::UnsupportedFeature { .. }))
+                            if name == "lm_n4c3" =>
+                        {
+                            fixtures::try_module(name).map(Into::into)
                         }
-                    }
+                        probe => probe,
+                    };
+                    let m = match m {
+                        Ok(m) => m,
+                        Err(e) => return Some(format!("{name}: {e}")),
+                    };
                     let opts = RustOptions {
                         // Some checked-in pruned models have trace decoders outside the subset.
                         emit_pruned_trace: matches!(m.pruned_trace, Some(Ok(_))),

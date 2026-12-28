@@ -1764,9 +1764,8 @@ fn varying_domain_declines_on_gpu_target() {
     );
 }
 
-/// GPU probes compile independently of GPU verdicts so liveness + pruned-state models and
-/// node-budget-exceeding verdicts stay covered in the probe catalog and emit valid search and
-/// trace PTX
+/// GPU probes compile independently of GPU verdicts, so models with liveness and pruned states
+/// stay covered in the probe catalog and emit valid search and trace PTX
 #[test]
 fn gpu_catalog_retains_probe_only_models() {
     let verdicts = packed::corpus();
