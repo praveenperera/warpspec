@@ -13554,7 +13554,17 @@ fn zero_rustc_backends_cache_their_model() {
     .expect("write cfg");
     let spec = dir.path().join("Up.tla");
     let spec = spec.to_str().expect("utf-8 path");
-    let args = ["check", spec, "--cpu", "--cpu-backend", "jit", "--json"];
+    let cache = dir.path().join("cache");
+    let args = [
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+        "--cache-dir",
+        cache.to_str().unwrap(),
+    ];
     let cold = json(&run(&args));
     let warm = json(&run(&args));
     for v in [&cold, &warm] {
@@ -13565,14 +13575,21 @@ fn zero_rustc_backends_cache_their_model() {
     assert_eq!(cold["cache"]["hit"], false, "{cold}");
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
     // the hit is the code cache's: one compiled model there, which the warm check read
-    let code: Vec<_> = std::fs::read_dir(cache_dir().join("v1/code"))
+    let code: Vec<_> = std::fs::read_dir(cache.join("v1/code"))
         .expect("the code cache")
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".wscode"))
         .collect();
-    assert!(!code.is_empty(), "no .wscode file in the code cache");
+    assert_eq!(code.len(), 1, "expected a single cached model");
+    assert_eq!(cold["cache"]["key"], warm["cache"]["key"]);
+    assert_eq!(
+        code[0].file_name().to_str().unwrap(),
+        format!("{}.wscode", cold["cache"]["key"].as_str().unwrap())
+    );
     let two = [&args[..], &["--threads", "2"]].concat();
     let v = json(&run(&two));
+    assert_eq!(v["cache"]["hit"], true, "{v}");
+    assert_eq!(v["cache"]["key"], cold["cache"]["key"]);
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(v["threads"], 2, "{v}");
     assert_eq!(counts(&v), (6, 6, 6), "{v}");

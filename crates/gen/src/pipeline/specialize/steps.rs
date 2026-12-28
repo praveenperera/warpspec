@@ -22,7 +22,7 @@ const VISITS: u32 = 4096;
 /// One question about a body, which ends at the bodies it is already inside
 struct Paths<'s, 'a> {
     spec: &'s Spec<'a>,
-    st: &'s St,
+    st: &'s St<'a>,
     /// The function bodies being followed: a call back into one adds no path of its own
     entries: Vec<ExprId>,
     /// The operator bodies being followed, whose arguments may differ from call to call
@@ -38,15 +38,15 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         env: &Env<'a>,
         built: Option<&Constructor<'a>>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<()> {
-        let anew = st.mode == Mode::Next && built.is_some_and(|c| c.anew);
+        let anew = st.mode.action() && built.is_some_and(|c| c.anew);
         self.one_path(f.id(), st, |p| anew || p.applied(f, env, 0))
     }
 
     /// Declines an action that enters the entry `body` of a recursive function startup kept
     /// the domain of, which every use shares
-    pub(super) fn kept_once(&self, body: &'a Expr, st: &St) -> R<()> {
+    pub(super) fn kept_once(&self, body: &'a Expr, st: &St<'a>) -> R<()> {
         self.one_path(body.id(), st, |p| {
             p.within(body, |p| p.once(body, &Env::global().values()))
         })
@@ -55,7 +55,7 @@ impl<'a> Spec<'a> {
     fn one_path(
         &self,
         at: ExprId,
-        st: &St,
+        st: &St<'a>,
         holds: impl FnOnce(&mut Paths<'_, 'a>) -> bool,
     ) -> R<()> {
         let mut paths = Paths {
@@ -168,7 +168,7 @@ impl<'a> Paths<'_, 'a> {
             return false;
         }
         match &e.kind {
-            ExprKind::Var(_) => self.st.mode == Mode::Next,
+            ExprKind::Var(_) => self.st.mode.action(),
             ExprKind::Label(x) | ExprKind::App(x, _) | ExprKind::Field(x, _) => self.built(x, env),
             ExprKind::Local(slot) => match name(env, *slot) {
                 Name::Alias(x, at) => self.built(x, &at),

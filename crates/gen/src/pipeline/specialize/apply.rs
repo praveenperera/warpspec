@@ -11,6 +11,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 
 use super::env::{Bound, Callable, Env, lookup};
@@ -31,6 +32,33 @@ pub(super) struct Constructor<'a> {
     plan: Option<RecursionPlan>,
     /// A recursive constructor stays lazy independently of its unfolding plan
     pub recursive: bool,
+}
+
+impl<'a> Constructor<'a> {
+    /// A lowered LET function calls its own private helper with the checked key.
+    /// Enter its result directly so its CASE guard cannot force the domain again
+    fn checked_result(&self) -> Option<&'a Expr> {
+        let ExprKind::CallLocal(slot, args) = &self.body.kind else {
+            return None;
+        };
+        if slot.depth as usize != self.binds.len() || args.len() != 1 {
+            return None;
+        }
+        let frame = self.env.as_ref()?;
+        let Bound::Let(helper) = frame.slots.get(slot.idx as usize)? else {
+            return None;
+        };
+        // only the defining constructor has checked this key. Calls from a
+        // nested constructor or a recursive step still need their own guard
+        let owner = helper.name.strip_suffix("!app")?;
+        if helper.recursive || helper.params != [0] || !frame.slots.iter().any(|bound| {
+            matches!(bound, Bound::Let(def) if def.name == owner
+                && matches!(&def.body.kind, ExprKind::FuncCons(_, call) if call.id() == self.body.id()))
+        }) {
+            return None;
+        }
+        helper.body.function_result()
+    }
 }
 
 /// The one body an application enters
@@ -116,7 +144,9 @@ impl<'a> Spec<'a> {
         {
             let def = &self.input.program.ops[*op];
             let plan = self.facts.recursion.op(*op);
-            if !def.params.is_empty() && !def.rec_fn {
+            // a nonrecursive wrapper can build the entire function in eager
+            // mode. Only follow its result when the caller keeps it lazy
+            if !def.params.is_empty() && !def.rec_fn && self.target != FunctionTarget::KeepLazy {
                 return None;
             }
             let (body, outer) = self.call_frame(&Callable::Global(*op), args, env).ok()?;
@@ -133,6 +163,7 @@ impl<'a> Spec<'a> {
     pub(super) fn entry(
         &mut self,
         c: Constructor<'a>,
+        target: FunctionTarget,
         args: &'a [Expr],
         env: &Env<'a>,
         st: &St,
@@ -144,7 +175,7 @@ impl<'a> Spec<'a> {
             if !b.shares_set || domains.is_empty() {
                 let domain = match self.kept_domains.get(&b.set.id()) {
                     Some(kept) => SetVal::Value(CoreVal::Static(kept.clone())),
-                    None => self.set_val(&b.set, &c.env, st)?,
+                    None => self.with_target(target, |s| s.set_val(&b.set, &c.env, st))?,
                 };
                 domains.push(Some(domain));
             } else {
@@ -157,7 +188,7 @@ impl<'a> Spec<'a> {
         if let [b] = c.binds {
             let domain = domains.pop().flatten().expect("one bound has one domain");
             self.in_domain(key.clone(), &domain, st, id)?;
-            let slots = self.bind_member(b, key, id)?;
+            let slots = self.bind_member(b, key.clone(), id)?;
             inner = self.push_env(&inner, slots);
         } else {
             let mut parts = Vec::with_capacity(c.binds.len());
@@ -172,6 +203,13 @@ impl<'a> Spec<'a> {
                 let slots = self.bind_member(b, part, id)?;
                 inner = self.push_env(&inner, slots);
             }
+        }
+        if let Some(body) = c.checked_result() {
+            return Ok(Entry {
+                body,
+                env: self.push_env(&c.env, vec![Bound::Val(key)]),
+                plan: c.plan,
+            });
         }
         Ok(Entry {
             body: c.body,

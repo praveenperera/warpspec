@@ -46,7 +46,8 @@ use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 /// 14 records the verified module's IR digest in the image body
 /// 15 carries typed `TrapReason` bits in compiled fault codes
 /// 16 optionally stores compiled trace walks alongside a verdict model image
-pub const FORMAT: u32 = 16;
+/// 17 reloads the sink length after a full chunk is forwarded
+pub const FORMAT: u32 = 17;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

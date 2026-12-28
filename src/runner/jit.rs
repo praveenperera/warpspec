@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use warpspec_abi::FaultKind;
 use warpspec_abi::wire::claim::Request;
 use warpspec_cranelift::{
-    EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, Runtime, SinkEvent,
-    StateBuf, TracedModel,
+    EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, Runtime, StateBuf,
+    TracedModel,
 };
 use warpspec_gen::pipeline::{CompileTarget, CompiledPackage, ModelPurpose};
 use warpspec_host::HostExit;
@@ -36,7 +36,7 @@ use warpspec_host::model_abi::{
     KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions, LivenessCheck,
     LivenessTables, ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime, ModelVTable,
     PRUNED_TRUNCATED, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
-    StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor, WriteBytes,
+    StrRef, SuccessorChunk, TableauNode, U32Slice, ValueVisitor, WriteBytes,
 };
 use warpspec_host::rt::{HOOKS, Hooks};
 use warpspec_lir::cpu::{CpuLowered, RuntimeHooks, lower_cpu_module};
@@ -297,6 +297,7 @@ impl JitRun {
     fn extras(&self) -> Extras {
         let live = self.model.live.as_ref();
         Extras {
+            stream: Some(stream_successors),
             init_generation: match &self.model.init_stop {
                 Some(InitStop::Generation { fault, .. }) => Some(*fault),
                 _ => None,
@@ -895,11 +896,7 @@ impl Tables {
             overflow_fault: Some(overflow_fault),
             action_fault: live.and_then(LiveModel::step_fault_entry),
             init_error,
-            // a model that calls the runtime hands each successor on as Next builds it
-            successors_batch: entry
-                .rt_start
-                .is_none()
-                .then_some(successors_batch as SuccBatch),
+            successors_batch: None,
             overflow_site: Some(overflow_site),
             // under a VIEW only: the host tests the tableaux's atoms alone on each successor
             live_tableau: if meta.view { live_tableau } else { None },
@@ -1182,8 +1179,6 @@ unsafe extern "C" fn init(ctx: *mut c_void, emit: EmitState, user: *mut c_void) 
 thread_local! {
     /// Each search thread's successor buffer, reused between calls
     static BUF: RefCell<Option<StateBuf>> = const { RefCell::new(None) };
-    /// Each search thread's batch events, for a state whose successors are not all kept
-    static EVENTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Clears the thread's buffer for reuse, replacing it when another run's states had another
@@ -1192,59 +1187,7 @@ fn prepare_buf(buf: &mut Option<StateBuf>, words: usize) -> &mut StateBuf {
     if buf.as_ref().is_some_and(|b| b.state_words() != words) {
         *buf = None;
     }
-    match buf {
-        Some(b) => {
-            b.clear();
-            b
-        }
-        None => buf.insert(StateBuf::new(words)),
-    }
-}
-
-/// One successor event, as the ABI reports them
-enum Event<'a> {
-    Kept(&'a [u64]),
-    Overflow,
-    Constrained,
-    Pruned(u32),
-}
-
-/// The events of the successors in `buf`, in the exact order Next generated them
-fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
-    let mut states = buf.states();
-    if buf.events().is_empty() {
-        for t in states {
-            f(Event::Kept(t));
-        }
-        return;
-    }
-    for &e in buf.events() {
-        match e {
-            SinkEvent::Kept => f(Event::Kept(
-                states.next().expect("a kept state for each Kept event"),
-            )),
-            SinkEvent::Overflow => f(Event::Overflow),
-            SinkEvent::Constrained => f(Event::Constrained),
-            SinkEvent::Pruned(code) => f(Event::Pruned(code)),
-        }
-    }
-}
-
-/// Emits one event through the ABI's `emit`
-///
-/// # Safety
-/// `emit` and `user` are the ones the host passed `successors`
-unsafe fn emit_event(emit: EmitSuccessor, user: *mut c_void, e: Event<'_>) {
-    // SAFETY: the ABI's emit contract: a kept state is one aligned state, a pruned event's state
-    // its one-word code, and the others carry none
-    unsafe {
-        match e {
-            Event::Kept(t) => emit(user, SUCC_KEPT, t.as_ptr()),
-            Event::Overflow => emit(user, SUCC_OVERFLOW, std::ptr::null()),
-            Event::Constrained => emit(user, SUCC_CONSTRAINED, std::ptr::null()),
-            Event::Pruned(code) => emit(user, SUCC_PRUNED, &u64::from(code)),
-        }
-    }
+    buf.get_or_insert_with(|| StateBuf::new(words))
 }
 
 unsafe extern "C" fn successors(
@@ -1253,86 +1196,46 @@ unsafe extern "C" fn successors(
     emit: EmitSuccessor,
     user: *mut c_void,
 ) -> u32 {
-    let m = model(ctx);
-    BUF.with_borrow_mut(|buf| {
-        let buf = prepare_buf(buf, m.words);
-        if m.entry.rt_start.is_some() {
-            // a model that calls the runtime hands each successor on as it builds it, so the
-            // host checks it before the next one prints or sets anything, as TLC does
-            let mut each = |x: Forwarded<'_>| {
-                let e = match x {
-                    Forwarded::Overflow => Event::Overflow,
-                    Forwarded::Constrained => Event::Constrained,
-                    Forwarded::State(t) => Event::Kept(t),
-                    Forwarded::Pruned(code) => Event::Pruned(code),
-                };
-                // SAFETY: the host's emit and user
-                unsafe { emit_event(emit, user, e) }
-            };
-            // SAFETY: the ABI passes one state, which is not the buffer's, and the compiled
-            // code keeps the sink's contract
-            unsafe {
-                buf.forward(&mut each, |sink| {
-                    (m.entry.successors)(s, sink);
-                })
-            };
-            return;
-        }
-        // SAFETY: the ABI passes one state, which is not the buffer's; the compiled code keeps
-        // the sink's contract, and `finish` follows the call
-        unsafe {
-            (m.entry.successors)(s, buf.sink());
-            buf.finish();
-        }
-        // SAFETY: the host's emit and user
-        each_event(buf, |e| unsafe { emit_event(emit, user, e) });
-    });
+    let words = model(ctx).words;
+    // SAFETY: the ABI passes a state and a callback that copies its inputs during emit
+    unsafe {
+        stream_successors(ctx, s, &mut |chunk| match chunk {
+            SuccessorChunk::Kept(states) => {
+                for state in states.chunks_exact(words) {
+                    emit(user, SUCC_KEPT, state.as_ptr());
+                }
+            }
+            SuccessorChunk::Overflow => emit(user, SUCC_OVERFLOW, std::ptr::null()),
+            SuccessorChunk::Constrained => emit(user, SUCC_CONSTRAINED, std::ptr::null()),
+            SuccessorChunk::Pruned(code) => emit(user, SUCC_PRUNED, &u64::from(code)),
+        });
+    }
     0
 }
 
-type SuccBatch = unsafe extern "C" fn(*mut c_void, *const u64, *mut SuccessorBatch) -> u32;
-
-/// `successors`, its kept states handed over in place: the host copies them out of this
-/// thread's buffer before it next calls the model, so nothing is copied or called per state
-unsafe extern "C" fn successors_batch(
+unsafe fn stream_successors(
     ctx: *mut c_void,
     s: *const u64,
-    out: *mut SuccessorBatch,
-) -> u32 {
+    deliver: &mut dyn FnMut(SuccessorChunk<'_>),
+) {
     let m = model(ctx);
-    let batch = BUF.with_borrow_mut(|buf| {
+    BUF.with_borrow_mut(|buf| {
         let buf = prepare_buf(buf, m.words);
-        // SAFETY: as `successors`
-        unsafe {
-            (m.entry.successors)(s, buf.sink());
-            buf.finish();
-        }
-        let kept = buf.words();
-        let mut batch = SuccessorBatch {
-            kept: kept.as_ptr(),
-            n_kept: buf.len(),
-            ..SuccessorBatch::EMPTY
+        let mut each = |event: Forwarded<'_>| {
+            deliver(match event {
+                Forwarded::State(states) => SuccessorChunk::Kept(states),
+                Forwarded::Overflow => SuccessorChunk::Overflow,
+                Forwarded::Constrained => SuccessorChunk::Constrained,
+                Forwarded::Pruned(code) => SuccessorChunk::Pruned(code),
+            })
         };
-        // the usual case is every successor Next generated kept, with no events
-        if !buf.events().is_empty() {
-            EVENTS.with_borrow_mut(|events| {
-                events.clear();
-                events.extend(buf.events().iter().map(|&e| match e {
-                    SinkEvent::Kept => u64::from(SUCC_KEPT),
-                    SinkEvent::Overflow => u64::from(SUCC_OVERFLOW),
-                    SinkEvent::Constrained => u64::from(SUCC_CONSTRAINED),
-                    SinkEvent::Pruned(code) => u64::from(SUCC_PRUNED) | (u64::from(code) << 32),
-                }));
-                batch.events = events.as_ptr();
-                batch.n_events = events.len();
-            });
-        }
-        batch
+        // SAFETY: s is one state outside the buffer and compiled code keeps the sink contract
+        unsafe {
+            buf.forward_chunks(&mut each, |sink| {
+                (m.entry.successors)(s, sink);
+            })
+        };
     });
-    // SAFETY: the ABI passes a batch to fill; the buffers it points into are this thread's,
-    // which only the next call on this thread changes
-    unsafe { out.write(batch) };
-    0
 }
 
 unsafe extern "C" fn traced_successors(

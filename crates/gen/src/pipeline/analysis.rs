@@ -51,7 +51,8 @@ use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
-    BitOp, Bounds, CompileOptions, DeclineReason, EffectGrant, EffectSummary, ModelPurpose, Sort,
+    BitOp, Bounds, CompileOptions, CompilePlan, DeclineReason, EffectGrant, EffectSummary,
+    ModelPurpose, Sort,
 };
 
 impl Sort {
@@ -432,7 +433,7 @@ pub(crate) fn application<'p>(
 /// What holds of every run of the check, read from its syntax and startup's values
 pub struct ProgramFacts<'i, 's> {
     input: &'i CompilerInput<'s>,
-    options: CompileOptions,
+    pub(super) compilation: CompilePlan,
     pub(super) search: SearchPlan<'i>,
     pub(super) effects: EffectFacts,
     pub(super) recursion: RecursionPlans,
@@ -450,7 +451,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
 
     /// The layout knobs the check is compiled under
     pub fn options(&self) -> &CompileOptions {
-        &self.options
+        &self.compilation.options
     }
 
     /// Every effect the search may perform
@@ -471,7 +472,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
     /// The facts of `input` under `options`, or why no search compiles the check
     pub(crate) fn read(
         input: &'i CompilerInput<'s>,
-        options: CompileOptions,
+        compilation: CompilePlan,
     ) -> Result<Self, DeclineReason> {
         let prepared = PreparedPlan::prepare(input)?;
         let graph = CallGraph::new(input, prepared.roots(input));
@@ -489,7 +490,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             frozen,
             constrained_sequences,
             input,
-            options,
+            compilation,
             search,
             symmetry,
         })
@@ -602,7 +603,7 @@ impl fmt::Debug for PipelineFacts<'_, '_> {
 /// The facts of `input`, declined when it asks a verdict of a check no pass compiles
 pub(super) fn checked_facts<'i, 's>(
     input: &'i CompilerInput<'s>,
-    options: CompileOptions,
+    options: CompilePlan,
 ) -> Result<ProgramFacts<'i, 's>, DeclineReason> {
     if input.request.purpose() == ModelPurpose::VerdictReady {
         uncompiled_checks(input)?;
@@ -617,13 +618,13 @@ pub fn analyze<'i, 's>(
 ) -> Result<PipelineFacts<'i, 's>, super::types::LowerError> {
     let state = super::control::PollState::default();
     let control = Polling::new(&super::control::Unbounded, &state);
-    analyze_under(input, options, control).map_err(ControlledError::unbounded)
+    analyze_under(input, options.into(), control).map_err(ControlledError::unbounded)
 }
 
 /// The facts and hints of `input`, checked against `control`
 pub(super) fn analyze_under<'i, 's>(
     input: &'i CompilerInput<'s>,
-    options: CompileOptions,
+    options: CompilePlan,
     control: Polling<'_>,
 ) -> Result<PipelineFacts<'i, 's>, ControlledError> {
     let program = checked_facts(input, options)?;
@@ -647,7 +648,7 @@ pub(super) fn survey<'i, 's>(
     options: CompileOptions,
     control: Polling<'_>,
 ) -> Result<(PipelineFacts<'i, 's>, Vec<GpuRefusal>), ControlledError> {
-    let program = ProgramFacts::read(input, options)?;
+    let program = ProgramFacts::read(input, options.into())?;
     let mut refusals = runtime_operators(&program);
     if let Err(reason) = effects(&program)
         && refusals.is_empty()

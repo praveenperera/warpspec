@@ -22,7 +22,9 @@ use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
 use super::apply::Constructor as Lambda;
-use super::env::{Bound, Callable, Env, LookupCtx, Named, NamedKey, Scoped, Source, lookup};
+use super::env::{
+    Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, Source, lookup,
+};
 use super::sets::{member_frames, ranked_fields};
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
@@ -163,7 +165,7 @@ impl<'a> Spec<'a> {
                     _
                 ) | ExprKind::SetFilter(..)
             )
-            && !self.enumerates_distinct(e, env)
+            && !self.enumerates_distinct(st, e, env)
         {
             return unsupported("a lazy set that may repeat members inside an assignment value");
         }
@@ -193,7 +195,8 @@ impl<'a> Spec<'a> {
                 Application::Kept(v) => CoreVal::Static(v.clone()),
                 Application::Function(f, args) => match self.selected_constructor(f, env, st)? {
                     Some(c) => {
-                        let entry = self.entry(c, args, env, st, id)?;
+                        let entry =
+                            self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
                         return self
                             .entered(&entry, st, |s, body, env| s.value_by(body, env, st, d));
                     }
@@ -241,7 +244,7 @@ impl<'a> Spec<'a> {
             ExprKind::Primed(v) => self.read_primed(*v, st, e)?,
             ExprKind::Prime(x) => {
                 let next = st.successor()?;
-                return self.in_successor(|s| s.value_by(x, env, &next, d));
+                return self.value_by(x, env, &next, d);
             }
             ExprKind::And(xs) => self.junction(true, xs, env, st)?,
             ExprKind::Or(xs) => self.junction(false, xs, env, st)?,
@@ -281,7 +284,7 @@ impl<'a> Spec<'a> {
                 for x in xs {
                     vs.push(self.value(x, env, st)?);
                 }
-                self.members_compared(xs, &vs, env, id)?;
+                self.members_compared(st, xs, &vs, env, id)?;
                 self.make_set(vs, id)?
             }
             ExprKind::SetFilter(b, p) => self.filter_value(b, p, env, st, e)?,
@@ -326,16 +329,20 @@ impl<'a> Spec<'a> {
                 Mode::State | Mode::View | Mode::Atom | Mode::Edge => self.enabled(a, None, env)?,
                 Mode::Init
                 | Mode::Next
+                | Mode::Witness
                 | Mode::Candidate
                 | Mode::Step
                 | Mode::Primed
+                | Mode::WitnessPrime
                 | Mode::Post => {
                     return unsupported("an ENABLED outside a predicate over a stored state");
                 }
             },
             // an ENABLED's witness holds the variables it primes apart after the state's own
             ExprKind::Fresh(f) => match VarId::from_index(f.slot as usize) {
-                slot if st.mode == Mode::Primed && slot.index() < st.primed.len() => {
+                slot if matches!(st.mode, Mode::Primed | Mode::WitnessPrime)
+                    && slot.index() < st.primed.len() =>
+                {
                     self.assigned(slot, st, e)?
                 }
                 _ => self.value(&f.sub, env, st)?,
@@ -378,12 +385,48 @@ impl<'a> Spec<'a> {
         })
     }
 
+    /// A dominating value with the same evaluation context and primed reads
+    pub(super) fn cached_local(
+        &mut self,
+        frame: FrameId,
+        idx: u32,
+        st: &St,
+        demand: Demand,
+    ) -> Option<CoreVal> {
+        let ctx = LookupCtx {
+            frame,
+            idx,
+            mode: st.mode,
+            demand,
+            raising: self.raising,
+            stage: self.stage,
+            phase: self.phase,
+            changing: self.changing,
+            st,
+        };
+        let hit = self
+            .names
+            .iter()
+            .rev()
+            .flatten()
+            .find(|n| n.matches(&ctx))?;
+        if let Some(reads) = self.primed_reads.last_mut() {
+            reads.extend_from_deps(&hit.key.primed);
+        }
+        Some(hit.value.clone())
+    }
+
     fn local(&mut self, slot: LocalSlot, env: &Env<'a>, st: &St, d: Demand) -> R<CoreVal> {
         let Some((b, at)) = lookup(env, slot) else {
             return unsupported("a local name past its frames");
         };
         if let Bound::Val(v) = b {
             return self.demand(v, d, None);
+        }
+        if let Bound::Lazy(arg) = &b
+            && matches!(st.mode, Mode::Init | Mode::Next)
+        {
+            arg.read(self, st)?;
         }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
             _ if self.target == FunctionTarget::KeepLazy => None,
@@ -392,24 +435,10 @@ impl<'a> Spec<'a> {
             (Demand::Assignment, _) | (_, None) => None,
             (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
         };
-        if let Some(frame) = cache_frame {
-            let ctx = LookupCtx {
-                frame,
-                idx: slot.idx,
-                mode: st.mode,
-                demand: d,
-                raising: self.raising,
-                stage: self.stage,
-                phase: self.phase,
-                changing: self.changing,
-                st,
-            };
-            if let Some(hit) = self.names.iter().rev().flatten().find(|n| n.matches(&ctx)) {
-                if let Some(reads) = self.primed_reads.last_mut() {
-                    reads.extend_from_deps(&hit.key.primed);
-                }
-                return Ok(hit.value.clone());
-            }
+        if let Some(frame) = cache_frame
+            && let Some(value) = self.cached_local(frame, slot.idx, st, d)
+        {
+            return Ok(value);
         }
         let eval = |s: &mut Self| match b {
             Bound::Val(_) => unreachable!("handled above"),
@@ -502,23 +531,29 @@ impl<'a> Spec<'a> {
     fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
             Mode::Post => Ok(self.read_post(v)),
-            Mode::Init | Mode::Candidate | Mode::Primed => self.assigned(v, st, e),
+            Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
+                self.assigned(v, st, e)
+            }
             Mode::View if self.input.plan.symmetry.is_some() => {
                 let sort = self.var_sort(v);
                 Ok(self.bind(CoreExpr::ReadVar(v), sort))
             }
-            Mode::Next | Mode::State | Mode::View | Mode::Step | Mode::Atom | Mode::Edge => {
-                Ok(self.fixed(v).unwrap_or_else(|| {
-                    let sort = self.var_sort(v);
-                    self.bind(CoreExpr::ReadVar(v), sort)
-                }))
-            }
+            Mode::Next
+            | Mode::Witness
+            | Mode::State
+            | Mode::View
+            | Mode::Step
+            | Mode::Atom
+            | Mode::Edge => Ok(self.fixed(v).unwrap_or_else(|| {
+                let sort = self.var_sort(v);
+                self.bind(CoreExpr::ReadVar(v), sort)
+            })),
         }
     }
 
     fn read_primed(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
-            Mode::Next | Mode::Step => self.assigned(v, st, e),
+            Mode::Next | Mode::Witness | Mode::Step => self.assigned(v, st, e),
             // TLC evaluates a CONSTRAINT with no next state, where `x'` names nothing
             Mode::Candidate => self.fail(
                 FaultCause::UndefinedIdent,
@@ -529,38 +564,17 @@ impl<'a> Spec<'a> {
                 Some(e.id()),
             ),
             Mode::Edge => Ok(self.read_post(v)),
-            Mode::Primed | Mode::Post => unsupported("a doubly primed variable"),
+            Mode::Primed | Mode::WitnessPrime | Mode::Post => {
+                unsupported("a doubly primed variable")
+            }
             Mode::Init | Mode::State | Mode::View | Mode::Atom => {
                 unsupported("a primed variable outside an action")
             }
         }
     }
 
-    fn in_successor<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        let Some(w) = &mut self.witness else {
-            return f(self);
-        };
-        let previous = std::mem::replace(&mut w.primed, true);
-        let result = f(self);
-        if let Some(w) = &mut self.witness {
-            w.primed = previous;
-        }
-        result
-    }
-
-    /// A prior use may have built the union in place
-    pub(super) fn observe_witness(&mut self, v: VarId) {
-        if let Some(w) = &mut self.witness
-            && let Some(value) = w.slots.get_mut(&v)
-            && let Some(source) = &mut value.union
-        {
-            *source = super::WitnessUnion::Observed;
-        }
-    }
-
     /// The value a path gave variable `v`, or TLC's error for one it has not assigned yet
     fn assigned(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
-        self.observe_witness(v);
         if let Some(reads) = self.primed_reads.last_mut() {
             reads.record_slot(v.index());
             if matches!(st.primed.get(v.index()), Some(None) | None) {
@@ -573,7 +587,7 @@ impl<'a> Spec<'a> {
             Some(apart) => &program.fresh[apart],
         };
         match st.primed.get(v.index()) {
-            Some(Some(x)) => Ok(x.clone()),
+            Some(Some(x)) => Ok(x.observe().clone()),
             Some(None) | None if self.changing => self.fail(
                 FaultCause::EvalError,
                 warpspec_sema::messages::subscript_unassigned(name),
@@ -651,10 +665,7 @@ impl<'a> Spec<'a> {
                     },
                 )));
             }
-            out.push(Bound::Lazy(Scoped {
-                expr: a,
-                env: env.clone(),
-            }));
+            out.push(Bound::Lazy(LazyArgument::new(a, env, self.loops)));
         }
         Ok(out)
     }
@@ -714,7 +725,7 @@ impl<'a> Spec<'a> {
         let mut parts = Vec::new();
         self.tuple_parts(x, env, &mut parts)?;
         let now = self.part_values(&parts, st)?;
-        let then = self.in_successor(|s| s.part_values(&parts, &next))?;
+        let then = self.part_values(&parts, &next)?;
         let mut same = self.bool(true);
         for ((now, then), (part, _)) in now.into_iter().zip(then).zip(&parts) {
             let id = Some(part.id());
@@ -815,8 +826,10 @@ impl<'a> Spec<'a> {
                 let dst = self.b.fresh_temp(seek.sort());
                 self.b.push(Stmt::Witness {
                     dst,
-                    seek,
-                    search: Box::new(search),
+                    search: crate::pipeline::core_ir::WitnessPlan {
+                        seek,
+                        body: Box::new(search),
+                    },
                 });
                 CoreVal::Dynamic(dst, seek.sort())
             }
@@ -1113,7 +1126,7 @@ impl<'a> Spec<'a> {
             return Ok(Comparison::ModuleSet);
         }
         let value = self.value(e, env, st)?;
-        if self.may_be_unlisted(e, env, &value) {
+        if self.may_be_unlisted(st, e, env, &value) {
             return unsupported("a comparison with an unlisted set");
         }
         Ok(Comparison::Value(value))
@@ -1185,7 +1198,7 @@ impl<'a> Spec<'a> {
             (x, self.value(b, env, st)?)
         };
         self.compared(&sorts::of(&x), &sorts::of(&y), id, |s| {
-            s.may_be_unlisted(a, env, &x) || s.may_be_unlisted(b, env, &y)
+            s.may_be_unlisted(st, a, env, &x) || s.may_be_unlisted(st, b, env, &y)
         })?;
         self.eq(x, y, id)
     }
@@ -1579,9 +1592,13 @@ impl<'a> Spec<'a> {
         Ok(self.bind(CoreExpr::Binary(CoreBinOp::Apply, f, k), sort))
     }
 
-    /// TLC passes KeepLazy through a bracket's target, but not its key
-    fn lazy_target<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        let outer = std::mem::replace(&mut self.target, FunctionTarget::KeepLazy);
+    /// The target control extends through constructor bounds but ends before the key
+    pub(super) fn with_target<T>(
+        &mut self,
+        target: FunctionTarget,
+        f: impl FnOnce(&mut Self) -> R<T>,
+    ) -> R<T> {
+        let outer = std::mem::replace(&mut self.target, target);
         let result = f(self);
         self.target = outer;
         result
@@ -1606,7 +1623,7 @@ impl<'a> Spec<'a> {
         st: &St,
     ) -> R<Option<Lambda<'a>>> {
         if let ExprKind::Field(record, name) = &f.kind
-            && let Some((row, inner)) = self.unwrap_set_tracked(record, env)
+            && let Some((row, inner)) = self.unwrap_set_tracked(st, record, env)
             && let ExprKind::Record(fields) = &row.kind
             && let [(field, value)] = fields.as_slice()
             && name == field
@@ -1629,7 +1646,9 @@ impl<'a> Spec<'a> {
             && let Some(c) = self.constructor(items[at], env)
             && c.binds.len() == 1
         {
-            self.lazy_target(|s| items[..at].iter().try_for_each(|e| s.discarded(e, env, st)))?;
+            self.with_target(Entry::Value.function_target(), |s| {
+                items[..at].iter().try_for_each(|e| s.discarded(e, env, st))
+            })?;
             return Ok(Some(c));
         }
         Ok(self.constructor(f, env))
@@ -1645,7 +1664,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some((items, at)) = selection(f, args) {
-            return self.lazy_target(|s| {
+            return self.with_target(Entry::Value.function_target(), |s| {
                 for e in &items[..at] {
                     s.discarded(e, env, st)?;
                 }
@@ -1656,7 +1675,7 @@ impl<'a> Spec<'a> {
                 Ok(selected)
             });
         }
-        let fv = self.lazy_target(|s| s.value(f, env, st))?;
+        let fv = self.with_target(Entry::Value.function_target(), |s| s.value(f, env, st))?;
         let fs = sorts::of(&fv);
         if !fs.is_function() && !matches!(fs, Sort::Dynamic | Sort::Symbol) {
             return unsupported("an application of a value whose sort is no function");
@@ -1835,7 +1854,7 @@ impl<'a> Spec<'a> {
             let v = self.value(a, env, st)?;
             // an application compares it with keys of its own sort, or on the arena
             let sort = sorts::of(&v);
-            if !self.settles(&sort, &sort) && self.may_be_unlisted(a, env, &v) {
+            if !self.settles(&sort, &sort) && self.may_be_unlisted(st, a, env, &v) {
                 return mixed(id, "a function key TLC may compare by its parts".into());
             }
             vs.push(v);
@@ -1858,7 +1877,7 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let mut fv = self.value(f, env, st)?;
         let lazy_interval = self.target == FunctionTarget::KeepLazy
-            && self.func_kind(f, env) == FuncKind::Interval
+            && self.func_kind(st, f, env) == FuncKind::Interval
             && self.constructor(f, env).is_some_and(|c| c.anew);
         for update in ExceptUpdate::walk(f, ups) {
             // TLC evaluates every key of the path before it selects along it
@@ -1898,7 +1917,7 @@ impl<'a> Spec<'a> {
         let Some((k, rest)) = keys.split_first() else {
             return unsupported("an EXCEPT with an empty path");
         };
-        let f_kind = self.func_kind_at(clause, env, clause.path.len() - keys.len());
+        let f_kind = self.func_kind_at(st, clause, env, clause.path.len() - keys.len());
         // RecordValue.select checks the key before looking for the field.
         // A function with the same string domain compares by value instead
         let f = if f_kind == FuncKind::Record && sorts::of(k) != Sort::Str {
@@ -2490,7 +2509,7 @@ impl<'a> Spec<'a> {
         st: &St,
         e: &'a Expr,
     ) -> R<CoreVal> {
-        let computed = self.form(&b.set, env).reduces() == Some(true);
+        let computed = self.form(st, &b.set, env).reduces() == Some(true);
         self.order_free(computed, Some(e.id()), |s| s.filter(b, p, env, st, e))
     }
 
@@ -2506,7 +2525,7 @@ impl<'a> Spec<'a> {
         let sets = self.bind_sets(binds, env, st, id)?;
         // TLC adds a member per context to a growing vector before it normalizes them,
         // which -maxSetSize bounds even where the normalized set is small
-        let listed = self.listed_contexts(binds, &sets, env, id)?;
+        let listed = self.listed_contexts(st, binds, &sets, env, id)?;
         self.lists(listed, id)?;
         let Some(statics) = all_static(&sets) else {
             return self.collect_set(Collect::Map, (binds, sets), body, env, st, id);
@@ -2519,7 +2538,7 @@ impl<'a> Spec<'a> {
         }
         let sort = sorts::join_all(vs.iter().map(sorts::of));
         self.compared(&sort, &sort, id, |s| {
-            !s.computed(body, &member_frames(binds, env))
+            !s.computed(st, body, &member_frames(binds, env))
         })?;
         self.make_set(vs, id)
     }
@@ -2541,7 +2560,7 @@ impl<'a> Spec<'a> {
             self.facts.recursion.recursive_function(e.id()),
             binds
                 .iter()
-                .map(|b| self.form(&b.set, env).reduces() == Some(true)),
+                .map(|b| self.form(st, &b.set, env).reduces() == Some(true)),
         );
         let raising = if constructor.builds(self.target) {
             self.raising.source_demoted()

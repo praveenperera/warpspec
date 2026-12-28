@@ -259,7 +259,7 @@ fn binds(s: &Stmt) -> Option<(TempId, Sort)> {
                 FoldPlan::Value { sort, .. } => sort.clone(),
             },
         )),
-        Stmt::Witness { dst, seek, .. } => Some((*dst, seek.sort())),
+        Stmt::Witness { dst, search } => Some((*dst, search.seek.sort())),
         Stmt::Check { .. } | Stmt::Effect { .. } => None,
     }
 }
@@ -347,7 +347,7 @@ impl Finder<'_> {
                 self.block(els, copies);
             }
             Stmt::Fold { body, .. } => self.block(body, copies),
-            Stmt::Witness { search, .. } => self.action(search, copies),
+            Stmt::Witness { search, .. } => self.action(&search.body, copies),
             Stmt::Let { .. } | Stmt::Check { .. } | Stmt::Effect { .. } => {}
         }
     }
@@ -555,8 +555,8 @@ impl Names<'_> {
                 }
                 self.block(body);
             }
-            Stmt::Witness { dst, search, .. } => {
-                self.action(search);
+            Stmt::Witness { dst, search } => {
+                self.action(&mut search.body);
                 self.bind(dst);
             }
         }
@@ -716,7 +716,7 @@ impl Size<'_> {
             Stmt::Check { .. } => 6,
             Stmt::If { then, els, .. } => 6 + self.block(then)? + self.block(els)?,
             Stmt::Fold { body, .. } => 15 + self.block(body)?,
-            Stmt::Witness { search, .. } => 6 + self.action(search)?,
+            Stmt::Witness { search, .. } => 6 + self.action(&search.body)?,
         })
     }
 

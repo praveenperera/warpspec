@@ -1,5 +1,5 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
-use super::{CacheKey, CpuOnly, Path, Plan, deadline_from_gpu, execute, tier0};
+use super::{CacheKey, CpuOnly, Engine, Path, Plan, deadline_from_gpu, execute, tier0};
 use crate::{
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
@@ -545,7 +545,7 @@ fn check_warm_cpu_image<'a>(
     let Ok(input) = snap.compiler_input(request) else {
         return false;
     };
-    let key = store.input_key(&input, opts);
+    let key = store.input_key(&input, Engine::Jit.compilation(opts));
     let warm = key.as_ref().is_some_and(|k| k.has_cached_image(opts));
     engines.cpu_key = CacheKey::Computed(key);
     warm
@@ -848,6 +848,124 @@ mod tests {
     use warpspec_abi::wire::claim::ClaimError;
     use warpspec_gpu::Inconsistency;
     use warpspec_gpu::trace::OrderedRecordError;
+
+    #[test]
+    fn automatic_cpu_lookup_reuses_checked_and_generated_images() {
+        use crate::cache::{SourceDigest, test_support::store_for_check};
+        use crate::dispatch::{CheckEffects, Engines, preflight, test_support::count_compiles};
+        use crate::request::{Cli, Cmd};
+        use clap::Parser;
+        use std::fs;
+        use warpspec_interp::{RunConfig, StartupOutcome, Verdict, startup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let spec = root.join("Ring.tla");
+        let cfg = spec.with_extension("cfg");
+        fs::write(&spec, "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 6\n====\n").unwrap();
+        fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+        let check = |cache: &std::path::Path, warm: bool| {
+            let Cmd::Check(args) = Cli::try_parse_from([
+                "warpspec",
+                "check",
+                spec.to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+            ])
+            .unwrap()
+            .cmd
+            else {
+                unreachable!()
+            };
+            let req = args.try_into_request().unwrap();
+            let plan = preflight(&req).ok().unwrap();
+            let store = store_for_check(&req, SourceDigest::ReadNow)
+                .unwrap()
+                .unwrap();
+            let effects = CheckEffects::new().unwrap();
+            let mut output = report::Output::new(&req);
+            startup(
+                &spec,
+                &cfg,
+                RunConfig {
+                    grant: effects.grant(),
+                    limits: tier0::search_limits(),
+                    options: req.options,
+                },
+                |outcome| {
+                    let StartupOutcome::Ready(ready) = outcome else {
+                        panic!("expected search")
+                    };
+                    let mut engines = Engines {
+                        cache: Some(&store),
+                        effects: None,
+                        tier0: &mut tier0::Race::without_probe(&effects),
+                        compile_deadline: None,
+                        cpu_key: CacheKey::Uncomputed,
+                    };
+                    // exercise the lookup before device selection without probing hardware
+                    assert_eq!(
+                        check_warm_cpu_image(&ready, req.compile, &mut engines),
+                        warm
+                    );
+                    let CacheKey::Computed(Some(key)) = &engines.cpu_key else {
+                        panic!("missing CPU key")
+                    };
+                    let key = key.key().to_string();
+                    let (calls, result) = count_compiles(|| {
+                        execute(ready, Cpu::Auto, &plan, req.compile, engines, &mut output)
+                    });
+                    let report::Completion::Answer(report::Answer::Finished(answer)) = result?
+                    else {
+                        panic!("expected answer")
+                    };
+                    assert_eq!(answer.report.verdict, Verdict::Passed);
+                    let stats = &answer.report.stats;
+                    assert_eq!(
+                        (stats.generated, stats.distinct, stats.queue, stats.depth),
+                        (7, 6, 0, 6)
+                    );
+                    assert_eq!(calls, usize::from(!warm));
+                    Ok(key)
+                },
+            )
+            .unwrap()
+        };
+
+        // an existing code directory makes the first miss cache its computed key
+        let cache = root.join("checked");
+        fs::create_dir_all(cache.join("v1/code")).unwrap();
+        let key = check(&cache, false);
+        assert!(cache.join(format!("v1/code/{key}.wscode")).is_file());
+        assert_eq!(check(&cache, true), key);
+
+        let cache = root.join("generated");
+        let Cmd::Gen(args) = Cli::try_parse_from([
+            "warpspec",
+            "gen",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            root.to_str().unwrap(),
+            "--target",
+            "wscode",
+            "--cache-dir",
+            cache.to_str().unwrap(),
+        ])
+        .unwrap()
+        .cmd
+        else {
+            unreachable!()
+        };
+        crate::generate::run(*args).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("Ring.manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["files"][0]["key"], key);
+        assert_eq!(
+            fs::read(root.join("Ring.wscode")).unwrap(),
+            fs::read(cache.join(format!("v1/code/{key}.wscode"))).unwrap()
+        );
+        assert_eq!(check(&cache, true), key);
+    }
 
     #[test]
     fn generation_and_layout_limits_are_capacity_blockers_before_search() {

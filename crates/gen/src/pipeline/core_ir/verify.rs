@@ -73,6 +73,8 @@ pub enum CoreVerifyError {
     PrimedRead,
     /// A witness outside an ENABLED's search, or a successor generated in one
     Witness,
+    /// A factored guard outside a packed successor slot
+    FactoredGuard,
     /// A read of the current state where there is none (Init and its constraints)
     StateRead,
     /// A fault site past the program's sites
@@ -295,6 +297,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         }
     }
     drop(v);
+    super::emission::check_guards(&p).map_err(|_| CoreVerifyError::FactoredGuard)?;
     Ok(VerifiedProgram {
         program: p,
         effect_cuts,
@@ -764,9 +767,9 @@ impl Verifier<'_> {
                     })?;
                     self.define(*acc, sort)?;
                 }
-                Stmt::Witness { dst, seek, search } => {
-                    self.scoped(|v| v.action(search, Region::Witness))?;
-                    self.define(*dst, &seek.sort())?;
+                Stmt::Witness { dst, search } => {
+                    self.scoped(|v| v.action(&search.body, Region::Witness))?;
+                    self.define(*dst, &search.seek.sort())?;
                 }
             }
         }
@@ -1151,6 +1154,9 @@ impl Verifier<'_> {
                 self.scoped(|v| v.action(els, r))
             }
             Action::ForEach { plan, body } => self.scoped(|v| {
+                if matches!(plan, super::LoopPlan::FactoredGuard(_)) && r != Region::NextBody {
+                    return Err(CoreVerifyError::FactoredGuard);
+                }
                 v.plan(plan)?;
                 v.loops += 1;
                 let res = v.action(body, r);
@@ -1322,5 +1328,104 @@ fn total_on(e: &CoreExpr) -> bool {
         | CoreExpr::Insert { .. }
         | CoreExpr::Convert { .. }
         | CoreExpr::Arena { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::core_ir::{Bound, LoopPlan, Seek, WitnessPlan};
+    use warpspec_value::canon::NameTable;
+
+    #[test]
+    fn a_factored_guard_needs_one_repeated_successor() {
+        use crate::pipeline::core_ir::Slot;
+        use warpspec_sema::startup::ActionArgs;
+
+        let tree = Tree::new(NameTable::new([]));
+        let domain = tree.set(vec![tree.int(0), tree.int(1)]).unwrap();
+        let program = |value| CoreProgram {
+            vars: 1,
+            init: Action::Disabled,
+            next: vec![Slot {
+                tlc_action_id: 0,
+                split: 0,
+                source: Expr::bool(true).id(),
+                name: "Next".into(),
+                args: ActionArgs::None,
+                scope: Default::default(),
+                body: Action::ForEach {
+                    plan: LoopPlan::FactoredGuard(IterPlan {
+                        bounds: vec![Bound {
+                            elem: TempId(0),
+                            sort: Sort::Int,
+                            domain: Domain::Set(CoreVal::Static(domain.clone())),
+                        }],
+                    }),
+                    body: Box::new(Action::Generate(Generated::Complete {
+                        state: vec![value],
+                        judge: Judge::Keep,
+                    })),
+                },
+            }],
+            invariants: vec![],
+            view: None,
+            live: None,
+            sites: vec![],
+            temps: vec![Sort::Int],
+        };
+        let repeated = program(CoreVal::Static(tree.int(1)));
+        assert_eq!(
+            verify_program(repeated.clone()).unwrap().program(),
+            &repeated
+        );
+        assert_eq!(
+            verify_program(program(CoreVal::Dynamic(TempId(0), Sort::Int))).err(),
+            Some(CoreVerifyError::FactoredGuard)
+        );
+    }
+
+    #[test]
+    fn a_witness_cannot_consume_a_factored_guard() {
+        let tree = Tree::new(NameTable::new([]));
+        let domain = tree.set(vec![tree.int(0), tree.int(1)]).unwrap();
+        let iter = IterPlan {
+            bounds: vec![Bound {
+                elem: TempId(0),
+                sort: Sort::Int,
+                domain: Domain::Set(CoreVal::Static(domain)),
+            }],
+        };
+        let program = |plan| CoreProgram {
+            vars: 1,
+            init: Action::Disabled,
+            next: vec![],
+            invariants: vec![],
+            view: Some(Block {
+                stmts: vec![Stmt::Witness {
+                    dst: TempId(1),
+                    search: WitnessPlan {
+                        seek: Seek::Any,
+                        body: Box::new(Action::ForEach {
+                            plan,
+                            body: Box::new(Action::Found),
+                        }),
+                    },
+                }],
+                end: End::Yield(CoreVal::Dynamic(TempId(1), Sort::Bool)),
+            }),
+            live: None,
+            sites: vec![],
+            temps: vec![Sort::Int, Sort::Bool],
+        };
+        let ordinary = program(LoopPlan::Enumerate(iter.clone()));
+        assert_eq!(
+            verify_program(ordinary.clone()).unwrap().program(),
+            &ordinary
+        );
+        assert_eq!(
+            verify_program(program(LoopPlan::FactoredGuard(iter))).err(),
+            Some(CoreVerifyError::FactoredGuard)
+        );
     }
 }

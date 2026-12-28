@@ -36,37 +36,35 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         first: &Env<'a>,
         rest: &[Env<'a>],
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Vec<i32>>> {
         // ENABLED and fairness need one witness, not a packed successor count
-        if rest.is_empty()
-            || st.mode != Mode::Next
-            || self.witness.is_some()
-            || !self.only_tests(body, first)
-        {
+        if rest.is_empty() || st.mode != Mode::Next || !self.only_tests(body, first) {
             return Ok(None);
         }
-        let done = Rc::new(Cont::Passed(st.primed.iter().flatten().count()));
-        let mut factors = Vec::new();
-        for env in std::iter::once(first).chain(rest.iter().rev()) {
-            let paths = self.trial(|s| s.scoped(body, env, done.clone(), st.clone()));
-            let n = match paths {
-                Ok(a) => copies(&a),
-                Err(h @ Halt::Halted(_)) => return Err(h),
-                Err(Halt::Fails(_) | Halt::Decline(_)) => None,
-            };
-            match n {
-                Some(1) => {}
-                Some(n @ 2..) => factors.push(n),
-                _ => return Ok(None),
+        // each member sees the earlier reads, but an ordinary unrolled walk
+        // must start again with the argument uses from before the first member
+        self.try_fold(|s| {
+            let done = Rc::new(Cont::Passed(st.primed.iter().flatten().count()));
+            let mut factors = Vec::new();
+            for env in std::iter::once(first).chain(rest.iter().rev()) {
+                let n = s.try_fold(|s| {
+                    let paths = s.scoped(body, env, done.clone(), st.clone())?;
+                    Ok(copies(&paths))
+                });
+                match n {
+                    Ok(Some(1)) => {}
+                    Ok(Some(n @ 2..)) => factors.push(n),
+                    Err(h @ Halt::Halted(_)) => return Err(h),
+                    Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(None),
+                }
             }
-        }
-        // only overflow delivers one copy to the buffered walk. In-range products
-        // must keep their ordinary slots and the compiler's expansion limit
-        let product = factors
-            .iter()
-            .fold(1, |n, &f| multiply_copies(n, f.cast_unsigned()));
-        Ok((product > MULT_MAX).then_some(factors))
+            // in-range products must keep their ordinary slots and expansion limit
+            let product = factors
+                .iter()
+                .fold(1, |n, &f| multiply_copies(n, f.cast_unsigned()));
+            Ok((product > MULT_MAX).then_some(factors))
+        })
     }
 
     /// The truth of the guard `e`, tested once before the conjuncts of `k` where that is all
@@ -76,7 +74,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         env: &Env<'a>,
         k: &Cont<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<CoreVal>> {
         let branches = matches!(
             e.kind,
@@ -90,20 +88,24 @@ impl<'a> Spec<'a> {
         let short = matches!(k, Cont::Found | Cont::Passed(_));
         if !branches
             || short
-            || st.mode != Mode::Next
+            || !st.mode.action()
             || self.branching.contains(&e.id())
             || !self.only_tests(e, env)
         {
             return Ok(None);
         }
-        let mark = self.b.mark();
+        let mark = self.mark();
         let assigned = st.primed.iter().flatten().count();
         let done = Rc::new(Cont::Passed(assigned));
         match self.scoped(e, env, done, st.clone()) {
-            Ok(search) if self.one_test(&search) => {
+            Ok(search) if self.one_test(&search, st.mode) => {
+                self.keep(mark);
                 return Ok(Some(self.witness(Seek::Any, search)));
             }
-            Err(h @ Halt::Halted(_)) => return Err(h),
+            Err(h @ Halt::Halted(_)) => {
+                self.forget(mark);
+                return Err(h);
+            }
             Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => {}
         }
         self.forget(mark);
@@ -113,12 +115,12 @@ impl<'a> Spec<'a> {
 
     /// Whether the rest of a path runs as TLC runs it when it follows one test of whether
     /// `search` finds a witness
-    fn one_test(&self, search: &Action) -> bool {
+    fn one_test(&self, search: &Action, mode: Mode) -> bool {
         // past the first alternative that holds, TLC evaluates another only where the rest
         // failed after it, so an error in one shows only then
         ends(search) > 1
             && !action_needs_runtime(search)
-            && (one_path(search) || self.witness.is_some() && !action_raises(search))
+            && (one_path(search) || mode == Mode::Witness && !action_raises(search))
     }
 
     /// Whether `e` reads no part of a successor, so it assigns no variable: false also where
@@ -128,7 +130,47 @@ impl<'a> Spec<'a> {
         self.unprimed(e, &mut seen) && self.unprimed_names(env, &mut seen)
     }
 
+    /// A cached value and a fresh walk must give the same answer on every path.
+    /// Init can bind an unprimed name, so this proof applies only to Next
+    pub(super) fn repeatable_guard(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        let mut seen = Seen {
+            check: Check::Single,
+            ..Seen::default()
+        };
+        if st.mode != Mode::Next
+            || !self.unprimed(e, &mut seen)
+            || !self.unprimed_names(env, &mut seen)
+        {
+            return Ok(false);
+        }
+        if matches!(seen.check, Check::Universal) {
+            // a universal action visits the tail in reverse order. A fault can
+            // then precede a false test that would have hidden it as a value
+            let current = St {
+                mode: Mode::Next,
+                primed: vec![None; st.primed.len()],
+            };
+            let walk = self.trial(|s| s.scoped(e, env, Rc::new(Cont::Passed(0)), current))?;
+            let value = self
+                .trial(|s| s.region(|s| s.truth(e, env, st, "an action").map(|_| Action::Found)))?;
+            return Ok([walk, value]
+                .iter()
+                .all(|a| !action_raises(a) && !action_needs_runtime(a)));
+        }
+        Ok(true)
+    }
+
     fn unprimed(&self, e: &'a Expr, seen: &mut Seen) -> bool {
+        if !matches!(seen.check, Check::Unprimed) {
+            if self.facts.effects.at(e.id()).any() {
+                return false;
+            }
+            match e.kind {
+                ExprKind::Or(_) | ExprKind::Quant(false, ..) => return false,
+                ExprKind::Quant(true, ..) => seen.check = Check::Universal,
+                _ => {}
+            }
+        }
         let op = |op: OpId, seen: &mut Seen| {
             !seen.ops.insert(op)
                 || (self.input.program.ops.get(op)).is_some_and(|op| self.unprimed(&op.body, seen))
@@ -191,9 +233,19 @@ impl<'a> Spec<'a> {
     }
 }
 
+/// What a guard walk has left to prove
+#[derive(Default)]
+enum Check {
+    #[default]
+    Unprimed,
+    Single,
+    Universal,
+}
+
 /// The operators and frames one walk has followed
 #[derive(Default)]
 struct Seen {
+    check: Check,
     ops: HashSet<OpId>,
     frames: HashSet<FrameId>,
 }

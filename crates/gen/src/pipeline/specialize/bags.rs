@@ -35,6 +35,7 @@ impl<'a> Spec<'a> {
                 source,
                 bag.clone(),
                 env,
+                st,
                 id,
             )?;
             if op == Combine::Sum {
@@ -186,7 +187,7 @@ impl<'a> Spec<'a> {
                 });
             }
             let v = operand(s, e)?;
-            s.read_bag(&query, e, v, env, id)
+            s.read_bag(&query, e, v, env, st, id)
         };
         // where handles are unavailable, join the scalar answers of unlike arms
         if !self.has_arena()
@@ -204,6 +205,7 @@ impl<'a> Spec<'a> {
         receiver: &'a Expr,
         bag: CoreVal,
         env: &Env<'a>,
+        st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let validate = matches!(query, BagQuery::Scan(BagScan::Valid));
@@ -242,7 +244,10 @@ impl<'a> Spec<'a> {
                     &sorts::of(key),
                     &sorts::elem(&sorts::of(&domain)),
                     id,
-                    |s| s.may_be_unlisted(k, env, key) || s.may_be_unlisted(receiver, env, &bag),
+                    |s| {
+                        s.may_be_unlisted(st, k, env, key)
+                            || s.may_be_unlisted(st, receiver, env, &bag)
+                    },
                 )?;
                 // membership proves the key compares with every domain member, raises
                 // an unconditional kind clash, or declines. Only a hit reads a count

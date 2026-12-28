@@ -1,6 +1,7 @@
 use crate::{
     cache,
     commands::generate::{Gen, Target},
+    dispatch::Engine,
 };
 use color_eyre::eyre::{Result, ensure, eyre};
 use serde_json::json;
@@ -11,7 +12,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+use warpspec_gen::pipeline::{
+    CompileOptions, CompilePlan, CompileRequest, CompileTarget, EffectGrant,
+};
 use warpspec_interp::{Options, PackedModel, RunConfig, StartupOutcome, Stop, startup};
 use warpspec_lir::{Dialect, wire};
 
@@ -130,15 +133,23 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         if targets.is_empty() {
             continue;
         }
-        let target = if gpu {
-            CompileTarget::Gpu
+        let (target, plan) = if gpu {
+            (CompileTarget::Gpu, CompilePlan::from(flags))
         } else {
-            CompileTarget::Cpu(EffectGrant::Denied)
+            let engine = if targets.contains(&Target::Wscode) {
+                Engine::Jit
+            } else {
+                Engine::Rustc
+            };
+            (
+                CompileTarget::Cpu(EffectGrant::Denied),
+                engine.compilation(flags),
+            )
         };
         let input = snap
             .compiler_input(CompileRequest::verdict(target))
             .map_err(|e| eyre!("{e}"))?;
-        let package = pipeline::compile(&input, flags).map_err(|e| eyre!("{e:?}"))?;
+        let package = plan.compile(&input).map_err(|e| eyre!("{e:?}"))?;
         let m = package
             .lir()
             .ok_or_else(|| eyre!("expected a verdict module"))?;
@@ -152,7 +163,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
             package.startup() == input.identity,
             "cache input does not identify the verdict package"
         );
-        let code_key = sources.input_key(&input, flags)?;
+        let code_key = sources.input_key(&input, plan)?;
         let package_key = cache::key::package_key(&code_key, &package);
         let rust = if targets.contains(&Target::Rust) {
             warpspec_lir::emit_runner(
@@ -202,9 +213,15 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                 }
                 Target::Wscode => (
                     "wscode",
-                    cache::image(&pinned, &root, &code_key, m, cache::Limits::environment()?)?
-                        .encode(code_key.bytes())
-                        .map_err(|e| eyre!(e))?,
+                    cache::image(
+                        &pinned,
+                        &root,
+                        &code_key,
+                        &package,
+                        cache::Limits::environment()?,
+                    )?
+                    .encode(code_key.bytes())
+                    .map_err(|e| eyre!(e))?,
                     &code_key,
                 ),
             };

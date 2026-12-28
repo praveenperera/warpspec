@@ -159,9 +159,9 @@ impl std::error::Error for Error {}
 ///
 /// The compiled code appends each emitted state's `words` words at `states + len * words`,
 /// calling `grow` first whenever `len == cap`; `grow` must leave `cap > len` (it may move
-/// `states`). Code compiled with a [`Runtime`] also calls `grow` after each append, and reads
-/// `len` again after each call, so its `grow` may take the states out and set `len` to 0. It
-/// adds one to `generated` per successor Next generates, calls `sync_emit` before storing an
+/// `states` or drain it and reset `len`). Code compiled with a [`Runtime`] also calls
+/// `grow` after each append to deliver it immediately. The compiled code adds one to
+/// `generated` per successor Next generates, calls `sync_emit` before storing an
 /// emitted state whenever `generated != fast_gen + 1` so constrained states stay in order,
 /// calls `on_overflow` per successor whose value leaves the range its encoding holds, and
 /// calls `pruned` with the code of each failed check on a successor the CONSTRAINT or
@@ -270,7 +270,7 @@ pub struct PrunedAt {
 pub enum Forwarded<'a> {
     /// A successor whose value left the range its encoding holds
     Overflow,
-    /// A successor the CONSTRAINT kept
+    /// One kept state, or consecutive kept states in [`StateBuf::forward_chunks`]
     State(&'a [u64]),
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned (or an intermediate `\cdot`
     /// state)
@@ -388,7 +388,7 @@ impl StateBuf {
 
     /// Runs `run` on an empty buffer's sink, handing `each` every state the compiled code
     /// appends and every constrained state, overflow and pruned failure it meets, in order, as
-    /// soon as a model compiled with a [`Runtime`] has appended the state after it, and the
+    /// soon as a model compiled with a [`Runtime`] appends it or a chunk fills, and the
     /// rest once `run` returns; the buffer holds no states afterwards, and its counts are the
     /// call's
     ///
@@ -399,8 +399,35 @@ impl StateBuf {
         each: &mut F,
         run: impl FnOnce(*mut Sink),
     ) {
+        let words = self.words;
+        // SAFETY: the caller keeps the sink contract
+        unsafe {
+            self.forward_chunks(
+                &mut |event| match event {
+                    Forwarded::State(chunk) => {
+                        for state in chunk.chunks_exact(words) {
+                            each(Forwarded::State(state));
+                        }
+                    }
+                    other => each(other),
+                },
+                run,
+            );
+        }
+    }
+
+    /// Like [`Self::forward`], with each run of kept states delivered as a
+    /// contiguous slice of whole states, split at the forwarding buffer limit
+    ///
+    /// # Safety
+    /// As for [`Self::forward`]
+    pub unsafe fn forward_chunks<F: FnMut(Forwarded<'_>)>(
+        &mut self,
+        each: &mut F,
+        run: impl FnOnce(*mut Sink),
+    ) {
         /// # Safety
-        /// `ctx` is the `F` `forward` borrowed
+        /// `ctx` is the `F` `forward_chunks` borrowed
         unsafe fn call<F: FnMut(Forwarded<'_>)>(ctx: *mut std::ffi::c_void, x: Forwarded<'_>) {
             // SAFETY: the caller's contract
             unsafe { (*ctx.cast::<F>())(x) }
@@ -425,8 +452,8 @@ impl StateBuf {
         // call never reads and count them as handed on
         // SAFETY: the caller's contract; the compiled code wrote `len` whole states below `cap`
         unsafe { self.store.set_len(self.sink.len as usize * self.words) };
-        for s in self.store.chunks_exact(self.words) {
-            each(Forwarded::State(s));
+        if !self.store.is_empty() {
+            each(Forwarded::State(&self.store));
         }
         self.synced_gen = (self.synced_gen + self.sink.len).min(self.sink.generated);
         for _ in self.synced_gen..self.sink.generated {
@@ -555,9 +582,10 @@ impl StateBuf {
 /// The compiled code wrote `len` whole states from the sink's `states`
 unsafe fn flush_states(buf: &mut StateBuf, f: Forward) {
     let words = buf.words;
-    for k in 0..buf.sink.len as usize {
+    if buf.sink.len != 0 {
         // SAFETY: the caller's contract
-        let s = unsafe { std::slice::from_raw_parts(buf.sink.states.add(k * words), words) };
+        let s =
+            unsafe { std::slice::from_raw_parts(buf.sink.states, buf.sink.len as usize * words) };
         // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
         unsafe { (f.each)(f.ctx, Forwarded::State(s)) };
     }
@@ -659,15 +687,17 @@ unsafe extern "C" fn pruned_state_buf(sink: *mut Sink, code: u32) {
     }
 }
 
+const CHUNK_WORDS: usize = 4 * 1024 * 1024 / size_of::<u64>();
+
 unsafe extern "C" fn grow_state_buf(sink: *mut Sink) {
     // SAFETY: the sink is the first field of a repr(C) StateBuf, and compiled code calls grow
     // only on the sink StateBuf::sink handed out
     let buf = unsafe { &mut *(sink as *mut StateBuf) };
     let words = buf.words;
-    // a runtime model calls grow right after appending one state (len < cap, since cap >= 64)
-    // to hand it on immediately; a full buffer (len == cap) needs capacity before the next write
+    // runtime effects need immediate delivery. Pure walks amortize callbacks
+    // over a bounded chunk, including when the next write would fill a new row
     if let Some(f) = buf.forward
-        && buf.sink.len < buf.sink.cap
+        && (buf.sink.len < buf.sink.cap || buf.store.capacity() + words > CHUNK_WORDS)
     {
         // SAFETY: the compiled code wrote `len` whole states from `states`
         unsafe { flush_states(buf, f) };
@@ -676,7 +706,12 @@ unsafe extern "C" fn grow_state_buf(sink: *mut Sink) {
     }
     unsafe { buf.store.set_len(buf.sink.len as usize * words) };
     let want = buf.store.len().max(words * 64);
-    buf.store.reserve(want);
+    if buf.forward.is_some() {
+        buf.store
+            .reserve_exact(want.min(CHUNK_WORDS - buf.store.len()));
+    } else {
+        buf.store.reserve(want);
+    }
     buf.sync();
 }
 
@@ -1450,7 +1485,7 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use super::{Forwarded, Sink, StateBuf};
+    use super::{CHUNK_WORDS, Forwarded, Sink, StateBuf};
 
     /// One successor Next generates, as code compiled with a runtime counts it
     ///
@@ -1495,6 +1530,49 @@ mod tests {
         // SAFETY: `run` keeps the sink contract
         unsafe { buf.forward(&mut each, run) };
         got
+    }
+
+    #[test]
+    fn forwarding_drains_full_chunks_and_preserves_event_order() {
+        let mut buf = StateBuf::new(1);
+        let mut events = Vec::new();
+        let mut each = |event: Forwarded<'_>| match event {
+            Forwarded::State(words) => events.push((words.len(), words[0], words[words.len() - 1])),
+            Forwarded::Constrained => events.push((0, 0, 0)),
+            _ => panic!("unexpected event"),
+        };
+        // SAFETY: each write follows the compiled sink contract, including a fresh
+        // length after growth and a sync for the constrained candidate
+        unsafe {
+            buf.forward_chunks(&mut each, |s| {
+                for word in 0..=CHUNK_WORDS * 2 {
+                    generated(s);
+                    (*s).fast_gen = (*s).generated;
+                    if (*s).len == (*s).cap {
+                        ((*s).grow)(s);
+                    }
+                    *(*s).states.add((*s).len as usize) = word as u64;
+                    (*s).len += 1;
+                }
+                generated(s);
+                generated(s);
+                emit(s, 7);
+            });
+        }
+        let n = CHUNK_WORDS as u64;
+        assert_eq!(
+            events,
+            [
+                (CHUNK_WORDS, 0, n - 1),
+                (CHUNK_WORDS, n, 2 * n - 1),
+                (1, 2 * n, 2 * n),
+                (0, 0, 0),
+                (1, 7, 7)
+            ]
+        );
+        assert_eq!(buf.generated_count(), 2 * n + 3);
+        assert_eq!(buf.store.capacity(), CHUNK_WORDS);
+        assert!(buf.is_empty());
     }
 
     #[test]

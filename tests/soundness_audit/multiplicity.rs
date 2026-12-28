@@ -386,7 +386,7 @@ Inv == x \\in {0, 1, 2}
 }
 
 /// 32767 * 32769 = 2^30 - 1 copies, the most `build` packs, all counted as TLC counts them.
-/// Only on the rustc runner: the JIT's sink takes about two minutes for 2^30 emits
+/// Run only on rustc because streaming a billion copies through the JIT takes too long
 #[test]
 fn the_widest_packed_fork_counts_every_copy() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -816,4 +816,957 @@ fn assert_full_path(tla: &std::path::Path, cfg: &std::path::Path, backend: &str)
         "State 1:\nx = 0\n\nState 2:\nx = 1\n\n",
         "{backend}"
     );
+}
+
+/// A violation on either of the first two candidates must fit in bounded memory
+#[cfg(target_os = "linux")]
+#[test]
+fn existential_products_stream_to_the_first_violation() {
+    use crate::harness::{limit_address_space, warpspec};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (shape, step, bad) in [("Compute", "x' = x + 1", 1), ("Pair", r"x' \in {1,2}", 2)] {
+        for width in [3, 1024] {
+            let name = format!("Exists{shape}{width}");
+            let forks = WIDE.replace("1024", &width.to_string());
+            let model = forking(&name, &forks, &format!("x # {bad}")).replace("x' = 1", step);
+            let (tla, cfg) = write_spec(dir.path(), &name, &model, CFG);
+            for backend in BACKENDS {
+                let mut command = warpspec(&[
+                    "check",
+                    arg(&tla),
+                    arg(&cfg),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    backend,
+                    "--json",
+                ]);
+                let out = limit_address_space(&mut command, 5 << 30).output().unwrap();
+                let v = json(&out);
+                let at = format!("{name} {backend}: {v}");
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                let totals = closing(&v);
+                assert_eq!(
+                    ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_i64()),
+                    [bad + 1, bad + 1, bad - 1, 2].map(Some),
+                    "{at}"
+                );
+                if width == 1024 {
+                    assert_eq!(v["trace_rebuild"], "too_many_next_states", "{at}");
+                    assert_eq!(xs(&v), [0], "{at}");
+                } else {
+                    assert!(v["trace_rebuild"].is_null(), "{at}");
+                    assert_eq!(xs(&v), [0, bad], "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// The assertion runs after assignment but before the first successor is complete
+#[test]
+fn a_non_boolean_assertion_stops_before_counting_the_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, condition) in [("BadAssert", "1"), ("StateAssert", "x")] {
+        let model = format!(
+            r#"---- MODULE {name} ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == x' = x /\ Assert({condition}, "bad")
+====
+"#
+        );
+        let (tla, cfg) = write_spec(dir.path(), name, &model, "INIT Init\nNEXT Next\n");
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend);
+            let at = format!("{name} on {backend}: {v}");
+            assert_eq!(code, Some(14), "{at}");
+            assert_eq!(v["error"]["kind"], "assert", "{at}");
+            assert!(
+                v["error"]["message"].as_str().unwrap().contains("bad"),
+                "{at}"
+            );
+            assert_eq!(xs(&v), [0], "{at}");
+            let totals = closing(&v);
+            assert_eq!(
+                ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_u64()),
+                [1, 1, 0, 1].map(Some),
+                "{at}"
+            );
+        }
+    }
+}
+
+/// Evaluating a function's domain can leave another function's entries unbuilt
+#[test]
+fn a_lazy_domain_produces_one_initial_state_on_the_requested_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "LazyInit",
+        r#"---- MODULE LazyInit ----
+EXTENDS Integers, TLC, Sequences
+VARIABLE x
+Variant(tag, val) == [t \in {tag} |-> val]
+Get(tag, v, d) == IF tag \in DOMAIN v THEN v[tag] ELSE d
+V == Get("A", Variant("B", CASE FALSE -> <<0>>), <<1,2,3>>)
+Init == x = LET r[t \in {V}] == Len(t) IN r[<<1,2,3>>]
+Next == UNCHANGED x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend);
+        Answer::new(0, (1, 2, 1)).assert(backend, code, &v);
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        if forced(backend) {
+            assert_eq!(v["cpu_backend"], backend, "{backend}: {v}");
+        }
+    }
+}
+
+/// A value demand short-circuits the disjunction before the action reaches d.
+/// A fresh d still walks each alternative and a conditional demand needs a proof
+#[test]
+fn an_evaluated_argument_guards_the_action_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ["--cache-dir", arg(dir.path())].map(String::from);
+    // run JIT before the second automatic check to supply a cached image
+    let backends = [AUTO_COLD, "jit", "auto", "rustc", "interp"];
+    for (name, body, alternative, generated) in [
+        ("LazyCount", r"(d = TRUE) /\ d", "x >= 0", Some(4)),
+        (
+            "LazyFault",
+            r"(d = TRUE) /\ d",
+            r#"Assert(FALSE, "boom")"#,
+            Some(4),
+        ),
+        ("LazyForward", r"(d = TRUE) /\ Q(d)", "x >= 0", Some(4)),
+        ("LazyAction", "d", "x >= 0", Some(7)),
+        ("LazyTrial", r"(d \/ (d = TRUE))", "x >= 0", Some(10)),
+        (
+            "LazyConditional",
+            r"(IF x = 0 THEN d = TRUE ELSE TRUE) /\ d",
+            "x >= 0",
+            None,
+        ),
+    ] {
+        let model = format!(
+            r#"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Q(t) == t
+P(d) == {body} /\ x' = x + 1
+Init == x = 0
+Next == x < 3 /\ P(x >= 0 \/ {alternative})
+====
+"#
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in backends {
+            let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
+            let at = format!("{name} on {backend}");
+            if let Some(generated) = generated {
+                Answer::new(0, (4, generated, 4)).assert(&at, code, &v);
+                if forced(backend) {
+                    assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+                }
+                if backend == "auto" {
+                    assert_eq!(v["cache"]["hit"], true, "{at}: {v}");
+                }
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+            } else if forced(backend) {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
+                    assert!(v[field].is_null(), "{at}: {v}");
+                }
+            } else {
+                // only x = 0 reads d before walking it as an action
+                Answer::new(0, (4, 6, 4)).assert(&at, code, &v);
+            }
+        }
+    }
+
+    let model = r"---- MODULE LazyViolation ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Q(t) == t
+P(d) == (d = TRUE) /\ ((d /\ x' = x+1) \/ x' = x+2)
+Init == x = 0
+Next == x < 3 /\ P(x >= 0 \/ x >= 0)
+Inv == x # 2
+====";
+    let (tla, cfg) = write_spec(dir.path(), "LazyViolation", model, CFG);
+    for backend in backends {
+        let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["result"], "violation", "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(xs(&v), [0, 2], "{backend}: {v}");
+        let totals = closing(&v);
+        assert_eq!(
+            ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_u64()),
+            [3, 3, 1, 2].map(Some),
+            "{backend}: {v}"
+        );
+        if forced(backend) {
+            assert_eq!(v["cpu_backend"], backend, "{backend}: {v}");
+        }
+        if backend == "auto" {
+            assert_eq!(v["cache"]["hit"], true, "{backend}: {v}");
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FoldGuard {
+    Cached,
+    Resolved,
+    Uncertain,
+}
+
+impl FoldGuard {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Cached => r"(d = TRUE) /\ ",
+            Self::Resolved | Self::Uncertain => "",
+        }
+    }
+}
+
+fn check_fold_guard(name: &str, defs: &str, extra: &str, guard: FoldGuard, want: Answer<'_>) {
+    let dir = tempfile::tempdir().unwrap();
+    let model = format!("---- MODULE {name} ----\nEXTENDS Naturals, TLC\n{defs}\n====\n");
+    let config = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{extra}\n");
+    let (tla, cfg) = write_spec(dir.path(), name, &model, &config);
+    let cache = ["--cache-dir", arg(dir.path())].map(String::from);
+    for backend in [AUTO_COLD, "jit", "auto", "rustc", "interp"] {
+        let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
+        let at = format!("{name} on {backend}");
+        if forced(backend) && matches!(guard, FoldGuard::Uncertain) {
+            assert_declined(
+                &at,
+                code,
+                &v,
+                Decline::Generation("an action argument evaluated as a value on only some paths"),
+            );
+            assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
+            continue;
+        }
+        want.assert(&at, code, &v);
+        if forced(backend) {
+            assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+        }
+        if backend == "auto" && !matches!(guard, FoldGuard::Uncertain) {
+            assert_eq!(v["cache"]["hit"], true, "{at}: {v}");
+        }
+        if want.exit == 12 {
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            assert_eq!(v["trace_rebuild"], "too_many_next_states", "{at}: {v}");
+        } else {
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+        }
+    }
+}
+
+/// Folding a membership test can remove all code for the first read of d
+#[test]
+fn folded_membership_keeps_argument_reads() {
+    use FoldGuard::{Cached, Resolved, Uncertain};
+    let branch = r"x >= 0 \/ x >= 0";
+    let member = r"1 \in {y \in Nat : d \in BOOLEAN}";
+    for (name, test, arg, guard) in [
+        ("FoldMember", member, branch, Uncertain),
+        (
+            "FoldSubset",
+            r"{1} \in SUBSET {y \in Nat : d \in BOOLEAN}",
+            branch,
+            Uncertain,
+        ),
+        (
+            "FoldAssert",
+            member,
+            r#"x >= 0 \/ Assert(FALSE, "boom")"#,
+            Uncertain,
+        ),
+        ("FoldKnown", member, branch, Cached),
+        ("FoldPure", member, "x >= 0", Resolved),
+    ] {
+        let prefix = guard.prefix();
+        let defs = format!(
+            r"VARIABLE x
+P(d) == {prefix}(IF {test} THEN d /\ x' = x+1 ELSE FALSE)
+Init == x = 0
+Next == x < 3 /\ P({arg})"
+        );
+        check_fold_guard(name, &defs, "", guard, Answer::new(0, (4, 4, 4)));
+    }
+    check_fold_guard(
+        "FoldFinite",
+        r"CONSTANT None
+VARIABLES x, v
+P(d) == IF v \in (Nat \cup {IF d \in BOOLEAN THEN None ELSE None})
+        THEN d /\ x' = x+1 /\ v' = IF x = 0 THEN 1 ELSE None ELSE FALSE
+Init == x = 0 /\ v = None
+Next == x < 3 /\ P(x >= 0 \/ x >= 0)",
+        "CONSTANT None = None",
+        Resolved,
+        Answer::new(0, (4, 4, 4)),
+    );
+}
+
+/// An empty runtime set skips its predicate, so d can still have two paths
+#[test]
+fn folded_masks_keep_possible_reads_without_assuming_them() {
+    use FoldGuard::{Cached, Resolved, Uncertain};
+    let branch = r"x >= 0 \/ x >= 0";
+    let mask = r"{y \in s : d \in BOOLEAN} = s";
+    let all = r"s \subseteq {y \in Nat : d \in BOOLEAN}";
+    let partial = r"{y \in s : d \in BOOLEAN /\ y < 3} # {}";
+    for (name, test, initial, arg, guard, counts) in [
+        ("FoldMask", mask, "{1}", branch, Uncertain, (4, 4, 4)),
+        ("FoldPartial", partial, "{1}", branch, Uncertain, (3, 3, 3)),
+        ("FoldAll", all, "{1}", branch, Uncertain, (4, 4, 4)),
+        ("FoldEmpty", mask, "{}", branch, Uncertain, (4, 5, 4)),
+        ("FoldLeftEmpty", all, "{}", branch, Uncertain, (4, 5, 4)),
+        ("FoldMaskKnown", mask, "{1}", branch, Cached, (4, 4, 4)),
+        ("FoldMaskPure", mask, "{1}", "x >= 0", Resolved, (4, 4, 4)),
+    ] {
+        let prefix = guard.prefix();
+        let defs = format!(
+            r"VARIABLES x, s
+P(d) == {prefix}(IF {test} THEN d /\ x' = x+1 /\ s' = IF x = 0 THEN {{2}} ELSE {{3}} ELSE FALSE)
+Init == x = 0 /\ s = {initial}
+Next == x < 3 /\ P({arg})"
+        );
+        check_fold_guard(name, &defs, "", guard, Answer::new(0, counts));
+    }
+}
+
+#[test]
+fn folded_initial_filters_keep_argument_reads() {
+    use FoldGuard::{Cached, Uncertain};
+    // the product exceeds the unrolling limit even though only one pair survives
+    for (name, guard) in [("FoldProduct", Uncertain), ("FoldProductKnown", Cached)] {
+        let prefix = guard.prefix();
+        let defs = format!(
+            r"VARIABLE x
+P(d) == {prefix}({{p \in (0..64) \X (0..64) : d \in BOOLEAN /\ p[1] + p[2] = 0}} = {{<<0,0>>}}) /\ d /\ x = 0
+Init == P(TRUE \/ TRUE)
+Next == UNCHANGED x"
+        );
+        check_fold_guard(name, &defs, "", guard, Answer::new(0, (1, 2, 1)));
+    }
+}
+
+#[test]
+fn folded_universal_guards_keep_only_committed_reads() {
+    use FoldGuard::{Resolved, Uncertain};
+    for (name, bound, body, generated) in [
+        ("FoldFirst", 31, "IF i = 1 THEN d = TRUE ELSE d", 2),
+        ("FoldRetry", 2, "IF i = 1 THEN d ELSE d = TRUE", 3),
+    ] {
+        let defs = format!(
+            r"VARIABLE x
+P(d) == (\A i \in 1..{bound} : {body}) /\ x' = 1
+Init == x = 0
+Next == x = 0 /\ P(TRUE \/ TRUE)"
+        );
+        check_fold_guard(name, &defs, "", Resolved, Answer::new(0, (2, generated, 2)));
+    }
+    check_fold_guard(
+        "FoldFactors",
+        r"VARIABLE x
+P(d) == (\A i \in 1..31 : (d \in BOOLEAN) /\ (TRUE \/ TRUE)) /\ d /\ x' = 1
+Inv == x = 0
+Init == x = 0
+Next == x = 0 /\ P(TRUE \/ TRUE)",
+        "INVARIANT Inv",
+        Uncertain,
+        Answer::new(12, (2, 2, 2)).trace(&["x = 0"]),
+    );
+}
+
+/// Continued searches retain each generated copy for replay on both runners
+#[cfg(target_os = "linux")]
+#[test]
+fn continued_searches_bound_the_evidence_for_one_parent() {
+    use crate::harness::{limit_address_space, warpspec};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, width, step, bad) in [
+        ("PackedFits", 1023, "x' = 1", 1),
+        ("ExistsCompute1024", 1024, "x' = x + 1", 1),
+        ("ExistsPair1024", 1024, r"x' \in {1,2}", 2),
+        ("PackedSmall", 3, "x' = 1", 1),
+    ] {
+        let forks = WIDE.replace("1024", &width.to_string());
+        let model = forking(name, &forks, &format!("x # {bad}")).replace("x' = 1", step);
+        let (tla, cfg) = write_spec(dir.path(), name, &model, CFG);
+        for backend in ["jit", "rustc"] {
+            let mut command = warpspec(&[
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--continue",
+                "--json",
+            ]);
+            let out = limit_address_space(&mut command, 5 << 30).output().unwrap();
+            let v = json(&out);
+            let at = format!("{name} {backend}: {v}");
+            if width == 3 {
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(crate::harness::counts(&v), (2, 28, 2), "{at}");
+                assert_eq!(xs(&v), [0, 1], "{at}");
+            } else {
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
+                assert_eq!(v["error"]["cause"]["at"], "capacity", "{at}");
+                for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
+                    assert!(v[field].is_null(), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// Generate the device IR only. Neither the JIT's buffer nor a CPU replay
+/// log is part of a device model
+fn gpu_lir(tla: &std::path::Path, cfg: &std::path::Path, name: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(&[
+        "gen",
+        arg(tla),
+        arg(cfg),
+        arg(dir.path()),
+        "--target",
+        "gpu-lir",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
+    let lir = dir.path().join(format!("{name}.gpu.lir"));
+    assert!(lir.metadata().unwrap().len() > 0, "{name}");
+}
+
+#[test]
+fn an_argument_bound_inside_a_loop_is_fresh_on_each_iteration() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, call) in [
+        ("LoopLocal", r"\E i \in s : Send(i = x + 1, i)"),
+        ("LoopShared", r"Across(x >= 0 \/ x >= 0)"),
+    ] {
+        let model = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\ s = {{1, 2, 3}}
+Send(ok, v) == ok /\ x' = IF ok THEN v ELSE x
+Across(ok) == \E i \in s : ok /\ x' = IF i = 1 /\ ok THEN x + 1 ELSE x
+Next == x < 5 /\ s' = s \cup {{x + 4}} /\ {call}
+====
+"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        if name == "LoopLocal" {
+            gpu_lir(&tla, &cfg, name);
+            for backend in [AUTO_COLD, "jit", "rustc"] {
+                let (code, v) = check(&tla, &cfg, backend);
+                Answer::new(0, (6, 6, 6)).assert(backend, code, &v);
+                assert_eq!(v["result"], "ok", "{backend}: {v}");
+            }
+        } else {
+            // the first iteration can cache ok for subsequent action walks
+            for backend in ["jit", "rustc"] {
+                let (code, v) = check(&tla, &cfg, backend);
+                assert_eq!(code, Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped", "{backend}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+                assert!(
+                    v["stats"].is_null() && v["trace"].is_null(),
+                    "{backend}: {v}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn large_domains_only_charge_the_successors_the_search_retains() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, next, constraint, counts) in [
+        (
+            "FilterContinue",
+            r"x = 0 /\ \E a \in 1..1000, b \in 1..1000 : a + b = 7 /\ a > x /\ x' = a",
+            "",
+            (7, 7, 2),
+        ),
+        (
+            "GuardRange",
+            r"x < 10 /\ \E a \in 1..3000, b \in 1..3000 : a + b = 7 /\ a > x /\ x' = a",
+            "",
+            (7, 22, 2),
+        ),
+        (
+            "PrunedRange",
+            r"x < 1 /\ \E a \in 1..3000, b \in 0..2999 : x' = a + 3000 * b",
+            "CONSTRAINT Keep\n",
+            (5, 9_000_001, 2),
+        ),
+        (
+            "DenseRange",
+            r"x < 1 /\ \E a \in 1..(3000 + x), b \in 0..(2999 + x) : x' = a + 3000 * b",
+            "",
+            (9_000_001, 9_000_001, 2),
+        ),
+    ] {
+        let model = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == {next}\nKeep == x < 5\n====\n"
+        );
+        let config = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{constraint}");
+        let (tla, cfg) = write_spec(dir.path(), name, &model, &config);
+        if name == "GuardRange" {
+            gpu_lir(&tla, &cfg, name);
+        }
+        if name == "FilterContinue" {
+            let (code, v) = crate::support::check(&tla, &cfg, "jit", &["--continue".into()]);
+            Answer::new(0, counts).assert(name, code, &v);
+        }
+        if matches!(name, "GuardRange" | "PrunedRange") {
+            let out = run(&[
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--simulate",
+                "--seed",
+                "1",
+                "--num-traces",
+                "1",
+                "--depth",
+                "1",
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name}: {v}");
+            assert_eq!(v["result"], "ok", "{name}: {v}");
+            assert_eq!(v["simulation"]["traces_completed"], 1, "{name}: {v}");
+            let generated = if name == "GuardRange" { 7 } else { 9_000_001 };
+            assert_eq!(
+                v["simulation"]["states_generated"], generated,
+                "{name}: {v}"
+            );
+        }
+        let (code, v) = check(&tla, &cfg, "jit");
+        Answer::new(0, counts).assert(name, code, &v);
+        assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+        assert_eq!(v["result"], "ok", "{name}: {v}");
+    }
+}
+
+/// The packed widths put both rows above 64 MiB. A spill into ordered
+/// replay would restart the dynamic interval for every state
+#[test]
+fn wide_successors_fit_in_one_dynamic_row() {
+    use std::fmt::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, functions, n) in [
+        ("LargeWideEight", 8, 45000),
+        ("LargeWideFifteen", 15, 19000),
+    ] {
+        let fields = (1..=functions).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        let vars = fields.join(",");
+        let mut model = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES x, {vars}\nInit == /\\ x = 0\n"
+        );
+        for field in &fields {
+            writeln!(
+                model,
+                r"        /\ {field} = [j \in 1..60 |-> IF j = 1 THEN 0 ELSE 2147483647]"
+            )
+            .unwrap();
+        }
+        writeln!(
+            model,
+            r"Next == x = 0 /\ (\E i \in 1..({n} + x) : x' = i) /\ UNCHANGED <<{vars}>>"
+        )
+        .unwrap();
+        model.push_str("====\n");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let (code, v) = crate::support::check(&tla, &cfg, "jit", &["--threads".into(), "1".into()]);
+        Answer::new(0, (n + 1, n + 1, 2)).assert(name, code, &v);
+        assert_eq!(v["result"], "ok", "{name}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+    }
+}
+
+/// A pruned edge has an event tag, but no packed state in the JIT buffer.
+/// Keeping all nine million wide states would exceed the row budget
+#[test]
+fn only_kept_successors_need_state_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "PrunedWide",
+        r"---- MODULE PrunedWide ----
+EXTENDS Naturals
+VARIABLES x, f
+Init == x = 0 /\ f = [i \in 1..8 |-> IF i = 1 THEN 0 ELSE 2147483647]
+Next == UNCHANGED f /\ x < 1 /\ \E a \in 1..3000, b \in 0..2999 : x' = a + 3000 * b
+Keep == x < 5
+====
+",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
+    );
+    let (code, v) = check(&tla, &cfg, "jit");
+    Answer::new(0, (5, 9_000_001, 2)).assert("PrunedWide", code, &v);
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+}
+
+/// The wide function pushes one ordered batch past 256 MiB with few enough
+/// successors for the interpreter to match both observations quickly
+#[test]
+fn conformance_bounds_the_ordered_batch_on_both_compilers() {
+    use crate::harness::{wait_for_exit, warpspec};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "OrderedWide",
+        r"---- MODULE OrderedWide ----
+EXTENDS Naturals
+VARIABLES x, f
+Init == x = 0 /\ f = [i \in 1..15 |-> [j \in 1..60 |-> IF i = j THEN 0 ELSE 2147483647]]
+Next == x = 0 /\ (\E i \in 1..(80000 + x) : x' = i % 3) /\ UNCHANGED f
+====
+",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let log = dir.path().join("observed.jsonl");
+    std::fs::write(&log, "{\"x\":0}\n{\"x\":1}\n").unwrap();
+    for backend in ["jit", "rustc", "auto"] {
+        let mut child = warpspec(&[
+            "conform",
+            arg(&spec),
+            arg(&cfg),
+            arg(&log),
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let seconds = if backend == "rustc" { 120 } else { 30 };
+        wait_for_exit(&mut child, Duration::from_secs(seconds));
+        let out = child.wait_with_output().unwrap();
+        let v = json(&out);
+        if backend == "auto" {
+            assert_eq!(out.status.code(), Some(0), "{v}");
+            assert_eq!(v["verdict"], "conforms", "{v}");
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(v["matched"], 2, "{v}");
+            assert_eq!(v["explored"], 80000, "{v}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert_eq!(v["verdict"], "error", "{v}");
+            assert_eq!(v["cpu_backend"], backend, "{v}");
+            assert_eq!(v["error"]["kind"], "generation", "{v}");
+            assert_eq!(
+                v["error"]["message"], "encoding overflow computing a successor of Next",
+                "{v}"
+            );
+            assert!(v.get("matched").is_none(), "{v}");
+        }
+    }
+}
+
+/// A variable-length sequence of records with different fields requires an
+/// arena. Replaying every prefix of this row would never reach the limit
+#[cfg(target_os = "linux")]
+#[test]
+fn oversized_arena_replay_can_settle_the_first_candidate() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use crate::harness::{limit_address_space, wait_for_exit, warpspec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = r"---- MODULE MixRow ----
+EXTENDS Naturals, Sequences
+VARIABLES x, q
+Init == x = 0 /\ q = <<[a |-> 0]>>
+Next == x = 0 /\ q' = Append(q, [b |-> x, c |-> 1])
+              /\ \E i \in 1..(3100 + x), j \in 1..3100 : x' = 1
+Inv == x = 0
+====
+";
+    for (backend, invariant, continued) in [
+        ("jit", false, false),
+        ("jit", true, false),
+        ("jit", true, true),
+        ("rustc", false, false),
+    ] {
+        let config = if invariant {
+            CFG
+        } else {
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"
+        };
+        let (tla, cfg) = write_spec(dir.path(), "MixRow", model, config);
+        let mut command = warpspec(&[
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        if continued {
+            command.arg("--continue");
+        }
+        let mut child = limit_address_space(&mut command, 5 << 30)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let seconds = if backend == "jit" { 30 } else { 120 };
+        wait_for_exit(&mut child, Duration::from_secs(seconds));
+        let out = child.wait_with_output().unwrap();
+        let v = json(&out);
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        if invariant && !continued {
+            assert_eq!(out.status.code(), Some(12), "{v}");
+            let totals = closing(&v);
+            assert_eq!(
+                ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_u64()),
+                [2, 2, 0, 2].map(Some),
+                "{v}"
+            );
+            assert_eq!(v["result"], "violation", "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            assert_eq!(v["trace_rebuild"], "too_many_next_states", "{v}");
+            assert_eq!(xs(&v), [0], "{v}");
+            assert_eq!(v["trace"][0]["vars"]["q"], json!([{"a": 0}]), "{v}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert_eq!(v["result"], "stopped", "{v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+            assert_eq!(v["error"]["cause"]["at"], "capacity", "{v}");
+            for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
+                assert!(v[field].is_null(), "{v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_path_predicate_can_be_read_before_or_after_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let either = r"(~d /\ x' = x+1) \/ (d /\ x' = x+2)";
+    for (name, body, predicate, counts) in [
+        ("PureGuard", either, "x % 2 = 1", (4, 4, 4)),
+        ("PureDevice", either, "x >= y", (3, 3, 3)),
+        (
+            "PureLoop",
+            r"\E i \in 1..(2+y) : d /\ x' = IF d THEN x+i ELSE x",
+            "x >= y",
+            (6, 9, 4),
+        ),
+        (
+            "PureEither",
+            r"(d \/ d = FALSE) /\ x' = x+1",
+            "x >= y",
+            (5, 5, 5),
+        ),
+        (
+            "PureAll",
+            r"(\A i \in 1..2 : d) /\ x' = x+1 /\ d",
+            "x >= y",
+            (5, 5, 5),
+        ),
+        (
+            "PureNested",
+            either,
+            r"LET T(z) == IF z = 0 THEN x >= y ELSE CASE x > 0 -> TRUE [] OTHER -> FALSE IN T(x) /\ (\A i \in 1..2 : i > 0)",
+            (3, 3, 3),
+        ),
+    ] {
+        let model = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+VARIABLES x,y
+Init == x = 0 /\ y = 0
+P(d) == ({body}) /\ y' = y
+Next == x < 4 /\ P({predicate})
+====
+"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        gpu_lir(&tla, &cfg, name);
+        for backend in [AUTO_COLD, "jit", "rustc"] {
+            let (code, v) = check(&tla, &cfg, backend);
+            Answer::new(0, counts).assert(&format!("{name} {backend}"), code, &v);
+            if forced(backend) {
+                assert_eq!(v["cpu_backend"], backend, "{name}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_conditional_read_cannot_turn_an_action_into_a_boolean() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, predicate) in [
+        ("MaybeArgOr", r"TRUE \/ TRUE"),
+        ("MaybeArgFault", r"x = 0 \/ (1 \div 0 = 1)"),
+        ("MaybeArgExists", r"\E i \in 1..2 : TRUE"),
+        ("MaybeArgPrint", "Print(x, TRUE)"),
+    ] {
+        let model = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+VARIABLES x,y
+Init == x = 0 /\ y = 0
+P(d) == (IF x = 0 THEN d = TRUE ELSE TRUE) /\ d /\ x' = x+1 /\ y' = y
+Next == x < 4 /\ P({predicate})
+====
+"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["jit", "rustc"] {
+            let (code, v) = check(&tla, &cfg, backend);
+            assert_eq!(code, Some(1), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+            assert_eq!(v["prints"], json!([]), "{v}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_repeated_row_streams_past_the_replay_budget() {
+    use crate::harness::{limit_address_space, warpspec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = r"---- MODULE TwentySame ----
+EXTENDS Naturals, TLC
+VARIABLES x,y
+Init == x = 0 /\ y = 0
+Next == x = 0 /\ y' = 0 /\ \E i \in 1..(5000+x), j \in 1..4000 : x' = 1
+====
+";
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "TwentySame",
+        model,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let mut command = warpspec(&[
+        "check",
+        arg(&tla),
+        arg(&cfg),
+        "--cpu",
+        "--threads",
+        "1",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let out = limit_address_space(&mut command, 5 << 30).output().unwrap();
+    let v = json(&out);
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+    Answer::new(0, (2, 20_000_001, 2)).assert("repeated row", out.status.code(), &v);
+}
+
+#[test]
+fn cached_traces_use_the_same_successor_plan_as_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = r"---- MODULE WarmRow ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ \E i \in (-1)..(1 + x), j \in 1..3 : x' = (i+2) + 3*(j-1)
+Inv == x # 5
+====
+";
+    let (tla, cfg) = write_spec(dir.path(), "WarmRow", model, CFG);
+    for warm in [false, true] {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+            "--cache-dir",
+            arg(dir.path()),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["cache"]["hit"], warm, "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        let totals = closing(&v);
+        assert_eq!(
+            ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_i64()),
+            [6, 6, 4, 2].map(Some),
+            "{v}"
+        );
+        assert_eq!(xs(&v), [0, 5]);
+    }
 }
