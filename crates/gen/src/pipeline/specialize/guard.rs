@@ -92,14 +92,18 @@ impl<'a> Spec<'a> {
         {
             return Ok(None);
         }
-        let mark = self.b.mark();
+        let mark = self.mark();
         let assigned = st.primed.iter().flatten().count();
         let done = Rc::new(Cont::Passed(assigned));
         match self.scoped(e, env, done, st.clone()) {
             Ok(search) if self.one_test(&search, st.mode) => {
+                self.keep(mark);
                 return Ok(Some(self.witness(Seek::Any, search)));
             }
-            Err(h @ Halt::Halted(_)) => return Err(h),
+            Err(h @ Halt::Halted(_)) => {
+                self.forget(mark);
+                return Err(h);
+            }
             Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => {}
         }
         self.forget(mark);

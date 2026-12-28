@@ -1851,7 +1851,7 @@ impl<'a> Spec<'a> {
         {
             return Ok(result);
         }
-        let mark = self.b.mark();
+        let mark = self.mark();
         self.open();
         let r = self.member_inner(x, s, x_kind, st, id);
         if let Ok(ref v) = r
@@ -1862,6 +1862,7 @@ impl<'a> Spec<'a> {
             self.forget(mark);
             return r;
         }
+        self.keep(mark);
         self.merge_scope();
         r
     }

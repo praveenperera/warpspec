@@ -13,7 +13,7 @@ use super::super::analysis::ExceptUpdate;
 use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
 use super::value::Demand;
-use super::{Mode, Raising, St};
+use super::{Mode, Raising, Spec, St};
 
 /// Unique deterministic identifier of a lexical frame within one [`super::Spec`] run
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -94,11 +94,22 @@ pub struct LazyArgument<'a> {
     usage: Rc<Cell<ArgumentUse>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ArgumentUse {
     Unevaluated,
     WalkedInLoop,
     MayHaveValue,
+}
+
+pub(super) struct ArgumentChange {
+    usage: Rc<Cell<ArgumentUse>>,
+    previous: ArgumentUse,
+}
+
+impl ArgumentChange {
+    pub(super) fn undo(self) {
+        self.usage.set(self.previous);
+    }
 }
 
 impl<'a> LazyArgument<'a> {
@@ -111,11 +122,24 @@ impl<'a> LazyArgument<'a> {
         }
     }
 
-    pub(super) fn read(&self, repeatable: impl FnOnce() -> super::R<bool>) -> super::R<()> {
+    fn record(&self, spec: &mut Spec, next: ArgumentUse) -> ArgumentUse {
+        let previous = self.usage.replace(next);
+        if previous != next
+            && let Some(changes) = &mut spec.argument_changes
+        {
+            changes.push(ArgumentChange {
+                usage: self.usage.clone(),
+                previous,
+            });
+        }
+        previous
+    }
+
+    pub(super) fn read(&self, spec: &mut Spec<'a>, st: &St) -> super::R<()> {
         if matches!(
-            self.usage.replace(ArgumentUse::MayHaveValue),
+            self.record(spec, ArgumentUse::MayHaveValue),
             ArgumentUse::WalkedInLoop
-        ) && !repeatable()?
+        ) && !spec.repeatable_guard(self.expr, &self.env, st)?
         {
             // the next iteration could see a value where the first saw an action
             return Self::uncertain();
@@ -123,12 +147,12 @@ impl<'a> LazyArgument<'a> {
         Ok(())
     }
 
-    pub(super) fn needs_value(&self, loop_depth: u32) -> bool {
+    pub(super) fn needs_value(&self, spec: &mut Spec) -> bool {
         if matches!(self.usage.get(), ArgumentUse::MayHaveValue) {
             return true;
         }
-        if loop_depth > self.bound_loop_depth {
-            self.usage.set(ArgumentUse::WalkedInLoop);
+        if spec.loops > self.bound_loop_depth {
+            self.record(spec, ArgumentUse::WalkedInLoop);
         }
         false
     }

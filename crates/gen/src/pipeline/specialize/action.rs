@@ -625,19 +625,21 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         st: St<'a>,
     ) -> A {
-        if st.mode == Mode::Witness || !arg.needs_value(self.loops) {
+        if st.mode == Mode::Witness || !arg.needs_value(self) {
             return self.act(arg.expr, &arg.env, k, st);
         }
+        // the formula requires a Boolean even when the first use accepted any value
         let Some(value) = at
             .and_then(|f| f.id())
-            .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Truth("an action")))
+            .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Value))
         else {
             if self.repeatable_guard(arg.expr, &arg.env, &st)? {
                 return self.guard_value(arg.expr, &arg.env, k, st);
             }
             return LazyArgument::uncertain();
         };
-        self.guarded(value, k, st)
+        let ok = self.boolean(value, "an action", Some(arg.expr.id()))?;
+        self.guarded(ok, k, st)
     }
 
     /// An action that is a value: its Boolean guards the rest of the path
@@ -757,7 +759,7 @@ impl<'a> Spec<'a> {
             return Ok(None);
         }
         let set = CoreVal::Static(set);
-        let mark = self.b.mark();
+        let mark = self.mark();
         let sort = sorts::elem(&sorts::of(&set));
         let elem = self.b.fresh_temp(sort.clone());
         let x = CoreVal::Dynamic(elem, sort.clone());
@@ -767,17 +769,23 @@ impl<'a> Spec<'a> {
             each_action_stmt(body, &mut |s| plain &= matches!(s, Stmt::Effect { .. }));
         }
         match body {
-            Ok(body) if plain => Ok(Some(Action::ForEach {
-                plan: LoopPlan::Enumerate(IterPlan {
-                    bounds: vec![PlanBound {
-                        elem,
-                        sort,
-                        domain: Domain::Set(set),
-                    }],
-                }),
-                body: Box::new(body),
-            })),
-            Err(h @ Halt::Halted(_)) => Err(h),
+            Ok(body) if plain => {
+                self.keep(mark);
+                Ok(Some(Action::ForEach {
+                    plan: LoopPlan::Enumerate(IterPlan {
+                        bounds: vec![PlanBound {
+                            elem,
+                            sort,
+                            domain: Domain::Set(set),
+                        }],
+                    }),
+                    body: Box::new(body),
+                }))
+            }
+            Err(h @ Halt::Halted(_)) => {
+                self.forget(mark);
+                Err(h)
+            }
             Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
                 self.forget(mark);
                 Ok(None)

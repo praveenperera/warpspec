@@ -67,6 +67,13 @@ use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::DeclineReason;
 
+/// Canonical integer sets are strictly ordered. Only a gapless axis permits
+/// direct indexing, and its inclusive width can reach 2^64
+pub(super) fn dense_axis(values: &[i64]) -> Option<(i64, i64)> {
+    let (&lo, &hi) = (values.first()?, values.last()?);
+    (u128::from(hi.abs_diff(lo)) + 1 == values.len() as u128).then_some((lo, hi))
+}
+
 /// A false first test must short-circuit every subsequent statement and yield false
 fn leading_conjunct(body: &Block) -> Option<(&[Stmt], TempId)> {
     let [_, test, rest @ ..] = body.stmts.as_slice() else {
@@ -1021,13 +1028,12 @@ impl<'m> Ctx<'m> {
                         return Ok(false);
                     };
                     let values = ints(xs);
-                    let (Some(&lo), Some(&hi)) = (values.first(), values.last()) else {
-                        return Ok(false);
-                    };
-                    // canonical sets are strictly ordered and contain no duplicates
-                    if values.len() != xs.len() || usize::try_from(hi - lo + 1) != Ok(xs.len()) {
+                    if values.len() != xs.len() {
                         return Ok(false);
                     }
+                    let Some((lo, hi)) = dense_axis(&values) else {
+                        return Ok(false);
+                    };
                     (StagedVal::i64(lo), StagedVal::i64(hi))
                 }
                 Domain::Set(CoreVal::Dynamic(..)) => return Ok(false),

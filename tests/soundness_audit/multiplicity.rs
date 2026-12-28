@@ -936,6 +936,9 @@ Next == UNCHANGED x
 #[test]
 fn an_evaluated_argument_guards_the_action_only_once() {
     let dir = tempfile::tempdir().unwrap();
+    let cache = ["--cache-dir", arg(dir.path())].map(String::from);
+    // run JIT before the second automatic check to supply a cached image
+    let backends = [AUTO_COLD, "jit", "auto", "rustc", "interp"];
     for (name, body, alternative, generated) in [
         ("LazyCount", r"(d = TRUE) /\ d", "x >= 0", Some(4)),
         (
@@ -946,6 +949,7 @@ fn an_evaluated_argument_guards_the_action_only_once() {
         ),
         ("LazyForward", r"(d = TRUE) /\ Q(d)", "x >= 0", Some(4)),
         ("LazyAction", "d", "x >= 0", Some(7)),
+        ("LazyTrial", r"(d \/ (d = TRUE))", "x >= 0", Some(10)),
         (
             "LazyConditional",
             r"(IF x = 0 THEN d = TRUE ELSE TRUE) /\ d",
@@ -970,14 +974,19 @@ Next == x < 3 /\ P(x >= 0 \/ {alternative})
             &model,
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in ["jit", "rustc"] {
-            let (code, v) = check(&tla, &cfg, backend);
+        for backend in backends {
+            let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
             let at = format!("{name} on {backend}");
             if let Some(generated) = generated {
                 Answer::new(0, (4, generated, 4)).assert(&at, code, &v);
-                assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+                if forced(backend) {
+                    assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+                }
+                if backend == "auto" {
+                    assert_eq!(v["cache"]["hit"], true, "{at}: {v}");
+                }
                 assert_eq!(v["result"], "ok", "{at}: {v}");
-            } else {
+            } else if forced(backend) {
                 assert_eq!(code, Some(1), "{at}: {v}");
                 assert_eq!(v["result"], "stopped", "{at}: {v}");
                 assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
@@ -985,7 +994,40 @@ Next == x < 3 /\ P(x >= 0 \/ {alternative})
                 for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
                     assert!(v[field].is_null(), "{at}: {v}");
                 }
+            } else {
+                // only x = 0 reads d before walking it as an action
+                Answer::new(0, (4, 6, 4)).assert(&at, code, &v);
             }
+        }
+    }
+
+    let model = r"---- MODULE LazyViolation ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Q(t) == t
+P(d) == (d = TRUE) /\ ((d /\ x' = x+1) \/ x' = x+2)
+Init == x = 0
+Next == x < 3 /\ P(x >= 0 \/ x >= 0)
+Inv == x # 2
+====";
+    let (tla, cfg) = write_spec(dir.path(), "LazyViolation", model, CFG);
+    for backend in backends {
+        let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["result"], "violation", "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(xs(&v), [0, 2], "{backend}: {v}");
+        let totals = closing(&v);
+        assert_eq!(
+            ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_u64()),
+            [3, 3, 1, 2].map(Some),
+            "{backend}: {v}"
+        );
+        if forced(backend) {
+            assert_eq!(v["cpu_backend"], backend, "{backend}: {v}");
+        }
+        if backend == "auto" {
+            assert_eq!(v["cache"]["hit"], true, "{backend}: {v}");
         }
     }
 }

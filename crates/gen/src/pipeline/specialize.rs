@@ -623,6 +623,14 @@ impl Assignment<'_> {
     }
 }
 
+/// The builder and shared argument uses must roll back together. An outermost
+/// mark starts the undo log and a nested mark saves its current length
+#[must_use]
+struct SpecMark {
+    core: Mark,
+    outer: Option<usize>,
+}
+
 /// One specialization run: the immutable input, the builder it writes and the small state of
 /// the current walk
 pub(crate) struct Spec<'a> {
@@ -653,6 +661,7 @@ pub(crate) struct Spec<'a> {
     kept_domains: HashMap<ExprId, CanonValue>,
     /// Deterministic allocator of lexical frame identifiers for this specialization run
     frames: env::FrameAlloc,
+    argument_changes: Option<Vec<env::ArgumentChange>>,
     /// Stack of active dynamic primed-read recorders for nested cached local evaluations
     primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
@@ -749,6 +758,7 @@ impl<'a> Spec<'a> {
             held: HashMap::new(),
             fixed: HashMap::new(),
             frames: env::FrameAlloc::default(),
+            argument_changes: None,
             primed_reads: Vec::new(),
             names: vec![Vec::new()],
             joined: 0,
@@ -910,7 +920,7 @@ impl<'a> Spec<'a> {
 
     /// Runs `f` and takes back everything it wrote
     fn trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        let mark = self.b.mark();
+        let mark = self.mark();
         let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
         self.open();
         let r = f(self);
@@ -921,10 +931,31 @@ impl<'a> Spec<'a> {
         r
     }
 
-    /// Takes back every temporary made since `mark`, whose scopes are closed
-    fn forget(&mut self, mark: Mark) {
-        self.b.rewind(mark);
-        self.held.retain(|t, _| (t.0 as usize) < mark.temps());
+    fn mark(&mut self) -> SpecMark {
+        let outer = self.argument_changes.as_ref().map(Vec::len);
+        self.argument_changes.get_or_insert_default();
+        SpecMark {
+            core: self.b.mark(),
+            outer,
+        }
+    }
+
+    /// Keep the changes visible to any enclosing trial
+    fn keep(&mut self, mark: SpecMark) {
+        if mark.outer.is_none() {
+            self.argument_changes = None;
+        }
+    }
+
+    /// Undo the discarded walk, including reads through aliases in enclosing scopes
+    fn forget(&mut self, mark: SpecMark) {
+        self.b.rewind(mark.core);
+        self.held.retain(|t, _| (t.0 as usize) < mark.core.temps());
+        let changes = self.argument_changes.as_mut().expect("active mark");
+        for change in changes.drain(mark.outer.unwrap_or(0)..).rev() {
+            change.undo();
+        }
+        self.keep(mark);
     }
 
     /// The number of state variables
