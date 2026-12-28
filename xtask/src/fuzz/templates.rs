@@ -1331,6 +1331,8 @@ impl Template {
             Self::CommunityIo | Self::StatementCache => vec![Bfs, Jit, Interp, ColdAuto],
             _ => Check::all()
                 .into_iter()
+                // the typed generator bounds its arithmetic; adversarial families deliberately overflow
+                .filter(|c| *c != DefaultInts || self == Self::Random)
                 .filter(|c| !matches!(c, Simulate | Generate | ContinueDeadlock | ContinueTlc))
                 .collect(),
         }

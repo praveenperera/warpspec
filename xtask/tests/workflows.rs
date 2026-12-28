@@ -38,7 +38,20 @@ fn audit_retry_counts_only_requested_shards_on_one_commit() {
         fs::write(path.join("result"), text).unwrap();
     };
     let summary = |ids| ci(&["audit-summary", dir, "head", ids]);
+    let flat = tmp.path().join("result");
+    fs::write(&flat, "head 2/18 success\n").unwrap();
+    let single = summary("2");
+    assert!(single.status.success());
+    assert!(
+        String::from_utf8(single.stdout)
+            .unwrap()
+            .contains("completed 1, failed 0, missing 17")
+    );
+    assert_eq!(summary("2,18").status.code(), Some(2));
     record(1, "head 2/18 success");
+    assert_eq!(summary("2").status.code(), Some(2));
+    fs::remove_file(flat).unwrap();
+    assert!(summary("2").status.success());
     record(2, "head 18/18 failure");
     let failed = summary("");
     assert_eq!(failed.status.code(), Some(2));

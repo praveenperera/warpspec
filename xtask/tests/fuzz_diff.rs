@@ -136,6 +136,36 @@ fn only_searches_that_answer_count_on_the_feature_spec() {
             "{check:?}: {result:?}"
         );
     }
+    let default = session.made(WsMode::DefaultInts).unwrap();
+    assert_eq!(default.backend.as_deref(), Some("interp"));
+    assert_eq!(default.stats, tlc.stats);
+}
+
+#[test]
+fn tlc_integer_overflow_is_not_a_verdict_on_default_arithmetic() {
+    let scratch = tempfile::tempdir().unwrap();
+    let oracles = oracles(&scratch.path().join("cache"));
+    for (template, index, code) in [
+        (Template::Override, 4, 255),
+        (Template::MixedFailures, 5, 76),
+        (Template::Multiplicity, 1, 255),
+        (Template::TlcgetKey, 12, 255),
+    ] {
+        let dir = scratch.path().join(template.label());
+        let seed = xtask::fuzz::spec::spec_seed(52241821827, index);
+        Case::generate(template, seed).0.write(&dir).unwrap();
+        let mut session = Session::for_spec(&oracles, &dir, 3);
+        assert_eq!(
+            session.tlc(TlcMode::Bfs).unwrap().outcome,
+            Outcome::EvalError(Some(code))
+        );
+        assert_eq!(session.check(Check::Interp).unwrap(), CheckResult::Agree);
+        assert_eq!(
+            session.check(Check::DefaultInts).unwrap().terminal(),
+            Terminal::NoReference
+        );
+        assert!(session.made(WsMode::DefaultInts).is_none());
+    }
 }
 
 #[test]

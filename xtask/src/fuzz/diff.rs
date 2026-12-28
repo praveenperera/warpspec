@@ -1,7 +1,7 @@
 //! `cargo xtask fuzz diff`: generate specs ([`super::spec`]), check each with TLC and with
 //! warpspec in several modes, compare, and minimize every disagreement into a reproducer
 //!
-//! Each check pairs a pinned TLC run with a WarpSpec run using TLC integers:
+//! Each check pairs a pinned TLC run with a WarpSpec run. Only default-ints uses wider integers:
 //!
 //! | Check | Reference | warpspec | Compared |
 //! |---|---|---|---|
@@ -12,6 +12,7 @@
 //! | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts and every violated invariant with its shortest trace |
 //! | `dfid` | TLC `-dfid D` | `--dfid D` | verdict, distinct and generated states, state sequence, invariant |
 //! | `jit`, `interp`, `cold-auto` | TLC | compiled, interpreted or cold default search | verdict, counts, state sequence, invariant |
+//! | `default-ints` | TLC without an integer limit error | interpreter with checked 64-bit integers | same as interp |
 //! | `continue-deadlock`, `continue-tlc` | TLC `-continue` | native or TLC-compatible continuation | violations, counts, verdict |
 //! | `simulate`, `generate` | TLC's seeded walk | the same walk | verdict, generated count and ordered trace |
 //!
@@ -49,8 +50,8 @@ use serde_json::json;
 use super::adapter::WarpspecBin;
 use super::minimize::{self, Shrink, TextCase};
 use super::oracle::{
-    CpuBackend, CreatedModels, Outcome, Run, Tlc, TlcMode, TraceCheck, Unanswered, Walk, Warpspec,
-    WsMode,
+    CpuBackend, CreatedModels, IntegerPolicy, Outcome, Run, Tlc, TlcMode, TraceCheck, Unanswered,
+    Walk, Warpspec, WsMode,
 };
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
@@ -85,6 +86,7 @@ pub enum Check {
     Dfid,
     Jit,
     Interp,
+    DefaultInts,
     ColdAuto,
     ContinueDeadlock,
     ContinueTlc,
@@ -111,6 +113,7 @@ impl Check {
             Check::Dfid,
             Check::Jit,
             Check::Interp,
+            Check::DefaultInts,
             Check::ColdAuto,
             Check::ContinueDeadlock,
             Check::ContinueTlc,
@@ -131,6 +134,7 @@ impl Check {
             Check::Dfid => "dfid",
             Check::Jit => "jit",
             Check::Interp => "interp",
+            Check::DefaultInts => "default-ints",
             Check::ColdAuto => "cold-auto",
             Check::ContinueDeadlock => "continue-deadlock",
             Check::ContinueTlc => "continue-tlc",
@@ -144,6 +148,7 @@ impl Check {
         let (reference, search, storage) = match self {
             Check::Bfs
             | Check::Interp
+            | Check::DefaultInts
             | Check::ColdAuto
             | Check::Jit
             | Check::Threads
@@ -167,6 +172,7 @@ impl Check {
             search,
             storage,
             requested_backend: ws.backend(),
+            integer_policy: ws.integer_policy(),
             threads: Some(ws.threads()),
         }
     }
@@ -214,6 +220,7 @@ pub struct ModeSpec {
     pub search: Search,
     pub storage: Storage,
     pub requested_backend: CpuBackend,
+    pub integer_policy: IntegerPolicy,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub threads: Option<u32>,
 }
@@ -330,7 +337,7 @@ impl CheckResult {
                 Unanswered::Encoding | Unanswered::InitEncoding | Unanswered::Refused => {
                     Terminal::Refused
                 }
-                Unanswered::Backend => Terminal::Unsupported,
+                Unanswered::Backend | Unanswered::NoWorkers => Terminal::Unsupported,
             },
             CheckResult::Skipped { .. } => Terminal::Skipped,
         }
@@ -485,7 +492,14 @@ impl<'a> Session<'a> {
             Reference::TlcSimulate => self.tlc(TlcMode::Walk(Walk::Simulate))?,
             Reference::TlcGenerate => self.tlc(TlcMode::Walk(Walk::Generate))?,
         };
-        let ws = self.ws(ws_mode(check, self.dfid))?;
+        let mode = ws_mode(check, self.dfid);
+        if mode.integer_policy() == IntegerPolicy::Default && reference.integer_limit.is_some() {
+            return Ok(CheckResult::Unanswered {
+                why: Unanswered::Tlc,
+                detail: "TLC reached its 32-bit integer limit before giving a reference for 64-bit arithmetic".into(),
+            });
+        }
+        let ws = self.ws(mode)?;
         let mut result = compare(check, &rules, &reference, &ws);
         if check == Check::Dfid
             && let CheckResult::Mismatch { mismatches } = &result
@@ -530,12 +544,9 @@ impl<'a> Session<'a> {
         }
         // still report a wrong answer from a fallback, but it cannot cover the requested mode
         if result == CheckResult::Agree
-            && let Some(detail) = ws_mode(check, self.dfid).missing_execution(&ws)
+            && let Some((why, detail)) = mode.missing_execution(&ws)
         {
-            return Ok(CheckResult::Unanswered {
-                why: Unanswered::Backend,
-                detail,
-            });
+            return Ok(CheckResult::Unanswered { why, detail });
         }
         Ok(result)
     }
@@ -901,7 +912,7 @@ pub struct DiffArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
     pub min_compared: u64,
     /// The smallest share, in percent, of the specs a mandatory check ran on that it must
-    /// compare (default 25 for mixed-failures continue-tlc, 20 for infinite-compare interp, 50 otherwise)
+    /// compare (default 50, except for serial-heavy worker checks and selected templates)
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
     pub min_coverage: Option<u8>,
     /// Checks whose coverage is reported but not enforced. Every other selected check the
@@ -1214,12 +1225,24 @@ impl Accounting {
                 )
             })
             .collect();
+        let mut no_workers = 0;
         for r in results {
             for (c, rec) in &r.checks {
                 let Some(s) = per_check.get_mut(c) else {
                     continue;
                 };
                 s.outcomes.record(rec.result.terminal());
+                if *c == Check::ThreadsInterp
+                    && matches!(
+                        rec.result,
+                        CheckResult::Unanswered {
+                            why: Unanswered::NoWorkers,
+                            ..
+                        }
+                    )
+                {
+                    no_workers += 1;
+                }
                 if let Some(why) = rec.result.reason() {
                     *s.reasons.entry(why).or_default() += 1;
                 }
@@ -1236,6 +1259,19 @@ impl Accounting {
         let mut failures = Vec::new();
         for (c, s) in &mut per_check {
             comparisons.merge(&s.outcomes);
+            // liveness graphs and stateful registers require ordered evaluation. Keep
+            // serial answers unsupported, and require half the remaining inputs by count
+            if *c == Check::ThreadsInterp
+                && no_workers > 0
+                && matches!(
+                    thresholds.defaults_for,
+                    Some(Template::Temporal | Template::TlcgetKey)
+                )
+            {
+                let eligible = s.outcomes.attempted() - no_workers;
+                s.threshold.min_compared = s.threshold.min_compared.max(eligible.div_ceil(2));
+                s.threshold.min_coverage_pct = 0;
+            }
             if s.outcomes.mismatched() > 0 {
                 failures.push(format!(
                     "{}: {} mismatched",
@@ -1559,6 +1595,7 @@ fn ws_mode(check: Check, dfid: u32) -> WsMode {
         Check::Dfid => WsMode::Dfid(dfid),
         Check::Jit => WsMode::Backend(CpuBackend::Jit),
         Check::Interp => WsMode::Backend(CpuBackend::Interp),
+        Check::DefaultInts => WsMode::DefaultInts,
         Check::ColdAuto => WsMode::Backend(CpuBackend::Auto),
         Check::ContinueDeadlock => WsMode::ContinueDeadlock,
         Check::ContinueTlc => WsMode::ContinueTlc,
@@ -1857,7 +1894,6 @@ fn summarize(
         "warpspec": oracles.warpspec.bin.path(),
         "tla2tools": oracles.tlc.jar,
         "tlc_revision": crate::verify::tlc_suite::TLAPLUS_REV,
-        "integer_policy": "tlc",
         "community_modules": oracles.tlc.community,
         "seconds": elapsed.as_secs_f64().round(),
     })
@@ -2704,6 +2740,40 @@ mod tests {
                 assert_eq!(policy.for_check(check).min_coverage_pct, expected);
                 assert_eq!(threshold().for_check(check).min_coverage_pct, 50);
             }
+        }
+    }
+
+    #[test]
+    fn serial_searches_never_satisfy_the_worker_count() {
+        let check = Check::ThreadsInterp;
+        for template in [Template::Temporal, Template::TlcgetKey] {
+            let mandatory = mandatory_checks(template, &[check], &[]);
+            let account = |results: &[SpecResult]| {
+                Accounting::of(
+                    &[check],
+                    &mandatory,
+                    Thresholds {
+                        defaults_for: Some(template),
+                        ..threshold()
+                    },
+                    results,
+                )
+            };
+            let mut rows: Vec<_> = (0..24)
+                .map(|_| spec([(check, unanswered(Unanswered::NoWorkers))]))
+                .collect();
+            assert!(!account(&rows).passed());
+            rows.push(spec([(check, CheckResult::Agree)]));
+            let summary = account(&rows);
+            assert!(summary.passed());
+            assert_eq!(summary.comparisons.matched(), 1);
+            assert_eq!(summary.comparisons.count(Terminal::Unsupported), 24);
+            assert!(!Accounting::of(&[check], &mandatory, threshold(), &rows).passed());
+            rows.push(spec([(check, unanswered(Unanswered::Timeout))]));
+            rows.push(spec([(check, unanswered(Unanswered::Backend))]));
+            let failed = account(&rows);
+            assert_eq!(failed.per_check[&check].threshold.min_compared, 2);
+            assert!(!failed.passed());
         }
     }
 

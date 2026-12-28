@@ -3,6 +3,9 @@
 # Apply soundness-audit (or cloudlease-ci) before opening, reopening or pushing to a PR.
 # Label changes alone must not cancel a running audit and replace it with skipped jobs.
 # To check the current commit immediately, dispatch this workflow on the branch.
+# "Re-run failed jobs" downloads receipts from the current attempt only. It cannot
+# certify the full matrix. To retry a single shard, dispatch Nightly soundness
+# with the original commit SHA in ref and the shard number in shards.
 # All shards use standard Linux runners.
 
 name: Soundness audit

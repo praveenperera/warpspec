@@ -210,7 +210,9 @@ def audit_summary(directory, sha, ids):
     passed, failed = set(), set()
     invalid = False
     by_name = {f"{i}/{total}": i for i in selected}
-    for path in Path(directory).glob("audit-result-*/result"):
+    # download-artifact can unpack a single receipt directly into the destination
+    root = Path(directory)
+    for path in [*root.glob("result"), *root.glob("audit-result-*/result")]:
         fields = path.read_text().split()
         if len(fields) != 3 or fields[0] != sha or fields[2] not in ("success", "failure"):
             invalid = True
