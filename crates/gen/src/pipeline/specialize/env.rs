@@ -3,7 +3,7 @@
 //! definitions share one frame, and each bound of a quantifier, CHOOSE, filter, map or function
 //! constructor, an `@` of an EXCEPT and a LAMBDA's parameters open one more
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use warpspec_abi::FaultStage;
@@ -76,14 +76,68 @@ pub(crate) enum Source<'a> {
 pub enum Bound<'a> {
     /// A value
     Val(CoreVal),
-    /// An argument TLC evaluates where the body uses it, never where it is passed: it is
-    /// specialized at each use, in the state the use reads, which matches TLC's call-by-need
-    /// for an argument with no effects (the only kind the specializer passes this way)
-    Lazy(Scoped<'a>),
+    /// An argument whose first value evaluation can change a later action walk
+    Lazy(LazyArgument<'a>),
     /// An operator argument
     Op(Callable<'a>),
     /// A definition of the LET group whose frame holds it
     Let(&'a LetDef),
+}
+
+/// All aliases of a parameter share its possible uses. Only a dominating
+/// [`Named`] entry proves that a particular value is available on this path
+#[derive(Clone)]
+pub struct LazyArgument<'a> {
+    pub expr: &'a Expr,
+    pub env: Env<'a>,
+    usage: Rc<Cell<ArgumentUse>>,
+}
+
+#[derive(Clone, Copy)]
+enum ArgumentUse {
+    Unevaluated,
+    WalkedInLoop,
+    MayHaveValue,
+}
+
+impl<'a> LazyArgument<'a> {
+    pub(super) fn new(expr: &'a Expr, env: &Env<'a>) -> Self {
+        Self {
+            expr,
+            env: env.clone(),
+            usage: Rc::new(Cell::new(ArgumentUse::Unevaluated)),
+        }
+    }
+
+    pub(super) fn read(&self) -> super::R<()> {
+        if matches!(
+            self.usage.replace(ArgumentUse::MayHaveValue),
+            ArgumentUse::WalkedInLoop
+        ) {
+            // the next iteration could see a value where the first saw an action
+            return Self::uncertain();
+        }
+        Ok(())
+    }
+
+    pub(super) fn needs_value(&self, looped: bool) -> bool {
+        if matches!(self.usage.get(), ArgumentUse::MayHaveValue) {
+            return true;
+        }
+        if looped {
+            self.usage.set(ArgumentUse::WalkedInLoop);
+        }
+        false
+    }
+
+    pub(super) fn uncertain<T>() -> super::R<T> {
+        Err(super::Halt::Decline(super::Doubt {
+            trap: None,
+            reason: super::DeclineReason::UnsupportedFeature {
+                why: "an action argument evaluated as a value on only some paths".into(),
+            },
+        }))
+    }
 }
 
 /// An operator a name or argument stands for

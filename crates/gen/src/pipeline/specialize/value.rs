@@ -22,7 +22,9 @@ use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
 use super::apply::Constructor as Lambda;
-use super::env::{Bound, Callable, Env, LookupCtx, Named, NamedKey, Scoped, Source, lookup};
+use super::env::{
+    Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, Source, lookup,
+};
 use super::sets::{member_frames, ranked_fields};
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
@@ -383,12 +385,48 @@ impl<'a> Spec<'a> {
         })
     }
 
+    /// A dominating value with the same evaluation context and primed reads
+    pub(super) fn cached_local(
+        &mut self,
+        frame: FrameId,
+        idx: u32,
+        st: &St,
+        demand: Demand,
+    ) -> Option<CoreVal> {
+        let ctx = LookupCtx {
+            frame,
+            idx,
+            mode: st.mode,
+            demand,
+            raising: self.raising,
+            stage: self.stage,
+            phase: self.phase,
+            changing: self.changing,
+            st,
+        };
+        let hit = self
+            .names
+            .iter()
+            .rev()
+            .flatten()
+            .find(|n| n.matches(&ctx))?;
+        if let Some(reads) = self.primed_reads.last_mut() {
+            reads.extend_from_deps(&hit.key.primed);
+        }
+        Some(hit.value.clone())
+    }
+
     fn local(&mut self, slot: LocalSlot, env: &Env<'a>, st: &St, d: Demand) -> R<CoreVal> {
         let Some((b, at)) = lookup(env, slot) else {
             return unsupported("a local name past its frames");
         };
         if let Bound::Val(v) = b {
             return self.demand(v, d, None);
+        }
+        if let Bound::Lazy(arg) = &b
+            && matches!(st.mode, Mode::Init | Mode::Next)
+        {
+            arg.read()?;
         }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
             _ if self.target == FunctionTarget::KeepLazy => None,
@@ -397,24 +435,10 @@ impl<'a> Spec<'a> {
             (Demand::Assignment, _) | (_, None) => None,
             (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
         };
-        if let Some(frame) = cache_frame {
-            let ctx = LookupCtx {
-                frame,
-                idx: slot.idx,
-                mode: st.mode,
-                demand: d,
-                raising: self.raising,
-                stage: self.stage,
-                phase: self.phase,
-                changing: self.changing,
-                st,
-            };
-            if let Some(hit) = self.names.iter().rev().flatten().find(|n| n.matches(&ctx)) {
-                if let Some(reads) = self.primed_reads.last_mut() {
-                    reads.extend_from_deps(&hit.key.primed);
-                }
-                return Ok(hit.value.clone());
-            }
+        if let Some(frame) = cache_frame
+            && let Some(value) = self.cached_local(frame, slot.idx, st, d)
+        {
+            return Ok(value);
         }
         let eval = |s: &mut Self| match b {
             Bound::Val(_) => unreachable!("handled above"),
@@ -641,10 +665,7 @@ impl<'a> Spec<'a> {
                     },
                 )));
             }
-            out.push(Bound::Lazy(Scoped {
-                expr: a,
-                env: env.clone(),
-            }));
+            out.push(Bound::Lazy(LazyArgument::new(a, env)));
         }
         Ok(out)
     }

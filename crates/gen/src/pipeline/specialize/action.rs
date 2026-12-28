@@ -33,9 +33,9 @@ use warpspec_sema::hir::{
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
 
-use super::env::{Bound, Callable, Env, FrameAlloc, Scoped, let_frame, lookup, push};
+use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
 use super::sets::Stream;
-use super::value::static_domains;
+use super::value::{Demand, static_domains};
 use super::{
     Binding, Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion, WitnessValue,
     judge_prefix, prefix, sorts, static_bool, too_large, unsupported,
@@ -208,12 +208,7 @@ impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
     ) -> Result<Self::Frames, Self::Error> {
         let slots = args
             .iter()
-            .map(|a| {
-                Bound::Lazy(Scoped {
-                    expr: a,
-                    env: caller.clone(),
-                })
-            })
+            .map(|a| Bound::Lazy(LazyArgument::new(a, caller)))
             .collect();
         Ok(push(self.frames, callee, slots))
     }
@@ -372,8 +367,8 @@ impl<'a> Spec<'a> {
                         self.act_call(&Callable::Let(def, at), args, env, k, st)
                     }
                     Some((Bound::Op(c), _)) => self.act_call(&c, args, env, k, st),
-                    Some((Bound::Lazy(scoped), _)) if args.is_empty() => {
-                        self.act(scoped.expr, &scoped.env, k, st)
+                    Some((Bound::Lazy(arg), at)) if args.is_empty() => {
+                        self.argument_action(arg, at, slot, k, st)
                     }
                     Some((Bound::Val(_), _)) if args.is_empty() => self.guard_value(e, env, k, st),
                     Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
@@ -449,7 +444,7 @@ impl<'a> Spec<'a> {
                 unsupported("operator without a call proof")
             }
             ExprKind::Local(slot) => match lookup(env, *slot) {
-                Some((Bound::Lazy(scoped), _)) => self.act(scoped.expr, &scoped.env, k, st),
+                Some((Bound::Lazy(arg), at)) => self.argument_action(arg, at, *slot, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
                     self.no_let_effects(def)?;
                     self.unfold(|s| s.act(&def.body, &at, k, st))
@@ -617,6 +612,28 @@ impl<'a> Spec<'a> {
                 })
             }
         }
+    }
+
+    /// Init and Next use an already evaluated argument as a single Boolean.
+    /// A fresh argument still contributes every successful action alternative
+    fn argument_action(
+        &mut self,
+        arg: LazyArgument<'a>,
+        at: Env<'a>,
+        slot: LocalSlot,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        if st.mode == Mode::Witness || !arg.needs_value(self.loops != 0) {
+            return self.act(arg.expr, &arg.env, k, st);
+        }
+        let Some(value) = at
+            .and_then(|f| f.id())
+            .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Truth("an action")))
+        else {
+            return LazyArgument::uncertain();
+        };
+        self.guarded(value, k, st)
     }
 
     /// An action that is a value: its Boolean guards the rest of the path

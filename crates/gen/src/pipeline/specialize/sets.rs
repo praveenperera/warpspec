@@ -31,8 +31,8 @@ use warpspec_value::canon::{
 
 use super::builtin::holds_set;
 use super::env::{
-    Bound, Callable, Env, Scoped, Source, let_frame_untracked, lookup, push_untracked,
-    push_untracked_from, track_env,
+    Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
+    push_untracked, push_untracked_from, track_env,
 };
 use super::value::{Demand, comparable, mixed};
 use super::varying::varies;
@@ -88,12 +88,9 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
     }
 
     fn arguments(&self, args: &'a [Expr], caller: &Self) -> Self {
-        let args = args.iter().map(|a| {
-            Bound::Lazy(Scoped {
-                expr: a,
-                env: caller.clone(),
-            })
-        });
+        let args = args
+            .iter()
+            .map(|a| Bound::Lazy(LazyArgument::new(a, caller)));
         push_untracked(self, args.collect())
     }
 

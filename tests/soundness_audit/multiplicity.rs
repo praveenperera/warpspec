@@ -940,3 +940,62 @@ Next == UNCHANGED x
         }
     }
 }
+
+/// A value demand short-circuits the disjunction before the action reaches d.
+/// A fresh d still walks each alternative and a conditional demand needs a proof
+#[test]
+fn an_evaluated_argument_guards_the_action_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body, alternative, generated) in [
+        ("LazyCount", r"(d = TRUE) /\ d", "x >= 0", Some(4)),
+        (
+            "LazyFault",
+            r"(d = TRUE) /\ d",
+            r#"Assert(FALSE, "boom")"#,
+            Some(4),
+        ),
+        ("LazyForward", r"(d = TRUE) /\ Q(d)", "x >= 0", Some(4)),
+        ("LazyAction", "d", "x >= 0", Some(7)),
+        (
+            "LazyConditional",
+            r"(IF x = 0 THEN d = TRUE ELSE TRUE) /\ d",
+            "x >= 0",
+            None,
+        ),
+    ] {
+        let model = format!(
+            r#"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Q(t) == t
+P(d) == {body} /\ x' = x + 1
+Init == x = 0
+Next == x < 3 /\ P(x >= 0 \/ {alternative})
+====
+"#
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["jit", "rustc"] {
+            let (code, v) = check(&tla, &cfg, backend);
+            let at = format!("{name} on {backend}");
+            if let Some(generated) = generated {
+                Answer::new(0, (4, generated, 4)).assert(&at, code, &v);
+                assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+                assert_eq!(v["result"], "ok", "{at}: {v}");
+            } else {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
+                    assert!(v[field].is_null(), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
