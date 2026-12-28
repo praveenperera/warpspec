@@ -51,7 +51,7 @@ pub enum SuccessorSink {
     /// The runner needs the whole batch in memory before checking its first state
     #[default]
     Buffered,
-    /// Each state goes directly to the search as it is emitted
+    /// The search accepts individual states or bounded chunks during generation
     Streaming,
 }
 

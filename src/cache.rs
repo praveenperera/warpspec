@@ -1056,7 +1056,10 @@ impl<'s> InputKey<'s> {
         if !self.store.limits.keeps_images() || opts.max_code_bytes.is_some() {
             return WarmLookup::Miss;
         }
-        if self.successor_sink != SuccessorSink::Buffered
+        if self.successor_sink
+            != crate::dispatch::Engine::Jit
+                .compilation(opts)
+                .successor_sink
             || input.identity.id != self.startup
             || input.request != CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied))
         {
@@ -2080,7 +2083,7 @@ mod tests {
 
     #[test]
     fn warm_jit_validates_metadata_checksum_and_wscode_hash() {
-        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
         use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2136,8 +2139,9 @@ Inv == x # 1
                         EffectGrant::Denied,
                     )))
                     .unwrap();
-                let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
-                let key = store.input_key(&input, CompileOptions::default()).unwrap();
+                let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+                let package = plan.compile(&input).unwrap();
+                let key = store.input_key(&input, plan).unwrap();
                 let key_hex = key.key.to_string();
                 assert!(matches!(
                     key.warm_jit(&input, CompileOptions::default()),
@@ -2153,7 +2157,7 @@ Inv == x # 1
                 assert!(meta_path.is_file());
                 assert!(code_path.is_file());
 
-                let key2 = store.input_key(&input, CompileOptions::default()).unwrap();
+                let key2 = store.input_key(&input, plan).unwrap();
                 let WarmLookup::Hit(warm) = key2.warm_jit(&input, CompileOptions::default()) else {
                     panic!("expected warm JIT cache hit");
                 };

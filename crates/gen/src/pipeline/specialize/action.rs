@@ -271,7 +271,7 @@ impl<'a> Spec<'a> {
 
     /// Runs `f` in a scope of its own: the statements it wrote come before the region it
     /// gives, or before the one a path that stopped ends with
-    fn region(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
+    pub(super) fn region(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
         let entries = self.entries;
         self.open();
         let r = f(self);
@@ -632,6 +632,9 @@ impl<'a> Spec<'a> {
             .and_then(|f| f.id())
             .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Truth("an action")))
         else {
+            if self.repeatable_guard(arg.expr, &arg.env, &st)? {
+                return self.guard_value(arg.expr, &arg.env, k, st);
+            }
             return LazyArgument::uncertain();
         };
         self.guarded(value, k, st)

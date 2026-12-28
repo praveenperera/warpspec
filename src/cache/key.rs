@@ -164,7 +164,9 @@ pub(crate) fn pre_startup_key_from_bytes(
     field(&mut hash, cfg.as_os_str().as_encoded_bytes());
     field(&mut hash, cfg_bytes);
     feed_source_options(&mut hash, opts);
-    let plan = CompilePlan::from(flags).cache_projection();
+    let plan = crate::dispatch::Engine::Jit
+        .compilation(flags)
+        .cache_projection();
     field(&mut hash, format!("{plan:?}"));
     field(&mut hash, crate::runner::runtime::Tree::hash());
     field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());

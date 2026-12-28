@@ -1125,7 +1125,8 @@ fn module(
             })
         })?;
     }
-    slot_fn(&mut out, l, &actions, words, batch)?;
+    let seek = rt.is_none() && !l.u.has_arena() && !input.request.target().is_gpu();
+    slot_fn(&mut out, l, &actions, words, batch, seek)?;
     if let PrunedChecks::Kept { init: failing } = pruned {
         let vals = failing
             .iter()
@@ -1187,6 +1188,7 @@ fn slot_fn(
     slots: &[ExecutableSlot<'_>],
     words: u64,
     batch: Batch,
+    seek: bool,
 ) -> LR<()> {
     const CHUNK: usize = 16;
     let u64s = Ty::Int(Int::U64);
@@ -1249,7 +1251,9 @@ fn slot_fn(
                         Prefix::Guard(cond) => b.guard(held.hold(cx.boolean(cond))?, exhausted)?,
                     }
                 }
-                held.hold(cx.slot_body(b, &slot.body))?;
+                if !seek || !held.hold(cx.seek_product(b, &slot.body))? {
+                    held.hold(cx.slot_body(b, &slot.body))?;
+                }
                 exhausted(b)
             })?;
         }
@@ -1911,6 +1915,46 @@ Next ==
             assert_eq!(jit.successors(&module.meta.init, &mut out), 8);
             assert_eq!(out.states().len(), 8);
             assert_eq!(out.overflow_count(), 1);
+        });
+    }
+
+    #[test]
+    fn integer_product_ordinals_follow_the_search_order() {
+        use warpspec_cranelift::{CompiledModel, StateBuf};
+
+        let tla = r"---- MODULE IndexedRow ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ \E i \in (-1)..(1 + x), j \in 1..3 : x' = (i+2) + 3*(j-1)
+====";
+        with_core("IndexedRow", tla, |core, control| {
+            let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();
+            let module = verify(m).unwrap();
+            let jit = CompiledModel::compile(&module).unwrap();
+            let mut out = StateBuf::new(jit.words());
+            assert_eq!(jit.successors(&module.meta.init, &mut out), 9);
+            let interp = Interp::new(&module).unwrap();
+            let word = |n: u64| Value::int(Int::U64, n.into());
+            let state = Value::Array(module.meta.init.iter().copied().map(word).collect());
+            let mut args = [
+                state.clone(),
+                state,
+                Value::int(Int::U32, 0),
+                Value::Array(vec![word(0)]),
+            ];
+            for (i, expected) in out.states().enumerate() {
+                let result = interp.call("build", &mut args, None).unwrap();
+                assert_eq!(result.bits(), Some(walk::one(warpspec_abi::BUILT).into()));
+                assert_eq!(
+                    args[1],
+                    Value::Array(expected.iter().copied().map(word).collect())
+                );
+                assert_eq!(args[3], Value::Array(vec![word(i as u64 + 1)]));
+            }
+            let end = interp.call("build", &mut args, None).unwrap();
+            assert_eq!(end.bits(), Some(warpspec_abi::DISABLED.into()));
+            assert_eq!(args[3], Value::Array(vec![word(0)]));
         });
     }
 

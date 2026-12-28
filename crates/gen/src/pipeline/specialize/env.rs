@@ -111,11 +111,12 @@ impl<'a> LazyArgument<'a> {
         }
     }
 
-    pub(super) fn read(&self) -> super::R<()> {
+    pub(super) fn read(&self, repeatable: impl FnOnce() -> super::R<bool>) -> super::R<()> {
         if matches!(
             self.usage.replace(ArgumentUse::MayHaveValue),
             ArgumentUse::WalkedInLoop
-        ) {
+        ) && !repeatable()?
+        {
             // the next iteration could see a value where the first saw an action
             return Self::uncertain();
         }

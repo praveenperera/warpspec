@@ -987,6 +987,89 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    /// A pure rectangular loop with one build per context can resume at its
+    /// ordinal. Earlier checks passed on the calls that advanced the cursor.
+    /// A guard, nested choice or skipped build would invalidate that mapping
+    pub(super) fn seek_product(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        slot: &Emission<'_>,
+    ) -> LR<bool> {
+        let Emission::Walk(Action::ForEach {
+            plan: crate::pipeline::core_ir::LoopPlan::Enumerate(plan),
+            body,
+        }) = slot
+        else {
+            return Ok(false);
+        };
+        let mut end = body.as_ref();
+        while let Action::Do(_, rest) = end {
+            end = rest;
+        }
+        if !matches!(end, Action::Generate(Generated::Complete { .. })) {
+            return Ok(false);
+        }
+        let mut axes = Vec::new();
+        for bound in &plan.bounds {
+            if bound.sort != Sort::Int {
+                return Ok(false);
+            }
+            let (lo, hi) = match &bound.domain {
+                Domain::Interval { lo, hi } => (self.int(lo)?, self.int(hi)?),
+                Domain::Set(CoreVal::Static(set)) => {
+                    let Node::Set(xs) = set.node() else {
+                        return Ok(false);
+                    };
+                    let values = ints(xs);
+                    let (Some(&lo), Some(&hi)) = (values.first(), values.last()) else {
+                        return Ok(false);
+                    };
+                    // canonical sets are strictly ordered and contain no duplicates
+                    if values.len() != xs.len() || usize::try_from(hi - lo + 1) != Ok(xs.len()) {
+                        return Ok(false);
+                    }
+                    (StagedVal::i64(lo), StagedVal::i64(hi))
+                }
+                Domain::Set(CoreVal::Dynamic(..)) => return Ok(false),
+            };
+            axes.push((bound.elem, lo, hi));
+        }
+        let Some(cursor) = self.cursor.clone() else {
+            return bug("a product ordinal outside a build");
+        };
+        let mut present = StagedVal::bool(true);
+        let mut ordinal = cursor.want.get();
+        // the first bound varies fastest. Dividing one axis at a time never
+        // forms the product, even when it would overflow the cursor
+        for (elem, lo, hi) in axes {
+            present = present.and(lo.clone().le(hi.clone())?)?;
+            let width = hi
+                .wrapping_sub(lo.clone())?
+                .cast(Int::U64)?
+                .wrapping_add(u64v(1))?;
+            // a nonempty interval of width zero spans all 2^64 integers
+            let full = width.clone().eq(u64v(0))?;
+            let divisor = StagedVal::select(full.clone(), u64v(1), width)?;
+            let digit = StagedVal::select(
+                full.clone(),
+                ordinal.clone(),
+                ordinal.clone().rem_trunc(divisor.clone())?,
+            )?;
+            let value = b.let_val("member", lo.wrapping_add(digit.cast(Int::I64)?)?)?;
+            self.bind(elem, value, Rep::Int)?;
+            ordinal = b
+                .let_val(
+                    "ordinal",
+                    StagedVal::select(full, u64v(0), ordinal.div_trunc(divisor)?)?,
+                )?
+                .get();
+        }
+        b.assign_local(&cursor.at, cursor.want.get())?;
+        let here = present.and(ordinal.eq(u64v(0))?)?;
+        carry(|k| b.if_then(here, |b| k.hold(self.action(b, body))))?;
+        Ok(true)
+    }
+
     /// Count each axis once instead of walking a product from its start for every copy
     pub(super) fn slot_body(
         &mut self,
@@ -1396,7 +1479,7 @@ impl<'m> Ctx<'m> {
         self.fail_kind(
             b,
             FaultKind::new(
-                FaultCause::Trap(warpspec_abi::TrapReason::Unsupported),
+                FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
                 FaultStage::Next,
             ),
         )

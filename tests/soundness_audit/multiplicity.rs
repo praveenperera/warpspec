@@ -818,10 +818,10 @@ fn assert_full_path(tla: &std::path::Path, cfg: &std::path::Path, backend: &str)
     );
 }
 
-/// The first candidate can violate before replay needs a second ordinal
+/// A violation on either of the first two candidates must fit in bounded memory
 #[cfg(target_os = "linux")]
 #[test]
-fn existential_products_decline_oversized_successor_batches() {
+fn existential_products_stream_to_the_first_violation() {
     use crate::harness::{limit_address_space, warpspec};
 
     let dir = tempfile::tempdir().unwrap();
@@ -846,16 +846,6 @@ fn existential_products_decline_oversized_successor_batches() {
                 let out = limit_address_space(&mut command, 5 << 30).output().unwrap();
                 let v = json(&out);
                 let at = format!("{name} {backend}: {v}");
-                if width == 1024 && backend == "jit" && bad > 1 {
-                    assert_eq!(out.status.code(), Some(1), "{at}");
-                    assert_eq!(v["result"], "stopped", "{at}");
-                    assert_eq!(v["error"]["kind"], "runner", "{at}");
-                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-                    for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
-                        assert!(v[field].is_null(), "{at}");
-                    }
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(12), "{at}");
                 assert_eq!(v["result"], "violation", "{at}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}");
@@ -1040,8 +1030,8 @@ fn continued_searches_bound_the_evidence_for_one_parent() {
             } else {
                 assert_eq!(out.status.code(), Some(1), "{at}");
                 assert_eq!(v["result"], "stopped", "{at}");
-                assert_eq!(v["error"]["kind"], "runner", "{at}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
+                assert_eq!(v["error"]["cause"]["at"], "capacity", "{at}");
                 for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
                     assert!(v[field].is_null(), "{at}");
                 }
@@ -1329,11 +1319,182 @@ Inv == x = 0
         } else {
             assert_eq!(out.status.code(), Some(1), "{v}");
             assert_eq!(v["result"], "stopped", "{v}");
-            assert_eq!(v["error"]["kind"], "runner", "{v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+            assert_eq!(v["error"]["cause"]["at"], "capacity", "{v}");
             for field in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
                 assert!(v[field].is_null(), "{v}");
             }
         }
+    }
+}
+
+#[test]
+fn a_single_path_predicate_can_be_read_before_or_after_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let either = r"(~d /\ x' = x+1) \/ (d /\ x' = x+2)";
+    for (name, body, predicate, counts) in [
+        ("PureGuard", either, "x % 2 = 1", (4, 4, 4)),
+        ("PureDevice", either, "x >= y", (3, 3, 3)),
+        (
+            "PureLoop",
+            r"\E i \in 1..(2+y) : d /\ x' = IF d THEN x+i ELSE x",
+            "x >= y",
+            (6, 9, 4),
+        ),
+        (
+            "PureEither",
+            r"(d \/ d = FALSE) /\ x' = x+1",
+            "x >= y",
+            (5, 5, 5),
+        ),
+        (
+            "PureAll",
+            r"(\A i \in 1..2 : d) /\ x' = x+1 /\ d",
+            "x >= y",
+            (5, 5, 5),
+        ),
+        (
+            "PureNested",
+            either,
+            r"LET T(z) == IF z = 0 THEN x >= y ELSE CASE x > 0 -> TRUE [] OTHER -> FALSE IN T(x) /\ (\A i \in 1..2 : i > 0)",
+            (3, 3, 3),
+        ),
+    ] {
+        let model = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+VARIABLES x,y
+Init == x = 0 /\ y = 0
+P(d) == ({body}) /\ y' = y
+Next == x < 4 /\ P({predicate})
+====
+"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        gpu_lir(&tla, &cfg, name);
+        for backend in [AUTO_COLD, "jit", "rustc"] {
+            let (code, v) = check(&tla, &cfg, backend);
+            Answer::new(0, counts).assert(&format!("{name} {backend}"), code, &v);
+            if forced(backend) {
+                assert_eq!(v["cpu_backend"], backend, "{name}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_conditional_read_cannot_turn_an_action_into_a_boolean() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, predicate) in [
+        ("MaybeArgOr", r"TRUE \/ TRUE"),
+        ("MaybeArgFault", r"x = 0 \/ (1 \div 0 = 1)"),
+        ("MaybeArgExists", r"\E i \in 1..2 : TRUE"),
+        ("MaybeArgPrint", "Print(x, TRUE)"),
+    ] {
+        let model = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+VARIABLES x,y
+Init == x = 0 /\ y = 0
+P(d) == (IF x = 0 THEN d = TRUE ELSE TRUE) /\ d /\ x' = x+1 /\ y' = y
+Next == x < 4 /\ P({predicate})
+====
+"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["jit", "rustc"] {
+            let (code, v) = check(&tla, &cfg, backend);
+            assert_eq!(code, Some(1), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+            assert_eq!(v["prints"], json!([]), "{v}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_repeated_row_streams_past_the_replay_budget() {
+    use crate::harness::{limit_address_space, warpspec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = r"---- MODULE TwentySame ----
+EXTENDS Naturals, TLC
+VARIABLES x,y
+Init == x = 0 /\ y = 0
+Next == x = 0 /\ y' = 0 /\ \E i \in 1..(5000+x), j \in 1..4000 : x' = 1
+====
+";
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "TwentySame",
+        model,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let mut command = warpspec(&[
+        "check",
+        arg(&tla),
+        arg(&cfg),
+        "--cpu",
+        "--threads",
+        "1",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let out = limit_address_space(&mut command, 5 << 30).output().unwrap();
+    let v = json(&out);
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+    Answer::new(0, (2, 20_000_001, 2)).assert("repeated row", out.status.code(), &v);
+}
+
+#[test]
+fn cached_traces_use_the_same_successor_plan_as_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = r"---- MODULE WarmRow ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ \E i \in (-1)..(1 + x), j \in 1..3 : x' = (i+2) + 3*(j-1)
+Inv == x # 5
+====
+";
+    let (tla, cfg) = write_spec(dir.path(), "WarmRow", model, CFG);
+    for warm in [false, true] {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+            "--cache-dir",
+            arg(dir.path()),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["cache"]["hit"], warm, "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        let totals = closing(&v);
+        assert_eq!(
+            ["generated", "distinct", "queue", "depth"].map(|key| totals[key].as_i64()),
+            [6, 6, 4, 2].map(Some),
+            "{v}"
+        );
+        assert_eq!(xs(&v), [0, 5]);
     }
 }

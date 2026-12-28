@@ -77,7 +77,8 @@
 //! with a `runtime` table is the exception: TLC checks each successor's CONSTRAINT and
 //! invariants as Next generates it, so the runner acts on each `successors` event, calling
 //! `invariants_hold`, from inside the emit callback. So does `traced_ordered`'s `emit`, which
-//! stops the walk where the runner stops it, as the walk does any effect TLC makes there
+//! stops the walk where the runner stops it, as the walk does any effect TLC makes there.
+//! In-process models can also supply a reentrant chunk stream outside the C ABI
 //!
 //! A model that breaks the contract (an event kind the ABI lacks, a zero fingerprint, a
 //! nonzero status from `canonicalize` or `traced_successors`) stops the runner with a panic
@@ -604,14 +605,26 @@ struct LiveFns {
     tableau: Option<LiveTableauFn>,
 }
 
+/// Which calls may deliver states while the model is still running
+#[derive(Clone, Copy)]
+enum Delivery {
+    Buffered(SuccFn),
+    Batch(SuccBatchFn),
+    Inline(InlineWalk),
+}
+
+#[derive(Clone, Copy)]
+enum InlineWalk {
+    Runtime(SuccFn),
+    Chunks(StreamFn),
+}
+
 /// A checked model: its callbacks, and its names and tables copied into the runner
 struct Loaded {
     unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     ctx: *mut c_void,
     words: usize,
-    successors: SuccFn,
-    /// Takes `successors`' place when the model has it
-    successors_batch: Option<SuccBatchFn>,
+    successors: Delivery,
     traced: TracedFn,
     invariants: InvFn,
     /// Checks one invariant alone, for `--continue`
@@ -809,10 +822,27 @@ pub type LiveInitFn = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64) ->
 /// `s -> t`; 0 when none does. `ctx` is ignored
 pub type LiveAtomFaultFn = unsafe extern "C" fn(*mut c_void, *const u64, *const u64, u32) -> u32;
 
+/// A run of complete states or a single event in Next order
+pub enum SuccessorChunk<'a> {
+    /// Consecutive kept states, each the model's width
+    Kept(&'a [u64]),
+    /// The constraint discarded a candidate
+    Constrained,
+    /// A value left its encoding
+    Overflow,
+    /// A check failed on a pruned candidate
+    Pruned(u32),
+}
+
+/// In-process successor walk that permits the host to call the model during delivery
+pub type StreamFn = unsafe fn(*mut c_void, *const u64, &mut dyn FnMut(SuccessorChunk<'_>));
+
 /// What the runner knows of a model compiled in this process beyond what the C ABI's table
 /// says, which a model library cannot give: the generator's description of the lowering tells it
 #[derive(Clone, Debug, Default)]
 pub struct Extras {
+    /// In-process models can hand over runs of states without a copy or a callback per state
+    pub stream: Option<StreamFn>,
     /// A generation fault the claim can name, absent for message-only model libraries
     pub init_generation: Option<warpspec_abi::wire::claim::Fault>,
     /// Initial states the search checks without a key
@@ -838,7 +868,7 @@ pub struct Extras {
 /// [`install`] with what the table leaves out
 ///
 /// # Safety
-/// As [`install`], and `extras.live_init` and `extras.live_atom_fault`, where set, must follow
+/// As [`install`], and `extras` callbacks, where set, must follow
 /// their contracts over states of the table's width, for as long as the model stays installed
 pub unsafe fn install_with(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode, extras: Extras) -> Result<()> {
     // a model installed for good waits for any claim search running alone to end
@@ -1268,8 +1298,13 @@ unsafe fn parse_checked(
         unkeyed_init: extras.unkeyed_init,
         ctx: vt.ctx,
         words: m.words,
-        successors,
-        successors_batch: vt.successors_batch,
+        successors: match (extras.stream, vt.successors_batch) {
+            (Some(_), Some(_)) => bail!("a model supplies both a stream and a successor batch"),
+            (Some(stream), None) => Delivery::Inline(InlineWalk::Chunks(stream)),
+            (None, Some(batch)) => Delivery::Batch(batch),
+            (None, None) if vt.runtime.is_null() => Delivery::Buffered(successors),
+            (None, None) => Delivery::Inline(InlineWalk::Runtime(successors)),
+        },
         traced,
         invariants,
         invariant_failed: vt.invariant_failed,
@@ -1621,7 +1656,7 @@ impl Events {
     }
 }
 
-/// What `inline_emit` hands each successor to, for a model that calls the checker's runtime
+/// Shared delivery and panic boundary for a runtime callback or an in-process stream
 struct Inline<'a, K, const W: usize> {
     sink: &'a mut K,
     words: usize,
@@ -1650,12 +1685,19 @@ fn pruned_code(pruned: bool, state: *const u64) -> std::result::Result<u32, Stri
     Ok(code)
 }
 
-/// `successors` of a model that calls the checker's runtime: each event goes to `sink` from
-/// inside the emit callback, which the ABI allows for such a model only
-fn inline_successors<K: GenSink<[u64; W]>, const W: usize>(l: &Loaded, s: &[u64; W], sink: &mut K) -> u32 {
+/// Delivers events directly for models that permit reentry during successor generation
+fn inline_successors<K: GenSink<[u64; W]>, const W: usize>(walk: InlineWalk, l: &Loaded, s: &[u64; W], sink: &mut K) -> u32 {
     let mut e = Inline::<K, W> { sink, words: l.words, n: 0, bad: None, panic: None, pruned: l.pruned.is_some() };
     // SAFETY: the ABI's successors contract; `e` outlives the call
-    let status = unsafe { (l.successors)(l.ctx, s.as_ptr(), inline_emit::<K, W>, (&raw mut e).cast()) };
+    let status = unsafe {
+        match walk {
+            InlineWalk::Runtime(run) => run(l.ctx, s.as_ptr(), inline_emit::<K, W>, (&raw mut e).cast()),
+            InlineWalk::Chunks(run) => {
+                run(l.ctx, s.as_ptr(), &mut |chunk| e.deliver(chunk));
+                0
+            }
+        }
+    };
     if let Some(p) = e.panic.take() {
         std::panic::resume_unwind(p);
     }
@@ -1675,49 +1717,70 @@ unsafe extern "C" fn inline_emit<K: GenSink<[u64; W]>, const W: usize>(user: *mu
     if e.panic.is_some() || e.bad.is_some() {
         return;
     }
-    let mut t = [0u64; W];
-    match kind {
+    let event = match kind {
         SUCC_KEPT => match bad_state(state) {
             Some(why) => {
                 e.bad = Some(format!("a kept successor with {why}"));
                 return;
             }
-            // SAFETY: the ABI's emit contract: a kept state is `words` readable words
-            None => t[..e.words].copy_from_slice(unsafe { std::slice::from_raw_parts(state, e.words) }),
+            // SAFETY: the ABI's emit contract gives us one whole state
+            None => SuccessorChunk::Kept(unsafe { std::slice::from_raw_parts(state, e.words) }),
         },
-        SUCC_PRUNED => {
-            let code = match pruned_code(e.pruned, state) {
-                Ok(c) => c,
-                Err(why) => {
-                    e.bad = Some(why);
-                    return;
-                }
-            };
-            let sink = &mut *e.sink;
-            // a failed check on a pruned successor is not a successor of its own
-            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.pruned(code))) {
-                e.panic = Some(p);
+        SUCC_PRUNED => match pruned_code(e.pruned, state) {
+            Ok(code) => SuccessorChunk::Pruned(code),
+            Err(why) => {
+                e.bad = Some(why);
+                return;
             }
-            return;
-        }
-        SUCC_CONSTRAINED | SUCC_OVERFLOW => {}
+        },
+        SUCC_CONSTRAINED => SuccessorChunk::Constrained,
+        SUCC_OVERFLOW => SuccessorChunk::Overflow,
         k => {
             e.bad = Some(format!("successor event {k}, which the model ABI does not define"));
             return;
         }
-    }
-    e.n = e.n.saturating_add(1);
-    let sink = &mut *e.sink;
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        sink.generated();
-        match kind {
-            SUCC_KEPT => sink.emit(&t),
-            SUCC_OVERFLOW => sink.overflow(),
-            _ => {}
+    };
+    e.deliver(event);
+}
+
+impl<K: GenSink<[u64; W]>, const W: usize> Inline<'_, K, W> {
+    fn deliver(&mut self, chunk: SuccessorChunk<'_>) {
+        if self.panic.is_some() || self.bad.is_some() {
+            return;
         }
-    }));
-    if let Err(p) = r {
-        e.panic = Some(p);
+        // resume a panic only once no model frame remains on the stack
+        self.panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match chunk {
+            SuccessorChunk::Kept(words) => {
+                if !words.len().is_multiple_of(self.words) {
+                    self.bad = Some("incomplete successor in a chunk".into());
+                    return;
+                }
+                self.n = self.n.saturating_add(u32::try_from(words.len() / self.words).unwrap_or(u32::MAX));
+                if self.words == W {
+                    for state in words.as_chunks::<W>().0 {
+                        self.sink.generated();
+                        self.sink.emit(state);
+                    }
+                } else {
+                    // only a padded driver needs a copy
+                    let mut t = [0u64; W];
+                    for state in words.chunks_exact(self.words) {
+                        t[..self.words].copy_from_slice(state);
+                        self.sink.generated();
+                        self.sink.emit(&t);
+                    }
+                }
+            }
+            SuccessorChunk::Constrained | SuccessorChunk::Overflow => {
+                self.n = self.n.saturating_add(1);
+                self.sink.generated();
+                if matches!(chunk, SuccessorChunk::Overflow) {
+                    self.sink.overflow();
+                }
+            }
+            // the pruned check accompanies a generated candidate already counted
+            SuccessorChunk::Pruned(code) => self.sink.pruned(code),
+        })).err();
     }
 }
 
@@ -1866,13 +1929,12 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         let l = model::<W>();
         // TLC checks a successor's CONSTRAINT and invariants as Next generates it, and with
         // the runtime what they print and the registers they read depend on that order
-        if l.rt_start.is_some() {
-            return inline_successors(l, s, sink);
-        }
-        let mut e = Events::take(l.words);
-        e.pruned = l.pruned.is_some();
-        let status = match l.successors_batch {
-            Some(batch) => {
+        let buffered = || Events { pruned: l.pruned.is_some(), ..Events::take(l.words) };
+        let mut e;
+        let status = match l.successors {
+            Delivery::Inline(walk) => return inline_successors(walk, l, s, sink),
+            Delivery::Batch(batch) => {
+                e = buffered();
                 let mut out = SuccessorBatch::EMPTY;
                 // SAFETY: the ABI's successors_batch contract; `out` outlives the call
                 let status = unsafe { batch(l.ctx, s.as_ptr(), &mut out) };
@@ -1883,8 +1945,11 @@ impl<const W: usize> Spec for DynamicSpec<W> {
                 }
                 status
             }
-            // SAFETY: the ABI's successors contract; `e` outlives the call
-            None => unsafe { (l.successors)(l.ctx, s.as_ptr(), successor_emit, (&raw mut e).cast()) },
+            Delivery::Buffered(run) => {
+                e = buffered();
+                // SAFETY: the ABI's successors contract; `e` outlives the call
+                unsafe { run(l.ctx, s.as_ptr(), successor_emit, (&raw mut e).cast()) }
+            }
         };
         if status != 0 {
             fault(l, format_args!("successors failed with status {status}"));

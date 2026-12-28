@@ -271,7 +271,7 @@ fn execute(
     let storage = warpspec_host::Storage::default();
     let ran = match (&exec_model, warm_cached) {
         (super::ExecModel::Cached(cached), Some((artifact, code))) => {
-            super::prepare_cached_jit(cached, artifact, code, &request, &snap, opts)
+            super::prepare_cached_jit(cached, artifact, code, &request, &snap, compilation)
                 .and_then(|prepared| super::run(prepared, &storage, cache, None, output))
         }
         (super::ExecModel::Compiled(package), None) => {

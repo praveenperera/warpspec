@@ -124,7 +124,47 @@ impl<'a> Spec<'a> {
         self.unprimed(e, &mut seen) && self.unprimed_names(env, &mut seen)
     }
 
+    /// A cached value and a fresh walk must give the same answer on every path.
+    /// Init can bind an unprimed name, so this proof applies only to Next
+    pub(super) fn repeatable_guard(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<bool> {
+        let mut seen = Seen {
+            check: Check::Single,
+            ..Seen::default()
+        };
+        if st.mode != Mode::Next
+            || !self.unprimed(e, &mut seen)
+            || !self.unprimed_names(env, &mut seen)
+        {
+            return Ok(false);
+        }
+        if matches!(seen.check, Check::Universal) {
+            // a universal action visits the tail in reverse order. A fault can
+            // then precede a false test that would have hidden it as a value
+            let current = St {
+                mode: Mode::Next,
+                primed: vec![None; st.primed.len()],
+            };
+            let walk = self.trial(|s| s.scoped(e, env, Rc::new(Cont::Passed(0)), current))?;
+            let value = self
+                .trial(|s| s.region(|s| s.truth(e, env, st, "an action").map(|_| Action::Found)))?;
+            return Ok([walk, value]
+                .iter()
+                .all(|a| !action_raises(a) && !action_needs_runtime(a)));
+        }
+        Ok(true)
+    }
+
     fn unprimed(&self, e: &'a Expr, seen: &mut Seen) -> bool {
+        if !matches!(seen.check, Check::Unprimed) {
+            if self.facts.effects.at(e.id()).any() {
+                return false;
+            }
+            match e.kind {
+                ExprKind::Or(_) | ExprKind::Quant(false, ..) => return false,
+                ExprKind::Quant(true, ..) => seen.check = Check::Universal,
+                _ => {}
+            }
+        }
         let op = |op: OpId, seen: &mut Seen| {
             !seen.ops.insert(op)
                 || (self.input.program.ops.get(op)).is_some_and(|op| self.unprimed(&op.body, seen))
@@ -187,9 +227,19 @@ impl<'a> Spec<'a> {
     }
 }
 
+/// What a guard walk has left to prove
+#[derive(Default)]
+enum Check {
+    #[default]
+    Unprimed,
+    Single,
+    Universal,
+}
+
 /// The operators and frames one walk has followed
 #[derive(Default)]
 struct Seen {
+    check: Check,
     ops: HashSet<OpId>,
     frames: HashSet<FrameId>,
 }

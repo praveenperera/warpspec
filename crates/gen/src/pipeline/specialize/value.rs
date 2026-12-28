@@ -426,7 +426,7 @@ impl<'a> Spec<'a> {
         if let Bound::Lazy(arg) = &b
             && matches!(st.mode, Mode::Init | Mode::Next)
         {
-            arg.read()?;
+            arg.read(|| self.repeatable_guard(arg.expr, &arg.env, st))?;
         }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
             _ if self.target == FunctionTarget::KeepLazy => None,
