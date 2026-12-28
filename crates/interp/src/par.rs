@@ -2569,8 +2569,6 @@ impl Claims<'_, '_, '_> {
 impl crate::action::MemberFeed for Claims<'_, '_, '_> {
     fn next(&mut self) -> R<Option<Value>> {
         self.settle(true);
-        // TLCGet("level") is 0 while Init is computed
-        self.m.search.level.set(0);
         let Some(idx) = self.claim() else {
             return Ok(None);
         };

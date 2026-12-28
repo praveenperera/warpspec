@@ -15,7 +15,8 @@ use crate::check::POSSIBLE_REGISTER;
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup, undefined_java_operand,
+    Binding, Closure, Control, Ctx, Effects, Env, Machine, Members, Register, lookup,
+    undefined_java_operand,
 };
 use crate::execution::Context;
 use crate::value::Atom;
@@ -361,11 +362,14 @@ impl Machine<'_> {
         )
     }
 
-    /// The level `TLCGet("level")` reads: the state's, primed the next state's, which
-    /// defaults to `level + 1` and which ENABLED (1) and action composition override. An
-    /// ALIAS runs at the levels of the trace state it shows, and a POSTCONDITION, evaluated
-    /// on no state, reads 0
+    /// Init control overrides both state levels with zero. Otherwise a prime reads
+    /// the next state's level, which defaults to `level + 1` unless ENABLED or
+    /// composition overrides it. ALIAS reads the trace levels and POSTCONDITION
+    /// has no state and reads zero
     fn frame_level(&self, cx: &Ctx) -> u64 {
+        if cx.control == Control::Init {
+            return 0;
+        }
         match &*self.context() {
             Context::Running | Context::Alias(_) if cx.primed => self.next_state_level(),
             Context::Running | Context::Alias(_) => self.search.level.get(),

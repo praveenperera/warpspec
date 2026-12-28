@@ -20,6 +20,8 @@ pub(crate) enum St<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
     Clear,
+    /// Initial predicate evaluation, including expressions under a prime
+    Init,
     Enabled,
     /// TLC's Primed control with Enabled clear, used for the second witness operand
     WitnessPrimed,
@@ -33,7 +35,7 @@ impl Control {
     /// The control TLC passes when comparing the witness against the current state
     pub(crate) fn comparison(self) -> Self {
         match self {
-            Self::Clear => Self::Clear,
+            Self::Clear | Self::Init => self,
             Self::Enabled | Self::WitnessPrimed => Self::WitnessPrimed,
         }
     }
@@ -43,7 +45,7 @@ impl Control {
     pub(crate) fn java_callback(self) -> Self {
         match self {
             Self::Enabled => Self::Enabled,
-            Self::Clear | Self::WitnessPrimed => Self::Clear,
+            Self::Clear | Self::Init | Self::WitnessPrimed => Self::Clear,
         }
     }
 
@@ -51,7 +53,7 @@ impl Control {
     pub(crate) fn missing_variable(self, name: &str, prime: &str) -> Fault {
         match self {
             Self::WitnessPrimed => Fault::eval(subscript_unassigned(name)),
-            Self::Clear | Self::Enabled => Fault::undefined(format!(
+            Self::Clear | Self::Init | Self::Enabled => Fault::undefined(format!(
                 "In evaluation, the identifier {name}{prime} is either undefined or not an operator"
             )),
         }

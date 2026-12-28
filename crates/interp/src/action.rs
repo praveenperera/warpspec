@@ -559,7 +559,10 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
         in_compose: false,
         outer_level: m.search.level.get(),
     };
-    match e.go(a, &None, None, &Act::new("Init")) {
+    // both the partial initial state and TLCState.Empty start at level 1.
+    // ENABLED and the left action of a composition read those levels without
+    // the Init control that makes TLCGet("level") return zero
+    match m.with_levels(1, Some(1), || e.go(a, &None, None, &Act::new("Init"))) {
         Ok(_) => Ok(()),
         Err(fault) => Err(NextFault {
             fault,
@@ -682,7 +685,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 cur: St::Partial(self.next),
                 next: St::None,
                 primed: false,
-                control: Control::Clear,
+                control: Control::Init,
             };
         }
         Ctx {
@@ -836,7 +839,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             fan.hint(st.invariants_hold);
             // the search's Init sink reads neither the action nor the CONSTRAINT's
             // early answers, which Init's walk never asks
-            if !emit(t, act, &Known::NONE)? {
+            if !self
+                .m
+                .with_levels(self.outer_level, None, || emit(t, act, &Known::NONE))?
+            {
                 return Ok(false);
             }
         }

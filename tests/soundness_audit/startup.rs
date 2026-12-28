@@ -762,6 +762,123 @@ fn a_prime_in_init_fails_where_tlc_reaches_it() {
     }
 }
 
+/// Init control survives prime, UNCHANGED and the right of a composition.
+/// ENABLED and the left action read the state's level instead
+#[test]
+fn init_control_distinguishes_level_zero_from_the_initial_state() {
+    enum Initial {
+        OnlyZero,
+        ViolatesAtOne(u64),
+    }
+    use Initial::{OnlyZero, ViolatesAtOne};
+
+    let prime = "unsupported feature: a primed expression outside an action";
+    let compose = "unsupported feature: an action-level or temporal form as a value";
+    let enabled = "unsupported feature: an ENABLED outside a predicate over a stored state";
+    let walk =
+        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let simulation = [
+        "--simulate",
+        "--num-traces",
+        "1",
+        "--depth",
+        "3",
+        "--seed",
+        "1",
+    ];
+    for (init, want, decline) in [
+        (
+            r#"x = 0 \/ (x = 1 /\ (TLCGet("level") = 0)')"#,
+            ViolatesAtOne(2),
+            prime,
+        ),
+        (
+            r#"x = 0 \/ (x = 1 /\ (TLCGet("level") = 1)')"#,
+            OnlyZero,
+            prime,
+        ),
+        (r#"(TLCGet("level") = 0)' /\ x = 0"#, OnlyZero, prime),
+        (
+            r#"x = 0 /\ UNCHANGED (IF TLCGet("level") = 0 THEN 0 ELSE 1)"#,
+            OnlyZero,
+            prime,
+        ),
+        (
+            r#"x = 0 \/ (x = 1 /\ ((TLCGet("level") = 1 /\ x' = 2) \cdot (TLCGet("level") = 0 /\ x = 2)))"#,
+            ViolatesAtOne(2),
+            compose,
+        ),
+        // the intermediate state has level 2 even though the right operand reads zero
+        (
+            r#"x = 0 \/ (x = 1 /\ ((TLCGet("level") = 1 /\ x' = 2) \cdot (TLCGet("level") = 0 /\ ENABLED (TLCGet("level") = 2 /\ x' = x))))"#,
+            ViolatesAtOne(2),
+            compose,
+        ),
+        (
+            r#"x = 0 \/ (x = 1 /\ ENABLED (TLCGet("level") = 0 /\ x' = x))"#,
+            OnlyZero,
+            enabled,
+        ),
+        (
+            r#"x = 0 \/ (x = 1 /\ (ENABLED (TLCGet("level") = 1 /\ x' = 2))')"#,
+            ViolatesAtOne(2),
+            prime,
+        ),
+        // splitting the initial choice across workers must preserve level 1
+        (
+            r#"x \in 0..2 /\ ENABLED (TLCGet("level") = 1 /\ x' = x)"#,
+            ViolatesAtOne(3),
+            enabled,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\nInv == x = 0\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+        for args in [&[][..], &["--threads", "4"], &["--dfid", "3"], &simulation] {
+            let extra = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
+                let (code, v) = crate::support::check(&spec, &conf, b, &extra);
+                let at = format!("{init} {b} {args:?}");
+                if forced(b) {
+                    let why = if args == simulation { walk } else { decline };
+                    audit::assert_declined(&at, code, &v, Stop::Generation(why));
+                    continue;
+                }
+                match want {
+                    ViolatesAtOne(initial) => {
+                        let trace = [json!({"x": "1"})];
+                        audit::assert_answer(
+                            &at,
+                            code,
+                            &v,
+                            &audit::Answer::violated_initially("Inv", &trace),
+                        );
+                        if args == simulation {
+                            assert_eq!(v["simulation"]["states_generated"], initial, "{at}: {v}");
+                        }
+                    }
+                    OnlyZero if args == simulation => {
+                        assert_eq!(code, Some(0), "{at}: {v}");
+                        assert_eq!(v["result"], "ok", "{at}: {v}");
+                        assert_eq!(v["simulation"]["states_generated"], 4, "{at}: {v}");
+                        assert_eq!(v["simulation"]["traces_completed"], 1, "{at}: {v}");
+                        assert!(
+                            v["trace"].is_null() && v["violation"].is_null(),
+                            "{at}: {v}"
+                        );
+                    }
+                    OnlyZero => {
+                        audit::assert_answer(&at, code, &v, &audit::Answer::passed((1, 2, 1)))
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// TLC answers `TLCGet("action")` before its checker exists with its record for an unknown
 /// action, so a cfg `<-` to a definition reading it is no error (exit 0, 1 distinct, 2
 /// generated) and an ASSUME sees that record
