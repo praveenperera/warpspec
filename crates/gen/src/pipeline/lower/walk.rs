@@ -1969,6 +1969,28 @@ impl<'m> Ctx<'m> {
                 })?;
                 Ok(out.get())
             }
+            (Rep::Fun(k, fr), Rep::Fun(l, tr)) if k == l => {
+                let range = if let Sort::Function { range, .. } = sort {
+                    range.as_ref()
+                } else {
+                    &Sort::Dynamic
+                };
+                let src = b.share("fun_src", val)?;
+                let keys = src.clone().field(0)?;
+                let out = b.let_val("fun_dst", rep.zero(u)?)?;
+                b.assign(out.place().field(0)?, keys.clone())?;
+                carry(|held| {
+                    b.for_range_val("key", u64v(0), u64v(u.keys(*k).len() as u64), |b, i| {
+                        let present = keys.shift_right(i.clone())?.bit_and(u64v(1))?.ne(u64v(0))?;
+                        b.if_then(present, |b| {
+                            let item = src.field(1)?.index(i.clone())?;
+                            let converted = held.hold(self.coerce_in(b, item, fr, range, tr))?;
+                            b.assign(out.place().field(1)?.index(i)?, converted)
+                        })
+                    })
+                })?;
+                Ok(out.get())
+            }
             (Rep::Members(fr, fcap), Rep::Members(tr, tcap)) => {
                 let src = b.share("set_src", val)?;
                 let len = b.share("len", src.clone().field(0)?)?;
@@ -2203,10 +2225,14 @@ impl<'m> Ctx<'m> {
             return Ok(rep.zero(self.u())?);
         }
         match (from, rep) {
-            (Rep::Atom(Kind::Model), Rep::Atom(Kind::Symbol)) => Ok(val),
-            (Rep::Atom(Kind::Str), Rep::Atom(Kind::Symbol)) => Ok(val.wrapping_add(
-                StagedVal::u32(super::rep::index(self.u().values(Kind::Model).len())?),
-            )?),
+            (Rep::Atom(kind), Rep::Atom(Kind::Symbol)) => {
+                let models = super::rep::index(self.u().values(Kind::Model).len())?;
+                match super::rep::join::symbol_offset(*kind, models) {
+                    Some(0) => Ok(val),
+                    Some(offset) => Ok(val.wrapping_add(StagedVal::u32(offset))?),
+                    None => bug("invalid symbol conversion"),
+                }
+            }
             (Rep::Members(..), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..)) if matches!(sort, Sort::Set(e) if **e == Sort::Bottom) => {
                 Ok(rep.zero(self.u())?)
             }
@@ -2366,16 +2392,7 @@ impl<'m> Ctx<'m> {
         match (&left, &right) {
             (Rep::Mask(_), Rep::Members(..)) if fits(b, &left)? => Ok(left),
             (Rep::Members(..), Rep::Mask(_)) if fits(a, &right)? => Ok(right),
-            _ => self.comparison_rep(a, left, b, right),
-        }
-    }
-
-    fn comparison_rep(&self, a: &CoreVal, left: Rep, b: &CoreVal, right: Rep) -> LR<Rep> {
-        let meet = |a, b, allow_handle| meet_rep(self.u(), self.l.tree, a, b, allow_handle);
-        match (a, b) {
-            (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => meet(left, right, true),
-            (CoreVal::Static(_), CoreVal::Dynamic(..)) => meet(right, left, false),
-            _ => meet(left, right, false),
+            _ => meet_rep(self.u(), self.l.tree, left, right),
         }
     }
 
@@ -3249,12 +3266,8 @@ impl<'m> Ctx<'m> {
         let Some(bits) = Bits::of(&Rep::Mask(src), &value, u)? else {
             return bug("a mask without words");
         };
-        let pairs: Vec<_> = source
-            .values()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| target.position(v).map(|j| (i, j)))
-            .collect();
+        let mut pairs = Vec::with_capacity(source.len().min(target.len()));
+        super::rep::join::ranks(source.values(), target.values(), |i, j| pairs.push((i, j)));
         let inside = if pairs.len() == source.len() {
             None
         } else {
@@ -3778,7 +3791,7 @@ impl<'m> Ctx<'m> {
                     return Ok(mask::has(&r, self.operand(y, &r)?, &at)?);
                 }
                 if let Rep::Members(e, _) = &r {
-                    let cmp = self.comparison_rep(x, self.rep_of(x)?, y, (**e).clone())?;
+                    let cmp = meet_rep(self.u(), self.l.tree, self.rep_of(x)?, (**e).clone())?;
                     let item = self.operand_in(b, x, &cmp)?;
                     let sv = self.operand_in(b, y, &r)?;
                     let set = b.let_val("haystack", sv)?;

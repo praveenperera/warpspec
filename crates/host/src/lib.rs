@@ -888,7 +888,15 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 3;
+pub const HOST_VERSION: u64 = 4;
+
+/// An invariant raised during a compiled walk. Only replay can establish the error class.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WalkFault {
+    pub which: warpspec_abi::wire::claim::Check,
+    pub behavior: u64,
+    pub generated: u64,
+}
 
 /// Register evidence at the original stop, before any diagnostic evaluation
 #[derive(Debug, PartialEq, Eq)]
@@ -918,6 +926,7 @@ pub enum SeenStates {
 /// Host evidence, never a user report
 #[derive(Debug, PartialEq)]
 pub struct HostExit {
+    walk_fault: Option<WalkFault>,
     index: Option<warpspec_abi::wire::VisitedIndex>,
     liveness: Option<warpspec_abi::wire::LivenessStats>,
     /// Search facts admitted by the shared ABI
@@ -1077,11 +1086,35 @@ impl HostExit {
         Ok(Self {
             index: None,
             liveness: None,
+            walk_fault: None,
             claim,
             registers,
             seen_states,
             arena: None, checkpoint: None,
         })
+    }
+
+    pub fn with_walk_fault(mut self, fault: Option<WalkFault>) -> Result<Self> {
+        use warpspec_abi::wire::claim::{EngineStop, Progress, Search, SearchExit, Stop};
+        if let Some(fault) = fault {
+            let (Search::Simulate(w) | Search::Generate(w)) = &self.claim.request().search else {
+                bail!("walk fault outside a walk");
+            };
+            if !matches!(self.claim.outcome(), SearchExit::Stopped(EngineStop {
+                reason: Stop::Unsettled { .. }, progress: Progress::Unavailable,
+            })) || fault.generated < 2
+                || fault.behavior >= w.requested.get()
+                || w.selected_walk.is_some_and(|id| id != fault.behavior)
+            {
+                bail!("invalid walk fault evidence");
+            }
+            self.walk_fault = Some(fault);
+        }
+        Ok(self)
+    }
+
+    pub fn walk_fault(&self) -> Option<&WalkFault> {
+        self.walk_fault.as_ref()
     }
 
     /// Attach the runner's state to its original evidence
@@ -1118,8 +1151,11 @@ impl HostExit {
             SeenStates::NotTracked {} => json!({"kind":"not_tracked"}),
             SeenStates::Unavailable {} => json!({"kind":"unavailable"}),
         };
+        let walk_fault = self.walk_fault.as_ref().map(|f| json!({
+            "which": f.which, "behavior": f.behavior, "generated": f.generated,
+        }));
         Ok(serde_json::to_vec(
-            &json!({"version":HOST_VERSION,"index":self.index,"liveness":self.liveness,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states,"arena":self.arena,"checkpoint":self.checkpoint}),
+            &json!({"version":HOST_VERSION,"index":self.index,"liveness":self.liveness,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states,"arena":self.arena,"checkpoint":self.checkpoint,"walk_fault":walk_fault}),
         )?)
     }
 }

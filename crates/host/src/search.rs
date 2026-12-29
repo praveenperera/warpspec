@@ -48,6 +48,7 @@ use visited::{Admitted, IndexStop};
 
 /// What a search discovered, in the order one worker finds it, and what it used
 pub(crate) struct Discoveries<P: Spec> {
+    pub(crate) walk_fault: Option<crate::WalkFault>,
     /// The store the visited keys ended in
     pub(crate) index: Option<VisitedIndex>,
     /// What the liveness pass used, where the search recorded a graph for one
@@ -124,6 +125,7 @@ impl<P: Spec> Discoveries<P> {
     pub(crate) fn new(storage: &Storage) -> Result<Self> {
         Ok(Self {
             states: Discovered::new(storage.state_spill().as_ref())?,
+            walk_fault: None,
             index: None,
             liveness: None,
             checkpoint: None,
@@ -176,6 +178,7 @@ pub(crate) fn run_sized<P: Spec>(
     sizes: Option<Sizes>,
 ) -> Result<SearchExit> {
     seen.encoding = None;
+    seen.walk_fault = None;
     let route = Route::of::<P>(request, storage);
     let direct_liveness = request.liveness && !P::meta().symmetry;
     let numbering =
@@ -288,7 +291,7 @@ fn begin<P: Spec>(
         && meta.init_error.is_none()
         && meta.init_generated == P::init().len() as u64
     {
-        return walk::search::<P>(w, mode, request.deadlock);
+        return walk::search::<P>(w, mode, request.deadlock, &mut seen.walk_fault);
     }
     let progress = claim_progress::<P>(mode, history.roots.len() as u64, seen.states.len());
     let Some(route) = route.filter(|_| meta.init_error.is_none() && meta.init_generated == history.roots.len() as u64) else {
