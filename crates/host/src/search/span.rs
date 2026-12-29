@@ -23,7 +23,7 @@ use super::route::Quiet;
 use super::visited::{IndexStop, Room, Visited};
 use crate::check_order::eval_action_props;
 use crate::generated::{Fp128, GenSink, Spec};
-use crate::liveness::claim::{Found, Next, Recorder, Steps};
+use crate::liveness::claim::{EdgeLayout, Found, Next, Prepared, Recorder, Steps};
 
 /// Successors a worker looks up together
 const BATCH: usize = 64;
@@ -153,6 +153,16 @@ enum To {
     Lost,
 }
 
+impl To {
+    fn discovery(&self, claims: &SpanClaims) -> Result<u32> {
+        match *self {
+            Self::Known(id) => Ok(u32::try_from(id)?),
+            Self::Claimed(slot) => claims.numbered(slot).ok_or_else(|| eyre!("checker error: a step to a state with no number")),
+            Self::Lost => Err(eyre!("checker error: a step to a state that was never claimed")),
+        }
+    }
+}
+
 /// A piece of the span one worker expanded
 struct Piece {
     /// Its place among the span's pieces, and its first row in the span
@@ -253,6 +263,7 @@ struct Worker<P: Spec> {
     sources: Vec<P::St>,
     edges: Vec<Edge<P::St>>,
     steps: Steps,
+    prepared: Prepared,
     packer: Packer,
     bits: Vec<u64>,
     scratch: FindScratch,
@@ -376,6 +387,7 @@ impl<P: Spec> Spans<P> {
             sources: Vec::new(),
             edges: Vec::new(),
             steps: Steps::default(),
+            prepared: Prepared::new(),
             packer: Packer::new(P::W),
             bits: vec![0; words],
             scratch: FindScratch::default(),
@@ -552,13 +564,14 @@ impl<P: Spec> Spans<P> {
         };
         let mut limit = cut.0.load(Ordering::Relaxed).min(rows.len() as u32);
         let mut end = if cut.0.load(Ordering::Relaxed) == NONE { End::Clean } else { End::Suspect };
-        if let Some((recorder, roots)) = live
-            && let Some(won) = &won
-            && let Some((row, step)) = self.record((recorder, roots), claims, &Expanded { made: &made, found: &found, won }, rows.start, states.len() as u32, limit)
-        {
-            (limit, end) = (row, End::Stepped(step));
+        if let Some((recorder, roots)) = live && let Some(won) = &won {
+            let expanded = Expanded { made: &made, found: &found, won };
+            expanded.number(claims, states.len() as u64, limit);
+            Self::prepare_edges(&self.workers[..most.min(pieces.len())], pool, claims, recorder.layout(), &made, rows.start, limit);
+            if let Some((row, step)) = self.record((recorder, roots), claims, &expanded, rows.start, limit) {
+                (limit, end) = (row, End::Stepped(step));
+            }
         }
-
         // size growth or spill by the winning states before `limit`, never by losing claims or
         // speculative rows past an earlier suspect
         let (to_insert, first_ids): (u64, Vec<u64>) = match &won {
@@ -781,25 +794,43 @@ impl<P: Spec> Spans<P> {
         won
     }
 
-    /// Records the rows before `limit` in the liveness graph, in order, whose first new state is
-    /// discovery `next`. The row where TLC's liveness step stops the search, with that step
+    fn prepare_edges(
+        workers: &[Mutex<Worker<P>>], pool: &mut Pool<'_, '_>, claims: &SpanClaims, layout: EdgeLayout,
+        made: &[(usize, Piece)], start: usize, limit: u32,
+    ) {
+        if limit == 0 {
+            return;
+        }
+        let next = AtomicUsize::new(0);
+        let made = &made[..made.partition_point(|(_, p)| p.first < limit)];
+        pool.share(workers.len().min(made.len()), &|_, took| loop {
+            let owner = next.fetch_add(1, Ordering::Relaxed);
+            let Some(worker) = workers.get(owner) else { break };
+            let mut worker = worker.lock().unwrap_or_else(PoisonError::into_inner);
+            worker.prepared.clear();
+            worker.steps.settle();
+            for (_, piece) in made.iter().filter(|(w, _)| *w == owner) {
+                took.set(true);
+                worker.prepare_edges(claims, layout, piece, start, limit);
+            }
+        });
+    }
+
+    /// Commits rows in discovery order up to the first failing liveness step.
     fn record(
         &self,
         (recorder, roots): (&mut Recorder<P>, u64),
         claims: &SpanClaims,
         expanded: &Expanded<'_, P::St>,
         start: usize,
-        mut next: u32,
         limit: u32,
     ) -> Option<(u32, Result<Next<P::St>>)> {
-        let mut kept: Vec<(u32, P::St)> = Vec::new();
         for ((owner, piece), won) in expanded.made.iter().zip(expanded.won) {
             let mut worker = self.workers[*owner].lock().unwrap_or_else(PoisonError::into_inner);
-            // an atom that raised is of a row from `limit` on
-            worker.steps.settle();
+            let Worker { rows, sources, steps, edges, prepared, .. } = &mut *worker;
             let found = &expanded.found[*owner][piece.found.clone()];
             let mut news = won.at.iter().enumerate().peekable();
-            for (i, counts) in worker.rows[piece.rows.clone()].windows(2).enumerate() {
+            for (i, counts) in rows[piece.rows.clone()].windows(2).enumerate() {
                 let row = piece.first + i as u32;
                 if row >= limit {
                     return None;
@@ -809,23 +840,17 @@ impl<P: Spec> Spans<P> {
                         let c = &found[c as usize];
                         // a raised atom of a later state waits for TLC's step on the state that found it
                         recorder.admit_with(&c.state, false, &won.atoms, n)?;
-                        claims.number(c.slot, u64::from(next));
-                        next += 1;
                     }
-                    kept.clear();
-                    for edge in &worker.edges[piece.edges + counts[0].kept as usize..piece.edges + counts[1].kept as usize] {
-                        let id = match edge.to {
-                            To::Known(id) => u32::try_from(id)?,
-                            To::Claimed(slot) => claims.numbered(slot).ok_or_else(|| eyre!("checker error: a step to a state with no number"))?,
-                            To::Lost => return Err(eyre!("checker error: a step to a state that was never claimed")),
-                        };
-                        recorder.alias(id, &edge.state)?;
-                        kept.push((id, edge.state));
+                    let kept = piece.edges(edges, counts).iter().map(|edge| Ok((edge.to.discovery(claims)?, edge.state)));
+                    if P::meta().view {
+                        for edge in kept.clone() {
+                            let (id, state) = edge?;
+                            recorder.alias(id, &state)?;
+                        }
                     }
                     let source = start + row as usize;
-                    let first = piece.steps + counts[0].kept as usize + i;
-                    let state = &worker.sources[piece.sources + i];
-                    recorder.expanded_with(u32::try_from(source)?, state, (source as u64) < roots, &kept, &worker.steps, first)
+                    let state = &sources[piece.sources + i];
+                    recorder.expanded_with(u32::try_from(source)?, state, (source as u64) < roots, kept, steps, prepared)
                 };
                 match step() {
                     Ok(Next::Passed) => {}
@@ -843,6 +868,28 @@ struct Expanded<'a, St> {
     made: &'a [(usize, Piece)],
     found: &'a [Vec<Candidate<St>>],
     won: &'a [Won],
+}
+
+impl<St> Expanded<'_, St> {
+    fn number(&self, claims: &SpanClaims, mut next: u64, limit: u32) {
+        for ((owner, piece), won) in self.made.iter().zip(self.won) {
+            let found = &self.found[*owner][piece.found.clone()];
+            for &i in &won.at {
+                let c = &found[i as usize];
+                if c.at.row() >= limit {
+                    return;
+                }
+                claims.number(c.slot, next);
+                next += 1;
+            }
+        }
+    }
+}
+
+impl Piece {
+    fn edges<'a, St>(&self, edges: &'a [Edge<St>], counts: &[Counts]) -> &'a [Edge<St>] {
+        &edges[self.edges + counts[0].kept as usize..self.edges + counts[1].kept as usize]
+    }
 }
 
 impl Won {
@@ -952,6 +999,16 @@ impl Commit<'_> {
 }
 
 impl<P: Spec> Worker<P> {
+    fn prepare_edges(&mut self, claims: &SpanClaims, layout: EdgeLayout, piece: &Piece, start: usize, limit: u32) {
+        let count = (limit - piece.first) as usize;
+        for (i, counts) in self.rows[piece.rows.clone()].windows(2).take(count).enumerate() {
+            let source = start + piece.first as usize + i;
+            let first = piece.steps + counts[0].kept as usize + i;
+            let ids = piece.edges(&self.edges, counts).iter().map(|edge| edge.to.discovery(claims));
+            self.prepared.push(layout, source, ids, &self.steps, first);
+        }
+    }
+
     /// Expands the states `ids`, rows of the span from `first` on. Returns `true` if at least
     /// one row ran before `cut`
     fn expand(&mut self, shared: &Shared<'_, P>, index: usize, first: u32, ids: Range<usize>) -> Result<bool> {
@@ -2372,41 +2429,35 @@ mod tests {
             words: 1.try_into().unwrap(),
             deadlock: false,
             liveness: false,
-            seen_states: false,
+            seen_states: true,
             search: Search::Bfs,
         };
         let sizes = Sizes { claims: 1 << 16, successors: 1 << 15, small: 0 };
-        let mut seen1 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
-        let exit1 = run_sized(
-            &mut seen1,
-            &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() },
-            Properties::Checked,
-            InitEvidence::Strict,
-            Some(sizes),
-        )
-        .unwrap();
-        let mut seen4 = Discoveries::<HighFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
-        let exit4 = run_sized(
-            &mut seen4,
-            &request,
-            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() },
-            Properties::Checked,
-            InitEvidence::Strict,
-            Some(sizes),
-        )
-        .unwrap();
-        HIGH_FANOUT_FIRST_ROW_FAIL.store(0, Ordering::Relaxed);
-
-        match (exit1, exit4) {
-            (SearchExit::Bfs(BfsExit::ExpansionStop(s1)), SearchExit::Bfs(BfsExit::ExpansionStop(s4))) => {
-                assert_eq!(s1.path.before, s4.path.before);
-                assert_eq!(s1.path.last.parent, 40, "must stop on row 40, not later violating rows 120/260");
-                assert_eq!(s1.path.last.parent, s4.path.last.parent);
-                assert_eq!(s1.failure, s4.failure);
+        let dir = std::env::temp_dir().join(format!("warpspec-overlap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected: Vec<_> = (0..=284).chain(10_000..13_950).chain([9_000_040]).map(|x| vec![x]).collect();
+        let mut reference = None;
+        for (table, slots, spill) in [
+            (Table::Exact, None, None),
+            (Table::Exact, std::num::NonZeroU64::new(4235), None),
+            (Table::Compact(1024.try_into().unwrap()), std::num::NonZeroU64::new(3950), None),
+            (Table::Exact, std::num::NonZeroU64::new(4235), Some((dir.clone(), 0))),
+        ] {
+            for threads in [1, 4] {
+                let storage = Storage { table, slots, workers: NonZeroUsize::new(threads), spill: spill.clone(), ..Default::default() };
+                let mut seen = Discoveries::<HighFanout>::new(&storage).unwrap();
+                let exit = run_sized(&mut seen, &request, &storage, Properties::Checked, InitEvidence::Strict, Some(sizes)).unwrap();
+                let SearchExit::Bfs(BfsExit::ExpansionStop(stop)) = exit else { panic!("{storage:?}: {exit:?}") };
+                assert_eq!(stop.path.last.parent, 40);
+                assert_eq!((stop.path.before.generated, stop.path.before.distinct), (4965, 4205));
+                assert_eq!(stop.path.last.emissions.len(), 51);
+                assert!(matches!(&stop.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv"));
+                assert_eq!(&stop, reference.get_or_insert_with(|| stop.clone()));
+                assert_eq!(seen.into_words().unwrap(), expected);
             }
-            other => panic!("expected matching ExpansionStop, got {other:?}"),
         }
+        std::fs::remove_dir_all(dir).unwrap();
+        HIGH_FANOUT_FIRST_ROW_FAIL.store(0, Ordering::Relaxed);
     }
 
     #[test]
