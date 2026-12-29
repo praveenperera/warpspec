@@ -2947,6 +2947,9 @@ pub mod claim {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Expansion {
+        /// Worker generations that have no successor occurrence.
+        #[serde(default)]
+        pub intermediates: u64,
         /// Discovery ID
         pub parent: u64,
         /// Search position
@@ -3738,6 +3741,7 @@ pub mod claim {
 
         fn visit(&mut self, visit: VisitInput<'a>, order: &mut Order) -> ResultOf<ExpansionDelta> {
             let VisitInput {
+                intermediates,
                 source,
                 from,
                 row,
@@ -3774,7 +3778,7 @@ pub mod claim {
                     require(*target == c.state)?;
                 }
             }
-            let deadlocked = self.request.deadlock && emissions.is_empty();
+            let deadlocked = self.request.deadlock && emissions.is_empty() && intermediates == 0;
             require(!deadlocked || end.is_some())?;
             let placement = match end {
                 None => VisitEnd::Settled,
@@ -3830,7 +3834,9 @@ pub mod claim {
                     ),
             )?;
             ExpansionDelta::from_visit(
-                size(emissions),
+                size(emissions)
+                    .checked_add(intermediates)
+                    .ok_or(ClaimError::Counts)?,
                 unchecked,
                 self.graph.found - before,
                 placement,
@@ -3902,6 +3908,7 @@ pub mod claim {
                 let stop = if i + 1 == h.rows.len() { end } else { None };
                 let delta = self.visit(
                     VisitInput {
+                        intermediates: row.intermediates,
                         source: parent,
                         from: source(row.parent, init.inserted),
                         row: i as u64,
@@ -4028,6 +4035,7 @@ pub mod claim {
 
             let parent_state = stop.end_state();
             let from = source(stop.last.parent, before.roots);
+            let intermediates = stop.last.intermediates;
             let emissions = &stop.last.emissions;
             let mut builds = Builds::default();
             let mut seen_new: HashSet<&'a [u64]> = HashSet::new();
@@ -4059,7 +4067,7 @@ pub mod claim {
                     require(*target == c.state)?;
                 }
             }
-            let deadlocked = self.request.deadlock && emissions.is_empty();
+            let deadlocked = self.request.deadlock && emissions.is_empty() && intermediates == 0;
             require(!deadlocked || end.is_some())?;
             let mut order = Order::default();
             let placement = match end {
@@ -4112,8 +4120,15 @@ pub mod claim {
                     }
                 }
             };
-            let delta = ExpansionDelta::from_visit(size(emissions), 0, inserted, placement)
-                .ok_or(ClaimError::Counts)?;
+            let delta = ExpansionDelta::from_visit(
+                size(emissions)
+                    .checked_add(intermediates)
+                    .ok_or(ClaimError::Counts)?,
+                0,
+                inserted,
+                placement,
+            )
+            .ok_or(ClaimError::Counts)?;
             let counts = bfs.expand(delta).ok_or(ClaimError::Counts)?;
             self.index.widest = self.index.widest.max(bfs.width());
             Ok(ClosingTotals::Bfs(counts))
@@ -4669,6 +4684,7 @@ pub mod claim {
     }
 
     struct VisitInput<'a> {
+        intermediates: u64,
         source: &'a [u64],
         from: ExpandedState,
         row: u64,

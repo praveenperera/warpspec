@@ -1318,6 +1318,7 @@ impl ActionId {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SendBroken {
+    pub in_compose: bool,
     pub action: Option<ActionId>,
     pub message: CheckError,
     pub cause: NextCause,
@@ -2411,6 +2412,7 @@ fn expand_one_parent<'p>(
                 out: Successors { buf: wbuf, entries },
                 count,
                 next_error: Some(SendBroken {
+                    in_compose: f.in_compose,
                     action: f.split.map(ActionId::of),
                     message,
                     cause,

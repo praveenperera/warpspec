@@ -385,8 +385,9 @@ pub(crate) fn application<'p>(
             Entry::Value | Entry::BoundInit | Entry::BoundNext => Ok(Application::Value),
             Entry::Init => gap("an unsupported action entry"),
         },
-        ExprKind::Compose(..)
-        | ExprKind::Enabled(_)
+        ExprKind::Compose(..) if entry == Entry::PartialNext => Ok(Application::Walk),
+        ExprKind::Enabled(_)
+        | ExprKind::Compose(..)
         | ExprKind::Temporal(..)
         | ExprKind::Fresh(_) => {
             if entry.evaluates_value() {
@@ -481,6 +482,26 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
         let search = prepared.admit()?;
+        let effects = EffectFacts::of(input, &graph);
+        let mut composition = false;
+        each_reached(input, &graph, &mut |_, expr| {
+            composition |= matches!(expr.kind, ExprKind::Compose(..));
+        });
+        if composition {
+            // A pure operand can be replayed to visit its paths in order. Include
+            // effects in actual arguments and captured definitions in this proof.
+            if effects.reached().any() {
+                return Err(DeclineReason::UnsupportedEffect {
+                    op: None,
+                    why: "effects during action composition".into(),
+                });
+            }
+            if !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty() {
+                return Err(DeclineReason::UnsupportedFeature {
+                    why: "action composition with checks on the outer step".into(),
+                });
+            }
+        }
         let (forms, frozen) = forms::variables(input, &search);
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {

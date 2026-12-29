@@ -1302,6 +1302,18 @@ impl<'m> Ctx<'m> {
                 }
                 None => bug("a witness outside a region of witnesses"),
             },
+            Action::Generate(Generated::Intermediate) => match self.role {
+                Role::Search => self.count_generated(b),
+                Role::Build | Role::BuildValue => self.emit_charged(b, warpspec_abi::DISABLED),
+                Role::Measure => Ok(()),
+                Role::Fault
+                | Role::LiveAtom(_)
+                | Role::InitialView
+                | Role::Check(_)
+                | Role::Atom(_)
+                | Role::Fingerprint
+                | Role::Region(_) => bug("intermediate outside a successor walk"),
+            },
             Action::Generate(Generated::Incomplete { .. }) => self.incomplete(b),
             Action::Generate(Generated::Complete { state, judge }) => {
                 self.complete(b, state)?;
@@ -1771,6 +1783,11 @@ impl<'m> Ctx<'m> {
     fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> LR<()> {
         let kind = match site {
             Some(s) => match self.l.sites.get(s.0 as usize) {
+                Some(fs)
+                    if matches!(fs.cause, crate::pipeline::types::SiteCause::ComposedModule) =>
+                {
+                    return self.fail_at(b, fs.fault(), warpspec_abi::COMPOSED_SITE);
+                }
                 Some(fs) => fs.fault(),
                 None => return bug("a check at an unknown site"),
             },
@@ -1791,6 +1808,10 @@ impl<'m> Ctx<'m> {
         } else {
             0
         };
+        self.fail_at(b, kind, at)
+    }
+
+    fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
         match &self.role {
             // leave faults to the real walk, in order with earlier candidates
             Role::Measure => Ok(b.ret(StagedVal::bool(true))?),

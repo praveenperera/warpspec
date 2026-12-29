@@ -2232,6 +2232,19 @@ impl<'a> Infer<'a, '_> {
         }
         let next = |next: ShapeId| Cx { next, ..cx };
         match &e.kind {
+            ExprKind::Compose(left, right) => {
+                // copyWith starts assigned slots at the corresponding source values.
+                // The right operand reads the left result but writes the original slots.
+                let mut seed = self.parts(cx.next);
+                for (slot, source) in seed.iter_mut().zip(self.parts(cx.now)) {
+                    if *slot != Shapes::BOTTOM {
+                        *slot = source;
+                    }
+                }
+                let seed = self.state(seed);
+                let now = self.act(left, next(seed))?;
+                self.act(right, Cx { now, ..cx }).map(next)
+            }
             ExprKind::And(xs) => {
                 let mut at = cx;
                 for x in xs {

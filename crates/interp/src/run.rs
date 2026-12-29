@@ -729,8 +729,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// Whether TLC's message stream needs the original runtime during search
     ///
-    /// A compiled claim has no temporal transcript or ordered effects. The JVM property
-    /// store that governs action composition and runtime lookups also stays on this machine
+    /// A compiled claim has no temporal transcript or ordered effects. Composition
+    /// itself only needs the JVM property included in the startup projection.
     pub fn needs_tlc_runtime(&self) -> bool {
         // the wire path has neither a TLC draw transcript nor initial and action property events
         if let Some(walk) = &self.phase.walk
@@ -746,7 +746,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             return true;
         }
         let runtime = |e: &Expr| match &e.kind {
-            ExprKind::Compose(..) => true,
             ExprKind::Builtin(b, _) => b.impure(),
             _ => false,
         };
@@ -1523,6 +1522,7 @@ mod tests {
                                 admission: Admission::New,
                             }],
                             rows: vec![Expansion {
+                                intermediates: 0,
                                 parent: 0,
                                 visit: Visit::Dequeue,
                                 emissions: vec![],
@@ -1673,6 +1673,7 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                         roots: vec![candidate(if change == "root" { 9 } else { 0 })],
                         rows: (0..2)
                             .map(|parent| Expansion {
+                                intermediates: 0,
                                 parent,
                                 visit: Visit::Dequeue,
                                 emissions: vec![Emission {

@@ -812,7 +812,8 @@ where
                 }
             }
             Candidate::Pruned { code: 0, .. } => {}
-            Candidate::Pruned { .. }
+            Candidate::Intermediate
+            | Candidate::Pruned { .. }
             | Candidate::BeforeInsertion { .. }
             | Candidate::Fault { .. }
             | Candidate::Overflow { .. }
@@ -996,10 +997,15 @@ fn passed_rows(rows: &[Vec<Edge>]) -> Result<Vec<Expansion>, DeviceStop> {
         .enumerate()
         .map(|(parent, row)| {
             Ok(Expansion {
+                intermediates: row
+                    .iter()
+                    .filter(|e| matches!(e.result, Candidate::Intermediate))
+                    .count() as u64,
                 parent: parent as u64,
                 visit: Visit::Dequeue,
                 emissions: row
                     .iter()
+                    .filter(|e| !matches!(e.result, Candidate::Intermediate))
                     .map(|e| Ok(emission(e, passed(&e.result)?)))
                     .collect::<Result<_, DeviceStop>>()?,
             })
@@ -1090,7 +1096,8 @@ fn passed(c: &Candidate<Admission>) -> Result<ClaimCandidate, DeviceStop> {
             },
         ),
         Candidate::Pruned { state, code: 0 } => (state, ClaimAdmission::Pruned),
-        Candidate::Kept { .. }
+        Candidate::Intermediate
+        | Candidate::Kept { .. }
         | Candidate::Pruned { .. }
         | Candidate::BeforeInsertion { .. }
         | Candidate::Fault { .. }
@@ -1265,7 +1272,7 @@ fn init_failure(
             }),
             bits: ERR_ENCODING,
         },
-        Candidate::Kept { .. } | Candidate::Pruned { .. } => {
+        Candidate::Intermediate | Candidate::Kept { .. } | Candidate::Pruned { .. } => {
             return Err(Evidence::Ordered("Init ended at a state that passed").into());
         }
     };
@@ -1334,6 +1341,7 @@ fn expansion_failure(
                 return Err(Evidence::Ordered("a deadlock with successors").into());
             }
             rows.push(Expansion {
+                intermediates: 0,
                 parent,
                 visit: Visit::Dequeue,
                 emissions: Vec::new(),
@@ -1352,10 +1360,15 @@ fn expansion_failure(
                 .ok_or(Evidence::Ordered("a successor failure with no build"))?;
             let mut emissions = prefix
                 .iter()
+                .filter(|e| !matches!(e.result, Candidate::Intermediate))
                 .map(|e| Ok(emission(e, passed(&e.result)?)))
                 .collect::<Result<Vec<_>, DeviceStop>>()?;
             let failure = successor(request, failing, &mut emissions)?;
             rows.push(Expansion {
+                intermediates: prefix
+                    .iter()
+                    .filter(|e| matches!(e.result, Candidate::Intermediate))
+                    .count() as u64,
                 parent,
                 visit: Visit::Dequeue,
                 emissions,
@@ -1439,7 +1452,7 @@ fn successor(
             },
             bits: ERR_ENCODING,
         },
-        Candidate::Kept { .. } | Candidate::Pruned { .. } => {
+        Candidate::Intermediate | Candidate::Kept { .. } | Candidate::Pruned { .. } => {
             return Err(Evidence::Ordered("the walk ended at a successor that passed").into());
         }
     })

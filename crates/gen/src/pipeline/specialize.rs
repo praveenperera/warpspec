@@ -725,6 +725,8 @@ pub(crate) struct Spec<'a> {
     held: HashMap<TempId, ShapeId>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
+    /// Unprimed source while specializing a right operand.
+    intermediate: Option<St<'a>>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
@@ -829,6 +831,7 @@ impl<'a> Spec<'a> {
             vars: Vec::new(),
             held: HashMap::new(),
             fixed: HashMap::new(),
+            intermediate: None,
             frames: env::FrameAlloc::default(),
             changes: None,
             primed_reads: Vec::new(),

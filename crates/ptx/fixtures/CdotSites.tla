@@ -5,7 +5,7 @@
 EXTENDS Integers
 VARIABLES x, y
 Init == x \in 0..1 /\ y \in 0..1
-Comp == x = 0 /\ ((x' = 2 /\ y' = 1 \div y) \cdot (x' = 3 /\ y' = 0))
+Comp == x = 0 /\ ((x' = 2 /\ y' = 1 \div y) \cdot (x' = x + 1 /\ y' = 0))
 Part == x = 1 /\ x' = 3
 Next == Comp \/ Part
 ====

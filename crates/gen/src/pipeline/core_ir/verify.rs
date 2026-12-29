@@ -1164,6 +1164,10 @@ impl Verifier<'_> {
                 v.loops -= 1;
                 res
             }),
+            Action::Generate(Generated::Intermediate) if r == Region::NextBody => Ok(()),
+            Action::Generate(Generated::Intermediate) => Err(CoreVerifyError::Candidate(
+                "intermediate outside Next".into(),
+            )),
             Action::Generate(Generated::Incomplete { assigned, site }) => {
                 if assigned.len() != self.p.vars || assigned.iter().all(Option::is_some) {
                     return Err(CoreVerifyError::Candidate(format!(

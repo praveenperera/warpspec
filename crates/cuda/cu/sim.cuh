@@ -112,6 +112,7 @@ struct WsSimSink {
     template <unsigned long long N>
     WS_FN bool trace_build(ws_u32 k, ws_u32 j, ws_u32 o, ws_u32 c, ws_u64 at_site, const ws_array<ws_u64, N>& from,
                            const State& t) {
+        if (o == TRACED_INTERMEDIATE) return false;
         // a drawn copy alone cannot name the emissions of its build before it
         if ((o != TRACED_KEPT && o != TRACED_PRUNED) || j != 1u) {
             lost = true;
@@ -200,6 +201,7 @@ struct WsSimSink {
     template <unsigned long long N>
     WS_FN bool trace_build(ws_u32 k, ws_u32 j, ws_u32 o, ws_u32 c, ws_u64 at_site, const ws_array<ws_u64, N>& from,
                            const State& t) {
+        if (o == TRACED_INTERMEDIATE) return false;
         // the walk stops at a build that raised, so what other actions hold is unknown
         if (o != TRACED_KEPT && o != TRACED_PRUNED) {
             lost = true;

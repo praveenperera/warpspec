@@ -671,6 +671,8 @@ pub struct FaultSite {
 /// What reaching a [`FaultSite`] means
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiteCause {
+    /// A module evaluation error in a composed action.
+    ComposedModule,
     /// TLC raises this error here
     Fault(FaultKind),
     /// The compiled model does not know TLC's answer past here, so the run stops without one
@@ -686,6 +688,7 @@ impl FaultSite {
     /// no report takes for an error of the model
     pub fn fault(&self) -> FaultKind {
         match self.cause {
+            SiteCause::ComposedModule => FaultKind::new(FaultCause::ModuleError, FaultStage::Next),
             SiteCause::Fault(fault) => fault,
             SiteCause::Trap { reason, stage } => FaultKind::new(FaultCause::Trap(reason), stage),
         }
@@ -1786,6 +1789,7 @@ pub fn feed_compiler_input(
     }
 
     let CompilerView {
+        jvm,
         identity,
         program: _,
         plan: _,
@@ -1804,6 +1808,7 @@ pub fn feed_compiler_input(
     } = &**input;
 
     bytes(sink, identity.name.as_bytes());
+    sink(&[u8::from(jvm.cdot_disabled().is_some())]);
     let CanonStartup {
         tree,
         cfg,
