@@ -90,7 +90,7 @@ pub(super) enum Cont<'a> {
     /// Start the right action with the original partial successor.
     Compose(&'a Expr, Env<'a>, St<'a>, Rc<Cont<'a>>),
     /// Unprimed reads in this walk come from a completed left path.
-    From(St<'a>, Rc<Cont<'a>>),
+    From(Rc<Cont<'a>>),
     /// The path is a witness of the ENABLED it searches
     Found,
     /// The end of the body of a universal action, which found this many variables assigned
@@ -110,24 +110,6 @@ impl<'a> Cont<'a> {
             at = tail;
         }
         at.clone()
-    }
-
-    fn source(&self) -> Option<&St<'a>> {
-        let mut at = self;
-        loop {
-            match at {
-                Self::From(st, _) => return Some(st),
-                Self::Then(_, _, rest)
-                | Self::Changed(_, _, rest)
-                | Self::Unchanged(_, _, _, rest) => at = rest,
-                Self::Done
-                | Self::Collect
-                | Self::Count
-                | Self::Compose(..)
-                | Self::Found
-                | Self::Passed(_) => return None,
-            }
-        }
     }
 
     /// Tool.getNextStates passes the remaining conjuncts to both walks.
@@ -389,43 +371,22 @@ impl<'a> Spec<'a> {
         match &*k {
             Cont::Done => self.candidate(st),
             Cont::Collect => Ok(Action::Disabled),
-            Cont::Count => {
-                // Worker.incrementStatesGenerated counts every entry, even duplicates.
-                // Prune the already checked source so the intermediate value never
-                // reaches a check. This still occupies an emission during replay.
-                let state = (0..self.vars())
-                    .map(|i| {
-                        let v = VarId::from_index(i);
-                        self.bind(CoreExpr::ReadVar(v), self.var_sort(v))
-                    })
-                    .collect();
-                Ok(Action::Generate(Generated::Complete {
-                    state,
-                    judge: Judge::Prune,
-                }))
-            }
+            Cont::Count => Ok(Action::Generate(Generated::Intermediate)),
             Cont::Compose(right, env, output, rest) => {
                 if st.primed.iter().any(Option::is_none) {
                     return unsupported("a partially assigned intermediate state");
                 }
-                let mid = St {
-                    mode: Mode::Candidate,
-                    ..st
-                };
-                let k = rest.ending(Rc::new(Cont::From(mid, rest.terminal())))?;
-                let first = self.b.sites().len();
-                let action = self.scoped(right, env, k, output.clone())?;
-                // Candidate evaluates unprimed expressions against the intermediate
-                // slots. It cannot resolve a prime hidden inside such an expression.
-                if self.b.sites()[first..]
-                    .iter()
-                    .any(|s| s.fault().cause() == FaultCause::UndefinedIdent)
-                {
-                    return unsupported("an unresolved prime in a composed action");
-                }
-                Ok(action)
+                // Keep primed reads on the output and isolate cached local values
+                // from the previous unprimed state.
+                let k = rest.ending(Rc::new(Cont::From(rest.terminal())))?;
+                let previous = self.intermediate.replace(st);
+                let names = std::mem::take(&mut self.names);
+                let action = self.scoped(right, env, k, output.clone());
+                self.names = names;
+                self.intermediate = previous;
+                action
             }
-            Cont::From(_, rest) => self.next_conj(rest.clone(), st),
+            Cont::From(rest) => self.next_conj(rest.clone(), st),
             Cont::Found => Ok(Action::Found),
             Cont::Passed(n) => match st.primed.iter().flatten().count() == *n {
                 true => Ok(Action::Found),
@@ -434,7 +395,7 @@ impl<'a> Spec<'a> {
                 }
             },
             Cont::Changed(v, env, rest) => {
-                if rest.source().is_some() {
+                if self.intermediate.is_some() {
                     return unsupported("an action subscript evaluated on an intermediate state");
                 }
                 let same = self.action_comparison(v, env, &st)?;
@@ -475,7 +436,7 @@ impl<'a> Spec<'a> {
                 return self.guard_value(e, env, k, st);
             }
             Application::Function(f, args) => {
-                if k.source().is_some() {
+                if self.intermediate.is_some() {
                     return unsupported("a function action on an intermediate state");
                 }
                 let built = self.constructor(f, env);
@@ -493,7 +454,7 @@ impl<'a> Spec<'a> {
                 key,
                 body,
             } => {
-                if k.source().is_some() {
+                if self.intermediate.is_some() {
                     return unsupported("a kept function action on an intermediate state");
                 }
                 self.kept_once(body, &st)?;
@@ -527,9 +488,7 @@ impl<'a> Spec<'a> {
                 return unsupported("a value without an action entry");
             }
         }
-        let source = k.source();
-        let read = source.unwrap_or(&st);
-        if source.is_none()
+        if self.intermediate.is_none()
             && let Some(holds) = self.guard_test(e, env, &k, &st)?
         {
             return self.guarded(holds, k, st);
@@ -555,7 +514,7 @@ impl<'a> Spec<'a> {
                 self.act(body, &env, k, st)
             }
             ExprKind::If(c, a, b) => {
-                let c = self.truth(c, env, read, "an IF condition")?;
+                let c = self.truth(c, env, &st, "an IF condition")?;
                 match static_bool(&c) {
                     Some(true) => self.act(a, env, k, st),
                     Some(false) => self.act(b, env, k, st),
@@ -574,7 +533,7 @@ impl<'a> Spec<'a> {
             ExprKind::Implies(a, b) => {
                 // TLC walks the consequent only where the antecedent holds, and goes on with
                 // the path where it does not
-                let c = self.truth(a, env, read, "an implication")?;
+                let c = self.truth(a, env, &st, "an implication")?;
                 match static_bool(&c) {
                     Some(true) => self.act(b, env, k, st),
                     Some(false) => self.next_conj(k, st),
@@ -606,13 +565,7 @@ impl<'a> Spec<'a> {
             },
             ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
-                    let rhs_state = if matches!(rhs.kind, ExprKind::Primed(_) | ExprKind::Prime(_))
-                    {
-                        &st
-                    } else {
-                        read
-                    };
-                    let x = self.value(rhs, env, rhs_state)?;
+                    let x = self.value(rhs, env, &st)?;
                     let binding = self.binding(Given::Value, rhs, env, &st);
                     self.assign(v, x, &binding, k, st)
                 }
@@ -620,7 +573,7 @@ impl<'a> Spec<'a> {
             },
             ExprKind::In(lhs, set) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
-                    let s = self.stream(set, env, read)?;
+                    let s = self.stream(set, env, &st)?;
                     let binding = self.binding(Given::Part, set, env, &st);
                     self.assign_in(v, s, &binding, k, st)
                 }
@@ -630,7 +583,7 @@ impl<'a> Spec<'a> {
                 // `x' \subseteq S` assigns `x'` each subset of S, as `x' \in SUBSET S`
                 match self.target(&args[0], env, &st)? {
                     Some(v) if st.primed[v.index()].is_none() => {
-                        let s = self.subsets(&args[1], env, read, id)?;
+                        let s = self.subsets(&args[1], env, &st, id)?;
                         let binding = self.binding(Given::Part, &args[1], env, &st);
                         self.assign_in(v, s, &binding, k, st)
                     }
@@ -652,7 +605,15 @@ impl<'a> Spec<'a> {
             ExprKind::AngleAct(a, v) => {
                 self.act(a, env, Rc::new(Cont::Changed(v, env.clone(), k)), st)
             }
-            ExprKind::Compose(a, b) => self.compose(a, b, env, k, st),
+            ExprKind::Compose(a, b) => {
+                if let Some(why) = self.input.jvm.cdot_disabled() {
+                    return Ok(Action::Raise(self.site(FaultCause::EvalError, why, id)));
+                }
+                let first = self.b.sites().len();
+                let action = self.compose(a, b, env, k, st)?;
+                self.b.composed_since(first);
+                Ok(action)
+            }
             ExprKind::Temporal(..) | ExprKind::Enabled(_) => {
                 unsupported("a temporal or ENABLED form in an action")
             }
@@ -740,7 +701,7 @@ impl<'a> Spec<'a> {
         for (i, slot) in seed.primed.iter_mut().enumerate() {
             if slot.is_some() {
                 let v = VarId::from_index(i);
-                *slot = match k.source() {
+                *slot = match &self.intermediate {
                     Some(mid) => mid.primed[i].clone(),
                     None => Some(
                         Binding::Stored.bind(self.bind(CoreExpr::ReadVar(v), self.var_sort(v))),
@@ -751,10 +712,6 @@ impl<'a> Spec<'a> {
         let outer = matches!(*k.terminal(), Cont::Done);
         let left = |s: &mut Self, end| {
             let end = Rc::new(end);
-            let end = match k.source() {
-                Some(mid) => Rc::new(Cont::From(mid.clone(), end)),
-                None => end,
-            };
             s.scoped(a, env, k.ending(end)?, seed.clone())
         };
         let mut paths = Vec::new();
@@ -798,7 +755,7 @@ impl<'a> Spec<'a> {
                 ),
             };
         };
-        let c = self.truth(p, env, k.source().unwrap_or(&st), "a CASE guard")?;
+        let c = self.truth(p, env, &st, "a CASE guard")?;
         match static_bool(&c) {
             Some(true) => self.act(x, env, k, st),
             Some(false) => self.act_case(rest, other, env, k, st, e),
@@ -844,9 +801,10 @@ impl<'a> Spec<'a> {
             return self.act(arg.expr, &arg.env, k, st);
         }
         // the formula requires a Boolean even when the first use accepted any value
-        let Some(value) = at.and_then(|f| f.id()).and_then(|frame| {
-            self.cached_local(frame, slot.idx, k.source().unwrap_or(&st), Demand::Value)
-        }) else {
+        let Some(value) = at
+            .and_then(|f| f.id())
+            .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Value))
+        else {
             if self.repeatable_guard(arg.expr, &arg.env, &st)? {
                 return self.guard_value(arg.expr, &arg.env, k, st);
             }
@@ -858,24 +816,7 @@ impl<'a> Spec<'a> {
 
     /// An action that is a value: its Boolean guards the rest of the path
     fn guard_value(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
-        if let Some(mid) = k.source()
-            && let ExprKind::Eq(lhs, rhs) = &e.kind
-            && matches!(lhs.kind, ExprKind::Primed(_))
-        {
-            let x = self.value(lhs, env, &st)?;
-            let y = self.value(
-                rhs,
-                env,
-                if matches!(rhs.kind, ExprKind::Primed(_) | ExprKind::Prime(_)) {
-                    &st
-                } else {
-                    mid
-                },
-            )?;
-            let holds = self.eq(x, y, Some(e.id()))?;
-            return self.guarded(holds, k, st);
-        }
-        let v = self.truth(e, env, k.source().unwrap_or(&st), "an action")?;
+        let v = self.truth(e, env, &st, "an action")?;
         self.guarded(v, k, st)
     }
 
@@ -1039,7 +980,7 @@ impl<'a> Spec<'a> {
     ) -> A {
         let id = Some(e.id());
         let domains = if st.mode.action() {
-            self.bind_domains(binds, env, k.source().unwrap_or(&st), id)?
+            self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
             let sets = self.bind_sets(binds, env, &st, id)?;
@@ -1091,7 +1032,7 @@ impl<'a> Spec<'a> {
     ) -> A {
         let id = Some(e.id());
         let domains = if st.mode.action() {
-            self.bind_domains(binds, env, k.source().unwrap_or(&st), id)?
+            self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
             (self.bind_sets(binds, env, &st, id)?.into_iter())
@@ -1099,7 +1040,7 @@ impl<'a> Spec<'a> {
                 .collect()
         };
         let Some(statics) = static_domains(&domains) else {
-            if k.source().is_some() {
+            if self.intermediate.is_some() {
                 return unsupported("a dynamic universal on an intermediate state");
             }
             return self.forall_loop((binds, domains), body, env, k, st, id);
@@ -1112,7 +1053,7 @@ impl<'a> Spec<'a> {
         let Some((first, rest)) = envs.split_first() else {
             return self.next_conj(k, st);
         };
-        if k.source().is_none()
+        if self.intermediate.is_none()
             && let Some(factors) = self.guard_factors(body, first, rest, &st)?
         {
             if !k.generates() {
@@ -1274,7 +1215,7 @@ impl<'a> Spec<'a> {
         }
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
-                Same::Var(v) if let Some(mid) = k.source() => (
+                Same::Var(v) if let Some(mid) = &self.intermediate => (
                     *v,
                     mid.primed[v.index()]
                         .as_ref()
@@ -1292,7 +1233,7 @@ impl<'a> Spec<'a> {
                 }
                 Same::Apart(v, sub, env) => (*v, self.value(sub, env, &st)?),
                 Same::Whole(x, env) => {
-                    if k.source().is_some() {
+                    if self.intermediate.is_some() {
                         return unsupported("UNCHANGED of an expression on an intermediate state");
                     }
                     let same = self.action_comparison(x, env, &st)?;

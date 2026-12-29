@@ -301,6 +301,8 @@ impl<'s> CompilerInput<'s> {
 
 /// What a compiler reads of a run's startup. A view alone is not a compiler input
 pub struct CompilerView<'s> {
+    /// JVM properties in effect for this check.
+    pub jvm: &'s crate::JvmProperties,
     /// Identity shared by projections of this exact snapshot
     pub identity: &'s StartupIdentity,
     /// The resolved spec

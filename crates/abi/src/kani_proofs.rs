@@ -50,10 +50,18 @@ fn raw_build() {
     let first_word: u64 = kani::any();
     let decoded = packed::decode_build(raw);
     let count = raw / 4;
-    let disabled = raw % 4 == 2;
+    let disabled = raw == packed::DISABLED;
+    let intermediate = raw % 4 == 2 && count > 0;
     let overflow = raw % 4 == 3;
     let fork = !disabled && count == 0;
-    assert!(decoded.outcome == outcome(raw % 4));
+    assert!(
+        decoded.outcome
+            == if intermediate {
+                BuildOutcome::Intermediate
+            } else {
+                outcome(raw % 4)
+            }
+    );
     assert!(decoded.outcome == packed::build_outcome(raw));
     assert!(packed::build_raw_count(raw) == count);
     assert!(decoded.copies == if disabled { 0 } else { count.max(1) });
@@ -64,7 +72,7 @@ fn raw_build() {
     let site = if overflow { first_word } else { FORK_SITE };
     assert!(decoded.overflow_site(first_word) == site);
     assert!(packed::build_overflow_site(raw, first_word) == site);
-    kani::cover!(disabled && count > 0);
+    kani::cover!(intermediate);
     kani::cover!(fork && !overflow);
 }
 

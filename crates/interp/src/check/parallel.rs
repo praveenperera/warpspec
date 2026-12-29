@@ -496,6 +496,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Some(EarlyStop::Failure(
                         Box::new(Failure::Next(Broken {
                             from: i,
+                            in_compose: false,
                             action: Some(name),
                             message,
                             cause,
@@ -560,6 +561,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             return Ok(Some(EarlyStop::Failure(
                 Box::new(Failure::Next(Broken {
                     from: i,
+                    in_compose: b.in_compose,
                     action: action.map(|a| a.name),
                     message: b.message,
                     cause: b.cause,

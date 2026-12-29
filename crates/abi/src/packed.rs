@@ -145,7 +145,7 @@ pub const SPEC_ERRORS: u64 = ERR_DEADLOCK | ERR_INVARIANT | ERR_ENCODING;
 /// Liveness kernel fairness need kind: action disabled.
 pub const NEED_DISABLED: u64 = 1;
 
-/// Low 2-bit outcome of a slot `build` call.
+/// Decoded outcome of a slot `build` call.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuildOutcome {
@@ -153,6 +153,8 @@ pub enum BuildOutcome {
     Constrained = CONSTRAINED,
     Disabled = DISABLED,
     Overflow = OVERFLOW,
+    /// A positive count with no successor or check.
+    Intermediate = (1 << COUNT_SHIFT) | DISABLED,
 }
 
 impl BuildOutcome {
@@ -161,6 +163,7 @@ impl BuildOutcome {
         match bits & OUTCOME_MASK {
             BUILT => Self::Built,
             CONSTRAINED => Self::Constrained,
+            DISABLED if bits != DISABLED => Self::Intermediate,
             DISABLED => Self::Disabled,
             _ => Self::Overflow,
         }
@@ -205,19 +208,21 @@ impl DecodedBuild {
 /// Packs `(outcome, count)` into `(packed_count << 2) | outcome`.
 ///
 /// - For [`BuildOutcome::Disabled`], returns `DISABLED` (`count` is ignored).
+/// - Intermediate count overflow uses the generic fork sentinel, since a zero count means disabled.
 /// - For any other outcome, if `count == 0` or `count > MULT_MAX`, the upper 30 bits are
 ///   encoded as `0` (the fork-overflow sentinel).
 #[inline]
 pub const fn pack_build(outcome: BuildOutcome, count: u32) -> u32 {
     match outcome {
         BuildOutcome::Disabled => DISABLED,
+        BuildOutcome::Intermediate if count == 0 || count > MULT_MAX => BUILT,
         _ => {
             let packed = if count == 0 || count > MULT_MAX {
                 0
             } else {
                 count
             };
-            (packed << COUNT_SHIFT) | outcome.to_bits()
+            (packed << COUNT_SHIFT) | (outcome.to_bits() & OUTCOME_MASK)
         }
     }
 }
@@ -308,7 +313,9 @@ fn packed_count_preserves_outcome() {
     let count = multiply_copies(a, b);
     assert_eq!(u64::from(count), product.min(u64::from(MULT_MAX) + 1));
     let raw = pack_build(outcome, count);
-    assert_eq!(build_outcome(raw), outcome);
+    if outcome != BuildOutcome::Intermediate || (1..=MULT_MAX).contains(&count) {
+        assert_eq!(build_outcome(raw), outcome);
+    }
     let enabled = outcome != BuildOutcome::Disabled;
     let fits = product > 0 && product <= u64::from(MULT_MAX);
     assert_eq!(build_is_fork_overflow(raw), enabled && !fits);

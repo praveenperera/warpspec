@@ -69,6 +69,7 @@ fn ordered_record() {
         },
         _ if b.fork_overflow => Outcome::Fork,
         Kind::Constrained => Outcome::Pruned { code },
+        Kind::Intermediate => Outcome::Intermediate,
         Kind::Built => Outcome::Kept,
         Kind::Disabled => unreachable!(),
     };
@@ -88,6 +89,7 @@ fn ordered_record() {
         Candidate::Pruned { code: c, .. } => {
             assert!(kind == Kind::Constrained && count == 1 && c == code);
         }
+        Candidate::Intermediate => assert!(kind == Kind::Intermediate && count == 1),
         Candidate::Kept { .. } => {
             assert!(kind == Kind::Built && count == 1);
         }

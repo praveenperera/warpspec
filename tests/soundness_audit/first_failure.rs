@@ -393,7 +393,9 @@ fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
             (2u64, 3u64),
             [json!({"x": 0}), json!({"x": 2})],
             false,
-            Some(Decline::Generation("an unsupported action entry")),
+            Some(Decline::Generation(
+                "action composition with checks on the outer step",
+            )),
         ),
     ];
     for b in BACKENDS.into_iter().chain(["interp"]) {
@@ -882,7 +884,6 @@ fn trace_selection_respects_pruned_and_kept_emission_order() {
         name: &'static str,
         tla: &'static str,
         cfg: &'static str,
-        decline: Option<Decline>,
         totals: (u64, u64, u64, u64),
         trace: Vec<Value>,
     }
@@ -902,7 +903,6 @@ Bound == x # 3
 ====
 "#,
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
-            decline: Some(Decline::Generation("an unsupported action entry")),
             totals: (6, 1, 0, 1),
             trace: vec![json!({"x": 0, "y": 0}), json!({"x": 3, "y": 1})],
         },
@@ -918,7 +918,6 @@ Bound == x # 3
 ====
 "#,
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
-            decline: None,
             totals: (2, 2, 0, 2),
             trace: vec![json!({"x": 0, "y": 0}), json!({"x": 4, "y": 0})],
         },
@@ -938,7 +937,6 @@ Bound == x # 3
 ====
 "#,
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\n",
-            decline: None,
             totals: (4, 3, 1, 2),
             trace: vec![
                 json!({"x": 0, "y": 0}),
@@ -970,18 +968,12 @@ Bound == x # 3
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for c in &cases {
             for extra in modes {
-                if extra.contains(&"--compact")
-                    && (b == "interp" || (b == AUTO_COLD && c.decline.is_some()))
-                {
+                if extra.contains(&"--compact") && b == "interp" {
                     continue;
                 }
                 let _ = std::fs::remove_dir_all(spill);
                 let (code, v) = check(dir.path(), c.name, c.tla, c.cfg, b, extra);
                 let at = format!("{} {b} {extra:?}: {v}", c.name);
-                if let Some(why) = c.decline.filter(|_| forces_compiled(b)) {
-                    assert_declined(&at, code, &v, why);
-                    continue;
-                }
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}");
                 let s = closing(&v);

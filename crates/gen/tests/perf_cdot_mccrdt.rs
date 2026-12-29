@@ -36,6 +36,17 @@ fn cli() -> &'static Path {
 }
 
 fn check(body: &str, cfg: &str, exit: i32, counts: (u64, u64, u64), trace: &[i64]) {
+    check_mode(body, cfg, exit, counts, trace, &[]);
+}
+
+fn check_mode(
+    body: &str,
+    cfg: &str,
+    exit: i32,
+    counts: (u64, u64, u64),
+    trace: &[i64],
+    opts: &[&str],
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -70,6 +81,7 @@ fn check(body: &str, cfg: &str, exit: i32, counts: (u64, u64, u64), trace: &[i64
                     "--json",
                 ])
                 .args(storage)
+                .args(opts)
                 .env("WARPSPEC_NO_GPU", "1")
                 .output()
                 .unwrap();
@@ -102,7 +114,7 @@ fn check(body: &str, cfg: &str, exit: i32, counts: (u64, u64, u64), trace: &[i64
                     12 => assert_eq!(v["violation"]["property"], "Inv", "{at}"),
                     14 => assert_eq!(v["error"]["kind"], "assert", "{at}"),
                     255 => assert_eq!(v["error"]["kind"], "composed_evaluation", "{at}"),
-                    75 => assert_eq!(v["result"], "error", "{at}"),
+                    75 => assert_eq!(v["error"]["kind"], "next_evaluation", "{at}"),
                     _ => panic!("{at}"),
                 }
             }
@@ -121,6 +133,14 @@ Even == x % 2 = 0
 Inv == x < 4";
     check(body, "INVARIANT Even", 0, (5, 3, 3), &[]);
     check(body, "INVARIANT Even Inv", 12, (5, 3, 3), &[0, 2, 4]);
+    check_mode(
+        body,
+        "INVARIANT Even Inv",
+        12,
+        (5, 3, 3),
+        &[0, 2, 4],
+        &["--continue"],
+    );
 }
 
 #[test]
@@ -177,9 +197,9 @@ fn partial_successor_and_primed_reads() {
         r"VARIABLES x, y, z
 Init == x = 0 /\ y = 0 /\ z = 0
 A == x' = 1 /\ UNCHANGED z
-B == x' = x + y /\ z' = x'
+B == x' = x + y /\ z' = x' + x
 Next == x = 0 /\ y' = 2 /\ (A \cdot B)
-Inv == x = 0 \/ (x = 1 /\ y = 2 /\ z = 1)",
+Inv == x = 0 \/ (x = 1 /\ y = 2 /\ z = 2)",
         "INVARIANT Inv",
         0,
         (3, 2, 2),
@@ -195,7 +215,6 @@ fn declines_effects_and_non_generating_contexts() {
         (r"ENABLED (A \cdot B) /\ UNCHANGED x", ""),
         (r"A \cdot B", "ACTION_CONSTRAINT Step"),
         (r"A \cdot B", "PROPERTY Safe"),
-        (r"A \cdot B", "INVARIANT Valid"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -210,7 +229,6 @@ A == x' = 1
 B == x' = 0
 Step == x' = x
 Safe == [][Step]_x
-Valid == x = 0
 Next == {next}
 ====
 "
@@ -235,7 +253,6 @@ Next == {next}
                     "1",
                     "--json",
                 ])
-                .args((cfg == "INVARIANT Valid").then_some("--continue"))
                 .output()
                 .unwrap();
             let report: Value = serde_json::from_slice(&out.stdout).unwrap();

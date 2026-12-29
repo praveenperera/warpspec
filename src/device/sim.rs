@@ -483,7 +483,7 @@ impl Tried {
     /// Whether the build gave no successor, so the row ends at it
     fn failed(&self) -> bool {
         match self.result {
-            Candidate::Kept { .. } | Candidate::Pruned { .. } => false,
+            Candidate::Intermediate | Candidate::Kept { .. } | Candidate::Pruned { .. } => false,
             Candidate::BeforeInsertion { .. }
             | Candidate::Fault { .. }
             | Candidate::Overflow { .. }
@@ -504,6 +504,7 @@ fn take_step(
     let mut emissions = EmissionCounter::default();
     let builds = row
         .into_iter()
+        .filter(|b| !matches!(b.result, Candidate::Intermediate))
         .map(|b| {
             let action = *meta.tlc_action_ids.get(b.slot as usize)?;
             let occurrence = emissions.next(action, b.slot, &b.cursor, b.copy)?;
@@ -534,6 +535,7 @@ fn take_step(
         let mut kept = Vec::new();
         for Tried { occurrence, result } in group {
             let (state, code, fate) = match result {
+                Candidate::Intermediate => unreachable!("no simulation successor"),
                 Candidate::Kept { state, code, .. } => (state, code, Fate::Kept),
                 Candidate::Pruned { state, code } => (state, code, Fate::Pruned),
                 Candidate::Fault { site, raised, .. } => {

@@ -263,6 +263,7 @@ impl<St: Copy> Expansion<St> {
     }
 
     fn push(&mut self, id: u32, copies: u32, outcome: BuildOutcome, state: &St) -> Result<()> {
+        if outcome == BuildOutcome::Intermediate { return Ok(()); }
         let action = self.action(id, copies)?;
         // repeated kept copies have the same fingerprint, so only the first can be new
         let failed = match outcome {
@@ -271,7 +272,7 @@ impl<St: Copy> Expansion<St> {
                 action.members.push(Member::Kept(*state));
                 return Ok(());
             }
-            BuildOutcome::Pruned { code: 0 } => return Ok(()),
+            BuildOutcome::Intermediate | BuildOutcome::Pruned { code: 0 } => return Ok(()),
             BuildOutcome::Pruned { code } => match PrunedCheck::from_code(code) {
                 Some(PrunedCheck::Invariant { code, .. }) => {
                     action.members.push(Member::Pruned(code));
@@ -350,7 +351,7 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
                     }
                     prefix = rest;
                 }
-                BuildOutcome::Pruned { code: 0 } => {}
+                BuildOutcome::Intermediate | BuildOutcome::Pruned { code: 0 } => {}
                 BuildOutcome::Pruned { code } => interrupted = Some(Interruption::Pruned(code)),
                 BuildOutcome::Failed { .. } | BuildOutcome::Fork => interrupted = Some(Interruption::Build),
             }

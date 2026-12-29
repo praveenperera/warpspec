@@ -434,8 +434,6 @@ pub(crate) fn application<'p>(
 /// What holds of every run of the check, read from its syntax and startup's values
 pub struct ProgramFacts<'i, 's> {
     input: &'i CompilerInput<'s>,
-    /// Additional transfer functions for layout inference only.
-    composition: Vec<&'i Expr>,
     pub(super) compilation: CompilePlan,
     pub(super) search: SearchPlan<'i>,
     pub(super) effects: EffectFacts,
@@ -485,13 +483,11 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         let symmetry = Group::parse(input)?;
         let search = prepared.admit()?;
         let effects = EffectFacts::of(input, &graph);
-        let mut composition = Vec::new();
+        let mut composition = false;
         each_reached(input, &graph, &mut |_, expr| {
-            if let ExprKind::Compose(a, b) = &expr.kind {
-                composition.extend([a.as_ref(), b.as_ref()]);
-            }
+            composition |= matches!(expr.kind, ExprKind::Compose(..));
         });
-        if !composition.is_empty() {
+        if composition {
             // A pure operand can be replayed to visit its paths in order. Include
             // effects in actual arguments and captured definitions in this proof.
             if effects.reached().any() {
@@ -505,21 +501,11 @@ impl<'i, 's> ProgramFacts<'i, 's> {
                     why: "action composition with checks on the outer step".into(),
                 });
             }
-            // A pruned source used for the worker count must already satisfy
-            // every invariant. A continued run can expand a violating state.
-            if input.config.expansion == warpspec_sema::startup::ExpansionPolicy::Continue
-                && !search.invariants.is_empty()
-            {
-                return Err(DeclineReason::UnsupportedFeature {
-                    why: "action composition after an invariant violation".into(),
-                });
-            }
         }
         let (forms, frozen) = forms::variables(input, &search);
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects,
-            composition,
             recursion: RecursionPlans::of(input),
             forms,
             frozen,
@@ -671,35 +657,7 @@ fn with_hints<'i, 's>(
     control: Polling<'_>,
 ) -> Result<PipelineFacts<'i, 's>, ControlledError> {
     let input = program.input;
-    let hints = if let Some(first) = input
-        .actions
-        .first()
-        .filter(|_| !program.composition.is_empty())
-    {
-        // Close layout hints over both operands. In particular an assignment
-        // made only by A must not leave the variable at its Init singleton
-        // when B reads it. These extra roots never enter the executable plan.
-        let operands: Vec<_> = program
-            .composition
-            .iter()
-            .map(|&expr| warpspec_sema::startup::StartupAction {
-                expr,
-                ..first.clone()
-            })
-            .collect();
-        let mut extended = PreparedPlan::prepare(input)?.admit()?;
-        extended.actions.extend(operands.iter().map(|root| Scoped {
-            root,
-            frames: Vec::new(),
-        }));
-        let hints = infer::infer(input, &extended, program.symmetry(), control)?;
-        LayoutHints {
-            shapes: hints.shapes.over(&input.startup.tree),
-            ..hints
-        }
-    } else {
-        infer::infer(input, &program.search, program.symmetry(), control)?
-    };
+    let hints = infer::infer(input, &program.search, program.symmetry(), control)?;
     Ok(PipelineFacts { program, hints })
 }
 

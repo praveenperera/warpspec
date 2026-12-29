@@ -651,15 +651,14 @@ impl WireReplay {
                     && b.raised() == fault.raised
             }
             (Failure::Next(b), _, Some(X::Next { fault, .. })) => {
+                let composed = b.in_compose && b.raised() == warpspec_abi::RaisedKind::Module;
                 !b.cause.constraint()
                     && b.successor.is_none()
                     && match warpspec_abi::classify_site(fault.site) {
                         // a table entry names a check in the compiled code, where the error
                         // was met and not what it is
-                        SiteRef::EvalError | SiteRef::Table(_) => b.cause != NextCause::Composed,
-                        SiteRef::Composed => {
-                            !matches!(b.cause, NextCause::Module | NextCause::Overflow)
-                        }
+                        SiteRef::EvalError | SiteRef::Table(_) => !composed,
+                        SiteRef::Composed => composed,
                         SiteRef::Generated
                         | SiteRef::Incomplete
                         | SiteRef::Fork
