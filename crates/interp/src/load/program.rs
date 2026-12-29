@@ -234,6 +234,8 @@ const _: () = {
 /// What loading a spec and its cfg decided that no evaluation changes, which every machine of
 /// a run shares, on any thread: no value, interner or cache of one machine is in it
 pub struct FrozenProgram {
+    pub(crate) clock: crate::MonotonicClock,
+    pub(crate) stack_bytes: Option<usize>,
     pub(crate) module_name: String,
     pub(crate) integers: crate::IntegerPolicy,
     /// The spec's names bound once: variables, operators and the cfg's constants

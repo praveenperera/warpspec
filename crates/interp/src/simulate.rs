@@ -7,10 +7,10 @@
 //! writes behaviors to `{prefix}_{worker}_{id}`.
 
 use std::path::PathBuf;
-use std::time::Instant;
 use warpspec_abi::check_order::KeepCallStack;
 use warpspec_abi::search_counts::WalkStats;
 use warpspec_abi::wire::claim;
+use warpspec_value::clock::Timer;
 
 use serde_json::json;
 use warpspec_abi::check_order::{
@@ -250,11 +250,8 @@ pub(crate) fn run<'p>(
     limits: Limits,
     stack: usize,
 ) -> Result<SimReport, Stop> {
-    let start = Instant::now();
-    let cutoff = crate::value::Cutoff {
-        deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
-        cancel: limits.cancel.clone(),
-    };
+    let start = prog.clock.start();
+    let cutoff = crate::clock::EvalCutoff::new(start, &limits);
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let r = run_inner(&m, prog, sim, start);
     let found = crate::check::settle_result(&m, &limits, r)?;
@@ -282,7 +279,7 @@ fn run_inner<'a>(
     m: &Machine<'a>,
     prog: &'a Program,
     sim: &SimOptions,
-    start: Instant,
+    start: Timer<'_>,
 ) -> Result<SimResult, Stop> {
     let mut notes = prog.notes.clone();
     let (verdict, stats, trace) = match begin(m, &mut notes)? {
@@ -318,7 +315,7 @@ pub(crate) fn search<'a>(
     started: Started<'a>,
     sim: &SimOptions,
     kind: WalkKind,
-    start: Instant,
+    start: Timer<'_>,
     files: &mut Vec<crate::HeldWrite>,
 ) -> Result<WalkResult, Stop> {
     walk(m, started, sim, kind, start, files, None)
@@ -329,7 +326,7 @@ fn walk<'a>(
     started: Started<'a>,
     sim: &SimOptions,
     kind: WalkKind,
-    start: Instant,
+    start: Timer<'_>,
     files: &mut Vec<crate::HeldWrite>,
     witness: Option<&Witness>,
 ) -> Result<WalkResult, Stop> {
@@ -368,7 +365,7 @@ fn walk<'a>(
     let init_res = {
         let mut ordinal = 0;
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
-            m.budget().tick()?;
+            m.tick()?;
             if let Some(w) = witness {
                 if ordinal != w.ordinal {
                     ordinal += 1;
@@ -637,7 +634,7 @@ fn walk<'a>(
     let mut traces_completed: u64 = 0;
     let mut max_depth_reached: u64 = 0;
     let mut total_depth: u128 = 0;
-    let workers = u64::from(sim.workers.max(1));
+    let workers = u64::from(crate::load::execution_workers(sim.workers).max(1));
 
     for trace_id in trace_range {
         m.reclaim_closures(init_states.as_slice(), &props)
@@ -695,7 +692,7 @@ fn walk<'a>(
                 }
                 let mut visit = |next_vals: Vec<Value>, act: &Act, emission: u64| {
                     (|| -> Result<VisitStep, Fault> {
-                        m.budget().tick()?;
+                        m.tick()?;
                         let position = Position {
                             action: act.split(),
                             emission,
@@ -1154,7 +1151,7 @@ fn generate_one(
         buf.fill(None);
         let mut cursor = Cursor::default();
         let mut collect = |t: Succ<'_>, act: &Act, _: &Known| {
-            m.budget().tick()?;
+            m.tick()?;
             emitted += 1;
             let state: Vec<_> = t.iter().cloned().collect();
             // only effect-free constraints classify draws; the selected check owns any error
@@ -1777,7 +1774,7 @@ impl Evidence {
         m: &Machine<'p>,
         started: Started<'p>,
         plan: &WalkPlan,
-        start: Instant,
+        start: Timer<'_>,
     ) -> Result<WalkResult, Stop> {
         let stats = self.stats;
         let sim = &plan.options;
@@ -1928,7 +1925,7 @@ mod tests {
             workers: 1,
             per_worker: None,
         };
-        let report = run_inner(&m, &prog, &sim, Instant::now()).unwrap();
+        let report = run_inner(&m, &prog, &sim, prog.clock.start()).unwrap();
         assert_eq!(report.verdict, Verdict::Passed);
         assert_eq!(report.stats.traces_completed, 512);
         assert_eq!(report.stats.states_generated, 2049);

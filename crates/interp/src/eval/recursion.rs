@@ -96,16 +96,25 @@ pub(super) const MAX_DEPTH: u32 = 20_000;
 
 /// The stack the interpreter's thread runs on: evaluation recurses with the spec's own
 /// recursion, as TLC's does
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const STACK: usize = 256 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const STACK: usize = 512 << 10;
 
 /// The least stack the interpreter's thread runs on under an address-space limit
-const MIN_STACK: usize = 16 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MIN_STACK: usize = 16 << 20;
 
 /// The stack the interpreter's thread runs on under an address-space limit of
 /// `address_space` (`RLIMIT_AS`), which holds a thread's whole stack from the start: an
 /// eighth of the limit, between [`MIN_STACK`] and [`STACK`], so a tight limit leaves room for
 /// the values a search builds; evaluation that recurses past it gives up as unsupported
 pub(crate) fn stack_for(address_space: Option<u64>) -> usize {
+    #[cfg(target_arch = "wasm32")]
+    return address_space
+        .and_then(|n| usize::try_from(n / 8).ok())
+        .map_or(STACK, |n| n.min(STACK));
+    #[cfg(not(target_arch = "wasm32"))]
     match address_space {
         Some(max) => usize::try_from(max / 8).map_or(STACK, |s| s.clamp(MIN_STACK, STACK)),
         None => STACK,
@@ -116,10 +125,15 @@ pub(crate) fn stack_for(address_space: Option<u64>) -> usize {
 /// than overflow: a frame count alone cannot bound it, as an unoptimized build's frames are
 /// many times larger
 pub(super) fn stack_budget(stack: usize) -> usize {
-    stack / 4 * 3
+    if cfg!(target_arch = "wasm32") {
+        stack / 2
+    } else {
+        stack / 4 * 3
+    }
 }
 
 /// Where the stack is now, as an address
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(super) fn stack_here() -> usize {
     let probe = 0u8;
     std::ptr::addr_of!(probe) as usize

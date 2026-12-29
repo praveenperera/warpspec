@@ -380,6 +380,7 @@ mod tests {
     // arrays nested past the limit fail without recursing further, where the limit itself
     // decodes
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn bounds_the_nesting_it_decodes() {
         // on a stack like the interpreter thread's, which this depth needs in a debug build
         std::thread::Builder::new()

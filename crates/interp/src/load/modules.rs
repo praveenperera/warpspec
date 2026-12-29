@@ -33,6 +33,7 @@ use crate::value::Interner;
 
 /// Loads the spec `spec` under the cfg `cfg` for `mode`
 pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
+    crate::host::require_host("loading a spec from the filesystem").map_err(crate::check::stop)?;
     let cfg_name = cfg_path.display().to_string();
     let cfg_text = std::fs::read_to_string(cfg_path).map_err(|e| {
         Stop::ConfigFile(
@@ -59,13 +60,24 @@ pub fn load_source(
     modules: &[(String, String)],
     opts: &Options,
 ) -> L<Program> {
+    load_source_for(name, src, cfg, modules, opts, LoadMode::Bfs)
+}
+
+pub(crate) fn load_source_for(
+    name: &str,
+    src: &str,
+    cfg: &str,
+    modules: &[(String, String)],
+    opts: &Options,
+    mode: LoadMode,
+) -> L<Program> {
     load_inner(
         RootModule::Source { name, src },
         &format!("{name}.cfg"),
         cfg,
         modules,
         opts,
-        LoadMode::Bfs,
+        mode,
     )
 }
 

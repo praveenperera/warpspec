@@ -265,7 +265,11 @@ impl<'run> Authority<'run> {
                 "creating {} in a recorded run, which creates no host file",
                 path.display()
             )),
-            Authority::Live { host, .. } => host.permit_output(path),
+            Authority::Live { host, .. } => {
+                crate::host::require_host("creating a checker output file")
+                    .map_err(|f| f.to_string())?;
+                host.permit_output(path)
+            }
         }
     }
 

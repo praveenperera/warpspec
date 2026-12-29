@@ -24,7 +24,7 @@ use crate::level::Level;
 use crate::memory::{BudgetedVec, Gate};
 use crate::simulate::WalkContext;
 use crate::tlc_eval::Placement;
-use crate::value::{Atom, Cutoff, LazySet, PendingFunction, Value};
+use crate::value::{Atom, LazySet, PendingFunction, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StartupEnd {
@@ -70,10 +70,10 @@ pub enum Stage {
 }
 
 /// What evaluation may use: time, depth, stack and memory
-pub(crate) struct EvalLimits {
+pub(crate) struct EvalLimits<'p> {
     /// When evaluation gives up for the caller's time limit, checked every few thousand
     /// steps, so no one enumeration or closure outlasts the limit by much
-    pub(super) cutoff: Cutoff,
+    pub(super) cutoff: crate::clock::EvalCutoff<'p>,
     pub(crate) ticks: Cell<u32>,
     /// Whether evaluation gave up at the deadline
     pub(super) expired: Cell<bool>,

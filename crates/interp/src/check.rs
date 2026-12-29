@@ -20,14 +20,11 @@ mod symmetry;
 mod verdict;
 mod witness;
 
-use std::cell::Cell;
-use std::time::Instant;
-
+use crate::clock::EvalCutoff;
 use crate::eval::Machine;
 use crate::finalize::{Finalized, Finalizers, finish_search};
 use crate::load::Program;
 use crate::startup::{Begun, run_startup};
-use crate::value::Cutoff;
 
 pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
@@ -64,10 +61,7 @@ pub(crate) fn run<'p, F: FnMut(Progress)>(
     stack: usize,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
 ) -> Result<Report, Stop> {
-    let cutoff = Cutoff {
-        deadline: Cell::new(limits.max_elapsed.map(|d| Instant::now() + d)),
-        cancel: limits.cancel.clone(),
-    };
+    let cutoff = EvalCutoff::new(prog.clock.start(), &limits);
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
     let r = run_with(&m, prog, limits.clone(), &mut notes, progress);
@@ -153,7 +147,7 @@ fn run_with<'a, F: FnMut(Progress)>(
     notes: &mut Vec<String>,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
 ) -> Result<(Found, Option<Finalized>), Stop> {
-    let start = Instant::now();
+    let start = prog.clock.start();
     let finalizers = match prog.finalizes {
         true => Finalizers::of(prog),
         false => None,

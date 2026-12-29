@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::time::Instant;
+use warpspec_value::clock::Timer;
 
 use serde_json::{Value as Json, json};
 use warpspec_abi::wire::observe::{
@@ -132,11 +132,8 @@ pub(crate) fn run<'p>(
     limits: Limits,
     stack: usize,
 ) -> Result<Json, ConformStop> {
-    let start = Instant::now();
-    let cutoff = crate::value::Cutoff {
-        deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
-        cancel: limits.cancel.clone(),
-    };
+    let start = prog.clock.start();
+    let cutoff = crate::clock::EvalCutoff::new(start, &limits);
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
     let started = match run_startup(&m, &mut Vec::new()).map_err(ConformStop::Stop)? {
         Begun::Searching(started) => started,
@@ -181,9 +178,12 @@ pub(crate) fn run_started<'a>(
 ) -> Result<Json, ConformStop> {
     // every entry to matching comes through here, so what it cannot answer is refused here
     refusal(m.prog)?;
-    let r = walk(m, started, opts, Instant::now());
+    let r = walk(m, started, opts, m.prog.clock.start());
     if let Some(why) = m.limits.memory.stopped() {
         return Err(ConformStop::Stop(Stop::Memory(why)));
+    }
+    if r.is_ok() && m.past_injected_deadline() {
+        return Err(ConformStop::Stop(Stop::Limit(limits.passed())));
     }
     r.map_err(|e| match e {
         ConformStop::Stop(Stop::Unsupported(_) | Stop::MaybeEval(_)) if m.expired() => {
@@ -198,7 +198,7 @@ fn walk<'a>(
     m: &Machine<'a>,
     started: Started<'a>,
     opts: &ConformOptions<RawLog>,
-    start: Instant,
+    start: Timer<'_>,
 ) -> Result<Json, ConformStop> {
     let prog = m.prog;
     let gate = Some(m.limits.memory.as_ref());
@@ -257,7 +257,7 @@ fn walk<'a>(
     // only the full prepared state can answer observations, even under VIEW or SYMMETRY
     let prepare = |t: Succ<'_>, known: &Known, source: Option<(&[Value], u64)>, level| {
         m.with_levels(level, None, || -> R<Option<Vec<Value>>> {
-            m.budget().tick()?;
+            m.tick()?;
             let parent = source.map(|(s, _)| s);
             match m
                 .judge(parent, t.st(), level, known, Checks::All)

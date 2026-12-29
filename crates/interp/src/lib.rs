@@ -22,6 +22,12 @@
 //! that the run skipped nothing. [`ReplayInputs::replay_draws`] checks a complete sequence of
 //! calls against startup's recorded inputs without drawing again
 //!
+//! On wasm32, [check_source], [simulate_source] and [conform_source] run inline
+//! with one worker. The embedding supplies the available shadow-stack size through
+//! [Options::stack_bytes] and a monotonic host callback through [Options::clock]
+//! when using an elapsed-time limit. The clock measures elapsed time only.
+//! Filesystem, process, environment and JavaTime operations stop as unsupported.
+//!
 //! ```no_run
 //! use std::path::Path;
 //! use warpspec_interp::{Limits, Options, check};
@@ -36,6 +42,7 @@ mod bundled;
 mod capability;
 mod cbor;
 mod check;
+mod clock;
 mod config;
 mod conform;
 mod constraints;
@@ -120,6 +127,7 @@ pub use warpspec_sema::{IntegerPolicy, JvmProfile, JvmProperties, is_te_spec_fil
 pub use warpspec_tableau::frontend::TableauError;
 pub use warpspec_tlc_value::draw::{DrawCall, DrawRecord, Input as DrawInput};
 pub use warpspec_tlc_value::formats::print_text;
+pub use warpspec_value::clock::MonotonicClock;
 
 /// Values and name ranks a finalizer cannot infer from the specification
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,7 +305,7 @@ fn check_program<C: RunGrant + Send, F: FnMut(Progress)>(
     } = config;
     // loading the spec allocates before the search measures anything, so the stack is
     // admitted before the thread exists
-    let stack = AdmittedStack::admit(limits.memory)?;
+    let stack = AdmittedStack::admit(&limits, &options)?;
     stack.run(
         "warpspec-interp",
         move |stack| {
@@ -319,18 +327,38 @@ pub fn simulate<C: RunGrant + Send>(
     sim: &SimOptions,
     config: RunConfig<C>,
 ) -> Result<SimReport, Stop> {
+    simulate_program(sim, config, |opts, mode| load::load(spec, cfg, opts, mode))
+}
+
+/// Simulates a spec and its companion modules supplied as text.
+pub fn simulate_source<C: RunGrant + Send>(
+    name: &str,
+    src: &str,
+    cfg: &str,
+    modules: &[(String, String)],
+    sim: &SimOptions,
+    config: RunConfig<C>,
+) -> Result<SimReport, Stop> {
+    simulate_program(sim, config, |opts, mode| {
+        load::load_source_for(name, src, cfg, modules, opts, mode)
+    })
+}
+
+fn simulate_program<C: RunGrant + Send>(
+    sim: &SimOptions,
+    config: RunConfig<C>,
+    load: impl FnOnce(&Options, load::LoadMode) -> Result<Program, Stop> + Send,
+) -> Result<SimReport, Stop> {
     let RunConfig {
         grant,
         limits,
         options,
     } = config;
-    let stack = AdmittedStack::admit(limits.memory)?;
+    let stack = AdmittedStack::admit(&limits, &options)?;
     stack.run(
         "warpspec-interp-sim",
         move |stack| {
-            let prog = load::load(
-                spec,
-                cfg,
+            let prog = load(
                 &options,
                 load::LoadMode::Simulate {
                     seed: Some(sim.startup_seed),
@@ -353,17 +381,40 @@ pub fn conform<C: RunGrant + Send>(
     conform: &ConformOptions,
     config: RunConfig<C>,
 ) -> Result<serde_json::Value, ConformStop> {
+    conform_program(conform, config, |options| {
+        load::load(spec, cfg, options, load::LoadMode::Conform)
+    })
+}
+
+/// Matches observations against a spec and companion modules supplied as text.
+pub fn conform_source<C: RunGrant + Send>(
+    name: &str,
+    src: &str,
+    cfg: &str,
+    modules: &[(String, String)],
+    conform: &ConformOptions,
+    config: RunConfig<C>,
+) -> Result<serde_json::Value, ConformStop> {
+    conform_program(conform, config, |options| {
+        load::load_source_for(name, src, cfg, modules, options, load::LoadMode::Conform)
+    })
+}
+
+fn conform_program<C: RunGrant + Send>(
+    conform: &ConformOptions,
+    config: RunConfig<C>,
+    load: impl FnOnce(&Options) -> Result<Program, Stop> + Send,
+) -> Result<serde_json::Value, ConformStop> {
     let RunConfig {
         grant,
         limits,
         options,
     } = config;
-    let stack = AdmittedStack::admit(limits.memory).map_err(ConformStop::Stop)?;
+    let stack = AdmittedStack::admit(&limits, &options).map_err(ConformStop::Stop)?;
     stack.run(
         "warpspec-interp-conform",
         move |stack| {
-            let prog = load::load(spec, cfg, &options, load::LoadMode::Conform)
-                .map_err(ConformStop::Stop)?;
+            let prog = load(&options).map_err(ConformStop::Stop)?;
             let host = capability::host_of(grant);
             let result = conform::run(&prog, host.authority(), conform, limits, stack);
             prog.interner

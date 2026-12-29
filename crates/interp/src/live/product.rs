@@ -1234,7 +1234,7 @@ mod tests {
         Machine::with_limits(
             prog,
             crate::capability::grant(crate::capability::Recorded::default()),
-            cutoff,
+            cutoff.into(),
             MemoryLimit::default(),
             8 * 1024 * 1024,
         )

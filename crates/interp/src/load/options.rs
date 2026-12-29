@@ -10,6 +10,12 @@ pub use warpspec_sema::evaluation::AfterAssigned;
 /// How to load and check a spec, beyond the spec and cfg themselves
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Monotonic clock for elapsed-time limits and statistics. On wasm32 a time limit
+    /// requires an injected clock. Runs with an injected time limit use one search thread.
+    pub clock: crate::MonotonicClock,
+    /// Available stack in bytes. On wasm32 the embedding must leave at least this
+    /// much linear-memory stack free at entry. The default assumes 512 KiB are free.
+    pub stack_bytes: Option<usize>,
     /// Literal and arithmetic semantics fixed before loading
     pub integers: crate::IntegerPolicy,
     /// Directories searched for modules before the spec's own, in order, as TLC searches its
@@ -74,13 +80,25 @@ pub struct Options {
 }
 
 impl Options {
+    pub(crate) fn execution_workers(&self) -> u32 {
+        execution_workers(self.workers)
+    }
+
     /// The workers TLC is taken to run the check on, which `TLCGet("config").worker` reports
     /// and which decide the totals and registers a finalizer can read
     pub fn tlc_workers(&self) -> u32 {
         match self.worker_choice {
-            WorkerChoice::Requested => self.workers,
+            WorkerChoice::Requested => self.execution_workers(),
             WorkerChoice::Automatic => 1,
         }
+    }
+}
+
+pub(crate) fn execution_workers(workers: u32) -> u32 {
+    if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        workers
     }
 }
 
@@ -106,6 +124,8 @@ pub struct ViewTraceOption {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            clock: Default::default(),
+            stack_bytes: None,
             integers: crate::IntegerPolicy::Math,
             lib_first: Vec::new(),
             libs: Vec::new(),

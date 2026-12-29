@@ -532,7 +532,7 @@ fn on_lasso<'p>(
 ) -> R<bool> {
     use warpspec_tableau::Tf;
     let (states, path, cycle) = lasso;
-    m.budget().tick()?;
+    m.tick()?;
     let state = |at: usize| &states[path[at] as usize];
     let eval = |x, at| on_lasso(m, lasso, at, x, atoms);
     Ok(match f {

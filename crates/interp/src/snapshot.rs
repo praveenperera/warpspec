@@ -796,7 +796,7 @@ mod tests {
             Machine::with_limits(
                 prog,
                 capability::grant(Recorded::default()),
-                Cutoff::default(),
+                Cutoff::default().into(),
                 Default::default(),
                 stack_for(None),
             )

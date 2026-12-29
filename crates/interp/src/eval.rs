@@ -28,10 +28,11 @@ use std::rc::Rc;
 use warpspec_sema::hir::{Expr, VarId};
 
 use crate::check::MemoryLimit;
+use crate::clock::EvalCutoff;
 use crate::error::{Fault, R};
 use crate::load::Program;
 use crate::memory::Gate;
-use crate::value::{self, Cutoff, Value};
+use crate::value::{self, Value};
 
 use recursion::{DepthGuard, MAX_DEPTH, stack_budget, stack_here};
 use state::{
@@ -52,7 +53,9 @@ pub(crate) use members::Members;
 pub(crate) use memo::Memo;
 pub(crate) use node::temporal_formula_error;
 pub(crate) use op_cache::{CachePlan, Fold, OpCache, RootEntry};
-#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use recursion::MIN_STACK;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use recursion::STACK;
 pub(crate) use recursion::stack_for;
 pub use registers::Draws;
@@ -71,7 +74,7 @@ pub(crate) struct Machine<'p> {
     /// The constraints startup kept, read through [`Machine::constraints`]
     pub(crate) constraints:
         std::cell::OnceCell<std::sync::Arc<crate::constraints::ActiveConstraints>>,
-    pub(crate) limits: EvalLimits,
+    pub(crate) limits: EvalLimits<'p>,
     pub(crate) output: Output,
     pub(crate) registers: Registers,
     pub(crate) random: Random,
@@ -104,7 +107,7 @@ pub(crate) use crate::value::TICKS_PER_MEMORY;
 impl<'p> Machine<'p> {
     /// Whether the caller can discard this run
     pub(crate) fn cancellable(&self) -> bool {
-        self.limits.cutoff.cancel.is_some()
+        self.limits.cutoff.values.cancel.is_some()
     }
 
     /// The machine on a thread whose stack is `stack` bytes deep, giving up once `cutoff`
@@ -112,7 +115,7 @@ impl<'p> Machine<'p> {
     pub(crate) fn with_limits(
         prog: &'p Program,
         authority: crate::capability::Authority<'p>,
-        cutoff: Cutoff,
+        cutoff: EvalCutoff<'p>,
         memory: MemoryLimit,
         stack: usize,
     ) -> Self {
@@ -155,7 +158,7 @@ impl<'p> Machine<'p> {
     pub(crate) fn budget(&self) -> value::Budget<'_> {
         value::Budget::new(
             self.prog.integers,
-            &self.limits.cutoff,
+            &self.limits.cutoff.values,
             &self.limits.ticks,
             &self.limits.expired,
             self.prog.max_set_size,
@@ -172,15 +175,16 @@ impl<'p> Machine<'p> {
 
     /// The current deadline, if any (forwarded to parallel BFS workers)
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
-        self.limits.cutoff.deadline.get()
+        self.limits.cutoff.values.deadline.get()
     }
 
     /// Runs `f` with no time limit, which holds again once it returns; cancellation still holds
     pub(crate) fn untimed<T>(&self, f: impl FnOnce() -> T) -> T {
-        let deadline = self.limits.cutoff.deadline.take();
-        let r = f();
-        self.limits.cutoff.deadline.set(deadline);
-        r
+        self.limits.cutoff.untimed(f)
+    }
+
+    pub(crate) fn past_injected_deadline(&self) -> bool {
+        self.limits.cutoff.injected() && self.past_deadline()
     }
 
     /// Whether the deadline has passed, noting that evaluation gives up
@@ -189,6 +193,15 @@ impl<'p> Machine<'p> {
             self.limits.expired.set(true);
         }
         self.limits.expired.get()
+    }
+
+    pub(crate) fn tick(&self) -> R<()> {
+        self.budget().tick()?;
+        if self.limits.ticks.get().is_multiple_of(TICKS_PER_CLOCK) && self.past_injected_deadline()
+        {
+            return Err(Fault::unsupported("evaluation passed the time limit"));
+        }
+        Ok(())
     }
 
     pub(crate) fn enter(&self) -> R<DepthGuard<'_>> {
@@ -205,6 +218,9 @@ impl<'p> Machine<'p> {
             }
         }
         let d = self.limits.depth.get() + 1;
+        if d == 1 && self.past_injected_deadline() {
+            return Err(Fault::unsupported("evaluation passed the time limit"));
+        }
         if d > MAX_DEPTH || self.limits.stack_base.abs_diff(stack_here()) > self.limits.stack_budget
         {
             return Err(Fault::unsupported(

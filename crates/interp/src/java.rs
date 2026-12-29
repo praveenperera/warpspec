@@ -240,6 +240,11 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         taken: Taken,
     ) -> R<Value> {
+        if cfg!(target_arch = "wasm32")
+            && matches!(op.reach(), Reach::Read | Reach::Write | Reach::Process)
+        {
+            crate::host::require_host(&op.name())?;
+        }
         match op.reach() {
             // a machine refuses before the operator reaches the host in a way it may not,
             // whatever stage it is in
@@ -722,6 +727,7 @@ impl<'p> Machine<'p> {
 
     /// The run's host, which `op` needs to `what`; refused where this machine may not change it
     fn host(&self, op: &str, what: &str) -> R<&'p HostServices> {
+        crate::host::require_host(op)?;
         self.authority.host().ok_or_else(|| {
             Fault::unsupported(format!(
                 "{op} {what}, in an evaluation that may not change the host"
@@ -732,6 +738,7 @@ impl<'p> Machine<'p> {
     /// What the run reads of the host, which `op` needs to `what`; refused where this machine
     /// may not read it
     fn reads(&self, op: &str, what: &str) -> R<&HostReads> {
+        crate::host::require_host(op)?;
         self.authority.reads().ok_or_else(|| {
             Fault::unsupported(format!(
                 "{op} {what}, in an evaluation that may not read the host"

@@ -10,6 +10,7 @@ use crate::capability::{Recorded, RunGrant};
 use crate::check::{Limits, Stop};
 use crate::load::Options;
 use crate::memory::{Gate, MemoryLimit};
+#[cfg(not(target_arch = "wasm32"))]
 use warpspec_sema::hir::IdSpace;
 
 /// One run's grant, limits and evaluation options
@@ -40,17 +41,40 @@ impl RunConfig<Recorded> {
 #[derive(Debug)]
 pub(crate) struct AdmittedStack {
     bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    allocation: usize,
 }
 
 impl AdmittedStack {
     /// The stack a run under `limit` gets, once the gate admits it
-    pub(crate) fn admit(limit: MemoryLimit) -> Result<Self, Stop> {
-        let bytes = crate::eval::stack_for(limit.address_space);
+    pub(crate) fn admit(limits: &Limits, options: &Options) -> Result<Self, Stop> {
+        if cfg!(target_arch = "wasm32")
+            && limits.max_elapsed.is_some()
+            && !options.clock.is_injected()
+        {
+            return Err(Stop::Unsupported(
+                "a time limit on wasm32 requires an injected clock".into(),
+            ));
+        }
+        let limit: MemoryLimit = limits.memory;
+        let default = crate::eval::stack_for(limit.address_space);
+        let bytes = options.stack_bytes.unwrap_or(default);
+        #[cfg(not(target_arch = "wasm32"))]
+        let allocation = bytes.max(crate::eval::MIN_STACK);
+        #[cfg(target_arch = "wasm32")]
+        let allocation = bytes;
         let gate = Gate::new(limit);
-        match gate.admit(bytes as u64, || {
-            format!("no room for the interpreter's {} MiB stack", bytes >> 20)
+        match gate.admit(allocation as u64, || {
+            format!(
+                "no room for the interpreter's {} MiB stack",
+                allocation >> 20
+            )
         }) {
-            Ok(()) => Ok(AdmittedStack { bytes }),
+            Ok(()) => Ok(AdmittedStack {
+                bytes,
+                #[cfg(not(target_arch = "wasm32"))]
+                allocation,
+            }),
             Err(fault) => Err(Stop::Memory(
                 gate.stopped()
                     .unwrap_or_else(|| fault.message().to_string()),
@@ -60,6 +84,17 @@ impl AdmittedStack {
 
     /// Runs `work` on a thread named `name` with this stack, which `work` is told the size
     /// of. `stop` makes the caller's error from a stop the thread itself causes
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn run<T: Send, E: Send>(
+        self,
+        _name: &str,
+        work: impl FnOnce(usize) -> Result<T, E> + Send,
+        _stop: impl Fn(Stop) -> E,
+    ) -> Result<T, E> {
+        work(self.bytes)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn run<T: Send, E: Send>(
         self,
         name: &str,
@@ -72,7 +107,7 @@ impl AdmittedStack {
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .name(name.into())
-                .stack_size(bytes)
+                .stack_size(self.allocation)
                 .spawn_scoped(scope, move || space.enter(|| work(bytes)));
             match worker {
                 Ok(h) => h.join().unwrap_or_else(|_| {
@@ -82,7 +117,7 @@ impl AdmittedStack {
                 }),
                 Err(e) => Err(stop(Stop::Memory(format!(
                     "the interpreter's thread did not get its {} MiB stack: {e}",
-                    bytes >> 20
+                    self.allocation >> 20
                 )))),
             }
         })

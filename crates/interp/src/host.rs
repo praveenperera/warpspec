@@ -26,6 +26,17 @@ warpspec_abi::effect_io!();
 
 pub(crate) use effect_io::WriteMode;
 
+/// Browser runs have no ambient filesystem, process environment, or wall clock.
+pub(crate) fn require_host(operation: &str) -> crate::error::R<()> {
+    if cfg!(target_arch = "wasm32") {
+        Err(crate::error::Fault::unsupported(format!(
+            "{operation} is not available on wasm32"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// Launches one authorized host command and collects its output
 pub type CommandRunner = fn(&mut std::process::Command) -> std::io::Result<std::process::Output>;
 
@@ -248,6 +259,7 @@ impl HostServices {
 
 impl HostReads {
     /// TLC.JavaTime divides wall time by 1000 and clears all but the low 31 bits
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn java_time(&self) -> i64 {
         use std::time::{SystemTime, UNIX_EPOCH};
         let seconds = SystemTime::now()
@@ -372,6 +384,12 @@ fn exit_value(s: &std::process::ExitStatus) -> i64 {
 
 /// Every environment variable of this process, in the order it holds them, `Err` where one is
 /// not UTF-8
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn process_environment() -> Result<Vec<(String, String)>, String> {
+    Err("the process environment is not available on wasm32".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn process_environment() -> Result<Vec<(String, String)>, String> {
     std::env::vars_os()
         .map(|(k, v)| {

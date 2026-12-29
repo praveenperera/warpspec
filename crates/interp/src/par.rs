@@ -54,7 +54,12 @@ pub(crate) fn can_parallelize(
     live: Option<&Recorder<'_>>,
 ) -> bool {
     let prog = m.prog;
-    if prog.workers <= 1 || prog.possible || prog.uses_trace || prog.uses_pick_successor {
+    if prog.workers <= 1
+        || prog.possible
+        || prog.uses_trace
+        || prog.uses_pick_successor
+        || (prog.clock.is_injected() && limits.max_elapsed.is_some())
+    {
         return false;
     }
     // every liveness graph needs ordered expansion, including safety tableaux
@@ -1633,10 +1638,7 @@ impl ParPool {
         for w in 0..workers {
             let shared_w = Arc::clone(&shared);
             let init_w = Arc::clone(&init);
-            let builder = std::thread::Builder::new()
-                .name(format!("warpspec-interp-w{w}"))
-                .stack_size(WORKER_STACK);
-            match builder.spawn(move || space.enter(|| worker_main(shared_w, init_w))) {
+            match spawn_worker(w, move || space.enter(|| worker_main(shared_w, init_w))) {
                 Ok(h) => handles.push(h),
                 Err(_) => {
                     let mut st = shared.mu.lock().expect("pool mutex");
@@ -1884,6 +1886,22 @@ impl Drop for ParPool {
 // Worker main loop & job runners
 // ---------------------------------------------------------------------------
 
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_worker(
+    worker: usize,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(format!("warpspec-interp-w{worker}"))
+        .stack_size(WORKER_STACK)
+        .spawn(work)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_worker(_: usize, _: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
     let mut guard = PanicGuard {
         shared: &shared,
@@ -1909,9 +1927,9 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         // a worker reaches no host: the search it runs has no effect, and what IOUtils read
         // at startup comes to it with the coordinator's names
         init.denials.clone().worker_authority(),
-        cutoff,
+        cutoff.into(),
         init.limits.memory,
-        WORKER_STACK,
+        prog.stack_bytes.unwrap_or(WORKER_STACK).min(WORKER_STACK),
     );
     let atoms: Vec<Atom> = init
         .store
@@ -3028,7 +3046,7 @@ Next == UNCHANGED x
         let m = Machine::with_limits(
             &prog,
             crate::capability::grant(crate::capability::Recorded::default()),
-            Cutoff::default(),
+            Cutoff::default().into(),
             Default::default(),
             crate::eval::stack_for(None),
         );
@@ -3086,7 +3104,7 @@ Next == UNCHANGED x
             let m = Machine::with_limits(
                 &prog,
                 crate::capability::grant(crate::capability::Recorded::default()),
-                Cutoff::default(),
+                Cutoff::default().into(),
                 Default::default(),
                 crate::eval::stack_for(None),
             );

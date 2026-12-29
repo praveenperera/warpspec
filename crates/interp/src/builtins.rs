@@ -1466,7 +1466,10 @@ impl<'p> Machine<'p> {
                 }
                 self.record_draw(DrawCall::RandomElement(&s), value)
             }
-            BuiltinId::JavaTime if self.stage.get() == crate::eval::Stage::Startup => {
+            BuiltinId::JavaTime
+                if cfg!(target_arch = "wasm32")
+                    || self.stage.get() == crate::eval::Stage::Startup =>
+            {
                 self.startup_clock()
             }
             BuiltinId::JavaTime | BuiltinId::RandomElement => Err(Fault::unsupported(format!(
@@ -2163,7 +2166,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         for i in at {
-            self.budget().tick()?;
+            self.tick()?;
             if self.java_test(test, xs[i].clone(), name, cx)? {
                 return index(i);
             }

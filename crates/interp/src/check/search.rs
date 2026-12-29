@@ -1,6 +1,6 @@
 //! The search itself: its state, how far it may go, and how it starts and ends
 
-use std::time::Instant;
+use warpspec_value::clock::Timer;
 
 use warpspec_abi::trace_recovery::{InvariantSite, TraceFailure};
 use warpspec_sema::hir::Expr;
@@ -47,7 +47,7 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) perms: Permutations,
     pub(super) stats: SearchTotals,
     pub(super) limits: Limits,
-    pub(super) start: Instant,
+    pub(super) start: Timer<'p>,
     /// The limit the search passed
     pub(super) limit: Option<String>,
     /// Whether the search kept as many states as `--slots` allows and met another, and
@@ -100,7 +100,7 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     prog: &'a Program,
     started: Started<'a>,
     limits: Limits,
-    start: Instant,
+    start: Timer<'a>,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     request: TraceRequest,
 ) -> Result<(Found, Option<Ending>), Stop> {
@@ -178,7 +178,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     prog: &'a Program,
     started: Started<'a>,
     limits: Limits,
-    start: Instant,
+    start: Timer<'a>,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     run: Run<E, impl FnOnce(&mut Search<'_, 'a, E>, &mut dyn FnMut(Progress)) -> R<Explored>>,
 ) -> Result<(Found, Option<Ending>), Stop> {

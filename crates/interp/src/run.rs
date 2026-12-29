@@ -89,16 +89,15 @@
 //! }
 //! ```
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
+use warpspec_value::clock::Timer;
 
 use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
@@ -121,7 +120,7 @@ use crate::snapshot::{
     CompileDecline, CompilerInput, StartupOutput, StartupRegister, StartupSnapshot,
 };
 use crate::startup::{Begun, Started, run_startup};
-use crate::value::{Cutoff, Value};
+use crate::value::Value;
 
 /// The brand of one run. It is invariant in `'run`, and each run gets a lifetime of its own,
 /// so two runs' brands never unify and nothing branded by one is accepted by another
@@ -187,7 +186,7 @@ pub struct ReferenceMachine<'run, P: Phase, C: RunGrant> {
     m: Box<Machine<'run>>,
     prog: &'run Program,
     limits: Limits,
-    start: Instant,
+    start: Timer<'run>,
     output: Arc<StartupOutput>,
     phase: P,
     grant: PhantomData<C>,
@@ -422,7 +421,7 @@ where
         limits,
         options,
     } = config;
-    let stack = AdmittedStack::admit(limits.memory)?;
+    let stack = AdmittedStack::admit(&limits, &options)?;
     stack.run(
         "warpspec-interp-run",
         move |stack| {
@@ -445,11 +444,8 @@ fn begin<'run, C: RunGrant, T>(
     walk: Option<crate::WalkPlan>,
     run: impl FnOnce(StartupOutcome<'run, C>) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
-    let start = Instant::now();
-    let cutoff = Cutoff {
-        deadline: Cell::new(limits.max_elapsed.map(|d| start + d)),
-        cancel: limits.cancel.clone(),
-    };
+    let start = prog.clock.start();
+    let cutoff = crate::clock::EvalCutoff::new(start, &limits);
     let m = Machine::with_limits(prog, host.authority(), cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
     m.search
@@ -1349,7 +1345,7 @@ mod tests {
         let m = Machine::with_limits(
             &prog,
             capability::grant(Recorded::default()),
-            Cutoff::default(),
+            crate::value::Cutoff::default().into(),
             Default::default(),
             eval::stack_for(None),
         );

@@ -2,7 +2,8 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use warpspec_value::clock::Timer;
 
 use warpspec_abi::check_order::{CheckMode, InvariantScan};
 use warpspec_abi::wire::claim;
@@ -69,7 +70,7 @@ struct InitFan<'a, 'm, 'p> {
     /// Whether the workers may evaluate the invariants: they read no `TLCGet("level")`
     pub(super) check_invs: bool,
     /// When the walk reached the choice
-    pub(super) started: Option<Instant>,
+    pub(super) started: Option<Timer<'p>>,
     pub(super) pool: &'a mut Option<ParPool>,
     /// What the next state's emission learns of its invariants
     hint: &'a Cell<bool>,
@@ -84,7 +85,7 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
         if self.no_pool || n.saturating_sub(done) < 2 {
             return false;
         }
-        let started = *self.started.get_or_insert_with(Instant::now);
+        let started = *self.started.get_or_insert_with(|| self.prog.clock.start());
         // a search with no limit was handed on as no small one, so its workers start at once
         let bounded = self.limits.max_distinct.is_some() || self.limits.max_elapsed.is_some();
         if bounded && started.elapsed() < FAN_AFTER {

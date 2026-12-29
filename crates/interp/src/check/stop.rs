@@ -174,6 +174,9 @@ pub(crate) fn settle_result<T>(
     {
         return Err(after_startup(m, Stop::Memory(why)));
     }
+    if result.is_ok() && m.past_injected_deadline() {
+        return Err(after_startup(m, Stop::Limit(limits.passed())));
+    }
     result.map_err(|e| {
         let reason = match e {
             Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => {

@@ -116,6 +116,7 @@ impl<'p> Machine<'p> {
         if self.startup.environment_loaded.get() {
             return Ok(());
         }
+        crate::host::require_host("IOUtils reading the process environment")?;
         let Some(env) = self.authority.environment() else {
             return Err(Fault::unsupported(
                 "IOUtils reading the environment as it initializes, in an evaluation that \

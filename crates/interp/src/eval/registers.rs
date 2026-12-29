@@ -128,6 +128,14 @@ impl<'p> Machine<'p> {
     }
 
     /// Only the live startup can sample the clock. Replay consumes the recorded value
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn startup_clock(&self) -> R<Value> {
+        Err(crate::error::Fault::unsupported(
+            "JavaTime is not available on wasm32",
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn startup_clock(&self) -> R<Value> {
         let host = self.authority.reads().ok_or_else(|| {
             crate::error::Fault::unsupported("JavaTime requires a live startup clock")

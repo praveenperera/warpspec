@@ -1,7 +1,7 @@
 //! TLC's liveness step on an expanded state, and the temporal check past a SYMMETRY
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use warpspec_value::clock::Timer;
 
 use warpspec_abi::finalization::{self, CheckEnd};
 use warpspec_sema::hir::Expr;
@@ -55,7 +55,7 @@ pub(super) fn unreduced_liveness<'p>(
     plan: Plan<'p>,
     exec: crate::uses::ExecutionPlan,
     limits: Limits,
-    start: Instant,
+    start: Timer<'p>,
 ) -> Result<Option<(String, Lasso, LassoStates)>, Stop> {
     let prog = m.prog;
     let mut s = Search {

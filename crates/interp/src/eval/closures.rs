@@ -493,7 +493,7 @@ mod tests {
         let m = Machine::with_limits(
             &prog,
             crate::capability::grant(crate::capability::Recorded::default()),
-            cutoff,
+            cutoff.into(),
             Default::default(),
             stack_for(None),
         );
@@ -501,10 +501,10 @@ mod tests {
         let state = [Value::Int(0)];
         let inv = &props.invariants[0];
         // evaluate before the deadline passes, so the machine holds closures to walk
-        m.limits.cutoff.deadline.set(None);
+        m.limits.cutoff.values.deadline.set(None);
         let holds = m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&state)));
         assert!(matches!(holds, Ok(Value::Bool(true))));
-        m.limits.cutoff.deadline.set(Some(Instant::now()));
+        m.limits.cutoff.values.deadline.set(Some(Instant::now()));
 
         let wide = (0..TICKS_PER_CLOCK as i64).map(Value::Int).collect();
         let wide = Value::tuple(m.budget().items(wide).unwrap());

@@ -343,6 +343,8 @@ impl Scheduled<'_> {
             .iter()
             .any(|plan| plan.context != ContextUse::Unread);
         let frozen = FrozenProgram {
+            clock: opts.clock.clone(),
+            stack_bytes: opts.stack_bytes,
             module_name,
             cache_plan,
             detached_evals,
@@ -353,7 +355,7 @@ impl Scheduled<'_> {
                 LoadMode::Simulate { seed } => seed,
                 LoadMode::Bfs | LoadMode::Finalized | LoadMode::Conform => None,
             },
-            workers: opts.workers,
+            workers: opts.execution_workers(),
             tlc_workers: opts.tlc_workers(),
             model_values,
             model_order,

@@ -1180,8 +1180,7 @@ impl<'m, 'p> Build<'m, 'p> {
         }
         // the expansion grows with the formula's disjuncts, so it gives up at the run's
         // deadline as evaluation does, which the check reads as its limit
-        let budget = m.budget();
-        let mut tick = || budget.tick().map_err(|f| f.message().to_string());
+        let mut tick = || m.tick().map_err(|f| f.message().to_string());
         let plan = frontend::assemble(
             &PlanInput {
                 state_atoms: self.atoms.state.len(),

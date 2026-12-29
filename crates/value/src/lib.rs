@@ -22,6 +22,7 @@
 
 mod bmp;
 pub mod canon;
+pub mod clock;
 pub mod error;
 pub mod integer;
 pub mod kind;

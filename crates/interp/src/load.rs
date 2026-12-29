@@ -53,8 +53,9 @@ pub(crate) mod view;
 
 pub(crate) use effects::diagnostic_has_effects;
 use modules::Scoping;
-pub(crate) use modules::load;
 pub use modules::load_source;
+pub(crate) use modules::{load, load_source_for};
+pub(crate) use options::execution_workers;
 pub use options::{
     AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption, WorkerChoice,
 };
