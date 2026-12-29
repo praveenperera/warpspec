@@ -67,8 +67,7 @@ pub fn tlc_loaded_modules(
     library: &Library,
     generate_spec_te: bool,
 ) -> Result<Vec<String>, Vec<Diagnostic>> {
-    let files = sema::load::load_for_tlc_with(path, library, generate_spec_te)?;
-    Ok(files.iter().map(|f| f.name.to_string()).collect())
+    RootModule::File(path).tlc_loaded_modules(library, generate_spec_te)
 }
 
 /// Like [`tlc_interned_names`], controlling whether TLC loads `_TLCTrace` and its extensions
@@ -78,7 +77,21 @@ pub fn tlc_interned_names_with_spec_te(
     library: &Library,
     generate_spec_te: bool,
 ) -> Vec<String> {
-    let Ok(files) = sema::load::load_for_tlc_with(path, library, generate_spec_te) else {
+    RootModule::File(path).tlc_interned_names(library, generate_spec_te)
+}
+
+/// TLC's intern order for a root module supplied as text.
+pub fn tlc_interned_names_from_source(
+    name: &str,
+    src: &str,
+    library: &Library,
+    generate_spec_te: bool,
+) -> Vec<String> {
+    RootModule::Source { name, src }.tlc_interned_names(library, generate_spec_te)
+}
+
+fn interned_names(files: Result<Vec<SourceFile>, Vec<Diagnostic>>) -> Vec<String> {
+    let Ok(files) = files else {
         return Vec::new();
     };
     let lexed: Vec<(usize, Vec<String>, Vec<String>)> = files
@@ -663,5 +676,54 @@ impl Checked {
 
 /// Parses and checks the module in `path` and every module it extends or instantiates
 pub fn check_file(path: &Path, library: &Library) -> Checked {
-    sema::check(path, library)
+    RootModule::File(path).check(library)
+}
+
+/// Checks a root module named by its stem. Only explicit library directories are searched.
+pub fn check_source(name: &str, src: &str, library: &Library) -> Checked {
+    RootModule::Source { name, src }.check(library)
+}
+
+/// The same root input for SANY analysis, TLC module order and string interning.
+#[derive(Clone, Copy)]
+pub enum RootModule<'a> {
+    File(&'a Path),
+    Source { name: &'a str, src: &'a str },
+}
+
+impl RootModule<'_> {
+    fn name(self) -> String {
+        match self {
+            Self::File(path) => path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            Self::Source { name, .. } => name.to_owned(),
+        }
+    }
+
+    /// Parses, resolves and level-checks the module graph.
+    pub fn check(self, library: &Library) -> Checked {
+        sema::check(self, library)
+    }
+
+    /// The module order used by TLC for configuration binding.
+    pub fn tlc_loaded_modules(
+        self,
+        library: &Library,
+        generate_spec_te: bool,
+    ) -> Result<Vec<String>, Vec<Diagnostic>> {
+        let files = sema::load::load_for_tlc_with(self, library, generate_spec_te)?;
+        Ok(files.iter().map(|f| f.name.to_string()).collect())
+    }
+
+    /// The names TLC interns, in order, or an empty list on load failure.
+    pub fn tlc_interned_names(self, library: &Library, generate_spec_te: bool) -> Vec<String> {
+        interned_names(sema::load::load_for_tlc_with(
+            self,
+            library,
+            generate_spec_te,
+        ))
+    }
 }

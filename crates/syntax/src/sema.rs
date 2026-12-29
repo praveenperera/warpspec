@@ -9,11 +9,10 @@ pub mod graph;
 pub mod level;
 pub mod load;
 
-use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::diag::{Diagnostic, Phase};
-use crate::{Checked, Library};
+use crate::{Checked, Library, RootModule};
 use graph::{Graph, Loc};
 
 /// SANY's `Errors`: the errors and warnings found so far; warnings do not reject a spec
@@ -56,14 +55,10 @@ fn diagnostic(phase: Phase, module: &str, loc: Option<&Loc>, message: String) ->
     }
 }
 
-/// Loads, generates and level-checks the spec rooted at `path`, as SANY's
-/// `frontEndSemanticAnalysis` does
-pub fn check(path: &Path, library: &Library) -> Checked {
-    let root = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let (files, absent_files) = match load::load(path, library) {
+/// Loads, generates and level-checks the spec rooted at the given module.
+pub fn check(input: RootModule<'_>, library: &Library) -> Checked {
+    let root = input.name();
+    let (files, absent_files) = match load::load(input, library) {
         Ok(loaded) => loaded,
         Err(errors) => {
             return Checked {

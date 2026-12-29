@@ -54,6 +54,7 @@ pub(crate) mod view;
 pub(crate) use effects::diagnostic_has_effects;
 use modules::Scoping;
 pub(crate) use modules::load;
+pub use modules::load_source;
 pub use options::{
     AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption, WorkerChoice,
 };
@@ -62,6 +63,18 @@ pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};
 pub(crate) use program::{
     InitNode, InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry,
 };
+
+impl Program {
+    /// State variables, operators and constants after instance expansion and binding.
+    pub fn resolved(&self) -> &warpspec_sema::plan::ResolvedProgram {
+        &self.hir
+    }
+
+    /// Root and configuration bytes and any filesystem dependencies.
+    pub fn source_deps(&self) -> &SourceDeps {
+        &self.source_deps
+    }
+}
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;

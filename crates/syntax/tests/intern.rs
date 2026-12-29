@@ -84,3 +84,42 @@ fn tokens_in_parse_order_then_strings_in_analysis_order() {
     let names = tlc_interned_names(&both, &Library::new(Vec::new()));
     assert!(rank(&names, "late") < rank(&names, "LAMBDA"));
 }
+
+#[test]
+fn source_graph_and_intern_order_match_files() {
+    use warpspec_syntax::{
+        check_file, check_source, tlc_interned_names_from_source, tlc_interned_names_with_spec_te,
+    };
+    let path = spec(
+        "source",
+        &[
+            ("Root", "EXTENDS Helper\nV == Word"),
+            ("Helper", "Word == \"word\""),
+        ],
+    );
+    let src = std::fs::read_to_string(&path).unwrap();
+    let helper = std::fs::read_to_string(path.with_file_name("Helper.tla")).unwrap();
+    let disk = Library::default();
+    let memory = Library::with_path(vec![]).with_module("Helper", helper);
+    let checked = check_source("Root", &src, &memory);
+    assert!(checked.accepted());
+    assert_eq!(checked.dump(), check_file(&path, &disk).dump());
+    assert!(checked.absent_files().is_empty());
+    assert!(checked.sources().iter().all(|f| f.path.is_none()));
+    for trace in [false, true] {
+        let names = tlc_interned_names_from_source("Root", &src, &memory, trace);
+        assert!(!names.is_empty());
+        assert_eq!(names, tlc_interned_names_with_spec_te(&path, &disk, trace));
+    }
+    let bad = src.replace("Word", "Unknown");
+    std::fs::write(&path, &bad).unwrap();
+    let errors = check_file(&path, &disk)
+        .errors()
+        .iter()
+        .cloned()
+        .map(|d| d.in_file(None))
+        .collect::<Vec<_>>();
+    assert!(!errors.is_empty());
+    assert_eq!(check_source("Root", &bad, &memory).errors(), errors);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

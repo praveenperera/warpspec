@@ -199,16 +199,33 @@ pub struct ParsedCfg {
 /// Reads and parses the cfg in `path`. A cfg that does not parse, or gives a table entries of
 /// different arities, is rejected before the model is loaded
 pub fn parse_file(path: &Path, integers: crate::IntegerPolicy) -> Result<ParsedCfg, CfgError> {
-    let config = syntax::parse_file_with_range(path, integers.range()).map_err(|e| {
-        match syntax::out_of_range_numeral(&e.diagnostic) {
-            Some(numeral) if integers == crate::IntegerPolicy::Tlc32 => {
-                CfgError::TooBig(numeral.to_string())
-            }
-            Some(numeral) => {
-                CfgError::Unsupported(format!("integer {numeral} exceeds the signed 64-bit range"))
-            }
-            None => CfgError::Config(e.to_string()),
+    parsed(
+        syntax::parse_file_with_range(path, integers.range()),
+        integers,
+    )
+}
+
+/// Parses and validates a configuration supplied as text, using the given diagnostic name.
+pub fn parse_source(name: &str, src: &str, tlc_ints: bool) -> Result<ParsedCfg, CfgError> {
+    let integers = crate::IntegerPolicy::from_tlc_flag(tlc_ints);
+    parsed(
+        syntax::parse_with_range(name, src, integers.range()),
+        integers,
+    )
+}
+
+fn parsed(
+    result: Result<Config, syntax::Error>,
+    integers: crate::IntegerPolicy,
+) -> Result<ParsedCfg, CfgError> {
+    let config = result.map_err(|e| match syntax::out_of_range_numeral(&e.diagnostic) {
+        Some(numeral) if integers == crate::IntegerPolicy::Tlc32 => {
+            CfgError::TooBig(numeral.to_string())
         }
+        Some(numeral) => {
+            CfgError::Unsupported(format!("integer {numeral} exceeds the signed 64-bit range"))
+        }
+        None => CfgError::Config(e.to_string()),
     })?;
     let tables = tables(&config)?;
     Ok(ParsedCfg { config, tables })

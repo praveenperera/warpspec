@@ -97,10 +97,9 @@ pub use finalize::{
 };
 pub use host::CommandRunner;
 pub use java::{EffectObserver, HeldUpdate, HeldWrite, PendingWrites, StartupWrite};
-pub use load::SpecLoc;
 pub use load::{
-    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, SourceDeps, ViewTraceOption,
-    WorkerChoice,
+    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, Program, SourceDeps, SpecLoc,
+    ViewTraceOption, WorkerChoice, load_source,
 };
 pub use render::ShownState;
 pub use run::{
@@ -236,6 +235,11 @@ pub fn probe(
     Ok((proof, answer))
 }
 
+/// Loads the BFS program used by [`check`] without running startup.
+pub fn load(spec: &Path, cfg: &Path, opts: &Options) -> Result<Program, Stop> {
+    load::load(spec, cfg, opts, load::LoadMode::Bfs)
+}
+
 /// Loads and checks the spec `spec` under the cfg `cfg` with `opts` and `limits`, keeping its
 /// prints and register writes privately and reading nothing of the host
 /// ([`RunConfig::recorded`])
@@ -262,6 +266,30 @@ pub fn check_with_progress<C: RunGrant + Send, F: FnMut(Progress)>(
     config: RunConfig<C>,
     start: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F + Send,
 ) -> Result<Report, Stop> {
+    check_program(config, |options| load(spec, cfg, options), start)
+}
+
+/// Checks a spec supplied as text with the same recorded effects as [`check`].
+pub fn check_source(
+    name: &str,
+    src: &str,
+    cfg: &str,
+    modules: &[(String, String)],
+    opts: &Options,
+    limits: Limits,
+) -> Result<Report, Stop> {
+    check_program(
+        RunConfig::recorded(opts.clone(), limits),
+        |options| load_source(name, src, cfg, modules, options),
+        |_, _| |_| {},
+    )
+}
+
+fn check_program<C: RunGrant + Send, F: FnMut(Progress)>(
+    config: RunConfig<C>,
+    load: impl FnOnce(&Options) -> Result<Program, Stop> + Send,
+    start: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F + Send,
+) -> Result<Report, Stop> {
     let RunConfig {
         grant,
         limits,
@@ -273,7 +301,7 @@ pub fn check_with_progress<C: RunGrant + Send, F: FnMut(Progress)>(
     stack.run(
         "warpspec-interp",
         move |stack| {
-            let prog = load::load(spec, cfg, &options, load::LoadMode::Bfs)?;
+            let prog = load(&options)?;
             let host = capability::host_of(grant);
             let result = check::run(&prog, host.authority(), limits, stack, start);
             prog.interner.check_order().map_err(Stop::Unsupported)?;

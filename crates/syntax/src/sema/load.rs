@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use crate::ast::{self, DefKind, Unit};
 use crate::diag::{Diagnostic, Phase};
-use crate::{Library, SearchDir, parser};
+use crate::{Library, RootModule, SearchDir, parser};
 
 /// The standard modules of `tla2tools.jar`, which SANY finds when no directory has them
 pub(crate) const STANDARD_MODULES: &[(&str, &str)] = &[
@@ -89,7 +89,7 @@ pub struct SourceFile {
 /// The module TLC loads with every spec, as though the root module extended it last
 const TLC_TRACE: &str = "_TLCTrace";
 
-/// Reads and parses the module in `path` and every file it depends on, returning them in the
+/// Reads and parses the root module and every file it depends on, returning them in the
 /// order SANY analyzes them (dependencies first, the root last) alongside every candidate `.tla`
 /// path probed and found absent, or the error that stopped loading
 ///
@@ -98,20 +98,20 @@ const TLC_TRACE: &str = "_TLCTrace";
 /// anywhere in the spec, before any INSTANCE name, binding the inner modules of each
 /// extended file into the contexts of the modules that extend it
 pub fn load(
-    path: &Path,
+    input: RootModule<'_>,
     library: &Library,
 ) -> Result<(Vec<SourceFile>, Vec<PathBuf>), Vec<Diagnostic>> {
-    load_with(path, library, None)
+    load_with(input, library, None)
 }
 
 /// `load` as TLC loads a spec, optionally with `_TLCTrace` and the modules it extends when
 /// `generate_spec_te` is true
 pub(crate) fn load_for_tlc_with(
-    path: &Path,
+    input: RootModule<'_>,
     library: &Library,
     generate_spec_te: bool,
 ) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
-    load_with(path, library, generate_spec_te.then_some(TLC_TRACE)).map(|(files, _)| files)
+    load_with(input, library, generate_spec_te.then_some(TLC_TRACE)).map(|(files, _)| files)
 }
 
 /// All on-disk module file paths the spec at `path` imports with `library`: a module that is
@@ -161,7 +161,7 @@ fn probe_paths(
             })
             .collect(),
         root_src: root_src.clone(),
-        root_path: path.to_path_buf(),
+        root_path: Some(path.to_path_buf()),
         modules: library
             .modules()
             .map(|(name, src)| (name.to_owned(), src.to_owned()))
@@ -178,44 +178,48 @@ fn probe_paths(
     };
     let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
     let extra: Vec<&str> = extra.into_iter().collect();
-    let _ = spec.load(&stem, path, root_src, &extra, &beside);
+    let _ = spec.load(&stem, root_src, &extra, &beside);
     (spec.resolved_files, spec.searched_files)
 }
 
 /// `load`, with the root module extending the library's root extensions and then `extra`
 /// after the modules it lists
 fn load_with(
-    path: &Path,
+    input: RootModule<'_>,
     library: &Library,
     extra: Option<&str>,
 ) -> Result<(Vec<SourceFile>, Vec<PathBuf>), Vec<Diagnostic>> {
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let Some(root_src) = read_source(path) else {
-        return Err(vec![
-            Diagnostic::new(
-                Phase::Load,
-                stem,
-                None,
-                format!("cannot read {}", path.display()),
-            )
-            .in_file(Some(path.to_path_buf())),
-        ]);
+    let stem = input.name();
+    let (root_path, root_src) = match input {
+        RootModule::File(path) => {
+            let Some(src) = read_source(path) else {
+                return Err(vec![
+                    Diagnostic::new(
+                        Phase::Load,
+                        stem,
+                        None,
+                        format!("cannot read {}", path.display()),
+                    )
+                    .in_file(Some(path.to_path_buf())),
+                ]);
+            };
+            (Some(path.to_path_buf()), src)
+        }
+        RootModule::Source { src, .. } => (None, src.to_owned()),
     };
     let mut spec = Spec {
         dirs: library
             .path()
             .iter()
-            .map(|dir| match dir {
-                SearchDir::RootDir => root_dir.clone(),
-                SearchDir::Dir(d) => d.clone(),
+            .filter_map(|dir| match dir {
+                SearchDir::RootDir => root_path
+                    .as_ref()
+                    .map(|p| p.parent().map(Path::to_path_buf).unwrap_or_default()),
+                SearchDir::Dir(d) => Some(d.clone()),
             })
             .collect(),
         root_src: root_src.clone(),
-        root_path: path.to_path_buf(),
+        root_path,
         modules: library
             .modules()
             .map(|(name, src)| (name.to_owned(), src.to_owned()))
@@ -232,7 +236,7 @@ fn load_with(
     };
     let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
     let extra: Vec<&str> = extra.into_iter().collect();
-    let files = spec.load(&stem, path, root_src, &extra, &beside)?;
+    let files = spec.load(&stem, root_src, &extra, &beside)?;
     Ok((files, spec.absent_files))
 }
 
@@ -283,7 +287,7 @@ struct ModPtr {
 struct Spec {
     dirs: Vec<PathBuf>,
     root_src: String,
-    root_path: PathBuf,
+    root_path: Option<PathBuf>,
     /// The library's in-memory modules
     modules: Vec<(String, String)>,
     units: Vec<ParseUnit>,
@@ -316,13 +320,12 @@ impl Spec {
     fn load(
         &mut self,
         root: &str,
-        path: &Path,
         root_src: String,
         extra: &[&str],
         beside: &[&str],
     ) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
         let root_unit = self
-            .parse_unit(root, Cow::Owned(root_src), false, Some(path.into()))
+            .parse_unit(root, Cow::Owned(root_src), false, self.root_path.clone())
             .map_err(|e| vec![e])?;
         if self.skipped.is_none() {
             self.validate_pcal_unit(root_unit);
@@ -476,7 +479,7 @@ impl Spec {
                 .or_else(|| standard_source(name).map(|src| (Cow::Borrowed(src), true, None)))
                 .or_else(|| {
                     extract_module(&self.root_src, name)
-                        .map(|src| (Cow::Owned(src), false, Some(self.root_path.clone())))
+                        .map(|src| (Cow::Owned(src), false, self.root_path.clone()))
                 }),
         };
         let importer_name = self.mods[importer].name.clone();

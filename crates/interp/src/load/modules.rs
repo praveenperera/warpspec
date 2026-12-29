@@ -18,7 +18,7 @@ use warpspec_sema::shadow::{
 use warpspec_sema::{LoadedModules, PlanError, SpecProcessor};
 use warpspec_syntax::cfg;
 use warpspec_syntax::lower::{self, Ast, Def, Module};
-use warpspec_syntax::{Library, SearchDir, check_file};
+use warpspec_syntax::{Library, RootModule, SearchDir};
 
 use super::apart::{Apart, record_apart};
 use super::let_instances::expand_let_instances;
@@ -40,7 +40,33 @@ pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode)
             format!("cannot read {cfg_name}: {e}"),
         )
     })?;
-    load_inner(spec, &cfg_name, &cfg_text, opts, mode)
+    load_inner(
+        RootModule::File(spec),
+        &cfg_name,
+        &cfg_text,
+        &[],
+        opts,
+        mode,
+    )
+}
+
+/// Loads a BFS program from module stems and text. Companion modules take precedence
+/// over bundled modules. Filesystem library options have no effect.
+pub fn load_source(
+    name: &str,
+    src: &str,
+    cfg: &str,
+    modules: &[(String, String)],
+    opts: &Options,
+) -> L<Program> {
+    load_inner(
+        RootModule::Source { name, src },
+        &format!("{name}.cfg"),
+        cfg,
+        modules,
+        opts,
+        LoadMode::Bfs,
+    )
 }
 
 /// The parsed syntax trees of the modules `checked` loaded beyond the standard ones, and of
@@ -67,9 +93,10 @@ fn parsed_modules(
 }
 
 fn load_inner(
-    spec: &Path,
+    spec: RootModule<'_>,
     cfg_name: &str,
     cfg_text: &str,
+    modules: &[(String, String)],
     opts: &Options,
     mode: LoadMode,
 ) -> L<Program> {
@@ -80,17 +107,23 @@ fn load_inner(
         }
     })?;
     let base_library = {
-        let path = opts
-            .lib_first
-            .iter()
-            .cloned()
-            .map(SearchDir::Dir)
-            .chain([SearchDir::RootDir])
-            .chain(opts.libs.iter().cloned().map(SearchDir::Dir))
-            .collect();
-        bundled::all().fold(Library::with_path(path), |lib, (n, src)| {
-            lib.with_module(n, src)
-        })
+        let library = match spec {
+            RootModule::File(_) => Library::with_path(
+                opts.lib_first
+                    .iter()
+                    .cloned()
+                    .map(SearchDir::Dir)
+                    .chain([SearchDir::RootDir])
+                    .chain(opts.libs.iter().cloned().map(SearchDir::Dir))
+                    .collect(),
+            ),
+            RootModule::Source { .. } => modules
+                .iter()
+                .fold(Library::with_path(Vec::new()), |lib, (name, src)| {
+                    lib.with_module(name, src.clone())
+                }),
+        };
+        bundled::all().fold(library, |lib, (n, src)| lib.with_module(n, src))
     };
     let mut option_modules: Vec<&str> = Vec::new();
     for check in &opts.command_checks {
@@ -117,7 +150,7 @@ fn load_inner(
     } else {
         library.clone()
     };
-    let checked = check_file(spec, &graph);
+    let checked = spec.check(&graph);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
         return Err(Stop::Spec(SpecError::Written(errors.join("\n"))));
@@ -166,7 +199,7 @@ fn load_inner(
             warpspec_sema::OVERRIDES_PROPERTY,
         )));
     }
-    let (absent_overrides, tlc_trace_probed) = {
+    let (absent_overrides, tlc_trace_probed) = if let RootModule::File(spec) = spec {
         let mut search_dirs: Vec<PathBuf> = opts.lib_first.clone();
         if let Some(dir) = spec.parent() {
             search_dirs.push(dir.to_path_buf());
@@ -198,6 +231,22 @@ fn load_inner(
             warpspec_sema::ProbedPaths::default()
         };
         (absent_overrides, tlc_trace_probed)
+    } else {
+        if opts.generate_spec_te
+            && let Some((name, text)) = modules.iter().find(|(name, _)| name == "_TLCTrace")
+            && ![
+                bundled::source(name),
+                warpspec_syntax::standard_source(name),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|builtin| warpspec_syntax::same_module_text(builtin, text))
+        {
+            return Err(unsupported(format!(
+                "local copy {name}.tla shadows built-in {name}, which TLC loads implicitly at startup; remove it, keep it unmodified, or pass -noGenerateSpecTE"
+            )));
+        }
+        Default::default()
     };
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
@@ -266,12 +315,11 @@ fn load_inner(
     };
     // the modules TLC processes the cfg against, those it loads to write a trace included
     let load_order = |library: &Library| {
-        warpspec_syntax::tlc_loaded_modules(spec, library, opts.generate_spec_te).map_err(
-            |errors| {
+        spec.tlc_loaded_modules(library, opts.generate_spec_te)
+            .map_err(|errors| {
                 let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
                 Stop::Spec(SpecError::Written(errors.join("\n")))
-            },
-        )
+            })
     };
     let loaded = load_order(&spec_library)?;
     // the modules only a `-postCondition` loads, which the spec cannot name
@@ -360,19 +408,9 @@ fn load_inner(
         // TLC parses and interns the spec's tokens and string literals before
         // `SpecProcessor.processConfigPossible` loads `_Possible`, so `_Possible`'s
         // names must come after the spec's own interned strings
-        let spec_names = warpspec_syntax::tlc_interned_names_with_spec_te(
-            spec,
-            &spec_library,
-            opts.generate_spec_te,
-        );
+        let spec_names = spec.tlc_interned_names(&spec_library, opts.generate_spec_te);
         let possible_names = (!cfg.possible.is_empty())
-            .then(|| {
-                warpspec_syntax::tlc_interned_names_with_spec_te(
-                    spec,
-                    &library,
-                    opts.generate_spec_te,
-                )
-            })
+            .then(|| spec.tlc_interned_names(&library, opts.generate_spec_te))
             .into_iter()
             .flatten();
         Interner::with_order(
@@ -449,19 +487,23 @@ fn load_inner(
 /// Builds the exact filesystem dependency set from the files and probed paths recorded by the
 /// loader and shadowing checks
 fn collect_source_deps(
-    spec: &Path,
+    spec: RootModule<'_>,
     cfg_bytes: &[u8],
     checked: &warpspec_syntax::Checked,
     absent_overrides: Vec<PathBuf>,
     tlc_trace_probed: warpspec_sema::ProbedPaths,
 ) -> super::SourceDeps {
+    let spec = match spec {
+        RootModule::File(path) => Some(path),
+        RootModule::Source { .. } => None,
+    };
     let mut root_bytes = Vec::new();
     let mut files = std::collections::BTreeMap::new();
     for source in checked.sources() {
         if source.parsed == 0 {
             root_bytes = source.text.as_bytes().to_vec();
         } else if let Some(path) = &source.path
-            && path != spec
+            && Some(path.as_path()) != spec
         {
             files
                 .entry(path.clone())
@@ -469,7 +511,7 @@ fn collect_source_deps(
         }
     }
     for (path, bytes) in tlc_trace_probed.read_files {
-        if path != spec {
+        if Some(path.as_path()) != spec {
             files.entry(path).or_insert(bytes);
         }
     }
