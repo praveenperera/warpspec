@@ -732,8 +732,20 @@ fn check_variables<'a>(
 }
 
 /// The spec's variables, operators and PROPERTY clauses, read once per counterexample
-fn spec_info(oracle: &Oracle, model: &Model, work: &Path) -> Result<SpecInfo, String> {
-    SpecInfo::load(model.spec, &oracle.modules, model.cfg, &work.join("probe"))
+fn spec_info(
+    oracle: &Oracle,
+    model: &Model,
+    work: &Path,
+    lasso_target: Option<&str>,
+) -> Result<SpecInfo, String> {
+    SpecInfo::load(
+        model.spec,
+        &oracle.classpath,
+        &oracle.modules,
+        model.cfg,
+        &work.join("probe"),
+        lasso_target,
+    )
 }
 
 /// The PROPERTY clauses TLC checks at states and steps, or why they cannot be had
@@ -975,7 +987,7 @@ pub fn validate_safety(
     work: &Path,
 ) -> Verdict {
     let n = trace.steps.len();
-    let info = spec_info(oracle, model, work).map_err(Failure::Unavailable)?;
+    let info = spec_info(oracle, model, work, None).map_err(Failure::Unavailable)?;
     check_variables(trace.steps.iter(), &info.variables)?;
     // a shortest counterexample never revisits a state, and pinning levels needs that
     for (j, later) in trace.steps.iter().enumerate() {
@@ -1472,14 +1484,8 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             lasso.property
         ));
     }
-    let info = SpecInfo::load_for(
-        model.spec,
-        &oracle.modules,
-        model.cfg,
-        &work.join("probe"),
-        Some(&lasso.property),
-    )
-    .map_err(Failure::Unavailable)?;
+    let info =
+        spec_info(oracle, model, work, Some(&lasso.property)).map_err(Failure::Unavailable)?;
     check_variables(lasso.steps(), &info.variables)?;
     let steps: Vec<&Step> = lasso.steps().collect();
     let len = steps.len();
@@ -1837,7 +1843,7 @@ pub fn validate_prefix(
             return refuted(format!("{property} is not a PROPERTY of the config"));
         }
     };
-    let info = spec_info(oracle, model, work).map_err(Failure::Unavailable)?;
+    let info = spec_info(oracle, model, work, None).map_err(Failure::Unavailable)?;
     check_variables(steps.iter(), &info.variables)?;
     let mut values = Values::default();
     let states: Vec<Rendered> = steps
@@ -2255,6 +2261,297 @@ Next == x < 3 /\ x' = x + 1
             witness,
             search: Search::FirstFailure,
             steps: steps(states),
+        }
+    }
+
+    fn two_state_lasso() -> Lasso {
+        Lasso {
+            property: "Never".into(),
+            stem: vec![],
+            cycle: steps(&[0, 1]),
+            closing: Closing::Named("Next".into()),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn named_instances_unfold_nested_calls_only_without_substitutions() {
+        for (constant, with, substituted) in [("", "", false), ("CONSTANT N", " WITH N <- 1", true)]
+        {
+            let props = format!(
+                "EXTENDS Integers\n{constant}\nBelow(v,n) == [](v < n)\nBounded(v,n) == Below(v,n) /\\ []<>(v >= 0)"
+            );
+            for cycle in [false, true] {
+                let next = if cycle {
+                    "x' = 1 - x"
+                } else if substituted {
+                    r"x < 1 /\ x' = x + 1"
+                } else {
+                    r"x < 3 /\ x' = x + 1"
+                };
+                let (run, verdict) = original_with_modules(
+                    &[("Props", &props)],
+                    &format!(
+                        "EXTENDS Integers\nVARIABLE x\nLib == INSTANCE Props{with}\nProp == Lib!Bounded(x,1)\nNever == <>(x = 4)\nInit == x = 0\nNext == {next}"
+                    ),
+                    "INIT Init NEXT Next PROPERTY Prop Never",
+                    |o, m, w| {
+                        if cycle {
+                            return validate_lasso(o, m, &two_state_lasso(), w);
+                        }
+                        if substituted {
+                            return validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1]), w);
+                        }
+                        let deadlock =
+                            validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1, 2, 3]), w);
+                        assert!(
+                            matches!(&deadlock, Err(Failure::Refuted(why)) if why.contains("state 2 violates Below")),
+                            "{deadlock:?}"
+                        );
+                        validate_safety(
+                            o,
+                            m,
+                            &claim(Witness::Invariant("Below".into()), &[0, 1]),
+                            w,
+                        )
+                    },
+                );
+                if substituted {
+                    if cycle {
+                        assert_eq!(run.exit_code, 12, "{:?}", run.error);
+                        assert!(
+                            matches!(run.error, TlcError::Other(msg) if msg.contains("Temporal properties Prop and Never were violated"))
+                        );
+                    } else {
+                        assert_eq!((run.exit_code, run.error), (11, TlcError::Deadlock));
+                    }
+                } else {
+                    assert_eq!(
+                        (run.exit_code, run.level, run.error),
+                        (12, 2, TlcError::Invariant("Below".into()))
+                    );
+                }
+                if cycle && !substituted {
+                    assert!(
+                        matches!(&verdict, Err(Failure::Refuted(why)) if why.contains("lasso state 2 violates Below")),
+                        "{verdict:?}"
+                    );
+                } else {
+                    verdict.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn lazy_arguments_retain_the_substitution_stack() {
+        let (run, result) = original_with_modules(
+            &[("Pass", "CONSTANT N\nId(a) == a")],
+            r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+I == INSTANCE Pass WITH N <- 0
+Guard(n) == [](x < n)
+Prop == I!Id(Guard(1))",
+            "INIT Init NEXT Next PROPERTY Prop",
+            |o, m, w| validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1]), w),
+        );
+        assert_eq!((run.exit_code, run.error), (11, TlcError::Deadlock));
+        result.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn community_methods_are_selected_by_module_and_arity() {
+        for (module, definition, call, installed) in [
+            (
+                "Functions",
+                "IsInjective(f) == FALSE",
+                "IsInjective(<<x>>)",
+                true,
+            ),
+            (
+                "Functions",
+                "IsInjective(f, n) == [](f = n)",
+                "IsInjective(x, 0)",
+                false,
+            ),
+            (
+                "Custom",
+                "IsInjective(f) == [](f = 0)",
+                "IsInjective(x)",
+                false,
+            ),
+        ] {
+            let (run, result) = original_with_modules(
+                &[(module, definition)],
+                &format!(
+                    "EXTENDS Integers, {module}\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nProp == {call}"
+                ),
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1, 2, 3]), w),
+            );
+            if installed {
+                assert_eq!((run.exit_code, run.error), (11, TlcError::Deadlock));
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    (run.exit_code, run.level, run.error),
+                    (12, 2, TlcError::Invariant("IsInjective".into()))
+                );
+                assert!(
+                    matches!(&result, Err(Failure::Refuted(why)) if why.contains("state 2 violates IsInjective")),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn java_predicates_keep_their_method_bodies() {
+        for predicate in ["IsFiniteSet({x})", r"x \in 0..3 /\ IsFiniteSet({x})"] {
+            for (extra, exit) in [("", 11), (" INVARIANT Low", 12), (" Never", 13)] {
+                let next = if exit == 13 {
+                    "x' = 1 - x"
+                } else {
+                    r"x < 3 /\ x' = x + 1"
+                };
+                let (run, verdict) = original_with_modules(
+                    &[],
+                    &format!(
+                        "EXTENDS Integers, FiniteSets\nVARIABLE x\nTypeOK == {predicate}\nNever == <>(x = 4)\nLow == x < 2\nInit == x = 0\nNext == {next}"
+                    ),
+                    &format!("INIT Init NEXT Next PROPERTY TypeOK{extra}"),
+                    |o, m, w| match exit {
+                        11 => validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1, 2, 3]), w),
+                        12 => validate_safety(
+                            o,
+                            m,
+                            &claim(Witness::Invariant("Low".into()), &[0, 1, 2]),
+                            w,
+                        ),
+                        13 => validate_lasso(o, m, &two_state_lasso(), w),
+                        _ => unreachable!(),
+                    },
+                );
+                assert_eq!(run.exit_code, exit, "{predicate}: {:?}", run.error);
+                verdict.unwrap_or_else(|e| panic!("{predicate}{extra}: {e:?}"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn inherited_state_predicates_retain_their_private_bindings() {
+        for (original, visible, exit) in [
+            (0, "Zero == x = 1", 11),
+            (1, "Zero == x = 0", 13),
+            (0, "", 11),
+        ] {
+            let (run, result) = original_and_replay(
+                &format!("VARIABLE x\nLOCAL Zero == x = {original}\nStart == Zero \\/ x > 7"),
+                &format!("{visible}\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nProp == Start"),
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1, 2, 3]), w),
+            );
+            assert_eq!(run.exit_code, exit, "{:?}", run.error);
+            if original == 0 {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(&result, Err(Failure::Refuted(why)) if why.contains("state 1 violates Start")),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn split_checks_cannot_capture_an_unrelated_root_definition() {
+        for (property, exit) in [
+            ("[]Small", 12),
+            (r"[][Small']_x", 13),
+            ("Guard(Small)", 12),
+            ("LET Test == Small IN []Test", 12),
+        ] {
+            let (run, result) = original_and_replay(
+                &format!("VARIABLE x\nLOCAL Small == x < 1\nGuard(v) == []v\nProp == {property}"),
+                "Small == x < 9\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1",
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1, 2, 3]), w),
+            );
+            assert_eq!(run.exit_code, exit, "{property}: {:?}", run.error);
+            assert!(
+                matches!(&result, Err(Failure::Unavailable(why)) if why.contains("Base!Small")),
+                "{property}: {result:?}"
+            );
+        }
+        for (action, hidden) in [("Advance", false), ("Turn", true)] {
+            let (run, result) = original_and_replay(
+                &format!(
+                    "VARIABLE x\nLOCAL Turn == x' = 1 - x\nAdvance == Turn\nInit == x = 0\nSpec == Init /\\ [][{action}]_x"
+                ),
+                "Turn == x' = x\nNext == Advance\nNever == <>(x = 2)",
+                "SPECIFICATION Spec PROPERTY Never",
+                |o, m, w| validate_lasso(o, m, &two_state_lasso(), w),
+            );
+            assert_eq!(run.exit_code, 13, "{:?}", run.error);
+            if hidden {
+                assert!(
+                    matches!(&result, Err(Failure::Unavailable(why)) if why.contains("Base!Turn")),
+                    "{result:?}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn a_state_dependent_domain_cannot_hide_a_temporal_body() {
+        for (bound, exit) in [
+            ("(IF TRUE THEN {1, 2} ELSE {x})", 12),
+            ("1..Len(<<x,x>>)", 255),
+            (r"DOMAIN [i \in 1..2 |-> x]", 255),
+        ] {
+            let (run, result) = original_with_modules(
+                &[],
+                &format!(
+                    "EXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nProp == \\A i \\in {bound} : [](x < i)"
+                ),
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| {
+                    let early = validate_safety(
+                        o,
+                        m,
+                        &claim(Witness::Invariant("Prop".into()), &[0, 1]),
+                        w,
+                    );
+                    assert!(
+                        matches!(&early, Err(Failure::Unavailable(why)) if why.contains("non-state universal")),
+                        "{bound}: {early:?}"
+                    );
+                    validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1, 2, 3]), w)
+                },
+            );
+            assert_eq!(run.exit_code, exit, "{bound}: {:?}", run.error);
+            if exit == 12 {
+                assert_eq!(run.level, 2);
+                assert!(matches!(run.error, TlcError::Invariant(_)));
+            } else {
+                assert!(
+                    matches!(run.error,TlcError::Other(why) if why.contains("cannot handle the temporal formula"))
+                );
+            }
+            assert!(
+                matches!(&result, Err(Failure::Unavailable(why)) if why.contains("non-state universal")),
+                "{bound}: {result:?}"
+            );
         }
     }
 

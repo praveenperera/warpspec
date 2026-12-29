@@ -16,6 +16,7 @@
 //! temporal formulas (checked only on whole behaviors). Where TLC would split further than
 //! the validator can follow, the split fails rather than leaving a clause unchecked
 
+mod methods;
 mod resolve;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -306,27 +307,35 @@ struct Scope<'a> {
     definitions: BTreeMap<String, Local<'a>>,
     in_subst: bool,
     target_name: Option<String>,
-    instance_predicate: Option<Formula>,
+    predicate: Option<(Range, Formula)>,
 }
 
 impl<'a> Scope<'a> {
     fn top(text: &'a str, context: Context<'a>) -> Self {
         Self {
             text,
-            in_subst: context.access.prefix().is_some(),
+            in_subst: context.access.has_substitutions(),
             context,
             target_name: None,
-            instance_predicate: None,
+            predicate: None,
             frames: Vec::new(),
             definitions: BTreeMap::new(),
         }
     }
 
-    fn formula(&self, range: Range) -> Result<Formula, String> {
-        if self.context.access.prefix().is_some() {
+    fn whole_predicate(&self, expr: &Expr) -> Option<&Formula> {
+        self.predicate
+            .as_ref()
+            .filter(|(range, _)| *range == expr.range)
+            .map(|(_, f)| f)
+    }
+
+    fn formula(&self, expr: &Expr) -> Result<Formula, String> {
+        if self.context.access.has_substitutions() {
             return Err("cannot write a state or action clause through an instance".into());
         }
-        let body = placed(self.text, range).ok_or("cannot locate a formula's text")?;
+        self.context.check_copy(expr)?;
+        let body = placed(self.text, expr.range).ok_or("cannot locate a formula's text")?;
         Ok(Formula {
             body,
             frames: self.frames.clone(),
@@ -389,7 +398,11 @@ impl<'a> Splitter<'_, 'a> {
         let def = root
             .definition(definition)
             .ok_or_else(|| format!("cannot find the definition of {name}"))?;
-        self.enter(def, Access::Root, None, name, 0)
+        let Call::Definition(def, access) = self.levels.resolver.definition(def, Access::Root)
+        else {
+            return Err(format!("{name} names a Java method, not a formula"));
+        };
+        self.enter(def, access, None, name, 0)
     }
 
     fn push(&mut self, scope: &Scope<'a>, name: &str, kind: ClauseKind, formula: Formula) {
@@ -426,7 +439,7 @@ impl<'a> Splitter<'_, 'a> {
                 return Err(format!("cannot establish a true constant property {name}"));
             }
             Checks::Property { .. }
-                if level == Level::State && scope.context.access.prefix().is_some() =>
+                if level == Level::State && scope.context.access.has_substitutions() =>
             {
                 // A qualified reference can stand for one predicate, not for
                 // multiple checks TLC schedules separately inside the instance.
@@ -435,10 +448,11 @@ impl<'a> Splitter<'_, 'a> {
                 let Some(site) = site.filter(|_| alias || relation) else {
                     return Err(format!("cannot split {name} through an instance"));
                 };
-                scope.instance_predicate = Some(match &site.caller.instance_predicate {
+                let reference = match site.caller.whole_predicate(site.expr) {
                     Some(reference) => reference.clone(),
-                    None => site.caller.formula(site.expr.range)?,
-                });
+                    None => site.caller.formula(site.expr)?,
+                };
+                scope.predicate = Some((body.range, reference));
             }
             Checks::Next(_) | Checks::Property { .. } => {}
         }
@@ -487,6 +501,29 @@ impl<'a> Splitter<'_, 'a> {
             }
         }
         if arity == 0 {
+            // Preserve the defining module's lexical scope for a whole
+            // inherited predicate. A split clause is not the whole body.
+            let root = self.levels.resolver.spec.root();
+            if !inner.context.in_root() && !inner.context.access.has_substitutions() {
+                let reference = if let Some(whole) =
+                    site.and_then(|s| s.caller.whole_predicate(s.expr))
+                {
+                    Some(whole.clone())
+                } else if root
+                    .definition(def.name())
+                    .is_some_and(|d| d.key() == def.key())
+                {
+                    let selector = if self.levels.resolver.calls.get(root, def.name()).is_some() {
+                        "!:"
+                    } else {
+                        ""
+                    };
+                    Some(Formula::plain(format!("\n{}{selector}", def.name())))
+                } else {
+                    None
+                };
+                inner.predicate = reference.map(|f| (body.range, f));
+            }
             return self.nullary(body, inner, site, name, depth);
         }
         self.walk(body, &inner, name, depth + 1)
@@ -500,7 +537,7 @@ impl<'a> Splitter<'_, 'a> {
         local: bool,
     ) -> Result<(), String> {
         let caller = site.caller;
-        if site.args.len() != params.len() || caller.context.access.prefix().is_some() {
+        if site.args.len() != params.len() || caller.in_subst {
             return Err(format!("cannot bind {} through an instance", site.written));
         }
         let saved = Rc::new(caller.clone());
@@ -509,6 +546,9 @@ impl<'a> Splitter<'_, 'a> {
         for (param, &arg) in params.iter().zip(site.args) {
             let name = &*param.name.name;
             inner.definitions.remove(name);
+            if let Argument::Expr(e) = arg {
+                caller.context.check_copy(e)?;
+            }
             let call = match (param.arity, arg) {
                 (0, Argument::Expr(expr)) => {
                     inner
@@ -518,6 +558,9 @@ impl<'a> Splitter<'_, 'a> {
                 }
                 (0, _) => return Err(format!("expected an expression for {name}")),
                 (arity, Argument::Operator(op)) => {
+                    if let OpOrExpr::Op(ident) = op {
+                        caller.context.check_name(&ident.name)?;
+                    }
                     self.levels.resolver.operator(&caller.context, op, arity)?
                 }
                 (arity, Argument::Expr(expr)) => {
@@ -566,7 +609,11 @@ impl<'a> Splitter<'_, 'a> {
         }
         if let Some(local) = caller.definitions.get(written) {
             return match local {
-                Local::Argument(arg, lexical) => self.walk(arg, lexical, name, depth + 1),
+                Local::Argument(arg, lexical) => {
+                    let mut outer = (**lexical).clone();
+                    outer.in_subst |= caller.in_subst;
+                    self.walk(arg, &outer, name, depth + 1)
+                }
                 Local::Let { def, recursive } => {
                     let DefKind::Op { params, body } = &def.kind else {
                         return Err(format!("{written} is not a formula"));
@@ -586,13 +633,13 @@ impl<'a> Splitter<'_, 'a> {
         match self.levels.resolver.call(ctx, written)? {
             Call::Value(Value::Bool(true)) if args.is_empty() => Ok(()),
             Call::Value(_) => Err(format!("{written} is not a true formula")),
-            Call::Definition(def, access) => {
-                if !site.unfold(def.is_recursive()) || resolve::builtin_min_level(def).is_some() {
-                    self.leaf(expr, caller, name, false)
-                } else {
-                    self.enter(def, access, Some(&site), written, depth)
-                }
+            Call::Definition(def, access) if site.unfold(def.is_recursive()) => {
+                self.enter(def, access, Some(&site), written, depth)
             }
+            Call::Method(_) if args.is_empty() => {
+                Err(format!("{written} names a Java method, not a formula"))
+            }
+            Call::Method(_) | Call::Definition(..) => self.leaf(expr, caller, name, false),
             Call::Atom(Level::Constant) if args.is_empty() => Err(format!(
                 "cannot establish a true constant property {written}"
             )),
@@ -672,12 +719,13 @@ impl<'a> Splitter<'_, 'a> {
                         scope,
                         operand.as_deref().unwrap_or(name),
                         ClauseKind::Invariant,
-                        scope.formula(inner.range)?,
+                        scope.formula(inner)?,
                     );
                 }
                 Ok(())
             }
             ExprKind::Let(items, body) => {
+                scope.context.check_copy(expr)?;
                 let mut inner = scope.clone();
                 self.levels.bind_let(&mut inner.context, items)?;
                 let mut frame = String::new();
@@ -754,6 +802,11 @@ impl<'a> Splitter<'_, 'a> {
             } if matches!(self.checks, Checks::Property { .. }) => {
                 for bound in bounds {
                     if self.levels.expr(ctx, &bound.set)? != Level::Constant {
+                        if self.levels.expr(ctx, expr)? > Level::State {
+                            return Err(format!(
+                                "cannot split a non-state universal property in {name}"
+                            ));
+                        }
                         return self.leaf(expr, scope, name, false);
                     }
                 }
@@ -806,9 +859,9 @@ impl<'a> Splitter<'_, 'a> {
         }
         match self.levels.expr(&scope.context, expr)? {
             Level::Constant | Level::State => {
-                let formula = match &scope.instance_predicate {
+                let formula = match scope.whole_predicate(expr) {
                     Some(reference) => reference.clone(),
-                    None => scope.formula(expr.range)?,
+                    None => scope.formula(expr)?,
                 };
                 self.push(scope, name, ClauseKind::Init, formula)
             }
@@ -839,13 +892,17 @@ impl<'a> Splitter<'_, 'a> {
                 scope,
                 name,
                 ClauseKind::Action {
-                    sub: scope.formula(sub.range)?.body,
+                    sub: scope.formula(sub)?.body,
                 },
-                scope.formula(action.range)?,
+                scope.formula(action)?,
             ),
             Checks::Next(actions) => {
                 let ctx = &scope.context;
-                let text = if let Some(prefix) = ctx.access.prefix() {
+                let text = if let Some(prefix) = ctx
+                    .access
+                    .prefix()
+                    .filter(|_| ctx.access.has_substitutions())
+                {
                     // a qualified call retains the original substitutions
                     let hidden = || {
                         format!("cannot write the next-state action of {name} through an instance")
@@ -861,7 +918,18 @@ impl<'a> Splitter<'_, 'a> {
                         return Err(hidden());
                     }
                     let body = if access.prefix().is_some() {
-                        format!("\n{prefix}{op}")
+                        let qualified = format!("{prefix}{op}");
+                        let visible = self
+                            .levels
+                            .resolver
+                            .spec
+                            .root()
+                            .definition(&qualified)
+                            .ok_or_else(hidden)?;
+                        if visible.written().key() != def.written().key() {
+                            return Err(hidden());
+                        }
+                        format!("\n{qualified}")
                     } else {
                         format!("\n{}!:", def.name())
                     };
@@ -870,7 +938,7 @@ impl<'a> Splitter<'_, 'a> {
                         frames: scope.frames.clone(),
                     }
                 } else {
-                    scope.formula(action.range)?
+                    scope.formula(action)?
                 };
                 actions.push(text);
             }
@@ -891,17 +959,9 @@ impl SpecInfo {
 
     /// Reads `spec` with `library` after its own directory and splits the PROPERTYs of
     /// `cfg`; `work` holds a syntax check of the wrapper
-    pub fn load(
+    pub(super) fn load(
         spec: &Path,
-        library: &[PathBuf],
-        cfg: &TlcCfg,
-        work: &Path,
-    ) -> Result<Self, String> {
-        Self::load_for(spec, library, cfg, work, None)
-    }
-
-    pub(super) fn load_for(
-        spec: &Path,
+        classpath: &[PathBuf],
         library: &[PathBuf],
         cfg: &TlcCfg,
         work: &Path,
@@ -948,6 +1008,7 @@ impl SpecInfo {
         };
 
         let mut levels = Levels::new(Resolver {
+            methods: methods::Methods::installed(classpath),
             checked: &checked,
             spec: resolved,
             calls: cfg.calls(resolved),
@@ -1034,7 +1095,15 @@ mod tests {
         let spec = dir.join(format!("{name}.tla"));
         fs::write(&spec, tla).expect("write");
         let cfg = parse_cfg(cfg).expect("cfg");
-        SpecInfo::load(&spec, &[], &cfg, &dir.join(format!("work-{name}"))).expect("loads")
+        SpecInfo::load(
+            &spec,
+            &[],
+            &[],
+            &cfg,
+            &dir.join(format!("work-{name}")),
+            None,
+        )
+        .expect("loads")
     }
 
     fn kinds(info: &SpecInfo) -> Vec<(String, String, ClauseKind, String)> {
@@ -1454,8 +1523,10 @@ Changed == B!Alias
         let info = SpecInfo::load(
             &dir.path().join("Outer.tla"),
             &[],
+            &[],
             &cfg,
             &dir.path().join("w2"),
+            None,
         )
         .expect("loads");
         assert_eq!(

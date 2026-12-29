@@ -18,6 +18,7 @@ use warpspec_syntax::resolved::{
     DeclKey, Declared, DefRef, InstanceRef, Level, ModuleRef, Spec, SymbolKind,
 };
 
+use super::methods::Methods;
 use super::{Binding, CallBindings, MAX_DEPTH, call_name, direct_call, find_module, unparen};
 
 /// A substituted expression has a level even when it is not an alias
@@ -39,6 +40,10 @@ pub(super) enum Access {
 }
 
 impl Access {
+    pub(super) fn has_substitutions(&self) -> bool {
+        matches!(self, Self::Instance { actuals, .. } if !actuals.is_empty())
+    }
+
     fn actual(&self, key: DeclKey) -> Option<&Actual> {
         match self {
             Self::Root => None,
@@ -60,6 +65,7 @@ impl Access {
 
 #[derive(Clone)]
 pub(super) struct Context<'a> {
+    root: ModuleRef<'a>,
     module: ModuleRef<'a>,
     pub access: Access,
     locals: BTreeMap<String, Local<'a>>,
@@ -72,6 +78,76 @@ struct Local<'a> {
 }
 
 impl<'a> Context<'a> {
+    pub(super) fn in_root(&self) -> bool {
+        self.module == self.root
+    }
+
+    pub(super) fn check_name(&self, name: &str) -> Result<(), String> {
+        let name = canonical_name(name).unwrap_or(name);
+        if !self.in_root()
+            && !self.locals.contains_key(name)
+            && let Some(original) = self.module.symbol(name)
+            && self
+                .root
+                .symbol(name)
+                .is_none_or(|visible| visible.key() != original.key())
+        {
+            return Err(format!(
+                "cannot preserve the binding of {}!{name} in the wrapper",
+                self.module.name()
+            ));
+        }
+        Ok(())
+    }
+
+    /// A successful syntax probe alone cannot distinguish two declarations
+    /// of the same name. Check every reference, including unevaluated operands.
+    pub(super) fn check_copy(&self, expr: &Expr) -> Result<(), String> {
+        if self.in_root() {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        expr.each(&mut |node| {
+            if result.is_ok() {
+                result = self.check_node(node);
+            }
+        });
+        result
+    }
+
+    fn check_node(&self, expr: &Expr) -> Result<(), String> {
+        match &expr.kind {
+            ExprKind::Name(id) => {
+                self.check_name(&call_name(id).ok_or("cannot copy a selector between modules")?)?;
+                for args in id.path.iter().filter_map(|part| part.args.as_ref()) {
+                    for arg in &args.items {
+                        if let OpOrExpr::Op(op) = arg {
+                            self.check_name(&op.name)?;
+                        }
+                    }
+                }
+            }
+            ExprKind::Prefix(op, _) | ExprKind::Postfix(op, _) | ExprKind::Infix(op, ..) => {
+                self.check_name(&op.name)?;
+            }
+            ExprKind::Let(items, _)
+                if items.iter().any(|item| {
+                    matches!(
+                        item,
+                        LetItem::Def(Def {
+                            kind: DefKind::Instance { .. },
+                            ..
+                        })
+                    )
+                }) =>
+            {
+                return Err("cannot rebind a LET instance in a different module".into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn bind(&mut self, name: &str) {
         self.bind_local(name, 0, Call::Atom(Level::Constant));
     }
@@ -98,18 +174,27 @@ impl<'a> Context<'a> {
 
 #[derive(Clone)]
 pub(super) enum Call<'a> {
+    Method(Level),
     Definition(DefRef<'a>, Access),
     Value(&'a Value),
     Atom(Level),
 }
 
 pub(super) struct Resolver<'a> {
+    pub methods: Methods,
     pub checked: &'a Checked,
     pub spec: Spec<'a>,
     pub calls: CallBindings<'a>,
 }
 
 impl<'a> Resolver<'a> {
+    pub(super) fn definition(&self, def: DefRef<'a>, access: Access) -> Call<'a> {
+        match self.methods.level(def) {
+            Some(level) => Call::Method(level),
+            None => Call::Definition(def, access),
+        }
+    }
+
     pub(super) fn call(&self, ctx: &Context<'a>, name: &str) -> Result<Call<'a>, String> {
         if let Some(local) = ctx.locals.get(name) {
             return Ok(local.call.clone());
@@ -129,7 +214,7 @@ impl<'a> Resolver<'a> {
                     ));
                 }
                 let def = self.spec.root().definition(by).ok_or_else(missing)?;
-                return Ok(Call::Definition(def, Access::Root));
+                return Ok(self.definition(def, Access::Root));
             }
             None => {}
         }
@@ -140,10 +225,9 @@ impl<'a> Resolver<'a> {
         match symbol.kind() {
             SymbolKind::Variable => Ok(Call::Atom(Level::State)),
             SymbolKind::Constant => Ok(Call::Atom(Level::Constant)),
-            SymbolKind::Definition => Ok(Call::Definition(
-                symbol.definition().ok_or_else(missing)?,
-                ctx.access.clone(),
-            )),
+            SymbolKind::Definition => {
+                Ok(self.definition(symbol.definition().ok_or_else(missing)?, ctx.access.clone()))
+            }
             SymbolKind::Other => Err(missing()),
         }
     }
@@ -253,19 +337,6 @@ impl<'a> Resolver<'a> {
             return Err(missing());
         }
         Ok(selected)
-    }
-}
-
-/// Java overrides supply a minimum level instead of their TLA+ fallback body.
-pub(super) fn builtin_min_level(def: DefRef<'_>) -> Option<Level> {
-    let source = def.written();
-    match (source.defined_in()?.name(), source.name()) {
-        ("TLCExt", "PickSuccessor") => Some(Level::Action),
-        ("TLC", "TLCGet")
-        | ("TLCExt", "Trace" | "CounterExample")
-        | ("_Possible", "_Counts")
-        | ("_TLCTrace" | "_JsonTrace", "_TLCState") => Some(Level::State),
-        _ => None,
     }
 }
 
@@ -431,6 +502,7 @@ impl<'a> Levels<'a> {
             }
             let (instance, written, source) = self.resolver.instance(def, home)?;
             let mut caller = Context {
+                root: self.resolver.spec.root(),
                 module: home,
                 access,
                 locals: BTreeMap::new(),
@@ -445,16 +517,14 @@ impl<'a> Levels<'a> {
             .defined_in()
             .ok_or_else(|| format!("no module for {}", def.name()))?;
         Ok(Context {
+            root: self.resolver.spec.root(),
             module,
             access,
             locals: BTreeMap::new(),
         })
     }
 
-    pub(super) fn definition(&mut self, def: DefRef<'a>, access: Access) -> Result<Level, String> {
-        if let Some(level) = builtin_min_level(def) {
-            return Ok(level);
-        }
+    fn definition(&mut self, def: DefRef<'a>, access: Access) -> Result<Level, String> {
         if self.active.contains(&def.key()) {
             return Ok(Level::Constant);
         }
@@ -489,7 +559,7 @@ impl<'a> Levels<'a> {
     fn call_bound(&mut self, call: Call<'a>) -> Result<Level, String> {
         match call {
             Call::Value(_) => Ok(Level::Constant),
-            Call::Atom(level) => Ok(level),
+            Call::Atom(level) | Call::Method(level) => Ok(level),
             Call::Definition(def, access) => self.definition(def, access),
         }
     }
@@ -529,11 +599,12 @@ impl<'a> Levels<'a> {
         let access = self.instantiate(&caller, module, instance, Some(name))?;
         let mut level = Level::Constant;
         for op in module.definitions().filter(|op| !op.is_local()) {
-            level = level.max(self.definition(op, access.clone())?);
+            let call = self.resolver.definition(op, access.clone());
+            level = level.max(self.call_bound(call.clone())?);
             ctx.bind_local(
                 &format!("{name}!{}", op.name()),
                 params.len() + op.arity(),
-                Call::Definition(op, access.clone()),
+                call,
             );
         }
         Ok(level)
