@@ -169,7 +169,7 @@ cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
 cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
 
-The TLC jar must match the pinned TLC revision. Differential checks and minimization always load the verified CommunityModules jar. Replay uses the matching source checkout in `third_party/suites/CommunityModules/modules`. Setup follows symlinks and rejects stale jars listed in the TLC manifest beside the target jar.
+The TLC jar must match the pinned TLC revision. Differential checks and minimization always load the verified CommunityModules jar. Replay uses the same jars and requires a JDK with `javac` or the `jdk.compiler` module. Setup follows symlinks and rejects stale jars listed in the TLC manifest beside the target jar.
 
 `--warpspec` defaults to `~/.cache/tla-gpu/target-fuzz/release/warpspec`, and `--tla2tools` (or `TLA2TOOLS_JAR`) to `tools/tla2tools.jar` or the main checkout's. The seed names the campaign, and spec `i` is generated from the seed and `i` alone, so `--only i` reproduces it on any machine.
 
@@ -247,17 +247,9 @@ Native checks pass `--tlc-ints` for TLC's signed 32-bit arithmetic, including co
 
 Deterministic breadth-first checks compare every variable in every state, from the initial state to the failure. TLC also replays native invariant and deadlock traces. For a liveness failure, TLC checks the reported stem, cycle, closing step, fairness and property violation. Different fair cycles can prove the same violation. If replay cannot run, the comparison still reports any difference in verdicts, states or counts. Otherwise it counts as unanswered.
 
-Replay resolves calls by declaration and definition body, not by spelling alone. Global bindings apply to the root declaration. Scoped bindings follow the body through `EXTENDS` and `INSTANCE`. For example, `P <- [Inner] Q` can affect `I!P` and calls inside `Inner`, but a global replacement of a copy in the root does not change calls to the original declaration. Global bindings take priority over scoped ones. Within each scope, replacements take priority over values and the last entry of each kind wins.
+Replay runs TLC on the original module and config. TLC resolves overrides, substitutions and property clauses. The driver reads events rather than the text of diagnostics. An exact search witness is sufficient. For a different path, TLC must generate each reported step, check the reported failure in order and, for a lasso, check the loop and fairness. A different failure in the search does not confirm the reported one. A tied invariant needs independent evidence from a continued search at the same depth.
 
-Replay classifies properties after applying replacements. A replacement can turn a state predicate into a temporal formula or turn the operand of `[]` into a state predicate that TLC checks at every state. Passing an operator by name does not apply it. For example, if `Ignore(F(_)) == x < 1`, then `[]Ignore(Temp)` checks every state even when `Temp(n)` is temporal. When TLC enters an operator call to split a property, replay binds each formal operator to its argument.
-
-Replay checks each property clause in its own scope. In `LET A == Live IN []P`, the definition of `A` is outside the box. In `[](LET A == Live IN P)`, the definition contributes to the level of the operand, even when `P` does not use `A`. Replay preserves this distinction for initial states, earlier violations, the reported failure and lassos. It keeps the checks as boxed properties because TLC checks the static level of a configured `INVARIANT` before it applies replacements.
-
-Replay uses the clause name that TLC reports. For example, `LET A == [](x < 2) IN A` reports `A`, and `[]I!Small` reports `I!Small`. To classify a clause, replay follows local definitions, counts recursive calls without unfolding the same body again, and uses the levels of the expressions supplied to an instance. When looking for the next action in a specification, it skips initial state predicates such as `C(a)!Init /\ C(b)!Init`.
-
-A replacement of `I!P` itself takes effect before the instance substitutions. A replacement inside `P` keeps the substitutions. For example, with `I == INSTANCE Base WITH x <- y`, an inner replacement can check `y` instead of the root variable `x`. Even an implicit binding or `WITH x <- x` can refer to a different declaration in another module. Replay follows the selected instance and checks the declarations through every enclosing instance. When it cannot express a check or the next-state action with the same substitutions, it reports validation as unavailable.
-
-Like TLC, replay requires definitions for `INIT`, `NEXT` and `SPECIFICATION`, even for a lasso. A global value for a constraint, invariant or property must be `TRUE`.
+Replay cannot reconstruct search history, random draws or external effects on an alternative path. If a search times out, a path alone cannot confirm a violation under `VIEW` or `SYMMETRY`. See [Validating counterexamples with TLC](architecture.md#validating-counterexamples-with-tlc).
 
 Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 

@@ -20,7 +20,7 @@ use crate::util::{self, Waited};
 use crate::verify::conformance::Evidence;
 use crate::verify::trace_validate::{
     Expect, RowVerdict,
-    oracle::{Failure, Oracle},
+    oracle::{Failure, Oracle, Reason},
     report::{Counterexample, Parsed, parse_report},
     validate_prefix_report, validate_report,
 };
@@ -441,8 +441,6 @@ pub struct Tlc {
     pub jar: PathBuf,
     /// Verified Java bindings for differential campaigns
     pub community: PathBuf,
-    /// Source modules used by the replay spec loader
-    pub modules: PathBuf,
     pub timeout: Duration,
 }
 
@@ -461,11 +459,11 @@ impl Tlc {
         };
         let oracle = Oracle::for_search(
             self.java.clone(),
-            self.classpath(),
+            self.jar.clone(),
+            self.community.clone(),
             self.timeout,
             self.cache.clone(),
-        )
-        .with_modules([self.modules.clone()]);
+        );
         let spec = dir.join(format!("{module}.tla"));
         let cfg = dir.join(format!("{module}.cfg"));
         let work = dir.join("replay");
@@ -473,10 +471,17 @@ impl Tlc {
             run.replay_failure = validate_prefix_report(&oracle, &spec, &cfg, raw, &work).err();
             return run;
         };
+        if expect == Expect::Safety
+            && let Ok(Parsed::Counterexamples(cxs)) = parse_report(raw)
+            && let [cx @ Counterexample::Safety(_)] = cxs.as_slice()
+        {
+            run.replay_failure = oracle.validate_counterexample(&spec, &cfg, cx, &work).err();
+            return run;
+        }
         let row = validate_report(&oracle, &spec, &cfg, raw, expect, &work);
         run.replay_failure = match row.verdict {
             RowVerdict::Pass => None,
-            RowVerdict::Unavailable => Some(Failure::Unavailable(row.detail)),
+            RowVerdict::Unavailable => Some(Failure::Unavailable(Reason::Unknown(row.detail))),
             RowVerdict::Fail | RowVerdict::Skip => Some(Failure::Refuted(row.detail)),
         };
         run
@@ -1847,7 +1852,6 @@ mod tests {
             java: "java".into(),
             jar: dir.path().join("tla2tools.jar"),
             community: dir.path().join("deps.jar"),
-            modules: dir.path().into(),
             timeout: ws.timeout,
             cache: crate::tlc_cache::TlcCache::new(crate::tlc_cache::CacheSettings::LiveOnly),
         };

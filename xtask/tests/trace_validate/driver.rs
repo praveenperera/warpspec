@@ -1,0 +1,407 @@
+use super::*;
+
+fn model(body: &str, cfg: &str) -> Counter {
+    Counter::with_spec(
+        "Probe",
+        &format!("---- MODULE Probe ----\nEXTENDS Integers\nVARIABLE x\n{body}\n====\n"),
+        cfg,
+    )
+}
+
+fn path<'a>(action: &'a str, xs: &[&str]) -> Vec<(&'a str, Value)> {
+    xs.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            (
+                if i == 0 { "Initial predicate" } else { action },
+                json!({"x":x}),
+            )
+        })
+        .collect()
+}
+
+fn inv(xs: &[&str]) -> Value {
+    invariant("Inv", &path("Next", xs))
+}
+
+const CFG: &str = "INIT Init NEXT Next INVARIANT Inv";
+const LINE: &str = r"Init == x = 0
+Next == x' = x + 1
+Inv == x < 2";
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn rejects_false_constants_conflicting_behaviors_and_undefined_names() {
+    for (cfg, states) in [
+        ("INIT Init NEXT Next INVARIANT Bad", &["0"][..]),
+        (
+            "INIT Init NEXT Next CONSTRAINT Bad INVARIANT Inv",
+            &["0", "1", "2"],
+        ),
+        (
+            "INIT Init NEXT Next SPECIFICATION Spec INVARIANT Inv",
+            &["0", "1", "2"],
+        ),
+        (
+            "INIT Init NEXT Next INVARIANT Inv Missing",
+            &["0", "1", "2"],
+        ),
+        (
+            "INIT Init NEXT Next INVARIANT Inv PROPERTY BadLive",
+            &["0", "1", "2"],
+        ),
+    ] {
+        let c = model(
+            &format!("{LINE}\nBad == FALSE\nSpec == Init /\\ [][Next]_x\nBadLive == ~[][Next]_x"),
+            cfg,
+        );
+        let property = if states.len() == 1 { "Bad" } else { "Inv" };
+        let row = c.check(&invariant(property, &path("Next", states)));
+        assert_eq!(row.verdict, RowVerdict::Fail, "{cfg}: {}", row.detail);
+    }
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn point_values_and_scoped_constraints_use_the_original_modules() {
+    for (imports, definition, binding) in [
+        ("", "F(i) == i", "F(0) = 2"),
+        (", Base", "", "F(0) = [Base] 2"),
+    ] {
+        let c = Counter::with_spec(
+            "Probe",
+            &format!(
+                "---- MODULE Probe ----\nEXTENDS Integers{imports}\nVARIABLE x\n{definition}\nInit == x = F(0)\nNext == x' = x + 1\nInv == x < 2\n====\n"
+            ),
+            &format!("CONSTANT {binding}\n{CFG}"),
+        );
+        std::fs::write(
+            c.dir.path().join("Base.tla"),
+            "---- MODULE Base ----\nF(i) == i\n====\n",
+        )
+        .unwrap();
+        assert_pass(&c.check(&inv(&["2"])));
+        assert_eq!(c.check(&inv(&["0", "1", "2"])).verdict, RowVerdict::Fail);
+    }
+    let c = Counter::with_spec(
+        "Probe",
+        &format!("---- MODULE Probe ----\nEXTENDS Base\n{LINE}\n====\n"),
+        "CONSTANT Limit = [Base] 3 INIT Init NEXT Next CONSTRAINT Bound INVARIANT Inv",
+    );
+    std::fs::write(
+        c.dir.path().join("Base.tla"),
+        "---- MODULE Base ----\nEXTENDS Integers\nVARIABLE x\nLimit == 1\nBound == x < Limit\n====\n",
+    ).unwrap();
+    assert_pass(&c.check(&inv(&["0", "1", "2"])));
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn java_overrides_and_substituted_temporal_levels_do_not_prove_bad_paths() {
+    let c = model(
+        "I == INSTANCE Sequences\nLen == x # 2\nInit == x = 2\nNext == x' = x",
+        "INIT Init NEXT Next INVARIANT Len",
+    );
+    assert_eq!(
+        c.check(&invariant("Len", &path("Next", &["2"]))).verdict,
+        RowVerdict::Fail
+    );
+    for binding in ["Trace = [TLCExt] TRUE", "Trace = TRUE MyOp <- Trace"] {
+        let c = Counter::with_spec(
+            "Probe",
+            r"---- MODULE Probe ----
+EXTENDS TLCExt, Integers
+VARIABLE x
+MyOp == Trace
+Init == x = 0
+Next == x' = x
+Inv == x = 0 /\ MyOp # TRUE
+====
+",
+            &format!("CONSTANT {binding}\n{CFG}"),
+        );
+        assert_ne!(c.check(&inv(&["0"])).verdict, RowVerdict::Pass, "{binding}");
+    }
+    let c = model(
+        "I == INSTANCE Inner WITH C <- x < 1\nCheck == I!P\nInit == x = 0\nNext == x' = x + 1\nInv == x < 2",
+        "INIT Init NEXT Next PROPERTY Check INVARIANT Inv",
+    );
+    std::fs::write(
+        c.dir.path().join("Inner.tla"),
+        "---- MODULE Inner ----\nVARIABLE C\nP == []C\n====\n",
+    )
+    .unwrap();
+    assert_pass(&c.check(&invariant("C", &path("Next", &["0", "1"]))));
+    assert_eq!(c.check(&inv(&["0", "1", "2"])).verdict, RowVerdict::Fail);
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn reduced_search_and_view_errors_cannot_prove_hidden_failures() {
+    let trace = inv(&["0", "1", "2"]);
+    let c = model(&format!("{LINE}\nView == 0"), &format!("{CFG} VIEW View"));
+    assert_eq!(c.check(&trace).verdict, RowVerdict::Fail);
+    let c = model(
+        &format!("{LINE}\nView == 1 \\div (1-x)"),
+        &format!("{CFG} VIEW View"),
+    );
+    assert_ne!(c.check(&trace).verdict, RowVerdict::Pass);
+    let c = Counter::with_spec(
+        "Probe",
+        r"---- MODULE Probe ----
+EXTENDS TLC
+CONSTANTS a,b
+VARIABLE x
+Init == x = a
+Next == x' = b
+Perms == Permutations({a,b})
+Inv == x = a
+====
+",
+        "CONSTANTS a=a b=b INIT Init NEXT Next SYMMETRY Perms INVARIANT Inv",
+    );
+    assert_eq!(c.check(&inv(&["a", "b"])).verdict, RowVerdict::Fail);
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn printed_values_long_traces_and_alternative_steps() {
+    let c = model(
+        r#"VARIABLE y
+Init == x = 0 /\ y = 0
+Next == x' = "end" /\ y' = 1
+Inv == y = 0"#,
+        CFG,
+    );
+    assert_pass(&c.check(&invariant(
+        "Inv",
+        &[
+            ("Initial predicate", json!({"x":"0","y":"0"})),
+            ("Next", json!({"x":r#""end""#,"y":"1"})),
+        ],
+    )));
+    let c = model(
+        "Init == x = -2147483647 - 1\nNext == x' = x\nInv == x > -2147483647",
+        CFG,
+    );
+    assert_pass(&c.check(&inv(&["-2147483648"])));
+    let c = model(&LINE.replace("x < 2", "x < 3001"), CFG);
+    let long: Vec<_> = (0..=3001).map(|n| n.to_string()).collect();
+    assert_pass(&c.check(&inv(&long.iter().map(String::as_str).collect::<Vec<_>>())));
+    let c = model("Init == x = 0\nNext == x' \\in {1,2}\nInv == x < 2", CFG);
+    assert_pass(&c.check(&inv(&["0", "1", "2"])));
+    let c = model(
+        "Init == x = 0\nA == x' = 2\nB == x' = 2\nNext == A \\/ B\nInv == x < 2",
+        CFG,
+    );
+    for label in ["A", "B"] {
+        assert_pass(&c.check(&invariant("Inv", &path(label, &["0", "2"]))));
+    }
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn let_instance_and_conjunction_names() {
+    let c = model(
+        "Init == x = 0\nNext == LET Move == x' = 1 IN Move\nInv == x = 0",
+        CFG,
+    );
+    assert_pass(&c.check(&invariant("Inv", &path("Move", &["0", "1"]))));
+    let c = model(
+        "I == INSTANCE Inner WITH y <- x\nInit == x = 0\nNext == I!Next\nInv == x = 0",
+        CFG,
+    );
+    std::fs::write(
+        c.dir.path().join("Inner.tla"),
+        "---- MODULE Inner ----\nVARIABLE y\nNext == y' = 1\n====\n",
+    )
+    .unwrap();
+    assert_pass(&c.check(&invariant("Inv", &path("I!Next", &["0", "1"]))));
+    let c = model(
+        "Init == x = 0\nNext == x' = x + 1\nP == [](x < 3) /\\ [](x < 2)",
+        "INIT Init NEXT Next PROPERTY P",
+    );
+    assert_pass(&c.check(&invariant(
+        "line 6, col 19 to line 6, col 27 of module Probe",
+        &path("Next", &["0", "1", "2"]),
+    )));
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn refinement_lassos_and_mutations() {
+    for fairness in ["", r" /\ WF_x(Next)"] {
+        let c = model(
+            &format!(
+                r"Init == x = 0
+Next == x' = 1-x
+Spec == Init /\ [][Next]_x{fairness}
+Live == <>[][x'=x]_x"
+            ),
+            "SPECIFICATION Spec PROPERTY Live",
+        );
+        let cycle = path("Next", &["0", "1"]);
+        assert_pass(&c.check(&lasso("Live", &[], &cycle, "Next")));
+    }
+    let c = Counter::new("SPECIFICATION Fair PROPERTY StaysLow");
+    let full = counts(&[0, 1, 2, 3, 4, 5]);
+    assert_pass(&c.check(&lasso("StaysLow", &[], &full, "Reset")));
+    for invalid in [
+        lasso("StaysLow", &[], &counts(&[0, 1, 3, 4, 5]), "Reset"),
+        lasso("StaysLow", &[], &full[..5], "Reset"),
+        lasso("Other", &[], &full, "Reset"),
+        lasso("StaysLow", &full[..1], &full[1..], "Reset"),
+        lasso("StaysLow", &full[..1], &full[1..2], "Stuttering"),
+    ] {
+        assert_eq!(c.check(&invalid).verdict, RowVerdict::Fail, "{invalid}");
+    }
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn only_exact_search_witnesses_can_depend_on_history() {
+    for (modules, init, next, inv_body) in [
+        ("TLC", "x = 0", "x' = x+1", r#"TLCGet("level") < 3"#),
+        (
+            "TLC",
+            r"x = 0 /\ TLCSet(1,0)",
+            r"TLCSet(1,TLCGet(1)+1) /\ x' = x+1",
+            "TLCGet(1) < 2",
+        ),
+        ("TLCExt, Sequences", "x = 0", "x' = x+1", "Len(Trace) < 3"),
+    ] {
+        let c = Counter::with_spec(
+            "Probe",
+            &format!(
+                "---- MODULE Probe ----\nEXTENDS Integers, {modules}\nVARIABLE x\nInit == {init}\nNext == {next}\nInv == {inv_body}\n====\n"
+            ),
+            CFG,
+        );
+        assert_pass(&c.check(&inv(&["0", "1", "2"])));
+        let changed = c.check(&inv(&["0", "2"]));
+        assert_eq!(
+            changed.verdict,
+            RowVerdict::Unavailable,
+            "{modules}: {}",
+            changed.detail
+        );
+        assert_eq!(
+            timeout(&c, &inv(&["0", "1", "2"])).verdict,
+            RowVerdict::Unavailable
+        );
+    }
+}
+
+fn timeout(c: &Counter, report: &Value) -> Row {
+    let dir = c.dir.path();
+    let tools = tools_dir(&root(), None).unwrap();
+    let oracle = Oracle::with_cache(
+        &tools,
+        Duration::ZERO,
+        TlcCache::new(CacheSettings::LiveOnly),
+    )
+    .unwrap();
+    validate_report(
+        &oracle,
+        &dir.join("Probe.tla"),
+        &dir.join("Probe.cfg"),
+        report,
+        Expect::Any,
+        &dir.join("timeout"),
+    )
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn timeout_and_sibling_failure() {
+    let trace = inv(&["0", "1", "2"]);
+    assert_pass(&timeout(&model(LINE, CFG), &trace));
+    let view = model(&format!("{LINE}\nView == x"), &format!("{CFG} VIEW View"));
+    assert_eq!(timeout(&view, &trace).verdict, RowVerdict::Unavailable);
+    let sym = Counter::with_spec(
+        "Probe",
+        &format!(
+            "---- MODULE Probe ----\nEXTENDS Integers,TLC\nCONSTANTS a,b\nVARIABLE x\n{LINE}\nPerms == Permutations({{a,b}})\n====\n"
+        ),
+        &format!("{CFG} CONSTANTS a=a b=b SYMMETRY Perms"),
+    );
+    assert_eq!(timeout(&sym, &trace).verdict, RowVerdict::Unavailable);
+    let c = model(
+        "Init == x=0\nNext == x' \\in {1,2}\nBad == x # 1\nInv == x # 2",
+        "INIT Init NEXT Next INVARIANT Bad Inv",
+    );
+    assert_eq!(c.check(&inv(&["0", "2"])).verdict, RowVerdict::Unavailable);
+    let c = model(
+        r"Init == x=0
+Next == x' \in {1,2}
+Bad == 1 \div (x-1) # 3
+Inv == x # 2",
+        "INIT Init NEXT Next INVARIANT Bad Inv",
+    );
+    assert_eq!(c.check(&inv(&["0", "2"])).verdict, RowVerdict::Unavailable);
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn changed_jar_bytes_are_not_a_cached_confirmation() {
+    use std::io::Write;
+    let c = model(LINE, CFG);
+    let d = c.dir.path();
+    let tools = tools_dir(&root(), None).unwrap();
+    let jar = d.join("tla2tools.jar");
+    for name in ["tla2tools.jar", "CommunityModules-deps.jar"] {
+        std::fs::copy(tools.join(name), d.join(name)).unwrap();
+    }
+    let oracle = Oracle::with_cache(
+        d,
+        Duration::from_secs(30),
+        TlcCache::new(CacheSettings::Store {
+            dir: d.join("store"),
+            reads: xtask::tlc_cache::Reads::Use,
+        }),
+    )
+    .unwrap();
+    let check = || {
+        validate_report(
+            &oracle,
+            &d.join("Probe.tla"),
+            &d.join("Probe.cfg"),
+            &inv(&["0", "1", "2"]),
+            Expect::Any,
+            &d.join("work"),
+        )
+    };
+    assert_pass(&check());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(jar)
+        .unwrap()
+        .write_all(b"not the pinned jar")
+        .unwrap();
+    assert_eq!(check().verdict, RowVerdict::Unavailable);
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn history_dependent_lassos_use_the_search_witness() {
+    for key in ["level", "distinct"] {
+        let c = Counter::with_spec(
+            "Probe",
+            &format!(
+                r#"---- MODULE Probe ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Spec == Init /\ [][Next]_x
+Live == <>(x = 1 /\ TLCGet("{key}") = 0)
+====
+"#
+            ),
+            "SPECIFICATION Spec PROPERTY Live",
+        );
+        let report = lasso("Live", &[], &path("Next", &["0"]), "Stuttering");
+        assert_pass(&c.check(&report));
+        assert_eq!(timeout(&c, &report).verdict, RowVerdict::Unavailable);
+    }
+}

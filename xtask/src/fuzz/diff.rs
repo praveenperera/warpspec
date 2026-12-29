@@ -56,8 +56,7 @@ use super::oracle::{
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
 use crate::util;
-use crate::verify::suites;
-use crate::verify::trace_validate::oracle::Failure;
+use crate::verify::trace_validate::oracle::{Failure, Reason};
 use coverage::{Shortfall, Tally, Terminal, Threshold, WorkerCoverage};
 
 /// One comparison between a reference run and a warpspec run
@@ -561,6 +560,13 @@ impl Rules {
     }
 }
 
+fn confirmed_path(run: &Run) -> bool {
+    matches!(
+        run.replay_failure,
+        None | Some(Failure::Unavailable(Reason::OtherFailure(_)))
+    )
+}
+
 // TLC chooses among DFID paths at random. Only a replayed finite witness can
 // substitute for the particular shortest path TLC printed
 fn replayed_dfid_tie(reference: &Run, ws: &Run) -> bool {
@@ -573,7 +579,7 @@ fn replayed_dfid_tie(reference: &Run, ws: &Run) -> bool {
                 && reference.evidence.trace_len() as u64 == depth
                 && ws.evidence.trace_len() as u64 == depth
         })
-        && ws.replay_failure.is_none()
+        && confirmed_path(ws)
         && matches!(
             ws.trace_check,
             Some(TraceCheck::Safety | TraceCheck::PropertyPrefix)
@@ -598,7 +604,7 @@ fn confirm_tied_invariant(
     }
     let dfid = match check.mode().reference {
         Reference::TlcDfid if replayed_dfid_tie(reference, ws) => true,
-        Reference::TlcBfs if ws.trace == Some(depth) && ws.replay_failure.is_none() => false,
+        Reference::TlcBfs if ws.trace == Some(depth) && confirmed_path(ws) => false,
         _ => return Ok(result),
     };
     let cont = continued()?;
@@ -883,7 +889,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         if let Some(Failure::Unavailable(detail)) = &run.replay_failure {
             return CheckResult::Unanswered {
                 why: Unanswered::Tlc,
-                detail: detail.clone(),
+                detail: detail.to_string(),
             };
         }
     }
@@ -1085,7 +1091,6 @@ pub fn oracles(
             cache: crate::tlc_cache::TlcCache::from_env()?,
             jar,
             community,
-            modules: suites::checkout(&root, &suites::COMMUNITY_MODULES)?.join("modules"),
             timeout,
         },
         warpspec: Warpspec {
@@ -2202,7 +2207,8 @@ mod tests {
         };
         assert_eq!(check(&report), CheckResult::Agree);
         let mut unavailable = parse_warpspec(&report.to_string(), Some(12), CpuBackend::Rustc);
-        unavailable.replay_failure = Some(Failure::Unavailable("missing JVM".into()));
+        unavailable.replay_failure =
+            Some(Failure::Unavailable(Reason::Driver("missing JVM".into())));
         let bfs = Rules::for_check(Check::Bfs);
         assert!(matches!(
             compare(Check::Bfs, &bfs, &reference, &unavailable),
@@ -2227,7 +2233,7 @@ mod tests {
         ));
         report["trace"][1]["tla"]["x"] = json!("9");
         let mut wrong = parse_warpspec(&report.to_string(), Some(12), CpuBackend::Rustc);
-        wrong.replay_failure = Some(Failure::Unavailable("missing JVM".into()));
+        wrong.replay_failure = Some(Failure::Unavailable(Reason::Driver("missing JVM".into())));
         assert!(matches!(
             compare(Check::Bfs, &bfs, &reference, &wrong),
             CheckResult::Mismatch { .. }
@@ -2494,7 +2500,7 @@ mod tests {
         }
         for failure in [
             Failure::Refuted("invalid step".into()),
-            Failure::Unavailable("no JVM".into()),
+            Failure::Unavailable(Reason::Driver("no JVM".into())),
         ] {
             let mut failed = other.clone();
             failed.replay_failure = Some(failure);

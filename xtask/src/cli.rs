@@ -999,8 +999,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     &tools,
                     Duration::from_secs(a.tlc_timeout),
                 )
-                .map_err(|e| color_eyre::eyre::eyre!(e))?
-                .with_modules([util::community_modules(&root)]);
+                .map_err(|e| color_eyre::eyre::eyre!(e))?;
                 let saved = !a.report.is_empty();
                 let cases = if saved {
                     a.report

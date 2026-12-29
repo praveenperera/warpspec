@@ -272,6 +272,7 @@ pub struct OracleInvocation {
 /// One TLC option of an [`OracleInvocation`]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TlcArg {
+    TraceDriver([u8; 32]),
     /// An option or its value, as given; the key holds it as written
     Flag(String),
     /// `-config` and the model config, absolute or relative to the run's directory, with
@@ -339,8 +340,7 @@ impl OracleInvocation {
         self.dir.join(path)
     }
 
-    /// The `java` command for this run
-    pub fn command(&self) -> Result<Command> {
+    pub(crate) fn java_command(&self) -> Result<Command> {
         self.check()?;
         let mut cmd = Command::new(&self.java);
         if let ModelEnv::Exactly(vars) = &self.env {
@@ -356,14 +356,30 @@ impl OracleInvocation {
             );
             cmd.arg(arg);
         }
-        cmd.arg("-cp")
-            .arg(
-                std::env::join_paths(&self.classpath)
-                    .wrap_err("a classpath entry holds the path separator")?,
-            )
-            .arg("tlc2.TLC");
+        cmd.arg("-cp").arg(
+            std::env::join_paths(&self.classpath)
+                .wrap_err("a classpath entry holds the path separator")?,
+        );
+        Ok(cmd)
+    }
+
+    /// The `java` command for this run
+    pub fn command(&self) -> Result<Command> {
+        let mut cmd = self.java_command()?;
+        cmd.arg(
+            if self
+                .tlc
+                .iter()
+                .any(|arg| matches!(arg, TlcArg::TraceDriver(_)))
+            {
+                "TraceValidateDriver"
+            } else {
+                "tlc2.TLC"
+            },
+        );
         for arg in &self.tlc {
             match arg {
+                TlcArg::TraceDriver(_) => continue,
                 TlcArg::Flag(flag) => cmd.arg(flag),
                 TlcArg::Config(config) => cmd.arg("-config").arg(config),
                 TlcArg::PrintScratch(path) => cmd.arg("-userFile").arg(path),
@@ -510,14 +526,21 @@ struct Memo {
 }
 
 #[derive(Clone, Debug)]
-struct Jar {
-    digest: [u8; 32],
-    dependencies: Vec<PathBuf>,
+pub(crate) struct Jar {
+    pub(crate) manifest: JarManifest,
+    pub(crate) digest: [u8; 32],
+}
+
+impl Jar {
+    pub(crate) fn sha256(&self) -> String {
+        hex(&self.digest)
+    }
 }
 
 /// Main-section attributes that identify the TLC build and its local class path
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct JarManifest {
+    pub(crate) build: Option<String>,
     pub(crate) revision: Option<String>,
     pub(crate) dependencies: Vec<PathBuf>,
 }
@@ -574,6 +597,8 @@ impl JarManifest {
             };
             if name.eq_ignore_ascii_case("X-Git-Revision") {
                 result.revision = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("X-Git-BuildNumber") {
+                result.build = Some(value.trim().to_owned());
             } else if name.eq_ignore_ascii_case("Class-Path") {
                 for reference in value.split_ascii_whitespace() {
                     let url = base.join(reference)?;
@@ -815,7 +840,7 @@ impl TlcCache {
         let tlc_jar = pending
             .last()
             .ok_or_else(|| eyre!("an oracle run's classpath is empty"))?;
-        let tlc_jar_sha256 = hex(&self.jar(tlc_jar)?.digest);
+        let tlc_jar_sha256 = self.jar(tlc_jar)?.sha256();
         // java searches a jar's manifest dependencies before the next classpath entry
         let mut visited = HashMap::new();
         while let Some(entry) = pending.pop() {
@@ -834,7 +859,7 @@ impl TlcCache {
                     visited.insert(entry.clone(), index);
                     let jar = self.jar(&entry)?;
                     key.field("jar", &jar.digest);
-                    pending.extend(jar.dependencies.into_iter().rev());
+                    pending.extend(jar.manifest.dependencies.into_iter().rev());
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => key.field("missing", b""),
                 Err(e) => return Err(e).wrap_err_with(|| format!("reading {}", entry.display())),
@@ -860,6 +885,7 @@ impl TlcCache {
 
         for arg in &invocation.tlc {
             match arg {
+                TlcArg::TraceDriver(digest) => key.field("trace-driver", digest),
                 TlcArg::Flag(flag) => key.field("tlc", flag.as_bytes()),
                 TlcArg::PrintScratch(_) => key.field("capture-prints", b""),
                 TlcArg::TraceScratch(_) => key.field("trace-scratch", b""),
@@ -959,7 +985,7 @@ impl TlcCache {
         }))
     }
 
-    fn java_identity(&self, java: &Path, env: &ModelEnv) -> Result<String> {
+    pub(crate) fn java_identity(&self, java: &Path, env: &ModelEnv) -> Result<String> {
         if let Some(name) = &self.shared.java.fixed {
             return Ok(name.clone());
         }
@@ -1000,7 +1026,7 @@ impl TlcCache {
             .map_err(|e| eyre!("{e}"))
     }
 
-    fn jar(&self, jar: &Path) -> Result<Jar> {
+    pub(crate) fn jar(&self, jar: &Path) -> Result<Jar> {
         let stamp =
             Stamp::of(&fs::metadata(jar).wrap_err_with(|| format!("reading {}", jar.display()))?);
         if let Some((seen, contents)) = self.memo().jars.get(jar)
@@ -1009,11 +1035,11 @@ impl TlcCache {
             return Ok(contents.clone());
         }
         let bytes = fs::read(jar)?;
+        let manifest = JarManifest::parse(jar, &bytes)
+            .wrap_err_with(|| format!("reading the manifest of {}", jar.display()))?;
         let contents = Jar {
             digest: Sha256::digest(&bytes).into(),
-            dependencies: JarManifest::parse(jar, &bytes)
-                .wrap_err_with(|| format!("reading the manifest of {}", jar.display()))?
-                .dependencies,
+            manifest,
         };
         self.memo()
             .jars
@@ -2341,7 +2367,6 @@ echo 'Finished in 00s'
             community: fx.path("tools/deps.jar"),
             java,
             jar: fx.path("tools/tla2tools.jar"),
-            modules: fx.path("modules"),
             timeout: Duration::from_secs(10),
             cache: TlcCache::new(CacheSettings::Store {
                 dir: fx.path("store"),

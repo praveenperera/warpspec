@@ -7,10 +7,9 @@
 //! (initial state, every step including the one closing the cycle, and fairness) that
 //! violates the named temporal property. The checks are in [`oracle`]
 
-pub mod cfg;
+mod driver;
 pub mod oracle;
 pub mod report;
-pub mod spec;
 
 use std::fmt;
 use std::fs;
@@ -22,7 +21,6 @@ use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use rayon::prelude::*;
 use serde_json::Value;
 
-use self::cfg::parse_cfg;
 use self::oracle::{Failure, Model, Oracle};
 use self::report::{Counterexample, Parsed, Witness, parse_prefix, parse_report};
 use crate::util::{self, Catalog, ManifestModel, Waited, capture, say};
@@ -110,7 +108,7 @@ pub struct ValidateOpts {
     pub oracle: Oracle,
     /// Cases validated at once
     pub jobs: usize,
-    /// Where each case's TLC wrapper, config and output go
+    /// Where each case's TLC diagnostics go
     pub work: PathBuf,
     /// The output file
     pub tsv: Option<PathBuf>,
@@ -246,25 +244,6 @@ pub fn validate_report(
             "TLC finds the other kind of counterexample".into(),
         );
     }
-    let cfg_text = match fs::read_to_string(cfg) {
-        Ok(t) => t,
-        Err(e) => {
-            return row(
-                what,
-                states,
-                RowVerdict::Unavailable,
-                format!("reading {}: {e}", cfg.display()),
-            );
-        }
-    };
-    let tlc_cfg = match parse_cfg(&cfg_text) {
-        Ok(c) => c,
-        Err(why) => return row(what, states, RowVerdict::Unavailable, why),
-    };
-    let model = Model {
-        spec,
-        cfg: &tlc_cfg,
-    };
     let verdicts: Vec<oracle::Verdict> = cxs
         .iter()
         .enumerate()
@@ -275,10 +254,7 @@ pub fn validate_report(
             } else {
                 work.join(format!("cx{}", k + 1))
             };
-            match cx {
-                Counterexample::Safety(t) => oracle::validate_safety(oracle, &model, t, &work),
-                Counterexample::Lasso(l) => oracle::validate_lasso(oracle, &model, l, &work),
-            }
+            oracle.validate_counterexample(spec, cfg, cx, &work)
         })
         .collect();
     let failure = if verdicts
@@ -292,21 +268,14 @@ pub fn validate_report(
     if let [verdict] = verdicts.as_slice() {
         return match verdict {
             Ok(detail) => row(what, states, RowVerdict::Pass, detail.clone()),
-            Err(Failure::Refuted(detail) | Failure::Unavailable(detail)) => {
-                row(what, states, failure, detail.clone())
-            }
+            Err(err) => row(what, states, failure, err.to_string()),
         };
     }
     let total = verdicts.len();
     let failed: Vec<String> = described
         .iter()
         .zip(&verdicts)
-        .filter_map(|((w, _), v)| {
-            v.as_ref().err().map(|err| {
-                let (Failure::Refuted(why) | Failure::Unavailable(why)) = err;
-                format!("{w}: {why}")
-            })
-        })
+        .filter_map(|((w, _), v)| v.as_ref().err().map(|err| format!("{w}: {err}")))
         .collect();
     if failed.is_empty() {
         let passed: Vec<String> = described
@@ -335,7 +304,7 @@ pub fn validate_report(
 }
 
 /// Validates that TLC finds the reported action or safety-temporal violation on the
-/// given path. `work` holds the TLC run's files. See [`oracle::validate_prefix`]
+/// given path. `work` holds the TLC run's files
 pub fn validate_prefix_report(
     oracle: &Oracle,
     spec: &Path,
@@ -345,10 +314,7 @@ pub fn validate_prefix_report(
 ) -> oracle::Verdict {
     let prefix =
         parse_prefix(report).map_err(|why| Failure::Refuted(format!("malformed: {why}")))?;
-    let text = fs::read_to_string(cfg)
-        .map_err(|e| Failure::Unavailable(format!("reading {}: {e}", cfg.display())))?;
-    let cfg = parse_cfg(&text).map_err(Failure::Unavailable)?;
-    oracle::validate_prefix(oracle, &Model { spec, cfg: &cfg }, &prefix, work)
+    oracle.validate(&Model { spec, cfg }, (&prefix).into(), work)
 }
 
 fn run_warpspec(ws: &Warpspec, case: &Case) -> Result<Value, String> {
