@@ -135,6 +135,14 @@ macro_rules! impl_canon_read {
                 m.as_str()
             }
 
+            fn made_string(&self, s: &Name) -> bool {
+                s.made()
+            }
+
+            fn note_name_order(&self, s: &Name) {
+                s.note_order();
+            }
+
             fn str_rank(&self, s: &Name) -> u32 {
                 s.rank()
             }

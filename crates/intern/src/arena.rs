@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use warpspec_value::canon::{Build, ResourceStop, SortId, Sorts, model_type, ops};
+use warpspec_value::canon::{
+    Build, Decline, MadeStrings, ResourceStop, SortId, Sorts, model_type, ops,
+};
 
 use crate::error::{Rt, RtError, Unanswered};
 use crate::snapshot::SeedIdentity;
@@ -275,6 +277,24 @@ impl InternArena {
             // a later one adds nothing: one is enough to withhold the verdict
             let _ = self.unanswered.set(why);
         }
+    }
+
+    pub fn made_strings(&self) -> MadeStrings {
+        if self.next_rank.load(Ordering::Relaxed) > self.order.first_new() {
+            MadeStrings::Some
+        } else {
+            MadeStrings::None
+        }
+    }
+
+    pub(crate) fn made_name(&self, s: StrId) -> bool {
+        self.str_rank(s) >= self.order.first_new()
+    }
+
+    pub(crate) fn uncertain_order(&self) {
+        self.note(&RtError::Decline(Decline::NameOrder(
+            "compared strings first made during search".into(),
+        )));
     }
 
     /// The configuration the arena was built with

@@ -489,6 +489,11 @@ impl Finalizers {
         prog.finalizes.then(|| Self::configured(prog))
     }
 
+    pub(crate) fn has_user_finalizers(prog: &Program) -> bool {
+        let configured = Self::configured(prog);
+        configured.has_alias() || configured.has_checks()
+    }
+
     fn configured(prog: &Program) -> Self {
         let commands = |named| {
             (prog.command_checks.iter()).any(move |c: &ProgramCheck| c.op().is_some() == named)

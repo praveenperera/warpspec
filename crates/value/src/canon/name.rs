@@ -6,14 +6,30 @@
 //! takes the next one, as TLC ranks a string it builds while checking. A [`Name`] carries its
 //! table's identity, so names of two tables are never compared as if one order ranked them
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::Decline;
+
+/// Whether compilation or the runner interned a name outside the startup order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MadeStrings {
+    None,
+    Some,
+}
+
+impl MadeStrings {
+    pub fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, Self::None) => Self::None,
+            (Self::Some, _) | (_, Self::Some) => Self::Some,
+        }
+    }
+}
 
 /// The highest rank [`NameTable::ranked`] takes: TLC's `UniqueString` table numbers its
 /// strings with Java `int`s, so none passes `i32::MAX`, and the ranks above it stay free for
@@ -38,6 +54,7 @@ impl TableId {
 pub struct Name(Rc<Entry>);
 
 struct Entry {
+    uncertain: Option<Weak<Cell<bool>>>,
     table: TableId,
     rank: u32,
     text: Box<str>,
@@ -45,6 +62,16 @@ struct Entry {
 }
 
 impl Name {
+    pub(super) fn made(&self) -> bool {
+        self.0.uncertain.is_some()
+    }
+
+    pub(super) fn note_order(&self) {
+        if let Some(flag) = self.0.uncertain.as_ref().and_then(Weak::upgrade) {
+            flag.set(true);
+        }
+    }
+
     /// The text
     pub fn as_str(&self) -> &str {
         &self.0.text
@@ -99,6 +126,7 @@ impl fmt::Display for Name {
 pub struct NameTable {
     id: TableId,
     names: RefCell<Names>,
+    compared: Rc<Cell<bool>>,
 }
 
 #[derive(Default)]
@@ -119,6 +147,7 @@ impl NameTable {
         let table = NameTable {
             id: TableId::fresh(),
             names: RefCell::default(),
+            compared: Rc::default(),
         };
         {
             let mut held = table.names.borrow_mut();
@@ -130,6 +159,19 @@ impl NameTable {
             }
         }
         table
+    }
+
+    /// Evidence is usable only if no comparison relied on provisional ranks.
+    pub fn made_strings(&self) -> Result<MadeStrings, Decline> {
+        if self.compared.get() {
+            return Err(Decline::NameOrder(
+                "compared strings first made during search".into(),
+            ));
+        }
+        Ok(match self.names.borrow().made_from {
+            None => MadeStrings::None,
+            Some(_) => MadeStrings::Some,
+        })
     }
 
     /// This table's identity, which every name it ranks carries
@@ -194,6 +236,10 @@ impl NameTable {
     /// Holds a new name at `rank`, which no name holds, and moves the next free rank past it
     fn append(&self, names: &mut Names, text: &str, rank: u32) -> Name {
         let n = Name(Rc::new(Entry {
+            uncertain: names
+                .made_from
+                .filter(|&first| rank >= first)
+                .map(|_| Rc::downgrade(&self.compared)),
             table: self.id,
             rank,
             text: text.into(),

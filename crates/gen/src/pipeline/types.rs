@@ -17,8 +17,8 @@ use warpspec_lir::{ProbeModule, VerifiedModule};
 use warpspec_sema::hir::{ExprId, OpId, VarId};
 use warpspec_sema::startup::{CheckerOptions, PackedModel};
 use warpspec_trace::{Layout, Val};
-use warpspec_value::canon::Tree;
 use warpspec_value::canon::{AdmissionError, CanonValue};
+use warpspec_value::canon::{MadeStrings, Tree};
 use warpspec_value::error::ResourceStop;
 
 pub use warpspec_sema::startup::{
@@ -43,6 +43,14 @@ pub struct CompileOptions {
     pub max_code_bytes: Option<NonZeroU64>,
     /// Largest allowed number of core temporaries
     pub max_temps: Option<GenerationLimit>,
+}
+
+impl CompileOptions {
+    /// A probe without a layout cannot enforce a user-selected capacity.
+    pub fn locks_capacity(&self) -> bool {
+        self.no_auto_widen
+            && (self.int_bits.is_some() || self.seq_words.is_some() || self.set_cap.is_some())
+    }
 }
 
 /// How the runner consumes one parent's emitted successors
@@ -104,25 +112,67 @@ impl GenerationLimit {
     }
 }
 
+/// Who chose the compiled layout's capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitSource {
+    Requested,
+    Default,
+}
+
+impl LimitSource {
+    pub(super) fn of(capacity: Option<u32>) -> Self {
+        match capacity {
+            Some(_) => Self::Requested,
+            None => Self::Default,
+        }
+    }
+}
+
 /// A proved storage need beyond the room the caller permitted
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EncodingLimit {
     /// Bits needed for a state integer
-    Integer { bits: u32, available: u32 },
+    Integer {
+        bits: u32,
+        available: u32,
+        source: LimitSource,
+    },
     /// Entries needed for a state sequence
-    Sequence { len: u32, available: u32 },
+    Sequence {
+        len: u32,
+        available: u32,
+        source: LimitSource,
+    },
     /// Members needed by a kept set
-    Set { len: u32, available: u32 },
+    Set {
+        len: u32,
+        available: u32,
+        source: LimitSource,
+    },
+}
+
+impl EncodingLimit {
+    pub fn source(&self) -> LimitSource {
+        match self {
+            Self::Integer { source, .. }
+            | Self::Sequence { source, .. }
+            | Self::Set { source, .. } => *source,
+        }
+    }
 }
 
 impl fmt::Display for EncodingLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Integer { bits, available } => {
+            Self::Integer {
+                bits, available, ..
+            } => {
                 write!(f, "needs {bits} integer bits, has {available}")
             }
-            Self::Set { len, available } => write!(f, "needs {len} set members, has {available}"),
-            Self::Sequence { len, available } => {
+            Self::Set { len, available, .. } => {
+                write!(f, "needs {len} set members, has {available}")
+            }
+            Self::Sequence { len, available, .. } => {
                 write!(f, "needs {len} sequence entries, has {available}")
             }
         }
@@ -1000,6 +1050,7 @@ pub enum CompiledArtifact {
 /// The request and sink for which the module was lowered
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CompiledFor {
+    pub(crate) made_strings: MadeStrings,
     pub(crate) request: CompileRequest,
     pub(crate) successor_sink: SuccessorSink,
 }
@@ -1105,6 +1156,11 @@ impl CompiledPackage {
         &self.traps
     }
 
+    /// The part of the name evidence persisted with the compiled model.
+    pub fn compiled_strings(&self) -> MadeStrings {
+        self.target.made_strings
+    }
+
     /// Resolve a handle only against the installed arena of this run
     pub fn resolve_handle(&self, id: u32) -> Option<Val> {
         arena_val(self.arena.as_ref()?.0.get(), id).ok()
@@ -1185,6 +1241,14 @@ impl CompiledPackage {
 }
 
 impl PackedModel for CompiledPackage {
+    fn made_strings(&self) -> MadeStrings {
+        self.compiled_strings().join(
+            self.arena
+                .as_ref()
+                .map_or(MadeStrings::None, |a| a.0.get().made_strings()),
+        )
+    }
+
     fn startup(&self) -> &StartupIdentity {
         &self.startup
     }
@@ -1983,7 +2047,7 @@ pub fn feed_compiler_input(
 }
 
 /// A value of the compiled layout as a canonical value of the projection's `tree`
-fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
+pub fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
     let ranked = |s: &str| {
         tree.names()
             .get(s)
@@ -1993,7 +2057,7 @@ fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
     match v {
         Val::Int(i) => Ok(tree.int(i.try_into().map_err(|e| err(&e))?)),
         Val::Bool(b) => Ok(tree.bool(b)),
-        Val::Str(s) => tree.str(ranked(&s)?).map_err(|e| err(&e)),
+        Val::Str(s) => tree.str(tree.names().name(&s)).map_err(|e| err(&e)),
         Val::Model(s) => tree.model(ranked(&s)?).map_err(|e| err(&e)),
         Val::Set(xs) => {
             let members = xs
@@ -2012,7 +2076,7 @@ fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
         Val::Rec(fs) => {
             let fields = fs
                 .into_iter()
-                .map(|(k, x)| Ok((ranked(&k)?, canon(x, tree)?)))
+                .map(|(k, x)| Ok((tree.names().name(&k), canon(x, tree)?)))
                 .collect::<Result<Vec<_>, String>>()?;
             tree.record(fields).map_err(|e| err(&e))
         }
@@ -2068,6 +2132,7 @@ mod tests {
                 },
                 CompiledArtifact::Verdict(m.clone()),
                 super::CompiledFor {
+                    made_strings: warpspec_value::canon::MadeStrings::None,
                     request: CompileRequest::verdict(target),
                     successor_sink: super::SuccessorSink::Buffered,
                 },
@@ -2108,6 +2173,7 @@ mod tests {
                 },
                 CompiledArtifact::Verdict(pure.clone()),
                 super::CompiledFor {
+                    made_strings: warpspec_value::canon::MadeStrings::None,
                     request: CompileRequest::probe(ProbePlatform::Cpu),
                     successor_sink: super::SuccessorSink::Buffered,
                 },
@@ -2123,6 +2189,7 @@ mod tests {
                 },
                 CompiledArtifact::Probe(pure.clone().into()),
                 super::CompiledFor {
+                    made_strings: warpspec_value::canon::MadeStrings::None,
                     request: CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
                     successor_sink: super::SuccessorSink::Buffered,
                 },
