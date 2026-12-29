@@ -58,7 +58,7 @@ impl<'p> Machine<'p> {
         self.startup
             .at
             .get()
-            .is_none_or(|at| self.prog.plan.startup.storage.keeps(id, at))
+            .is_none_or(|site| self.prog.plan.startup.storage.keeps(id, site.position()))
     }
 
     /// Whether a use of `id` may read a value TLC computed at startup rather than the body.

@@ -136,6 +136,20 @@ fn scheduled(e: &StartupError) -> Stop {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StartupSite {
+    Substitution(usize),
+    Definition(usize),
+}
+
+impl StartupSite {
+    pub(crate) fn position(self) -> usize {
+        match self {
+            Self::Substitution(at) | Self::Definition(at) => at,
+        }
+    }
+}
+
 /// Execute the ordered program once, before any checker exists. It leaves the actions and the
 /// active constraints on the machine, where every enumeration reads them
 pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> {
@@ -147,7 +161,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     for step in &prog.plan.startup.steps {
         match step {
             StartupStep::Substitute(c) => {
-                m.startup.at.set(Some(c.at));
+                m.startup.at.set(Some(StartupSite::Substitution(c.at)));
                 let result =
                     m.compute_startup(c.op, DefinitionSlot::Replacement, Destination::Declaration);
                 m.startup.at.set(None);
@@ -173,7 +187,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 }
             }
             StartupStep::Define(d, on_refusal) => {
-                m.startup.at.set(Some(d.at));
+                m.startup.at.set(Some(StartupSite::Definition(d.at)));
                 let result = m.compute_startup(d.op, d.slot, d.destination);
                 m.startup.at.set(None);
                 if let Err(f) = result

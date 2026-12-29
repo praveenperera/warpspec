@@ -175,7 +175,7 @@ pub(crate) struct SearchView {
 pub(crate) struct StartupState {
     /// The step of TLC's startup being computed ([`warpspec_sema::plan::StartupPlan`]), where a
     /// definition may make a new string, or `None` outside startup
-    pub(crate) at: Cell<Option<usize>>,
+    pub(crate) at: Cell<Option<crate::startup::StartupSite>>,
     /// The definition being computed as TLC computes it at startup, if any ([`Machine::fold`])
     pub(super) folding: Cell<Option<Folding>>,
     pub(super) early_domains: RefCell<Vec<(OpId, Vec<Value>)>>,

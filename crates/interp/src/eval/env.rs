@@ -121,11 +121,28 @@ pub(crate) fn reentered<'p>(frame: &Frame<'p>, from: LetFrom) -> Env<'p> {
 
 /// The slots one bound binds for member `x`: the member, or a tuple's parts
 pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
-    // ContextEnumerator requires a TupleValue even when a function has keys 1..n
     if b.tuple && !matches!(x, Value::Seq(_, Dom::Tuple)) {
         return Err(Fault::eval("Argument mismatch in operator application.%1"));
     }
     destructure_slots(b, x)
+}
+
+/// Tool's reducible filter and FcnLambdaValue.toFcnRcd read one TupleValue element per name.
+pub(super) fn enumeration_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
+    if !b.tuple {
+        return Ok(vec![Binding::Val(x.clone())]);
+    }
+    let Value::Seq(xs, Dom::Tuple) = x else {
+        return Err(Fault::eval("Expected a tuple in a tuple bound"));
+    };
+    let parts = xs.get(..b.n as usize).ok_or_else(|| {
+        Fault::eval(format!(
+            "Expected at least {} tuple elements, found {}",
+            b.n,
+            xs.len()
+        ))
+    })?;
+    Ok(parts.iter().cloned().map(Binding::Val).collect())
 }
 
 pub(super) fn destructure_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {

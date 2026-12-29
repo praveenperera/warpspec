@@ -3400,7 +3400,8 @@ pub fn is_unlisted(l: &Lazy) -> bool {
                 }
         }
         Lazy::Union(s) => union_is_unlisted(s),
-        Lazy::Diff(..) | Lazy::Filter(_) => true,
+        Lazy::Diff(a, _) => !a.is_set() || unlisted(a),
+        Lazy::Filter(_) => true,
         Lazy::Unreduced(..) | Lazy::Held(..) | Lazy::FailedFilter(..) => false,
     }
 }
@@ -3933,9 +3934,6 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
                 "the number of elements in {v}, which contains a filter whose predicate fails"
             )))
         }
-        Lazy::Diff(..) => Err(Fault::eval(format!(
-            "Attempted to compute the number of elements in {v}, which TLC cannot list"
-        ))),
         Lazy::Union(_) => {
             if definitely_non_enumerable(v, budget)? {
                 Err(Fault::eval(format!(
@@ -3947,7 +3945,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
                 Ok(n)
             }
         }
-        Lazy::Cap(..) => {
+        Lazy::Cap(..) | Lazy::Diff(..) => {
             if is_unlisted(l) {
                 Err(Fault::eval(format!(
                     "Attempted to compute the number of elements in {v}, which TLC cannot list"
@@ -5400,6 +5398,11 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             return Ok(Value::empty_set());
         }
     }
+    if let Lazy::Product(factors) = l
+        && first_empty(factors.iter(), budget)?
+    {
+        return Ok(Value::empty_set());
+    }
     match lazy_len(l, budget)? {
         Some(n) => {
             // TLC's IntervalValue.toSetEnum and SubsetValue.toSetEnum pre-allocate their
@@ -5533,13 +5536,6 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             }
         }
         Lazy::Product(ss) => {
-            if ss.iter().any(is_empty) {
-                for s in ss {
-                    if tlc_is_empty(s, budget)? {
-                        return Ok(Value::empty_set());
-                    }
-                }
-            }
             if check_bound {
                 product_repeats(ss.iter(), "a Cartesian product", budget)?;
             }

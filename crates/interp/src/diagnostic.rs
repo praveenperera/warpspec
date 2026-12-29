@@ -54,10 +54,16 @@ impl ValueSource {
     pub(crate) fn with_operand(self, operand: Self) -> Self {
         match (self, operand) {
             (Self::Built(_), _)
-            | (Self::Unsourced | Self::Closure(_), Self::Unsourced)
+            | (
+                Self::Unsourced | Self::Decoded | Self::Closure(_),
+                Self::Unsourced | Self::Decoded,
+            )
             | (Self::Closure(_), Self::Closure(_)) => self,
-            (Self::Unsourced, Self::Closure(_)) => operand,
-            (Self::Unsourced | Self::Closure(_), Self::Built(_) | Self::Unknown)
+            (Self::Unsourced | Self::Decoded, Self::Closure(_)) => operand,
+            (
+                Self::Unsourced | Self::Decoded | Self::Closure(_),
+                Self::Built(_) | Self::Unknown,
+            )
             | (Self::Unknown, _) => Self::Unknown,
         }
     }
@@ -194,6 +200,8 @@ pub(crate) enum ValueSource {
     /// TLC holds it with no source, as a constant computed at startup or a value of the state
     /// a step leaves: the operation's error is raised where the operation is
     Unsourced,
+    /// The Java decoder builds the entire graph, including its keys, outside Tool.setSource.
+    Decoded,
     /// A filter or function TLC keeps lazy, which `CallStackTool` copies without its source
     Closure(Handle),
     /// The interpreter cannot tell which ([`Thrown::UnknownSource`])
@@ -497,7 +505,9 @@ impl Machine<'_> {
                 },
                 None => return false,
             },
-            Some(ValueSource::Unsourced) => DiagnosticStack::Nested(Vec::new()),
+            Some(ValueSource::Unsourced | ValueSource::Decoded) => {
+                DiagnosticStack::Nested(Vec::new())
+            }
             Some(ValueSource::Closure(_) | ValueSource::Unknown) | None => return false,
         };
         let Ok(fault) = CheckError::raised(fault.clone()) else {
@@ -854,7 +864,10 @@ impl Machine<'_> {
                 Receiver::Sourced(self.prog.locations.get(&site.expr()))
             }
             (
-                ValueSource::Unsourced | ValueSource::Closure(_) | ValueSource::Unknown,
+                ValueSource::Unsourced
+                | ValueSource::Decoded
+                | ValueSource::Closure(_)
+                | ValueSource::Unknown,
                 Fault::Sourced(_),
             ) => match self.value_sources() {
                 // the value itself knew it holds a source
@@ -863,7 +876,7 @@ impl Machine<'_> {
                 ValueSources::Inherited => Receiver::Unknown,
                 ValueSources::None => Receiver::Unsourced,
             },
-            (ValueSource::Unsourced, _) => Receiver::Unsourced,
+            (ValueSource::Unsourced | ValueSource::Decoded, _) => Receiver::Unsourced,
             (ValueSource::Closure(id), _) => Receiver::Closure(id),
             (ValueSource::Unknown, _) => Receiver::Unknown,
         };
@@ -872,7 +885,10 @@ impl Machine<'_> {
             let doubt = self.prints(matches!(receiver, Receiver::Sourced(_)), formatted);
             let built = match source {
                 ValueSource::Built(site) => Some(site.expr()),
-                ValueSource::Unsourced | ValueSource::Closure(_) | ValueSource::Unknown => None,
+                ValueSource::Unsourced
+                | ValueSource::Decoded
+                | ValueSource::Closure(_)
+                | ValueSource::Unknown => None,
             };
             self.calls
                 .failure

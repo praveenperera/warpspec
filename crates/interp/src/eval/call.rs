@@ -299,19 +299,36 @@ impl<'p> Machine<'p> {
                                 Some(at.expr()),
                                 formatted,
                             ),
-                            ValueSource::Unsourced | ValueSource::Closure(_) => self
-                                .freeze_formatting(
-                                    crate::CheckError::Raised(TlcError::Eval(reason.clone())),
-                                    None,
-                                    formatted,
-                                ),
+                            ValueSource::Unsourced
+                            | ValueSource::Decoded
+                            | ValueSource::Closure(_) => self.freeze_formatting(
+                                crate::CheckError::Raised(TlcError::Eval(reason.clone())),
+                                None,
+                                formatted,
+                            ),
                             // only tuple and record misses reach this callback; the expression
                             // frame keeps their source unknown unless we can place it above
                             ValueSource::Unknown => {}
                         }
                         Fault::eval(reason)
                     })
-                    .map(|v| Callable::Val(v, ValueSource::Unknown));
+                    .inspect_err(|fault| {
+                        if matches!(source, ValueSource::Decoded)
+                            && matches!(fv, Value::Fun(..))
+                            && !k.needs_fingerprint_norm()
+                        {
+                            self.raised_on(source, &[], fault);
+                        }
+                    })
+                    .map(|v| {
+                        Callable::Val(
+                            v,
+                            match source {
+                                ValueSource::Decoded => ValueSource::Decoded,
+                                _ => ValueSource::Unknown,
+                            },
+                        )
+                    });
             }
             Callable::Lambda {
                 binds,

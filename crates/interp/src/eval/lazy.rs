@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
 
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
@@ -351,6 +351,7 @@ impl<'p> Machine<'p> {
         };
         match &e.kind {
             _ if builds_with_source(e) => self.built_at(e),
+            ExprKind::Builtin(BuiltinId::Java(JavaNative::FromCbor), _) => ValueSource::Decoded,
             // a cfg constant, a definition SpecProcessor computed at startup, or the result
             // of a module's Java method
             ExprKind::Const(_)

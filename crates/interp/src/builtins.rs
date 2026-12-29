@@ -757,6 +757,28 @@ impl<'p> Machine<'p> {
         Value::fun(entries, Dom::Listed, budget)
     }
 
+    pub(crate) fn java_call(
+        &self,
+        op: JavaNative,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+        taken: crate::java::Taken,
+    ) -> R<Value> {
+        if op.reach() == crate::java::Reach::Process
+            && matches!(
+                self.startup.at.get(),
+                Some(crate::startup::StartupSite::Substitution(_))
+            )
+        {
+            return Err(Fault::unsupported(format!(
+                "{} in a constant substitution that TLC evaluates again at each use",
+                op.name()
+            )));
+        }
+        self.java_gated(op, args, env, cx, taken)
+    }
+
     pub(crate) fn builtin(
         &self,
         bi: BuiltinId,
@@ -765,7 +787,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         if let BuiltinId::Java(op) = bi {
-            return self.java_gated(op, args, env, cx, crate::java::Taken::Whole);
+            return self.java_call(op, args, env, cx, crate::java::Taken::Whole);
         }
         let ev = |i: usize| self.eval(&args[i], env, cx);
         // TLC evaluates Java method arguments left to right before checking their types

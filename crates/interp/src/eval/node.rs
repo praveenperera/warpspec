@@ -9,9 +9,7 @@ use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
 use crate::eval::effects::Effects;
-use crate::eval::env::{
-    Binding, Closure, Env, LetFrom, destructure_slots, let_frame, lookup, push,
-};
+use crate::eval::env::{Binding, Closure, Env, LetFrom, let_frame, lookup, push};
 use crate::eval::filter::FilterSite;
 use crate::eval::function::{FunctionBuild, concrete_function};
 use crate::eval::lazy::Callable;
@@ -304,7 +302,7 @@ impl<'p> Machine<'p> {
                 for i in 0..members.len() {
                     budget.tick()?;
                     let x = members.get(i, budget)?;
-                    let env2 = push(env, destructure_slots(b, &x)?);
+                    let env2 = push(env, self.converted_slots(b, &x)?);
                     if self.bool(body, &env2, cx)? {
                         return Ok(x);
                     }
@@ -420,7 +418,7 @@ impl<'p> Machine<'p> {
                         if op.gives_result_record()
                             && matches!(a.as_str(), "exitValue" | "stdout" | "stderr") =>
                     {
-                        self.java_gated(*op, args, env, cx, crate::java::Taken::OneField)?
+                        self.java_call(*op, args, env, cx, crate::java::Taken::OneField)?
                     }
                     _ => self.eval(r, env, cx)?,
                 };
