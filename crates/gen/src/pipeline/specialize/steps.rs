@@ -181,12 +181,11 @@ impl<'a> Paths<'_, 'a> {
             ),
             ExprKind::Call(op, args) => {
                 let def = &self.spec.input.program.ops[*op];
-                !def.recursive
-                    && !def.rec_fn
-                    && def.rec_dom_owner.is_none()
-                    && self.called(&def.body, args, |p| {
-                        p.applied(&def.body, &Env::global().arguments(args, env), depth)
-                    })
+                // a direct recursive call can have one path even when TLC
+                // never builds the function. Stored guards need the proof above
+                self.called(&def.body, args, |p| {
+                    p.applied(&def.body, &Env::global().arguments(args, env), depth)
+                })
             }
             ExprKind::Local(slot) => match name(env, *slot) {
                 Name::Alias(x, at) => self.applied(x, &at, depth),

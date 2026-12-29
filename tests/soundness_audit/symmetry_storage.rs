@@ -459,7 +459,7 @@ fn an_application_can_leave_an_interval_guard_unbuilt() {
     enum Guard {
         Eager,
         Receiver,
-        SharedName,
+        CompiledStop,
     }
     let dir = tempfile::tempdir().unwrap();
     let update =
@@ -524,7 +524,7 @@ fn an_application_can_leave_an_interval_guard_unbuilt() {
             r"Wrap([p \in 1..2 |-> TRUE])",
             update,
             inv,
-            Guard::SharedName,
+            Guard::CompiledStop,
         ),
         (
             "LazyLocal",
@@ -532,7 +532,15 @@ fn an_application_can_leave_an_interval_guard_unbuilt() {
             r"(LET f == [p \in 1..2 |-> TRUE] IN IF f[1] THEN f ELSE f)",
             update,
             inv,
-            Guard::SharedName,
+            Guard::CompiledStop,
+        ),
+        (
+            "RecFuncView",
+            r"R[p \in 1..2] == IF p = 1 THEN TRUE ELSE R[1]",
+            "R",
+            update,
+            inv,
+            Guard::CompiledStop,
         ),
         // TLC violates Inv at 7 / 5 / 5 after a lazy primed assignment
         (
@@ -604,7 +612,7 @@ Inv == {predicate}
         );
         let backends: &[&str] = match guard {
             Guard::Receiver => &[AUTO_COLD, "interp", "jit", "rustc"],
-            Guard::Eager | Guard::SharedName => &["jit", "rustc"],
+            Guard::Eager | Guard::CompiledStop => &["jit", "rustc"],
         };
         for &backend in backends {
             let spill = dir.path().join(format!("{name}-{backend}"));
@@ -620,7 +628,7 @@ Inv == {predicate}
                 let at = format!("{name} {backend} {options:?}");
                 let (code, v) = check(&tla, &cfg, backend, &options);
                 match guard {
-                    Guard::Receiver | Guard::SharedName => {
+                    Guard::Receiver | Guard::CompiledStop => {
                         assert_guard_stop(&at, backend, code, &v)
                     }
                     Guard::Eager => {
