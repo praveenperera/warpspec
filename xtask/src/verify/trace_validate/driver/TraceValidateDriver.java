@@ -1,4 +1,6 @@
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonDeserializer;
 import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,15 +30,42 @@ import tlc2.value.impl.FunctionValue;
 import tlc2.value.impl.IntervalValue;
 import tlc2.value.impl.IntValue;
 import tlc2.value.impl.SetEnumValue;
+import tlc2.value.impl.BoolValue;
+import tlc2.value.impl.ModelValue;
+import tlc2.value.impl.StringValue;
+import tlc2.value.impl.SubsetValue;
+import tlc2.value.impl.SetOfFcnsValue;
+import tlc2.value.impl.SetOfRcdsValue;
+import tlc2.value.impl.SetOfTuplesValue;
 import tlc2.value.impl.Value;
 import util.Assert.TLCRuntimeException;
 import util.SimpleFilenameToStream;
 import util.ToolIO;
 
 public final class TraceValidateDriver {
-    private static final Gson JSON = new Gson();
+    private static final Gson JSON = new GsonBuilder()
+            .registerTypeAdapter(Key.class, (JsonDeserializer<Key>) (json, type, context) -> {
+                var fields = json.getAsJsonObject();
+                var entry = fields.entrySet().iterator().next();
+                Class<? extends Key> target = switch (entry.getKey()) {
+                    case "atom" -> Atom.class;
+                    case "interval" -> Bounds.class;
+                    case "set" -> Members.class;
+                    case "function" -> Mapping.class;
+                    case "powerset" -> Powerset.class;
+                    case "product" -> Product.class;
+                    case "functions" -> Functions.class;
+                    case "records" -> Records.class;
+                    default -> throw new IllegalArgumentException("unknown printed value kind");
+                };
+                return context.deserialize(json, target);
+            }).create();
 
     public static void main(String[] args) throws Exception {
+        if (args[0].equals("--check")) {
+            System.out.println("TraceValidateDriver");
+            return;
+        }
         if (args[0].equals("--compile")) {
             var compiler = ToolProvider.getSystemJavaCompiler();
             if (compiler == null) throw new IllegalStateException("no Java compiler");
@@ -98,7 +127,7 @@ public final class TraceValidateDriver {
 
     private static Map<String, String> values(TLCState state) {
         var vars = new TreeMap<String, String>();
-        state.getVals().forEach((k, v) -> vars.put(k.toString(), compact(Values.ppr(v))));
+        state.getVals().forEach((k, v) -> vars.put(k.toString(), Values.ppr(v)));
         return vars;
     }
 
@@ -216,7 +245,7 @@ public final class TraceValidateDriver {
             if (assignment.isEmpty()) continue;
             int eq = assignment.indexOf(" = ");
             if (eq < 1) return null;
-            vars.put(assignment.substring(0, eq), compact(assignment.substring(eq + 3)));
+            vars.put(assignment.substring(0, eq), assignment.substring(eq + 3).strip());
         }
         var declared = tool.getSpecProcessor().getVariablesNodes();
         if (declared.length != vars.size()) return null;
@@ -334,22 +363,85 @@ public final class TraceValidateDriver {
         }
     }
 
-    record Bounds(long low, long high) {}
+    sealed interface Key {}
+    record Atom(String atom) implements Key {}
+    record Range(long low, long high) {}
+    record Bounds(Range interval) implements Key {}
+    record Members(Set<Key> set) implements Key {}
     record Binding(Key key, Key value) {}
-    record Key(String atom, Bounds interval, Set<Key> set, Set<Binding> function) {
-        static Key of(Value value) {
+    record Mapping(Set<Binding> function) implements Key {}
+    record Powerset(Key powerset) implements Key {}
+    record Product(List<Key> product) implements Key {}
+    record Spaces(Key domain, Key range) {}
+    record Functions(Spaces functions) implements Key {}
+    record Records(Set<Binding> records) implements Key {}
+
+    static final class ValueKeys {
+        private final Set<Integer> listedSizes = new HashSet<>();
+        private final Set<Key> symbolic = new HashSet<>();
+
+        ValueKeys(Key expected) {
+            collect(expected);
+        }
+
+        private void collect(Key key) {
+            if (key instanceof Members members) {
+                listedSizes.add(members.set.size());
+                members.set.forEach(this::collect);
+            } else if (key instanceof Mapping mapping) {
+                for (var pair : mapping.function) {
+                    collect(pair.key);
+                    collect(pair.value);
+                }
+            } else if (key instanceof Powerset p) {
+                symbolic.add(p);
+                collect(p.powerset);
+            } else if (key instanceof Product p) {
+                symbolic.add(p);
+                p.product.forEach(this::collect);
+            } else if (key instanceof Functions f) {
+                symbolic.add(f);
+                collect(f.functions.domain);
+                collect(f.functions.range);
+            } else if (key instanceof Records r) {
+                symbolic.add(r);
+                for (var field : r.records) collect(field.value);
+            }
+        }
+
+        private Key family(Value value) {
+            if (value.getClass() == SubsetValue.class) return new Powerset(of(((SubsetValue) value).set));
+            if (value instanceof SetOfTuplesValue product)
+                return new Product(Arrays.stream(product.sets).map(this::of).toList());
+            if (value instanceof SetOfFcnsValue functions)
+                return new Functions(new Spaces(of(functions.domain), of(functions.range)));
+            if (value instanceof SetOfRcdsValue records) {
+                var fields = new HashSet<Binding>();
+                for (int i = 0; i < records.names.length; i++)
+                    fields.add(new Binding(new Atom(records.names[i].toString()), of(records.values[i])));
+                return new Records(fields);
+            }
+            return null;
+        }
+
+        Key of(Value value) {
             if (value instanceof IntervalValue range) {
-                if (range.low > range.high) return new Key(null, null, Set.of(), null);
-                return new Key(null, new Bounds(range.low, range.high), null, null);
+                if (range.low > range.high) return new Members(Set.of());
+                return new Bounds(new Range(range.low, range.high));
             }
             if (value instanceof FunctionValue && value.toFcnRcd() instanceof FcnRcdValue fn) {
                 var pairs = new HashSet<Binding>();
                 var keys = fn.getDomainAsValues();
                 for (int i = 0; i < keys.length; i++)
                     pairs.add(new Binding(of(keys[i]), of(fn.values[i])));
-                return new Key(null, null, null, pairs);
+                return new Mapping(pairs);
             }
-            if (value instanceof EnumerableValue && value.toSetEnum() instanceof SetEnumValue members) {
+            if (value instanceof EnumerableValue) {
+                var shape = family(value);
+                if (shape != null && (symbolic.contains(shape) || listedSizes.isEmpty()
+                        || !listedSizes.contains(value.size()))) return shape;
+                if (!(value.toSetEnum() instanceof SetEnumValue members))
+                    throw new IllegalArgumentException("unlisted set: " + value.getClass().getSimpleName());
                 var elements = new HashSet<Key>();
                 long low = Long.MAX_VALUE, high = Long.MIN_VALUE;
                 boolean integers = true;
@@ -361,10 +453,12 @@ public final class TraceValidateDriver {
                     } else integers = false;
                 }
                 if (integers && low <= high && high - low + 1 == elements.size())
-                    return new Key(null, new Bounds(low, high), null, null);
-                return new Key(null, null, elements, null);
+                    return new Bounds(new Range(low, high));
+                return new Members(elements);
             }
-            return new Key(Values.ppr(value), null, null, null);
+            if (value instanceof BoolValue || value instanceof IntValue || value instanceof ModelValue
+                    || value instanceof StringValue) return new Atom(Values.ppr(value));
+            throw new IllegalArgumentException("unsupported TLC value: " + value.getClass().getSimpleName());
         }
     }
 
@@ -374,7 +468,7 @@ public final class TraceValidateDriver {
             if (vars.size() != state.size()) return false;
             for (var item : vars.entrySet()) {
                 var expected = state.get(item.getKey().toString());
-                if (expected == null || !expected.equals(Key.of((Value) item.getValue()))) return false;
+                if (expected == null || !expected.equals(new ValueKeys(expected).of((Value) item.getValue()))) return false;
             }
             return true;
         }

@@ -314,7 +314,11 @@ pub fn validate_prefix_report(
 ) -> oracle::Verdict {
     let prefix =
         parse_prefix(report).map_err(|why| Failure::Refuted(format!("malformed: {why}")))?;
-    oracle.validate(&Model { spec, cfg }, (&prefix).into(), work)
+    oracle.validate(
+        &Model { spec, cfg },
+        oracle::Claim::try_from(&prefix)?,
+        work,
+    )
 }
 
 fn run_warpspec(ws: &Warpspec, case: &Case) -> Result<Value, String> {

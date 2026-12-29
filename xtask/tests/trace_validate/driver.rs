@@ -595,3 +595,106 @@ Inv == shiftR(x, 1) = 0
     assert_pass(&timeout(&c, &inv(&["0", "1", "2"])));
     assert_fail(&timeout(&c, &inv(&["0", "2"])), "not a step");
 }
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn symbolic_powersets_match_invariant_deadlock_and_lasso_witnesses() {
+    let big = "SUBSET {1, 3, 5, 7, 9, 11, 13}";
+    let reordered = "SUBSET{13,11,9,7,5,3,1}";
+    let spec = format!("Init == x = {big}\nNext == x' = SUBSET (1..9)\nInv == x = {big}");
+    let c = model(&spec, CFG);
+    let report = inv(&[reordered, "SUBSET (1 .. 9)"]);
+    assert_pass(&c.check(&report));
+    assert_pass(&timeout(&c, &report));
+    assert_fail(&c.check(&inv(&[reordered, "SUBSET (1..8)"])), "not a step");
+
+    let c = model(
+        &format!("Init == x = {big}\nNext == FALSE /\\ x' = x"),
+        "INIT Init NEXT Next",
+    );
+    let report = json!({"result":"deadlock","trace":steps(&path("Next", &[reordered]))});
+    assert_pass(&c.check(&report));
+    assert_pass(&timeout(&c, &report));
+
+    let c = model(
+        r"Init == x = SUBSET (1..9)
+Next == x' = x
+Spec == Init /\ [][Next]_x
+Live == <>(x = {})",
+        "SPECIFICATION Spec PROPERTY Live",
+    );
+    let report = lasso(
+        "Live",
+        &[],
+        &path("Next", &["SUBSET {1,2,3,4,5,6,7,8,9}"]),
+        "Stuttering",
+    );
+    assert_pass(&c.check(&report));
+    assert_pass(&timeout(&c, &report));
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn symbolic_sets_nest_inside_records_functions_and_products() {
+    for (value, printed) in [
+        (
+            r#"[tag |-> [i \in 1..2 |-> SUBSET (1..7)]]"#,
+            "[tag |-> (2 :> SUBSET (1 .. 7) @@ 1 :> SUBSET(1..7))]",
+        ),
+        (r"(1..150) \X (2..151)", r"1..150 \X 2..151"),
+        ("[1..15 -> {0,1}]", "[1..15->{1, 0}]"),
+        ("[a: 1..150, b: 2..151]", "[b : 2..151, a: 1..150]"),
+        ("SUBSET {1,2}", "{{2},{},{1,2},{1}}"),
+    ] {
+        let c = model(
+            &format!("Init == x = {value}\nNext == x' = x\nInv == x # x"),
+            CFG,
+        );
+        let report = inv(&[printed]);
+        assert_pass(&c.check(&report));
+        assert_pass(&timeout(&c, &report));
+    }
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn exact_symbolic_search_witness_needs_no_walk() {
+    let c = Counter::with_spec(
+        "Probe",
+        r#"---- MODULE Probe ----
+EXTENDS TLC, Integers
+VARIABLE x
+Init == x = SUBSET (1..9)
+Next == x' = [tag |-> SUBSET {1,3,5,7,9,11,13}]
+Inv == TLCGet("level") < 2
+====
+"#,
+        CFG,
+    );
+    let report = inv(&["SUBSET (1..9)", "[tag |-> SUBSET {13,11,9,7,5,3,1}]"]);
+    assert_pass(&c.check(&report));
+    assert_eq!(timeout(&c, &report).verdict, RowVerdict::Unavailable);
+}
+
+#[test]
+fn unreadable_values_are_unavailable_before_comparison() {
+    let c = model(LINE, CFG);
+    for unreadable in [
+        "SUBSET (1..",
+        "SUBSET 3",
+        "[1..4 -> ]",
+        r"1..2 \X 3",
+        "[tag |-> <opaque>]",
+        "1 + 2",
+        "{1,2} \\cup {3}",
+        "(1 :> 2 @@ 1 :> 3)",
+    ] {
+        let row = c.check(&inv(&["0", unreadable, "2"]));
+        assert_eq!(
+            row.verdict,
+            RowVerdict::Unavailable,
+            "{unreadable}: {}",
+            row.detail
+        );
+    }
+}

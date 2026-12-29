@@ -3,12 +3,22 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase", from = "String")]
+#[serde(rename_all = "lowercase", try_from = "String")]
 pub(crate) enum Printed {
     Atom(String),
-    Interval { low: i64, high: i64 },
+    Interval {
+        low: i64,
+        high: i64,
+    },
     Set(BTreeSet<Printed>),
     Function(Vec<Binding>),
+    Powerset(Box<Printed>),
+    Product(Vec<Printed>),
+    Functions {
+        domain: Box<Printed>,
+        range: Box<Printed>,
+    },
+    Records(Vec<Binding>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -17,19 +27,21 @@ pub(crate) struct Binding {
     value: Printed,
 }
 
-impl From<String> for Printed {
-    fn from(text: String) -> Self {
+impl TryFrom<String> for Printed {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
         Self::parse(&text)
     }
 }
 
 impl Printed {
-    pub(crate) fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Result<Self, &'static str> {
         let text = text.trim();
         let mut parser = Parser(text);
         match parser.value() {
-            Some(value) if parser.0.trim().is_empty() => value,
-            _ => Self::Atom(text.into()),
+            Some(value) if parser.0.trim().is_empty() => Ok(value),
+            _ => Err("unsupported or incomplete printed TLA+ value"),
         }
     }
 
@@ -37,6 +49,18 @@ impl Printed {
         let Self::Atom(s) = self else { return None };
         let n = s.parse::<i64>().ok()?;
         (n.to_string() == *s).then_some(n)
+    }
+
+    fn set_operand(self) -> Option<Self> {
+        match self {
+            Self::Atom(_) | Self::Function(_) => None,
+            Self::Interval { .. }
+            | Self::Set(_)
+            | Self::Powerset(_)
+            | Self::Product(_)
+            | Self::Functions { .. }
+            | Self::Records(_) => Some(self),
+        }
     }
 
     fn set(members: Vec<Self>) -> Self {
@@ -56,12 +80,12 @@ impl Printed {
         Self::Set(unique)
     }
 
-    fn function(mut pairs: Vec<Binding>) -> Option<Self> {
+    fn bindings(mut pairs: Vec<Binding>) -> Option<Vec<Binding>> {
         pairs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         if pairs.windows(2).any(|w| w[0].key == w[1].key) {
             return None;
         }
-        Some(Self::Function(pairs))
+        Some(pairs)
     }
 
     fn render(&self) -> String {
@@ -76,6 +100,24 @@ impl Printed {
             }
             Self::Interval { low, high } => format!("{low}..{high}"),
             Self::Set(members) => set(members.iter().map(Self::render).collect()),
+            Self::Powerset(base) => format!("SUBSET ({})", base.render()),
+            Self::Product(sets) => format!(
+                "({})",
+                sets.iter()
+                    .map(Self::render)
+                    .collect::<Vec<_>>()
+                    .join(r" \X ")
+            ),
+            Self::Functions { domain, range } => {
+                format!("[{} -> {}]", domain.render(), range.render())
+            }
+            Self::Records(pairs) => {
+                let fields: Vec<_> = pairs
+                    .iter()
+                    .map(|p| format!("{}: {}", p.key.render(), p.value.render()))
+                    .collect();
+                format!("[{}]", fields.join(", "))
+            }
             Self::Function(pairs) => {
                 let mut entries: Vec<_> = pairs.iter().collect();
                 entries.sort_unstable_by_key(|p| p.key.integer());
@@ -98,7 +140,7 @@ impl Printed {
 }
 
 pub fn canon_tla(text: &str) -> String {
-    Printed::parse(text).render()
+    Printed::parse(text).map_or_else(|_| text.trim().to_owned(), |value| value.render())
 }
 
 struct Parser<'a>(&'a str);
@@ -140,7 +182,7 @@ impl<'a> Parser<'a> {
         let n = self
             .0
             .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
             .count();
         let (word, rest) = self.0.split_at(n);
         self.0 = rest;
@@ -148,45 +190,105 @@ impl<'a> Parser<'a> {
     }
 
     fn value(&mut self) -> Option<Printed> {
+        let first = self.primary()?;
+        if !self.take(r"\X") {
+            return Some(first);
+        }
+        let mut factors = vec![first.set_operand()?];
+        loop {
+            factors.push(self.primary()?.set_operand()?);
+            if !self.take(r"\X") {
+                return Some(Printed::Product(factors));
+            }
+        }
+    }
+
+    fn bracket(&mut self) -> Option<Printed> {
+        if self.take("]") {
+            return Some(Printed::Function(Vec::new()));
+        }
+        let start = self.0;
+        let separator = self
+            .word()
+            .and_then(|_| ["|->", ":"].into_iter().find(|sep| self.take(sep)));
+        self.0 = start;
+        if let Some(separator) = separator {
+            let fields = Printed::bindings(self.list("]", ",", |p| {
+                let name = p.word()?;
+                if !p.take(separator) {
+                    return None;
+                }
+                let value = p.value()?;
+                let (key, value) = if separator == ":" {
+                    (name.to_owned(), value.set_operand()?)
+                } else {
+                    (format!("\"{name}\""), value)
+                };
+                Some(Binding {
+                    key: Printed::Atom(key),
+                    value,
+                })
+            })?)?;
+            return Some(if separator == ":" {
+                Printed::Records(fields)
+            } else {
+                Printed::Function(fields)
+            });
+        }
+        let domain = Box::new(self.value()?.set_operand()?);
+        if !self.take("->") {
+            return None;
+        }
+        let range = Box::new(self.value()?.set_operand()?);
+        self.take("]")
+            .then_some(Printed::Functions { domain, range })
+    }
+
+    fn parens(&mut self) -> Option<Printed> {
+        let first = self.value()?;
+        if self.take(")") {
+            return Some(first);
+        }
+        let mut pairs = Vec::new();
+        let mut key = first;
+        loop {
+            if !self.take(":>") {
+                return None;
+            }
+            pairs.push(Binding {
+                key,
+                value: self.value()?,
+            });
+            if self.take(")") {
+                return Some(Printed::Function(Printed::bindings(pairs)?));
+            }
+            if !self.take("@@") {
+                return None;
+            }
+            key = self.value()?;
+        }
+    }
+
+    fn primary(&mut self) -> Option<Printed> {
         if self.take("<<") {
             let mut index = 0usize;
-            return Printed::function(self.list(">>", ",", |p| {
+            let pairs = self.list(">>", ",", |p| {
                 index += 1;
                 Some(Binding {
                     key: Printed::Atom(index.to_string()),
                     value: p.value()?,
                 })
-            })?);
+            })?;
+            return Some(Printed::Function(Printed::bindings(pairs)?));
         }
         if self.take("{") {
             return Some(Printed::set(self.list("}", ",", Self::value)?));
         }
         if self.take("[") {
-            return Printed::function(self.list("]", ",", |p| {
-                let name = p.word()?;
-                if name.contains('-') || !p.take("|->") {
-                    return None;
-                }
-                Some(Binding {
-                    key: Printed::Atom(format!("\"{name}\"")),
-                    value: p.value()?,
-                })
-            })?);
+            return self.bracket();
         }
         if self.take("(") {
-            if self.take(")") {
-                return None;
-            }
-            return Printed::function(self.list(")", "@@", |p| {
-                let key = p.value()?;
-                if !p.take(":>") {
-                    return None;
-                }
-                Some(Binding {
-                    key,
-                    value: p.value()?,
-                })
-            })?);
+            return self.parens();
         }
         if self.0.starts_with('"') {
             let mut chars = self.0[1..].char_indices();
@@ -202,16 +304,28 @@ impl<'a> Parser<'a> {
             }
             return None;
         }
-        let word = self.word()?;
+        let atom = self.atom()?;
+        if atom == "SUBSET" {
+            return Some(Printed::Powerset(Box::new(self.primary()?.set_operand()?)));
+        }
         if self.take("..") {
-            let low = word.parse().ok()?;
-            let high = self.word()?.parse().ok()?;
+            let low = atom.parse().ok()?;
+            let high = self.atom()?.parse().ok()?;
             return Some(if low > high {
                 Printed::Set(BTreeSet::new())
             } else {
                 Printed::Interval { low, high }
             });
         }
-        Some(Printed::Atom(word.into()))
+        Some(Printed::Atom(atom))
+    }
+
+    fn atom(&mut self) -> Option<String> {
+        if !self.take("-") {
+            return Some(self.word()?.to_owned());
+        }
+        let n = format!("-{}", self.word()?);
+        n.parse::<i64>().ok()?;
+        Some(n)
     }
 }

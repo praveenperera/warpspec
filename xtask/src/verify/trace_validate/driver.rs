@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,30 +18,96 @@ const CLASS: &str = "TraceValidateDriver.class";
 const SNAPSHOT_BUILD: &str = "master_2026.12.01.164731;rolling;v1.8.0_faafd17";
 const SNAPSHOT_SHA256: &str = "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7";
 
-fn compile(java: &Path, javac: &Path, cp: &std::ffi::OsStr, output: &Path) -> Result<()> {
-    let source = output.join("TraceValidateDriver.java");
-    fs::write(&source, SOURCE)?;
-    let args = [
-        "-cp".as_ref(),
-        cp,
-        "-d".as_ref(),
-        output.as_os_str(),
-        source.as_os_str(),
-    ];
-    let run = match Command::new(javac).args(args).output() {
-        Ok(run) if run.status.success() => run,
-        _ => Command::new(java)
+#[derive(Debug, PartialEq, Eq)]
+enum Compiler {
+    Runtime,
+    Javac {
+        version: String,
+        release: Option<u32>,
+    },
+}
+
+impl Compiler {
+    fn javac(runtime: &str, version: String) -> Result<Self> {
+        fn feature(version: &str) -> Option<u32> {
+            version.split(['.', '-', '+', '"']).next()?.parse().ok()
+        }
+        let target = runtime
+            .lines()
+            .find_map(|line| feature(line.split_once(" version \"")?.1))
+            .ok_or_else(|| eyre!("cannot determine Java release: {runtime}"))?;
+        let compiler = version
+            .lines()
+            .find_map(|line| feature(line.strip_prefix("javac ")?))
+            .ok_or_else(|| eyre!("cannot determine javac release: {version}"))?;
+        Ok(Self::Javac {
+            version,
+            release: (compiler > target).then_some(target),
+        })
+    }
+
+    fn cache_key(&self, java: &Path, runtime: &str, tlc: [u8; 32], community: [u8; 32]) -> String {
+        let mut hash = Sha256::new()
+            .chain_update(SOURCE)
+            .chain_update(tlc)
+            .chain_update(community)
+            .chain_update(java.as_os_str().as_encoded_bytes())
+            .chain_update([0])
+            .chain_update(runtime)
+            .chain_update([0]);
+        match self {
+            Self::Runtime => hash.update(b"jdk.compiler"),
+            Self::Javac { version, .. } => hash.update(version.as_bytes()),
+        }
+        format!("{:x}", hash.finalize())
+    }
+
+    fn compile(&self, java: &Path, cp: &OsStr, output: &Path) -> Result<()> {
+        let source = output.join("TraceValidateDriver.java");
+        fs::write(&source, SOURCE)?;
+        let mut command = match self {
+            Self::Runtime => {
+                let mut cmd = Command::new(java);
+                cmd.arg("-cp").arg(cp).arg(&source).arg("--compile");
+                cmd
+            }
+            Self::Javac { release, .. } => {
+                let mut cmd = Command::new("javac");
+                if let Some(target) = release {
+                    cmd.arg("--release").arg(target.to_string());
+                }
+                cmd
+            }
+        };
+        let run = command
             .arg("-cp")
             .arg(cp)
-            .arg(&source)
-            .arg("--compile")
-            .args(args)
-            .output()?,
-    };
+            .arg("-d")
+            .arg(output)
+            .arg(source)
+            .output()?;
+        ensure!(
+            run.status.success() && output.join(CLASS).is_file(),
+            "compiling TLC driver ({self:?}): {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        );
+        verify_load(java, cp, output)
+    }
+}
+
+fn verify_load(java: &Path, cp: &OsStr, output: &Path) -> Result<()> {
+    let paths = std::env::split_paths(cp).chain(std::iter::once(output.to_path_buf()));
+    let run = Command::new(java)
+        .arg("-cp")
+        .arg(std::env::join_paths(paths)?)
+        .args(["TraceValidateDriver", "--check"])
+        .output()?;
     ensure!(
-        run.status.success() && output.join(CLASS).is_file(),
-        "compiling TLC driver: {}",
-        String::from_utf8_lossy(&run.stderr)
+        run.status.success() && run.stdout.trim_ascii() == b"TraceValidateDriver",
+        "loading TLC driver with {} ({}): {}",
+        java.display(),
+        run.status,
+        String::from_utf8_lossy(&run.stderr).trim()
     );
     Ok(())
 }
@@ -74,26 +141,47 @@ fn classes(oracle: &Oracle) -> Result<PathBuf> {
     let version = oracle
         .cache
         .java_identity(&oracle.java, &ModelEnv::Inherited)?;
-    let key = Sha256::new()
-        .chain_update(SOURCE)
-        .chain_update(tlc.digest)
-        .chain_update(community.digest)
-        .chain_update(version)
-        .finalize();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/trace-driver");
-    let dir = root.join(format!("{key:x}"));
-    if !dir.join(CLASS).is_file() {
-        fs::create_dir_all(&root)?;
-        let temp = tempfile::tempdir_in(&root)?;
-        let cp = std::env::join_paths([&oracle.jar, &oracle.community])?;
-        compile(&oracle.java, Path::new("javac"), &cp, temp.path())?;
-        if let Err(e) = fs::rename(temp.path(), &dir)
-            && !dir.join(CLASS).is_file()
-        {
-            return Err(e.into());
+    let build = |compiler: Compiler| -> Result<PathBuf> {
+        let dir =
+            root.join(compiler.cache_key(&oracle.java, &version, tlc.digest, community.digest));
+        if !dir.join(CLASS).is_file() {
+            fs::create_dir_all(&root)?;
+            let temp = tempfile::tempdir_in(&root)?;
+            let cp = std::env::join_paths([&oracle.jar, &oracle.community])?;
+            compiler.compile(&oracle.java, &cp, temp.path())?;
+            if let Err(e) = fs::rename(temp.path(), &dir)
+                && !dir.join(CLASS).is_file()
+            {
+                return Err(e.into());
+            }
         }
-    }
-    Ok(dir)
+        Ok(dir)
+    };
+    select_compiler(
+        &version,
+        || {
+            oracle
+                .cache
+                .java_identity(Path::new("javac"), &ModelEnv::Inherited)
+        },
+        build,
+    )
+}
+
+fn select_compiler(
+    runtime: &str,
+    javac: impl FnOnce() -> Result<String>,
+    build: impl Fn(Compiler) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    build(Compiler::Runtime).or_else(|e| {
+        javac()
+            .and_then(|version| Compiler::javac(runtime, version))
+            .and_then(build)
+            .wrap_err_with(|| {
+                format!("selected Java compiler failed: {e:#}; javac fallback failed")
+            })
+    })
 }
 
 #[derive(Deserialize)]
@@ -234,6 +322,12 @@ impl<'a> Driver<'a> {
             Outcome::Exited(out) => out,
         };
         fs::write(self.work.join("tlc.out"), &out.stderr)?;
+        ensure!(
+            !out.stdout.trim().is_empty(),
+            "TLC driver exited {} without a result: {}",
+            out.exit_code,
+            out.stderr.trim()
+        );
         let record: ResultRecord = serde_json::from_str(&out.stdout)
             .wrap_err_with(|| format!("reading TLC driver result (see {})", self.work.display()))?;
         ensure!(
@@ -265,12 +359,12 @@ impl<'a> Driver<'a> {
         else {
             bail!("TLC walk timed out")
         };
-        fs::write(self.work.join("walk.out"), out.stderr)?;
+        fs::write(self.work.join("walk.out"), &out.stderr)?;
         ensure!(
             out.status.success(),
-            "TLC walk exited {} (see {})",
+            "TLC walk exited {}: {}",
             out.status,
-            self.work.display()
+            out.stderr.trim()
         );
         let reply: Reply = serde_json::from_str(&out.stdout).wrap_err("reading TLC walk")?;
         let traits = reply
@@ -286,6 +380,68 @@ mod tests {
     use crate::verify::trace_validate::report::{Parsed, parse_report};
 
     #[test]
+    fn selected_runtime_precedes_path_and_caps_the_external_compiler() {
+        let java = Path::new("jdk21/bin/java");
+        let runtime = r#"openjdk version "21.0.5" 2024-10-15"#;
+        let primary = select_compiler(
+            runtime,
+            || panic!("probed PATH"),
+            |compiler| {
+                assert_eq!(compiler, Compiler::Runtime);
+                Ok("bundled".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(primary, Path::new("bundled"));
+        let key = |compiler: Compiler, version: &str| {
+            PathBuf::from(compiler.cache_key(java, version, [1; 32], [2; 32]))
+        };
+        let fallback = select_compiler(
+            runtime,
+            || Ok("javac 25.0.1".into()),
+            |compiler| {
+                match compiler {
+                    Compiler::Runtime => bail!("runtime without jdk.compiler"),
+                    Compiler::Javac { release, .. } => assert_eq!(release, Some(21)),
+                }
+                Ok(key(compiler, runtime))
+            },
+        )
+        .unwrap();
+        assert_ne!(fallback, key(Compiler::Runtime, runtime));
+        assert_ne!(
+            fallback,
+            key(
+                Compiler::javac(runtime, "javac 25.0.2".into()).unwrap(),
+                runtime
+            )
+        );
+        assert_ne!(
+            key(Compiler::Runtime, runtime),
+            key(Compiler::Runtime, "openjdk version \"25\"")
+        );
+        assert!(Compiler::javac("unrecognized", "javac 25".into()).is_err());
+    }
+
+    #[test]
+    fn unreadable_search_values_are_not_trace_mismatches() {
+        let record = serde_json::json!({
+            "ec":2110, "exit":12, "tlcSuccess":false, "rejected":false,
+            "traits":{"history_dependent":false,"reduced_search":false},
+            "continued":[], "failure":{"kind":"Invariant","name":"Inv"},
+            "trace":{"steps":[{"state":{"x":"SUBSET (1.."},"labels":[]}]}
+        });
+        let error = serde_json::from_value::<ResultRecord>(record)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported or incomplete printed TLA+ value")
+        );
+    }
+
+    #[test]
     fn missing_success_or_unknown_code_cannot_settle_a_search() {
         let report = serde_json::json!({
             "result":"deadlock",
@@ -294,7 +450,7 @@ mod tests {
         let Parsed::Counterexamples(cxs) = parse_report(&report).unwrap() else {
             panic!("expected a deadlock trace")
         };
-        let claim = Claim::from(&cxs[0]);
+        let claim = Claim::try_from(&cxs[0]).unwrap();
         for (ec, exit, success) in [(0, 0, false), (999999, 255, false), (999999, 0, true)] {
             let record: ResultRecord = serde_json::from_value(
                 serde_json::json!({"ec":ec,"exit":exit,"tlcSuccess":success,"rejected":false,
@@ -316,9 +472,15 @@ mod tests {
         ];
         let cp = std::env::join_paths(&jars).unwrap();
         let java = Path::new("java");
-        for javac in [Path::new("javac"), Path::new("missing/javac")] {
+        let cache = crate::tlc_cache::TlcCache::new(crate::tlc_cache::CacheSettings::LiveOnly);
+        let runtime = cache.java_identity(java, &ModelEnv::Inherited).unwrap();
+        let mut compilers = vec![Compiler::Runtime];
+        if let Ok(version) = cache.java_identity(Path::new("javac"), &ModelEnv::Inherited) {
+            compilers.push(Compiler::javac(&runtime, version).unwrap());
+        }
+        for compiler in compilers {
             let dir = tempfile::tempdir().unwrap();
-            compile(java, javac, &cp, dir.path()).unwrap();
+            compiler.compile(java, &cp, dir.path()).unwrap();
             let classes = std::env::join_paths([dir.path(), &jars[0], &jars[1]]).unwrap();
             let output = Command::new(java)
                 .current_dir(root.join("specs/regress"))
@@ -346,6 +508,12 @@ mod tests {
                 (Some(12), 12, 2110)
             );
             assert!(record.traits.history_dependent);
+            let class = dir.path().join(CLASS);
+            let mut bytes = fs::read(&class).unwrap();
+            bytes[6..8].copy_from_slice(&u16::MAX.to_be_bytes());
+            fs::write(class, bytes).unwrap();
+            let err = verify_load(java, &cp, dir.path()).unwrap_err().to_string();
+            assert!(err.contains("UnsupportedClassVersionError"), "{err}");
         }
     }
 }

@@ -72,7 +72,7 @@ impl Oracle {
         cx: &Counterexample,
         work: &Path,
     ) -> Verdict {
-        self.validate(&Model { spec, cfg }, cx.into(), work)
+        self.validate(&Model { spec, cfg }, Claim::try_from(cx)?, work)
     }
 
     pub(super) fn validate(&self, model: &Model<'_>, claim: Claim, work: &Path) -> Verdict {
@@ -102,6 +102,7 @@ pub enum Failure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reason {
     Driver(String),
+    UnreadableValue(String),
     Unknown(String),
     History,
     Reduced,
@@ -112,6 +113,7 @@ impl std::fmt::Display for Reason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Driver(s) | Self::Unknown(s) => f.write_str(s),
+            Self::UnreadableValue(name) => write!(f, "unsupported printed TLA+ value for {name}"),
             Self::History => f.write_str("TLC needs the original search history"),
             Self::Reduced => f.write_str("TLC timed out with VIEW or SYMMETRY"),
             Self::OtherFailure(s) => write!(f, "TLC found a different failure: {s}"),
@@ -183,20 +185,26 @@ fn compact(text: &str) -> String {
     value
 }
 
-impl From<&Step> for Want {
-    fn from(step: &Step) -> Self {
-        Self {
+impl TryFrom<&Step> for Want {
+    type Error = Failure;
+
+    fn try_from(step: &Step) -> Result<Self, Failure> {
+        Ok(Self {
             state: step
                 .state
                 .vars()
                 .iter()
-                .map(|(k, v)| (k.clone(), Printed::parse(v)))
-                .collect(),
+                .map(|(name, text)| {
+                    let value = Printed::parse(text)
+                        .map_err(|_| Failure::Unavailable(Reason::UnreadableValue(name.clone())))?;
+                    Ok((name.clone(), value))
+                })
+                .collect::<Result<_, Failure>>()?,
             label: match &step.action {
                 Action::Initial => None,
                 Action::Named(s) => Some(compact(s)),
             },
-        }
+        })
     }
 }
 
@@ -209,9 +217,11 @@ pub(super) struct Claim {
     pub(super) continued: bool,
 }
 
-impl From<&Counterexample> for Claim {
-    fn from(cx: &Counterexample) -> Self {
-        match cx {
+impl TryFrom<&Counterexample> for Claim {
+    type Error = Failure;
+
+    fn try_from(cx: &Counterexample) -> Result<Self, Failure> {
+        Ok(match cx {
             Counterexample::Safety(trace) => {
                 let (kind, name) = match &trace.witness {
                     Witness::Invariant(n) => (Kind::Invariant, Some(n.clone())),
@@ -221,7 +231,11 @@ impl From<&Counterexample> for Claim {
                 };
                 Self {
                     failure: ReportedFailure { kind, name },
-                    steps: trace.steps.iter().map(Want::from).collect(),
+                    steps: trace
+                        .steps
+                        .iter()
+                        .map(Want::try_from)
+                        .collect::<Result<_, _>>()?,
                     back: None,
                     closing: None,
                     continued: trace.search == report::Search::Continue,
@@ -232,7 +246,10 @@ impl From<&Counterexample> for Claim {
                     kind: Kind::Temporal,
                     name: Some(lasso.property.clone()),
                 },
-                steps: lasso.steps().map(Want::from).collect(),
+                steps: lasso
+                    .steps()
+                    .map(Want::try_from)
+                    .collect::<Result<_, _>>()?,
                 back: Some(lasso.loop_back()),
                 closing: Some(match &lasso.closing {
                     Closing::Stutter => "Stuttering".into(),
@@ -240,26 +257,32 @@ impl From<&Counterexample> for Claim {
                 }),
                 continued: false,
             },
-        }
+        })
     }
 }
 
-impl From<&PropertyPrefix> for Claim {
-    fn from(prefix: &PropertyPrefix) -> Self {
+impl TryFrom<&PropertyPrefix> for Claim {
+    type Error = Failure;
+
+    fn try_from(prefix: &PropertyPrefix) -> Result<Self, Failure> {
         let kind = match prefix.kind {
             PrefixKind::Action => Kind::Action,
             PrefixKind::SafetyTemporal => Kind::Prefix,
         };
-        Self {
+        Ok(Self {
             failure: ReportedFailure {
                 kind,
                 name: Some(prefix.property.clone()),
             },
-            steps: prefix.steps.iter().map(Want::from).collect(),
+            steps: prefix
+                .steps
+                .iter()
+                .map(Want::try_from)
+                .collect::<Result<_, _>>()?,
             back: None,
             closing: None,
             continued: false,
-        }
+        })
     }
 }
 
@@ -565,7 +588,7 @@ mod tests {
                 name: Some("Live".into()),
             },
             steps: vec![Want {
-                state: Values::from([("x".into(), Printed::parse("0"))]),
+                state: Values::from([("x".into(), Printed::parse("0").unwrap())]),
                 label: None,
             }],
             back: Some(1),
