@@ -200,7 +200,7 @@ impl<'p> Machine<'p> {
         }
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
-                let sets = self.bind_sets(binds, env, cx)?;
+                let sets = self.function_domains(binds, env, cx)?;
                 let recursive = self
                     .function_helper(body, env, binds.len())
                     .is_some_and(|helper| helper.recursive);
@@ -727,6 +727,25 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 }
 
+/// Count the keys in a stored walk before normalization, not in the graph
+/// deduplicated for comparison. A walk of at most one key cannot reorder or repeat.
+fn short_key_walk(set: &Value) -> Option<usize> {
+    let keys = match set {
+        Value::Set(xs) => xs,
+        Value::Lazy(l) => match &**l {
+            Lazy::Unreduced(
+                xs,
+                _,
+                value::Origin::Diff(..) | value::Origin::Cap(..) | value::Origin::Enum,
+            ) => xs,
+            Lazy::Cup(a, b, _) => return short_key_walk(a)?.checked_add(short_key_walk(b)?),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (keys.len() <= 1 && keys.iter().all(value::can_reuse)).then_some(keys.len())
+}
+
 impl<'p> Machine<'p> {
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
@@ -737,6 +756,9 @@ impl<'p> Machine<'p> {
         // a component of a product or record can contribute duplicate or reordered keys
         let mut indexed = true;
         for set in &pending.entry().sets {
+            if short_key_walk(set).is_some_and(|n| n <= 1) {
+                continue;
+            }
             value::visit_lazy_values(set, &mut |l| {
                 indexed &= !value::unstable_walk(l);
             });

@@ -26,7 +26,7 @@ use super::apply::Constructor as Lambda;
 use super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, Source, lookup,
 };
-use super::sets::{member_frames, ranked_fields};
+use super::sets::{SetVal, member_frames, ranked_fields};
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
 use super::{
@@ -1871,6 +1871,60 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// An empty graph carries neither the key check nor the arity of an
+    /// unconverted function. Keep the bounds for selection before an update.
+    fn except_domain(
+        &mut self,
+        f: &'a Expr,
+        graph: &CoreVal,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<SetVal<'a>>> {
+        if let CoreVal::Static(g) = graph
+            && !matches!(g.node(), Node::Seq(xs) if xs.is_empty())
+        {
+            return Ok(None);
+        }
+        let Some(c) = self.constructor(f, env) else {
+            if matches!(graph, CoreVal::Static(_))
+                && matches!(
+                    self.func_kind(st, f, env),
+                    FuncKind::Lazy | FuncKind::NonInterval
+                )
+            {
+                return Err(Halt::from(DeclineReason::IdentitySensitive {
+                    op: None,
+                    expr: Some(f.id()),
+                    why: "EXCEPT on an empty function without its original bounds".into(),
+                }));
+            }
+            return Ok(None);
+        };
+        let [b] = c.binds else {
+            // func_cons admits a lazy multi-bound graph only if it cannot be empty
+            return Ok(None);
+        };
+        let class = self.form(st, &b.set, &c.env);
+        if Constructor::of(c.recursive, [class.reduces() == Some(true)]) == Constructor::Reducible
+            || class == SetClass::Lazy(LazyForm::Subset)
+        {
+            return Ok(None);
+        }
+        if class == SetClass::Unknown {
+            return unsupported("EXCEPT with an unknown function domain representation");
+        }
+        let action_constructor = matches!(&f.kind, ExprKind::Local(slot)
+            if matches!(lookup(env, *slot), Some((Bound::Let(def), Some(frame)))
+                if frame.evaluates_per_use() && matches!(def.body.kind, ExprKind::FuncCons(..))));
+        if !c.anew && !action_constructor {
+            return unsupported("EXCEPT on a shared function over a possibly empty lazy domain");
+        }
+        if self.facts.effects.at(b.set.id()).any() {
+            return unsupported("repeating an effectful lazy domain for EXCEPT");
+        }
+        self.set_val(&b.set, &c.env, st).map(Some)
+    }
+
     /// `[f EXCEPT ...]`: each update in order, on the function the ones before it left
     fn except(
         &mut self,
@@ -1882,28 +1936,7 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let mut fv = self.value(f, env, st)?;
-        // an empty graph has lost the product's key check. FcnLambdaValue still asks
-        // that domain for membership before deciding to skip an update
-        let empty_domain = if matches!(&fv, CoreVal::Static(g) if matches!(g.node(), Node::Seq(xs) if xs.is_empty()))
-            && let Some(c) = self.constructor(f, env)
-            && let [bind] = c.binds
-            && self.form(st, &bind.set, &c.env) == SetClass::Lazy(LazyForm::Product)
-        {
-            // a preceding comparison can have converted a value LET's lambda.
-            // An action LET instead constructs a fresh function for each use
-            let action_constructor = matches!(&f.kind, ExprKind::Local(slot)
-                if matches!(lookup(env, *slot), Some((Bound::Let(def), Some(frame)))
-                    if frame.evaluates_per_use() && matches!(def.body.kind, ExprKind::FuncCons(..))));
-            if !c.anew && !action_constructor {
-                return unsupported("EXCEPT on a shared function over an empty lazy product");
-            }
-            if self.facts.effects.at(bind.set.id()).any() {
-                return unsupported("repeating an effectful lazy domain for EXCEPT");
-            }
-            Some(self.set_val(&bind.set, &c.env, st)?)
-        } else {
-            None
-        };
+        let domain = self.except_domain(f, &fv, env, st)?;
         let lazy_interval = self.target == FunctionTarget::KeepLazy
             && self.func_kind(st, f, env) == FuncKind::Interval
             && self.constructor(f, env).is_some_and(|c| c.anew);
@@ -1916,10 +1949,15 @@ impl<'a> Spec<'a> {
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?,
                 });
             }
-            if let Some(domain) = &empty_domain
+            if let Some(domain) = &domain
                 && let Some(key) = keys.first()
             {
-                self.member(key.clone(), domain, FuncKind::Unknown, st, id)?;
+                let inside = self.member(key.clone(), domain, FuncKind::Unknown, st, id)?;
+                fv = self.cond(
+                    inside,
+                    |s| s.except_at(fv.clone(), update, &keys, env, st, id),
+                    |_| Ok(fv.clone()),
+                )?;
                 continue;
             }
             // FcnLambdaValue.select asks the interval for membership before it evaluates
@@ -1952,6 +1990,12 @@ impl<'a> Spec<'a> {
             return unsupported("an EXCEPT with an empty path");
         };
         let f_kind = self.func_kind_at(st, clause, env, clause.path.len() - keys.len());
+        if keys.len() != clause.path.len()
+            && matches!(f_kind, FuncKind::Lazy | FuncKind::NonInterval)
+            && matches!(&f, CoreVal::Static(g) if matches!(g.node(), Node::Seq(xs) if xs.is_empty()))
+        {
+            return unsupported("EXCEPT on a nested empty function without its original bounds");
+        }
         // RecordValue.select checks the key before looking for the field.
         // A function with the same string domain compares by value instead
         let f = if f_kind == FuncKind::Record && sorts::of(k) != Sort::Str {
@@ -2636,6 +2680,19 @@ impl<'a> Spec<'a> {
             }
         }
         let sets = self.bind_sets(binds, env, st, id)?;
+        // The canonical empty graph is a sequence. A multi-argument lambda
+        // never is, even after conversion, and EXCEPT still checks its arity.
+        if binds.len() > 1
+            && constructor != Constructor::Reducible
+            && binds.iter().zip(&sets).any(|(b, set)| match set {
+                CoreVal::Static(s) => matches!(s.node(), Node::Set(xs) if xs.is_empty()),
+                CoreVal::Dynamic(..) => {
+                    self.form(st, &b.set, env) != SetClass::Lazy(LazyForm::Subset)
+                }
+            })
+        {
+            return unsupported("a possibly empty multi-bound lazy function loses its arity");
+        }
         let Some(statics) = all_static(&sets) else {
             let ([_], [domain]) = (binds, sets.as_slice()) else {
                 return self.merged_cons(binds, sets, body, env, st, e.id());

@@ -224,6 +224,8 @@ pub enum ValueSources {
     /// Ordinary checks account for the diagnostic replay
     #[default]
     Tracked,
+    /// The first invariant check sees delayed function errors before diagnostic replay.
+    InitialInvariant,
     /// A VIEW that reads values the diagnostic pass may have built, but builds none with a source
     Inherited,
     /// FastTool evaluates graph atoms, and a VIEW that reads no such value, without any
@@ -231,10 +233,14 @@ pub enum ValueSources {
 }
 
 impl ValueSources {
+    pub fn tracks_expressions(self) -> bool {
+        matches!(self, Self::Tracked | Self::InitialInvariant)
+    }
+
     /// What leaves a receiver whose `handler` runs only where it holds a source
     fn caught(self, fault: Fault, handler: impl FnOnce(Fault) -> Fault) -> Fault {
         match self {
-            Self::Tracked => handler(fault),
+            Self::Tracked | Self::InitialInvariant => handler(fault),
             Self::None => fault,
             Self::Inherited if fault.class().exit_depends_on_source() => {
                 Fault::unsupported(format!(
@@ -3876,7 +3882,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         // which error TLC meets first is unknown, and only a source gives them all one exit
         Lazy::Diff(left, _)
-            if budget.sources != ValueSources::Tracked && filter_failure(left).is_some() =>
+            if !budget.sources.tracks_expressions() && filter_failure(left).is_some() =>
         {
             Err(Fault::maybe_eval(format!(
                 "the number of elements in {v}, which contains a filter whose predicate fails"
@@ -5561,7 +5567,12 @@ pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
             Some(xs) => member(x, &Value::Set(xs.clone()), budget),
             None => lazy_member(x, l, s, budget),
         }
-        .map_err(|f| l.composite_fault(f, budget)),
+        .map_err(|f| match (budget.sources, &**l, x) {
+            // FastTool calls the function before the replay that attaches a
+            // source to the product. Its error class decides the initial trace.
+            (ValueSources::InitialInvariant, Lazy::Product(_), Value::LazyFun(_)) => f,
+            _ => l.composite_fault(f, budget),
+        }),
         v => Err(Fault::eval(format!(
             "Attempted to check if {} {x} is in {} {v}, which is not a set",
             x.describe(),
@@ -5716,25 +5727,33 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                 "testing membership in {{x \\in {base} : P}}, whose predicate fails on a member"
             )))
         }
-        Lazy::Product(ss) => match x {
-            _ if let Some(xs) = x.tuple_items(budget)? => {
-                if xs.len() != ss.len() {
+        Lazy::Product(ss) => {
+            let Some(xs) = x.tuple_items(budget)? else {
+                // SetOfTuplesValue, unlike Seq, tries toFcnRcd after toTuple fails.
+                // An integer-only graph is a miss, not a second attempt at a tuple.
+                return match x.to_fcn_rcd(budget)? {
+                    None => wrong(),
+                    Some(Value::Seq(..)) => Ok(false),
+                    Some(Value::Fun(kv, _))
+                        if kv.iter().all(|(k, _)| matches!(k, Value::Int(_))) =>
+                    {
+                        Ok(false)
+                    }
+                    Some(_) => Err(Fault::eval(format!(
+                        "Attempted to check if non-tuple\n{x}\nis in the set of tuples:\n{s}"
+                    ))),
+                };
+            };
+            if xs.len() != ss.len() {
+                return Ok(false);
+            }
+            for (v, s) in xs.iter().zip(ss) {
+                if !member(v, s, budget)? {
                     return Ok(false);
                 }
-                for (v, s) in xs.iter().zip(ss) {
-                    if !member(v, s, budget)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
             }
-            // TLC asks a function for its tuple form, and stops on a key that is no integer
-            Value::Fun(kv, _) if kv.iter().all(|(k, _)| matches!(k, Value::Int(_))) => Ok(false),
-            _ if x.is_fcn() => Err(Fault::eval(format!(
-                "Attempted to check if non-tuple\n{x}\nis in the set of tuples:\n{s}"
-            ))),
-            _ => wrong(),
-        },
+            Ok(true)
+        }
         Lazy::Seq(base) => {
             if let Some(xs) = x.tuple_items(budget)? {
                 for v in xs.iter() {

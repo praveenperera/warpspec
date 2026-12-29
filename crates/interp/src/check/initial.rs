@@ -583,10 +583,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             for (k, inv) in self.props.invariants.iter().enumerate() {
                 let _level = self.m.at_level(1);
                 let name = &inv.name;
-                match self
-                    .m
-                    .eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&t)))
-                {
+                match self.m.initial_invariant(|| {
+                    self.m
+                        .eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&t)))
+                }) {
                     Ok(Value::Bool(true)) => {}
                     Ok(Value::Bool(false)) => {
                         let name = name.clone();
@@ -629,7 +629,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 }
             }
-        } else if !invariants_hold && let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
+        } else if !invariants_hold
+            && let Some((k, breach)) = self
+                .m
+                .initial_invariant(|| self.invariants(St::Full(&t), 1))?
+        {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
         }
         Ok(Initial::Checked(self.init_properties(St::Full(&t))?.map(

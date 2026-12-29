@@ -293,7 +293,7 @@ impl<'p> Machine<'p> {
                 Value::enumeration(out, budget)
             }
             ExprKind::FuncCons(binds, body) => {
-                let sets = self.bind_sets(binds, env, cx)?;
+                let sets = self.function_domains(binds, env, cx)?;
                 // TLC materializes reducible domains outside KeepLazy. Intervals also
                 // guarantee the same entry order, independently of set normalization
                 // eval_lazy_mode handles KeepLazy before it reaches this strict path

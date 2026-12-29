@@ -266,7 +266,7 @@ impl<'p> Machine<'p> {
 
     /// [`Self::fold_global`] for a recursive function, of which TLC computes the domain alone
     pub(super) fn fold_domain(&self, id: OpId, binds: &'p [Bind]) -> R<Vec<Value>> {
-        let sets = match self.fold(id, || self.bind_sets(binds, &None, &Ctx::CONSTANT)) {
+        let sets = match self.fold(id, || self.function_domains(binds, &None, &Ctx::CONSTANT)) {
             Ok(sets) => sets,
             Err(f) => {
                 if !f.is_refusal() {

@@ -420,11 +420,10 @@ impl<'p> Machine<'p> {
             _ => return Ok(None),
         };
         let arena = self.lazy.funs.borrow();
-        let entry = match arena[id.0 as usize].view()? {
-            FunctionView::Graph(Value::Seq(xs, _)) => return Ok(Some(xs.clone())),
-            FunctionView::Graph(_) => return Ok(None),
-            FunctionView::Lambda(entry) => entry,
-        };
+        // Even after conversion, toTuple inspects the original parameters.
+        // Only select below consults the graph. An empty graph has lost the arity.
+        let pending = &arena[id.0 as usize];
+        let entry = pending.entry();
         let body = entry.body;
         // TLC can evaluate the whole body again while printing the rejected argument
         let rejected = || {
@@ -439,6 +438,7 @@ impl<'p> Machine<'p> {
         let [set] = entry.sets.as_slice() else {
             return rejected();
         };
+        pending.view()?;
         let domain = set.clone();
         drop(arena);
         let budget = self.budget();

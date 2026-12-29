@@ -103,6 +103,219 @@ fn check_opaque_after(
 const SHARED_CFG: &str =
     "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT m = m\nCHECK_DEADLOCK FALSE\n";
 const POWER: &str = r"F == [s \in SUBSET {1} |-> 0]";
+const MULTI: &str = r"a \in SUBSET {1}, b \in {}";
+const DIFF: &str = r"(SUBSET {1}) \ (SUBSET {1})";
+const EMPTY_ARITY: Decline =
+    Decline::Generation("a possibly empty multi-bound lazy function loses its arity");
+
+#[test]
+fn a_product_requests_the_graph_only_after_tuple_conversion_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = [json!({"x":"0"})];
+    let pass = Answer::passed((2, 3, 2));
+    let miss = r"F \notin ({1} \X {2}) /\ m \notin DOMAIN F";
+    let singleton = format!(r"s \in {{2}} \cup ({DIFF})");
+    for (name, binds, inv, want) in [
+        ("ProductMultiBind", MULTI, miss, pass),
+        ("ProductInt2", &singleton, miss, pass),
+        ("ForceInt2", &singleton, r"F = F /\ m \notin DOMAIN F", pass),
+        (
+            "ProductOne",
+            &format!(r"s \in {{1}} \cup ({DIFF})"),
+            r"F \notin ({1} \X {2})",
+            pass,
+        ),
+        (
+            "ProductNonInt",
+            r"s \in SUBSET {1}",
+            r"F \notin ({1} \X {2})",
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
+        ),
+    ] {
+        let defs = format!("F == [{binds} |-> 0]");
+        let tla = shared_model(name, &defs, "x = 0", "x' = 1", inv);
+        check_opaque_function(dir.path(), name, &tla, SHARED_CFG, want);
+    }
+
+    // The body raises before the product can reject a non-integer key.
+    // Unlike a bad key, a module error in an initial check prints no state.
+    for (suffix, body) in [("Div", r"1 \div 0"), ("Assert", r#"Assert(FALSE, "boom")"#)] {
+        let defs = format!(r"F == [s \in SUBSET {{1}} |-> {body}]");
+        let name = format!("ProductBody{suffix}");
+        let tla = shared_model(&name, &defs, "x = 0", "x' = 1", r"F \in ({1} \X {2})");
+        check_opaque_function(
+            dir.path(),
+            &name,
+            &tla,
+            SHARED_CFG,
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
+        );
+        let next = format!("{name}Next");
+        let tla = shared_model(
+            &next,
+            &defs,
+            "x = 0",
+            r"F \in ({1} \X {2}) /\ x' = 1",
+            "x <= 1",
+        );
+        check_opaque_function(
+            dir.path(),
+            &next,
+            &tla,
+            SHARED_CFG,
+            Answer::error(75, "next_evaluation", (1, 1, 1), &trace),
+        );
+    }
+}
+
+#[test]
+fn an_empty_graph_does_not_change_the_number_of_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = Answer::invariant_error(75, "Inv", (1, 1, 1), &[]);
+    let pass = Answer::passed((2, 3, 2));
+    for (suffix, expr, want) in [
+        ("Len", "Len(F) = 0", error),
+        ("Seq", r"F \in Seq({0})", error),
+        ("Head", "Head(F) = 0", error),
+        ("Tail", "Tail(F) = <<>>", error),
+        ("SubSeq", "SubSeq(F, 1, 0) = <<>>", error),
+        ("Append", "Append(F, 1) = <<1>>", error),
+        ("Concat", r"(F \o <<1>>) = <<1>>", error),
+        ("ConcatRight", r"(<<1>> \o F) = <<1>>", error),
+        ("Tuple", "<<>> = F", pass),
+        ("Product", r"F \notin ({1} \X {2})", pass),
+    ] {
+        let name = format!("MultiBindConverted{suffix}");
+        let defs = format!("F == [{MULTI} |-> 0]");
+        let inv = format!(r"F = F /\ {expr}");
+        let tla = shared_model(&name, &defs, "x = 0", "x' = 1", &inv);
+        check_opaque_function(dir.path(), &name, &tla, SHARED_CFG, want);
+    }
+    for (name, expr, want) in [
+        ("LocalLen", "Len(f) = 0", error),
+        ("LocalSeq", r"f \in Seq({0})", error),
+        ("LocalAppend", "Append(f, 1) = <<1>>", error),
+        ("LocalTuple", "<<>> = f", pass),
+    ] {
+        let inv = format!(r"LET f == [{MULTI} |-> x] IN f = f /\ {expr}");
+        let tla = shared_model(name, "", "x = 0", "x' = 1", &inv);
+        check_conversion(dir.path(), name, &tla, SHARED_CFG, EMPTY_ARITY, want);
+    }
+}
+
+#[test]
+fn an_empty_lazy_domain_still_tests_the_except_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace: Vec<_> = (0..=3000).map(|x| json!({"x":x.to_string()})).collect();
+    let error = Answer::error(75, "next_evaluation", (1, 1, 1), &trace[..1]);
+    let pass = Answer::passed((2, 3, 2));
+    let diff = format!(r"s \in {DIFF}");
+    let union = format!(r"s \in ({DIFF}) \cup ({DIFF})");
+    for (name, binds, key, want, decline) in [
+        (
+            "EmptyFilter",
+            r"s \in {y \in SUBSET {1} : FALSE}",
+            "1",
+            error,
+            None,
+        ),
+        (
+            "EmptyFilterX",
+            r"s \in {y \in SUBSET {1} : x > 2}",
+            "1",
+            error,
+            None,
+        ),
+        ("EmptyDiff", diff.as_str(), "1", error, None),
+        (
+            "EmptyDynamic",
+            r"s \in (SUBSET {x}) \ (SUBSET {x})",
+            "1",
+            error,
+            None,
+        ),
+        ("EmptyDiffValid", &diff, "{}", pass, None),
+        ("EmptyUnion", &union, "1", error, None),
+        (
+            "EmptyInter",
+            r"s \in (SUBSET {1}) \cap [{1} -> {}]",
+            "1",
+            error,
+            None,
+        ),
+        ("EmptyMulti", MULTI, "1", error, Some(EMPTY_ARITY)),
+        (
+            "EmptyMultiTuple",
+            MULTI,
+            "<<1,2>>",
+            error,
+            Some(EMPTY_ARITY),
+        ),
+        (
+            "EmptyMultiValid",
+            MULTI,
+            "<<{},2>>",
+            pass,
+            Some(EMPTY_ARITY),
+        ),
+        ("EmptyMultiListed", r"a \in {1}, b \in {}", "1", pass, None),
+    ] {
+        let next = format!(r"LET f == [{binds} |-> x] IN [f EXCEPT ![{key}] = 5] = f /\ x' = 1");
+        let tla = shared_model(name, "S == {}", "x = 0", &next, "x <= 1");
+        if let Some(why) = decline {
+            check_conversion(dir.path(), name, &tla, SHARED_CFG, why, want);
+        } else {
+            crate::gen_error_class::check_every_mode(
+                dir.path(),
+                name,
+                &tla,
+                SHARED_CFG,
+                |at, code, v| assert_answer(at, code, v, &want),
+            );
+        }
+    }
+
+    let nested =
+        format!(r"LET f == [{diff} |-> x] IN [<<f>> EXCEPT ![1][1] = 5] = <<f>> /\ x' = 1");
+    let tla = shared_model("EmptyNested", "S == {}", "x = 0", &nested, "x <= 1");
+    check_conversion(
+        dir.path(),
+        "EmptyNested",
+        &tla,
+        SHARED_CFG,
+        Decline::Generation("EXCEPT on a nested empty function without its original bounds"),
+        error,
+    );
+
+    let next = format!(
+        r"x < 3001 /\ LET f == [{diff} |-> x] IN (IF x < 3000 THEN TRUE ELSE [f EXCEPT ![1] = 5] = f) /\ x' = x + 1"
+    );
+    let tla = shared_model("EmptyDiffBig", "", "x = 0", &next, "x >= 0");
+    let delayed = Answer::error(75, "next_evaluation", (3001, 3001, 3001), &trace);
+    let (spec, cfg) = write_spec(dir.path(), "EmptyDiffBig", &tla, SHARED_CFG);
+    for backend in BACKENDS.into_iter().chain(["auto", "interp"]) {
+        let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
+        assert_answer(backend, code, &v, &delayed);
+    }
+    for backend in ["jit", "rustc"] {
+        let spill = dir.path().join(backend);
+        for flags in [
+            vec!["--compact", "8192"],
+            vec![
+                "--compact",
+                "32",
+                "--spill",
+                arg(&spill),
+                "--spill-ram",
+                "0",
+            ],
+        ] {
+            let extra = flags.into_iter().map(String::from).collect::<Vec<_>>();
+            let (code, v) = crate::support::check(&spec, &cfg, backend, &extra);
+            assert_answer(&format!("{backend} {extra:?}"), code, &v, &delayed);
+        }
+    }
+}
 
 fn shared_model(name: &str, defs: &str, init: &str, next: &str, inv: &str) -> String {
     format!(
@@ -320,7 +533,8 @@ fn except_checks_the_key_even_when_a_lazy_product_is_empty() {
         SHARED_CFG,
         |at, code, v| assert_answer(at, code, v, &error),
     );
-    let shared = Decline::Generation("EXCEPT on a shared function over an empty lazy product");
+    let shared =
+        Decline::Generation("EXCEPT on a shared function over a possibly empty lazy domain");
     let bound = shared_model(
         "BoundNext",
         "S == {}",
