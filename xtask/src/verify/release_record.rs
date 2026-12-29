@@ -2296,18 +2296,10 @@ mod tests {
 
     /// A corpus model the Examples oracle records no TLC success for
     fn unjudged_model() -> &'static str {
-        let oracle: BTreeSet<&str> = include_str!("../../../results/examples-oracle.tsv")
-            .lines()
-            .filter_map(|l| l.split('\t').next())
-            .collect();
-        include_str!("../../../results/examples-models.tsv")
-            .lines()
-            .filter_map(|l| {
-                let mut fields = l.split('\t');
-                let cfg = fields.nth(1)?;
-                (fields.next()? == "exhaustive search" && !oracle.contains(cfg)).then_some(cfg)
-            })
-            .next()
+        summaries::oracles()
+            .unwrap()
+            .into_iter()
+            .find_map(|(cfg, row)| row.success().is_none().then_some(cfg))
             .unwrap()
     }
 
@@ -2516,6 +2508,36 @@ mod tests {
     }
 
     #[test]
+    fn repeatable_answers_with_variable_tlc_counts_are_unjudged() {
+        use summaries::{CorpusConfig, OracleResult, Pair, judge_pair};
+        let rows = summaries::oracles().unwrap();
+        let mut v = good();
+        for (cfg, distinct, generated, depth) in [
+            (
+                "specifications/SpanningTree/SpanTreeRandom.cfg",
+                66078,
+                1065839,
+                6,
+            ),
+            ("specifications/ewd998/EWD998ChanTrace.cfg", 659, 11169, 655),
+        ] {
+            assert!(matches!(rows[cfg], OracleResult::VariableSuccess));
+            for side in ["baseline", "candidate"] {
+                corpus_run(&mut v, "jit", cfg, side)["answer"]["totals"]["counts"] =
+                    json!({"distinct":distinct, "generated":generated, "depth":depth});
+            }
+            let pair: Pair =
+                serde_json::from_value(v["summaries"]["corpus"]["jit"]["rows"][cfg].clone())
+                    .unwrap();
+            assert_eq!(
+                judge_pair(CorpusConfig::Jit, &pair, rows[cfg].success()),
+                Ok(false)
+            );
+        }
+        assert_eq!(violations(&v), []);
+    }
+
+    #[test]
     fn unjudged_corpus_answers_may_only_repeat_and_never_count() {
         let cfg = unjudged_model();
         let mut v = good();
@@ -2527,12 +2549,9 @@ mod tests {
         let rows = v["summaries"]["corpus"]["cpu"]["rows"]
             .as_object_mut()
             .unwrap();
-        let oracle: BTreeSet<&str> = include_str!("../../../results/examples-oracle.tsv")
-            .lines()
-            .filter_map(|l| l.split('\t').next())
-            .collect();
+        let oracle = summaries::oracles().unwrap();
         for (name, pair) in rows.iter_mut() {
-            if oracle.contains(name.as_str()) {
+            if oracle[name.as_str()].success().is_some() {
                 pair["baseline"] = json!("timeout");
                 pair["candidate"] = json!("timeout");
             }

@@ -2,7 +2,7 @@
 # TLC with one worker gives the same totals, except for the simulation, which has none to match.
 # `quick` cases also run on pull requests.
 #
-# A model the candidate may answer without the JIT needs a written reason:
+# Only synthetic fixtures under specs/regress/ may have a JIT exception.
 #
 #   [[jit_exception]]
 #   cfg = "specs/regress/Example.cfg"
@@ -224,6 +224,39 @@ totals = { distinct = 4122, generated = 14296, depth = 36 }
 name = "MCKVsnap"
 suite = "release"
 backend = "auto"
+spec = "corpus/examples/specifications/KeyValueStore/MCKVsnap.tla"
+cfg = "corpus/examples/specifications/KeyValueStore/MCKVsnap.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 32293, generated = 63082, depth = 13 }
+
+[[case]]
+name = "MCInnerSerial"
+suite = "interp"
+backend = "interp"
+spec = "corpus/examples/specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.tla"
+cfg = "corpus/examples/specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 195, generated = 6181, depth = 5 }
+
+[[case]]
+name = "SchedulingAllocator"
+suite = "interp"
+backend = "interp"
+spec = "corpus/examples/specifications/allocator/SchedulingAllocator.tla"
+cfg = "corpus/examples/specifications/allocator/SchedulingAllocator.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 1690, generated = 5854, depth = 7 }
+
+[[case]]
+name = "MCKVsnap"
+suite = "interp"
+backend = "interp"
 spec = "corpus/examples/specifications/KeyValueStore/MCKVsnap.tla"
 cfg = "corpus/examples/specifications/KeyValueStore/MCKVsnap.cfg"
 [case.expect]
