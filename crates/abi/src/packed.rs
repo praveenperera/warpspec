@@ -65,12 +65,12 @@ pub const PRUNED_PROPERTY: u32 = 1 << 28;
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// Shift of the four detail bits shared by traps and pruned property evaluation errors
 pub const INV_TRAP_SHIFT: u32 = 23;
-/// With overflow alone, the detail is a [`TrapReason`] (1–8) or bare overflow (0)
+/// With overflow alone, the detail is a [`TrapReason`] code or bare overflow (0)
 pub const INV_TRAP_MASK: u32 = 0xF << INV_TRAP_SHIFT;
 // property evaluation errors use distinct detail IDs even before checking the flags
-const MODULE: u32 = 9 << INV_TRAP_SHIFT;
-const UNDEFINED: u32 = 10 << INV_TRAP_SHIFT;
-const UNKNOWN: u32 = 11 << INV_TRAP_SHIFT;
+const MODULE: u32 = 13 << INV_TRAP_SHIFT;
+const UNDEFINED: u32 = 14 << INV_TRAP_SHIFT;
+const UNKNOWN: u32 = 15 << INV_TRAP_SHIFT;
 /// Mask extracting the 1-based invariant index from an `invariants_hold` code.
 pub const INV_CODE_MASK: u32 = !(INV_EVAL_ERROR | INV_OVERFLOW | INV_TRAP_MASK);
 /// Low bits holding a 1-based property index; bit 31 belongs to the host's event tag
@@ -105,6 +105,15 @@ impl FaultCause {
     }
 }
 
+const _: () = {
+    let mut i = 0;
+    while i < TrapReason::ALL.len() {
+        let detail = TrapReason::ALL[i].to_inv_bits();
+        assert!(detail & INV_TRAP_MASK == detail);
+        assert!(detail != MODULE && detail != UNDEFINED && detail != UNKNOWN);
+        i += 1;
+    }
+};
 const _: () = assert!(
     INV_TRAP_MASK & (INV_EVAL_ERROR | INV_OVERFLOW | PRUNED_PROPERTY | PRUNED_TRUNCATED) == 0
 );

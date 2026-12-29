@@ -191,7 +191,7 @@ mod tests {
             assert!(!reason.description().is_empty());
         }
         assert_eq!(TrapReason::from_code(0), None);
-        for bad in 9u32..16 {
+        for bad in 10u32..16 {
             assert_eq!(TrapReason::from_code(bad), None);
         }
         assert_eq!(TrapReason::from_wire(""), None);
@@ -221,7 +221,7 @@ mod tests {
                 valid_codes.insert(code);
             }
         }
-        assert_eq!(valid_codes.len(), 14 * 3);
+        assert_eq!(valid_codes.len(), all_causes.len() * all_stages.len());
         assert_eq!(fault::NextFault::Fork.code(), 129);
         assert_eq!(fault::NextFault::decode(129), Some(fault::NextFault::Fork));
         assert_eq!(FaultKind::from_code(129), None);
@@ -325,8 +325,8 @@ mod tests {
                 None
             );
         }
-        // out-of-range trap IDs 9..=15 are rejected
-        for bad in 9u32..16 {
+        // Out-of-range trap IDs are rejected.
+        for bad in 10u32..16 {
             assert_eq!(
                 decode_inv_code(INV_OVERFLOW | (bad << INV_TRAP_SHIFT) | 1),
                 None
@@ -417,7 +417,7 @@ mod tests {
         for id in 1..=15 {
             let detail = id << INV_TRAP_SHIFT;
             let code = PRUNED_PROPERTY | INV_EVAL_ERROR | detail | 1;
-            assert_eq!(decode_pruned_code(code).is_some(), (9..=11).contains(&id));
+            assert_eq!(decode_pruned_code(code).is_some(), (13..=15).contains(&id));
             assert_eq!(decode_pruned_code(code | INV_OVERFLOW), None);
             assert_eq!(decode_pruned_code(code & !INV_EVAL_ERROR), None);
             assert_eq!(decode_inv_code(code & !PRUNED_PROPERTY), None);

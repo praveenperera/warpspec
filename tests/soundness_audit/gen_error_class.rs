@@ -1267,3 +1267,45 @@ Inv == {inv}
         }
     }
 }
+
+#[test]
+fn community_predicate_errors_keep_their_class() {
+    let cfg = "INIT Init\nNEXT Next\n";
+    for (module, call, compiled, oracle) in [
+        (
+            "Graphs",
+            r"AreConnectedIn(x,x,[i \in {1,2} |-> {x}])",
+            255,
+            255,
+        ),
+        (
+            "UndirectedGraphs",
+            r#"~AreConnectedIn(0,1,[node |-> {0,1,2}, edge |-> {{"a"}}])"#,
+            1,
+            75,
+        ),
+        (
+            "Functions, TLC",
+            r#"~IsInjective(1:>x @@ 2:>x @@ 3:>"a")"#,
+            1,
+            75,
+        ),
+        ("SequencesExt", "IsPrefix(0, <<1,2>>)", 255, 255),
+    ] {
+        let spec = format!(
+            "---- MODULE M ----\nEXTENDS {module}\nVARIABLE x\nInit == x = 0\nNext == ({call}) /\\ x' = x\n====\n"
+        );
+        assert_verdict_past(
+            call,
+            &spec,
+            cfg,
+            &[],
+            if compiled == 1 {
+                Verdict::Refused
+            } else {
+                Verdict::ErrorTrace(compiled, "x", &["0"])
+            },
+            Verdict::ErrorTrace(oracle, "x", &["0"]),
+        );
+    }
+}

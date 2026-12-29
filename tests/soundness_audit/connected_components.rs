@@ -354,7 +354,7 @@ fn graph_functions_with_keys_that_are_no_strings_are_refused() {
 /// Graphs' `AreConnectedIn` reads its graph with the same `toRcd` (exit 75 on a model value
 /// among the keys), so such a graph function stops or is refused, never answering, while a
 /// graph function a state picks the edges of, with an extra string key, answers as TLC does
-/// (exit 0, 2 distinct, 3 generated) wherever the interpreter runs it
+/// (exit 0, 2 distinct, 3 generated)
 #[test]
 fn are_connected_in_reads_graph_functions_as_tlc_does() {
     let module = |inv: &str| {
@@ -374,13 +374,11 @@ fn are_connected_in_reads_graph_functions_as_tlc_does() {
         }
     }
     let inv = "AreConnectedIn(1, 2, [k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {<<1, 2>>}]) = (x = 1)";
-    let why = Decline::JavaMethod("Graphs!AreConnectedIn");
-    let want = Verdict::Ok(2, 3);
-    let answer = Answer::new(0, (2, 3, 2));
-    assert_verdict_declined(inv, &module(inv), cfg, &[], why, want, &answer);
+    assert_verdict(inv, &module(inv), cfg, &[], Verdict::Ok(2, 3));
 }
 
-/// TLC checks the full constant graph domain before it reads node and edge
+/// TLC checks the full constant graph domain before it reads node and edge. The initial
+/// invariant's module argument error closes with one queued state and no trace.
 #[test]
 fn a_constant_graph_with_a_model_key_cannot_answer() {
     let tla = r#"---- MODULE M ----
@@ -399,6 +397,7 @@ Inv == ~AreConnectedIn(1, 2, G)
             if matches!(b, "jit" | "rustc") {
                 assert_eq!(code, Some(1), "{at}: {v}");
                 assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
                 for field in ["stats", "trace", "violation"] {
                     assert!(v[field].is_null(), "{at}: {v}");
                 }
@@ -407,7 +406,9 @@ Inv == ~AreConnectedIn(1, 2, G)
                 for field in ["generated", "distinct", "depth", "queue"] {
                     assert_eq!(v["stopped_bfs"][field], 1, "{at}: {v}");
                 }
-                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+                assert!(v["trace"].is_null(), "{at}: {v}");
             }
         }
     }

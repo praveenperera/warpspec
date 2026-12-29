@@ -16,6 +16,7 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 
 use super::env::{Bound, Callable, Env, lookup};
 use super::sets::SetVal;
+use super::value::Demand;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
 use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
@@ -196,13 +197,20 @@ impl<'a> Spec<'a> {
             }
         }
         let key = self.key(args, env, st, id)?;
+        let key = if let [arg] = args
+            && (c.recursive || (c.anew && target == FunctionTarget::KeepLazy))
+        {
+            self.bound_key(key, arg, env, st)
+        } else {
+            key.value.into()
+        };
         let mut last = None;
         let mut inner = c.env.clone();
         if let [b] = c.binds {
             let domain = domains.pop().flatten().expect("one bound has one domain");
-            self.in_domain(key.clone(), &domain, st, id)?;
+            self.in_domain(key.value.clone(), &domain, st, id)?;
             let slots = if b.tuple {
-                self.bind_tuple(&key, b.n as usize, TupleUse::SingleFormal, id)?
+                self.bind_tuple(&key.value, b.n as usize, TupleUse::SingleFormal, id)?
             } else {
                 vec![Bound::Val(key.clone())]
             };
@@ -210,7 +218,7 @@ impl<'a> Spec<'a> {
         } else {
             let mut parts = Vec::with_capacity(c.binds.len());
             for (i, domain) in domains.into_iter().enumerate() {
-                let part = self.part(&key, i, c.binds.len(), id)?;
+                let part = self.part(&key.value, i, c.binds.len(), id)?;
                 last = domain.or(last);
                 let domain = last.as_ref().expect("the first bound has a domain");
                 self.in_domain(part.clone(), domain, st, id)?;
@@ -265,8 +273,9 @@ impl<'a> Spec<'a> {
                 _ => return unsupported("a recursive function without one constant domain"),
             },
         };
-        let key = self.value(key, env, st)?;
-        self.in_domain(key.clone(), &domain, st, id)?;
+        let evaluated = self.evaluated(key, env, st, Demand::Value)?;
+        let key = self.bound_key(evaluated, key, env, st);
+        self.in_domain(key.value.clone(), &domain, st, id)?;
         Ok(Entry {
             body,
             env: self.push_env(&None, vec![Bound::Val(key)]),
@@ -347,7 +356,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Vec<Bound<'a>>> {
         if !b.tuple {
-            return Ok(vec![Bound::Val(x)]);
+            return Ok(vec![Bound::value(x)]);
         }
         self.bind_tuple(&x, b.n as usize, TupleUse::Binding, id)
     }
@@ -361,7 +370,7 @@ impl<'a> Spec<'a> {
     ) -> R<Vec<Bound<'a>>> {
         self.check_tuple_width(key, width, usage, id)?;
         (1..=width)
-            .map(|i| self.apply(key.clone(), self.int(i)?, id).map(Bound::Val))
+            .map(|i| self.apply(key.clone(), self.int(i)?, id).map(Bound::value))
             .collect()
     }
 
@@ -487,7 +496,7 @@ impl<'a> Spec<'a> {
             },
         };
         match slot {
-            Bound::Val(v) => Ok(of(self, &v)),
+            Bound::Val(v) => Ok(of(self, &v.value)),
             Bound::Op(_) | Bound::Let(_) => Ok(Argument::Stops),
             Bound::Lazy(scoped) => {
                 match self.trial(|s| s.value(scoped.expr, &scoped.env, st).map(|v| of(s, &v))) {

@@ -192,14 +192,40 @@ impl<'a> Spec<'a> {
         Ok(Evaluated { value, raw })
     }
 
+    pub(super) fn bound_key(
+        &mut self,
+        key: Evaluated,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> Evaluated {
+        if !matches!(sorts::of(&key.value), Sort::Set(_)) {
+            return key;
+        }
+        // Domain membership can normalize a set key before its body runs.
+        let key = self.with_entry_facts(key, expr, env, st);
+        let bound = key.upper(self);
+        Evaluated::bounded(key.value, bound)
+    }
+
     fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
-        let mut v = self.evaluated(expr, env, st, Demand::Value)?;
+        let v = self.evaluated(expr, env, st, Demand::Value)?;
+        Ok(self.with_entry_facts(v, expr, env, st))
+    }
+
+    fn with_entry_facts(
+        &self,
+        mut v: Evaluated,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> Evaluated {
         if matches!(v.raw, RawEntries::Unknown)
             && self.form_scope(st).unique_entries(self.input, expr, env)
         {
             v.raw = RawEntries::Distinct;
         }
-        Ok(v)
+        v
     }
 
     pub(super) fn combine_sets(

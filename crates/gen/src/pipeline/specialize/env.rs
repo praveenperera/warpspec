@@ -48,7 +48,7 @@ pub struct Frame<'a> {
     /// purely for read-only analysis until promoted by [`track_env`]
     id: OnceCell<FrameId>,
     evaluation: Evaluation,
-    pub slots: Vec<Bound<'a>>,
+    pub(super) slots: Vec<Bound<'a>>,
     /// Where the values of the frame come from
     pub(super) from: Source<'a>,
     pub next: Env<'a>,
@@ -86,15 +86,21 @@ pub(crate) enum Source<'a> {
 
 /// What a local name stands for
 #[derive(Clone)]
-pub enum Bound<'a> {
+pub(super) enum Bound<'a> {
     /// A value
-    Val(CoreVal),
+    Val(Evaluated),
     /// An argument whose first value evaluation can change a later action walk
     Lazy(LazyArgument<'a>),
     /// An operator argument
     Op(Callable<'a>),
     /// A definition of the LET group whose frame holds it
     Let(&'a LetDef),
+}
+
+impl Bound<'_> {
+    pub(super) fn value(v: CoreVal) -> Self {
+        Self::Val(v.into())
+    }
 }
 
 /// All aliases of a parameter share its possible uses. Only a dominating
@@ -296,7 +302,7 @@ pub(super) fn track_env<'a>(ids: &mut FrameAlloc, env: &Env<'a>) {
 
 /// What `slot` names in `env`, with the environment whose innermost frame holds it, or none
 /// for a slot past the environment, which the resolver never writes
-pub fn lookup<'a>(env: &Env<'a>, slot: LocalSlot) -> Option<(Bound<'a>, Env<'a>)> {
+pub(super) fn lookup<'a>(env: &Env<'a>, slot: LocalSlot) -> Option<(Bound<'a>, Env<'a>)> {
     let mut at = env.clone();
     for _ in 0..slot.depth {
         at = at?.next.clone();

@@ -673,7 +673,10 @@ impl<'p> Machine<'p> {
             (JavaNative::BitShiftR, [Value::Int(n), Value::Int(pos)]) => {
                 Ok(Bitwise::ShiftRight(bit(n)?, bit(pos)?).eval())
             }
-            (JavaNative::AreConnectedIn, [m, n, g]) => self.are_connected_in(m, n, g),
+            (
+                method @ (JavaNative::AreConnectedIn | JavaNative::UndirectedAreConnectedIn),
+                [m, n, g],
+            ) => self.are_connected_in(m, n, g, method == JavaNative::UndirectedAreConnectedIn),
             (
                 JavaNative::JsonSerialize
                 | JavaNative::NdJsonSerialize
@@ -1133,69 +1136,77 @@ impl<'p> Machine<'p> {
         )?))
     }
 
-    /// `Graphs!AreConnectedIn(m, n, G)` as CommunityModules' `Graphs.java` computes it:
-    /// validates `G` as a graph record with set `node` and `edge` fields (`toGraph`), checks
-    /// membership of `m` and `n` in `G.node`, returns `TRUE` when `m = n`, else BFS reachability
-    /// along directed 2-tuple edges in `G.edge`
-    fn are_connected_in(&self, m: &Value, n: &Value, g: &Value) -> R<Value> {
+    /// Shared reachability for the Graphs and UndirectedGraphs overrides.
+    fn are_connected_in(&self, m: &Value, n: &Value, g: &Value, undirected: bool) -> R<Value> {
+        use warpspec_tlc_value::{search_set, tlc_enumerable, to_set_enum};
+
         let budget = self.budget();
-        let node_k = self.prog.interner.atom("node");
-        let edge_k = self.prog.interner.atom("edge");
         let graph = concrete_function(g, budget)?;
         let g = graph.as_ref();
-        fn lookup_field(g: &Value, key: crate::value::Atom) -> R<Option<&Value>> {
-            match g {
-                Value::Rec(fs, _) => Ok(fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)),
-                Value::Fun(es, _) if es.iter().all(|(k, _)| matches!(k, Value::Str(_))) => Ok(es
+        if matches!(g, Value::Fun(..) | Value::Rec(_, RecordForm::Function)) {
+            g.normalize_order_in(budget)?;
+        }
+        let field = |name| {
+            let key = self.prog.interner.atom(name);
+            let value = match g {
+                Value::Rec(fs, _) => fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v),
+                Value::Fun(es, _) if es.iter().all(|(k, _)| matches!(k, Value::Str(_))) => es
                     .iter()
                     .find(|(k, _)| matches!(k, Value::Str(a) if *a == key))
-                    .map(|(_, v)| v)),
-                _ => Err(Fault::eval(format!(
-                    "AreConnectedIn: third argument {g} is not a graph record"
-                ))),
-            }
-        }
-        let nodes_val = lookup_field(g, node_k)?
-            .ok_or_else(|| Fault::eval("AreConnectedIn: graph record missing 'node' field"))?;
-        let edges_val = lookup_field(g, edge_k)?
-            .ok_or_else(|| Fault::eval("AreConnectedIn: graph record missing 'edge' field"))?;
-        // AbstractGraphs.toGraph validates both node and edge sets before membership/self checks
-        let nodes = nodes_val.members(budget)?;
-        let edges = edges_val.members(budget)?;
-        let find_node = |target: &Value| -> R<Option<usize>> {
-            for (idx, v) in nodes.iter().enumerate() {
-                budget.tick()?;
-                if crate::value::eq(v, target, budget)? {
-                    return Ok(Some(idx));
+                    .map(|(_, v)| v),
+                _ => {
+                    return Err(Fault::module(format!(
+                        "AreConnectedIn: third argument {g} is not a graph record"
+                    )));
                 }
-            }
-            Ok(None)
+            };
+            let value = value.filter(|v| tlc_enumerable(v)).ok_or_else(|| {
+                Fault::module(format!(
+                    "AreConnectedIn: graph record requires a set field '{name}'"
+                ))
+            })?;
+            // toGraph converts both fields before checking reachability. A conversion
+            // that encounters an evaluation error keeps its original error class.
+            to_set_enum(value.clone(), false, budget)
         };
+        let nodes = field("node")?;
+        let edges = field("edge")?;
+        let nodes = nodes.members(budget)?;
+        let find_node = |target: &Value| search_set(target, &nodes, budget).map(Result::ok);
         let Some(start) = find_node(m)? else {
             return Ok(Value::FALSE);
         };
         let Some(goal) = find_node(n)? else {
             return Ok(Value::FALSE);
         };
-        if start == goal {
+        if crate::value::eq(m, n, budget)? {
             return Ok(Value::TRUE);
         }
+        // TLC builds all adjacency lists before searching, so even a disconnected
+        // edge can raise an error when it compares its endpoints with the nodes.
+        let edges = edges.members(budget)?;
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-        for e in edges.iter() {
+        for edge in edges.iter() {
             budget.tick()?;
-            let tuple = self.to_tuple(e)?.map(Value::tuple);
-            let e = tuple.as_ref().unwrap_or(e);
-            let endpoints = match e {
-                Value::Seq(xs, _) if xs.len() == 2 => Some((&xs[0], &xs[1])),
-                Value::Fun(es, _)
-                    if es.len() == 2 && es[0].0 == Value::Int(1) && es[1].0 == Value::Int(2) =>
-                {
-                    Some((&es[0].1, &es[1].1))
+            let endpoints = if undirected {
+                if !tlc_enumerable(edge) {
+                    continue;
                 }
-                _ => None,
+                to_set_enum(edge.clone(), false, budget)?.members(budget)?
+            } else if let Value::Fun(entries, _) = edge
+                && let [(Value::Int(1), from), (Value::Int(2), to)] = &**entries
+            {
+                budget.items(vec![from.clone(), to.clone()])?
+            } else {
+                let Some(tuple) = self.to_tuple(edge)? else {
+                    continue;
+                };
+                tuple
             };
-            let Some((from, to)) = endpoints else {
-                continue;
+            let (from, to) = match &*endpoints {
+                [from, to] => (from, to),
+                [node] if undirected => (node, node),
+                _ => continue,
             };
             let Some(u) = find_node(from)? else {
                 continue;
@@ -1204,6 +1215,9 @@ impl<'p> Machine<'p> {
                 continue;
             };
             adj[u].push(v);
+            if undirected && !crate::value::eq(from, to, budget)? {
+                adj[v].push(u);
+            }
         }
         let mut visited = vec![false; nodes.len()];
         let mut queue = std::collections::VecDeque::new();

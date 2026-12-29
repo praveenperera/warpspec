@@ -48,7 +48,7 @@ mod varying;
 pub use effect::write_text;
 
 use super::codec::Codecs;
-use super::compare::eq;
+use super::compare::{PackedTuple, eq};
 use super::mask::{self, Bits, UniverseId};
 use super::parts::{Part, Parts, Vars};
 use super::regions::Regions;
@@ -3665,36 +3665,15 @@ impl<'m> Ctx<'m> {
                             same.logical_not()?
                         });
                     }
-                    let seq_tup = match (&rx, &ry) {
-                        (Rep::Seq(e, spec), Rep::Tuple(ts))
-                            if spec.pack.is_some() && ts.iter().all(|t| t == e.as_ref()) =>
-                        {
-                            Some((x, &rx, e, *spec, y, &ry, ts))
-                        }
-                        (Rep::Tuple(ts), Rep::Seq(e, spec))
-                            if spec.pack.is_some() && ts.iter().all(|t| t == e.as_ref()) =>
-                        {
-                            Some((y, &ry, e, *spec, x, &rx, ts))
-                        }
-                        _ => None,
-                    };
-                    if let Some((sv_in, srep, elem_rep, spec, tv_in, trep, ts)) = seq_tup {
-                        let same = if ts.len() > spec.cap as usize {
-                            StagedVal::bool(false)
-                        } else {
-                            let pack = self.u().seq_pack(spec.pack.expect("checked Some"));
-                            let sv_val = self.operand_in(b, sv_in, srep)?;
-                            let sv = b.share("eq_seq", sv_val)?;
-                            let tv_val = self.operand_in(b, tv_in, trep)?;
-                            let tv = b.share("eq_tup", tv_val)?;
-                            let mut same = pack.len(&sv)?.eq(u64v(ts.len() as u64))?;
-                            for i in 0..ts.len() {
-                                let a = pack.get_const(b, &sv, i)?;
-                                let c = tv.clone().field(super::rep::index(i)?)?;
-                                same = same.and(eq(b, elem_rep, &a, &c, self.u())?)?;
-                            }
-                            same
+                    for (seq, sr, tuple, tr) in [(x, &rx, y, &ry), (y, &ry, x, &rx)] {
+                        let Some(cmp) = PackedTuple::new(sr, tr, self.u()) else {
+                            continue;
                         };
+                        let sv = self.operand_in(b, seq, sr)?;
+                        let sv = b.share("eq_seq", sv)?;
+                        let tv = self.operand_in(b, tuple, tr)?;
+                        let tv = b.share("eq_tup", tv)?;
+                        let same = cmp.equal(b, &sv, &tv, self.u())?;
                         return Ok(if op == O::Eq {
                             same
                         } else {

@@ -10,7 +10,7 @@ use super::Repeats;
 use super::live::Edit;
 use super::mask::Bits;
 use super::parts::{self, Vars};
-use super::rep::{Rep, Seen, Universes, index, visit_program};
+use super::rep::{Rep, Seen, SeqPack, Universes, index, visit_program};
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, bitmask_less, u64v};
 use crate::pipeline::core_ir::CoreProgram;
@@ -196,6 +196,48 @@ pub(super) fn same_handle(x: &StagedVal, y: &StagedVal) -> BuildResult<StagedVal
     x.clone()
         .eq(y.clone())?
         .and(x.clone().ne(StagedVal::u32(FAILED))?)
+}
+
+pub(super) struct PackedTuple<'a> {
+    pack: &'a SeqPack,
+    elem: &'a Rep,
+    len: usize,
+}
+
+impl<'a> PackedTuple<'a> {
+    pub fn new(seq: &'a Rep, tuple: &Rep, u: &'a Universes) -> Option<Self> {
+        let (Rep::Seq(elem, spec), Rep::Tuple(fields)) = (seq, tuple) else {
+            return None;
+        };
+        let pack = u.seq_pack(spec.pack?);
+        fields
+            .iter()
+            .all(|field| field == elem.as_ref())
+            .then_some(Self {
+                pack,
+                elem,
+                len: fields.len(),
+            })
+    }
+
+    pub fn equal(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        seq: &StagedVal,
+        tuple: &StagedVal,
+        u: &Universes,
+    ) -> BuildResult<StagedVal> {
+        if self.len > self.pack.cap as usize {
+            return Ok(StagedVal::bool(false));
+        }
+        let mut same = self.pack.len(seq)?.eq(u64v(self.len as u64))?;
+        for i in 0..self.len {
+            let a = self.pack.get_const(b, seq, i)?;
+            let c = tuple.clone().field(index(i)?)?;
+            same = same.and(eq(b, self.elem, &a, &c, u)?)?;
+        }
+        Ok(same)
+    }
 }
 
 /// Whether the register values `x` and `y` (pure expressions) of form `rep` are equal. A

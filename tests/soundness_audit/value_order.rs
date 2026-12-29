@@ -675,7 +675,7 @@ Inv == {inv}
         injective,
         &module(injective),
         cfg,
-        Decline::JavaMethod("Functions!IsInjective"),
+        Decline::Incomparable,
         Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
     );
     // the interned arena would sort `{x, "a"}` as it builds it, which TLC does only where it

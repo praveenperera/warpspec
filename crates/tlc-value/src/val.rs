@@ -5582,8 +5582,9 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
     }
 }
 
-// ValueVec.search compares the incoming value against the midpoint
-pub(crate) fn search(x: &Value, xs: &[Value], budget: Budget<'_>) -> R<Result<usize, usize>> {
+/// Looks up a value in an already normalized TLC set enumeration, comparing
+/// the incoming value against the midpoint as ValueVec.search does.
+pub fn search_set(x: &Value, xs: &[Value], budget: Budget<'_>) -> R<Result<usize, usize>> {
     let mut lo = 0;
     let mut hi = xs.len();
     while lo < hi {
@@ -5600,7 +5601,7 @@ pub(crate) fn search(x: &Value, xs: &[Value], budget: Budget<'_>) -> R<Result<us
 /// `x \in s`, as TLC decides it
 pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
     match s {
-        Value::Set(xs) => Ok(search(x, xs, budget)?.is_ok()),
+        Value::Set(xs) => Ok(search_set(x, xs, budget)?.is_ok()),
         Value::LazyFun(_) => Err(Fault::eval(format!(
             "Attempted to check if the value:\n{}\nis an element of the function {}",
             crate::formats::ppr(&x.argument_text(budget)?),

@@ -173,7 +173,8 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
         && crate::val::concrete(x)
         && left.iter().all(crate::val::concrete)
     {
-        let Err(at) = crate::val::search(x, &left, b).map_err(b.on_source(Fault::demote_module))?
+        let Err(at) =
+            crate::val::search_set(x, &left, b).map_err(b.on_source(Fault::demote_module))?
         else {
             return Ok(a);
         };

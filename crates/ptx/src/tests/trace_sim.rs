@@ -869,6 +869,23 @@ fn ordered_trace_preserves_pruned_module_error_bits() {
 }
 
 #[test]
+fn ordered_trace_preserves_unsupported_builtin_bits() {
+    use warpspec_abi::{FaultCause, TrapReason};
+
+    let model = model("PrunedBuiltin");
+    let ordered = ptx_ordered(&ptx(&model), model.meta.words, 1, &model.meta.init);
+    assert_eq!(ordered, interp_ordered(&interp(&model), &model.meta.init));
+    let records = ordered.unwrap().1.unwrap();
+    let code = FaultCause::Trap(TrapReason::UnsupportedBuiltin).check_code(1);
+    assert!(
+        records.iter().any(|record| {
+            record.outcome == TracedBuild::Pruned.as_wire() && record.code == code
+        }),
+        "{records:?}"
+    );
+}
+
+#[test]
 fn arithmetic_limit_stops_the_trace_and_search() {
     let m = model("arithmetic_limit");
     let it = Interp::new(&m).unwrap();

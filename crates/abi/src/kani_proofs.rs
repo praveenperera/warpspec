@@ -381,7 +381,7 @@ fn check_pruned_code(code: u32) {
         is_violation(code)
             == (!truncated && !property && trap_id == 0 && number != 0 && flags == 0)
     );
-    let detail = if trap_id == 0 || (property && flags == 2 && (9..=11).contains(&trap_id)) {
+    let detail = if trap_id == 0 || (property && flags == 2 && (13..=15).contains(&trap_id)) {
         Some(None)
     } else if flags == 1 {
         TrapReason::from_code(trap_id).map(Some)
@@ -403,9 +403,9 @@ fn check_pruned_code(code: u32) {
                 (1, 0) => Some(FaultCause::EncodingLimit),
                 (1, _) => Some(FaultCause::Trap(trap.unwrap())),
                 (2, 0) => Some(FaultCause::EvalError),
-                (2, 9) => Some(FaultCause::ModuleError),
-                (2, 10) => Some(FaultCause::UndefinedIdent),
-                (2, 11) => Some(FaultCause::UnknownError),
+                (2, 13) => Some(FaultCause::ModuleError),
+                (2, 14) => Some(FaultCause::UndefinedIdent),
+                (2, 15) => Some(FaultCause::UnknownError),
                 (3, 0) => Some(FaultCause::AssertFalse),
                 _ => unreachable!(),
             };
@@ -459,7 +459,7 @@ fn pruned_payload() {
     kani::cover!(code == 1);
     kani::cover!(code == OVER | 1);
     kani::cover!(code == OVER | (3 << INV_TRAP_SHIFT) | 1);
-    kani::cover!(code == OVER | (9 << INV_TRAP_SHIFT) | 1);
+    kani::cover!(code == OVER | (10 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == EVAL | 1);
     kani::cover!(code == EVAL | (1 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == EVAL | OVER | 1);
@@ -467,9 +467,9 @@ fn pruned_payload() {
     kani::cover!(code == PROP | OVER | 1);
     kani::cover!(code == PROP | OVER | (1 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == PROP | EVAL | 1);
-    kani::cover!(code == PROP | EVAL | (9 << INV_TRAP_SHIFT) | 1);
-    kani::cover!(code == PROP | EVAL | (10 << INV_TRAP_SHIFT) | 1);
-    kani::cover!(code == PROP | EVAL | (11 << INV_TRAP_SHIFT) | 1);
+    kani::cover!(code == PROP | EVAL | (13 << INV_TRAP_SHIFT) | 1);
+    kani::cover!(code == PROP | EVAL | (14 << INV_TRAP_SHIFT) | 1);
+    kani::cover!(code == PROP | EVAL | (15 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == PROP | EVAL | OVER | 1);
 }
 

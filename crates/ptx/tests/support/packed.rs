@@ -12,7 +12,7 @@ use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason, ProbePlatform,
     compile, lower::LowerError,
 };
-use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, Stop, startup};
+use warpspec_interp::{CompileDecline, Limits, Options, RunConfig, StartupOutcome, Stop, startup};
 use warpspec_lir::{GpuModule, ProbeModule, VerifiedModule};
 
 // compile GPU fixtures with the GPU target so the compiler emits packed GPU LIR directly
@@ -183,6 +183,7 @@ fn stage_source(name: &str) -> (Option<tempfile::TempDir>, PathBuf, PathBuf) {
 #[derive(Debug)]
 pub enum Refusal {
     ExpectedStartupStop(String),
+    Snapshot(CompileDecline),
     Compiler(DeclineReason),
 }
 
@@ -190,6 +191,7 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ExpectedStartupStop(why) => write!(f, "expected startup stop: {why}"),
+            Self::Snapshot(why) => write!(f, "snapshot: {why}"),
             Self::Compiler(why) => write!(f, "compiler: {why}"),
         }
     }
@@ -227,11 +229,10 @@ pub fn recorded_policies(name: &str) -> Result<CompiledPolicies, Refusal> {
             let StartupOutcome::Ready(ready) = outcome else {
                 panic!("{name}: startup settled before search");
             };
-            let snapshot = ready
-                .snapshot()
-                .unwrap_or_else(|err| panic!("{name}: snapshot failed: {err:?}"));
             let build = |request| {
-                let input = snapshot
+                let input = ready
+                    .snapshot()
+                    .map_err(|why| Refusal::Snapshot(why.clone()))?
                     .compiler_input(request)
                     .unwrap_or_else(|err| panic!("{name}: compiler_input failed: {err:?}"));
                 compile(&input, options).map_err(|e| match e {
@@ -304,6 +305,7 @@ const FIXTURES: &[&str] = &[
     "ordered_trace",
     "packed_queue",
     "temporary_masks",
+    "pruned_builtin",
     "pruned_cup",
     "pruned_family",
     "pruning_fault",
@@ -411,6 +413,7 @@ fn catalog() -> &'static Catalog {
             "ordered_trace",
             "packed_queue",
             "temporary_masks",
+            "pruned_builtin",
             "pruned_cup",
             "pruned_family",
             "pruning_fault",

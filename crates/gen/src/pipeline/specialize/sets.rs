@@ -141,7 +141,7 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
 
     fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         if let Some((Bound::Val(v), _)) = lookup(self, slot)
-            && functionless(&sorts::of(&v))
+            && functionless(&sorts::of(&v.value))
         {
             return Origin::Functionless;
         }
@@ -159,7 +159,7 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         match &frame.from {
             // even a set-free value selected by EXCEPT can have a form-sensitive domain
             Source::PartOf(update, outer) => Origin::PartOf(*update, outer.clone()),
-            _ if matches!(frame.slots.get(slot.idx as usize), Some(Bound::Val(v)) if !holds_set(&sorts::of(v))) => {
+            _ if matches!(frame.slots.get(slot.idx as usize), Some(Bound::Val(v)) if !holds_set(&sorts::of(&v.value))) => {
                 Origin::Settled
             }
             Source::Startup => Origin::Settled,
@@ -415,12 +415,12 @@ impl<'a> Spec<'a> {
 
     fn bind_slots(&mut self, b: &Bind, x: &CanonValue, id: Option<ExprId>) -> R<Vec<Bound<'a>>> {
         if !b.tuple {
-            return Ok(vec![Bound::Val(CoreVal::Static(x.clone()))]);
+            return Ok(vec![Bound::value(CoreVal::Static(x.clone()))]);
         }
         match super::tuple_parts(x) {
             Some(xs) if xs.len() == b.n as usize => Ok(xs
                 .into_iter()
-                .map(|c| Bound::Val(CoreVal::Static(c)))
+                .map(|c| Bound::value(CoreVal::Static(c)))
                 .collect()),
             Some(_) | None => self.fail(
                 FaultCause::EvalError,
@@ -2437,7 +2437,7 @@ impl<'a> Spec<'a> {
                 self.raising(self.raising.caught(), |s| {
                     let inside = s.member(x.clone(), base, x_kind, st, id)?;
                     s.short(true, inside, |s| {
-                        let benv = s.push_env(env, vec![Bound::Val(x)]);
+                        let benv = s.push_env(env, vec![Bound::value(x)]);
                         s.truth(pred, &benv, st, "a set filter's predicate")
                     })
                 })

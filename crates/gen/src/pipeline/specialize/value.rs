@@ -68,6 +68,8 @@ pub(super) enum Demand {
     /// A Boolean invariant, where a non-boolean result declines or traps because the packed
     /// invariant error bit cannot claim `NotBoolean` during replay
     Invariant,
+    /// IsInjective distinguishes a record set from its enumerated value.
+    Injectivity(ExprId),
 }
 
 enum UpdateBase {
@@ -81,7 +83,8 @@ impl Demand {
     pub(super) fn satisfies(self, val: &CoreVal, needed: Self) -> bool {
         match (self, needed) {
             // assignment streams inspect set syntax rather than reusing a cached value
-            (Self::Assignment, _) | (_, Self::Assignment) => false,
+            (Self::Assignment | Self::Injectivity(_), _)
+            | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
             (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
@@ -335,6 +338,14 @@ impl<'a> Spec<'a> {
                 for x in xs {
                     vs.push(self.value(x, env, st)?);
                 }
+                // A literal is a TLC TupleValue, which visits pairs in position order.
+                if let Demand::Injectivity(call) = d
+                    && vs.len() <= 16
+                {
+                    return self
+                        .pairwise_injective(&vs, Some(call))
+                        .map(Evaluated::from);
+                }
                 self.make_seq(vs, id)?
             }
             ExprKind::Record(fs) => {
@@ -351,7 +362,14 @@ impl<'a> Spec<'a> {
                 self.apply(r, k, id)?
             }
             ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false)?,
-            ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st)?,
+            ExprKind::RecordSet(fs) => {
+                if let Demand::Injectivity(call) = d {
+                    return self
+                        .record_set_injective(fs, env, st, Some(call))
+                        .map(Evaluated::from);
+                }
+                self.record_set(fs, id, env, st)?
+            }
             ExprKind::Product(xs) => self.product_set(xs, id, env, st)?,
             ExprKind::Unchanged(x) => self.unchanged_value(x, env, st)?,
             ExprKind::SquareAct(a, v) => self.square(a, v, env, st)?,
@@ -406,6 +424,7 @@ impl<'a> Spec<'a> {
             Demand::Value | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Invariant => self.invariant_boolean(v, id),
+            Demand::Injectivity(call) => self.is_injective(v, Some(call)),
         }
     }
 
@@ -464,7 +483,12 @@ impl<'a> Spec<'a> {
             return unsupported("a local name past its frames");
         };
         if let Bound::Val(v) = b {
-            return self.demand(v, d, None).map(Evaluated::from);
+            return match d {
+                Demand::Value | Demand::Assignment => Ok(v),
+                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
+                    self.demand(v.value, d, None).map(Evaluated::from)
+                }
+            };
         }
         if let Bound::Lazy(arg) = &b
             && matches!(st.mode, Mode::Init | Mode::Next)
@@ -475,7 +499,7 @@ impl<'a> Spec<'a> {
             _ if self.target == FunctionTarget::KeepLazy => None,
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
-            (Demand::Assignment, _) | (_, None) => None,
+            (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
             (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
         };
         if let Some(frame) = cache_frame
@@ -1783,7 +1807,7 @@ impl<'a> Spec<'a> {
         if !fs.is_function() && !matches!(fs, Sort::Dynamic | Sort::Symbol) {
             return unsupported("an application of a value whose sort is no function");
         }
-        let k = self.key(args, env, st, id)?;
+        let k = self.key(args, env, st, id)?.value;
         if matches!(fs, Sort::Function { .. } | Sort::Dynamic)
             && !self
                 .with_target(Entry::Value.function_target(), |s| {
@@ -1869,7 +1893,7 @@ impl<'a> Spec<'a> {
         let len = self.length(&value, id)?;
         self.sequence_walk(len, cap, id, |s, i, acc| {
             let x = s.apply(value.clone(), i, id)?;
-            let inner = s.push_env(&outer, vec![Bound::Val(x.clone())]);
+            let inner = s.push_env(&outer, vec![Bound::value(x.clone())]);
             let keep = s.callback(|s| s.unfold(|s| s.value(body, &inner, st)))?;
             // the module checks the return type after the callback has returned
             let error = (
@@ -1970,21 +1994,21 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
-    ) -> R<CoreVal> {
+    ) -> R<Evaluated> {
         let mut vs = Vec::with_capacity(args.len());
         for a in args {
-            let v = self.value(a, env, st)?;
+            let v = self.evaluated(a, env, st, Demand::Value)?;
             // an application compares it with keys of its own sort, or on the arena
-            let sort = sorts::of(&v);
-            if !self.settles(&sort, &sort) && self.may_be_unlisted(st, a, env, &v) {
+            let sort = sorts::of(&v.value);
+            if !self.settles(&sort, &sort) && self.may_be_unlisted(st, a, env, &v.value) {
                 return mixed(id, "a function key TLC may compare by its parts".into());
             }
-            vs.push(v);
+            if args.len() == 1 {
+                return Ok(v);
+            }
+            vs.push(v.value);
         }
-        match <[CoreVal; 1]>::try_from(vs) {
-            Ok([v]) => Ok(v),
-            Err(vs) => self.make_seq(vs, id),
-        }
+        self.make_seq(vs, id).map(Evaluated::from)
     }
 
     /// `[f EXCEPT ...]`: each update in order, on the function the ones before it left
@@ -2028,7 +2052,7 @@ impl<'a> Spec<'a> {
             for el in update.path {
                 keys.push(match el {
                     PathEl::Field(n) => CoreVal::Static(self.string(*n)?),
-                    PathEl::Idx(ix) => self.key(ix, env, st, id)?,
+                    PathEl::Idx(ix) => self.key(ix, env, st, id)?.value,
                 });
             }
             if let Some(domain) = &domain
@@ -2137,7 +2161,7 @@ impl<'a> Spec<'a> {
             let new = if rest.is_empty() {
                 let xenv = s.push_env_from(
                     env,
-                    vec![Bound::Val(at)],
+                    vec![Bound::value(at)],
                     Source::PartOf(clause, env.clone()),
                 );
                 s.value(x, &xenv, st)?
@@ -2833,7 +2857,7 @@ impl<'a> Spec<'a> {
                 let mut xs = Vec::new();
                 for j in 1..=n {
                     let inner =
-                        self.push_env(env, vec![Bound::Val(CoreVal::Static(self.tree.int(j)))]);
+                        self.push_env(env, vec![Bound::value(CoreVal::Static(self.tree.int(j)))]);
                     xs.push(self.raising(raising, |s| s.value(body, &inner, st))?);
                 }
                 return self.make_seq(xs, id);
@@ -2842,7 +2866,7 @@ impl<'a> Spec<'a> {
                     u32::try_from(hi.max(0)).map_or(SEQ_ROOM, |hi| hi.min(SEQ_ROOM))
                 });
                 return self.sequence_walk(upper, Some(most), id, |s, i, acc| {
-                    let inner = s.push_env(env, vec![Bound::Val(i)]);
+                    let inner = s.push_env(env, vec![Bound::value(i)]);
                     let x = s.raising(raising, |s| s.value(body, &inner, st))?;
                     s.extend(true, acc, x, id)
                 });
