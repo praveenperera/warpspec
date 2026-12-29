@@ -518,7 +518,7 @@
       "properties": {
         "kind": {
           "enum": ["int", "seq_len", "set_cap", "limit", "cut", "value", "fingerprint", "evaluation_error", "fork", "unknown", "same_level", "runtime_effect", "invariant_effect"],
-          "description": "In v0.5.0, int, seq_len and set_cap mark a layout that exceeds a room budget. The at field names the variable. With limit, at gives the recorded encoding trap code. In both cases detail describes the limit. The fork value means a successor had more copies than the check can count. The other values are retained for schema v1 compatibility."
+          "description": "In v0.5.0, int, seq_len and set_cap mark a layout that exceeds a room budget. The at field names the variable (or \"VIEW\" for a VIEW layout stop). With limit, at gives the recorded encoding trap code. In both cases detail describes the limit. The fork value means a successor had more copies than the check can count. The other values are retained for schema v1 compatibility."
         },
         "at": { "type": "string" },
         "detail": { "type": "string" }
