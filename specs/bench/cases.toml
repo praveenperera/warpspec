@@ -231,10 +231,6 @@ result = "ok"
 exit_code = 0
 totals = { distinct = 32293, generated = 63082, depth = 13 }
 
-[[jit_exception]]
-cfg = "corpus/examples/specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg"
-reason = "InSync repeats under VIEW but the concrete logs grow, so no concrete cycle closes"
-
 # Action composition
 
 [[jit_exception]]

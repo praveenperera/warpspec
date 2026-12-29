@@ -17,9 +17,9 @@ use tempfile::TempDir;
 use xtask::bench::cli::{
     BaselineArgs, BusyPhase, Bytes, CaseSet, CheckReport, CliBenchArgs, CliRun, Comparison,
     Coverage, CpuEngine, EngineOutcome, Exited, GateFailure, HostIdleDecision, Limits, Metric,
-    Observed, Pair, Ratios, RunLoadTracker, SearchTotals, Spread, Stop, Suite, Totals, TraceDigest,
-    Verdict, Violation, Waited, WalkTotals, WarmRuns, check_host_idle, coverage, finish_after_run,
-    judge, measure, run_with_idle_gate, settle,
+    Observed, Pair, ProcessSample, Ratios, RunLoadTracker, SearchTotals, Spread, Stop, Suite,
+    Totals, TraceDigest, Verdict, Violation, Waited, WalkTotals, WarmRuns, check_host_idle,
+    coverage, finish_after_run, judge, measure, run_with_idle_gate, settle,
 };
 use xtask::bench::host::{IdleGate, LoadAvg, RepoRoot};
 
@@ -1041,7 +1041,7 @@ fn release_records_cold_and_priming_but_judges_only_warm_performance() {
             json!({
                 "max_wall_ratio": 1.25, "min_wall_delta_ns": 100_000_000,
                 "max_rss_ratio": 1.5, "min_rss_delta_bytes": 20_000_000,
-                "min_effective_cores": 2
+                "min_effective_cores": 2, "min_effective_cores_ratio": 0.90
             })
         );
         let case = &report["cases"][0];
@@ -1083,6 +1083,63 @@ fn release_records_cold_and_priming_but_judges_only_warm_performance() {
 }
 
 #[test]
+fn release_compares_effective_cores_with_the_paired_baseline() {
+    let sample = |cpu_ms, wall_ms, parallel_batches| ProcessSample {
+        engine: CpuEngine::Interp,
+        threads: NonZeroU32::new(4).unwrap(),
+        parallel_batches,
+        cpu: Duration::from_millis(cpu_ms),
+        wall: Duration::from_millis(wall_ms),
+        peak_rss_bytes: 1024,
+    };
+    let check = |baseline_ms, candidate_ms| {
+        Pair {
+            baseline: sample(baseline_ms, 10_000, None),
+            candidate: sample(candidate_ms, 2_000, Some(42)),
+        }
+        .warm_cpu_failure(1)
+    };
+
+    assert_eq!(check(17_000, 3_400), None);
+    assert_eq!(check(17_000, 3_060), None);
+    assert_eq!(check(35_000, 4_000), None);
+    for (baseline_ms, candidate_ms) in [(17_000, 3_059), (17_000, 2_000), (35_000, 2_100)] {
+        assert_eq!(
+            check(baseline_ms, candidate_ms),
+            Some(GateFailure::UnderusedCpu {
+                round: 1,
+                baseline_effective_cores: baseline_ms as f64 / 10_000.0,
+                cpu_s: candidate_ms as f64 / 1_000.0,
+                wall_s: 2.0,
+                parallel_batches: 42,
+            })
+        );
+    }
+}
+
+#[test]
+fn release_without_four_workers_reports_no_cpu_limits() {
+    let bench = Bench::release("");
+    let runs = [(1, 0.13), (8, 0.04)];
+    let old = bench.binary("old", &fixture("v0.4.0-pass.json"), &runs);
+    let new = bench.binary("new", &fixture("master-pass.json"), &runs);
+    let out = bench.run(&old, &new, &["--suite", "release", "--threads", "1,8"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let report = bench.report();
+    assert_eq!(report["threads"], json!([1, 8]));
+    assert_eq!(report["gate_passed"], true);
+    assert_eq!(report["limits"]["max_wall_ratio"], 1.25);
+    assert_eq!(
+        report["limits"].get("min_effective_cores"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        report["limits"].get("min_effective_cores_ratio"),
+        Some(&Value::Null)
+    );
+}
+
+#[test]
 fn release_enforces_wall_and_cpu_without_an_explicit_gate() {
     let bench = Bench::release("");
     let old = bench.binary("old", &fixture("v0.4.0-pass.json"), RELEASE_RUNS);
@@ -1099,11 +1156,19 @@ fn release_enforces_wall_and_cpu_without_an_explicit_gate() {
     assert_eq!(failures.len(), 2);
     assert_eq!(failures[0]["over_limit"]["metric"], "wall");
     assert_eq!(failures[0]["over_limit"]["threads"], 4);
-    let sample = &case["samples"][5]["candidate"];
+    let pair = &case["samples"][5];
+    let sample = &pair["candidate"];
+    let baseline_cores =
+        pair["baseline"]["cpu_s"].as_f64().unwrap() / pair["baseline"]["wall_s"].as_f64().unwrap();
+    let measured = failures[1]["underused_cpu"]["baseline_effective_cores"]
+        .as_f64()
+        .unwrap();
+    assert!((measured - baseline_cores).abs() < 1e-9);
     assert_eq!(
         failures[1]["underused_cpu"],
         json!({
-            "round": 2, "parallel_batches": 17, "cpu_s": sample["cpu_s"], "wall_s": sample["wall_s"]
+            "round": 2, "parallel_batches": 17, "cpu_s": sample["cpu_s"], "wall_s": sample["wall_s"],
+            "baseline_effective_cores": measured
         })
     );
 }

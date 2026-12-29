@@ -1543,9 +1543,10 @@ pub enum GateFailure {
     MissingParallelBatches {
         round: u32,
     },
-    /// The candidate reported parallel work but used fewer than two cores
+    /// A parallel run fell below both the absolute and baseline CPU limits
     UnderusedCpu {
         round: u32,
+        baseline_effective_cores: f64,
         cpu_s: f64,
         wall_s: f64,
         parallel_batches: u64,
@@ -1584,12 +1585,13 @@ impl fmt::Display for GateFailure {
             ),
             Self::UnderusedCpu {
                 round,
+                baseline_effective_cores,
                 cpu_s,
                 wall_s,
                 parallel_batches,
             } => write!(
                 f,
-                "warm round {round} with 4 threads used {:.2} cores over {wall_s:.3} s with {parallel_batches} parallel batches",
+                "warm round {round} with 4 threads used {:.2} cores against the baseline's {baseline_effective_cores:.2} over {wall_s:.3} s with {parallel_batches} parallel batches",
                 cpu_s / wall_s
             ),
             Self::WrongAnswer {
@@ -1751,6 +1753,8 @@ const RSS_BYTES: ReleaseBound = ReleaseBound {
     delta: 20_000_000,
 };
 const MIN_CORES: u32 = 2;
+const MIN_CORE_PERCENT: u32 = 90;
+const CPU_WORKERS: u32 = 4;
 
 fn release_failures(runs: &WarmRuns) -> Vec<GateFailure> {
     let mut failures = Vec::new();
@@ -1972,15 +1976,15 @@ enum CacheState {
 }
 
 #[derive(Debug, Serialize)]
-struct ProcessSample {
-    engine: CpuEngine,
-    threads: NonZeroU32,
-    parallel_batches: Option<u64>,
+pub struct ProcessSample {
+    pub engine: CpuEngine,
+    pub threads: NonZeroU32,
+    pub parallel_batches: Option<u64>,
     #[serde(serialize_with = "as_seconds", rename = "cpu_s")]
-    cpu: Duration,
+    pub cpu: Duration,
     #[serde(serialize_with = "as_seconds", rename = "wall_s")]
-    wall: Duration,
-    peak_rss_bytes: u64,
+    pub wall: Duration,
+    pub peak_rss_bytes: u64,
 }
 
 fn as_seconds<S: Serializer>(time: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
@@ -1999,21 +2003,28 @@ impl ProcessSample {
             peak_rss_bytes: run.peak_rss.0,
         }
     }
+}
 
-    fn cpu_failure(&self, round: u32) -> Option<GateFailure> {
-        if self.threads.get() != 4 {
+impl Pair<ProcessSample> {
+    pub fn warm_cpu_failure(&self, round: u32) -> Option<GateFailure> {
+        let old = &self.baseline;
+        let new = &self.candidate;
+        if new.threads.get() != CPU_WORKERS {
             return None;
         }
-        let Some(batches) = self.parallel_batches else {
+        let Some(batches) = new.parallel_batches else {
             return Some(GateFailure::MissingParallelBatches { round });
         };
         (batches > 0
-            && self.wall > Duration::from_secs(1)
-            && self.cpu.as_nanos() < self.wall.as_nanos() * u128::from(MIN_CORES))
-        .then_some(GateFailure::UnderusedCpu {
+            && new.wall > Duration::from_secs(1)
+            && new.cpu.as_nanos() < new.wall.as_nanos() * u128::from(MIN_CORES)
+            && new.cpu.as_nanos() * old.wall.as_nanos() * 100
+                < old.cpu.as_nanos() * new.wall.as_nanos() * u128::from(MIN_CORE_PERCENT))
+        .then(|| GateFailure::UnderusedCpu {
             round,
-            cpu_s: self.cpu.as_secs_f64(),
-            wall_s: self.wall.as_secs_f64(),
+            baseline_effective_cores: old.cpu.div_duration_f64(old.wall),
+            cpu_s: new.cpu.as_secs_f64(),
+            wall_s: new.wall.as_secs_f64(),
             parallel_batches: batches,
         })
     }
@@ -2024,8 +2035,8 @@ struct Sample {
     cache: CacheState,
     round: u32,
     requested_threads: NonZeroU32,
-    baseline: ProcessSample,
-    candidate: ProcessSample,
+    #[serde(flatten)]
+    processes: Pair<ProcessSample>,
 }
 
 /// A resolved comparison, ready to run
@@ -2092,6 +2103,7 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
                         rows: &[serde_json::Value]|
      -> Result<()> {
         let host_idle = before.idle && after.is_none_or(|a| a.idle);
+        let check_cpu = bench.threads.iter().any(|n| n.get() == CPU_WORKERS);
         let report = json!({
             "schema_version": 1,
             "date": host::chicago_date("%F %I:%M %p CT")?,
@@ -2118,7 +2130,8 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
                     "min_wall_delta_ns": WALL_NS.delta,
                     "max_rss_ratio": RSS_BYTES.ratio(),
                     "min_rss_delta_bytes": RSS_BYTES.delta,
-                    "min_effective_cores": MIN_CORES,
+                    "min_effective_cores": check_cpu.then_some(MIN_CORES),
+                    "min_effective_cores_ratio": check_cpu.then_some(f64::from(MIN_CORE_PERCENT) / 100.0),
                 }),
             },
             "gate_passed": failed == 0 && !busy_host_refused,
@@ -2179,7 +2192,7 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
                 samples
                     .iter()
                     .filter(|s| matches!(s.cache, CacheState::Warm))
-                    .filter_map(|s| s.candidate.cpu_failure(s.round)),
+                    .filter_map(|s| s.processes.warm_cpu_failure(s.round)),
             );
         }
         print_case(case, &outcome, &samples, &failures);
@@ -2329,8 +2342,10 @@ impl CliBench {
                 cache,
                 round: round + 1,
                 requested_threads: threads,
-                baseline: ProcessSample::new(baseline),
-                candidate: ProcessSample::new(candidate),
+                processes: Pair {
+                    baseline: ProcessSample::new(baseline),
+                    candidate: ProcessSample::new(candidate),
+                },
             });
         }
         settle_runs(
@@ -2432,7 +2447,9 @@ fn print_case(case: &Case, outcome: &Comparison, samples: &[Sample], failures: &
 
         time("cold compile", &r.compile);
         if case.jit_exception.is_some()
-            && samples.iter().all(|s| s.candidate.engine == CpuEngine::Jit)
+            && samples
+                .iter()
+                .all(|s| s.processes.candidate.engine == CpuEngine::Jit)
         {
             println!("  runs on the JIT again: remove its exception");
         }
@@ -3074,20 +3091,30 @@ mod tests {
     #[test]
     fn release_checks_each_parallel_run_against_its_own_wall_clock() {
         let check = |threads, batches, wall_ms, cpu_ms| {
-            ProcessSample {
+            let candidate = ProcessSample {
                 engine: CpuEngine::Jit,
                 threads: NonZeroU32::new(threads).unwrap(),
                 parallel_batches: batches,
                 wall: Duration::from_millis(wall_ms),
                 cpu: Duration::from_millis(cpu_ms),
                 peak_rss_bytes: 1234,
+            };
+            Pair {
+                baseline: ProcessSample {
+                    cpu: Duration::from_secs(7),
+                    wall: Duration::from_secs(2),
+                    parallel_batches: None,
+                    ..candidate
+                },
+                candidate,
             }
-            .cpu_failure(2)
+            .warm_cpu_failure(2)
         };
         assert_eq!(
             check(4, Some(3), 1001, 2001),
             Some(GateFailure::UnderusedCpu {
                 round: 2,
+                baseline_effective_cores: 3.5,
                 cpu_s: 2.001,
                 wall_s: 1.001,
                 parallel_batches: 3,
