@@ -66,12 +66,20 @@ cargo xtask bench cli --suite release --baseline v0.4.0/warpspec \
   --json-out "$inputs/bench-release-v0.4.0.json"
 cargo xtask bench cli --suite release --baseline previous/warpspec --baseline-tag "$previous" \
   --baseline-sha256 "$previous_sha256" --json-out "$inputs/bench-release-previous.json"
+cargo xtask bench cli --suite interp --baseline v0.4.0/warpspec \
+  --json-out "$inputs/bench-interp-v0.4.0.json"
+cargo xtask bench cli --suite interp --baseline previous/warpspec --baseline-tag "$previous" \
+  --baseline-sha256 "$previous_sha256" --json-out "$inputs/bench-interp-previous.json"
 cargo xtask bench jit-coverage --baseline v0.4.0/warpspec
 ```
 
-The [release suite](benchmarks.md#release-comparisons) requires an idle host and
-fails on a regression without `--gate`. Both release comparisons must pass.
-The default suite and JIT coverage report results unless you add `--gate`.
+The default suite times the JIT on the standard cases. The
+[release suite](benchmarks.md#release-comparisons) benchmarks the Examples corpus cases
+with the JIT or automatic CPU selection. `--suite interp` forces the interpreter on
+both binaries for `MCInnerSerial`, `SchedulingAllocator` and `MCKVsnap` to measure
+interpreter CPU time and memory directly. The release and interpreter suites require
+an idle host and enforce the release limits automatically. Both baselines must pass
+for each suite. The default suite and JIT coverage report results unless you add `--gate`.
 Check the reports by hand because the release record does not read them.
 
 The release workflow builds with `[profile.release]` in the root `Cargo.toml` and sets no

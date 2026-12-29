@@ -292,6 +292,8 @@ impl Sink for ActionSink {
         };
         let stop = b.imm(Class::Pred, 0);
         let end = b.label();
+        let intermediate = is(b, outcome, TracedBuild::Intermediate);
+        b.branch(intermediate, true, end);
         let kept = is(b, outcome, TracedBuild::Kept);
         let pruned = is(b, outcome, TracedBuild::Pruned);
         // the walk stops at a build that raised, so what other actions hold is unknown
@@ -395,6 +397,8 @@ impl Sink for SuccessorSink {
         };
         let stop = b.imm(Class::Pred, 0);
         let (end, judged, dropped) = (b.label(), b.label(), b.label());
+        let intermediate = is(b, outcome, TracedBuild::Intermediate);
+        b.branch(intermediate, true, end);
         let kept = is(b, outcome, TracedBuild::Kept);
         let pruned = is(b, outcome, TracedBuild::Pruned);
         let known = b.plogic(PLogic::Or, kept, pruned);

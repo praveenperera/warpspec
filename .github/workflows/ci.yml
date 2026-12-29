@@ -13,8 +13,7 @@
 #   audit-plan chooses affected soundness_audit modules and worker count for PRs and merge groups
 #   soundness runs fixed regressions and, for PRs and merge groups, affected modules
 #   ci-required requires all jobs to succeed
-#   host     the host's unit tests and its chaos-sizing suite on Linux: every thread count and
-#            capacity must give the same counts and verdicts
+#   host     the host's unit, chaos-sizing and worker liveness tests on Linux
 #   macos    four hosted jobs run the core suites and TLC. Only the Metal job uses
 #            the selected Apple silicon runner and probes its GPU
 #   windows  generator, cache-file, unit and core CLI tests alongside TLC tests.
@@ -60,7 +59,7 @@ env:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
   # Windows runs both groups together. Hosted macOS runs them in parallel
-  CLI_TESTS_CORE_FAST: --test alias --test cache_doctor --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary
+  CLI_TESTS_CORE_FAST: --test alias --test cache_doctor --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary --test warm_traced_cache
   CLI_TESTS_CORE_SLOW: --test cache_eviction --test upgrade
   # the tests named real_rustc compile a runner with cargo from a cold cache, which takes
   # minutes on the macOS and Windows runners; Linux runs them in its workspace pass
@@ -381,14 +380,14 @@ jobs:
           shared-key: host
 
       - name: Standalone host Clippy
-        run: cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test chaos -- -D warnings
+        run: cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test chaos --test perf_worker_liveness -- -D warnings
 
-      - name: Host unit tests and chaos sizing
+      - name: Host unit tests, chaos sizing and worker liveness
         env:
           CARGO_PROFILE_RELEASE_DEBUG: 0
         run: |
           cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --lib
-          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test chaos
+          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test chaos --test perf_worker_liveness
 
   macos:
     needs: choose-runner

@@ -1,6 +1,6 @@
 //! Sets held as one bit per member of a listed universe
 //!
-//! A set of compound values the layout stores as bits keeps them in a register too, one word
+//! A set over a small finite universe keeps one bit per possible member, one word
 //! per 64 members, so a union, a subset test or a quantifier costs words and not members. A
 //! [`Universe`] lists the members in TLC's order, so a walk over the bits meets them as TLC
 //! does. Its columns are constant tables, one per scalar part of a member, which read a field
@@ -607,7 +607,7 @@ impl Universe {
 
     /// The position of `v`, none for no member
     pub fn position(&self, v: &CanonValue) -> Option<usize> {
-        self.values.iter().position(|x| x == v)
+        super::rep::join::rank(&self.values, v)
     }
 
     fn table(&self, i: usize) -> String {
@@ -691,6 +691,11 @@ impl Universe {
         u: &Universes,
     ) -> BuildResult<Option<(StagedVal, StagedVal)>> {
         let x = b.share("sought", x)?;
+        if let Some(cmp) = super::compare::PackedTuple::new(&self.rep, rep, u) {
+            return self
+                .scan(b, u, |b, member| cmp.equal(b, member, &x, u))
+                .map(Some);
+        }
         let Rep::Variants(forms) = &self.rep else {
             return match *rep == self.rep {
                 true => self.find_row(b, 0, rep, x, u).map(Some),
@@ -727,7 +732,16 @@ impl Universe {
     ) -> BuildResult<(StagedVal, StagedVal)> {
         let mut parts = Vec::new();
         let RowPlan::Ranked { digits, positions } = &self.rows[tag] else {
-            return self.scan(b, tag, form, x, u);
+            let x = match &self.rep {
+                Rep::Variants(rows) if rows.get(tag) == Some(form) => {
+                    Rep::variant(rows, tag, x, u)?
+                }
+                _ => x,
+            };
+            let x = b.share("sought", x)?;
+            return self.scan(b, u, |b, member| {
+                super::compare::eq(b, &self.rep, member, &x, u)
+            });
         };
         if !form.split(x, &mut parts)? {
             return Err(BuildError::InvalidLayout(
@@ -779,21 +793,14 @@ impl Universe {
     fn scan(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        tag: usize,
-        form: &Rep,
-        x: StagedVal,
         u: &Universes,
+        matches: impl Fn(&mut BlockBuilder<'_, '_>, &StagedVal) -> BuildResult<StagedVal>,
     ) -> BuildResult<(StagedVal, StagedVal)> {
-        let x = match &self.rep {
-            Rep::Variants(rows) if rows.get(tag) == Some(form) => Rep::variant(rows, tag, x, u)?,
-            _ => x,
-        };
-        let x = b.share("sought", x)?;
         let found = b.let_val("found", StagedVal::bool(false))?;
         let at = b.let_val("at", u64v(0))?;
         b.for_range_val("i", u64v(0), u64v(self.len() as u64), |b, i| {
             let member = self.member(b, &i, u)?;
-            let same = super::compare::eq(b, &self.rep, &member, &x, u)?;
+            let same = matches(b, &member)?;
             b.if_then(same, |b| {
                 b.assign_local(&found, StagedVal::bool(true))?;
                 b.assign_local(&at, i)?;

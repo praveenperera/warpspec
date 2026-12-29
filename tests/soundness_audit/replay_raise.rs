@@ -147,6 +147,49 @@ fn assert_case(c: &Case, counts: Option<(u64, u64)>) {
     }
 }
 
+/// An argument can raise before the witness reaches the print.
+#[test]
+fn a_deferred_print_preserves_its_argument_error() {
+    for (name, defs, arg) in [
+        (
+            "PrintBadKey",
+            "F == [i \\in 1..2 |-> i]\nASSUME F = F",
+            r#"F["a"]"#,
+        ),
+        (
+            "PrintBadMember",
+            "X == [k : 1..2]\nASSUME X = X",
+            r"3 \in X",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, TLC
+VARIABLE x
+{defs}
+Init == x = 0
+Next == x' = x /\ PrintT({arg})
+===="
+        );
+        let (p, f) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
+        for backend in [AUTO_COLD, "jit", "interp"] {
+            let (code, v) = check(&p, &f, backend, &[]);
+            assert_eq!(code, Some(75), "{name} on {backend}: {v}");
+            assert_eq!(v["result"], "error", "{v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+            let totals = stopped(&v);
+            assert_eq!(
+                [&totals["generated"], &totals["distinct"], &totals["depth"]],
+                [1, 1, 1],
+                "{v}"
+            );
+            assert_eq!(xs(&v), [0], "{v}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+        }
+    }
+}
+
 /// The sibling after the failing successor decides, whatever class the first error had
 #[test]
 fn a_sibling_tlcs_replay_meets_gives_the_exit() {

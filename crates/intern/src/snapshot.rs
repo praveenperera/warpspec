@@ -486,6 +486,14 @@ impl Read for Restored<'_, '_> {
         self.walk.arena.model_name(*m)
     }
 
+    fn made_string(&self, s: &StrId) -> bool {
+        self.walk.arena.made_name(*s)
+    }
+
+    fn note_name_order(&self, _: &StrId) {
+        self.walk.arena.uncertain_order();
+    }
+
     fn str_rank(&self, s: &StrId) -> u32 {
         self.walk.arena.str_rank(*s)
     }

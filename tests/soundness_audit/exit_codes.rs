@@ -279,12 +279,9 @@ fn check(case: &Case, backend: &str, mode: Mode) {
     let out = run(&args);
     let v = json(&out);
     let what = format!("{:?} {:?} {backend} {mode:?}", case.site, case.raise);
-    // The compiled runners cannot replay a failure partway through Init, preserve the
-    // simulator's property events, or finish a DFID action vector after a constraint raises.
-    // Automatic selection must still produce the probed TLC result in each of those cases
+    // simulation and DFID need a complete initial vector
     let interpreter_only = match mode {
-        Mode::Bfs => matches!(case.site, Site::InitConstraint { .. }),
-        Mode::Compact | Mode::Spill => false,
+        Mode::Bfs | Mode::Compact | Mode::Spill => false,
         Mode::Simulate => matches!(
             case.site,
             Site::ActionProperty | Site::InitConstraint { .. }
@@ -308,6 +305,17 @@ fn check(case: &Case, backend: &str, mode: Mode) {
         Mode::Simulate => case.tlc[1],
         Mode::Dfid => case.tlc[2],
     };
+    if let (Mode::Bfs, Site::InitConstraint { at }) = (mode, case.site) {
+        let kept = u64::from(at);
+        assert_answer(
+            &what,
+            out.status.code(),
+            &v,
+            &Answer::error(75, "init_evaluation", (kept, kept + 1, 1), &[]),
+        );
+        assert_eq!(closing(&v)["queue"], kept, "{what}: {v}");
+        return;
+    }
     if matches!(case.site, Site::ActionProperty)
         && matches!(mode, Mode::Bfs | Mode::Compact | Mode::Spill)
     {

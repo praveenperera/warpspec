@@ -1,6 +1,7 @@
 //! TLC finishes Init or the current parent before honoring a stop request
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::evaluation_order::{Decline, assert_declined};
+use crate::gen_error_class::{Answer, forced};
 use crate::harness::{AUTO_COLD, counts};
 use crate::support::{check, modes, tlc, write_spec};
 use std::fs;
@@ -273,6 +274,15 @@ Prop == <>(x = 3)
     );
     for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
         let (code, v) = check(&tla, &cfg, backend, &[]);
+        if forced(backend) {
+            assert_declined(
+                backend,
+                code,
+                &v,
+                Decline::Runner("unsupported construct in compiled model"),
+            );
+            continue;
+        }
         assert_eq!(code, Some(1), "{v}");
         assert_eq!(v["result"], "stopped");
         assert!(
@@ -457,7 +467,12 @@ Next == x < 2 /\ x' = x + 1 /\ {guard}TLCSet(1, 0) /\ N /\ TLCGet(1) = 5
             let at = format!("named {named} on {backend}");
             if forced(backend) {
                 // the compiled search fixes no order for a register's reads
-                Decline::RegisterOrder.assert(&at, code, &v);
+                let why = if named {
+                    Decline::Runner("unsupported construct in compiled model")
+                } else {
+                    Decline::Effects
+                };
+                assert_declined(&at, code, &v, why);
             } else {
                 Answer::new(0, (3, 3, 3)).assert(&at, code, &v);
                 assert_eq!(v["stats"]["queue"], 0);

@@ -102,7 +102,7 @@ use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
 use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
@@ -171,9 +171,7 @@ pub struct Ready<'run> {
 }
 
 /// The search is done; only the finalizers remain
-pub struct Searched {
-    _private: (),
-}
+pub struct Searched;
 
 impl sealed::Phase for Ready<'_> {}
 impl Phase for Ready<'_> {}
@@ -566,11 +564,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         if init_generated == 0 || exit.stats.initial != init_generated {
             return Err(self.rejected());
         }
+        let value = self.decoder(input, model.made_strings());
         let evidence = crate::simulate::Evidence::decode(exit, |words| {
             let row = model
                 .decode(&input.input.startup.tree, words)
                 .map_err(|_| self.rejected())?;
-            row.iter().map(self.decoder(input)).collect()
+            row.iter().map(value).collect()
         })?;
         self.finish_walk(Some(evidence))
     }
@@ -711,6 +710,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.prog.plan.alias.is_some()
     }
 
+    /// User checks that can observe names first made during search.
+    pub fn has_user_finalizers(&self) -> bool {
+        Finalizers::has_user_finalizers(self.prog)
+    }
+
     /// Whether startup selected a temporal graph
     pub fn has_liveness(&self) -> bool {
         self.phase.started.plan.is_some()
@@ -729,8 +733,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// Whether TLC's message stream needs the original runtime during search
     ///
-    /// A compiled claim has no temporal transcript or ordered effects. The JVM property
-    /// store that governs action composition and runtime lookups also stays on this machine
+    /// A compiled claim has no temporal transcript or ordered effects. Composition
+    /// itself only needs the JVM property included in the startup projection.
     pub fn needs_tlc_runtime(&self) -> bool {
         // the wire path has neither a TLC draw transcript nor initial and action property events
         if let Some(walk) = &self.phase.walk
@@ -746,7 +750,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             return true;
         }
         let runtime = |e: &Expr| match &e.kind {
-            ExprKind::Compose(..) => true,
             ExprKind::Builtin(b, _) => b.impure(),
             _ => false,
         };
@@ -972,7 +975,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             limits: self.limits,
             start: self.start,
             output: self.output,
-            phase: Searched { _private: () },
+            phase: Searched,
             grant: PhantomData,
         };
         Ok((searched, exit))
@@ -1088,7 +1091,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let matched = crate::check::MatchedClaim::admit(&expected, packed, claim)
             .ok_or_else(|| self.rejected())?;
         let claim = matched.claim();
-        let value = self.decoder(input);
+        let made_strings = packed.map_or(MadeStrings::None, PackedModel::made_strings);
+        let value = self.decoder(input, made_strings);
         let lookups = self.decode_lookups(registers, seen, self.counts_witness(claim), value)?;
         let states = match packed {
             Some(decode) => {
@@ -1124,9 +1128,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     .collect::<Result<_, _>>()?,
             ),
         };
-        let evidence = WireReplay::bind(matched, states, self.prog.integers, lookups)
+        let evidence = WireReplay::bind(matched, states, lookups)
             .map_err(|f| after_startup(&self.m, stop(f)))?;
         Ok(BoundClaim {
+            made_strings,
             evidence,
             brand: PhantomData,
         })
@@ -1161,20 +1166,46 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         exit: BoundClaim<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        if exit.made_strings == MadeStrings::Some {
+            self.prog
+                .interner
+                .check_order()
+                .map_err(Stop::Unsupported)?;
+        }
         self.complete(SearchInput::Compiled(exit.evidence), |_| {})
     }
 
     fn decoder(
         &self,
         input: &BoundInput<'run, '_>,
+        made_strings: MadeStrings,
     ) -> impl Fn(&CanonValue) -> Result<Value, Stop> + Copy {
-        let store = input.input.startup.tree.names().id();
+        let names = input.input.startup.tree.names();
+        let store = names.id();
+        let interner = &self.prog.interner;
+        let prefix = interner.ranked();
+        if made_strings == MadeStrings::Some {
+            interner.unknown_order("the compiled search did not record TLC's string order".into());
+        }
         move |v| {
             if v.store() != store {
                 return Err(self.rejected());
             }
-            Value::from_canon(v, &self.prog.interner, self.m.budget())
-                .map_err(|f| after_startup(&self.m, stop(f)))
+            if let Err(why) = names.made_strings() {
+                return Err(match made_strings {
+                    MadeStrings::None => Stop::Fault(why.to_string()),
+                    MadeStrings::Some => Stop::Unsupported(why.to_string()),
+                });
+            }
+            let value = Value::from_canon(v, interner, self.m.budget())
+                .map_err(|f| after_startup(&self.m, stop(f)))?;
+            if made_strings == MadeStrings::None && interner.ranked() != prefix {
+                return Err(Stop::Fault(
+                    "decoded a new name without search string evidence".into(),
+                ));
+            }
+            interner.check_order().map_err(Stop::Unsupported)?;
+            Ok(value)
         }
     }
 
@@ -1280,6 +1311,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
 /// Wire evidence tied to one run and its sealed check set, not yet a search result
 pub struct BoundClaim<'run> {
+    made_strings: MadeStrings,
     evidence: BoundEvidence,
     brand: PhantomData<RunIdentity<'run>>,
 }
@@ -1424,6 +1456,7 @@ mod tests {
                     let StartupOutcome::Ready(ready) = out else {
                         panic!("expected search")
                     };
+                    assert!(ready.has_user_finalizers());
                     assert!(ready.prove_unused::<Registers>().is_none());
                     let snapshot = ready.snapshot().unwrap().clone();
                     let input = snapshot
@@ -1523,6 +1556,7 @@ mod tests {
                                 admission: Admission::New,
                             }],
                             rows: vec![Expansion {
+                                intermediates: 0,
                                 parent: 0,
                                 visit: Visit::Dequeue,
                                 emissions: vec![],
@@ -1673,6 +1707,7 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                         roots: vec![candidate(if change == "root" { 9 } else { 0 })],
                         rows: (0..2)
                             .map(|parent| Expansion {
+                                intermediates: 0,
                                 parent,
                                 visit: Visit::Dequeue,
                                 emissions: vec![Emission {

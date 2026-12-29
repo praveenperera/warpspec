@@ -1142,6 +1142,9 @@ pub enum Template {
     Multiplicity,
     RuntimeSetTuple,
     LazyFunction,
+    /// Stored functions observed before or after state admission
+    StoredFunction,
+    MadeStrings,
     InfiniteCompare,
     Subseq,
     /// Sequence folds and nested SVG traces, requiring CommunityModules-deps.jar
@@ -1181,7 +1184,7 @@ const WIDE_KEY: u64 = 1 << 63;
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 24] = [
+    pub const ADVERSARIAL: [Template; 26] = [
         Template::Override,
         Template::ModuleOverrides,
         Template::Symmetry,
@@ -1189,6 +1192,8 @@ impl Template {
         Template::Multiplicity,
         Template::RuntimeSetTuple,
         Template::LazyFunction,
+        Template::StoredFunction,
+        Template::MadeStrings,
         Template::InfiniteCompare,
         Template::Subseq,
         Template::Temporal,
@@ -1223,6 +1228,8 @@ impl Template {
             Template::Multiplicity => "multiplicity",
             Template::RuntimeSetTuple => "runtime-set-tuple",
             Template::LazyFunction => "lazy-function",
+            Template::StoredFunction => "stored-function",
+            Template::MadeStrings => "made-strings",
             Template::InfiniteCompare => "infinite-compare",
             Template::Subseq => "subseq",
             Template::Community => "community",
@@ -1254,6 +1261,8 @@ impl Template {
             | Template::Multiplicity
             | Template::RuntimeSetTuple
             | Template::LazyFunction
+            | Template::StoredFunction
+            | Template::MadeStrings
             | Template::InfiniteCompare
             | Template::Subseq
             | Template::Community
@@ -1305,6 +1314,18 @@ impl Template {
     pub fn default_checks(self) -> Vec<Check> {
         use Check::*;
         match self {
+            Self::StoredFunction => vec![
+                Bfs,
+                Jit,
+                Interp,
+                ColdAuto,
+                Compact,
+                Spill,
+                Continue,
+                ContinueTlc,
+                Simulate,
+                Dfid,
+            ],
             Self::SimulationOrder => vec![Simulate, Generate],
             // check the compatibility CLI's exit code after a continued overflow
             Self::QueryOverflow => vec![ContinueTlc],
@@ -1348,6 +1369,9 @@ impl Template {
         match self {
             // cycle the high two bits so every fourth case exercises a wide safety search
             Self::Temporal => (seed & !TEMPORAL_STRATUM) | (index << 62),
+            Self::StoredFunction => (seed & !15) | (index & 15),
+            // reserve one in eight cases for a wide search on all three backends
+            Self::InitOrder | Self::Multiplicity | Self::BagQueries => (seed & !7) | (index & 7),
             Self::TlcgetKey if index.is_multiple_of(4) => seed | WIDE_KEY,
             Self::TlcgetKey => {
                 // cycle through the original groups independently of the wide cases.
@@ -1366,6 +1390,7 @@ impl Template {
         match self {
             Self::Temporal => seed & TEMPORAL_STRATUM == TEMPORAL_STRATUM,
             Self::TlcgetKey => seed & WIDE_KEY != 0,
+            Self::InitOrder | Self::Multiplicity | Self::BagQueries => seed % 8 == 3,
             _ => false,
         }
     }
@@ -1384,9 +1409,13 @@ impl Template {
             Template::ModuleOverrides => module_overrides_spec(&mut rng),
             Template::Symmetry => symmetry_spec(&mut rng),
             Template::HostileText => hostile_spec(&mut rng),
+            Template::Multiplicity if self.is_wide(seed) => argument_action(&mut rng, true),
+            Template::Multiplicity if seed % 8 == 4 => argument_action(&mut rng, false),
             Template::Multiplicity => multiplicity_spec(&mut rng),
             Template::RuntimeSetTuple => runtime_set_tuple_spec(&mut rng),
             Template::LazyFunction => lazy_function_spec(&mut rng),
+            Template::StoredFunction => stored_function(&mut rng, seed & 15),
+            Template::MadeStrings => made_strings(&mut rng),
             Template::InfiniteCompare => infinite_compare_spec(&mut rng),
             Template::Subseq => subseq_spec(&mut rng),
             Template::Community => community_spec(&mut rng),
@@ -1401,8 +1430,11 @@ impl Template {
             Template::RuntimeClassSet => runtime_class_set_spec(&mut rng),
             Template::SetQuantifier => set_quantifier_spec(&mut rng),
             Template::Bitwise => bitwise(&mut rng),
+            Template::BagQueries if self.is_wide(seed) => malformed_bag(&mut rng),
+            Template::BagQueries if seed % 8 == 4 => discarded_bag(&mut rng),
             Template::BagQueries => bag_queries(&mut rng),
             Template::QueryOverflow => query_overflow(&mut rng),
+            Template::InitOrder if self.is_wide(seed) => wide_init(&mut rng),
             Template::InitOrder => init_order(&mut rng),
             Template::PrunedAction => pruned_action(&mut rng),
             Template::FilterFault => filter_fault(&mut rng),
@@ -1479,6 +1511,30 @@ fn small_case(
     }
 }
 
+fn made_strings(rng: &mut Rng) -> TextSpec {
+    let suffix = format!("\"{}\"", rng.range(1, 9999));
+    let (operand, feature) = if rng.below(2) == 0 {
+        (suffix.as_str(), "folded_names")
+    } else {
+        ("x", "dynamic_names")
+    };
+    small_case(
+        ", Sequences",
+        format!(
+            r#"VARIABLES n, s
+Init == n \in {{1, 2}} /\ x = {suffix} /\ s = {{}}
+Off == n = 1 /\ n' = 3 /\ x' = "a" \o {operand} /\ s' = {{}}
+On == n = 2 /\ n' = 4 /\ x' = "z" \o {operand} /\ s' = {{"z" \o {operand}, "a" \o {operand}}}
+Take == n = 4 /\ n' = 5 /\ x' = (CHOOSE e \in s : TRUE) /\ UNCHANGED s
+Next == Off \/ On \/ Take
+Inv == n # 5 \/ x = "a" \o {suffix}"#
+        ),
+        "INVARIANT Inv\n",
+        false,
+        feature,
+    )
+}
+
 fn bitwise(rng: &mut Rng) -> TextSpec {
     let mask = rng.range(2, 63);
     let (feature, next) = match rng.below(6) {
@@ -1515,6 +1571,62 @@ fn draw_boundary(rng: &mut Rng) -> bool {
     } else {
         false
     }
+}
+
+// exceed the compiled search's serial cutoff but fit five levels in 2^14 entries
+fn wide_width(rng: &mut Rng) -> i64 {
+    rng.range(3072, 3200)
+}
+
+// sustain several batches even when a compiled worker finishes the first one alone
+fn layered_search(
+    width: i64,
+    modules: &str,
+    body: &str,
+    extra: &str,
+    feature: &'static str,
+) -> TextSpec {
+    small_case(
+        modules,
+        format!(
+            r"VARIABLE layer
+Width == {width}
+Move(i) == x' = 1 + ((x + i) % Width)
+{body}
+Init == layer = 0 /\ Start
+Next == layer < 4 /\ layer' = layer + 1 /\ (\E i \in 1..16 : Step(i))"
+        ),
+        extra,
+        false,
+        feature,
+    )
+}
+
+fn malformed_bag(rng: &mut Rng) -> TextSpec {
+    layered_search(
+        wide_width(rng),
+        ", Bags",
+        r"Start == x \in 1..Width
+Step(i) == Move(i)
+B == <<x, FALSE>>
+Inv == ~IsABag(B) /\ BagToSet(B) = {1, 2}",
+        "INVARIANT Inv\n",
+        "malformed_bag_to_set",
+    )
+}
+
+fn discarded_bag(rng: &mut Rng) -> TextSpec {
+    let bound = rng.pick(&["x", "<<x>>", r#""s""#, r"{1}, j \in x"]);
+    small_case(
+        ", Sequences, Bags",
+        format!(
+            r"Init == x = 1
+Next == x' = Head(<<1, BagToSet([i \in {bound} |-> 1])>>)"
+        ),
+        "",
+        false,
+        "non_set_bag_step",
+    )
 }
 
 fn bag_queries(rng: &mut Rng) -> TextSpec {
@@ -1602,6 +1714,20 @@ Next == ({expr}) > 0 /\ UNCHANGED x"
     spec.features
         .insert(if overflow { "overflow" } else { "exact_fit" });
     spec
+}
+
+// unlike ENABLED in Init, overlapping choices also exercise compiled worker pools
+fn wide_init(rng: &mut Rng) -> TextSpec {
+    layered_search(
+        wide_width(rng),
+        "",
+        r"Start == x \in 1..Width \/ x \in Width..(Width + 2)
+Keep == x <= Width
+Step(i) == Move(i)
+Inv == x <= Width + 2",
+        "CONSTRAINT Keep\nINVARIANT Inv\n",
+        "wide_init",
+    )
 }
 
 fn init_order(rng: &mut Rng) -> TextSpec {
@@ -3021,6 +3147,39 @@ fn fork_width(rng: &mut Rng) -> i64 {
     rng.range(bits - 1, bits + 1)
 }
 
+fn argument_action(rng: &mut Rng, wide: bool) -> TextSpec {
+    // demanding the value first must not reopen either alternative as an action
+    if wide {
+        return layered_search(
+            wide_width(rng),
+            "",
+            r"Start == x \in 1..Width
+Q(t) == t
+P(d, i) == (d = TRUE) /\ ((d /\ Move(i)) \/ (Q(d) /\ Move(i+1)))
+Step(i) == P(x >= 0 \/ x >= 0, i)",
+            "",
+            "argument_paths",
+        );
+    }
+    let (feature, alternative) = *rng.pick(&[
+        ("argument_assert", r#"Assert(FALSE, "unreachable")"#),
+        ("argument_print", "PrintT(x)"),
+    ]);
+    let limit = rng.range(2, 6);
+    small_case(
+        "",
+        format!(
+            r"Q(t) == t
+P(d) == (d = TRUE) /\ ((d /\ x' = x+1) \/ (Q(d) /\ x' = x+2))
+Init == x = 0
+Next == x <= {limit} /\ P(x >= 0 \/ {alternative})"
+        ),
+        "",
+        false,
+        feature,
+    )
+}
+
 fn multiplicity_spec(rng: &mut Rng) -> TextSpec {
     if draw_boundary(rng) {
         let width = fork_width(rng);
@@ -3480,6 +3639,57 @@ Inv == Len(q) < 2 \/ q[2][1] = {{}}
 
 /// A body that fails whenever TLC evaluates it
 const LAZY_ERRORS: [&str; 3] = ["(1 :> 1)[2]", "CHOOSE y \\in {} : TRUE", "<<>>[1]"];
+
+fn stored_function(rng: &mut Rng, case: u64) -> TextSpec {
+    let key = rng.range(1, 1000);
+    let limit = rng.range(2, 5);
+    let (extra, observation, feature) = match case {
+        0 | 8 => ("", "f[{}] <= n", "stored_lookup"),
+        1 => (
+            "CONSTRAINT Keep\n",
+            r"[f EXCEPT ![m] = 5] = f",
+            "pruned_function",
+        ),
+        2 | 10 => ("", r"{} \in DOMAIN f", "stored_domain"),
+        3 => ("VIEW ViewKey\n", "n # 1", "continued_function"),
+        4 | 12 => ("", "n # 1", "stored_witness"),
+        5 => (
+            "ACTION_CONSTRAINT Step\n",
+            r"[f EXCEPT ![m] = 5] = f",
+            "pruned_action_function",
+        ),
+        6 | 14 => ("", r"f[{}] <= n /\ {} \in DOMAIN f", "stored_lookup_domain"),
+        7 => (
+            "VIEW ViewKey\nCONSTRAINT Keep\n",
+            "n < 1",
+            "hidden_function",
+        ),
+        9 => ("", r"[f EXCEPT ![m] = 5] = f", "walk_function"),
+        11 => ("CONSTRAINT Keep\n", "f[{}] = 0", "pruned_lookup"),
+        13 => (
+            "ACTION_CONSTRAINT Step\n",
+            "f[{}] = 0",
+            "pruned_action_lookup",
+        ),
+        _ => ("", r"n = 0 \/ f[{}] = n - 1", "stored_entry"),
+    };
+    let body = format!(
+        r"CONSTANT m
+VARIABLES f, n
+Init == n = 0 /\ f = [s \in SUBSET {{{key}}} |-> 0]
+Next == n < {limit} /\ n' = n + 1 /\ f' = [s \in SUBSET {{{key}}} |-> n]
+ViewKey == n
+Keep == n < 1
+Step == n' < 1
+Inv == {observation}
+"
+    );
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&["m = m".into()], &["Inv".into()], extra, false),
+        features: BTreeSet::from([feature]),
+    }
+}
 
 /// Lambda functions `[t \in S |-> body]` whose body fails, held in tuples, records,
 /// `DOMAIN` and operator arguments that TLC never forces (#457), beside ones it does
@@ -4250,20 +4460,20 @@ Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
 // read the final counts after expanding a wide frontier without serializing
 // the search on a register. Several parents may claim the same successor
 fn wide_tlcget(rng: &mut Rng) -> TextSpec {
-    let width = rng.range(40, 80);
+    let width = wide_width(rng);
     let targets = rng.range(1, width);
-    let distinct = width + targets;
-    let mut case = small_case(
+    let distinct = 4 * width + targets;
+    let mut case = layered_search(
+        width,
         "",
-        format!(
-            r#"Init == x \in 1..{width}
-Next == IF x <= {width} THEN x' = {width} + 1 + (x % {targets}) ELSE UNCHANGED x
-Inv == x \in 1..{distinct}
+        &format!(
+            r#"Start == x \in 1..Width
+Step(i) == IF layer < 3 THEN Move(i) ELSE x' = 1 + ((x + i) % {targets})
+Inv == x \in 1..Width /\ (layer = 4 => x <= {targets})
 Post == TLCGet("level") = 0 /\ TLCGet("stats").initial = {width}
         /\ TLCGet("stats").distinct = {distinct}"#
         ),
         "INVARIANT Inv\nPOSTCONDITION Post\n",
-        false,
         "tlcget_key",
     );
     case.features.insert("wide_stats");
@@ -4694,6 +4904,28 @@ ASSUME Stop"#,
 /// instead tests a filter whose predicate can only read a field after a tag guard
 fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["runtime_class_set"]);
+    if rng.chance(1, 12) {
+        features.insert("raw_set_entries");
+        let receiver = rng.pick(&[
+            r"{x,x,x,x,x,x}",
+            r"{1 : i \in 1..x}",
+            r"(LET S == {x,x,x,x,x,x,x,x,x,x,x} IN S)",
+        ]);
+        let operation = rng.pick(&[r"\cup {2,3,4,5,6}", r"\cap {1,8}", r"\ {2}"]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    r"VARIABLES x, t
+Init == x \in {{8,12}} /\ t = {{}}
+Next == (x = 8 /\ t' = ({receiver} {operation}) /\ FALSE /\ x' = x) \/ UNCHANGED <<x,t>>
+"
+                ),
+            ),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
     if rng.chance(1, 20) {
         features.insert("empty_interval_record");
         return TextSpec {
@@ -5294,34 +5526,32 @@ Taut == IF TRUE THEN TRUE ELSE <>FALSE
 }
 
 // full liveness graphs need serial expansion. These state and action properties
-// instead reach a wide frontier before a possible failure on the next step
+// instead complete several wide levels before a possible failure on the last one
 fn wide_temporal(rng: &mut Rng) -> TextSpec {
-    let width = rng.range(40, 80);
+    let width = wide_width(rng);
     let target = if rng.chance(1, 2) {
-        width + rng.range(1, width)
+        rng.range(1, width)
     } else {
-        2 * width + 1
+        width + 1
     };
     let (feature, property) = *rng.pick(&[
-        ("wide_state", "[](x # Target)"),
-        ("wide_action", "[][x' # Target]_x"),
+        ("wide_state", "[](layer = 4 => x # Target)"),
+        ("wide_action", "[][layer' = 4 => x' # Target]_<<layer, x>>"),
     ]);
-    TextSpec {
-        module: wrap(
-            "",
-            &format!(
-                r"VARIABLE x
+    let mut case = layered_search(
+        width,
+        "",
+        &format!(
+            r"Start == x \in 1..Width
+Step(i) == Move(i)
 Target == {target}
-Init == x = 0
-Next == IF x = 0 THEN x' \in 1..{width}
-        ELSE IF x <= {width} THEN x' = x + {width} ELSE UNCHANGED x
-Prop == {property}
-"
-            ),
+Prop == {property}"
         ),
-        cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n".into(),
-        features: BTreeSet::from(["temporal", feature]),
-    }
+        "PROPERTY Prop\n",
+        feature,
+    );
+    case.features.insert("temporal");
+    case
 }
 
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
@@ -5363,6 +5593,25 @@ Live == <>(x = 2)
     if rng.clone().below(24) == 5 {
         rng.next_u64();
         return folded_beside_action(rng);
+    }
+    if rng.clone().below(24) == 11 {
+        rng.next_u64();
+        let formula = rng.pick(&[
+            "LET P(v) == <>(x = v) IN []Apply(P, 1)",
+            "LET P(v) == x = v IN <>Apply(P, 1)",
+            "LET P(v) == <>(x = v) IN <>Apply(P, 1)",
+            "LET RECURSIVE P(_) P(v) == IF v = 0 THEN x = 1 ELSE P(v-1) IN <>Apply(P, 1)",
+        ]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    "VARIABLE x\nInit == x = 0\nNext == x' = 1\nApply(Op(_), v) == Op(v)\nProp == {formula}\n"
+                ),
+            ),
+            cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n".into(),
+            features: BTreeSet::from(["temporal", "higher_order_let"]),
+        };
     }
     let mut features = BTreeSet::from(["temporal"]);
     if rng.chance(1, 6) {
@@ -6017,6 +6266,25 @@ mod tests {
     }
 
     #[test]
+    fn worker_campaigns_keep_wide_and_original_cases() {
+        for (template, feature) in [
+            (Template::InitOrder, "wide_init"),
+            (Template::Multiplicity, "argument_paths"),
+            (Template::BagQueries, "malformed_bag_to_set"),
+        ] {
+            let wide: Vec<_> = (0..25)
+                .filter(|&index| {
+                    let seed = template.case_seed(7919, index);
+                    let case = template.generate(seed).unwrap();
+                    assert_eq!(template.is_wide(seed), case.features.contains(feature));
+                    template.is_wide(seed)
+                })
+                .collect();
+            assert_eq!(wide, [3, 11, 19]);
+        }
+    }
+
+    #[test]
     fn temporal_campaigns_include_wide_frontiers_at_fixed_indices() {
         for campaign in [42, 100, 15838, 31676, 55433, 10891816] {
             let wide: Vec<_> = (0..25)
@@ -6111,6 +6379,7 @@ mod tests {
                 | Template::Symmetry
                 | Template::LazyFunction
                 | Template::Subseq
+                | Template::RuntimeClassSet
                 | Template::SetQuantifier => 2048,
                 _ => 200,
             };
@@ -6281,9 +6550,12 @@ mod tests {
         for f in ["non_ascii", "escapes"] {
             assert!(h.contains(f), "hostile-text never reaches {f}");
         }
-        assert!(features(Template::RuntimeClassSet).contains("empty_interval_record"));
+
         let m = features(Template::Multiplicity);
         for f in [
+            "argument_paths",
+            "argument_assert",
+            "argument_print",
             "packed_successor",
             "packed_disabled",
             "packed_enabled",
@@ -6318,12 +6590,18 @@ mod tests {
         }
         let cases = [
             (
+                Template::MadeStrings,
+                &["folded_names", "dynamic_names"][..],
+            ),
+            (
                 Template::Bitwise,
                 &["signed_bits", "infix_error", "shift_error", "not_error"][..],
             ),
             (
                 Template::BagQueries,
                 &[
+                    "malformed_bag_to_set",
+                    "non_set_bag_step",
                     "bag_to_set",
                     "discarded_bag_to_set",
                     "bag_lookup",
@@ -6449,6 +6727,23 @@ mod tests {
                     "interned_set",
                     "int_sets",
                     "len_bound",
+                ][..],
+            ),
+            (
+                Template::StoredFunction,
+                &[
+                    "pruned_function",
+                    "pruned_action_function",
+                    "continued_function",
+                    "hidden_function",
+                    "walk_function",
+                    "stored_domain",
+                    "stored_lookup",
+                    "stored_witness",
+                    "stored_lookup_domain",
+                    "pruned_lookup",
+                    "pruned_action_lookup",
+                    "stored_entry",
                 ][..],
             ),
             (
@@ -6628,6 +6923,7 @@ mod tests {
                     "wf_raising_enabled",
                     "sf_raising_enabled",
                     "folded_beside_action",
+                    "higher_order_let",
                     "action_before_folded",
                     "folded_before_action",
                     "folded_alone",
@@ -6710,6 +7006,8 @@ mod tests {
             (
                 Template::RuntimeClassSet,
                 &[
+                    "raw_set_entries",
+                    "empty_interval_record",
                     "arena_comparison",
                     "function_membership",
                     "narrow_let",

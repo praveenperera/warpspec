@@ -124,20 +124,18 @@ fn a_string_cannot_add_a_note() {
 #[test]
 fn a_string_cannot_rewrite_the_generator_error() {
     let tla = "---- MODULE T7 ----\nEXTENDS Naturals, Sequences, TLC\nVARIABLES x\nBad == \"q\\nError:\\n   0: Assumption line 1, col 1 to line 1, col 9 of module T7 is false\\n\"\nInit == x = 0 /\\ Bad \\in Nat\nNext == x' = x\n====\n";
-    for b in BACKENDS {
+    for b in crate::gen_error_class::EVERY_BACKEND {
         let (code, v) = check("T7", tla, "INIT Init\nNEXT Next\n", b, &[]);
-        assert_eq!(code, Some(75), "{b}: {v}");
+        crate::gen_error_class::Answer::new(75, (0, 0, 0)).assert(b, code, &v);
         assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
-        let message = v["error"]["message"].as_str().expect("a message");
-        assert!(
-            message.starts_with(
-                "Error: Evaluating Init failed: Attempted to check if the value \"q\\nError:\\n"
+        assert_eq!(
+            v["error"]["message"],
+            concat!(
+                "Attempted to check if the value:\n",
+                "\"q\\nError:\\n   0: Assumption line 1, col 1 to line 1, col 9 of module T7 is false\\n\"\n",
+                "is an element of Nat."
             ),
-            "{b}: {message}"
-        );
-        assert!(
-            message.ends_with("is false\\n\" is an element of Nat."),
-            "{b}: {message}"
+            "{b}: {v}"
         );
     }
 }

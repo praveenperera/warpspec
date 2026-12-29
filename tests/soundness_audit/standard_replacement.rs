@@ -74,10 +74,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     let (spec, conf) = write_spec(dir.path(), "Bag1", bag_to_set_tla, bag_to_set_cfg);
     for b in all_backends {
         let (code, v) = check(&spec, &conf, b, &[]);
-        if matches!(b, "jit" | "rustc") {
-            crate::startup_checks::assert_unsupported(code, &v, crate::startup_checks::JAVA, &[]);
-            continue;
-        }
+        crate::gen_error_class::Answer::initial(12, &["x = 2"]).assert(b, code, &v);
         assert_eq!(code, Some(12), "BagToSet<-Override on {b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "on {b}: {v}");
         assert_eq!(v["trace"][0]["vars"]["x"], 2, "on {b}: {v}");
@@ -110,10 +107,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     );
     for b in all_backends {
         let (code, v) = check(&spec_v, &conf_v, b, &[]);
-        if matches!(b, "jit" | "rustc") {
-            crate::startup_checks::assert_unsupported(code, &v, crate::startup_checks::JAVA, &[]);
-            continue;
-        }
+        crate::gen_error_class::Answer::initial(12, &["x = 2"]).assert(b, code, &v);
         assert_eq!(code, Some(12), "BagToSet={{1}} on {b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "on {b}: {v}");
     }
@@ -133,10 +127,6 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     let (spec3, conf3) = write_spec(dir.path(), "Bag3", copies_tla, bag_in_cfg);
     for b in all_backends {
         let (code, v) = check(&spec3, &conf3, b, &[]);
-        if matches!(b, "jit" | "rustc") {
-            crate::startup_checks::assert_unsupported(code, &v, crate::startup_checks::JAVA, &[]);
-            continue;
-        }
         assert_eq!(code, Some(0), "CopiesIn with BagIn<-Override on {b}: {v}");
         assert_eq!(crate::harness::counts(&v), (1, 2, 1), "on {b}: {v}");
     }
@@ -164,10 +154,7 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     );
     for b in compiled_backends {
         let (code, v) = check(&spec5, &conf5, b, &[]);
-        if matches!(b, "jit" | "rustc") {
-            crate::startup_checks::assert_unsupported(code, &v, crate::startup_checks::JAVA, &[]);
-            continue;
-        }
+        crate::gen_error_class::Answer::initial(12, &["x = 2"]).assert(b, code, &v);
         assert_eq!(code, Some(12), "BagIn=[Bags]TRUE on {b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "on {b}: {v}");
     }
@@ -198,7 +185,8 @@ fn java_module_overrides_ignore_cfg_overrides_on_sibling_operators() {
     for b in all_backends {
         let (code, v) = check(&spec7, &conf7, b, &[]);
         if matches!(b, "jit" | "rustc") {
-            crate::startup_checks::assert_unsupported(code, &v, crate::startup_checks::JAVA, &[]);
+            crate::gen_error_class::Decline::JavaMethod("SequencesExt!ReplaceFirstSubSeq")
+                .assert(b, code, &v);
             continue;
         }
         assert_eq!(

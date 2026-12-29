@@ -451,15 +451,32 @@ Inv == x = 0
 ====
 "#
         );
-        write_spec(
+        let (tla, cfg) = write_spec(
             d,
             "M",
             &spec,
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT K <- Arg\n",
         );
         java(d, &["-dfid", "2"], 255, &["State 1:", "x = 0"]);
-        for b in [AUTO_COLD, "jit", "rustc"] {
+        for b in ENGINES {
             let (code, text) = tlc(d, b, &["-dfid", "2", "M"]);
+            let (status, v) = check(&tla, &cfg, b, &["--dfid".into(), "2".into()]);
+            if crate::gen_error_class::forced(b) {
+                let reason = "incomplete depth-first action vector";
+                crate::evaluation_order::assert_declined(
+                    b,
+                    status,
+                    &v,
+                    crate::evaluation_order::Decline::Runner(reason),
+                );
+                assert_eq!(code, Some(1), "{b}: {text}");
+                assert!(text.contains(reason), "{b}: {text}");
+                continue;
+            }
+            crate::gen_error_class::Answer::new(255, (1, 1, 1))
+                .depth_first()
+                .trace(&["x = 0"])
+                .assert(b, status, &v);
             assert_eq!(code, Some(255), "{b}: {text}");
             assert!(
                 text.contains("x = 0") && !text.contains("State 2:"),

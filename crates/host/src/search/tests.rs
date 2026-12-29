@@ -213,7 +213,7 @@ impl WithModel for SameOrder {
                 walked.generated += u64::from(b.copies);
                 match b.outcome {
                     BuildOutcome::Kept => walked.kept.extend(std::iter::repeat_n(*b.state, copies)),
-                    BuildOutcome::Pruned { code: 0 } => {}
+                    BuildOutcome::Intermediate | BuildOutcome::Pruned { code: 0 } => {}
                     BuildOutcome::Pruned { code } => walked.pruned.extend(std::iter::repeat_n(code, copies)),
                     BuildOutcome::Failed { .. } | BuildOutcome::Fork => failed = true,
                 }

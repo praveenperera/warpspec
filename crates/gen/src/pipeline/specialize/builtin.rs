@@ -134,41 +134,6 @@ impl<'a> Spec<'a> {
                 return self.subset_of(left, right, env, st, id);
             }
         }
-        // `\cap` or `\` with one reducible side and one lazy/unknown side iterates the
-        // reducible set and tests each member against the other side's `SetForm` without
-        // forcing the lazy set
-        if let (B::Intersect | B::SetMinus, [left, right]) = (b, args) {
-            let left_red = self.form(st, left, env).reduces();
-            let right_red = self.form(st, right, env).reduces();
-            match (b, left_red, right_red) {
-                (B::Intersect | B::SetMinus, Some(true), Some(false) | None) => {
-                    let base = self.value(left, env, st)?;
-                    let known = self.computed_val(st, left, env, &base);
-                    let member_kind = self.member_func_kind(st, left, env);
-                    let target = self.set_val(right, env, st)?;
-                    let outer = std::mem::replace(&mut self.unlisted, !known);
-                    let r = self.order_free(known, id, |s| {
-                        s.filter_by_set_val(base, &target, b == B::Intersect, member_kind, st, id)
-                    });
-                    self.unlisted = outer;
-                    return r;
-                }
-                (B::Intersect, Some(false) | None, Some(true)) => {
-                    // TLC evaluates left before right, then iterates the reducible right side
-                    let target = self.set_val(left, env, st)?;
-                    let base = self.value(right, env, st)?;
-                    let known = self.computed_val(st, right, env, &base);
-                    let member_kind = self.member_func_kind(st, right, env);
-                    let outer = std::mem::replace(&mut self.unlisted, !known);
-                    let r = self.order_free(known, id, |s| {
-                        s.filter_by_set_val(base, &target, true, member_kind, st, id)
-                    });
-                    self.unlisted = outer;
-                    return r;
-                }
-                _ => {}
-            }
-        }
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
             vals.push(if b == B::BigUnion {
@@ -230,26 +195,7 @@ impl<'a> Spec<'a> {
                 let xs = vec![self.tree.bool(false), self.tree.bool(true)];
                 self.op(self.tree.set(xs), id).map(CoreVal::Static)
             }
-            B::Union | B::Intersect | B::SetMinus => {
-                let op = if b == B::Union {
-                    SetOp::Union
-                } else if b == B::Intersect {
-                    SetOp::Intersect
-                } else {
-                    SetOp::Difference
-                };
-                let computed = args
-                    .iter()
-                    .zip(&vals)
-                    .all(|(a, v)| self.computed_val(st, a, env, v));
-                let reduces = [
-                    self.form(st, &args[0], env).reduces() == Some(true),
-                    self.form(st, &args[1], env).reduces() == Some(true),
-                ];
-                let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
-                self.compared(&sorts[0], &sorts[1], id, |_| !computed)?;
-                self.order_free(computed, id, |s| s.set_op(op, arg(0), arg(1), reduces, id))
-            }
+            B::Union | B::Intersect | B::SetMinus => unreachable!("handled by combine_sets"),
             B::Subseteq => {
                 let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
                 self.compared(&sorts[0], &sorts[1], id, |s| {
@@ -261,16 +207,7 @@ impl<'a> Spec<'a> {
                 self.subseteq(arg(0), arg(1), id)
             }
             B::Subset => match arg(0) {
-                CoreVal::Static(s) => {
-                    // the compiled path lists fewer subsets than the store would build
-                    if let Some(n) = members(&s).map(|m| m.len()).filter(|&n| n > 16) {
-                        return super::too_large("SUBSET of a set", Some(n), id);
-                    }
-                    let most = members(&s).map(|m| 1u64 << m.len());
-                    self.lists(most, id)?;
-                    let r = ops::subset::<_, OpError>(self.tree, &s);
-                    self.op(r, id).map(CoreVal::Static)
-                }
+                CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
                 v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
                     let most = self.most(&v).and_then(|n| 1u64.checked_shl(n));
                     self.lists(most, id)?;
@@ -910,13 +847,24 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some(c) = self.selected_constructor(f, env, st)?
-            && (c.recursive
-                || self.target == FunctionTarget::KeepLazy
-                || matches!(f.kind, ExprKind::App(..)))
             && c.binds.len() == 1
         {
-            let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
-            return Ok(sets.remove(0));
+            // A receiver never needs to build an entry for DOMAIN. If the
+            // name already holds a graph, its entries already succeeded.
+            if self.target == FunctionTarget::KeepLazy
+                || c.recursive
+                || matches!(f.kind, ExprKind::App(..))
+                || c.binds
+                    .iter()
+                    .any(|b| self.form(st, &b.set, &c.env).reduces() == Some(false))
+            {
+                let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
+                return Ok(sets.remove(0));
+            }
+            if !c.fresh_at(f, env) && !self.func_kind(st, f, env).is_built() {
+                let value = self.raising(self.raising.entry(), |s| s.value(f, env, st))?;
+                return self.domain(value, id);
+            }
         }
         if let ExprKind::If(test, yes, no) = &f.kind {
             let cond = self.truth(test, env, st, "an IF condition")?;
@@ -1252,7 +1200,7 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let inner = self.push_env(
             &step.outer,
-            step.method.arguments(Bound::Val(acc), Bound::Val(item)),
+            step.method.arguments(Bound::value(acc), Bound::value(item)),
         );
         self.callback(|s| s.unfold(|s| s.value(step.body, &inner, st)))
     }
@@ -1340,8 +1288,7 @@ impl<'a> Spec<'a> {
         Ok(())
     }
 
-    /// Writes an ordered effect where the walk stands
-    fn effect(&mut self, effect: Effect) -> R<()> {
+    pub(super) fn require_effects(&self) -> R<()> {
         if self.effects == EffectGrant::Denied {
             let why = match self.input.request.target().is_gpu() {
                 true => "a GPU target performs no print, register or random effect",
@@ -1352,6 +1299,12 @@ impl<'a> Spec<'a> {
                 why: why.into(),
             }));
         }
+        Ok(())
+    }
+
+    /// Writes an ordered effect where the walk stands
+    fn effect(&mut self, effect: Effect) -> R<()> {
+        self.require_effects()?;
         self.effect_gate()?;
         let site = self.b.effect_site(self.phase, self.loops > 0);
         self.b.effect(effect, site);
@@ -1572,7 +1525,16 @@ impl<'a> Spec<'a> {
         self.op(r, id).map(CoreVal::Static)
     }
 
-    fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn static_power(&mut self, set: &CanonValue, id: Option<ExprId>) -> R<CanonValue> {
+        let width = self.set_members(set, id)?.len();
+        if width > 16 {
+            return super::too_large("SUBSET of a set", Some(width), id);
+        }
+        self.lists(Some(1u64 << width), id)?;
+        self.op(ops::subset::<_, OpError>(self.tree, set), id)
+    }
+
+    pub(super) fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match v {
             CoreVal::Static(c) => Ok(self.bool(matches!(c.node(), Node::Set(xs) if xs.is_empty()))),
             CoreVal::Dynamic(_, Sort::Set(_)) => {
@@ -1589,6 +1551,23 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn set_op(
+        &mut self,
+        op: SetOp,
+        a: CoreVal,
+        b: CoreVal,
+        reduces: [bool; 2],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let (n, m) = (self.listed_most(&a, id)?, self.listed_most(&b, id)?);
+        let listed = match op {
+            SetOp::Union => n.zip(m).and_then(|(n, m)| n.checked_add(m)),
+            SetOp::Intersect | SetOp::Difference => n,
+        };
+        self.lists(listed.map(|n| n.max(self.entries)), id)?;
+        self.canonical_set_op(op, a, b, reduces, id)
+    }
+
+    pub(super) fn canonical_set_op(
         &mut self,
         op: SetOp,
         a: CoreVal,
@@ -1614,11 +1593,6 @@ impl<'a> Spec<'a> {
             SetOp::Union | SetOp::Intersect | SetOp::Difference => {}
         }
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            let listed = members(x).zip(members(y)).map(|(x, y)| match op {
-                SetOp::Union => (x.len() + y.len()) as u64,
-                SetOp::Intersect | SetOp::Difference => x.len() as u64,
-            });
-            self.lists(listed.map(|n| n.max(self.entries)), id)?;
             let r = match op {
                 SetOp::Union => ops::union::<_, OpError>(self.tree, x, y),
                 SetOp::Intersect => ops::intersect::<_, OpError>(self.tree, x, y),
@@ -1634,12 +1608,8 @@ impl<'a> Spec<'a> {
             && !super::value::comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
         {
             let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
-            let combine = |s: &mut Self| {
-                let (n, m) = (s.listed_most(&a, id)?, s.listed_most(&b, id)?);
-                let listed = n.zip(m).map(|(n, m)| n + m);
-                s.lists(listed.map(|n| n.max(s.entries)), id)?;
-                s.on_arena(ArenaOp::Combine(op), [a.clone(), b.clone()], id)
-            };
+            let combine =
+                |s: &mut Self| s.on_arena(ArenaOp::Combine(op), [a.clone(), b.clone()], id);
             let a_empty = match reduces[0] {
                 true => self.is_empty_set(&a, id)?,
                 false => self.bool(false),
@@ -1681,12 +1651,6 @@ impl<'a> Spec<'a> {
                 ),
             );
         }
-        let (n, m) = (self.most(&a), self.most(&b));
-        let listed = match op {
-            SetOp::Union => n.zip(m).map(|(n, m)| u64::from(n) + u64::from(m)),
-            SetOp::Intersect | SetOp::Difference => n.map(u64::from),
-        };
-        self.lists(listed.map(|n| n.max(self.entries)), id)?;
         self.produce(SetSource::Combine(op, a, b), sort, id)
     }
 

@@ -12,7 +12,9 @@ pub const VALUE_VEC_INITIAL: u64 = 10;
 /// capacity, so it holds `max(10, max_set_size)`. A vector TLC preallocates to its final size
 /// (a set literal, a powerset) never grows and is never checked
 pub fn value_vec_limit(max_set_size: u64) -> u64 {
-    max_set_size.max(VALUE_VEC_INITIAL)
+    crate::entries::Allocation::Growing
+        .start()
+        .limit(max_set_size)
 }
 
 /// The most members a lazy set may list during dynamic evaluation.

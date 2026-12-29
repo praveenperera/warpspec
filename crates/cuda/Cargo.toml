@@ -1,6 +1,6 @@
 [package]
 name = "warpspec-cuda"
-description = "WarpSpec CUDA backend for BFS, liveness and simulation using direct PTX by default, with optional NVRTC compilation and direct PTX liveness kernels"
+description = "WarpSpec CUDA backend for BFS, liveness and simulation, with direct PTX by default and optional NVRTC compilation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

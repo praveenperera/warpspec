@@ -166,9 +166,60 @@ pub trait LazyEval {
     }
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
     fn fun_select(&self, id: LazyFunId, k: &Value) -> R<Option<Value>>;
+    /// Try TupleValue conversion without publishing a function graph
+    fn fun_tuple(&self, id: LazyFunId, b: Budget<'_>) -> R<Option<Items<Value>>> {
+        let domain = self.fun_domain(id)?;
+        if !crate::tlc_enumerable(&domain) {
+            return Err(Fault::eval(
+                r"To convert a function of form [x \in S |-> f(x)] to a tuple, the set S must be enumerable.",
+            ));
+        }
+        let mut items = Vec::new();
+        for (i, key) in domain.normalized_members(b)?.iter().enumerate() {
+            if !matches!(key, Value::Int(n) if *n > 0 && usize::try_from(*n).ok() == i.checked_add(1))
+            {
+                return Ok(None);
+            }
+            let Some(item) = self.fun_select(id, key)? else {
+                return Ok(None);
+            };
+            b.push(&mut items, item)?;
+        }
+        b.items(items).map(Some)
+    }
+    /// The graph a lazy function was already converted to
+    fn fun_graph(&self, _id: LazyFunId) -> Option<Value> {
+        None
+    }
+    /// Evaluate entries without attaching a graph to the function.
+    fn fun_graph_copy(&self, id: LazyFunId) -> R<Value> {
+        if let Some(graph) = self.fun_graph(id) {
+            return Ok(graph);
+        }
+        let Value::LazyFun(copy) = self.fun_print_copy(id)? else {
+            return Err(Fault::unsupported("a lambda copied as another value"));
+        };
+        self.fun_materialize(copy)
+    }
+    /// Copy a function for printing without converting the original
+    fn fun_print_copy(&self, _id: LazyFunId) -> R<Value> {
+        Err(Fault::unsupported(
+            "copying a lazy function without its evaluator",
+        ))
+    }
     /// Materializes a lazy function to a concrete function value (TLC's `FcnLambdaValue.toFcnRcd`),
     /// raising `Fault::Eval` when a domain is non-enumerable or overflows 32 bits
     fn fun_materialize(&self, id: LazyFunId) -> R<Value>;
+
+    /// FcnLambdaValue.toString attempts conversion even inside a diagnostic.
+    /// A model error selects the constructor text, not a different error.
+    fn fun_for_message(&self, id: LazyFunId) -> R<Option<Value>> {
+        match self.fun_materialize(id) {
+            Ok(graph) => Ok(Some(graph)),
+            Err(f) if f.is_tlc_error() => Ok(None),
+            Err(f) => Err(f),
+        }
+    }
 }
 
 /// Time and set-size limits checked while building, listing and sorting large sets
@@ -197,6 +248,8 @@ pub enum ValueSources {
     /// Ordinary checks account for the diagnostic replay
     #[default]
     Tracked,
+    /// The first invariant check sees delayed function errors before diagnostic replay.
+    InitialInvariant,
     /// A VIEW that reads values the diagnostic pass may have built, but builds none with a source
     Inherited,
     /// FastTool evaluates graph atoms, and a VIEW that reads no such value, without any
@@ -204,10 +257,14 @@ pub enum ValueSources {
 }
 
 impl ValueSources {
+    pub fn tracks_expressions(self) -> bool {
+        matches!(self, Self::Tracked | Self::InitialInvariant)
+    }
+
     /// What leaves a receiver whose `handler` runs only where it holds a source
     fn caught(self, fault: Fault, handler: impl FnOnce(Fault) -> Fault) -> Fault {
         match self {
-            Self::Tracked => handler(fault),
+            Self::Tracked | Self::InitialInvariant => handler(fault),
             Self::None => fault,
             Self::Inherited if fault.class().exit_depends_on_source() => {
                 Fault::unsupported(format!(
@@ -1789,7 +1846,7 @@ impl Value {
     }
 
     /// Java module diagnostics use Value.toString(), not the ToString operator
-    pub(crate) fn argument_text(&self, budget: Budget<'_>) -> R<String> {
+    pub fn argument_text(&self, budget: Budget<'_>) -> R<String> {
         let mut s = String::new();
         self.write_as(&mut s, Writing::Argument(budget))?;
         Ok(s)
@@ -1897,17 +1954,24 @@ impl Value {
                 out.push(if record { ']' } else { ')' });
             }
             Value::LazyFun(id) => match mode {
-                Writing::Strict(budget) | Writing::Argument(budget) => {
-                    match budget.lazy_eval()?.fun_materialize(*id) {
-                        Ok(v) => v.write_as(out, mode)?,
-                        Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
-                        Err(_) => {
-                            return Err(Fault::unsupported(
-                                "ToString of an infinite lazy function, which TLC writes in its AST form",
-                            ));
+                Writing::Argument(budget) => {
+                    let eval = budget.lazy_eval()?;
+                    match eval.fun_for_message(*id)? {
+                        Some(graph) => graph.write_as(out, mode)?,
+                        None => {
+                            out.push_str(&eval.fun_source(*id).unwrap_or_else(|| self.to_string()))
                         }
                     }
                 }
+                Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
+                    Ok(v) => v.write_as(out, mode)?,
+                    Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
+                    Err(_) => {
+                        return Err(Fault::unsupported(
+                            "ToString of an infinite lazy function, which TLC writes in its AST form",
+                        ));
+                    }
+                },
                 Writing::Diagnostic => out.push_str("<function>"),
             },
             Value::Lazy(l) => match &**l {
@@ -2211,8 +2275,18 @@ impl Value {
                 Lazy::Any => false,
                 Lazy::Perms(base) => base.has_opaque_lazy(),
                 Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
-                Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
+                Lazy::Unreduced(xs, _, origin) => {
                     xs.iter().any(Value::has_opaque_lazy)
+                        || match origin {
+                            Origin::Filter(s, _) => s.has_opaque_lazy(),
+                            Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                                a.has_opaque_lazy() || b.has_opaque_lazy()
+                            }
+                            Origin::Enum => false,
+                        }
+                }
+                Lazy::Held(xs, base) => {
+                    xs.iter().any(Value::has_opaque_lazy) || base.has_opaque_lazy()
                 }
                 Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => s.has_opaque_lazy(),
                 Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
@@ -2702,6 +2776,18 @@ fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Opt
     }
 }
 
+// only TupleValue tries toTuple first. A FcnRcdValue on 1..n also uses Seq storage
+// but its comparison requires the other function's graph
+fn comparison_operand(receiver: &Value, id: LazyFunId, b: Budget<'_>) -> R<Value> {
+    let eval = b.lazy_eval()?;
+    if matches!(receiver, Value::Seq(_, Dom::Tuple))
+        && let Some(items) = eval.fun_tuple(id, b)?
+    {
+        return Ok(Value::tuple(items));
+    }
+    eval.fun_materialize(id)
+}
+
 /// TLC's `compareTo`: the order it sorts sets in, an error where it cannot compare
 pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     if a.is_fcn() && b.is_fcn() {
@@ -2844,7 +2930,7 @@ fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             cmp_other(&Value::Set(x), &Value::Set(y), budget)
         }
         (_, Value::LazyFun(id)) if a.is_fcn() => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = comparison_operand(a, *id, budget)?;
             cmp(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
@@ -3016,7 +3102,7 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             Ok(true)
         }
         (_, Value::LazyFun(id)) if a.is_fcn() => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = comparison_operand(a, *id, budget)?;
             eq(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
@@ -3350,6 +3436,10 @@ pub fn finite_val(v: &Value, budget: Budget<'_>) -> R<bool> {
     match v {
         Value::Set(_) => Ok(true),
         Value::Lazy(l) => finite(l, budget),
+        Value::LazyFun(_) => Err(Fault::eval(format!(
+            "Attempted to check if the function:\n{}\nis a finite set.",
+            crate::formats::ppr(&v.argument_text(budget)?)
+        ))),
         _ => Err(Fault::eval(format!(
             "Attempted to check if {} {v} is a finite set",
             v.describe()
@@ -3837,7 +3927,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         // which error TLC meets first is unknown, and only a source gives them all one exit
         Lazy::Diff(left, _)
-            if budget.sources != ValueSources::Tracked && filter_failure(left).is_some() =>
+            if !budget.sources.tracks_expressions() && filter_failure(left).is_some() =>
         {
             Err(Fault::maybe_eval(format!(
                 "the number of elements in {v}, which contains a filter whose predicate fails"
@@ -5512,6 +5602,11 @@ pub fn search_set(x: &Value, xs: &[Value], budget: Budget<'_>) -> R<Result<usize
 pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
     match s {
         Value::Set(xs) => Ok(search_set(x, xs, budget)?.is_ok()),
+        Value::LazyFun(_) => Err(Fault::eval(format!(
+            "Attempted to check if the value:\n{}\nis an element of the function {}",
+            crate::formats::ppr(&x.argument_text(budget)?),
+            crate::formats::ppr(&s.argument_text(budget)?),
+        ))),
         Value::Lazy(l)
             if let Lazy::Perms(base) = &**l
                 && l.permutation_listing().is_some_and(Listed::known) =>
@@ -5523,7 +5618,12 @@ pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
             Some(xs) => member(x, &Value::Set(xs.clone()), budget),
             None => lazy_member(x, l, s, budget),
         }
-        .map_err(|f| l.composite_fault(f, budget)),
+        .map_err(|f| match (budget.sources, &**l, x) {
+            // FastTool calls the function before the replay that attaches a
+            // source to the product. Its error class decides the initial trace.
+            (ValueSources::InitialInvariant, Lazy::Product(_), Value::LazyFun(_)) => f,
+            _ => l.composite_fault(f, budget),
+        }),
         v => Err(Fault::eval(format!(
             "Attempted to check if {} {x} is in {} {v}, which is not a set",
             x.describe(),
@@ -5678,25 +5778,33 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                 "testing membership in {{x \\in {base} : P}}, whose predicate fails on a member"
             )))
         }
-        Lazy::Product(ss) => match x {
-            _ if let Some(xs) = x.tuple_items(budget)? => {
-                if xs.len() != ss.len() {
+        Lazy::Product(ss) => {
+            let Some(xs) = x.tuple_items(budget)? else {
+                // SetOfTuplesValue, unlike Seq, tries toFcnRcd after toTuple fails.
+                // An integer-only graph is a miss, not a second attempt at a tuple.
+                return match x.to_fcn_rcd(budget)? {
+                    None => wrong(),
+                    Some(Value::Seq(..)) => Ok(false),
+                    Some(Value::Fun(kv, _))
+                        if kv.iter().all(|(k, _)| matches!(k, Value::Int(_))) =>
+                    {
+                        Ok(false)
+                    }
+                    Some(_) => Err(Fault::eval(format!(
+                        "Attempted to check if non-tuple\n{x}\nis in the set of tuples:\n{s}"
+                    ))),
+                };
+            };
+            if xs.len() != ss.len() {
+                return Ok(false);
+            }
+            for (v, s) in xs.iter().zip(ss) {
+                if !member(v, s, budget)? {
                     return Ok(false);
                 }
-                for (v, s) in xs.iter().zip(ss) {
-                    if !member(v, s, budget)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
             }
-            // TLC asks a function for its tuple form, and stops on a key that is no integer
-            Value::Fun(kv, _) if kv.iter().all(|(k, _)| matches!(k, Value::Int(_))) => Ok(false),
-            _ if x.is_fcn() => Err(Fault::eval(format!(
-                "Attempted to check if non-tuple\n{x}\nis in the set of tuples:\n{s}"
-            ))),
-            _ => wrong(),
-        },
+            Ok(true)
+        }
         Lazy::Seq(base) => {
             if let Some(xs) = x.tuple_items(budget)? {
                 for v in xs.iter() {

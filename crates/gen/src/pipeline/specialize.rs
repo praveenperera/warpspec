@@ -34,6 +34,7 @@ mod action;
 mod apply;
 mod bags;
 mod builtin;
+mod entries;
 mod env;
 mod guard;
 mod kinds;
@@ -51,7 +52,7 @@ use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
-use warpspec_sema::evaluation::FunctionTarget;
+use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, StartupRegister, TemporalAtom, TemporalTest,
@@ -66,9 +67,9 @@ use super::analysis::{
 };
 use super::control::{self, ControlledError, Polling};
 use super::core_ir::{
-    Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End,
-    Invariant, Judge, LiveProgram, Mark, SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt,
-    TempId, action_raises, needs_runtime,
+    Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, Domain, EffectPhase,
+    End, Generated, Invariant, IterPlan, Judge, LiveProgram, LoopPlan, Mark, SiteCause, Slot,
+    StateAtom, StateValue, StepAtom, Stmt, TempId, action_raises, needs_runtime,
 };
 use super::schema::Layout;
 use super::types::{
@@ -89,7 +90,7 @@ const MAX_UNROLL: usize = 4096;
 /// How many contexts a quantifier over sets known at compile time may have to be unrolled, which
 /// lets each member simplify its own copy: from the most, which runs fastest, to the fewest, for
 /// a program too large otherwise
-pub(super) const UNROLLS: [usize; 3] = [MAX_UNROLL, 16, 2];
+pub(super) const UNROLLS: [usize; 4] = [MAX_UNROLL, 16, 2, 1];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InitExpansion {
@@ -107,7 +108,7 @@ struct InitTrials {
     active: bool,
 }
 
-/// Init has its own expansion limit. Only a complete Init can enter the search retry loop
+/// Expand Init with its own unroll limit before trying smaller search expansions.
 pub(super) fn unrolled<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
@@ -128,22 +129,37 @@ pub(super) fn unrolled<'i, 's, T>(
     } else {
         InitExpansion::Standard
     };
+    let mut init_unroll = MAX_UNROLL;
+    let mut smaller_init_limits = UNROLLS.into_iter().skip(1);
     for unroll in limits {
         // a program with nothing more to loop over is as large as it was
         if used <= unroll {
             continue;
         }
-        let (s, init) = initialize(&layout, &mut expansion, control)?;
+        let (s, init) = loop {
+            match initialize(&layout, &mut expansion, control, init_unroll) {
+                Ok(initialized) => break initialized,
+                Err(
+                    e @ ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))),
+                ) => {
+                    let Some(smaller) = smaller_init_limits.next() else {
+                        return Err(e);
+                    };
+                    init_unroll = smaller;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let attempt = specialize_search(layout.clone(), s, init, unroll).and_then(|made| {
-            let contexts = made.unrolled;
-            finish(made).map(|result| (result, contexts))
+            // Even if lowering overflows, a higher limit would emit the same code.
+            used = made.unrolled;
+            finish(made)
         });
         match attempt {
-            Ok((made, contexts)) => {
+            Ok(made) => {
                 if fits(&made) {
                     return Ok(made);
                 }
-                used = contexts;
                 if least.as_ref().is_none_or(|least| under(&made, least)) {
                     least = Some(made);
                 }
@@ -215,6 +231,7 @@ fn initialize<'a>(
     layout: &'a Layout<'_, '_>,
     expansion: &mut InitExpansion,
     control: Polling<'a>,
+    unroll: usize,
 ) -> Result<(Spec<'a>, Action), ControlledError> {
     let input = layout.input();
     let plan = layout.plan();
@@ -234,12 +251,28 @@ fn initialize<'a>(
     loop {
         control.check()?;
         let mut s = Spec::new(facts, plan, *expansion, control);
+        s.unroll = unroll;
         match s.init(init) {
             Ok(action) => return Ok((s, action)),
             Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))))
                 if s.init_expansion == InitExpansion::CanShare =>
             {
                 *expansion = InitExpansion::ShareStored;
+            }
+            Err(e @ ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) => {
+                if *expansion != InitExpansion::UnrollOnly
+                    && input.checks.constraints.is_empty()
+                    && input.startup.registers.is_empty()
+                {
+                    let mut compact = Spec::new(facts, plan, InitExpansion::ShareStored, control);
+                    compact.unroll = unroll;
+                    match compact.product(init) {
+                        Ok(Some(action)) => return Ok((compact, action)),
+                        Err(Halt::Halted(h)) => return Err(h.into()),
+                        Ok(None) | Err(_) => {}
+                    }
+                }
+                return Err(e);
             }
             Err(e) => return Err(e),
         }
@@ -729,6 +762,8 @@ pub(crate) struct Spec<'a> {
     held: HashMap<TempId, ShapeId>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
+    /// Unprimed source while specializing a right operand.
+    intermediate: Option<St<'a>>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
@@ -803,7 +838,216 @@ fn kept_domains(input: &CompilerInput<'_>) -> HashMap<ExprId, CanonValue> {
     kept
 }
 
+/// One conjunct of a fully bound initial predicate. A short circuit can read
+/// different subsets of the slots. Index each result by exactly the inputs
+/// observed on its path, using the product's mixed-radix row number.
+struct InitTest<'a> {
+    expr: &'a Expr,
+    env: Env<'a>,
+    tables: Vec<(Vec<usize>, HashMap<usize, bool>)>,
+}
+
+impl<'a> InitTest<'a> {
+    fn holds(&mut self, s: &mut Spec<'a>, st: &St<'a>, digits: &[usize]) -> R<bool> {
+        let key = |slots: &[usize]| slots.iter().map(|&i| digits[i]).sum::<usize>();
+        for (slots, table) in &self.tables {
+            if let Some(answer) = table.get(&key(slots)) {
+                return Ok(*answer);
+            }
+        }
+        // Only the memo entry survives. All evaluations together spend the
+        // same trial allowance as the loops that supplied the domains.
+        std::mem::swap(&mut s.budget, &mut s.init_trials.work);
+        let result = s.trial(|s| {
+            s.open();
+            let (answer, reads) =
+                s.track_primed_reads(|s| s.truth(self.expr, &self.env, st, "an initial predicate"));
+            let statements = s.close();
+            let answer = answer?;
+            if !statements.is_empty() {
+                return unsupported("a residual initial predicate");
+            }
+            match static_bool(&answer) {
+                Some(b) => Ok((b, reads)),
+                None => unsupported("a dynamic initial predicate"),
+            }
+        });
+        std::mem::swap(&mut s.budget, &mut s.init_trials.work);
+        let (answer, reads) = result?;
+        s.charge(1)?;
+        let slots: Vec<_> = match reads.into_deps(st, s.changing) {
+            env::PrimedDeps::None => vec![],
+            env::PrimedDeps::Slots { slots, .. } => slots.into_iter().map(|(i, _)| i).collect(),
+        };
+        let index = key(&slots);
+        if let Some((_, table)) = self.tables.iter_mut().find(|(seen, _)| *seen == slots) {
+            table.insert(index, answer);
+        } else {
+            // Bound the cost of looking up a short circuit with many paths.
+            if self.tables.len() >= 16 {
+                return unsupported("too many initial predicate projections");
+            }
+            s.charge(slots.len())?;
+            self.tables.push((slots, HashMap::from([(index, answer)])));
+        }
+        Ok(answer)
+    }
+}
+
 impl<'a> Spec<'a> {
+    fn definition(&self, e: &'a Expr, entry: Entry) -> R<&'a Expr> {
+        Ok(match analysis::application(self.input, e, entry)? {
+            analysis::Application::Operator(analysis::OperatorCall::Global(op, [])) => {
+                &self.input.program.ops[op].body
+            }
+            _ => e,
+        })
+    }
+
+    /// Fold a bounded product followed by a universal conjunction. Require
+    /// the ordinary Init walk to prove the prefix assigns every slot once
+    /// from independent, ordered sets. Once bound, TLC tests the remainder
+    /// as a value, so each successful tuple contributes exactly one state.
+    fn product(&mut self, init: &'a Expr) -> R<Option<Action>> {
+        let ExprKind::And(parts) = &self.definition(init, Entry::Init)?.kind else {
+            return Ok(None);
+        };
+        let [prefix, guard] = parts.as_slice() else {
+            return Ok(None);
+        };
+        let ExprKind::Quant(true, binds, body) = &self.definition(guard, Entry::Value)?.kind else {
+            return Ok(None);
+        };
+        let ExprKind::And(tests) = &body.kind else {
+            return Ok(None);
+        };
+        let mut st = St {
+            mode: Mode::Init,
+            primed: vec![None; self.vars()],
+        };
+        let product = self.trial(|s| s.action_root(prefix, &None, st.clone()))?;
+        let mut at = &product;
+        let mut bounds = Vec::new();
+        while let Action::ForEach {
+            plan: LoopPlan::Enumerate(plan),
+            body,
+        } = at
+        {
+            let [b] = plan.bounds.as_slice() else {
+                return Ok(None);
+            };
+            let Domain::Set(CoreVal::Static(set)) = &b.domain else {
+                return Ok(None);
+            };
+            let Node::Set(xs) = set.node() else {
+                return Ok(None);
+            };
+            bounds.push((b, xs));
+            at = body;
+        }
+        let Action::Generate(Generated::Complete {
+            state,
+            judge: Judge::Keep,
+        }) = at
+        else {
+            return Ok(None);
+        };
+        if bounds.len() != state.len() {
+            return Ok(None);
+        }
+        // The innermost loop changes fastest. Its accepted subsets are
+        // shared across outer rows, without changing their enumeration order.
+        let mut size = 1usize;
+        let mut axes = Vec::new();
+        for (bound, xs) in bounds.into_iter().rev() {
+            let Some(i) = state
+                .iter()
+                .position(|v| matches!(v, CoreVal::Dynamic(t, _) if *t == bound.elem))
+            else {
+                return Ok(None);
+            };
+            axes.push((i, xs, size));
+            size = size.saturating_mul(xs.len());
+        }
+        // At most twice the Init walk's output limit in candidate tuples.
+        if size <= 1 || size > 1 << 21 {
+            return Ok(None);
+        }
+        let (last, members, _) = axes[0];
+        self.open();
+        let domains = self.bind_domains(binds, &None, &st, Some(guard.id()))?;
+        let Some(sets) = value::static_domains(&domains) else {
+            return Ok(None);
+        };
+        let mut checks = Vec::new();
+        for ctx in self.contexts(&sets)? {
+            let env = self.bind_context(binds, &ctx, &None, Some(guard.id()))?;
+            self.charge(tests.len())?;
+            checks.extend(tests.iter().map(|expr| InitTest {
+                expr,
+                env: env.clone(),
+                tables: Vec::new(),
+            }));
+        }
+        if !self.close().is_empty() || size.saturating_mul(checks.len()) > 1 << 25 {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        let mut digits = vec![0; state.len()];
+        let mut sets: HashMap<Vec<CanonValue>, CanonValue> = HashMap::new();
+        for start in (0..size).step_by(members.len()) {
+            for &(i, xs, stride) in &axes[1..] {
+                let n = (start / stride) % xs.len();
+                digits[i] = n * stride;
+                st.primed[i] = Some(Binding::Stored.bind(CoreVal::Static(xs[n].clone())));
+            }
+            let mut accepted = Vec::new();
+            'member: for (n, member) in members.iter().enumerate() {
+                self.control.tick()?;
+                digits[last] = n;
+                st.primed[last] = Some(Binding::Stored.bind(CoreVal::Static(member.clone())));
+                for test in &mut checks {
+                    if !test.holds(self, &st, &digits)? {
+                        continue 'member;
+                    }
+                }
+                accepted.push(member.clone());
+            }
+            if accepted.is_empty() {
+                continue;
+            }
+            self.charge(state.len() + 2)?;
+            let set = match sets.entry(accepted) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    self.charge(e.key().len())?;
+                    let Ok(set) = self.tree.set(e.key().clone()) else {
+                        return Ok(None);
+                    };
+                    e.insert(set).clone()
+                }
+            };
+            let (bound, val) = self.bound(Domain::Set(CoreVal::Static(set)));
+            let mut state: Vec<_> = st
+                .primed
+                .iter()
+                .flatten()
+                .map(|x| x.value.clone())
+                .collect();
+            state[last] = val;
+            rows.push(Action::ForEach {
+                plan: LoopPlan::Enumerate(IterPlan {
+                    bounds: vec![bound],
+                }),
+                body: Box::new(Action::Generate(Generated::Complete {
+                    state,
+                    judge: Judge::Keep,
+                })),
+            });
+        }
+        Ok(Some(Action::Choose(rows)))
+    }
+
     fn new(
         facts: &'a ProgramFacts<'a, 'a>,
         layout: &'a LayoutPlan,
@@ -833,6 +1077,7 @@ impl<'a> Spec<'a> {
             vars: Vec::new(),
             held: HashMap::new(),
             fixed: HashMap::new(),
+            intermediate: None,
             frames: env::FrameAlloc::default(),
             changes: None,
             primed_reads: Vec::new(),
@@ -885,13 +1130,43 @@ impl<'a> Spec<'a> {
             .map_err(|e| DeclineReason::from(e).into())
     }
 
+    /// Whether an unprimed variable of `mode` is read from a state TLC fingerprinted whole. A
+    /// VIEW fingerprints only its own value, a random walk fingerprints nothing, and an
+    /// invariant also runs on the successors a constraint prunes before their fingerprint
+    fn reads_fingerprinted(&self, mode: Mode) -> bool {
+        let plan = &self.input.plan;
+        if plan.view.is_some()
+            || self.input.config.admission == warpspec_sema::startup::StateAdmission::RandomWalk
+        {
+            return false;
+        }
+        match mode {
+            Mode::Next | Mode::Step => true,
+            Mode::State => {
+                let checks = &self.input.checks;
+                checks.constraints.is_empty() && checks.action_constraints.is_empty()
+            }
+            // an ENABLED can sit in Init, a constraint or a prime
+            Mode::Init
+            | Mode::Witness
+            | Mode::WitnessPrime
+            | Mode::View
+            | Mode::Candidate
+            | Mode::Primed
+            | Mode::Atom
+            | Mode::Edge
+            | Mode::Post => false,
+        }
+    }
+
     /// All form queries read the same witness bindings, including queries in membership
     fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
-        let stored = &self.facts.forms;
+        let scope = analysis::FormScope::new(&self.facts.forms, &self.facts.recursion, self.target)
+            .fingerprinted(self.reads_fingerprinted(st.mode));
         match st.mode {
-            Mode::WitnessPrime => analysis::FormScope::Primed(stored, st),
-            Mode::Witness => analysis::FormScope::Witness(stored, st),
-            _ => analysis::FormScope::Stored(stored),
+            Mode::WitnessPrime => scope.primed(st),
+            Mode::Witness => scope.witness(st),
+            _ => scope,
         }
     }
 
@@ -1137,12 +1412,12 @@ impl<'a> Spec<'a> {
     }
 
     /// Pushes a tracked lexical frame onto `env`
-    pub(super) fn push_env(&mut self, env: &Env<'a>, slots: Vec<env::Bound<'a>>) -> Env<'a> {
+    fn push_env(&mut self, env: &Env<'a>, slots: Vec<env::Bound<'a>>) -> Env<'a> {
         env::push(&mut self.frames, env, slots)
     }
 
     /// Pushes a tracked lexical frame with provenance `from` onto `env`
-    pub(super) fn push_env_from(
+    fn push_env_from(
         &mut self,
         env: &Env<'a>,
         slots: Vec<env::Bound<'a>>,
@@ -1162,16 +1437,20 @@ impl<'a> Spec<'a> {
 
     /// The frames startup froze, whose values need no evaluation
     fn environment(&mut self, frames: &[Capture<'a>]) -> Env<'a> {
+        self.captured(frames, env::Evaluation::MayShare)
+    }
+
+    fn captured(&mut self, frames: &[Capture<'a>], origin: env::Evaluation) -> Env<'a> {
         frames.iter().fold(None, |env, frame| match frame {
             Capture::Values(values) => self.push_env_from(
                 &env,
                 values
                     .iter()
-                    .map(|&v| env::Bound::Val(CoreVal::Static(v.clone())))
+                    .map(|&v| env::Bound::value(CoreVal::Static(v.clone())))
                     .collect(),
                 env::Source::Startup,
             ),
-            Capture::Definitions(group) => self.let_env(group, &env),
+            Capture::Definitions(group) => origin.bind(&mut self.frames, group, &env),
         })
     }
 
@@ -1210,7 +1489,7 @@ impl<'a> Spec<'a> {
                 mode: Mode::Next,
                 primed: vec![None; self.vars()],
             };
-            let env = self.environment(&action.frames);
+            let env = self.captured(&action.frames, env::Evaluation::ActionLet);
             let body = if !can_expand {
                 Action::Disabled
             } else if can_raise {
@@ -1578,11 +1857,15 @@ impl<'a> Spec<'a> {
         CoreVal::Static(self.tree.bool(b))
     }
 
+    fn vector_limit(&self) -> u64 {
+        warpspec_value::value_vec_limit(self.input.config.max_set_size)
+    }
+
     /// Counts `n` members listed to build the set at `expr`, or stops where TLC may raise its
     /// `-maxSetSize` error growing it. The count runs over the whole path, so it covers the
     /// repeats a set TLC keeps lazily lists
     fn lists(&mut self, n: Option<u64>, expr: Option<ExprId>) -> R<()> {
-        let limit = self.input.config.max_set_size.max(10);
+        let limit = self.vector_limit();
         let entries = n.and_then(|n| self.entries.checked_add(n));
         match entries {
             Some(n) if n <= limit => {

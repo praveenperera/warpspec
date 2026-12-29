@@ -10,7 +10,8 @@ pub use crate::check_order::{
     check_init_props, check_init_safety as check, distinct_init,
     eval_init_props as init_props, first_init_property_failure as first_property_failure,
     first_init_safety_failure as first_failure, init_items as items, live_init,
-    simulator_init_safety as simulator_safety, stop_init_first as stop_first,
+    simulator_init_property as simulator_property, simulator_init_safety as simulator_safety,
+    stop_init_first as stop_first,
     temporal_init_error as temporal_error,
 };
 

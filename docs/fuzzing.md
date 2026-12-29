@@ -169,7 +169,7 @@ cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
 cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
 
-The TLC jar must match the pinned TLC revision. Differential checks and minimization always load the verified CommunityModules jar. Replay uses the matching source checkout in `third_party/suites/CommunityModules/modules`. Setup follows symlinks and rejects stale jars listed in the TLC manifest beside the target jar.
+The TLC jar must match the pinned TLC revision. Differential checks and minimization always load the verified CommunityModules jar. Replay uses the same jars and requires a JDK with `javac` or the `jdk.compiler` module. Setup follows symlinks and rejects stale jars listed in the TLC manifest beside the target jar.
 
 `--warpspec` defaults to `~/.cache/tla-gpu/target-fuzz/release/warpspec`, and `--tla2tools` (or `TLA2TOOLS_JAR`) to `tools/tla2tools.jar` or the main checkout's. The seed names the campaign, and spec `i` is generated from the seed and `i` alone, so `--only i` reproduces it on any machine.
 
@@ -195,10 +195,10 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | Template | What it draws |
 |---|---|
 | `override` | functions built with `@@` and `:>` over integer, string or (one spec in 16) mixed integer and string keys, updated by `EXCEPT`, dropped keys and swaps, and compared with tuples, records and each other through `DOMAIN`; bag counts and bare instances of nested and top-level `Bags` modules |
-| `module-overrides` | Scoped function values, Java callbacks that fall back to configured TLA+ helpers, and operator arguments to a parameterized instance. TLC uses the pinned CommunityModules jar. |
+| `module-overrides` | Scoped function values, Java callbacks that fall back to configured TLA+ helpers, and operator arguments to a parameterized instance. Replay checks the global value or definition selected by the config and follows scoped overrides on calls inside it. |
 | `symmetry` | `SYMMETRY Permutations(Procs)` over two or three model values, with asymmetric invariants and either a nested queue with mixed values or a hand-off action with an optional CONSTRAINT. Half the specs list the model values out of their text order (`zb, ya`), so the orbit member TLC keeps depends on TLC's own order of them; those specs carry the `unordered_names` feature. The `dfid` check is skipped: TLC's `-dfid` takes successors in a random order, so which orbit member it keeps, and an asymmetric invariant's verdict, changes between TLC's own runs |
 | `hostile-text` | variables, operators, parameters and record fields named after Rust, CUDA and MSL keywords or generated helpers (`fn`, `self`, `match`, `kernel`, `sp_build_9_9`), and strings and comments holding quotes, backslashes, comment and raw-string syntax, `\t` and `\n` escapes and non-ASCII text, all of which reach generated code through `gen/src/text.rs` |
-| `multiplicity` | primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks that make TLC generate one successor many times, most past 16 copies, beside nested and multi-path `EXCEPT`s, self-loops and duplicated primed branches. Assignment cases cover bare and nested `UNION`, named sets, intervals and operator calls |
+| `multiplicity` | Primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks, nested and multi-path `EXCEPT`s, self-loops and duplicated primed branches. An operator argument evaluated as a value then guards two action paths, directly and through another operator. A short-circuited alternative must not add successors, print or raise an assertion. Assignment cases cover bare and nested `UNION`, named sets, intervals and operator calls |
 | `runtime-set-tuple` | tuples of runtime sets of booleans or integers lengthened by `Append` and `\o`, shortened by `Tail` and updated by `EXCEPT`, so `Init`'s tuple fixes no length, checked against `Seq(SUBSET S)` and length, cardinality and image invariants |
 | `set-quantifier` | packed and sparse sets whose first witness or counterexample can precede or follow an evaluation error. Within `ENABLED`, assigning a union to `s'` and then choosing from it tests whether the first operand gives a witness or raises an error in exact, compact and spill searches |
 | `lazy-function` | `[t \in S \|-> body]` whose body fails, held in a tuple, a record, `DOMAIN` or an operator argument that TLC never forces, or applied only where it is safe, beside a record `.a` read and a late `IF` that do force it, in actions and invariants; after `EXCEPT` updates a function over `P \cup P`, walking its `DOMAIN` must still generate each key twice |
@@ -214,7 +214,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `statement-cache` | A definition writes a CSV row at startup. Repeated reads in `ASSUME`, `Init` and `Next` test memoization and write order |
 | `simulation-order` | Ordered successors, seeded `RandomElement`, bounded walks, finite traces and a deadlock with a liveness property |
 | `bitwise` | Signed `&`, `\|`, `^^`, `Not` and `shiftR` in constraints, invariants and actions, including masked shift distances and invalid arguments |
-| `bag-queries` | `IsABag`, `BagCardinality`, `BagIn` and `CopiesIn` on valid bags, invalid counts, missing keys and non-functions |
+| `bag-queries` | `IsABag`, `BagCardinality`, `BagIn` and `CopiesIn` on valid bags, invalid counts, missing keys and non-functions. `BagToSet` returns the domain even with invalid counts, but a non-set function bound can fail even when the action discards the result |
 | `query-overflow` | A Bitwise operand or bag total reaches the largest signed 32-bit integer or exceeds it by one |
 | `init-order` | A late `Init` branch fails after earlier states, checks fail on pruned initial states, or `TLCEval` raises in `Init`, an invariant or `VIEW` |
 | `pruned-action` | A `[][A]_x` property returns false, fails an `Assert` or divides by zero on a step that `CONSTRAINT` or `ACTION_CONSTRAINT` prunes |
@@ -247,6 +247,10 @@ Native checks pass `--tlc-ints` for TLC's signed 32-bit arithmetic, including co
 
 Deterministic breadth-first checks compare every variable in every state, from the initial state to the failure. TLC also replays native invariant and deadlock traces. For a liveness failure, TLC checks the reported stem, cycle, closing step, fairness and property violation. Different fair cycles can prove the same violation. If replay cannot run, the comparison still reports any difference in verdicts, states or counts. Otherwise it counts as unanswered.
 
+Replay runs TLC on the original module and config. TLC resolves overrides, substitutions and property clauses. The driver reads events rather than the text of diagnostics. An exact search witness is sufficient. For a different path, TLC must generate each reported step, check the reported failure in order and, for a lasso, check the loop and fairness. A different failure in the search does not confirm the reported one. A tied invariant needs independent evidence from a continued search at the same depth.
+
+Replay cannot reconstruct search history, random draws or external effects on an alternative path. If a search times out, a path alone cannot confirm a violation under `VIEW` or `SYMMETRY`. See [Validating counterexamples with TLC](architecture.md#validating-counterexamples-with-tlc).
+
 Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 
 TLC selects initial states and successors at random in depth-first search, even with a fixed seed. A different finite failure path is acceptable only if the verdict kind and trace length match and TLC successfully replays the WarpSpec trace. For an action property, TLC must report the same failing clause and the exact sequence of states, including the final step. If the invariant name differs, TLC `-continue` must find that invariant at the same shortest depth.
@@ -257,7 +261,9 @@ When the checker cannot determine which error TLC encounters first, it stops wit
 
 Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed varies the spec. A walk that cannot reproduce TLC's random draws counts as a refusal. A model that needs an unsupported operation counts as unsupported.
 
-Use `--checks` to select checks. Selecting `threads` also selects `threads-jit` and `threads-interp`. A match requires the requested backend, search mode and `threads: 4` in the JSON report. This checks that the engine accepted the four-worker configuration. It does not prove that the engine started helper threads or gave them work. A narrow breadth-first search can stay below the dispatch threshold and still report `threads: 4`.
+Use `--checks` to select checks. Selecting `threads` also selects `threads-jit` and `threads-interp`. A match requires the requested backend, search mode and `threads: 4` in the JSON report. The report measures how many workers took work in the same batch (`workers_ran`, the peak) and how many batches they shared (`parallel_batches`). A serial run reports 1 and 0. An initial failure before the pool starts can omit both. Missing one field, reporting more workers than configured or giving inconsistent counts is a fault.
+
+When a campaign includes a designated wide search, each mandatory worker check must have at least one match with `workers_ran >= 2` and `parallel_batches > 0`. A helper can miss a short batch. No individual case has to share work, and a campaign with only narrow cases has no such requirement.
 
 If the interpreter selects a serial search and reports `threads: 1`, the answer still goes through the TLC comparison. A wrong answer fails. A correct answer does not count as a match for the four-worker configuration.
 
@@ -297,9 +303,11 @@ Every selected check that the template does not skip is mandatory unless `--opti
 
 For `threads-interp` on `temporal` and `tlcget-key`, liveness graphs and stateful registers can require serial evaluation. By default the check requires comparisons with the four-worker configuration on at least half the eligible inputs, rounded up, and at least `--min-compared`. An answer with `threads: 1` or an evaluation error before search is ineligible only if it agrees with TLC. It remains `unsupported/no_workers` in the totals. The summary expresses this requirement as a minimum count. An explicit `--min-coverage` applies to all attempts.
 
-Every fourth `temporal` case checks a state or action property without a liveness graph. It creates 40 to 80 states at the second level before a possible failure at the third. This gives each 25-case campaign six wide searches.
+Wide cases use five levels. Each of the first four levels has 3,072 to 3,200 states and 16 choices per state, so helpers can share later batches even if one worker finishes the first batch alone. Every eighth case starting at index 3 in `init-order`, `multiplicity` and `bag-queries` uses overlapping initial choices, action guards or malformed bag counts, respectively.
 
-Every fourth `tlcget-key` case, starting at index 0, starts with 40 to 80 states and can send multiple parents to the same successor. A postcondition checks `TLCGet("level")` and the initial and distinct counts in `TLCGet("stats")` without a shared register. The other cases cycle through groups of invalid keys, registers and startup effects. Both templates select cases by seed and index before any check runs. A rerun with `--only` generates the same model.
+Every fourth `temporal` case checks a state or action property without a liveness graph. Only the fifth level can violate the property. This gives each 25-case campaign six wide searches.
+
+Every fourth `tlcget-key` case, starting at index 0, sends multiple parents to the same successors and varies the number of distinct states at the fifth level. A postcondition checks `TLCGet("level")` and the initial and distinct counts in `TLCGet("stats")` without a shared register. The other cases cycle through groups of invalid keys, registers and startup effects. All templates select cases by seed and index before any check runs. A rerun with `--only` generates the same model.
 
 Compiled `continue` compared 93 of 500 original `tlcget-key` cases sampled before grouping. Properties and runtime effects required the interpreter in 341 of those 500 cases. With a quarter of the cases wide, the 35% minimum requires at least two original comparisons in a 25-case run and 20 in a 200-case run, even if every wide case matches.
 
@@ -314,7 +322,7 @@ The same threshold applies to a `--only` rerun, so a rerun of one refused spec e
 - `cache`: whether each run `built` its model, `reused` one already in the cache, or omitted `cache.hit` (`unreported`);
 - `threshold` for that check, `mandatory`, and `shortfall` when a mandatory check fell short.
 
-`comparisons` sums every check, and `passed` and `failures` give the verdict.
+`comparisons` sums every check, and `passed` and `failures` give the verdict. The top-level `workers` map gives `measured_runs`, `parallel_runs`, `max_workers_ran` and total `parallel_batches` for matches on each worker check. The peak is null if no match reported measurements. The `execution` column in `specs.tsv` includes both measurements for each run.
 
 When TLC and warpspec name different invariants violated at the same depth, the name stands if TLC's `-continue` run finds warpspec's invariant violated at that depth too, as [architecture.md](architecture.md#errors-and-refusals) allows. For an empty search, TLC depth 1 matches warpspec depth 0. Both reports must give a depth.
 

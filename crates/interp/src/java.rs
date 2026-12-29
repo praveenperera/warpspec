@@ -331,9 +331,7 @@ impl<'p> Machine<'p> {
                 .map_err(|_| Fault::unsupported("Bitwise: integer outside 32-bit range"))
         };
         match (op, vals.as_slice()) {
-            (JavaNative::IoEnv, []) => Err(Fault::unsupported(
-                "IOUtils!IOEnv as a whole record, whose names and values TLC interns in a Java hash map's order (IOEnv.name reads one variable)",
-            )),
+            (JavaNative::IoEnv, []) => self.env_record(),
             (JavaNative::IoEnvField, [Value::Str(name)]) => self.env_var(name),
             (JavaNative::IoEnvHas, [Value::Str(name)]) => self.env_has(name).map(Value::Bool),
             // TLC tests another value against the record's string names, which tier 0 does
@@ -932,6 +930,24 @@ impl<'p> Machine<'p> {
         Ok(result)
     }
 
+    /// The whole environment record, using the same order as IOUtils initialization.
+    fn env_record(&self) -> R<Value> {
+        let env = self.authority.environment().ok_or_else(|| {
+            Fault::unsupported("IOUtils!IOEnv in an evaluation that may not read the host")
+        })?;
+        let entries = env
+            .all()
+            .and_then(|vars| warpspec_sema::order::io_environment_of(vars, &[]))
+            .map_err(|why| Fault::unsupported(format!("IOUtils!IOEnv: {why}")))?;
+        let budget = self.budget();
+        let mut fields = budget.vec(entries.len())?;
+        let interner = &self.prog.interner;
+        for (name, value) in entries {
+            fields.push((interner.atom(&name), Value::Str(interner.atom(&value))));
+        }
+        Value::rec(fields, budget)
+    }
+
     /// The value of the environment variable `name` as the run reads the host; IOUtils interned
     /// it already
     fn env_lookup(&self, name: &str) -> R<Option<String>> {
@@ -1248,15 +1264,24 @@ impl<'p> Machine<'p> {
         let (Some(nodes), Some(edges)) = (listed(nodes), listed(edges)) else {
             return decline("whose node or edge field is no set the interpreter lists");
         };
-        // one kind of node, integers or strings, which compare as TLC compares them
+        // TLC compares model values only within one type, including the untyped group
+        #[derive(PartialEq, Eq)]
+        enum NodeKind {
+            Integer,
+            String,
+            Boolean,
+            Model(Option<char>),
+        }
         let kind = |v: &Value| match v {
-            Value::Int(_) => Some(0),
-            Value::Str(_) => Some(1),
+            Value::Int(_) => Some(NodeKind::Integer),
+            Value::Str(_) => Some(NodeKind::String),
+            Value::Bool(_) => Some(NodeKind::Boolean),
+            Value::Model(m) => Some(NodeKind::Model(crate::value::model_type(m))),
             _ => None,
         };
         let first = nodes.iter().next().and_then(kind);
         if nodes.iter().any(|n| kind(n).is_none() || kind(n) != first) {
-            return decline("whose nodes are not all integers or all strings");
+            return decline("whose nodes are not scalars of one kind");
         }
         let at = |v: &Value| nodes.iter().position(|n| n == v);
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
@@ -1719,9 +1744,8 @@ impl<'p> Machine<'p> {
                 _ => Err(not_bytes()),
             })
             .collect::<R<Vec<u8>>>()?;
-        cbor::decode(
+        cbor::from_cbor(
             &bytes,
-            "FromCBOR",
             &self.prog.interner,
             &|m| self.has_model(m),
             self.budget(),

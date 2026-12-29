@@ -96,10 +96,16 @@ fn shown_value(prog: &Program, v: &Value) -> String {
 /// State variables in declaration order, including any unassigned variables
 pub(crate) fn show_state<'v>(
     prog: &Program,
+    b: Budget<'_>,
     s: impl ExactSizeIterator<Item = Option<&'v Value>>,
 ) -> R<(String, Json, Json)> {
     check_width(prog, s.len())?;
-    let shown = render(prog, prog.hir.vars.iter().map(String::as_str).zip(s), None)?;
+    let shown = render(
+        prog,
+        b,
+        prog.hir.vars.iter().map(String::as_str).zip(s),
+        None,
+    )?;
     Ok((shown.text, shown.vars, shown.tla))
 }
 
@@ -154,7 +160,11 @@ impl Trace {
 }
 
 /// A record in TLC field order, with the optional format applied only to the printed fields
-pub(crate) fn show_record(prog: &Program, fields: &[(Atom, Value)]) -> R<DisplayRow> {
+pub(crate) fn show_record(
+    prog: &Program,
+    b: Budget<'_>,
+    fields: &[(Atom, Value)],
+) -> R<DisplayRow> {
     let format = fields.iter().find(|(k, _)| k.as_str() == "_format");
     let template = match format {
         None => None,
@@ -171,12 +181,13 @@ pub(crate) fn show_record(prog: &Program, fields: &[(Atom, Value)]) -> R<Display
         } else {
             DisplayKind::Record
         },
-        shown: render(prog, fields, template)?,
+        shown: render(prog, b, fields, template)?,
     })
 }
 
 fn render<'a, 'v>(
     prog: &Program,
+    b: Budget<'_>,
     fields: impl Iterator<Item = (&'a str, Option<&'v Value>)>,
     template: Option<&str>,
 ) -> R<ShownState> {
@@ -185,8 +196,14 @@ fn render<'a, 'v>(
     let mut text = String::new();
     let mut fields = fields.peekable();
     while let Some((name, value)) = fields.next() {
-        let shown = match value {
+        let (shown, json) = match value {
             Some(v) => {
+                let graph = v.graph_copy(b).map_err(|f| {
+                    Fault::unsupported(format!(
+                        "printing a stored function whose conversion fails: {f}"
+                    ))
+                })?;
+                let v = &graph;
                 if v.has_opaque_lazy() {
                     return Err(Fault::unsupported(
                         "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
@@ -195,9 +212,9 @@ fn render<'a, 'v>(
                 if prog.replay_trace {
                     crate::value::check_replay_text(v)?;
                 }
-                shown_value(prog, v)
+                (shown_value(prog, v), v.to_json())
             }
-            None => "null".into(),
+            None => ("null".into(), Json::Null),
         };
         if let Some(template) = template {
             let line = java_format(template, &[name.to_owned(), shown.clone()]).map_err(|_| {
@@ -215,7 +232,7 @@ fn render<'a, 'v>(
             text.push_str(" = ");
             text.push_str(&shown);
         }
-        vars.insert(name.to_owned(), value.map_or(Json::Null, Value::to_json));
+        vars.insert(name.to_owned(), json);
         tla.insert(name.to_owned(), Json::String(shown));
     }
     Ok(ShownState {

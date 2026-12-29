@@ -10,6 +10,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{Decline as CompiledDecline, assert_declined};
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{SelectCpu, cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -21,6 +22,7 @@ struct Case {
     next: &'static str,
     init: &'static str,
     checks: &'static str,
+    decline: Option<CompiledDecline>,
     exit: i32,
     totals: (u64, u64, u64, u64),
     trace: &'static [i64],
@@ -30,6 +32,7 @@ const CASES: [Case; 6] = [
     // A's states 1 and 2 are generated in the composition; B takes x = 2 to 5, which fails
     Case {
         name: "CdotRestGuard",
+        decline: Some(CompiledDecline::Generation("an unsupported action entry")),
         init: "x = 0",
         next: r"IF x = 0 THEN ((x' \in 1..2) \cdot (x' = x + 3)) /\ x' # 1 ELSE UNCHANGED x",
         checks: "INVARIANT Inv\n",
@@ -40,6 +43,9 @@ const CASES: [Case; 6] = [
     // C's x = 3 fails after the composition's x = 4 is found and queued
     Case {
         name: "CdotOrTail",
+        decline: Some(CompiledDecline::Runner(
+            "unsupported construct in compiled model",
+        )),
         init: "x = 0",
         next: r"IF x = 0 THEN (((x' = 1 \/ x' = 2) \cdot (x' = x + 2)) \/ x' = 3) /\ x' # 1 ELSE UNCHANGED x",
         checks: "INVARIANT Inv\n",
@@ -50,6 +56,7 @@ const CASES: [Case; 6] = [
     // x = 4 is found and queued before x = 5 fails
     Case {
         name: "PlainTwo",
+        decline: None,
         init: "x = 0",
         next: r"IF x = 0 THEN x' \in {4, 6} ELSE UNCHANGED x",
         checks: "INVARIANT InvSix\n",
@@ -60,6 +67,7 @@ const CASES: [Case; 6] = [
     // TLC applies the rest to A's step too, which it refuses, so x = 0 deadlocks
     Case {
         name: "CdotDeadlock",
+        decline: Some(CompiledDecline::Generation("an unsupported action entry")),
         init: "x = 0",
         next: r"IF x = 0 THEN ((x' = 1 \/ x' = 1) \cdot (x' = x + 2)) /\ x' # 1 ELSE UNCHANGED x",
         checks: "INVARIANT Inv\n",
@@ -70,6 +78,7 @@ const CASES: [Case; 6] = [
     // x' # 1 reads x' before anything gives it a value: TLC's error, with nothing generated
     Case {
         name: "CdotEvalError",
+        decline: None,
         init: "x = 0",
         next: r"IF x = 0 THEN x' # 1 /\ ((x' = 1 \/ x' = 2) \cdot (x' = x + 2)) ELSE UNCHANGED x",
         checks: "INVARIANT Inv\n",
@@ -80,6 +89,7 @@ const CASES: [Case; 6] = [
     // the failure is two levels down, past the levels a compact or spilled search keeps
     Case {
         name: "StopChain",
+        decline: None,
         init: r"x \in {0, 1}",
         next: r"x < 9 /\ x' \in {x + 1, x + 2}",
         checks: "INVARIANT InvFour\n",
@@ -118,7 +128,7 @@ fn trace(v: &Value) -> Vec<Value> {
 
 /// TLC's totals, where `check --json` reports where the search stopped
 fn stopped(v: &Value) -> (u64, u64, u64, u64) {
-    let s = crate::support::stop_totals(v);
+    let s = crate::harness::closing(v);
     let n = |k: &str| {
         s[k].as_u64()
             .unwrap_or_else(|| panic!("stopped_bfs.{k}: {v}"))
@@ -139,12 +149,15 @@ fn a_stopped_search_reports_tlcs_totals_at_the_failure() {
         &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
     ];
     let liveness: &[&[&str]] = &[&[], &["--spill", spill, "--spill-ram", "0"]];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for c in &CASES {
             for (property, modes) in [(false, safety), (true, liveness)] {
                 let (name, tla) = spec(c, property);
                 let (p, f) = write_spec(dir.path(), &name, &tla, &cfg(c, property));
                 for extra in modes {
+                    if b == "interp" && !extra.is_empty() {
+                        continue;
+                    }
                     let mut args = vec![
                         "check",
                         arg(&p),
@@ -160,6 +173,12 @@ fn a_stopped_search_reports_tlcs_totals_at_the_failure() {
                     let out = run(&args);
                     let v = json(&out);
                     let at = format!("{name} {b} {extra:?}: {v}");
+                    if let Some(why) = c.decline
+                        && (forced(b) || !extra.is_empty())
+                    {
+                        assert_declined(&at, out.status.code(), &v, why);
+                        continue;
+                    }
                     assert_eq!(out.status.code(), Some(c.exit), "{at}");
                     assert_eq!(stopped(&v), c.totals, "{at}");
                     let want: Vec<Value> = c.trace.iter().map(|x| json!(x)).collect();
@@ -567,9 +586,13 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
             &[0, 1, 2],
         ),
     ];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for (name, p, f, modes, totals, xs) in cases {
             for extra in modes {
+                let storage = extra.contains(&"--spill") || extra.contains(&"--compact");
+                if b == "interp" && storage {
+                    continue;
+                }
                 let _ = std::fs::remove_dir_all(spill);
                 let mut args = vec![
                     "check",
@@ -586,6 +609,15 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
+                if forced(b) || storage {
+                    let why = if name == "CdotConstraintLevel" {
+                        CompiledDecline::Generation("an action-level or temporal form as a value")
+                    } else {
+                        CompiledDecline::Effects
+                    };
+                    assert_declined(&at, out.status.code(), &v, why);
+                    continue;
+                }
                 assert_eq!(out.status.code(), Some(12), "{at}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}");
                 assert_eq!(stopped(&v), totals, "{at}");
@@ -596,6 +628,9 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
                 // TLC stops before the disjunct after the failing one prints
                 assert_eq!(v["prints"], json!([]), "{at}");
             }
+        }
+        if b == "interp" {
+            continue;
         }
         for extra in &safety[2..] {
             let _ = std::fs::remove_dir_all(spill);
@@ -614,13 +649,7 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("SafeFirst {b} {extra:?}: {v}");
-            assert_eq!(out.status.code(), Some(1), "{at}");
-            assert_eq!(v["prints"], json!([]), "{at}");
-            let m = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                m.contains("--compact and --spill check out of TLC's order"),
-                "{at}"
-            );
+            assert_declined(&at, out.status.code(), &v, CompiledDecline::Effects);
         }
     }
 }
@@ -677,7 +706,7 @@ fn a_register_writing_step_recounts_the_branch_it_took() {
             let v = json(&out);
             let at = format!("{name} {b}: {v}");
             if forced(b) {
-                Decline::RegisterOrder.assert(&at, out.status.code(), &v);
+                Decline::Effects.assert(&at, out.status.code(), &v);
                 continue;
             }
             let (generated, distinct, _, depth) = totals;

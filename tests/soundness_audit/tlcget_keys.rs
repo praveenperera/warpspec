@@ -5,7 +5,8 @@
 //! read and refused an invariant holding it beside a CONSTRAINT, and refused a runtime one
 //! everywhere
 
-use crate::gen_error_class::{Answer, EVERY_BACKEND};
+use crate::evaluation_order::{Decline, assert_declined};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::support::{BACKENDS, check, modes, write_spec};
 
 /// The module `name` whose definitions `defs` read `TLCGet(key)`, where `@K@` stands
@@ -92,6 +93,16 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
     for (site, defs, cfg, error, bfs, counts, dfid, dfid_counts, trace) in sites {
         for (kind, key) in keys {
             let name = format!("Get{kind}{site}");
+            let decline = match (site, kind) {
+                ("Kept" | "Pruned" | "ActionConstraint", _) => {
+                    Decline::Runner("unsupported construct in compiled model")
+                }
+                (_, "Negative") => Decline::Generation("a negative TLC register"),
+                ("Constraint", "StateBool" | "StateSet") => {
+                    Decline::Generation("a register key known only at run time")
+                }
+                _ => Decline::Generation("a register key that is neither an integer nor a string"),
+            };
             let (tla, cfg) = write_spec(
                 dir.path(),
                 &name,
@@ -105,11 +116,19 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
                     }
                     let (code, v) = check(&tla, &cfg, backend, &mode);
                     let at = format!("{name} {mode:?} {backend}");
+                    if forced(backend) || !mode.is_empty() {
+                        assert_declined(&at, code, &v, decline);
+                        continue;
+                    }
                     Answer::new(bfs, counts).trace(trace).assert(&at, code, &v);
                     assert_eq!(v["error"]["kind"], error, "{at}: {v}");
                 }
                 let (code, v) = check(&tla, &cfg, backend, &["--dfid".into(), "3".into()]);
                 let at = format!("{name} dfid {backend}");
+                if forced(backend) {
+                    assert_declined(&at, code, &v, decline);
+                    continue;
+                }
                 // TLC prints no depth here
                 let depth = v["stats"]["depth"].as_u64().expect(&at);
                 let answer = Answer::new(dfid, (dfid_counts.0, dfid_counts.1, depth))
@@ -140,6 +159,10 @@ fn a_key_that_prints_is_evaluated_once() {
     );
     for backend in EVERY_BACKEND {
         let (code, v) = check(&tla, &cfg, backend, &[]);
+        if forced(backend) {
+            crate::gen_error_class::Decline::Effects.assert(backend, code, &v);
+            continue;
+        }
         let answer = Answer::new(0, (1, 2, 1)).prints(&["<<\"c\", 1>>  \"-Dnope\""]);
         answer.assert(backend, code, &v);
     }

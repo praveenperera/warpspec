@@ -12,6 +12,7 @@ use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 use super::super::analysis::ExceptUpdate;
 use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
+use super::entries::Evaluated;
 use super::value::Demand;
 use super::{Mode, Raising, Spec, St};
 
@@ -46,13 +47,25 @@ pub struct Frame<'a> {
     /// Deterministic identity allocated by [`super::Spec`], or unset for synthetic frames built
     /// purely for read-only analysis until promoted by [`track_env`]
     id: OnceCell<FrameId>,
-    pub slots: Vec<Bound<'a>>,
+    evaluation: Evaluation,
+    pub(super) slots: Vec<Bound<'a>>,
     /// Where the values of the frame come from
     pub(super) from: Source<'a>,
     pub next: Env<'a>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Evaluation {
+    ActionLet,
+    MayShare,
+}
+
 impl Frame<'_> {
+    /// An action LET evaluates its definition anew, unlike a value LET
+    pub(super) fn evaluates_per_use(&self) -> bool {
+        self.evaluation == Evaluation::ActionLet
+    }
+
     /// The frame's deterministic specialization identifier, or none if untracked
     pub(super) fn id(&self) -> Option<FrameId> {
         self.id.get().copied()
@@ -73,15 +86,21 @@ pub(crate) enum Source<'a> {
 
 /// What a local name stands for
 #[derive(Clone)]
-pub enum Bound<'a> {
+pub(super) enum Bound<'a> {
     /// A value
-    Val(CoreVal),
+    Val(Evaluated),
     /// An argument whose first value evaluation can change a later action walk
     Lazy(LazyArgument<'a>),
     /// An operator argument
     Op(Callable<'a>),
     /// A definition of the LET group whose frame holds it
     Let(&'a LetDef),
+}
+
+impl Bound<'_> {
+    pub(super) fn value(v: CoreVal) -> Self {
+        Self::Val(v.into())
+    }
 }
 
 /// All aliases of a parameter share its possible uses. Only a dominating
@@ -189,17 +208,47 @@ pub(super) fn push_from<'a>(
     slots: Vec<Bound<'a>>,
     from: Source<'a>,
 ) -> Env<'a> {
+    frame(ids, env, slots, from, Evaluation::MayShare)
+}
+
+fn frame<'a>(
+    ids: &mut FrameAlloc,
+    env: &Env<'a>,
+    slots: Vec<Bound<'a>>,
+    from: Source<'a>,
+    evaluation: Evaluation,
+) -> Env<'a> {
     Some(Rc::new(Frame {
         id: OnceCell::from(ids.next()),
+        evaluation,
         slots,
         from,
         next: env.clone(),
     }))
 }
 
+impl<'a> Spec<'a> {
+    /// Bind a LET walked for actions, not evaluated as a value
+    pub(super) fn action_let_env(&mut self, group: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
+        Evaluation::ActionLet.bind(&mut self.frames, group, env)
+    }
+}
+
+impl Evaluation {
+    pub(super) fn bind<'a>(self, ids: &mut FrameAlloc, g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
+        frame(
+            ids,
+            env,
+            g.defs.iter().map(Bound::Let).collect(),
+            Source::Unknown,
+            self,
+        )
+    }
+}
+
 /// `env` with the tracked frame of LET group `g`
 pub(super) fn let_frame<'a>(ids: &mut FrameAlloc, g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
-    push(ids, env, g.defs.iter().map(Bound::Let).collect())
+    Evaluation::MayShare.bind(ids, g, env)
 }
 
 /// `env` with an untracked frame for read-only shape analysis (`ShapeFrames`), never cached
@@ -216,6 +265,7 @@ pub(super) fn push_untracked_from<'a>(
 ) -> Env<'a> {
     Some(Rc::new(Frame {
         id: OnceCell::new(),
+        evaluation: Evaluation::MayShare,
         slots,
         from,
         next: env.clone(),
@@ -252,7 +302,7 @@ pub(super) fn track_env<'a>(ids: &mut FrameAlloc, env: &Env<'a>) {
 
 /// What `slot` names in `env`, with the environment whose innermost frame holds it, or none
 /// for a slot past the environment, which the resolver never writes
-pub fn lookup<'a>(env: &Env<'a>, slot: LocalSlot) -> Option<(Bound<'a>, Env<'a>)> {
+pub(super) fn lookup<'a>(env: &Env<'a>, slot: LocalSlot) -> Option<(Bound<'a>, Env<'a>)> {
     let mut at = env.clone();
     for _ in 0..slot.depth {
         at = at?.next.clone();
@@ -405,7 +455,7 @@ pub(super) struct LookupCtx<'a> {
 /// under a compatible [`LookupCtx`] has
 pub(super) struct Named {
     pub key: NamedKey,
-    pub value: CoreVal,
+    pub result: Evaluated,
 }
 
 impl Named {
@@ -438,7 +488,7 @@ impl Named {
             && *stage == want_stage
             && *phase == want_phase
             && raising.satisfies(want_raising)
-            && demand.satisfies(&self.value, want_demand)
+            && demand.satisfies(&self.result.value, want_demand)
             && primed.matches(st, changing)
     }
 }
@@ -524,7 +574,7 @@ mod tests {
                     changing: Some(false),
                 },
             },
-            value: dyn_val,
+            result: dyn_val.into(),
         };
         let base_ctx = LookupCtx {
             frame: f0,
@@ -701,7 +751,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
-            value: truth_val.clone(),
+            result: truth_val.clone().into(),
         };
         assert!(unprimed_bool.matches(&make_ctx(
             f0,
@@ -744,7 +794,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
-            value: one.clone(),
+            result: one.clone().into(),
         };
         assert!(entry_cached.matches(&make_ctx(
             f0,
@@ -780,7 +830,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
-            value: dynamic_val,
+            result: dynamic_val.into(),
         };
         assert!(non_bool.matches(&make_ctx(
             f0,
@@ -820,7 +870,7 @@ mod tests {
                     changing: None,
                 },
             },
-            value: two.clone(),
+            result: two.clone().into(),
         };
         assert!(primed_slot0.matches(&make_ctx(
             f0,
@@ -860,7 +910,7 @@ mod tests {
                     changing: Some(false),
                 },
             },
-            value: two,
+            result: two.into(),
         };
         assert!(primed_unassigned.matches(&make_ctx(
             f0,

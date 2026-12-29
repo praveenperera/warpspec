@@ -2,6 +2,7 @@
 
 use warpspec_abi::effect_gate::EffectEvent;
 use warpspec_abi::finalization::{SlotWriter, narrow_stat_u64};
+use warpspec_sema::builtin::{GetKey, Replay};
 use warpspec_sema::evaluation::{JavaOperator, OperatorSource, undefined_operator};
 use warpspec_tlc_value::LazySet;
 use warpspec_tlc_value::bags;
@@ -99,14 +100,21 @@ enum Chars {
 
 impl Machine<'_> {
     fn print_operand(&self, x: &Value) -> R<String> {
-        if x.has_opaque_lazy() {
-            return Err(Fault::unsupported(
-                "printing a lazy function or filter whose TLA+ text is not preserved",
-            ));
+        let opaque = x.has_opaque_lazy();
+        if opaque {
+            let mut filter = false;
+            value::visit_lazy_values(x, &mut |l| filter |= matches!(**l, Lazy::Filter(_)));
+            if filter {
+                return Err(Fault::unsupported(
+                    "printing a lazy filter whose TLA+ text is not preserved",
+                ));
+            }
         }
+        // tuple and record members are copied, but a set shares its members.
+        // materializing a function while printing affects only the handle the copy holds
         x.with_print_copy(self.budget(), |x, b| match x.to_tla_string(b) {
             Err(Fault::Unsupported(_))
-                if !self.expired() && self.limits.memory.stopped().is_none() =>
+                if !opaque && !self.expired() && self.limits.memory.stopped().is_none() =>
             {
                 Ok(x.to_string())
             }
@@ -762,28 +770,23 @@ impl<'p> Machine<'p> {
         let ev = |i: usize| self.eval(&args[i], env, cx);
         // TLC evaluates Java method arguments left to right before checking their types
         let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
-        if matches!(
-            bi,
-            BuiltinId::TlcGet
-                | BuiltinId::TlcSet
-                | BuiltinId::RandomElement
-                | BuiltinId::Print
-                | BuiltinId::PrintT
-                | BuiltinId::JavaTime
-        ) {
-            match self.effects() {
-                Effects::Run => {}
-                Effects::Deferred(Deferral::FixedRegisters) if bi == BuiltinId::TlcGet => {}
-                Effects::Deferred(at) => {
-                    // a witness can fail while computing the arguments, before a register
-                    // write is reached. Nested effects remain deferred
-                    if bi == BuiltinId::TlcSet
-                        && matches!(at, Deferral::Verification | Deferral::FixedRegisters)
-                    {
-                        both()?;
+        // EvaluatingValue wraps errors from Tool.eval inside TLCGetEval, unlike TLCSet
+        let get_key = || ev(0).map_err(Fault::wrapped);
+        match (bi.facts().replay(), self.effects()) {
+            (_, Effects::Run) | (Replay::Direct | Replay::Native, _) => {}
+            (Replay::ReadRegister, Effects::Deferred(Deferral::FixedRegisters)) => {}
+            (replay, Effects::Deferred(at)) => {
+                // Arguments can fail before the effect. Nested effects remain deferred.
+                if matches!(at, Deferral::Verification | Deferral::FixedRegisters) {
+                    if replay == Replay::ReadRegister {
+                        get_key()?;
+                    } else {
+                        for arg in args {
+                            self.eval(arg, env, cx)?;
+                        }
                     }
-                    return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
                 }
+                return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
             }
         }
         let int = |n, op: &dyn Fn() -> String| self.prog.integers.checked(n, op).map(Value::Int);
@@ -1137,12 +1140,19 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
-                self.print_line(vec![self.print_operand(&out)?, self.print_operand(&v)?])?;
+                let out = self
+                    .print_operand(&out)
+                    .map_err(|f| self.leaves_method(f))?;
+                let text = self.print_operand(&v).map_err(|f| self.leaves_method(f))?;
+                self.print_line(vec![out, text])?;
                 Ok(v)
             }
             BuiltinId::PrintT => {
                 let out = ev(0)?;
-                self.print_line(vec![self.print_operand(&out)?])?;
+                let out = self
+                    .print_operand(&out)
+                    .map_err(|f| self.leaves_method(f))?;
+                self.print_line(vec![out])?;
                 Ok(Value::TRUE)
             }
             BuiltinId::Assert => {
@@ -1159,7 +1169,7 @@ impl<'p> Machine<'p> {
             // TLC raises both errors from its TLCGetEval override, which reach it as a runtime
             // exception (exit 75 in Next) rather than a module EvalException: an argument that
             // is no string or nonnegative integer, and a register never set
-            BuiltinId::TlcGet => match ev(0)? {
+            BuiltinId::TlcGet => match get_key()? {
                 // a partial witness cannot reconstruct counters or worker context
                 ref key
                     if self.effects() == Effects::Deferred(Deferral::FixedRegisters)
@@ -1296,7 +1306,9 @@ impl<'p> Machine<'p> {
                         "TLCGet(\"diameter\") outside a breadth-first search",
                     )),
                 },
-                Value::Str(s) if !TLC_KEYS.contains(&s.as_str()) => Err(undefined_get(s.as_str())),
+                Value::Str(s) if GetKey::literal(s.as_str()).is_none() => {
+                    Err(undefined_get(s.as_str()))
+                }
                 v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
                 v => Err(invalid_get_key(&v)),
             },
@@ -2279,24 +2291,6 @@ fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
     )
 }
 
-/// The strings `TLCGetSet.TLCGetStringValue` gives a value, beside a named register and a Java
-/// system property. TLC raises that any other is undefined
-const TLC_KEYS: [&str; 13] = [
-    "action",
-    "all",
-    "all:named",
-    "config",
-    "diameter",
-    "distinct",
-    "duration",
-    "generated",
-    "level",
-    "queue",
-    "revision",
-    "spec",
-    "stats",
-];
-
 /// TLC's `EvalException(2145)` for a key that holds nothing where it is read
 fn undefined_get(key: &str) -> Fault {
     Fault::Method(format!("TLCGet({key}) was undefined."))
@@ -2470,6 +2464,46 @@ mod tests {
     use crate::eval::stack_for;
     use crate::load::{LoadMode, Options, load};
     use std::path::Path;
+
+    #[test]
+    fn witness_verification_defers_prints_with_valid_arguments() {
+        use warpspec_sema::hir::Literal;
+
+        let int = |n| Expr::new(ExprKind::Lit(Literal::Int(n)));
+        let args = [int(1)];
+        let nested = [
+            Expr::new(ExprKind::Builtin(BuiltinId::PrintT, vec![int(1)])),
+            int(2),
+        ];
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SimClosures");
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &Options::default(),
+            LoadMode::Simulate { seed: None },
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        for at in [Deferral::Verification, Deferral::FixedRegisters] {
+            let _deferred = m.defer_as(at);
+            for (builtin, args) in [
+                (BuiltinId::PrintT, args.as_slice()),
+                (BuiltinId::Print, nested.as_slice()),
+            ] {
+                assert!(matches!(
+                    m.builtin(builtin, args, &None, &Ctx::CONSTANT),
+                    Err(Fault::Unsupported(reason)) if reason == "PrintT in compiled witness verification"
+                ));
+            }
+            assert_eq!(m.output.prints.len(), 0);
+        }
+    }
 
     #[test]
     fn big_union_lists_symbolic_permutations_under_the_machine_limit() {

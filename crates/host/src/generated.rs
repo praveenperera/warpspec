@@ -3153,9 +3153,12 @@ impl WithModel for ClaimSearch<'_> {
             SearchExit::Stopped(EngineStop {
                 reason: Stop::Unsettled { .. } | Stop::Internal { .. },
                 ..
-            }) => outcome,
+            }) if seen.walk_fault.is_none() => outcome,
             other => match meta.intern.and_then(|h| (h.unanswered)()) {
-                Some(why) => why.into_stop(Progress::Unavailable),
+                Some(why) => {
+                    seen.walk_fault = None;
+                    why.into_stop(Progress::Unavailable)
+                }
                 None => other,
             },
         };
@@ -3168,8 +3171,8 @@ impl WithModel for ClaimSearch<'_> {
                 Stop::Fork { .. } => meta.intern.map(|h| (h.export)()),
                 _ => None,
             };
-            return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
-                .with_state(arena, None));
+            return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
+                .with_state(arena, None).with_walk_fault(seen.walk_fault);
         }
         // the search records the index it ended with wherever it opened a checkpoint
         let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));

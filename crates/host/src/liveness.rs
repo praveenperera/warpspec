@@ -1190,14 +1190,8 @@ fn step_path<P: Spec>(g: &Graph, property: &'static str, from: u32, to: StepTo<P
 /// ([`atom_error`])
 fn atom_raised<P: Spec>(raised: AtomRaised<P::St>, src: u32, g: Rec, tot: &Totals, start: Instant, text: Option<&mut Option<String>>, mem: &Mem) -> Result<Value> {
     let (base, code) = (raised.base::<P>(), raised.code);
-    let fault = raised.fault::<P>();
-    if let Some(Fault::Overflow) = fault {
-        return Err(crate::check_order::atom_trap_stop::<P>(base, code, None));
-    }
-    if let Some(Fault::Trap(reason)) = fault {
-        return Err(crate::check_order::atom_trap_stop::<P>(base, code, Some(reason)));
-    }
-    let Some(kind) = raised_name(fault) else {
+    let fault = crate::check_order::PredicateFault::from(raised.fault::<P>());
+    let Some(kind) = fault.raised::<P>(base, code)? else {
         return atom_error::<P>(base, code, false).map(|()| unreachable!("a nonzero code is an error"));
     };
     let name = atom_name::<P>(base, code);
@@ -1227,21 +1221,10 @@ fn atom_raised<P: Spec>(raised: AtomRaised<P::St>, src: u32, g: Rec, tot: &Total
     Ok(out)
 }
 
-/// Stops the run as an encoding overflow when a state atom that failed on an initial state
-/// actually left warpspec's encoding (such as a cut-short sequence), so a wider layout may
-/// check it rather than reporting a false temporal or property evaluation error
-fn init_atom_overflow<P: Spec>(item: crate::init_order::Item, code: u32) -> Result<()> {
-    if let crate::init_order::Item::Kept(i) = item
-        && let Some(k) = code.checked_sub(1)
-        && let Some(s) = P::init().get(i)
-    {
-        match Fault::from_code(P::atom_fault(s, s, k)) {
-            Some(Fault::Overflow) => return Err(crate::check_order::atom_trap_stop::<P>(0, code, None)),
-            Some(Fault::Trap(reason)) => return Err(crate::check_order::atom_trap_stop::<P>(0, code, Some(reason))),
-            _ => {}
-        }
-    }
-    Ok(())
+fn init_atom_raised<P: Spec>(item: crate::init_order::Item, code: u32) -> Result<Option<warpspec_abi::RaisedKind>> {
+    let crate::init_order::Item::Kept(i) = item else { return Ok(None) };
+    let Some(s) = P::init().get(i) else { return Ok(None) };
+    crate::check_order::PredicateFault::initial::<P>(s, code).raised::<P>(0, code)
 }
 
 /// What a run with a liveness pass reports when Init's walk ([`crate::init_order::live_init`])
@@ -1273,7 +1256,7 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
         LiveInit::Failed(stop) => match stop.fail {
             Live::Safety(f) => check_init::<P>(crate::init_order::Stop { at: stop.at, item: stop.item, fail: f }).map(|()| None),
             Live::Error(code) => {
-                init_atom_overflow::<P>(stop.item, code)?;
+                init_atom_raised::<P>(stop.item, code)?;
                 Err(stop.property_error::<P>(code).into())
             }
             Live::Property(k) => {
@@ -1285,17 +1268,9 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
             }
         },
         LiveInit::Raised { atom, replay, cutoff } => {
-            init_atom_overflow::<P>(atom.item, atom.fail)?;
-            let name = live.atom_names.get(atom.fail as usize - 1).copied().unwrap_or("?");
-            let mut raised = None;
+            let raised = init_atom_raised::<P>(atom.item, atom.fail)?;
+            let name = atom_name::<P>(0, atom.fail);
             let mut first = None;
-            if let crate::init_order::Item::Kept(i) = atom.item
-                && let Some(s) = P::init().get(i)
-                && let Some(k) = atom.fail.checked_sub(1)
-                && let Some(r) = raised_name(Fault::from_code(P::atom_fault(s, s, k)))
-            {
-                raised = Some(r);
-            }
             let mut rendered = None;
             // TLC prints the atom's error once, then computes Init again with every check
             // forced: a false check there it reports with its state, and an error raised there
@@ -1327,7 +1302,7 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
                             return check_init_with::<P>(crate::init_order::Stop { at: r.at, item: r.item, fail: f }, Some(cutoff)).map(|()| None);
                         }
                         (LiveFail::Check(Live::Error(code)) | LiveFail::Temporal(code), _) => {
-                            init_atom_overflow::<P>(r.item, code)?;
+                            init_atom_raised::<P>(r.item, code)?;
                             return Err(crate::init_order::PropertyError::at::<P>(code, cutoff).into());
                         }
                     }
@@ -1614,7 +1589,7 @@ fn explore<P: Spec>(
     // another order
     let prints = P::meta().runtime.is_some_and(|r| r.prints) || crate::rt::init_prints();
     if let Some(LiveInit::Raised { atom, .. }) = end {
-        init_atom_overflow::<P>(atom.item, atom.fail)?;
+        init_atom_raised::<P>(atom.item, atom.fail)?;
         if prints {
             return Err(color_eyre::Report::new(crate::HostStop::need_skip_liveness(
                 INIT_REPLAY_PRINTS,

@@ -102,6 +102,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn intermediate_counts_have_no_successor() {
+        for count in [1, 2, MULT_MAX] {
+            let raw = pack_build(BuildOutcome::Intermediate, count);
+            let build = decode_build(raw);
+            assert_ne!(raw, DISABLED);
+            assert_eq!(build.outcome, BuildOutcome::Intermediate);
+            assert_eq!(build.copies, count);
+            assert!(!build.stops_search());
+        }
+        assert_eq!(decode_build(DISABLED).copies, 0);
+        assert!(decode_build(pack_build(BuildOutcome::Intermediate, MULT_MAX + 1)).fork_overflow);
+    }
+
+    #[test]
     fn packed_build_round_trip_and_overflow_semantics() {
         for outcome in [
             BuildOutcome::Built,

@@ -176,8 +176,11 @@ fn a_pruned_initial_state_fails_only_where_init_lists_it() {
         // a VIEW checks in exact storage only, as --compact refuses it
         let mut runs = vec![(&view_tla, &view_cfg, vec![])];
         runs.extend(storage(arg(&spill)).map(|m| (&plain_tla, &plain_cfg, m)));
-        for backend in BACKENDS {
+        for backend in crate::gen_error_class::EVERY_BACKEND {
             for (tla, cfg, mode) in &runs {
+                if backend == "interp" && !mode.is_empty() {
+                    continue;
+                }
                 let at = format!("{name} {backend} {mode:?} {}", arg(cfg));
                 let (code, v) = check(arg(tla), arg(cfg), backend, mode, arg(&spill));
                 // TLC: B on the kept x = 0, which Init lists before the pruned x = 2 failing A
@@ -185,11 +188,14 @@ fn a_pruned_initial_state_fails_only_where_init_lists_it() {
                     assert_eq!(code, Some(75), "{at}: {v}");
                     assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
                     assert_eq!(v["error"]["invariant"], "B", "{at}: {v}");
+                    assert_eq!(crate::harness::continued_counts(&v), (1, 1, 1), "{at}: {v}");
+                    assert!(v["trace"].is_null(), "{at}: {v}");
+                    assert_eq!(v["prints"], json!([]), "{at}: {v}");
                 } else {
                     assert_eq!(code, Some(12), "{at}: {v}");
                     assert_eq!(v["violation"], json!({"property": "B"}), "{at}: {v}");
+                    assert_eq!(trace_xs(&v), [json!(0)], "{at}: {v}");
                 }
-                assert_eq!(trace_xs(&v), [json!(0)], "{at}: {v}");
             }
         }
     }
@@ -215,14 +221,19 @@ fn an_invariant_error_on_the_first_initial_state_stops_before_a_later_violation(
     );
     let mut runs = vec![(&view_tla, &view_cfg, vec![])];
     runs.extend(storage(arg(&spill)).map(|m| (&plain_tla, &plain_cfg, m)));
-    for backend in BACKENDS {
+    for backend in crate::gen_error_class::EVERY_BACKEND {
         for (tla, cfg, mode) in &runs {
+            if backend == "interp" && !mode.is_empty() {
+                continue;
+            }
             let at = format!("{backend} {mode:?} {}", arg(cfg));
             let (code, v) = check(arg(tla), arg(cfg), backend, mode, arg(&spill));
             // TLC: B's evaluation error on x = 0, before A fails on x = 2
             assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["error"]["invariant"], "B", "{at}: {v}");
-            assert_eq!(trace_xs(&v), [json!(0)], "{at}: {v}");
+            assert_eq!(crate::harness::continued_counts(&v), (1, 1, 1), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+            assert_eq!(v["prints"], json!([]), "{at}: {v}");
         }
     }
 }

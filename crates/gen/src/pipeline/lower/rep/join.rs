@@ -1,0 +1,109 @@
+use super::Kind;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Form {
+    Scalar(Kind),
+    Handle,
+    Bits(Kind),
+    Mask(usize),
+    Members(u32),
+    Sequence(u32),
+    Tuple,
+    Record,
+    Function,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Join {
+    Left,
+    Right,
+    Members(usize),
+    Sequence(u32),
+    Structural,
+    Incompatible,
+}
+
+pub(in crate::pipeline::lower) fn symbol_offset(source: Kind, models: u32) -> Option<u32> {
+    match source {
+        Kind::Model => Some(0),
+        Kind::Str => Some(models),
+        Kind::Bool | Kind::Int | Kind::Symbol => None,
+    }
+}
+
+pub(in crate::pipeline::lower) fn rank<T: Eq>(domain: &[T], value: &T) -> Option<usize> {
+    let mut i = 0;
+    while i < domain.len() {
+        if domain[i] == *value {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn covers<T: Eq>(target: &[T], source: &[T]) -> bool {
+    if source.len() > target.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < source.len() {
+        if rank(target, &source[i]).is_none() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(super) fn masks<T: Eq>(a: &[T], b: &[T]) -> Join {
+    if covers(a, b) {
+        Join::Left
+    } else if covers(b, a) {
+        Join::Right
+    } else {
+        decide(Form::Mask(a.len()), Form::Mask(b.len()), false)
+    }
+}
+
+pub(super) fn decide(a: Form, b: Form, allow_handle: bool) -> Join {
+    use Form::*;
+    use Join::{Incompatible, Left, Right, Structural};
+    match (a, b) {
+        (Handle, _) if allow_handle => Left,
+        (_, Handle) if allow_handle => Right,
+        (Scalar(x), Scalar(y)) | (Bits(x), Bits(y)) if x == y => Left,
+        (Scalar(Kind::Symbol), Scalar(Kind::Str | Kind::Model)) => Left,
+        (Scalar(Kind::Str | Kind::Model), Scalar(Kind::Symbol)) => Right,
+        (Members(0), Bits(_) | Mask(_) | Members(_)) => Right,
+        (Bits(_) | Mask(_) | Members(_), Members(0)) => Left,
+        (Mask(x), Mask(y)) => Join::Members(x.max(y)),
+        (Mask(x), Members(n)) | (Members(n), Mask(x)) => Join::Members(x.max(n as usize)),
+        (Members(m), Members(n)) => Join::Members(m.max(n) as usize),
+        (Sequence(0), Sequence(_) | Function) => Right,
+        (Sequence(_) | Function, Sequence(0)) => Left,
+        (Sequence(m), Sequence(n)) => Join::Sequence(m.max(n)),
+        (Tuple, Tuple | Sequence(_))
+        | (Sequence(_), Tuple)
+        | (Record, Record)
+        | (Function, Function) => Structural,
+        _ => Incompatible,
+    }
+}
+
+pub(in crate::pipeline::lower) fn ranks<T: Eq>(
+    source: &[T],
+    target: &[T],
+    mut emit: impl FnMut(usize, usize),
+) {
+    let mut i = 0;
+    while i < source.len() {
+        if let Some(j) = rank(target, &source[i]) {
+            emit(i, j);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(kani)]
+mod proofs;

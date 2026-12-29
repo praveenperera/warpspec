@@ -225,6 +225,16 @@ fn execute(
                 Ok(p) => p,
                 Err(e) => {
                     let reason = super::lower_decline(e)?;
+                    if let DeclineReason::Encoding { name, limit } = &reason
+                        && (cpu != Cpu::Auto
+                            || limit.source()
+                                == warpspec_gen::pipeline::types::LimitSource::Requested)
+                    {
+                        return Ok(report::Completion::Encoding {
+                            name: name.clone(),
+                            limit: limit.clone(),
+                        });
+                    }
                     if matches!(
                         reason,
                         DeclineReason::Budget {
@@ -306,6 +316,41 @@ fn execute(
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
         Err(Run::NoCargo) => return Ok(crate::report::Completion::NoCargo),
     };
+    if let Some(fault) = exit.walk_fault() {
+        let names = match &exec_model {
+            super::ExecModel::Compiled(p) => {
+                &p.lir()
+                    .ok_or_else(|| Stop::Fault("missing walk module".into()))?
+                    .meta
+                    .invariant_names
+            }
+            super::ExecModel::Cached(c) => &c.meta.invariant_names,
+        };
+        let which = &fault.which;
+        if fault.generated <= init_generated
+            || names.get(which.index as usize).map(String::as_str) != Some(which.name.as_str())
+        {
+            return Err(Stop::Fault(
+                "walk fault does not match the compiled model".into(),
+            ));
+        }
+        let finished = ready.walk()?;
+        if !matches!(&finished.report.verdict, interp::Verdict::InvariantError {
+            invariant, at: interp::InvariantErrorAt::Successor(_), ..
+        } if invariant == which.name.as_str())
+            || !finished.simulation.as_ref().is_some_and(|simulation| {
+                let replay = &simulation.stats;
+                replay.initial == Some((init_generated, init_generated))
+                    && replay.states_generated == fault.generated
+                    && replay.failing_trace == Some(fault.behavior)
+            })
+        {
+            return Err(Stop::Fault(
+                "walk invariant error disagrees with replay".into(),
+            ));
+        }
+        return Ok(report::Completion::finished(finished));
+    }
     if !matches!(exit.claim().outcome(), SearchExit::Stopped(_)) {
         exec_model
             .install_arena(exit.take_arena().as_deref())
@@ -345,8 +390,7 @@ fn execute(
         && !input.startup.had_effects
         && !ready.startup_observed_run_config()
         && input.output.prints.is_empty()
-        && input.plan.alias.is_none()
-        && input.plan.postconditions.is_empty()
+        && !ready.has_user_finalizers()
         && !exec_model.has_runtime()
         && !ready.needs_tlc_runtime()
         && !ready.writes_behavior_files()
@@ -389,6 +433,9 @@ fn execute(
         ))
     })
     .flatten();
+    if let Some(why) = super::before_decode(&ready, &exec_model, cpu == Cpu::Auto) {
+        return retry(ready, Retry::Unsettled(why), output);
+    }
     let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
     if matches!(finished.report.verdict, warpspec_interp::Verdict::Passed)
         && effects.is_unclaimed()

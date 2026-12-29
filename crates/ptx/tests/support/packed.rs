@@ -12,7 +12,7 @@ use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason, ProbePlatform,
     compile, lower::LowerError,
 };
-use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, Stop, startup};
+use warpspec_interp::{CompileDecline, Limits, Options, RunConfig, StartupOutcome, Stop, startup};
 use warpspec_lir::{GpuModule, ProbeModule, VerifiedModule};
 
 // compile GPU fixtures with the GPU target so the compiler emits packed GPU LIR directly
@@ -183,6 +183,7 @@ fn stage_source(name: &str) -> (Option<tempfile::TempDir>, PathBuf, PathBuf) {
 #[derive(Debug)]
 pub enum Refusal {
     ExpectedStartupStop(String),
+    Snapshot(CompileDecline),
     Compiler(DeclineReason),
 }
 
@@ -190,6 +191,7 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ExpectedStartupStop(why) => write!(f, "expected startup stop: {why}"),
+            Self::Snapshot(why) => write!(f, "snapshot: {why}"),
             Self::Compiler(why) => write!(f, "compiler: {why}"),
         }
     }
@@ -227,11 +229,10 @@ pub fn recorded_policies(name: &str) -> Result<CompiledPolicies, Refusal> {
             let StartupOutcome::Ready(ready) = outcome else {
                 panic!("{name}: startup settled before search");
             };
-            let snapshot = ready
-                .snapshot()
-                .unwrap_or_else(|err| panic!("{name}: snapshot failed: {err:?}"));
             let build = |request| {
-                let input = snapshot
+                let input = ready
+                    .snapshot()
+                    .map_err(|why| Refusal::Snapshot(why.clone()))?
                     .compiler_input(request)
                     .unwrap_or_else(|err| panic!("{name}: compiler_input failed: {err:?}"));
                 compile(&input, options).map_err(|e| match e {
@@ -286,7 +287,7 @@ struct Catalog {
 // models checked beside those in `model/gen`; `source` finds each one's spec and config.
 // `wide_fork` is omitted because without fork-count collapsing its 2^30 copies exceed the
 // simulator's fuel budget; `trace_sim` tests the fork-overflow ABI via a verified LIR module
-const FIXTURES: [&str; 27] = [
+const FIXTURES: &[&str] = &[
     "abi_faults",
     "cdot_sites",
     "generated_site",
@@ -303,6 +304,8 @@ const FIXTURES: [&str; 27] = [
     "ordered_cut",
     "ordered_trace",
     "packed_queue",
+    "temporary_masks",
+    "pruned_builtin",
     "pruned_cup",
     "pruned_family",
     "pruning_fault",
@@ -333,7 +336,7 @@ fn catalog() -> &'static Catalog {
             .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
             .collect();
         assert!(checked.len() >= 30, "{checked:?}");
-        checked.extend(FIXTURES.map(str::to_owned));
+        checked.extend(FIXTURES.iter().copied().map(str::to_owned));
         checked.sort();
         checked.dedup();
         for name in checked {
@@ -409,6 +412,8 @@ fn catalog() -> &'static Catalog {
             "ordered_cut",
             "ordered_trace",
             "packed_queue",
+            "temporary_masks",
+            "pruned_builtin",
             "pruned_cup",
             "pruned_family",
             "pruning_fault",

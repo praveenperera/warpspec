@@ -1,7 +1,7 @@
 //! Canonical TLC value representation, ordering, equality, membership, and lazy sets
 //! re-exported from [`warpspec_value`] and [`warpspec_sema`].
 
-use std::cell::Cell;
+use std::cell::OnceCell;
 
 pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
@@ -54,6 +54,19 @@ pub(crate) fn can_reuse(v: &Value) -> bool {
     stable
 }
 
+/// Whether listing this set can change the order or multiplicity of its keys
+pub(crate) fn unstable_walk(set: &Lazy) -> bool {
+    matches!(
+        set,
+        Lazy::Union(_)
+            | Lazy::Perms(_)
+            | Lazy::Cup(..)
+            | Lazy::Filter(_)
+            | Lazy::FailedFilter(..)
+            | Lazy::Unreduced(..)
+    )
+}
+
 /// Only reuse a completed walk with stable enumeration order and no lazy
 /// objects in its output. A union can lose duplicates when TLC lists it
 pub(crate) fn can_reuse_filter(base: &Value, xs: &Items<Value>) -> bool {
@@ -68,13 +81,7 @@ pub(crate) fn can_reuse_filter(base: &Value, xs: &Items<Value>) -> bool {
                     Lazy::Unreduced(items, _, Origin::Enum) => {
                         items.len() <= 1 || l.sorted_literal().is_some()
                     }
-                    Lazy::Union(_)
-                    | Lazy::Perms(_)
-                    | Lazy::Cup(..)
-                    | Lazy::Filter(_)
-                    | Lazy::FailedFilter(..)
-                    | Lazy::Unreduced(..) => false,
-                    _ => true,
+                    set => !unstable_walk(set),
                 },
                 _ => true,
             };
@@ -174,8 +181,28 @@ use warpspec_tlc_value::{Carried, Obligation, ObligationSet, Site, Unmet};
 pub(crate) struct PendingFunction<T> {
     site: Site,
     entry: Carried<T>,
-    // a conversion can require a refusal, but never supplies a later answer
-    materialized: Cell<bool>,
+    conversion: OnceCell<Conversion>,
+}
+
+/// A whole-function comparison does not prove that normalization preserved the key walk
+#[derive(Clone)]
+pub(crate) enum Conversion {
+    Indexed(Value),
+    WholeOnly(Value),
+}
+
+impl Conversion {
+    pub(crate) fn graph(&self) -> &Value {
+        match self {
+            Self::Indexed(v) | Self::WholeOnly(v) => v,
+        }
+    }
+}
+
+/// Evidence for a use that observes the function's keys rather than the whole graph
+pub(crate) enum FunctionView<'a, T> {
+    Lambda(&'a T),
+    Graph(&'a Value),
 }
 
 impl<T> PendingFunction<T> {
@@ -184,35 +211,41 @@ impl<T> PendingFunction<T> {
         Self {
             entry: Carried::new(entry, ObligationSet::one(Obligation::Forced(site.clone()))),
             site,
-            materialized: Cell::new(false),
+            conversion: OnceCell::new(),
         }
     }
 
-    /// Once TLC can use the graph, the original bounds and body no longer
-    /// determine how it selects keys or represents the domain
-    pub(crate) fn unconverted(&self, what: &str) -> R<&T> {
-        if self.materialized.get() {
-            return Err(Fault::unsupported(format!(
-                "{what} after the function was converted to a graph"
-            )));
+    pub(crate) fn view(&self) -> R<FunctionView<'_, T>> {
+        match self.conversion.get() {
+            None => Ok(FunctionView::Lambda(self.entry.value())),
+            Some(Conversion::Indexed(v)) => Ok(FunctionView::Graph(v)),
+            Some(Conversion::WholeOnly(_)) => Err(Fault::unsupported(
+                "using converted function keys whose walk may reorder or repeat",
+            )),
         }
-        Ok(self.entry.value())
     }
 
-    /// GC must retain the captures for repeated whole-function conversions
-    pub(crate) fn gc_entry(&self) -> &T {
+    pub(crate) fn entry(&self) -> &T {
         self.entry.value()
     }
 
-    pub(crate) fn mark_materialized(&self) {
-        self.materialized.set(true);
+    pub(crate) fn graph(&self) -> Option<&Value> {
+        self.conversion.get().map(Conversion::graph)
     }
 
-    pub(crate) fn update(self, what: &str, f: impl FnOnce(&mut T)) -> R<Self> {
-        self.unconverted(what)?;
+    pub(crate) fn converted(&self, conversion: Conversion) -> R<()> {
+        self.conversion
+            .set(conversion)
+            .map_err(|_| Fault::Internal("recursive function conversion".into()))
+    }
+
+    pub(crate) fn update(self, f: impl FnOnce(&mut T)) -> R<Self> {
+        if let FunctionView::Graph(_) = self.view()? {
+            return Err(Fault::Internal("lazy update of a converted graph".into()));
+        }
         Ok(Self {
             site: self.site,
-            materialized: self.materialized,
+            conversion: OnceCell::new(),
             entry: self.entry.map(|mut entry| {
                 f(&mut entry);
                 entry
@@ -306,23 +339,26 @@ mod tests {
     }
 
     #[test]
-    fn conversion_blocks_lazy_updates_but_not_another_full_build() {
+    fn conversion_proves_whole_and_indexed_uses_separately() {
         let function = PendingFunction::new(41);
-        function.mark_materialized();
+        let copy = function.clone();
+        function
+            .converted(Conversion::WholeOnly(Value::Int(42)))
+            .unwrap();
+        assert!(matches!(function.graph(), Some(Value::Int(42))));
+        assert!(matches!(function.view(), Err(Fault::Unsupported(_))));
+        assert!(matches!(copy.view(), Ok(FunctionView::Lambda(41))));
+        copy.converted(Conversion::Indexed(Value::Int(43))).unwrap();
         assert!(matches!(
-            function.clone().update("EXCEPT", |x| *x += 1),
-            Err(Fault::Unsupported(_))
-        ));
-        assert!(matches!(
-            function.materialize(|x| Ok(Value::Int(x))),
-            Ok(Value::Int(41))
+            copy.view(),
+            Ok(FunctionView::Graph(Value::Int(43)))
         ));
     }
 
     #[test]
     fn forcing_a_copy_preserves_the_original_site_and_fault() {
         let function = PendingFunction::new(41);
-        let updated = function.clone().update("EXCEPT", |x| *x += 1).unwrap();
+        let updated = function.clone().update(|x| *x += 1).unwrap();
         assert!(matches!(
             updated.materialize(|x| Ok(Value::Int(x))),
             Ok(Value::Int(42))

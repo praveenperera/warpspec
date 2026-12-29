@@ -2,6 +2,7 @@
 
 use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprKind, LocalSlot, OpDef, OpId};
+use warpspec_tlc_value::val::ValueSources;
 use warpspec_tlc_value::{RuntimeClass, SelectMiss};
 
 use crate::diagnostic::ValueSource;
@@ -13,7 +14,7 @@ use crate::eval::lazy::Callable;
 use crate::eval::memo::Memo;
 use crate::eval::recursion::{EntryState, RecursiveFunction};
 use crate::eval::state_memo::Memoized;
-use crate::value::Value;
+use crate::value::{FunctionView, Value};
 
 /// The refusal of an undefined operator passed to an operator TLC computes in Java: the JVM
 /// fails to cast it to a value before the method runs, applied or not
@@ -36,7 +37,7 @@ impl<'p> Machine<'p> {
             Binding::Val(v) => Ok(v.clone()),
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
-                match memo.get_callable(cx, self.budget(), None) {
+                match memo.argument(cx, self.budget())? {
                     Some(Callable::Val(v, _)) => return Ok(v),
                     Some(Callable::Lambda {
                         binds,
@@ -44,9 +45,11 @@ impl<'p> Machine<'p> {
                         body,
                         env: lenv,
                         state,
+                        ..
                     }) => {
-                        let v =
-                            self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
+                        let v = self.function_body(|| {
+                            self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))
+                        })?;
                         self.lazy.built_early.set(true);
                         memo.put(cx, &v);
                         return Ok(v);
@@ -61,7 +64,7 @@ impl<'p> Machine<'p> {
                 if !d.params.is_empty() {
                     return Err(Fault::unsupported("an operator used as a value"));
                 }
-                let keep = from.keeps_definition(d);
+                let keep = memo.may_keep();
                 if keep {
                     match memo.get_callable(cx, self.budget(), Some(frame)) {
                         Some(Callable::Val(v, _)) => return Ok(v),
@@ -71,11 +74,13 @@ impl<'p> Machine<'p> {
                             body,
                             env: lenv,
                             state,
+                            ..
                         }) => {
-                            let v =
-                                self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
+                            let v = self.function_body(|| {
+                                self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))
+                            })?;
                             // TLC evaluates one an action walks again, under the control of this use
-                            if from.keeps_values() {
+                            if from.in_tlc_context() {
                                 self.lazy.built_early.set(true);
                             }
                             memo.put(cx, &v);
@@ -85,7 +90,11 @@ impl<'p> Machine<'p> {
                     }
                 }
                 let fenv = self.let_env(d, *from, frame);
-                let v = self.eval(&d.body, &fenv, cx)?;
+                let v = if matches!(d.body.kind, ExprKind::FuncCons(..)) {
+                    self.function_body(|| self.eval(&d.body, &fenv, cx))
+                } else {
+                    self.eval(&d.body, &fenv, cx)
+                }?;
                 if keep {
                     memo.put(cx, &v);
                 }
@@ -97,6 +106,16 @@ impl<'p> Machine<'p> {
                 }
                 _ => Err(Fault::unsupported("an operator used as a value")),
             },
+        }
+    }
+
+    fn function_body(&self, build: impl FnOnce() -> R<Value>) -> R<Value> {
+        // A lambda's body raises directly when FastTool builds its entries.
+        // The first initial invariant pass otherwise tracks sources for value operations.
+        if self.value_sources() == ValueSources::InitialInvariant {
+            self.fast_tool(build)
+        } else {
+            build()
         }
     }
 
@@ -126,6 +145,7 @@ impl<'p> Machine<'p> {
                     body,
                     env: None,
                     state,
+                    walk: Default::default(),
                 });
             }
             let body_mode = if op.rec_fn {
@@ -299,6 +319,7 @@ impl<'p> Machine<'p> {
                 body,
                 env,
                 state,
+                ..
             } => (binds, sets, body, env, state),
         };
         let key = self.function_key(args, env, cx)?;
@@ -541,6 +562,36 @@ impl<'p> Machine<'p> {
             FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
             FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
         };
+        let target = if let Callable::Val(Value::LazyFun(id), source) = target {
+            if self.prog.plan.view.is_none() && self.prog.plan.symmetry.is_none() {
+                return Err(Fault::unsupported(
+                    "an action through a stored unbuilt function",
+                ));
+            }
+            let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+            match pending.view()? {
+                FunctionView::Graph(_) => Callable::Val(Value::LazyFun(id), source),
+                FunctionView::Lambda(entry) => {
+                    // TLC walks the underlying body of an unconverted function.
+                    // Its value application and action walk disagree about pending EXCEPTs.
+                    if !entry.excepts.is_empty() {
+                        return Err(Fault::unsupported(
+                            "an action through a stored unbuilt function with pending EXCEPT updates",
+                        ));
+                    }
+                    Callable::Lambda {
+                        binds: entry.binds,
+                        sets: entry.sets.clone(),
+                        body: entry.body,
+                        env: entry.env.clone(),
+                        state: EntryState::Use,
+                        walk: Default::default(),
+                    }
+                }
+            }
+        } else {
+            target
+        };
         let Callable::Lambda {
             binds,
             sets,
@@ -548,14 +599,17 @@ impl<'p> Machine<'p> {
             env: fenv,
             // an action walks the entry on the step being built, not on the function's state
             state: _,
+            walk,
         } = target
         else {
             if matches!(
                 target,
-                Callable::Val(ref v, _) if v.runtime_class() == RuntimeClass::FcnLambda
+                Callable::Val(ref v, _)
+                    if !matches!(v, Value::LazyFun(_))
+                        && v.runtime_class() == RuntimeClass::FcnLambda
             ) {
                 return Err(Fault::unsupported(
-                    "an action through a stored unbuilt function",
+                    "an action through a stored unbuilt function without its closure",
                 ));
             }
             let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
@@ -563,6 +617,7 @@ impl<'p> Machine<'p> {
             };
             return Ok(ActionApplication::Value(v));
         };
+        walk.begin()?;
         let arg = self.function_key(args, env, cx)?;
         let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
             self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)

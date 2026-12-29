@@ -137,12 +137,13 @@ pub struct PropertyPrefix {
 }
 
 /// The step that closes a lasso's cycle, from its last state back to its first
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Closing {
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "action")]
+pub enum Closing<T = String> {
     /// The cycle is one state that repeats forever
     Stutter,
     /// A step named as warpspec prints it
-    Named(String),
+    Action(T),
 }
 
 /// An infinite counterexample: the stem, then the cycle repeated forever
@@ -407,15 +408,7 @@ fn parse_lasso(report: &Value, property: &str) -> Result<Parsed, String> {
     let back = field(lasso, "back_to").ok_or_else(|| "the lasso has no `back_to`".to_string())?;
     let target = field(back, "state").and_then(Value::as_u64);
     let closing = match step_action(back, target.map_or(0, |t| t as usize))? {
-        Some("Stuttering") => {
-            if cycle_steps.len() != 1 {
-                return Err(format!(
-                    "a stuttering lasso's cycle has {} states, not 1",
-                    cycle_steps.len()
-                ));
-            }
-            Closing::Stutter
-        }
+        Some("Stuttering") if cycle_steps.len() == 1 => Closing::Stutter,
         // a one-state cycle closes on its own state, which every `[A]_v` allows as a stutter,
         // so a name on it could never be checked; warpspec prints such a cycle as stuttering
         Some(name) if cycle_steps.len() == 1 => {
@@ -423,7 +416,7 @@ fn parse_lasso(report: &Value, property: &str) -> Result<Parsed, String> {
                 "a one-state cycle closes with {name}, not a stuttering step"
             ));
         }
-        Some(name) => Closing::Named(name.to_string()),
+        Some(name) => Closing::Action(name.to_string()),
         None => return Err("`back_to` names no action".into()),
     };
     let out = Lasso {

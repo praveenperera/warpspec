@@ -1,7 +1,7 @@
 //! TLC evaluation entry, application order and reuse of evaluated values
 
 use crate::Level;
-use crate::hir::{Expr, ExprKind, Lambda, LocalSlot, OpId, Ops};
+use crate::hir::{BuiltinId, Expr, ExprKind, Lambda, LocalSlot, OpId, Ops};
 use crate::overrides::{JavaOverride, OverrideEffect};
 
 /// How TLC handles the conjuncts after the last assignment in Next
@@ -126,6 +126,18 @@ pub enum Constructor {
 }
 
 impl Constructor {
+    /// Bounds known to be reducible without resolving names or evaluating operands
+    pub fn listed_bound(set: &Expr) -> bool {
+        // configuration sets name their members one by one
+        matches!(
+            set.kind,
+            ExprKind::Const(_)
+                | ExprKind::SetEnum(_)
+                | ExprKind::SetMap(..)
+                | ExprKind::Builtin(BuiltinId::Boolean | BuiltinId::Range, _)
+        )
+    }
+
     /// Classify the evaluated bounds before deciding whether to build any entries
     pub fn of(recursive: bool, reducible: impl IntoIterator<Item = bool>) -> Self {
         if recursive {

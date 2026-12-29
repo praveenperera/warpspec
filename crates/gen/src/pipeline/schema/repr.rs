@@ -17,7 +17,7 @@ use warpspec_value::canon::{CanonValue, Tree};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
-    Bounds, CompileOptions, DeclineReason, EncodingLimit, Sort, VarRepr, Width,
+    Bounds, CompileOptions, DeclineReason, EncodingLimit, LimitSource, Sort, VarRepr, Width,
 };
 
 /// A sequence length or set cardinality no fact bounds
@@ -265,9 +265,7 @@ fn open_seq_len(elem: Width, opts: &CompileOptions) -> u32 {
     per_word.saturating_mul(words).max(1)
 }
 
-/// Exact bounds determine the layout once. Only an explicitly fixed budget
-/// (`--int-bits`, `--seq-words`, `--set-cap`) under `--no-auto-widen` can refuse that
-/// layout, before any state is packed
+/// Check a fixed compiled layout before packing any state.
 pub(super) fn admit(
     name: &str,
     bounds: &Bounds,
@@ -289,6 +287,7 @@ pub(super) fn admit(
         ) if integers == IntegerPolicy::Math => {
             let available = opts.int_bits.unwrap_or(crate::DEFAULT_INT_BITS);
             (bits.bits() > available).then_some(EncodingLimit::Integer {
+                source: LimitSource::of(opts.int_bits),
                 bits: bits.bits(),
                 available,
             })
@@ -299,15 +298,19 @@ pub(super) fn admit(
             let available =
                 open_seq_len(*word_bits, opts).saturating_add(u32::from(opts.seq_cap_room));
             (*max_len > available).then_some(EncodingLimit::Sequence {
+                source: LimitSource::of(opts.seq_words),
                 len: *max_len,
                 available,
             })
         }
         (Bounds::SetCap { max_len, .. }, VarRepr::SparseSet { .. }) if *max_len != OPEN_LEN => {
             let len = *max_len;
-            (opts.set_cap)
-                .filter(|&available| len > available)
-                .map(|available| EncodingLimit::Set { len, available })
+            let available = opts.set_cap.unwrap_or(DEFAULT_SET_CAP);
+            (len > available).then_some(EncodingLimit::Set {
+                source: LimitSource::of(opts.set_cap),
+                len,
+                available,
+            })
         }
         // a budget bounds what a variable itself is, not what a function's values are
         (Bounds::Map { .. }, _) | (_, VarRepr::Map { .. }) => None,

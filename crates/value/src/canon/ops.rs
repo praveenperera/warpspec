@@ -643,11 +643,14 @@ pub fn filter<'s, S: Build + ?Sized, E: OpErr>(
 ) -> Result<S::Child, E> {
     let xs = set_members(s, v, "set filter")?;
     let mut out = Vec::with_capacity(xs.len());
-    for x in xs {
-        if p(s.child(x))? {
+    crate::entries::filter(
+        xs,
+        |x| p(s.child(x)),
+        |x| {
             out.push(x.clone());
-        }
-    }
+            Ok(())
+        },
+    )?;
     if out.len() == xs.len() {
         return Ok(s.own(v));
     }
@@ -661,10 +664,15 @@ pub fn map<'s, S: Build + ?Sized, E: OpErr>(
     mut f: impl FnMut(S::Ref<'s>) -> Result<S::Child, E>,
 ) -> Result<S::Child, E> {
     let xs = set_members(s, v, "set map")?;
-    let out = xs
-        .iter()
-        .map(|x| f(s.child(x)))
-        .collect::<Result<Vec<_>, E>>()?;
+    let mut out = Vec::with_capacity(xs.len());
+    crate::entries::map(
+        xs,
+        |x| f(s.child(x)),
+        |x| {
+            out.push(x);
+            Ok(())
+        },
+    )?;
     set(s, out)
 }
 

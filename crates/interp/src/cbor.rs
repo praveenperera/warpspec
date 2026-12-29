@@ -1,7 +1,24 @@
 //! CBOR adapter for budgeted interpreter values
-use crate::error::R;
-use crate::value::{Budget, Value};
+use crate::error::{Fault, R};
+use crate::value::{Budget, Interner, Value};
+
 pub(crate) use warpspec_tlc_value::cbor::decode_value as decode;
+
+/// Decodes FromCBOR's bytes at the Java method boundary.
+pub(crate) fn from_cbor(
+    bytes: &[u8],
+    interner: &Interner,
+    known_model: &dyn Fn(&str) -> bool,
+    budget: Budget<'_>,
+) -> R<Value> {
+    decode(bytes, "FromCBOR", interner, known_model, budget).map_err(|fault| match fault {
+        // Decoder diagnostics carry the operator prefix. Errors from comparing
+        // decoded TLC values directly have no prefix and keep their own class.
+        Fault::Eval(message) if message.starts_with("FromCBOR: ") => Fault::Module(message),
+        fault => fault,
+    })
+}
+
 /// The CBOR encoding of `v`, as `ToCBOR` gives it; `op` names the operator in error
 /// messages, such as `ToCBOR` or `CBORSerialize`
 pub(crate) fn encode(v: &Value, op: &str, budget: Budget<'_>) -> R<Vec<u8>> {

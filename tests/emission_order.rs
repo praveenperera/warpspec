@@ -92,7 +92,7 @@ impl Walked {
                 let kept = std::iter::repeat_n(state.to_vec(), copies as usize);
                 self.made.kept.extend(kept);
             }
-            Outcome::Pruned { code: 0 } => {}
+            Outcome::Intermediate | Outcome::Pruned { code: 0 } => {}
             Outcome::Pruned { code } => {
                 self.made.pruned.push(code);
                 self.left = true;
