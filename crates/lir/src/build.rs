@@ -4920,7 +4920,7 @@ pub(crate) fn func_has_sink_pruned(f: &Func) -> bool {
     found
 }
 
-fn block_diverges(b: &Block) -> bool {
+pub(crate) fn block_diverges(b: &Block) -> bool {
     !Flow::block(b).falls_through
 }
 

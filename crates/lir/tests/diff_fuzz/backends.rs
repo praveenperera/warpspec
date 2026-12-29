@@ -300,6 +300,7 @@ fn root() -> PathBuf {
 /// host CUDA prelude
 pub fn c_head(d: Dialect, words: u64) -> String {
     match d {
+        Dialect::Wgsl => unreachable!("C-family oracle"),
         Dialect::Msl => {
             let prelude: String =
                 std::fs::read_to_string(root().join("crates/metal/msl/prelude.metal"))
@@ -430,6 +431,7 @@ pub fn c_family(
     }
     let tu = format!("{}{code}\n{drv}", c_head(d, m.meta.words));
     let name = match d {
+        Dialect::Wgsl => unreachable!("C-family oracle"),
         Dialect::Msl => "cases-msl",
         Dialect::Cuda => "cases-cuda",
     };

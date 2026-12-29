@@ -14,11 +14,12 @@ pub mod pruned;
 pub mod rust_emit;
 pub mod traced;
 pub mod verify;
+pub mod wgsl;
 pub mod wire;
 
-pub use c::{Dialect, emit};
 pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;
+pub use gpu::Dialect;
 pub use meta::ModelMeta;
 pub use rust_emit::{
     EmittedFeatures, EmittedRust, PrunedDecoders, RustOptions, emit_rust, emit_rust_with,
@@ -31,6 +32,11 @@ pub use verify::{
 };
 
 pub use gpu::{DialectMismatch, Lowered, RunnableGpu};
+
+/// Emit source for a verified GPU model or probe.
+pub fn emit<P: Purpose>(module: &GpuModule<P>, dialect: Dialect) -> Result<String, Blocker> {
+    gpu::emit_model(module, "model", dialect, dialect.integer_limit()).map(|(code, _, _)| code)
+}
 
 /// Emit a model with all required checks and trace entry points for a verdict; models whose
 /// required liveness pass is unsupported or incompatible with GPU liveness (under `SYMMETRY`

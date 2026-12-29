@@ -59,12 +59,12 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// The backend that compiles a kernel lowered to `dialect`: MSL runs only on Metal and
-    /// CUDA C++ only through NVRTC, so no request pairs a dialect with another backend
-    pub fn of_dialect(dialect: Dialect) -> Self {
+    /// The CLI driver for the shader dialect, when available.
+    pub fn of_dialect(dialect: Dialect) -> Option<Self> {
         match dialect {
-            Dialect::Msl => Self::Metal,
-            Dialect::Cuda => Self::Cuda(CudaCompiler::Nvrtc),
+            Dialect::Msl => Some(Self::Metal),
+            Dialect::Cuda => Some(Self::Cuda(CudaCompiler::Nvrtc)),
+            Dialect::Wgsl => None,
         }
     }
 }
@@ -285,8 +285,10 @@ impl<'m> DeviceRequest<'m> {
         constraints: ConstraintNames,
         trace_limit: NonZeroU64,
     ) -> Result<Self, DeviceStop> {
+        let backend = Backend::of_dialect(gpu.dialect())
+            .ok_or_else(|| DeviceStop::Device("the CLI has no WebGPU runner".into()))?;
         Self::admit(
-            Backend::of_dialect(gpu.dialect()),
+            backend,
             claim,
             Admitted::Runnable(gpu),
             constraints,
@@ -415,8 +417,10 @@ impl<'m> DeviceRequest<'m> {
 
     // walks on a lowered artifact, whose failures name no constraint
     fn for_walks(claim: Request, gpu: &'m RunnableGpu) -> Result<Self, DeviceStop> {
+        let backend = Backend::of_dialect(gpu.dialect())
+            .ok_or_else(|| DeviceStop::Device("the CLI has no WebGPU runner".into()))?;
         Self::admit(
-            Backend::of_dialect(gpu.dialect()),
+            backend,
             claim,
             Admitted::Runnable(gpu),
             ConstraintNames::default(),

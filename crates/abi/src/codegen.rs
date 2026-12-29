@@ -1,4 +1,4 @@
-//! Emits Rust, MSL, CUDA C++, and PTX constant definitions directly from `warpspec-abi`
+//! Emits Rust, MSL, CUDA C++, PTX, and WGSL constant definitions directly from `warpspec-abi`
 //! without `std` or `alloc`, keeping every backend's constants generated from one source of
 //! truth.
 
@@ -336,6 +336,81 @@ pub fn emit_cuda_consts(out: &mut impl Write) -> fmt::Result {
     writeln!(out, "#define WS_INV_TRAP_MASK {INV_TRAP_MASK:#x}u")
 }
 
+/// Emits WGSL ABI constants for a model with `words` packed state words.
+pub fn emit_wgsl_consts(out: &mut impl Write, words: u64) -> fmt::Result {
+    let words = u32::try_from(words).map_err(|_| fmt::Error)?;
+    writeln!(out, "const WS_W: u32 = {words}u;")?;
+    macro_rules! constants {
+        ($($name:ident),* $(,)?) => {$(
+            writeln!(out, "const WS_{}: u32 = {}u;", stringify!($name), $name)?;
+        )*};
+    }
+    use crate::fault::{FAULT_PRUNING, FAULT_VALID_MASK};
+    use crate::packed::{INV_CODE_MASK, PRUNED_PROPERTY_INDEX_MASK, SATURATED};
+    constants!(
+        ERR_INVARIANT,
+        ERR_FRONTIER_FULL,
+        ERR_ENCODING,
+        ERR_TABLE_FULL,
+        ERR_DEADLOCK,
+        ERR_SET_FULL,
+        NEED_DISABLED,
+        OUTCOME_MASK,
+        COUNT_SHIFT,
+        BUILT,
+        CONSTRAINED,
+        DISABLED,
+        OVERFLOW,
+        MULT_MAX,
+        NO_SLOT,
+        SATURATED,
+        FAULT_KIND_MASK,
+        FAULT_PRUNING,
+        FAULT_VALID_MASK,
+        FAULT_OVERFLOW,
+        FAULT_EVAL,
+        FAULT_ASSERT,
+        FAULT_CONSTRAINT,
+        FAULT_ACTION_CONSTRAINT,
+        FAULT_MODULE,
+        FAULT_UNDEFINED,
+        FAULT_UNKNOWN,
+        FAULT_TRAP_SHIFT,
+        FAULT_TRAP_MASK,
+        INV_CODE_MASK,
+        INV_EVAL_ERROR,
+        INV_OVERFLOW,
+        PRUNED_PROPERTY,
+        PRUNED_TRUNCATED,
+        PRUNED_PROPERTY_INDEX_MASK,
+        INV_TRAP_SHIFT,
+        INV_TRAP_MASK,
+    );
+    for (name, site) in [
+        ("NO_SITE", NO_SITE),
+        ("TRUNCATED_SITE", TRUNCATED_SITE),
+        ("FORK_SITE", FORK_SITE),
+        ("INCOMPLETE_SITE", INCOMPLETE_SITE),
+        ("COMPOSED_SITE", COMPOSED_SITE),
+        ("GENERATED_SITE", GENERATED_SITE),
+    ] {
+        writeln!(
+            out,
+            "const WS_{name}: vec2<u32> = vec2<u32>({}u, {}u);",
+            site as u32,
+            (site >> 32) as u32
+        )?;
+    }
+    for (name, code) in [
+        ("SIM_ERR_INVARIANT", ERR_INVARIANT),
+        ("SIM_ERR_ENCODING", ERR_ENCODING),
+        ("SIM_ERR_DEADLOCK", ERR_DEADLOCK),
+    ] {
+        writeln!(out, "const WS_{name}: u32 = {code}u;")?;
+    }
+    Ok(())
+}
+
 /// Emits PTX symbolic constant metadata comment block for generated PTX modules.
 pub fn emit_ptx_consts(out: &mut impl Write) -> fmt::Result {
     writeln!(out, "// warpspec-abi constants:")?;
@@ -359,4 +434,75 @@ pub fn emit_ptx_consts(out: &mut impl Write) -> fmt::Result {
         out,
         "//   inv_flags: EVAL_ERROR={INV_EVAL_ERROR:#x} OVERFLOW={INV_OVERFLOW:#x} PRUNED_PROPERTY={PRUNED_PROPERTY:#x} PRUNED_TRUNCATED={PRUNED_TRUNCATED:#x} TRAP_SHIFT={INV_TRAP_SHIFT} TRAP_MASK={INV_TRAP_MASK:#x}"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::string::String;
+
+    #[test]
+    fn wgsl_matches_cuda_abi_values() {
+        fn number(s: &str) -> u64 {
+            let s = s.trim_end_matches(['u', 'l']);
+            if let Some(hex) = s.strip_prefix("0x") {
+                u64::from_str_radix(hex, 16).unwrap()
+            } else {
+                s.parse().unwrap()
+            }
+        }
+
+        let mut cuda = String::new();
+        emit_cuda_consts(&mut cuda).unwrap();
+        let mut wgsl = String::new();
+        emit_wgsl_consts(&mut wgsl, crate::MAX_WORDS as u64).unwrap();
+        let mut codes = BTreeMap::new();
+        for decl in wgsl.lines() {
+            let (head, value) = decl
+                .strip_prefix("const ")
+                .unwrap()
+                .split_once(" = ")
+                .unwrap();
+            let (name, ty) = head.split_once(": ").unwrap();
+            let value = value.strip_suffix(';').unwrap();
+            let packed = match ty {
+                "u32" => number(value),
+                "vec2<u32>" => {
+                    let (lo, hi) = value
+                        .strip_prefix("vec2<u32>(")
+                        .unwrap()
+                        .strip_suffix(')')
+                        .unwrap()
+                        .split_once(", ")
+                        .unwrap();
+                    number(lo) | (number(hi) << 32)
+                }
+                _ => panic!("{decl}"),
+            };
+            assert!(codes.insert(name, packed).is_none());
+        }
+        for decl in cuda.lines().filter_map(|l| l.strip_prefix("#define ")) {
+            let (name, value) = decl.split_once(' ').unwrap();
+            assert_eq!(codes.remove(name), Some(number(value)), "{name}");
+        }
+        let extras = BTreeMap::from([
+            ("WS_W", crate::MAX_WORDS as u64),
+            ("WS_FAULT_UNDEFINED", u64::from(FAULT_UNDEFINED)),
+            ("WS_FAULT_PRUNING", u64::from(crate::fault::FAULT_PRUNING)),
+            (
+                "WS_FAULT_VALID_MASK",
+                u64::from(crate::fault::FAULT_VALID_MASK),
+            ),
+            ("WS_INV_CODE_MASK", u64::from(crate::packed::INV_CODE_MASK)),
+            ("WS_FAULT_UNKNOWN", u64::from(FAULT_UNKNOWN)),
+            (
+                "WS_PRUNED_PROPERTY_INDEX_MASK",
+                u64::from(crate::packed::PRUNED_PROPERTY_INDEX_MASK),
+            ),
+            ("WS_SATURATED", u64::from(crate::packed::SATURATED)),
+        ]);
+        assert_eq!(codes, extras);
+        assert!(emit_wgsl_consts(&mut wgsl, u64::MAX).is_err());
+    }
 }

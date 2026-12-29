@@ -71,6 +71,7 @@ pub fn host_source(m: &Module, d: Dialect) -> String {
     let lir_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let host_dir = lir_dir.join("tests/host");
     let head = match d {
+        Dialect::Wgsl => unreachable!("C-family oracle"),
         Dialect::Msl => {
             let prelude: String =
                 std::fs::read_to_string(lir_dir.join("../metal/msl/prelude.metal"))

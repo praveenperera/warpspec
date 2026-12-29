@@ -98,6 +98,7 @@ fn sim_tu(
         .map_or_else(Vec::new, |c| c.init.clone());
     let pruned_words: Vec<String> = pruned.iter().chain(&[0]).map(|c| format!("{c}u")).collect();
     let (head, driver) = match d {
+        Dialect::Wgsl => unreachable!("C-family oracle"),
         Dialect::Cuda => (
             format!(
                 "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n{rule}#include \"{sim}\"\n",
@@ -201,6 +202,7 @@ fn host_search(
     let low = warpspec_lir::lower_module(module.clone(), name, d)
         .map_err(|e| format!("{name} {d:?}: {e}"))?;
     match d {
+        Dialect::Wgsl => unreachable!("C-family oracle"),
         Dialect::Cuda => build_run(
             &format!("{name}.cuda"),
             &cuda_tu(low.code(), low.meta()),
@@ -248,6 +250,7 @@ fn cardinality_fault_stops_before_the_first_successor() {
     for d in [Dialect::Cuda, Dialect::Msl] {
         let (tu, _) = sim_tu("host_module_fault", d, false, 1, 2, 1);
         let flags: &[&str] = match d {
+            Dialect::Wgsl => unreachable!("C-family oracle"),
             Dialect::Cuda => &[],
             Dialect::Msl => &["-fsigned-char"],
         };
@@ -330,6 +333,7 @@ fn pruned_states_fail_their_checks_on_the_host() {
             let low = gpu(name, dialect).unwrap_or_else(|b| panic!("{b}"));
             assert!(low.meta().pruned.codes().is_some(), "{name}");
             let (tu, flags): (String, &[&str]) = match dialect {
+                Dialect::Wgsl => unreachable!("C-family oracle"),
                 Dialect::Cuda => (cuda_tu(low.code(), low.meta()), &[]),
                 Dialect::Msl => (msl_tu(low.code(), low.meta()), &["-fsigned-char"]),
             };
@@ -429,6 +433,7 @@ fn simulation_stops_on_a_pruned_branch_s_first_copy_on_the_host() {
     for d in [Dialect::Cuda, Dialect::Msl] {
         let (tu, meta) = sim_tu("sim_pruned_copies", d, false, 1, 2, 1);
         let flags: &[&str] = match d {
+            Dialect::Wgsl => unreachable!("C-family oracle"),
             Dialect::Cuda => &[],
             Dialect::Msl => &["-fsigned-char"],
         };
@@ -617,6 +622,7 @@ int main() {
             .collect::<Vec<_>>()
             .join(", ");
         let head = match d {
+            Dialect::Wgsl => unreachable!("C-family oracle"),
             Dialect::Cuda => format!(
                 "#define WS_HOST\n#define WS_W {}\n#include \"{}\"\n{}\n",
                 meta.words,

@@ -32,36 +32,7 @@ use crate::verify::{CPU_ONLY_FNS, GpuModule, Purpose};
 
 type R<T> = Result<T, String>;
 
-/// The language the emitter writes
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dialect {
-    /// Metal Shading Language, for metal/msl/bfs.metal; its 128-bit integers are the
-    /// prelude's two-word `ws_u128` and `ws_i128`
-    Msl,
-    /// CUDA C++ for NVRTC; the same text compiles as host C++ under `WS_HOST`, where the
-    /// prelude's `WS_FN` and `WS_CONST` drop the device qualifiers
-    Cuda,
-}
-
-impl Dialect {
-    /// Widest integer the dialect's compiler accepts on this platform, the one owner of that
-    /// limit for the lowering, the options NVRTC takes and what it is asked to compile. NVRTC
-    /// has `__int128` only where the host's C++ does, which MSVC on Windows does not
-    pub const fn integer_limit(self) -> IntegerLimit {
-        match self {
-            Self::Cuda if cfg!(windows) => IntegerLimit::Bits64,
-            Self::Cuda | Self::Msl => IntegerLimit::Bits128,
-        }
-    }
-
-    /// The GPU backend that compiles this dialect
-    pub fn backend(self) -> &'static str {
-        match self {
-            Dialect::Msl => "Metal",
-            Dialect::Cuda => "CUDA",
-        }
-    }
-}
+pub use crate::gpu::Dialect;
 
 /// The C++ dialects, which share this emitter
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,7 +171,7 @@ impl Cxx {
 
 /// Emit a C-family model or library after admitting its checks and compiler limits
 pub fn emit<P: Purpose>(m: &GpuModule<P>, d: Dialect) -> Result<String, Blocker> {
-    emit_model(m, "model", d, d.integer_limit()).map(|(code, _, _)| code)
+    crate::emit(m, d)
 }
 
 pub(crate) fn emit_model<P: Purpose>(
@@ -213,6 +184,12 @@ pub(crate) fn emit_model<P: Purpose>(
     let cxx = match d {
         Dialect::Msl => Cxx::Msl,
         Dialect::Cuda => Cxx::Cuda,
+        Dialect::Wgsl => {
+            return Err(Blocker::construct(
+                d.backend(),
+                "expected a C-family dialect",
+            ));
+        }
     };
     let limit = d.integer_limit().min(requested);
     if P::VERDICT {
@@ -220,7 +197,7 @@ pub(crate) fn emit_model<P: Purpose>(
     } else {
         gpu::check_widths(&meta, limit)?;
     }
-    let entries = entry_points(m).map_err(|why| Blocker::construct(d.backend(), why))?;
+    let entries = gpu::entry_points(m).map_err(|why| Blocker::construct(d.backend(), why))?;
     let (code, emits_pruned) =
         emit_text(m, cxx, &entries).map_err(|why| Blocker::construct(d.backend(), why))?;
     let pruned = match (
@@ -381,81 +358,6 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
 }
 
 /// Checks that the functions the kernels call have the signatures the wrappers assume
-fn entry_points<P: Purpose>(m: &GpuModule<P>) -> R<BTreeSet<EntryPoint>> {
-    let mut entries = BTreeSet::new();
-    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
-    for (entry, sink, ret) in [
-        (EntryPoint::Successors, true, Int::U32),
-        (EntryPoint::Invariants, false, Int::U32),
-        (EntryPoint::Fingerprint, false, FINGERPRINT),
-    ] {
-        let name = entry.name();
-        let f = m
-            .funcs
-            .iter()
-            .find(|f| f.name == name)
-            .ok_or_else(|| format!("the model has no {name}"))?;
-        let ok = f.sink == sink
-            && f.ret == Ty::Int(ret)
-            && matches!(f.params.as_slice(), [p] if p.pass == Pass::Ref
-                && f.locals[p.local.0 as usize].ty == state);
-        if !ok {
-            return Err(format!("{name}: not the signature the kernels call"));
-        }
-        entries.insert(entry);
-    }
-    // the verifier synthesizes both walks from exactly this slot shape
-    if m.shape().is_some() {
-        entries.extend([EntryPoint::Trace, EntryPoint::Ordered]);
-    }
-    if let Liveness::Lowered(l) = &m.live {
-        let words = |n: u64| Ty::Array(Box::new(Ty::Int(Int::U64)), n);
-        for (entry, args) in [
-            (
-                EntryPoint::LiveState,
-                vec![
-                    (Pass::Ref, state.clone()),
-                    (Pass::Value, Ty::Bool),
-                    (Pass::RefMut, words(l.state_words())),
-                ],
-            ),
-            (
-                EntryPoint::LiveStep,
-                vec![
-                    (Pass::Ref, state.clone()),
-                    (Pass::Ref, state.clone()),
-                    (Pass::Value, Ty::Bool),
-                    (Pass::RefMut, words(l.step_words())),
-                ],
-            ),
-        ] {
-            let name = entry.name();
-            entries.insert(entry);
-            let f = l
-                .funcs
-                .iter()
-                .find(|f| f.name == name)
-                .ok_or_else(|| format!("the model has no {name}"))?;
-            let params: Vec<(Pass, Ty)> = f
-                .params
-                .iter()
-                .map(|p| (p.pass, f.locals[p.local.0 as usize].ty.clone()))
-                .collect();
-            if f.sink || f.ret != Ty::Int(Int::U32) || params != args {
-                return Err(format!(
-                    "{name}: not the signature the liveness kernels call"
-                ));
-            }
-        }
-    }
-    if let Some(c) = m.consts.iter().find(|c| c.name == "CHECK_DEADLOCK")
-        && c.value != ConstVal::Bool(m.meta.check_deadlock)
-    {
-        return Err("CHECK_DEADLOCK constant disagrees with meta.check_deadlock".into());
-    }
-    Ok(entries)
-}
-
 struct Emitter {
     d: Cxx,
     emits_pruned: bool,
