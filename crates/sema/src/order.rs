@@ -68,22 +68,26 @@ fn environment_order(mut vars: Vec<(String, String)>) -> Result<Vec<(String, Str
         });
         (h ^ (h >> 16)) as usize
     };
-    // HashMap.putVal can move a tree root to the front before it checks the
-    // load threshold. Even a split into two short lists then retains that change
-    loop {
-        let inserted = vars.len().min(capacity * 3 / 4 + 1);
-        let mut counts = vec![0u8; capacity];
-        for (key, _) in &vars[..inserted] {
-            let count = &mut counts[hash(key) & (capacity - 1)];
-            *count += 1;
-            if *count >= 9 {
-                return Err("IOEnv iteration order in a tree bin".into());
+    // A ninth entry in one bin triggers a resize below MIN_TREEIFY_CAPACITY.
+    // At or above it, a tree bin can change the order within the bin, even if a
+    // later resize splits it into lists again.
+    let mut counts = vec![0u8; capacity];
+    for (i, (key, _)) in vars.iter().enumerate() {
+        let count = &mut counts[hash(key) & (capacity - 1)];
+        *count += 1;
+        let collision = *count >= 9;
+        if collision && capacity >= 64 {
+            return Err("IOEnv iteration order in a tree bin".into());
+        }
+        let inserted = i + 1;
+        if collision || inserted > capacity * 3 / 4 {
+            capacity *= 2;
+            counts.resize(capacity, 0);
+            counts.fill(0);
+            for (key, _) in &vars[..inserted] {
+                counts[hash(key) & (capacity - 1)] += 1;
             }
         }
-        if vars.len() <= capacity * 3 / 4 {
-            break;
-        }
-        capacity *= 2;
     }
     vars.sort_by_key(|(k, _)| hash(k) & (capacity - 1));
     Ok(vars)
