@@ -13,6 +13,7 @@ pub mod matrix;
 pub mod minimize;
 pub mod oracle;
 pub mod setup;
+pub mod soundness_oracles;
 pub mod spec;
 pub mod templates;
 
