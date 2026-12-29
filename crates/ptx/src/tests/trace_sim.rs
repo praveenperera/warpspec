@@ -2540,3 +2540,257 @@ fn ordered_cut_names_a_truncation_before_a_fault_in_the_same_slot() {
     assert_eq!(records[4].code, warpspec_abi::PRUNED_TRUNCATED);
     assert_eq!(records[5].outcome, TracedBuild::Failed.as_wire());
 }
+
+fn fixture_trace(m: &VerifiedModule, s: &[u64]) -> (Traced, Vec<OrderedRec>) {
+    let it = interp(m);
+    let p = ptx(m);
+    let shape = m.runner_shape().unwrap();
+    let trace = ptx_traced(&p, shape.words, shape.famw, s).unwrap();
+    assert_eq!(Some(&trace), interp_traced(m, &it, s).as_ref());
+    let ordered = ptx_ordered(&p, shape.words, shape.famw, s).unwrap();
+    assert_eq!(Some(&ordered), interp_ordered(&it, s).as_ref());
+    assert_eq!(ordered.0, trace.generated);
+    let records = ordered.1.unwrap();
+    assert_eq!(records.len(), trace.generated as usize);
+    (trace, records)
+}
+
+#[test]
+fn fixture_boundary_copies_and_fault_before_fork() {
+    use warpspec_abi::{FaultKind, MULT_MAX};
+    let m = model("copy_count_boundary");
+    let it = interp(&m);
+    let s = &m.meta.init;
+    assert_eq!(s.len(), 6);
+    let bp = build_program(&m);
+    let mut mc = Machine::new(&bp);
+    let max = u64::from(MULT_MAX);
+    let built = u64::from(pack_build(BuildOutcome::Built, 1));
+    let disabled = u64::from(warpspec_abi::DISABLED);
+    for (cursor, raw, next) in [
+        (max - 2, built, max - 1),
+        (max - 1, built, 0),
+        (max, disabled, 0),
+    ] {
+        let mut args = [
+            state(&s[2..3]),
+            state(&s[2..3]),
+            Value::int(Int::U32, 1),
+            state(&[cursor]),
+        ];
+        let result = it.call("build", &mut args, None).unwrap();
+        let expected = [raw, if raw == disabled { s[2] } else { s[0] }, next];
+        assert_eq!(
+            [scalar(&result), words(&args[1])[0], words(&args[3])[0]],
+            expected
+        );
+        assert_eq!(mc.call_n("replay", &[s[2], 1, cursor]).unwrap(), expected);
+    }
+    for (i, slot) in [(3, 3), (4, 4), (5, 3)] {
+        assert_eq!(mc.call_n("replay", &[s[i], slot, 0]).unwrap(), [0, s[0], 0]);
+    }
+    let packed = packed_slots(&[(BuildOutcome::Built, MULT_MAX)]);
+    assert_eq!(
+        ptx_ordered(&ptx(&packed), 1, 1, &[0]),
+        Some((MULT_MAX, None))
+    );
+    assert_eq!(
+        interp_ordered(&interp(&packed), &[0]),
+        Some((MULT_MAX, None))
+    );
+    for (i, generated, over, site) in [
+        (0, 0, u32::MAX, NO_SITE),
+        (1, 1, u32::MAX, NO_SITE),
+        (3, 1, 3, TraceSlots::FORK_SITE),
+        (4, 1, 4, TraceSlots::FORK_SITE),
+        (5, 2, 2, 0),
+    ] {
+        let (t, r) = fixture_trace(&m, &s[i..=i]);
+        assert_eq!((t.generated, t.over, t.site), (generated, over, site));
+        assert!(t.pruned.is_empty());
+        assert_eq!(t.kept.len(), usize::from(i != 0));
+        if i == 0 {
+            continue;
+        }
+        let last = r.last().unwrap();
+        assert_eq!(
+            (last.slot, last.copy, last.cursor.as_slice()),
+            (
+                if i == 1 {
+                    0
+                } else if i == 4 {
+                    4
+                } else {
+                    3
+                },
+                0,
+                &[0][..]
+            )
+        );
+        assert_eq!(last.state, [s[0]]);
+        assert_eq!(
+            (last.outcome, last.code, last.site),
+            if i == 1 { Outcome::Kept } else { Outcome::Fork }.operands()
+        );
+        if i == 5 {
+            assert_eq!(
+                (r[0].slot, r[0].outcome, r[0].code, r[0].site),
+                (
+                    2,
+                    TracedBuild::Failed.as_wire(),
+                    FaultKind::ModuleError.to_code(),
+                    0
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn fixture_boundary_ordered_arms() {
+    let m = model("ordered_multi_arm");
+    let (t, r) = fixture_trace(&m, &m.meta.init);
+    assert_eq!((t.generated, t.over, t.site), (6, 6, 0));
+    assert_eq!(
+        t.pruned,
+        [PrunedRec {
+            code: 1,
+            slot: 4,
+            after_kids: 3,
+            from: vec![0]
+        }]
+    );
+    let fault = Outcome::Failed {
+        fault: warpspec_abi::FaultKind::ModuleError.to_code(),
+        site: 0,
+    };
+    for (index, (rec, outcome)) in r
+        .iter()
+        .zip([
+            Outcome::Kept,
+            Outcome::Kept,
+            Outcome::Kept,
+            Outcome::Pruned { code: 1 },
+            Outcome::Kept,
+            fault,
+        ])
+        .enumerate()
+    {
+        assert_eq!(rec.slot as usize, index + 1);
+        assert_eq!((rec.copy, rec.inv, rec.cursor.as_slice()), (0, 0, &[0][..]));
+        assert_eq!((rec.outcome, rec.code, rec.site), outcome.operands());
+    }
+    assert_eq!(
+        r.iter().map(|rec| rec.state[0]).collect::<Vec<_>>(),
+        [32, 32, 32, 33, 34, 0]
+    );
+}
+
+#[test]
+fn fixture_boundary_pruned_buffers_and_full_table() {
+    let m = model("pruned_short_buffer");
+    let (t, r) = fixture_trace(&m, &m.meta.init);
+    assert_eq!((t.generated, t.over, t.site), (4, u32::MAX, NO_SITE));
+    assert_eq!(
+        t.pruned,
+        [1, 3].map(|i| PrunedRec {
+            code: 1,
+            slot: 1,
+            after_kids: 1,
+            from: vec![i]
+        })
+    );
+    for (i, rec) in r.iter().enumerate() {
+        assert_eq!((rec.slot, rec.copy, rec.inv), (1, 0, 0));
+        assert_eq!(rec.cursor, [i as u64]);
+        let outcome = if i == 0 {
+            Outcome::Kept
+        } else {
+            Outcome::Pruned {
+                code: [0, 1, 0, 1][i],
+            }
+        };
+        assert_eq!((rec.outcome, rec.code, rec.site), outcome.operands());
+    }
+    let truncated = with_code(m.clone(), "pruned", warpspec_abi::PRUNED_TRUNCATED);
+    let (replay, records) = fixture_trace(&truncated, &r[0].state);
+    assert_eq!((replay.generated, replay.over, replay.site), (4, 0, 0));
+    assert!(replay.pruned.is_empty());
+    assert_eq!(
+        (records[0].outcome, records[0].code),
+        (
+            TracedBuild::Failed.as_wire(),
+            warpspec_abi::FaultKind::ModuleError.to_code()
+        )
+    );
+    for (i, record) in records[1..].iter().enumerate() {
+        assert_eq!(
+            (record.slot, record.outcome, record.code),
+            (
+                1,
+                TracedBuild::Pruned.as_wire(),
+                warpspec_abi::PRUNED_TRUNCATED
+            )
+        );
+        assert_eq!(record.cursor, [i as u64]);
+    }
+    let p = ptx(&m);
+    let (levels, table) = ptx_search_in(&m, &p, 10, 0, 1, 1);
+    assert_eq!(table, [t.fp]);
+    assert_eq!(
+        levels,
+        [
+            Some(([0, 1, 1, 0, 0], m.meta.init.clone())),
+            Some((
+                [2, 2, 1, ERR_TABLE_FULL | ERR_INVARIANT, 0xffff_fffe],
+                vec![]
+            ))
+        ]
+    );
+    let mut mc = Machine::new(&p);
+    let [
+        cur,
+        first,
+        out,
+        fps,
+        codes,
+        slots,
+        pfirst,
+        pcode,
+        pslot,
+        pafter,
+        pit,
+    ] = std::array::from_fn(|_| mc.mem.buffer(1));
+    mc.mem.write_words(cur, &m.meta.init);
+    let result = mc.launch(
+        "ws_tr_emit",
+        &[
+            cur, 1, first, out, fps, codes, slots, pfirst, pcode, pslot, pafter, pit,
+        ],
+        1,
+    );
+    assert!(matches!(result, Err(Stop::Undefined(_))));
+    assert_eq!(mc.mem.words(pit, 1), [1]);
+    assert_eq!(u32s(&mc, pcode, 1), [1]);
+    assert_eq!(u32s(&mc, pafter, 1), [1]);
+}
+
+#[test]
+fn fixture_boundary_mask_high_bits() {
+    let m = model("mask_widths");
+    let (t, r) = fixture_trace(&m, &m.meta.init);
+    assert_eq!((t.generated, t.over, t.site), (1, u32::MAX, NO_SITE));
+    assert_eq!(
+        (r[0].slot, r[0].copy, r[0].inv, r[0].outcome),
+        (0, 0, 0, TracedBuild::Kept.as_wire())
+    );
+    let high = 1u64 << 63;
+    for (state, removed) in [(&m.meta.init, 0), (&r[0].state, 1)] {
+        let pair = [(high >> removed) - 1, u64::MAX >> removed];
+        assert_eq!(&state[..2], &pair);
+        assert_eq!(
+            &state[state.len() - 4..],
+            &[pair[0], pair[1], u64::MAX, 1 - removed]
+        );
+    }
+}

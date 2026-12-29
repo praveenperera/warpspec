@@ -17,6 +17,7 @@ mod case;
 mod curated;
 mod random;
 mod sequencing;
+mod traces;
 
 #[path = "../support/pipeline_fixtures.rs"]
 pub mod fixtures;
