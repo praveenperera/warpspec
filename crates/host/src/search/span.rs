@@ -187,7 +187,8 @@ fn piece_rows(rows: usize, fanout: usize, active_workers: usize) -> usize {
     }
     let fanout = fanout.max(1);
     let by_successors = (PIECE_SUCCESSORS / fanout).max(1);
-    let min_rows = (MIN_PIECE_SUCCESSORS / fanout).max(1);
+    let per_worker = (rows / active_workers).max(1);
+    let min_rows = (MIN_PIECE_SUCCESSORS / fanout).max(1).min(per_worker);
     let target_pieces = active_workers.saturating_mul(PIECES_PER_WORKER).max(1);
     let by_balance = (rows / target_pieces).max(min_rows);
     by_successors.min(by_balance).clamp(1, BLOCK)
@@ -434,7 +435,7 @@ impl<P: Spec> Spans<P> {
         let most = (self.target / fanout).clamp(1, MAX_ROWS - 1);
         let rows = rows.start..rows.end.min(rows.start + most);
         let span_work = rows.len().saturating_mul(fanout);
-        let workers = span_work.div_ceil(self.sizes.small.max(1)).clamp(1, self.max_workers);
+        let workers = work.div_ceil(self.sizes.small.max(1)).clamp(1, self.max_workers);
         self.span(pool, workers, span_work, fanout, on, rows, checks)
     }
 
@@ -1982,8 +1983,10 @@ mod tests {
         // shorter low-fanout span still balances across workers down to MIN_PIECE_SUCCESSORS
         assert_eq!(piece_rows(4_096, 2, 4), 128);
         // shorter mid-fanout span balances across workers without over-fragmenting
-        let balanced = piece_rows(500, 10, 3);
-        assert!(balanced >= 25 && balanced <= 41, "expected balanced piece size in 25..=41, got {balanced}");
+        assert_eq!(piece_rows(500, 10, 3), 25);
+        // tight spill-capped span on a wide level still gives each active worker a piece
+        assert_eq!(piece_rows(500, 1, 4), 125);
+        assert_eq!(piece_rows(200, 1, 4), 50);
     }
 
     #[test]
@@ -2444,5 +2447,328 @@ mod tests {
         assert_eq!(settled.rows, 1);
         assert_eq!(settled.counts.inserted, 600);
         assert_eq!((ran, batches), (1, 0), "a 1-row span must not report multiple workers");
+    }
+
+    static WIDE_LOW_THREADS: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+    static WIDE_LOW_WAIT_FOR: AtomicUsize = AtomicUsize::new(0);
+
+    /// Level 0: state 0 -> 8,192 states (1..=8,192), enough to request all 4 workers past
+    /// `Sizes::small` (2,048).
+    /// Level 1: each state emits 1 successor (every 10th repeats its neighbor's successor so
+    /// cross-worker claim ordering is exercised)
+    struct WideLowFanout;
+
+    impl Spec for WideLowFanout {
+        const W: usize = 1;
+        type St = [u64; 1];
+        type Fp = u64;
+
+        fn meta() -> &'static SpecMeta {
+            static META: SpecMeta = SpecMeta {
+                name: "wide_low_fanout",
+                code: ModelCode::Generated(b"wide_low_fanout"),
+                check_deadlock: false,
+                symmetry: false,
+                init_generated: 1,
+                init_error: None,
+                view: false,
+                invariant_names: &[],
+                inv_one_code: true,
+                var_names: &["x"],
+                slot_names: &["Step"],
+                tlc_action_ids: &[0],
+                init_pruned: &[],
+                init_replay: InitReplay::Indexed(&[]),
+                pruned_checks: false,
+                dense_key_bits: 0,
+                live: LiveMeta {
+                    on: false,
+                    state_atoms: 0,
+                    step_atoms: 0,
+                    atom_names: &[],
+                    fair: &[],
+                    init: &[],
+                    action: &[],
+                    checks: &[],
+                    tableau: None,
+                    solutions: &[],
+                    safety_sinks: &[],
+                },
+                intern: None,
+                runtime: None,
+                labels_each_copy: true,
+            };
+            &META
+        }
+
+        fn init() -> &'static [Self::St] {
+            static INIT: [[u64; 1]; 1] = [[0]];
+            &INIT
+        }
+
+        fn load(w: &[u64]) -> Self::St {
+            [w[0]]
+        }
+
+        fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+            match s[0] {
+                0 => {
+                    for x in 1..=8_192u64 {
+                        sink.generated();
+                        sink.emit(&[x]);
+                    }
+                    8_192
+                }
+                x if (1..=8_192).contains(&x) => {
+                    let wait = WIDE_LOW_WAIT_FOR.load(Ordering::Relaxed);
+                    if wait > 0 {
+                        let me = std::thread::current().id();
+                        let (inserted, count) = {
+                            let mut seen = WIDE_LOW_THREADS.lock().unwrap_or_else(PoisonError::into_inner);
+                            let inserted = if seen.contains(&me) {
+                                false
+                            } else {
+                                seen.push(me);
+                                true
+                            };
+                            (inserted, seen.len())
+                        };
+                        if inserted && count < wait {
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                            while WIDE_LOW_THREADS.lock().unwrap_or_else(PoisonError::into_inner).len() < wait
+                                && std::time::Instant::now() < deadline
+                            {
+                                std::thread::yield_now();
+                            }
+                        }
+                    }
+                    let next = if x.is_multiple_of(10) { 10_000 + x - 1 } else { 10_000 + x };
+                    sink.generated();
+                    sink.emit(&[next]);
+                    1
+                }
+                _ => 0,
+            }
+        }
+
+        fn invariants_hold(_: &Self::St) -> u32 {
+            0
+        }
+
+        fn fingerprint(s: &Self::St) -> u64 {
+            let mut x = s[0].wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (x ^ (x >> 31)).max(1)
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(&[s[0].wrapping_add(1)])
+        }
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
+        }
+
+        fn slot_of(fp: u64, cap: u64) -> u64 {
+            fp % cap
+        }
+
+        fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_tableau(_: &Self::St, _: &mut [u64]) -> u32 {
+            0
+        }
+
+        fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
+            None
+        }
+
+        fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+            0
+        }
+
+        fn atom_fault(_: &Self::St, _: &Self::St, _: u32) -> u32 {
+            0
+        }
+
+        fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
+            Ok(crate::trace::Val::Int(s[0] as i64))
+        }
+
+        fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+            out.push_str(&s[0].to_string());
+            Ok(())
+        }
+
+        fn traced_successors(_: &Self::St, _: &mut dyn FnMut(u32, &Self::St)) {}
+
+        fn ordered_builds(s: &Self::St, visit: &mut dyn FnMut(OrderedBuild<'_, Self::St>) -> bool) -> OrderedWalk {
+            let mut count = 0u32;
+            let mut emit = |x: u64| {
+                let cursor = [u64::from(count)];
+                let state = [x];
+                count += 1;
+                visit(OrderedBuild { slot: 0, copies: 1, cursor: &cursor, outcome: BuildOutcome::Kept, state: &state })
+            };
+            match s[0] {
+                0 => {
+                    for x in 1..=8_192u64 {
+                        if emit(x) {
+                            break;
+                        }
+                    }
+                }
+                x if (1..=8_192).contains(&x) => {
+                    let next = if x.is_multiple_of(10) { 10_000 + x - 1 } else { 10_000 + x };
+                    emit(next);
+                }
+                _ => {}
+            }
+            OrderedWalk::Walked(count)
+        }
+
+        fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+
+        fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn decode_init_pruned_var(_: usize, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+
+        fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+            unreachable!()
+        }
+
+        fn overflow_action(_: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+            None
+        }
+
+        fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn small_target_on_wide_level_keeps_workers_parallel_and_matches_serial() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        // target=600 is below small=2048 (matching tight --spill-ram budgets), while level 1 has
+        // 8,192 states so the wide level must still share each capped span across all 4 workers
+        let sizes = Sizes { claims: 1 << 11, successors: 600, small: 1 << 11 };
+
+        WIDE_LOW_THREADS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        WIDE_LOW_WAIT_FOR.store(4, Ordering::Relaxed);
+        let storage4 = Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() };
+        let mut states = Discovered::<WideLowFanout>::new(None).unwrap();
+        let mut visited = Visited::new::<WideLowFanout>(&storage4, super::super::visited::Numbering::KeysAlone).unwrap();
+        let mut lineage = Lineage::new(None).unwrap();
+        for x in 0..=8_192u64 {
+            assert_eq!(visited.admit::<WideLowFanout>(x, &[x]).unwrap(), super::super::visited::Admitted::New);
+            states.push(&[x]).unwrap();
+            if x == 0 {
+                lineage.push_root(0, 0).unwrap();
+            } else {
+                lineage.push(0, x - 1).unwrap();
+            }
+        }
+        let quiet = Quiet::of::<WideLowFanout>().unwrap();
+        let mut spans = Spans::<WideLowFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
+        let checks = Checks { deadlock: false, actions: false, plain: true };
+        let (settled, ran, batches) = std::thread::scope(|scope| {
+            let mut pool = Pool::start(scope, NonZeroUsize::new(4).unwrap());
+            let settled = spans
+                .settle(
+                    &mut pool,
+                    Progress { states: &mut states, visited: &mut visited, lineage: &mut lineage, live: None },
+                    1..8_193,
+                    1,
+                    checks,
+                )
+                .unwrap();
+            (settled, pool.dispatch.workers_ran(), pool.dispatch.parallel_batches())
+        });
+        WIDE_LOW_WAIT_FOR.store(0, Ordering::Relaxed);
+        assert!(matches!(settled.end, End::Clean));
+        assert_eq!(settled.rows, 600, "span cap must stay bounded by target");
+        assert_eq!(settled.counts.generated, 600);
+        assert_eq!(settled.counts.inserted, 540);
+        assert_eq!(
+            WIDE_LOW_THREADS.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            4,
+            "all 4 workers must share the budget-capped span on a wide level"
+        );
+        assert_eq!(ran, 4);
+        assert!(batches >= 1);
+
+        // end-to-end 1-worker vs 4-worker search under the same small target must agree on exact
+        // counts and discovered state order while recording real multi-worker execution
+        let request = Request {
+            startup: StartupId::fresh(),
+            execution: ExecutionId::fresh(),
+            encoding: Encoding::Scalar,
+            model: "wide_low_fanout".to_owned().try_into().unwrap(),
+            words: 1.try_into().unwrap(),
+            deadlock: false,
+            liveness: false,
+            seen_states: true,
+            search: Search::Bfs,
+        };
+        let mut seen1 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let exit1 = run_sized(
+            &mut seen1,
+            &request,
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(1), ..Default::default() },
+            Properties::Checked,
+            InitEvidence::Strict,
+            Some(sizes),
+        )
+        .unwrap();
+
+        WIDE_LOW_THREADS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        WIDE_LOW_WAIT_FOR.store(4, Ordering::Relaxed);
+        let mut seen4 = Discoveries::<WideLowFanout>::new(&Storage { table: Table::Exact, ..Default::default() }).unwrap();
+        let exit4 = run_sized(
+            &mut seen4,
+            &request,
+            &Storage { table: Table::Exact, workers: NonZeroUsize::new(4), ..Default::default() },
+            Properties::Checked,
+            InitEvidence::Strict,
+            Some(sizes),
+        )
+        .unwrap();
+        WIDE_LOW_WAIT_FOR.store(0, Ordering::Relaxed);
+
+        match (exit1, exit4) {
+            (
+                SearchExit::Bfs(BfsExit::Finished { totals: t1, roots: r1 }),
+                SearchExit::Bfs(BfsExit::Finished { totals: t4, roots: r4 }),
+            ) => {
+                assert_eq!((r1, t1), (r4, t4));
+                assert_eq!(r1, 1);
+                assert_eq!(t1.distinct, 15_566);
+                assert_eq!(t1.generated, 16_385);
+            }
+            other => panic!("expected matching Finished BFS, got {other:?}"),
+        }
+        let dispatch4 = seen4.dispatch.expect("parallel search records dispatch");
+        assert!(dispatch4.workers_ran() > 1, "expected multi-worker execution, got {dispatch4:?}");
+        assert!(dispatch4.parallel_batches() >= 1, "expected shared batches, got {dispatch4:?}");
+        assert_eq!(seen1.into_words().unwrap(), seen4.into_words().unwrap());
     }
 }
