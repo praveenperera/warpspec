@@ -2909,6 +2909,8 @@ impl<K: FpKey> FpTable<K> {
             match words[at + 1].load(Ordering::Acquire) {
                 // claimed, not yet published: the insert that claimed it stores hi next
                 0 => {
+                    #[cfg(test)]
+                    tests::resume_publisher(words, at);
                     spins += 1;
                     if spins < 64 {
                         std::hint::spin_loop();
@@ -3529,6 +3531,55 @@ mod tests {
                 .join("\n");
             assert_eq!(text.trim_end(), format!("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\n{want}").trim_end(), "{threads} threads");
         }
+    }
+
+    // Run the stalled publisher at the reader's first zero load. Only this
+    // test thread has a pending key, so other table tests can run in parallel.
+    thread_local! {
+        static STALLED: std::cell::Cell<Option<Fp128>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn resume_publisher(words: &[AtomicU64], at: usize) {
+        if let Some(key) = STALLED.take() {
+            FpTable::publish(words, at, key);
+        }
+    }
+
+    #[test]
+    fn fp_publish_schedule() {
+        let key = Fp128 { lo: 7, hi: 11 };
+        let collision = Fp128 { hi: 12, ..key };
+        for contender in [key, collision] {
+            let table = FpTable::new(2, None).unwrap();
+            let words = &table.words;
+            assert_eq!(words[0].compare_exchange(0, key.lo, Ordering::Relaxed, Ordering::Relaxed), Ok(0));
+            STALLED.set(Some(key));
+            let outcome = table.insert(contender);
+            assert_eq!(STALLED.take(), None);
+            assert_eq!(outcome, if contender == key { Inserted::Present(0) } else { Inserted::Added(1) });
+            assert_eq!(table.insert(key), Inserted::Present(0));
+            assert_eq!(table.insert(collision), if contender == key { Inserted::Added(1) } else { Inserted::Present(1) });
+            assert_eq!(table.insert(Fp128 { hi: 13, ..key }), Inserted::Full);
+            assert_eq!(table.key_at(0), Some(key));
+            assert_eq!(table.key_at(1), Some(collision));
+        }
+    }
+
+    #[test]
+    fn skipping_an_unpublished_high_word_duplicates_the_key() {
+        let table = FpTable::<Fp128>::new(2, None).unwrap();
+        let key = Fp128 { lo: 7, hi: 11 };
+        let words = &table.words;
+        assert_eq!(words[0].compare_exchange(0, key.lo, Ordering::Relaxed, Ordering::Relaxed), Ok(0));
+        // Inject a one-shot comparison. Treating zero as a mismatch lets
+        // the competing insert claim the next slot before publication.
+        if words[0].load(Ordering::Relaxed) == key.lo && words[1].load(Ordering::Relaxed) != key.hi {
+            assert_eq!(words[2].compare_exchange(0, key.lo, Ordering::Relaxed, Ordering::Relaxed), Ok(0));
+            FpTable::publish(words, 2, key);
+        }
+        FpTable::publish(words, 0, key);
+        assert_eq!([table.key_at(0), table.key_at(1)], [Some(key); 2]);
+        assert_eq!(table.insert(Fp128 { hi: 12, ..key }), Inserted::Full);
     }
 
     #[test]

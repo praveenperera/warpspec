@@ -217,3 +217,46 @@ fn stopped_reports_and_dfid_ordering() {
     dfid.fault("AcceptTruncatedFrontier", "Exhaustion", 8);
     dfid.fault("DeeperFailureFirst", "ShallowestFirst", 14);
 }
+
+#[test]
+fn queued_gpu_batches() {
+    let batches = Model("formal/tla/queued-gpu-batches", "QueuedGpuBatches");
+    batches.baseline((136, 87, 11));
+    batches.check("MissedStop", Some("Frozen"), (16, 15, 3));
+    batches.check("ReallocBeforeWritesComplete", Some("Drained"), (17, 16, 3));
+    batches.check(
+        "WrongFrontierAfterOddLevels",
+        Some("ResumeFrontier"),
+        (63, 46, 6),
+    );
+    batches.check("SumCumulativeSnapshots", Some("CountedOnce"), (24, 17, 10));
+}
+
+#[test]
+fn compact_set_publish() {
+    let set = Model("formal/tla/compact-set-publish", "CompactSetPublish");
+    set.baseline((88, 54, 15));
+    set.fault("CheckInvariantBeforeFilter", "AfterFilter", 2);
+    set.check("EarlyReadBeforeComplete", Some("Published"), (31, 23, 10));
+    set.check(
+        "StaleKeyAfterAbandonedExpand",
+        Some("ExactlyOnce"),
+        (53, 38, 9),
+    );
+}
+
+#[test]
+fn worker_cancel() {
+    let workers = Model("formal/tla/worker-cancel", "WorkerCancel");
+    workers.baseline((221, 137, 6));
+    workers.check(
+        "CommitBeyondSerialFailure",
+        Some("SerialPrefix"),
+        (195, 130, 6),
+    );
+    workers.check(
+        "IgnoreCapacityExhaustion",
+        Some("FailClosed"),
+        (184, 119, 6),
+    );
+}

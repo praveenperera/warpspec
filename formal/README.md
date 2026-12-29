@@ -1,10 +1,13 @@
 # Search models and proofs
 
 - [Compact sets and GPU counters](compact-set/) checks fingerprint recovery, slot packing and buffer limits.
+- [Compact set publication](tla/compact-set-publish/) checks filtering, word writes, retry and placement exhaustion.
 - [Compiler expression growth](lir-growth/) checks local sharing and expansion limits.
 - [Compiler soundness](compiler-soundness/) checks expansion bounds, ordered witnesses and packed family counts.
 - [GPU initial-state evidence](tla/gpu-init-fallback/) checks CPU fallback, counts and failure order after pruning.
 - [GPU protocols](tla/gpu-protocols/) checks symmetry retries, split fingerprints and ordered failure replay.
+- [Queued GPU batches](tla/queued-gpu-batches/) checks stop handling, snapshot counts and frontier selection.
+- [Worker cancellation](tla/worker-cancel/) checks serial failure order and capacity stops with active workers.
 - [Parallel search](tla/parallel-search/) checks CPU work order, fingerprint publication and GPU capacity handling.
 - [CPU admission and cancellation](tla/cpu-spill-cancel/) checks spill visibility, duplicate requests and speculative effects.
 - [Ranked breadth-first search](ranked-bfs/) shows when a search can discard earlier layers.
@@ -20,7 +23,7 @@ warpspec check formal/tla/parallel-search/CpuParallelOrderedSearch.tla --cpu --c
 lean -DwarningAsError=true formal/ranked-bfs/lean/RankedBfs.lean
 ```
 
-Run `cargo test --test protocol_models` to check all twelve baseline configurations and thirty injected faults.
+Run `cargo test --test protocol_models` to check all 15 baseline configurations and 39 injected faults.
 Each directory gives the full commands and the limits of the results.
 
 ## CPU admission and cancellation
