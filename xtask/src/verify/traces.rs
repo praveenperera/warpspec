@@ -3,6 +3,11 @@
 //! using the host binaries `verify sweep-check` built into `model/sweep/`, or with
 //! `--warpspec` those `warpspec check --gpu` reconstructs on the Metal backend
 
+mod value;
+
+pub(crate) use value::Printed;
+pub use value::canon_tla;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -391,151 +396,6 @@ fn state_header_body(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("State ")?;
     let (num, body) = rest.split_once(':')?;
     (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then_some(body.trim_start())
-}
-
-/// Canonicalizes TLA+ value text with set members, record fields and function pairs sorted
-pub fn canon_tla(text: &str) -> String {
-    struct Parser<'a> {
-        bytes: &'a [u8],
-        text: &'a str,
-        i: usize,
-    }
-
-    impl<'a> Parser<'a> {
-        fn skip(&mut self) {
-            while self.i < self.bytes.len() && self.bytes[self.i].is_ascii_whitespace() {
-                self.i += 1;
-            }
-        }
-
-        fn starts_with(&self, s: &str) -> bool {
-            self.text[self.i..].starts_with(s)
-        }
-
-        fn items(&mut self, close: &str, sep: &str) -> Vec<String> {
-            let mut xs = Vec::new();
-            while self.i < self.bytes.len() {
-                self.skip();
-                if self.starts_with(close) {
-                    self.i += close.len();
-                    return xs;
-                }
-                let start = self.i;
-                xs.push(self.value());
-                self.skip();
-                if self.starts_with(sep) {
-                    self.i += sep.len();
-                } else if self.i == start {
-                    // guard against malformed text
-                    break;
-                }
-            }
-            xs
-        }
-
-        fn term(&mut self) -> String {
-            self.skip();
-            if self.i >= self.bytes.len() {
-                return String::new();
-            }
-            if self.starts_with("<<") {
-                self.i += 2;
-                let xs = self.items(">>", ",");
-                return format!("<<{}>>", xs.join(", "));
-            }
-            let c = self.bytes[self.i] as char;
-            if matches!(c, '{' | '[' | '(') {
-                self.i += 1;
-                let (close, sep) = match c {
-                    '{' => ("}", ","),
-                    '[' => ("]", ","),
-                    '(' => (")", "@@"),
-                    _ => unreachable!(),
-                };
-                let mut xs = self.items(close, sep);
-                xs.sort();
-                return format!("{c}{}{close}", xs.join(", "));
-            }
-
-            let start = self.i;
-            let mut j = self.i;
-            if c == '"' {
-                j += 1;
-                while j < self.bytes.len() && self.bytes[j] != b'"' {
-                    j += if self.bytes[j] == b'\\' { 2 } else { 1 };
-                }
-                if j < self.bytes.len() {
-                    j += 1;
-                }
-            } else {
-                while j < self.bytes.len()
-                    && (self.bytes[j].is_ascii_alphanumeric()
-                        || self.bytes[j] == b'_'
-                        || self.bytes[j] == b'-')
-                {
-                    j += 1;
-                }
-            }
-            let atom = &self.text[start..j.min(self.bytes.len())];
-            self.i = j.min(self.bytes.len());
-            self.skip();
-            if self.starts_with("..")
-                && let Ok(lo) = atom.parse::<i64>()
-            {
-                self.i += 2;
-                self.skip();
-                let upper = self.i;
-                if self.starts_with("-") {
-                    self.i += 1;
-                }
-                while self.bytes.get(self.i).is_some_and(u8::is_ascii_digit) {
-                    self.i += 1;
-                }
-                let raw = &self.text[start..self.i];
-                let Ok(hi) = self.text[upper..self.i].parse::<i64>() else {
-                    return raw.to_owned();
-                };
-                if lo > hi {
-                    return "{}".into();
-                }
-                if lo.abs_diff(hi) >= 256 {
-                    return raw.to_owned();
-                }
-                // explicit sets use lexical order, including for negative and multi-digit values
-                let mut members: Vec<_> = (lo..=hi).map(|n| n.to_string()).collect();
-                members.sort();
-                return format!("{{{}}}", members.join(", "));
-            }
-            atom.to_string()
-        }
-
-        fn value(&mut self) -> String {
-            let lhs = self.term();
-            self.skip();
-            if !lhs.is_empty() {
-                for arrow in ["|->", ":>"] {
-                    if self.starts_with(arrow) {
-                        self.i += arrow.len();
-                        return format!("{lhs} {arrow} {}", self.value());
-                    }
-                }
-            }
-            lhs
-        }
-    }
-
-    let mut p = Parser {
-        bytes: text.as_bytes(),
-        text,
-        i: 0,
-    };
-    let value = p.value();
-    // a prefix of an unsupported value is not evidence of equality
-    if p.i == text.len() {
-        value
-    } else {
-        text.trim().to_owned()
-    }
 }
 
 fn hosts(sweep_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -945,6 +805,24 @@ pub fn trace_check(root: &Path, opts: &TraceOpts) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_values_share_function_domains_and_keep_incomplete_input_distinct() {
+        let members = (0..=300)
+            .rev()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            canon_tla("<<[z |-> 0..300, a |-> 1], FALSE>>"),
+            canon_tla(&format!(
+                r#"(2 :> FALSE @@ 1 :> ("a" :> 1 @@ "z" :> {{{members}}}))"#
+            ))
+        );
+        for malformed in ["()", "(1 :> 9 @@ 1 :> 0)", "<<9", "<<9 0>>"] {
+            assert_eq!(canon_tla(malformed), malformed);
+        }
+    }
 
     #[test]
     fn compares_bounded_intervals_as_sets() {

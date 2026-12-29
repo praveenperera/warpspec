@@ -1,10 +1,3 @@
-# Time the `warpspec check` command against the pinned v0.4.0 release (docs/benchmarks.md)
-#
-# Pull requests that touch the CPU search or its code generation run the small case set, with
-# both binaries on the same runner and a wide time limit, since shared runners are noisy. A
-# manual run takes every case and also lists the regression models that left the JIT. A case that
-# answers wrongly, leaves the JIT or passes a limit fails the job
-
 name: CLI benchmark
 
 permissions:
@@ -14,6 +7,19 @@ on:
   pull_request:
     branches: [master]
     paths:
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - crates/value/**
+      - crates/intern/**
+      - crates/tableau/**
+      - crates/cachefile/**
+      - crates/trace/**
+      - crates/abi/**
+      - crates/modules/**
+      - crates/tlc-value/**
+      - crates/sema/**
+      - crates/syntax/**
       - crates/host/**
       - crates/gen/**
       - crates/interp/**
@@ -32,6 +38,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  WARPSPEC_NO_GPU: "1"
+  CUDA_VISIBLE_DEVICES: ""
 
 jobs:
   compare:
@@ -40,6 +48,8 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -59,8 +69,24 @@ jobs:
           cargo build --locked --release --bin warpspec
           cargo build --locked --manifest-path xtask/Cargo.toml
 
-      # the benchmark refuses a binary whose SHA-256 is not the pinned one
+      - name: Build the pull request merge base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base=$(git merge-base "$BASE_SHA" HEAD)
+          echo "Benchmark baseline $base"
+          mkdir "$RUNNER_TEMP/merge-base"
+          git archive "$base" | tar -x -C "$RUNNER_TEMP/merge-base"
+          cd "$RUNNER_TEMP/merge-base"
+          cargo build --locked --release --bin warpspec
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "warpspec") | .version')
+          digest=$(sha256sum target/release/warpspec | cut -d' ' -f1)
+          echo "BASELINE_TAG=v$version" >> "$GITHUB_ENV"
+          echo "BASELINE_SHA256=$digest" >> "$GITHUB_ENV"
+
       - name: Download v0.4.0
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -74,8 +100,9 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- bench cli \
-            --baseline "$RUNNER_TEMP/v0.4.0/warpspec" \
-            --quick --threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 600 --gate
+            --baseline "$RUNNER_TEMP/merge-base/target/release/warpspec" \
+            --baseline-tag "$BASELINE_TAG" --baseline-sha256 "$BASELINE_SHA256" \
+            --quick --threads 1,4 --confirm-rounds 3 --timeout 60 --idle-wait 600 --gate
 
       - name: Compare every case
         if: github.event_name == 'workflow_dispatch'

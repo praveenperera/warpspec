@@ -3,7 +3,8 @@
 //! [`Value::to_canon`] reads a [`Value`] into a [`CanonValue`] of a [`Tree`] exactly when the
 //! canonical value behaves as TLC's object does under every operation the core defines: it
 //! admits only the Java classes the canonical form stands for (a set enumeration TLC has
-//! normalized, an interval, a tuple, a record whose fields all print as names, and a function
+//! normalized, an interval, a tuple or nonempty function on the interval 1..n, a record whose
+//! fields all print as names, and a function
 //! on its listed keys that is neither a sequence nor a record), and only collections whose
 //! members or keys are all comparable. An interval and the enumeration of its members compare,
 //! hash, walk and test membership alike, and differ only in how TLC prints them (`1..2`) and in
@@ -143,7 +144,12 @@ impl Admit<'_, '_> {
                 let members = xs.iter().map(|x| self.value(x)).collect::<Result<_, _>>()?;
                 built(self.tree.set(members))
             }
-            Value::Seq(xs, Dom::Tuple) => {
+            // An interval function on 1..n has the tuple's key checks, order and display.
+            // Only the empty tuple also converts to a record. Listed keys do not have
+            // the interval's comparison rules, even when they happen to be 1 through n.
+            Value::Seq(xs, dom)
+                if *dom == Dom::Tuple || (*dom == Dom::Interval && !xs.is_empty()) =>
+            {
                 self.b.admit_items::<CanonValue>(xs.len())?;
                 let elems = xs.iter().map(|x| self.value(x)).collect::<Result<_, _>>()?;
                 built(self.tree.seq(elems))

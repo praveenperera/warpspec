@@ -58,7 +58,7 @@ pub(crate) struct Gen {
     /// Capacity of unbounded sparse sets
     #[arg(long,value_parser=clap::value_parser!(u32).range(1..=64))]
     pub set_cap: Option<u32>,
-    /// Omit properties that need a liveness pass
+    /// Skip liveness, initial-state and [][A]_v PROPERTY checks (retaining only []P invariants)
     #[arg(long)]
     pub skip_liveness: bool,
     /// Cache directory for compiled code
@@ -70,7 +70,7 @@ pub(crate) struct Gen {
     /// Limit the number of lowered temporaries, zero for no limit
     #[arg(long)]
     pub max_temps: Option<u64>,
-    /// Request extra sequence capacity (unsupported for inferred layouts)
+    /// Reserve one extra element in sequences capped by a constraint
     #[arg(long)]
     pub seq_cap_room: bool,
 }

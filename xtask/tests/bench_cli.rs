@@ -14,12 +14,13 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
+use warpspec_abi::wire::{StopDisposition, StopTag};
 use xtask::bench::cli::{
     BaselineArgs, BusyPhase, Bytes, CaseSet, CheckReport, CliBenchArgs, CliRun, Comparison,
     Coverage, CpuEngine, EngineOutcome, Exited, GateFailure, HostIdleDecision, Limits, Metric,
-    Observed, Pair, ProcessSample, Ratios, RunLoadTracker, SearchTotals, Spread, Stop, Suite,
-    Totals, TraceDigest, Verdict, Violation, Waited, WalkTotals, WarmRuns, check_host_idle,
-    coverage, finish_after_run, judge, measure, run_with_idle_gate, settle,
+    Observed, Pair, ProcessSample, Ratios, RunGroup, RunLoadTracker, SearchTotals, Spread, Stop,
+    Suite, Totals, TraceDigest, Verdict, Violation, Waited, WalkTotals, check_host_idle, coverage,
+    finish_after_run, judge, measure, run_with_idle_gate, settle,
 };
 use xtask::bench::host::{IdleGate, LoadAvg, RepoRoot};
 
@@ -199,8 +200,7 @@ fn other_engines_and_stops_are_not_jit_runs() {
     ));
     match CheckReport::parse(&exited(&fixture("master-stopped.json"))).unwrap() {
         CheckReport::Stopped(stop) => {
-            assert_eq!(stop.kind, "runner");
-            assert_eq!(stop.reason.as_deref(), Some("unsupported"));
+            assert_eq!(stop.tag, StopTag::Reason(StopDisposition::Unsupported));
             assert!(!stop.message.is_empty());
         }
         other => panic!("not a stop: {other:?}"),
@@ -287,7 +287,35 @@ fn bad_case_files_are_refused() {
     let twice = load(&format!("{ONE_CASE}{ONE_CASE}")).unwrap_err();
     assert!(twice.contains("two cases are named grid"), "{twice}");
     assert!(load(&ONE_CASE.replace("depth = 181", "deep = 181")).is_err());
-    let silent = format!("{ONE_CASE}[[jit_exception]]\ncfg = \"Grid.cfg\"\nreason = \" \"\n");
+    for cfg in [
+        "corpus/examples/specifications/MC.cfg",
+        "specs/regress/../../corpus/examples/MC.cfg",
+        "specs/bench/Grid.cfg",
+        "specs/regress/*.cfg",
+    ] {
+        let error = load(&format!(
+            "{ONE_CASE}[[jit_exception]]\ncfg = \"{cfg}\"\nreason = \"unsupported\""
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains("require a fixture under specs/regress/"),
+            "{error}"
+        );
+    }
+    fs::create_dir_all(dir.path().join("specs/regress")).unwrap();
+    fs::write(dir.path().join("specs/regress/Grid.cfg"), "").unwrap();
+    fs::create_dir_all(dir.path().join("corpus/examples")).unwrap();
+    fs::write(dir.path().join("corpus/examples/Grid.tla"), "").unwrap();
+    let mixed = ONE_CASE
+        .replace("Grid.cfg", "specs/regress/Grid.cfg")
+        .replace("Grid.tla", "corpus/examples/Grid.tla");
+    let error = load(&format!(
+        "{mixed}[[jit_exception]]\ncfg = \"specs/regress/Grid.cfg\"\nreason = \"unsupported\""
+    ))
+    .unwrap_err();
+    assert!(error.contains("external regression fixture"), "{error}");
+    let silent =
+        format!("{ONE_CASE}[[jit_exception]]\ncfg = \"specs/regress/Grid.cfg\"\nreason = \" \"\n");
     let silent = load(&silent).unwrap_err();
     assert!(silent.contains("needs a reason"), "{silent}");
 }
@@ -305,8 +333,7 @@ fn interp(report: &Value) -> Observed {
 
 fn stop_data() -> Stop {
     Stop {
-        kind: "runner".into(),
-        reason: Some("unsupported".into()),
+        tag: StopTag::Reason(StopDisposition::Unsupported),
         message: "unsupported".into(),
     }
 }
@@ -385,12 +412,12 @@ fn same<T: Copy>(both: T) -> Pair<T> {
     }
 }
 
-fn warm(threads: u32, baseline: &[u64], candidate: &[u64]) -> WarmRuns {
+fn warm(threads: u32, baseline: &[u64], candidate: &[u64]) -> RunGroup {
     let search = Pair {
         baseline: ms(baseline),
         candidate: ms(candidate),
     };
-    WarmRuns {
+    RunGroup {
         threads: NonZeroU32::new(threads).unwrap(),
         search,
         wall: search,
@@ -427,6 +454,7 @@ fn spreads_take_the_median_and_range() {
 fn a_time_over_its_limit_fails_only_outside_the_spread() {
     let one = |baseline: &[u64], candidate: &[u64]| {
         over(&failures(Ratios {
+            cold: Box::new(warm(4, &[100], &[100])),
             compile: same(ms(&[100])),
             warm: vec![warm(1, baseline, candidate)],
         }))
@@ -444,7 +472,8 @@ fn a_time_over_its_limit_fails_only_outside_the_spread() {
 #[test]
 fn memory_and_cold_compile_have_their_own_limits() {
     let mut runs = warm(8, &[100], &[100]);
-    let ratios = |runs: &WarmRuns, compile: u64| Ratios {
+    let ratios = |runs: &RunGroup, compile: u64| Ratios {
+        cold: Box::new(warm(4, &[100], &[100])),
         compile: Pair {
             baseline: ms(&[100]),
             candidate: ms(&[compile]),
@@ -469,6 +498,7 @@ fn memory_and_cold_compile_have_their_own_limits() {
 fn more_threads_may_not_slow_a_search_over_50_ms() {
     let scaling = |one: &[u64], eight: &[u64]| {
         let ratios = Ratios {
+            cold: Box::new(warm(4, &[100], &[100])),
             compile: same(ms(&[100])),
             // the baseline is as slow, so only the scaling rule can fail
             warm: vec![warm(1, one, one), warm(8, eight, eight)],
@@ -497,8 +527,35 @@ fn more_threads_may_not_slow_a_search_over_50_ms() {
 }
 
 #[test]
+fn relative_scaling_needs_a_meaningful_baseline_and_tolerates_ten_percent() {
+    let scaling = |one, four, new_one, new_four| {
+        let result = failures(Ratios {
+            cold: Box::new(warm(4, &[100], &[100])),
+            compile: same(ms(&[100])),
+            warm: vec![warm(1, &[one], &[new_one]), warm(4, &[four], &[new_four])],
+        });
+        result
+            .into_iter()
+            .find(|f| matches!(f, GateFailure::RelativeScaling { .. }))
+    };
+    assert_eq!(scaling(1000, 400, 800, 500), None);
+    assert_eq!(scaling(2999, 2000, 2400, 2100), None);
+    assert_eq!(scaling(3000, 2000, 2970, 2200), None);
+    assert_eq!(scaling(3000, 2000, 2600, 2000), None);
+    assert_eq!(scaling(1271, 660, 831, 527), None);
+    assert_eq!(scaling(3000, 2000, 2600, 2005), None);
+    assert_eq!(
+        scaling(3000, 2000, 2860, 2200),
+        Some(GateFailure::RelativeScaling {
+            baseline: 1.5,
+            candidate: 1.3
+        })
+    );
+}
+
+#[test]
 fn an_exception_covers_a_refusal_but_no_crash_timeout_or_wrong_answer() {
-    let mut case = cases().cases.remove(0);
+    let case = cases().cases.remove(0);
     let lost = |now: EngineOutcome| Comparison::EngineLost {
         was: CpuEngine::Jit,
         now,
@@ -507,7 +564,27 @@ fn an_exception_covers_a_refusal_but_no_crash_timeout_or_wrong_answer() {
     assert_eq!(judge(&case, &lost(interp.clone()), &LIMITS).len(), 1);
     assert_eq!(judge(&case, &lost(stop()), &LIMITS).len(), 1);
 
-    case.jit_exception = Some("no JIT support yet".into());
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("cases.toml");
+    fs::write(&file, format!("{}[[jit_exception]]\ncfg = \"specs/regress/AcCdot.cfg\"\nreason = \"needs the interpreter\"",ONE_CASE.replace("Grid.","specs/regress/AcCdot."))).unwrap();
+    let case = CaseSet::load(repo(), &file).unwrap().cases.remove(0);
+    let stopped = |tag| lost(EngineOutcome::Stopped(Stop { tag, ..stop_data() }));
+    for tag in [
+        StopTag::Declined,
+        StopTag::Reason(StopDisposition::Unsettled),
+    ] {
+        assert_eq!(judge(&case, &stopped(tag), &LIMITS), []);
+    }
+    for tag in [
+        StopTag::Reason(StopDisposition::Fault),
+        StopTag::Kind(warpspec_abi::StopKind::Capacity),
+        StopTag::Kind(warpspec_abi::StopKind::Runner),
+    ] {
+        assert!(matches!(
+            judge(&case, &stopped(tag), &LIMITS).as_slice(),
+            [GateFailure::EngineLost { .. }]
+        ));
+    }
     assert_eq!(judge(&case, &lost(interp), &LIMITS), []);
     assert_eq!(judge(&case, &lost(stop()), &LIMITS), []);
     assert_eq!(
@@ -740,6 +817,7 @@ fn pre_run_busy_refusal_overwrites_stale_report_json() {
         threads: vec![NonZeroU32::new(1).unwrap(), NonZeroU32::new(8).unwrap()],
         rounds: NonZeroU32::new(1).unwrap(),
         cold_rounds: NonZeroU32::new(1).unwrap(),
+        confirm_rounds: None,
         timeout: NonZeroU64::new(30).unwrap(),
         idle_wait: 0,
         limits: None,
@@ -901,12 +979,15 @@ struct Bench {
 /// Prints the report saved for the thread count it is called with
 const FAKE: &str = r#"#!/bin/sh
 echo "$*" >> "$0.calls"
+printf '%s:%s:%s\n' "${WARPSPEC_NO_GPU-unset}" "${CUDA_VISIBLE_DEVICES-unset}" "${WARPSPEC_TIER0_MAX_MS-unset}" >> "$0.env"
 for arg; do
     [ "$last" = --threads ] && threads=$arg
+    [ "$last" = --cache-dir ] && cache=$arg
     last=$arg
 done
 call=$(( $(wc -l < "$0.calls") ))
 report="$0.$threads.json"
+if mkdir "$cache" 2>/dev/null; then report="$0.cold.$threads.json"; fi
 if [ -f "$0.call-$call.json" ]; then report="$0.call-$call.json"; fi
 if [ -f "$0.delay-$call" ]; then sleep 1.1; fi
 cat "$report"
@@ -927,7 +1008,15 @@ impl Bench {
 
     fn release(settings: &str) -> Self {
         let bench = Self::new();
-        let case = ONE_CASE.replace("quick = true", &format!("suite = \"release\"\n{settings}"));
+        let mut case =
+            ONE_CASE.replace("quick = true", &format!("suite = \"release\"\n{settings}"));
+        if settings.contains("jit_exception") {
+            fs::create_dir_all(bench.dir.path().join("specs/regress")).unwrap();
+            for file in ["Grid.cfg", "Grid.tla"] {
+                fs::write(bench.dir.path().join("specs/regress").join(file), "").unwrap();
+            }
+            case = case.replace("Grid.", "specs/regress/Grid.");
+        }
         fs::write(bench.dir.path().join("specs/bench/cases.toml"), case).unwrap();
         bench
     }
@@ -947,6 +1036,18 @@ impl Bench {
             report["threads"] = json!(threads);
             report["timings"]["run_s"] = json!(run_s);
             report["timings"]["total_s"] = json!(run_s + 0.1);
+            fs::write(
+                bin.with_extension(format!("cold.{threads}.json")),
+                report.to_string(),
+            )
+            .unwrap();
+            if report["cpu_backend"] == "jit" {
+                if report["version"] == "0.4.0" {
+                    report.as_object_mut().unwrap().remove("cache");
+                } else {
+                    report["cache"] = json!({"hit":true});
+                }
+            }
             let file = self.dir.path().join(format!("{name}.{threads}.json"));
             fs::write(file, report.to_string()).unwrap();
         }
@@ -958,9 +1059,18 @@ impl Bench {
         let sha = format!("{:x}", Sha256::digest(fs::read(baseline).unwrap()));
         Command::new(env!("CARGO_BIN_EXE_xtask"))
             .env_remove("XTASK_REPO_ROOT")
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env("WARPSPEC_TIER0_MAX_MS", "999")
             .arg("--root")
             .arg(self.dir.path())
-            .args(["bench", "cli", "--rounds", "2", "--cold-rounds", "1"])
+            .args(["bench", "cli"])
+            .args(
+                (!extra.contains(&"--confirm-rounds"))
+                    .then_some(["--rounds", "2", "--cold-rounds", "1"])
+                    .into_iter()
+                    .flatten(),
+            )
             // both fakes are the same script, so only the clocks in their reports may count;
             // allow-busy keeps these unit tests independent of host background load
             .args(["--idle-wait", "0", "--allow-busy"])
@@ -1015,7 +1125,7 @@ fn release_rejects_quick_and_default_limit_overrides() {
 }
 
 #[test]
-fn release_records_cold_and_priming_but_judges_only_warm_performance() {
+fn release_judges_cold_wall_and_excludes_priming() {
     for (threads, most, delayed) in [("1,4", 4, 1), ("4,8", 8, 2)] {
         let bench = Bench::release("");
         let runs = [(1, 0.13), (4, 0.04), (8, 0.03)];
@@ -1032,16 +1142,18 @@ fn release_records_cold_and_priming_but_judges_only_warm_performance() {
         .unwrap();
         fs::write(new.with_extension(format!("delay-{delayed}")), "").unwrap();
         let out = bench.run(&old, &new, &["--suite", "release", "--threads", threads]);
-        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(out.status.success(), delayed == 2, "{}", text(&out));
         let report = bench.report();
         assert_eq!(report["suite"], "release");
-        assert_eq!(report["gate_passed"], true);
+        assert_eq!(report["gate_passed"], delayed == 2);
         assert_eq!(
             report["limits"],
             json!({
                 "max_wall_ratio": 1.25, "min_wall_delta_ns": 100_000_000,
                 "max_rss_ratio": 1.5, "min_rss_delta_bytes": 20_000_000,
-                "min_effective_cores": 2, "min_effective_cores_ratio": 0.90
+                "min_effective_cores": 2, "min_effective_cores_ratio": 0.90,
+                "min_baseline_speedup": (most == 4).then_some(1.5),
+                "min_relative_speedup": (most == 4).then_some(0.9)
             })
         );
         let case = &report["cases"][0];
@@ -1078,7 +1190,17 @@ fn release_records_cold_and_priming_but_judges_only_warm_performance() {
             warm["search_s"]["candidate"],
             json!({"min": 0.04, "max": 0.04, "median": 0.04})
         );
-        assert_eq!(case["failures"], json!([]));
+        if delayed == 1 {
+            assert_eq!(case["failures"][0]["over_limit"]["metric"], "cold_wall");
+            assert!(
+                case["outcome"]["measured"]["cold"]["peak_rss_bytes"]["candidate"]["median"]
+                    .as_f64()
+                    .unwrap()
+                    > 0.0
+            );
+        } else {
+            assert_eq!(case["failures"], json!([]));
+        }
     }
 }
 
@@ -1086,6 +1208,10 @@ fn release_records_cold_and_priming_but_judges_only_warm_performance() {
 fn release_compares_effective_cores_with_the_paired_baseline() {
     let sample = |cpu_ms, wall_ms, parallel_batches| ProcessSample {
         engine: CpuEngine::Interp,
+        cache_hit: None,
+        inputs_hit: None,
+        search: Duration::ZERO,
+        compile: Duration::ZERO,
         threads: NonZeroU32::new(4).unwrap(),
         parallel_batches,
         cpu: Duration::from_millis(cpu_ms),
@@ -1100,6 +1226,21 @@ fn release_compares_effective_cores_with_the_paired_baseline() {
         .warm_cpu_failure(1)
     };
 
+    let serial = |old_cpu| {
+        Pair {
+            baseline: sample(old_cpu, 2_000, None),
+            candidate: sample(2_000, 2_000, Some(0)),
+        }
+        .warm_cpu_failure(1)
+    };
+    assert_eq!(serial(2_000), None);
+    assert!(matches!(
+        serial(3_000),
+        Some(GateFailure::UnderusedCpu {
+            parallel_batches: 0,
+            ..
+        })
+    ));
     assert_eq!(check(17_000, 3_400), None);
     assert_eq!(check(17_000, 3_060), None);
     assert_eq!(check(35_000, 4_000), None);
@@ -1113,6 +1254,95 @@ fn release_compares_effective_cores_with_the_paired_baseline() {
                 wall_s: 2.0,
                 parallel_batches: 42,
             })
+        );
+    }
+}
+
+#[test]
+fn compiled_warm_runs_require_a_hit_and_keep_cpu_safety_settings() {
+    for cache in [json!({"hit":false}), Value::Null] {
+        let bench = Bench::release("");
+        let old = bench.binary("old", &fixture("v0.4.0-pass.json"), RELEASE_RUNS);
+        let new = bench.binary("new", &parallel_report(), RELEASE_RUNS);
+        let mut miss = parallel_report();
+        miss["threads"] = json!(1);
+        miss["cache"] = cache;
+        fs::write(new.with_extension("call-3.json"), miss.to_string()).unwrap();
+        let out = bench.run(&old, &new, RELEASE);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert_eq!(
+            bench.report()["cases"][0]["failures"],
+            json!([{"warm_cache_miss":{"threads":1,"round":1,"side":"candidate"}}])
+        );
+        for bin in [old, new] {
+            assert_eq!(
+                fs::read_to_string(bin.with_extension("env")).unwrap(),
+                "1::unset\n".repeat(3)
+            );
+        }
+    }
+}
+
+#[test]
+fn warm_cache_miss_stops_before_checking_parallel_batches() {
+    let bench = Bench::release("");
+    let old = bench.binary("old", &fixture("v0.4.0-pass.json"), RELEASE_RUNS);
+    let new = bench.binary("new", &fixture("master-pass.json"), RELEASE_RUNS);
+    let mut miss = fixture("master-pass.json");
+    miss["threads"] = json!(4);
+    miss["cache"] = json!({"hit":false});
+    fs::write(new.with_extension("call-2.json"), miss.to_string()).unwrap();
+    let out = bench.run(&old, &new, &["--suite", "release", "--threads", "4"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(
+        bench.report()["cases"][0]["failures"],
+        json!([{"warm_cache_miss":{"threads":4,"round":1,"side":"candidate"}}])
+    );
+}
+
+#[test]
+fn paired_gate_compares_each_worker_count_and_excludes_priming() {
+    let bench = Bench::release("");
+    let old = bench.binary("old", &fixture("v0.4.0-pass.json"), RELEASE_RUNS);
+    let new = bench.binary("new", &parallel_report(), &[(1, 0.26), (4, 0.04)]);
+    let out = bench.run(&old, &new, &["--suite", "release", "--confirm-rounds", "5"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let report = bench.report();
+    assert_eq!(report["limits"]["max_paired_ratio"], 1.10);
+    assert_eq!(report["limits"]["min_effective_cores"], 2);
+    let case = &report["cases"][0];
+    assert_eq!(case["samples"].as_array().unwrap().len(), 16);
+    assert!(
+        case["failures"].as_array().unwrap().contains(&json!({
+            "over_limit": {"metric":"search", "threads":1, "ratio":2.0, "limit":1.10}
+        })),
+        "{case}"
+    );
+}
+
+#[test]
+fn forced_interpreter_rejects_a_compiled_answer() {
+    let bench = Bench::new();
+    fs::write(
+        bench.dir.path().join("specs/bench/cases.toml"),
+        ONE_CASE.replace("quick = true", "suite = \"interp\"\nbackend = \"interp\""),
+    )
+    .unwrap();
+    let mut report = fixture("v0.4.0-pass.json");
+    report["cpu_backend"] = json!("interp");
+    let old = bench.binary("old", &report, RELEASE_RUNS);
+    let new = bench.binary("new", &parallel_report(), RELEASE_RUNS);
+    let out = bench.run(&old, &new, &["--suite", "interp"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(
+        bench.report()["cases"][0]["failures"],
+        json!([{"engine_lost":{"was":"interp","now":{"ran":"jit"}}}])
+    );
+    for bin in [old, new] {
+        assert!(
+            fs::read_to_string(bin.with_extension("calls"))
+                .unwrap()
+                .contains("--cpu-backend interp --threads 4")
         );
     }
 }
@@ -1236,7 +1466,13 @@ fn release_auto_compares_interpreted_answers_and_detects_jit_loss() {
             report["cpu_backend"] = json!(engine);
             let bin = bench.binary(name, &report, RELEASE_RUNS);
             if engine == "interp" {
-                fs::copy(bin.with_extension("1.json"), bin.with_extension("4.json")).unwrap();
+                for prefix in ["", "cold."] {
+                    fs::copy(
+                        bin.with_extension(format!("{prefix}1.json")),
+                        bin.with_extension(format!("{prefix}4.json")),
+                    )
+                    .unwrap();
+                }
             }
             bin
         };
@@ -1287,7 +1523,7 @@ fn release_rejects_an_interpreter_that_reports_two_of_four_workers() {
     let mut interp = parallel_report();
     interp["cpu_backend"] = json!("interp");
     let new = bench.binary("new", &interp, RELEASE_RUNS);
-    fs::write(new.with_extension("4.json"), interp.to_string()).unwrap();
+    fs::write(new.with_extension("cold.4.json"), interp.to_string()).unwrap();
     let out = bench.run(&old, &new, RELEASE);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(text(&out).contains("it reports 2 threads, not the 4 asked for"));
@@ -1326,9 +1562,9 @@ fn the_gate_passes_an_equal_candidate_and_fails_one_that_threads_slow_down() {
     );
     assert_eq!(report["busy_host_refused"], false);
 
-    // one cold round, then two warm ones that alternate which binary goes first
+    // The smaller worker count also needs a priming run.
     let calls = fs::read_to_string(bench.dir.path().join("good.calls")).unwrap();
-    assert_eq!(calls.lines().count(), 1 + 2 * 2);
+    assert_eq!(calls.lines().count(), 2 + 2 * 2);
     for call in calls.lines() {
         assert!(call.starts_with("check "), "{call}");
         assert!(call.contains("--json --cpu --cpu-backend jit --threads "));

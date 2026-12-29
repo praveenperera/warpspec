@@ -36,8 +36,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<Trace> {
         let (displayed, last) = match self.finalizing.as_ref().and_then(|f| f.interrupted.get()) {
             None => (path, last),
-            // the recovered path ends at the state a constraint failed on, which `last` holds
-            // and TLC's printer never reached
+            // A failed recovery leaves only the prefix TLC's printer reached.
             Some(prefix)
                 if prefix.path == path.len() + usize::from(last.is_some())
                     && prefix.shown < prefix.path =>

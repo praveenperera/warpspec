@@ -17,6 +17,7 @@ mod node;
 mod op_cache;
 mod recursion;
 mod registers;
+mod rehearsal;
 mod startup;
 mod state;
 mod state_memo;

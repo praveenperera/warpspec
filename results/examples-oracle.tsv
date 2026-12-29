@@ -1,129 +1,192 @@
 cfg	distinct	total	depth	runtime	result	workers
-specifications/transaction_commit/PaxosCommit.cfg	1321761	16959159	28	00:01:00	success	
-specifications/lamport_mutex/MCLamportMutex.cfg	724274	2729079	61	00:00:10	success	
-specifications/Bakery-Boulangerie/MCBakery.cfg	655200	3403584	1	00:00:10	success	
-specifications/NanoBlockchain/MCNanoMedium.cfg	530587	1120079	11	00:00:15	success	
-specifications/CoffeeCan/CoffeeCan1000Beans.cfg	501500	2000002	1	00:00:15	success	
-specifications/btree/MCbtree.cfg	374727	2820091	38	00:00:15	success	
-specifications/MultiPaxos-SMR/MultiPaxos_MC_small.cfg	343796	736012	28	00:00:10	success	
-specifications/ewd998/EWD998PCal.cfg	321370	2808396	47	00:00:21	success	
-specifications/TeachingConcurrency/SimpleRegular.cfg	277726	1454776	25	00:00:05	success	
-specifications/SlushProtocol/SlushSmall.cfg	274678	1621541	43	00:00:15	success	
-specifications/Disruptor/MCDisruptor_MPMC.cfg	112929	422781	81	00:00:10	success	
-specifications/dag-consensus/TLCSailfish1.cfg	109604	314144	16	00:00:10	success	
-specifications/GameOfLife/GameOfLife.cfg	65536	131072	1	00:00:05	success	
-specifications/acp/ACP_SB_TLC.cfg	54944	218352	21	00:00:01	success	
-specifications/ewd426/TokenRing.cfg	46656	248832	1	00:00:05	success	
-specifications/StaleViewShrink/StaleShrinkV6Wait2x.cfg	43348	111445	64	00:00:03	success	
-specifications/Chameneos/Chameneos.cfg	34534	104697	13	00:00:01	success	
-specifications/barriers/Barriers.cfg	29279	104515	93	00:00:05	success	
-specifications/LoopInvariance/MCBinarySearch.cfg	27953	34383	6	00:00:05	success	
-specifications/YoYo/YoYoAllGraphs.cfg	26731	48535	39	00:00:02	success	
-specifications/SimplifiedFastPaxos/FastPaxos.cfg	25617	320053	22	00:00:20	success	
-specifications/FiniteMonotonic/MCCRDT.cfg	25000	1350001	16	00:00:05	success	
-specifications/nbacg_guer01/nbacg_guer01.cfg	24922	159538	16	00:00:05	success	
-specifications/ReadersWriters/MC.cfg	21527	59674	13	00:00:05	success	
-specifications/allocator/AllocatorImplementation.cfg	17701	64414	16	00:00:15	success	
-specifications/StaleViewShrink/StaleShrink.cfg	16848	48663	52	00:00:02	success	
-specifications/bcastByz/bcastByz.cfg	14424	227344	7	00:00:10	success	
-specifications/Disruptor/MCDisruptor_MPMC_liveliness.cfg	14365	44581	61	00:00:10	success	
-specifications/LeastCircularSubstring/MCLeastCircularSubstringSmall.cfg	8554	8681	95	00:00:05	success	
-specifications/Disruptor/MCDisruptor_SPMC.cfg	8496	28049	82	00:00:10	success	
-specifications/FlashProtocol/MCFlashWithMutexLive.cfg	8096	30196	21	00:00:15	success	4
-specifications/byzpaxos/VoteProof.cfg	6962	318877	15	00:00:05	success	
-specifications/PaxosHowToWinATuringAward/MCVoting.cfg	6752	41017	16	00:00:01	success	
-specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg	5196	28170	18	00:00:01	success	
-specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg	5196	28170	18	00:00:05	success	
-specifications/CoffeeCan/CoffeeCan100Beans.cfg	5150	20002	1	00:00:05	success	
-specifications/LoopInvariance/MCQuicksort.cfg	4548	11223	9	00:00:05	success	
-specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.cfg	4408	21400	10	00:00:01	success	
-specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg	4408	21400	10	00:00:01	success	
-specifications/acp/ACP_NB_TLC.cfg	4284	23988	19	00:00:01	success	
-specifications/byihive/VoucherCancel.cfg	4199	26848	11	00:00:01	success	
-specifications/byihive/VoucherIssue.cfg	4199	26848	11	00:00:01	success	
-specifications/byihive/VoucherRedeem.cfg	4199	26848	11	00:00:01	success	
-specifications/byihive/VoucherTransfer.cfg	4197	26848	11	00:00:01	success	
-specifications/MultiCarElevator/ElevatorLivenessMedium.cfg	4122	14296	36	00:00:10	success	
-specifications/MultiCarElevator/ElevatorSafetySmall.cfg	4122	14296	37	00:00:15	success	
-specifications/ewd998/AsyncTerminationDetection.cfg	4097	53271	14	00:00:01	success	
-specifications/SpanningTree/SpanTreeTest4Nodes.cfg	3984	21784	4	00:00:01	success	
-specifications/PaxosHowToWinATuringAward/MCPaxosTiny.cfg	3921	23563	17	00:00:01	success	
-specifications/SpecifyingSystems/FIFO/MCInnerFIFO.cfg	3864	9660	11	00:00:01	success	
-specifications/SingleLaneBridge/MC.cfg	3605	20181	29	00:00:10	success	
-specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg	3528	24368	9	00:00:01	success	
-specifications/braf/BufferedRandomAccessFile.cfg	3316	128581	11	00:00:09	success	
-specifications/nbacc_ray97/nbacc_ray97.cfg	3016	49592	7	00:00:01	success	
-specifications/NanoBlockchain/MCNanoSmall.cfg	3003	6083	7	00:00:05	success	
-specifications/SDP_Verification/SDP_Attack_New_Solution_Spec/MC.cfg	2881	6826	21	00:00:01	success	
-specifications/Majority/MCMajority.cfg	2733	3459	6	00:00:05	success	
-specifications/btree/kvstore.cfg	2641	28585	11	00:00:01	success	
-specifications/TLC/TestGraphs.cfg	2590	2790	51	00:00:05	success	
-specifications/FlashProtocol/MCFlashWithMutex.cfg	2024	7552	21	00:00:01	success	
-specifications/allocator/AllocatorRefinement.cfg	1690	5854	7	00:00:05	success	
-specifications/allocator/SchedulingAllocator.cfg	1690	5854	7	00:00:10	success	
-specifications/ewd840/EWD840_json.cfg	1566	15986	12	00:00:01	success	
-specifications/FiniteMonotonic/MCReplicatedLog.cfg	1363	17425	13	00:00:05	success	
-specifications/transaction_commit/2PCwithBTM.cfg	1245	5841	15	00:00:01	success	
-specifications/SpanningTree/SpanTree.cfg	1236	10278	6	00:00:01	success	
-specifications/SimplifiedFastPaxos/Paxos.cfg	1207	13290	22	00:00:05	success	
-specifications/tcp/MCtcp.cfg	1182	6322	14	00:00:01	success	
-specifications/GermanProtocol/MCGermanCMPWithMutex.cfg	1107	3281	19	00:00:01	success	
-specifications/GermanProtocol/MCGermanData.cfg	852	2493	19	00:00:01	success	
-specifications/LearnProofs/MCFindHighest.cfg	742	1523	5	00:00:01	success	
-specifications/GermanProtocol/MCGermanControl.cfg	735	1946	19	00:00:01	success	
-specifications/TeachingConcurrency/Simple.cfg	723	1842	11	00:00:01	success	
-specifications/allocator/SimpleAllocator.cfg	400	1633	6	00:00:05	success	
-specifications/MisraReachability/MCParReach.cfg	393	747	18	00:00:30	success	
-specifications/glowingRaccoon/product.cfg	305	376	23	00:00:01	success	
-specifications/ewd840/EWD840.cfg	302	2001	10	00:00:01	success	
-specifications/transaction_commit/TwoPhase.cfg	288	1146	11	00:00:01	success	
-specifications/SpecifyingSystems/TLC/MCAlternatingBit.cfg	240	1392	10	00:00:01	success	
-specifications/Prisoners/Prisoners.cfg	214	860	14	00:00:01	success	
-specifications/chang_roberts/MCChangRoberts.cfg	137	227	10	00:00:01	success	
-specifications/ewd840/SyncTerminationDetection.cfg	129	3722	1	00:00:01	success	
-specifications/YoYo/MCYoYoPruning.cfg	102	157	31	00:00:01	success	
-specifications/glowingRaccoon/stages.cfg	83	93	23	00:00:01	success	
-specifications/Paxos/MCVoting.cfg	77	451	11	00:00:01	success	
-specifications/echo/MCEcho.cfg	75	116	16	00:00:01	success	
-specifications/DiningPhilosophers/DiningPhilosophersPCal.cfg	67	336	29	00:00:01	success	
-specifications/barriers/Barrier.cfg	64	194	7	00:00:01	success	
-specifications/byihive/VoucherLifeCycle.cfg	64	193	7	00:00:01	success	
-specifications/glowingRaccoon/clean.cfg	63	99	10	00:00:01	success	
-specifications/Prisoners_Single_Switch/PrisonerLightUnknown.cfg	62	188	11	00:00:01	success	
-specifications/YoYo/MCYoYoNoPruning.cfg	60	110	19	00:00:01	success	
-specifications/DiningPhilosophers/DiningPhilosophers.cfg	58	174	6	00:00:01	success	
-specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg	58	174	6	00:00:01	success	
-specifications/Moving_Cat_Puzzle/CatEvenBoxes.cfg	48	128	1	00:00:01	success	
-specifications/bcastByz/bcastByzNoBcast.cfg	45	90	1	00:00:01	success	
-specifications/locks_auxiliary_vars/Peterson.cfg	42	77	11	00:00:01	success	
-specifications/transaction_commit/TCommit.cfg	34	94	7	00:00:01	success	
-specifications/Moving_Cat_Puzzle/CatOddBoxes.cfg	30	78	1	00:00:01	success	
-specifications/locks_auxiliary_vars/LockHS.cfg	28	41	10	00:00:01	success	
-specifications/Paxos/MCPaxos.cfg	25	82	9	00:00:01	success	
-specifications/SpecifyingSystems/TLC/ABCorrectness.cfg	20	36	3	00:00:01	success	
-specifications/Prisoners_Single_Switch/Prisoner.cfg	16	49	5	00:00:01	success	
-specifications/ewd998/EWD998ChanID.cfg	14	15	14	00:00:05	success	
-specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg	12	30	2	00:00:01	success	
-specifications/SpecifyingSystems/AsynchronousInterface/Channel.cfg	12	30	2	00:00:01	success	
-specifications/SpecifyingSystems/HourClock/HourClock.cfg	12	24	1	00:00:01	success	
-specifications/SpecifyingSystems/HourClock/HourClock2.cfg	12	24	1	00:00:01	success	
-specifications/SpecifyingSystems/Liveness/LiveHourClock.cfg	12	24	1	00:00:01	success	
-specifications/locks_auxiliary_vars/Lock.cfg	12	21	5	00:00:01	success	
-specifications/SpecificationRefinement/good.cfg	9	9	5	00:00:01	success	
-specifications/CigaretteSmokers/CigaretteSmokers.cfg	6	15	2	00:00:01	success	
-specifications/Paxos/MCConsensus.cfg	4	7	1	00:00:01	success	
-specifications/PaxosHowToWinATuringAward/MCConsensus.cfg	4	4	2	00:00:01	success	
-specifications/Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg	4	6	2	00:00:01	success	
-specifications/SpecificationRefinement/abstract.cfg	4	5	3	00:00:01	success	
-specifications/TwoPhase/MCTwoPhase.cfg	4	5	4	00:00:01	success	
-specifications/byzpaxos/Consensus.cfg	4	4	2	00:00:01	success	
-specifications/Prisoners_Single_Switch/PrisonerSolo.cfg	2	3	2	00:00:01	success	
-specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg	0	0	0	00:00:01	success	
-specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg	0	0	0	00:00:05	success	
-specifications/MisraReachability/MCReachabilityTestAllGraphs.cfg	0	0	0	00:00:20	success	
-specifications/MisraReachability/MCReachabilityTestRandomGraphs.cfg	0	0	0	00:00:10	success	
-specifications/SpecifyingSystems/AsynchronousInterface/PrintValues.cfg	0	0	0	00:00:01	success	
-specifications/SpecifyingSystems/SimpleMath/SimpleMath.cfg	0	0	0	00:00:01	success	
-specifications/Stones/Stones.cfg	0	0	0	00:00:01	success	
-specifications/TransitiveClosure/TransitiveClosure.cfg	0	0	0	00:00:05	success	
-specifications/sums_even/MC_sums_even.cfg	0	0	0	00:00:01	success	
+specifications/Bakery-Boulangerie/MCBakery.cfg	655200	3403584	1	00:00:06	success	1
+specifications/Bakery-Boulangerie/MCBoulanger.cfg	7866982	63482135	84	00:03:28	success	1
+specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg	0	0	0	00:00:00	success	1
+specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg	0	0	0	00:00:00	success	1
+specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_3/MC.cfg				00:01:40	timeout	1
+specifications/Chameneos/Chameneos.cfg	34534	104697	13	00:00:00	success	1
+specifications/CheckpointCoordination/MCCheckpointCoordination.cfg	901692	23112567	29	00:02:39	success	1
+specifications/CheckpointCoordination/MCCheckpointCoordinationFailure.cfg				00:00:12	safety failure	1
+specifications/CigaretteSmokers/CigaretteSmokers.cfg	6	15	2	00:00:00	success	1
+specifications/CoffeeCan/CoffeeCan1000Beans.cfg	501500	2000002	1	00:00:26	success	1
+specifications/CoffeeCan/CoffeeCan100Beans.cfg	5150	20002	1	00:00:01	success	1
+specifications/CoffeeCan/CoffeeCan3000Beans.cfg	4504500	18000002	1	00:05:02	success	1
+specifications/DieHard/DieHard.cfg				00:00:00	safety failure	1
+specifications/DieHard/MCDieHarder.cfg				00:00:00	safety failure	1
+specifications/DieHard/MCDieHardest.cfg				00:00:01	safety failure	1
+specifications/DiningPhilosophers/DiningPhilosophers.cfg	58	174	6	00:00:00	success	1
+specifications/DiningPhilosophers/DiningPhilosophersPCal.cfg	67	336	29	00:00:00	success	1
+specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg	58	174	6	00:00:00	success	1
+specifications/Disruptor/MCDisruptor_MPMC.cfg	112929	422781	81	00:00:03	success	1
+specifications/Disruptor/MCDisruptor_MPMC_liveliness.cfg	14365	44581	61	00:00:02	success	1
+specifications/Disruptor/MCDisruptor_SPMC.cfg	8496	28049	82	00:00:01	success	1
+specifications/FiniteMonotonic/MCCRDT.cfg	25000	1350001	16	00:00:09	success	1
+specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg				00:00:00	liveness failure	1
+specifications/FiniteMonotonic/MCReplicatedLog.cfg	1363	17425	13	00:00:00	success	1
+specifications/FlashProtocol/MCFlashWithMutex.cfg	2024	7552	21	00:00:00	success	1
+specifications/FlashProtocol/MCFlashWithMutexLive.cfg	8096	30196	21	00:00:07	success	1
+specifications/GameOfLife/GameOfLife.cfg	65536	131072	1	00:00:07	success	1
+specifications/GermanProtocol/MCGermanCMPWithMutex.cfg	1107	3281	19	00:00:00	success	1
+specifications/GermanProtocol/MCGermanControl.cfg	735	1946	19	00:00:00	success	1
+specifications/GermanProtocol/MCGermanData.cfg	852	2493	19	00:00:00	success	1
+specifications/Huang/Huang.cfg	81256	1165101	21	00:00:30	success	1
+specifications/KeyValueStore/MCKVSSafetyLarge.cfg				00:01:40	timeout	1
+specifications/KeyValueStore/MCKVSSafetyMedium.cfg	17220672	365609473	22	00:13:59	success	1
+specifications/KeyValueStore/MCKVSSafetySmall.cfg	3409605	56349379	23	00:02:17	success	1
+specifications/KeyValueStore/MCKVsnap.cfg	32293	63082	13	00:00:06	success	1
+specifications/LearnProofs/MCFindHighest.cfg	742	1523	5	00:00:00	success	1
+specifications/LeastCircularSubstring/MCLeastCircularSubstringMedium.cfg	1007232	1017073	131	00:03:31	success	1
+specifications/LeastCircularSubstring/MCLeastCircularSubstringSmall.cfg	8554	8681	95	00:00:00	success	1
+specifications/LoopInvariance/MCBinarySearch.cfg	27953	34383	6	00:00:02	success	1
+specifications/LoopInvariance/MCQuicksort.cfg	4548	11223	9	00:00:04	success	1
+specifications/Majority/MCMajority.cfg	2733	3459	6	00:00:00	success	1
+specifications/MisraReachability/MCParReach.cfg	393	747	18	00:00:10	success	1
+specifications/MisraReachability/MCReachabilityTestAllGraphs.cfg	0	0	0	00:00:02	success	1
+specifications/MisraReachability/MCReachabilityTestRandomGraphs.cfg	0	0	0	00:00:01	success	1
+specifications/MisraReachability/MCReachable.cfg	8	11	6	00:00:48	success	1
+specifications/MissionariesAndCannibals/MissionariesAndCannibals.cfg				00:00:00	safety failure	1
+specifications/Moving_Cat_Puzzle/CatEvenBoxes.cfg	48	128	1	00:00:00	success	1
+specifications/Moving_Cat_Puzzle/CatOddBoxes.cfg	30	78	1	00:00:00	success	1
+specifications/MultiCarElevator/ElevatorLivenessLarge.cfg	50653	230899	39	00:24:13	success	1
+specifications/MultiCarElevator/ElevatorLivenessMedium.cfg	4122	14296	36	00:00:10	success	1
+specifications/MultiCarElevator/ElevatorSafetyLarge.cfg	59007145	545537067	44	00:26:45	success	1
+specifications/MultiCarElevator/ElevatorSafetyMedium.cfg	17997111	120792180	54	00:07:31	success	1
+specifications/MultiCarElevator/ElevatorSafetySmall.cfg	4122	14296	36	00:00:00	success	1
+specifications/MultiPaxos-SMR/MultiPaxos_MC.cfg				00:01:40	timeout	1
+specifications/MultiPaxos-SMR/MultiPaxos_MC_small.cfg	343796	736012	28	00:00:15	success	1
+specifications/N-Queens/Queens.toolbox/FourQueens/MC.cfg				00:00:00	safety failure	1
+specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.cfg				00:00:00	safety failure	1
+specifications/NanoBlockchain/MCNanoLarge.cfg				00:01:40	timeout	1
+specifications/NanoBlockchain/MCNanoMedium.cfg	530587	1120079	11	00:00:13	success	1
+specifications/NanoBlockchain/MCNanoSmall.cfg	3003	6083	7	00:00:00	success	1
+specifications/Paxos/MCConsensus.cfg	4	7	1	00:00:00	success	1
+specifications/Paxos/MCPaxos.cfg	25	82	9	00:00:00	success	1
+specifications/Paxos/MCVoting.cfg	77	451	11	00:00:00	success	1
+specifications/PaxosHowToWinATuringAward/MCConsensus.cfg	4	4	2	00:00:00	success	1
+specifications/PaxosHowToWinATuringAward/MCPaxosSmall.cfg	185369	1361380	25	00:01:27	success	1
+specifications/PaxosHowToWinATuringAward/MCPaxosTiny.cfg	3921	23563	17	00:00:01	success	1
+specifications/PaxosHowToWinATuringAward/MCVoting.cfg	6752	41017	16	00:00:03	success	1
+specifications/Prisoners/Prisoners.cfg	214	860	14	00:00:00	success	1
+specifications/Prisoners_Single_Switch/Prisoner.cfg	16	49	5	00:00:00	success	1
+specifications/Prisoners_Single_Switch/PrisonerLightUnknown.cfg	62	188	10	00:00:00	success	1
+specifications/Prisoners_Single_Switch/PrisonerSolo.cfg	2	3	2	00:00:00	success	1
+specifications/Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg	4	6	2	00:00:00	success	1
+specifications/ReadersWriters/MC.cfg	21527	59674	13	00:00:02	success	1
+specifications/SDP_Verification/SDP_Attack_New_Solution_Spec/MC.cfg	2881	6826	21	00:00:01	success	1
+specifications/SDP_Verification/SDP_Attack_Spec/MC.cfg				00:00:00	safety failure	1
+specifications/SimplifiedFastPaxos/FastPaxos.cfg	25617	320053	22	00:00:25	success	1
+specifications/SimplifiedFastPaxos/Paxos.cfg	1207	13290	22	00:00:01	success	1
+specifications/SingleLaneBridge/MC.cfg	3605	20181	29	00:00:03	success	1
+specifications/SlidingPuzzles/SlidingPuzzles.cfg				00:00:01	safety failure	1
+specifications/SlidingPuzzles/SlidingPuzzles_anim.cfg				00:00:02	safety failure	1
+specifications/SlushProtocol/SlushLarge.cfg				00:01:40	timeout	1
+specifications/SlushProtocol/SlushMedium.cfg	9886336	65138523	90	00:02:38	success	1
+specifications/SlushProtocol/SlushSmall.cfg	274678	1621541	43	00:00:07	success	1
+specifications/SpanningTree/SpanTree.cfg	1236	10278	5	00:00:01	success	1
+specifications/SpanningTree/SpanTreeRandom.cfg				00:00:24	variable success	1
+specifications/SpanningTree/SpanTreeTest4Nodes.cfg	3984	21784	4	00:00:01	success	1
+specifications/SpanningTree/SpanTreeTest5Nodes.cfg				00:01:40	timeout	1
+specifications/SpecificationRefinement/abstract.cfg	4	5	3	00:00:00	success	1
+specifications/SpecificationRefinement/bad.cfg				00:00:00	liveness failure	1
+specifications/SpecificationRefinement/good.cfg	9	9	5	00:00:00	success	1
+specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg	3528	24368	9	00:00:01	success	1
+specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.cfg	195	6181	5	00:06:04	success	1
+specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg	12	30	2	00:00:00	success	1
+specifications/SpecifyingSystems/AsynchronousInterface/Channel.cfg	12	30	2	00:00:00	success	1
+specifications/SpecifyingSystems/AsynchronousInterface/PrintValues.cfg	0	0	0	00:00:00	success	1
+specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.cfg	4408	21400	10	00:00:00	success	1
+specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg	5196	28170	18	00:00:01	success	1
+specifications/SpecifyingSystems/FIFO/MCInnerFIFO.cfg	3864	9660	11	00:00:00	success	1
+specifications/SpecifyingSystems/HourClock/HourClock.cfg	12	24	1	00:00:00	success	1
+specifications/SpecifyingSystems/HourClock/HourClock2.cfg	12	24	1	00:00:00	success	1
+specifications/SpecifyingSystems/Liveness/LiveHourClock.cfg	12	24	1	00:00:00	success	1
+specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg	4408	21400	10	00:00:01	success	1
+specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg	5196	28170	18	00:00:02	success	1
+specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg				00:00:00	liveness failure	1
+specifications/SpecifyingSystems/SimpleMath/SimpleMath.cfg	0	0	0	00:00:00	success	1
+specifications/SpecifyingSystems/TLC/ABCorrectness.cfg	20	36	3	00:00:00	success	1
+specifications/SpecifyingSystems/TLC/MCAlternatingBit.cfg	240	1392	10	00:00:00	success	1
+specifications/StaleViewShrink/StaleShrink.cfg	16848	48663	52	00:00:01	success	1
+specifications/StaleViewShrink/StaleShrinkV6Wait2x.cfg	43348	111445	64	00:00:02	success	1
+specifications/StaleViewShrink/StaleShrinkV3Cascade.cfg				00:00:02	safety failure	1
+specifications/StaleViewShrink/StaleShrinkV6TooShort.cfg				00:00:00	safety failure	1
+specifications/Stones/Stones.cfg	0	0	0	00:00:00	success	1
+specifications/TLC/TestGraphs.cfg	2590	2790	51	00:00:02	success	1
+specifications/TLC/TestMCReachability.cfg				00:01:40	timeout	1
+specifications/TeachingConcurrency/Simple.cfg	723	1842	11	00:00:00	success	1
+specifications/TeachingConcurrency/SimpleRegular.cfg	277726	1454776	25	00:00:03	success	1
+specifications/TransitiveClosure/TransitiveClosure.cfg	0	0	0	00:00:01	success	1
+specifications/TwoPhase/MCTwoPhase.cfg	4	5	4	00:00:00	success	1
+specifications/YoYo/MCYoYoNoPruning.cfg	60	110	19	00:00:00	success	1
+specifications/YoYo/MCYoYoPruning.cfg	102	157	31	00:00:00	success	1
+specifications/YoYo/YoYoAllGraphs.cfg	26731	48535	39	00:00:05	success	1
+specifications/aba-asyn-byz/aba_asyn_byz.cfg	5843977	85612896	45	00:15:06	success	1
+specifications/acp/ACP_NB_TLC.cfg	4284	23988	19	00:00:01	success	1
+specifications/acp/ACP_NB_WRONG_TLC.cfg				00:00:00	safety failure	1
+specifications/acp/ACP_SB_TLC.cfg	54944	218352	21	00:00:01	success	1
+specifications/allocator/AllocatorImplementation.cfg	17701	64414	16	00:00:06	success	1
+specifications/allocator/AllocatorRefinement.cfg	1690	5854	7	00:00:01	success	1
+specifications/allocator/SchedulingAllocator.cfg	1690	5854	7	00:00:02	success	1
+specifications/allocator/SimpleAllocator.cfg	400	1633	6	00:00:01	success	1
+specifications/barriers/Barrier.cfg	64	194	7	00:00:00	success	1
+specifications/barriers/Barriers.cfg	29279	104515	93	00:00:02	success	1
+specifications/bcastByz/bcastByz.cfg	14424	227344	7	00:00:11	success	1
+specifications/bcastByz/bcastByzNoBcast.cfg	45	90	1	00:00:00	success	1
+specifications/bcastFolklore/bcastFolklore.cfg				00:01:40	timeout	1
+specifications/bosco/bosco.cfg	1072452	29223200	10	00:07:05	success	1
+specifications/braf/BufferedRandomAccessFile.cfg	3316	128581	10	00:00:36	success	1
+specifications/btree/MCbtree.cfg	374727	2820091	38	00:00:25	success	1
+specifications/btree/kvstore.cfg	2641	28585	9	00:00:00	success	1
+specifications/byihive/VoucherCancel.cfg	4199	26848	11	00:00:00	success	1
+specifications/byihive/VoucherIssue.cfg	4199	26848	11	00:00:01	success	1
+specifications/byihive/VoucherLifeCycle.cfg	64	193	7	00:00:00	success	1
+specifications/byihive/VoucherRedeem.cfg	4199	26848	11	00:00:00	success	1
+specifications/byihive/VoucherTransfer.cfg	4197	26848	11	00:00:00	success	1
+specifications/byzpaxos/BPConProof.cfg				00:01:40	timeout	1
+specifications/byzpaxos/Consensus.cfg	4	4	2	00:00:00	success	1
+specifications/byzpaxos/PConProof.cfg	1009133	115774725	28	00:21:05	success	1
+specifications/byzpaxos/VoteProof.cfg	6962	318877	14	00:00:07	success	1
+specifications/c1cs/c1cs.cfg				00:01:40	timeout	1
+specifications/cf1s-folklore/cf1s_folklore.cfg	2057174	22438432	25	00:02:30	success	1
+specifications/chang_roberts/MCChangRoberts.cfg	137	227	10	00:00:00	success	1
+specifications/dag-consensus/BlockDagTest.cfg	0	0	0	00:00:00	success	1
+specifications/dag-consensus/TLCSailfish1.cfg	109604	314144	16	00:00:31	success	1
+specifications/dag-consensus/TLCSailfish2.cfg				00:01:40	timeout	1
+specifications/detector_chan96/EnvironmentController.cfg				00:01:40	timeout	1
+specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg	90882	282810	54	00:00:15	success	1
+specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.cfg	33288512	146157716	89	00:04:37	success	1
+specifications/diskpaxos/MC_HDiskSynod.cfg				00:01:40	timeout	1
+specifications/echo/MCEcho.cfg	75	116	16	00:00:00	success	1
+specifications/ewd426/TokenRing.cfg	46656	248832	1	00:00:01	success	1
+specifications/ewd687a/MCEWD687a.cfg	18028	137161	27	00:00:03	success	1
+specifications/ewd840/EWD840.cfg	302	2001	9	00:00:00	success	1
+specifications/ewd840/EWD840_json.cfg	1566	15986	12	00:00:00	success	1
+specifications/ewd840/SyncTerminationDetection.cfg	129	3722	1	00:00:00	success	1
+specifications/ewd998/AsyncTerminationDetection.cfg	4097	53271	14	00:00:00	success	1
+specifications/ewd998/EWD998.cfg				00:01:40	timeout	1
+specifications/ewd998/EWD998Small.cfg	1520618	11238019	59	00:00:37	success	1
+specifications/ewd998/EWD998Chan.cfg	1524022	12882257	58	00:10:50	success	1
+specifications/ewd998/EWD998ChanID.cfg	14	15	14	00:00:01	success	1
+specifications/ewd998/EWD998ChanID_export.cfg				00:01:40	timeout	1
+specifications/ewd998/EWD998ChanID_shiviz.cfg				00:01:40	timeout	1
+specifications/ewd998/EWD998ChanTrace.cfg				00:00:03	variable success	1
+specifications/ewd998/EWD998PCal.cfg	321370	2808396	47	00:00:32	success	1
+specifications/ewd998/SmokeEWD998_SC.cfg	0	0	0	00:07:35	success	1
+specifications/glowingRaccoon/clean.cfg	63	99	10	00:00:00	success	1
+specifications/glowingRaccoon/product.cfg	305	376	23	00:00:00	success	1
+specifications/glowingRaccoon/stages.cfg	83	93	23	00:00:00	success	1
+specifications/lamport_mutex/MCLamportMutex.cfg	724274	2729079	61	00:00:13	success	1
+specifications/locks_auxiliary_vars/Lock.cfg	12	21	5	00:00:00	success	1
+specifications/locks_auxiliary_vars/LockHS.cfg	28	41	10	00:00:00	success	1
+specifications/locks_auxiliary_vars/Peterson.cfg	42	77	11	00:00:00	success	1
+specifications/nbacc_ray97/nbacc_ray97.cfg	3016	49592	7	00:00:00	success	1
+specifications/nbacg_guer01/nbacg_guer01.cfg	24922	159538	16	00:00:03	success	1
+specifications/spanning/MC_spanning.cfg				00:00:00	safety failure	1
+specifications/sums_even/MC_sums_even.cfg	0	0	0	00:00:00	success	1
+specifications/tcp/MCtcp.cfg	1182	6322	14	00:00:01	success	1
+specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg				00:00:00	safety failure	1
+specifications/tower_of_hanoi/Hanoi_anim.cfg				00:00:00	safety failure	1
+specifications/transaction_commit/2PCwithBTM.cfg	1245	5841	15	00:00:00	success	1
+specifications/transaction_commit/PaxosCommit.cfg	1321761	16959159	28	00:02:04	success	1
+specifications/transaction_commit/TCommit.cfg	34	94	7	00:00:00	success	1
+specifications/transaction_commit/TwoPhase.cfg	288	1146	11	00:00:00	success	1

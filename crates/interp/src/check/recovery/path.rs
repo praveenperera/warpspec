@@ -6,15 +6,16 @@ use warpspec_abi::trace_recovery::{self as tr, PassEvidence, RecoveryPhase, Step
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::Known;
-use crate::error::{R, TlcError};
+use crate::error::{Fault, R, TlcError};
+use crate::eval::Deferral;
 use crate::finalize::Printer;
 use crate::fingerprint;
 use crate::list::List;
-use crate::value::{Items, Value};
+use crate::value::{self, Budget, Items, Value};
 
 use crate::check::failure::{At, recovery};
 use crate::check::recovery::Step;
-use crate::check::recovery::{RecoveryNotes, recovered_fault};
+use crate::check::recovery::{PrintedPrefix, RecoveryNotes, recovered_fault};
 use crate::check::search::Search;
 use crate::check::verdict::Raised;
 use crate::check::witness::Evidence;
@@ -175,13 +176,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let held = j + 2 > expanded
                 || (j + 2 == expanded
                     && counterexample == Some(tr::CounterexampleRecovery::HeldParent));
-            // either side may still hold lazy sets, especially under VIEW or after pruning
-            let listed = |state: &List<Value>| {
-                fingerprint::kept_tuple(state, m.budget()).map_err(recovered_fault)
-            };
             let mut problem = None;
             let want = match next {
-                Some((to, ..)) if held => Some(listed(to)?),
+                Some(_) if held => None,
                 Some((to, ..)) if j + 2 == expanded => Some(
                     keyed(to, depth + 1, &mut problem)
                         .map_err(recovered_fault)?
@@ -194,6 +191,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let mut matched: Option<u64> = None;
             let mut action: Option<(u64, u64)> = None;
             let mut over_cap = false;
+            let mut incomparable = false;
             let boundary = Cell::new(None);
             let _level = m.at_level(depth);
             if prog.uses_random_search {
@@ -225,7 +223,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     if matched.is_some() {
                         return Ok(true);
                     }
-                    let (Some((to, label, ..)), Some(want)) = (next, want.as_ref()) else {
+                    let Some((to, label, ..)) = next else {
                         let (expected, label) =
                             partial.ok_or_else(|| recovery("a missing partial successor"))?;
                         if values == expected {
@@ -243,11 +241,19 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         .ok_or_else(|| recovery("an incomplete successor"))?
                         .to_list();
                     let same_state = if held {
-                        if listed(&t)? != *want {
-                            return Ok(true);
+                        // The collector compares within the action's generation. TLC
+                        // compares once the action has finished, so this must be pure.
+                        let _deferred = m.defer(Deferral::Verification);
+                        match m.fast_tool(|| compare_held_state(to, &t, m.budget()))? {
+                            HeldComparison::Equal => true,
+                            HeldComparison::Different => return Ok(true),
+                            HeldComparison::Incomparable => {
+                                incomparable = true;
+                                return Ok(true);
+                            }
                         }
-                        true
                     } else {
+                        let want = want.as_ref().expect("a fingerprint for a stored step");
                         let saved_rng = prog.uses_random_search.then(|| m.rng_state());
                         let key_res = keyed(&t, depth + 1, problem);
                         if let Some(r) = saved_rng {
@@ -329,6 +335,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 &mut evidence.prefix
             };
             if matched.is_none() {
+                if incomparable
+                    && counterexample.is_none()
+                    && printer.is_some()
+                    && plan.exhausted_actions(RecoveryPhase::FinalActionRebuild)
+                        == tr::RecoveryFailureKind::NullSuccessor
+                    && let Some(finalizing) = &self.finalizing
+                {
+                    // The comparison did not recover this row. The diagnostic
+                    // trace must end at the last row the printer could reach.
+                    finalizing.interrupted.set(Some(PrintedPrefix {
+                        path: path.len(),
+                        shown: j + 1,
+                    }));
+                }
                 *step = StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::NoMatchingTransition);
                 return Ok(evidence);
             }
@@ -339,4 +359,51 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         Ok(evidence)
     }
+}
+
+enum HeldComparison {
+    Equal,
+    Different,
+    Incomparable,
+}
+
+/// Tool.getState compares in variable order and skips candidates that raise
+/// TLCRuntimeException during equality.
+fn compare_held_state(
+    held: &List<Value>,
+    candidate: &List<Value>,
+    budget: Budget<'_>,
+) -> R<HeldComparison> {
+    if held
+        .iter()
+        .chain(candidate.iter())
+        .all(|value| !value.needs_fingerprint_norm())
+    {
+        return Ok(
+            if fingerprint::kept_tuple(held, budget)? == fingerprint::kept_tuple(candidate, budget)?
+            {
+                HeldComparison::Equal
+            } else {
+                HeldComparison::Different
+            },
+        );
+    }
+    for (held, candidate) in held.iter().zip(candidate.iter()) {
+        match value::eq(held, candidate, budget) {
+            Ok(true) => {}
+            Ok(false) => return Ok(HeldComparison::Different),
+            Err(Fault::Eval(_)) => return Ok(HeldComparison::Incomparable),
+            // SetCapValue.equals opens the held intersection's enumerator.
+            // An intersection with a definitely non-enumerable walk raises
+            // there, even when the general equality operation leaves it open.
+            Err(Fault::MaybeEval(_))
+                if matches!(held, Value::Lazy(set) if matches!(**set, value::Lazy::Cap(..)))
+                    && value::definitely_non_enumerable(held, budget)? =>
+            {
+                return Ok(HeldComparison::Incomparable);
+            }
+            Err(fault) => return Err(fault),
+        }
+    }
+    Ok(HeldComparison::Equal)
 }
