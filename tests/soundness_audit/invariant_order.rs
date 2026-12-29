@@ -4,7 +4,10 @@
 //! invariant code, so a later successor violating an earlier invariant hid an earlier
 //! successor raising an error in a later one, with another exit code and trace
 
-use crate::support::{BACKENDS, arg, check, modes, stopped_counts, tlc, write_spec};
+use crate::gen_error_class::{EVERY_BACKEND, forced};
+use crate::support::{
+    BACKENDS, Tlc, arg, assert_report, check, modes, stopped_counts, tlc, write_spec,
+};
 
 /// `Next == first \/ second`, where `x' = 1` raises an Assert in `Second` and `x' = 2`
 /// violates `First`, with `extra` definitions and `cfg` lines
@@ -18,8 +21,15 @@ fn spec(name: &str, next: &str, extra: &str) -> String {
 /// `--compact`, `--spill`, `--no-trace` and a tight `--trace-limit`
 #[test]
 fn the_first_failing_successor_wins_whatever_its_invariant() {
+    #[derive(Clone, Copy)]
+    enum Display {
+        Shown,
+        Hidden,
+        Limited,
+    }
+
     let dir = tempfile::tempdir().expect("a temp dir");
-    // (name, Next, extra, cfg, exit, kind, invariant, last x of the trace)
+    // (name, Next, extra, cfg, exit, kind, invariant, last x, distinct, generated and depth)
     let cases = [
         // a kept successor raising an Assert in the later invariant comes first: TLC 76
         (
@@ -31,6 +41,7 @@ fn the_first_failing_successor_wins_whatever_its_invariant() {
             "evaluation",
             "Second",
             "1",
+            (3, 2, 2),
         ),
         // the kept violation comes first: TLC 12
         (
@@ -42,6 +53,7 @@ fn the_first_failing_successor_wins_whatever_its_invariant() {
             "violation",
             "First",
             "2",
+            (2, 2, 2),
         ),
         // the pruned successor's Assert comes first: TLC 14, its trace ending at the pruned x = 1
         (
@@ -53,6 +65,7 @@ fn the_first_failing_successor_wins_whatever_its_invariant() {
             "evaluation",
             "Second",
             "1",
+            (1, 2, 1),
         ),
         (
             "PrunedAfterOther",
@@ -63,9 +76,10 @@ fn the_first_failing_successor_wins_whatever_its_invariant() {
             "violation",
             "First",
             "2",
+            (2, 2, 2),
         ),
     ];
-    for (name, next, extra, cfg, want, kind, inv, last) in cases {
+    for (name, next, extra, cfg, want, kind, inv, last, counts) in cases {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
@@ -74,24 +88,46 @@ fn the_first_failing_successor_wins_whatever_its_invariant() {
                 "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT First\nINVARIANT Second\n{cfg}\n"
             ),
         );
-        let mut runs = modes(dir.path(), name).to_vec();
-        runs.push(vec!["--no-trace".into()]);
-        runs.push(vec!["--trace-limit".into(), "1".into()]);
-        for backend in BACKENDS {
-            for (i, mode) in runs.iter().enumerate() {
-                let (code, v) = check(&tla, &cfg, backend, mode);
-                let what = format!("{name} mode {i} {backend}: {v}");
+        for backend in EVERY_BACKEND {
+            // the display limit counts the entire recovered trace, including a pruned last state
+            let mut runs = vec![
+                (vec![], Display::Shown),
+                (vec!["--no-trace".into()], Display::Hidden),
+                (vec!["--trace-limit".into(), "1".into()], Display::Limited),
+                (vec!["--trace-limit".into(), "2".into()], Display::Shown),
+            ];
+            if backend != "interp" {
+                let [_, compact, spill] = modes(dir.path(), name);
+                for storage in [compact, spill] {
+                    runs.push((storage.clone(), Display::Shown));
+                    let mut limited = storage;
+                    limited.extend(["--trace-limit", "1"].map(String::from));
+                    runs.push((limited, Display::Limited));
+                }
+            }
+            for (mode, display) in runs {
+                let (code, v) = check(&tla, &cfg, backend, &mode);
+                let what = format!("{name} {mode:?} {backend}: {v}");
                 assert_eq!(code, Some(want), "{what}");
+                assert_eq!(stopped_counts(&v), counts, "{what}");
                 if kind == "violation" {
                     assert_eq!(v["violation"]["property"], inv, "{what}");
                 } else {
                     assert_eq!(v["error"]["kind"], kind, "{what}");
                     assert_eq!(v["error"]["invariant"], inv, "{what}");
                 }
-                // `--trace-limit 1` explores Init's level only, which reaches the successors
-                // it prunes but not the kept ones at level 2; only PrunedBeforeOther stops on
-                // a pruned one
-                if i == 3 || (i == 4 && name != "PrunedBeforeOther") {
+                if matches!(display, Display::Limited) {
+                    assert!(
+                        v["notes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|note| note
+                                == "no counterexample trace: trace exceeds --trace-limit"),
+                        "{what}"
+                    );
+                }
+                if !matches!(display, Display::Shown) {
                     assert!(v["trace"].is_null(), "{what}");
                     continue;
                 }
@@ -100,6 +136,11 @@ fn the_first_failing_successor_wins_whatever_its_invariant() {
                     .unwrap_or_else(|| panic!("a trace: {what}"));
                 let xs: Vec<_> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
                 assert_eq!(xs, ["0", last], "{what}");
+                assert_eq!(
+                    trace[1]["pruned"].as_bool().unwrap_or(false),
+                    name == "PrunedBeforeOther",
+                    "{what}"
+                );
             }
         }
     }
@@ -119,9 +160,25 @@ fn init_states_failing_different_invariants_fail_in_inits_order() {
     );
     let mut runs = modes(dir.path(), "InitMixed").to_vec();
     runs.push(vec!["--dfid".into(), "3".into()]);
-    runs.push(vec!["--simulate".into(), "--seed".into(), "1".into()]);
-    for backend in BACKENDS {
+    for backend in EVERY_BACKEND {
+        // a pruned root makes the compiled simulator's initial vector incomplete
+        let simulate = ["--simulate", "--seed", "1"].map(String::from);
+        let (code, v) = check(&tla, &cfg, backend, &simulate);
+        if forced(backend) {
+            assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+            assert_report(backend, code, v, &Tlc::Unsupported);
+        } else {
+            assert_report(
+                backend,
+                code,
+                v,
+                &Tlc::Violated("Second", &[serde_json::json!({"x": 1})]),
+            );
+        }
         for mode in &runs {
+            if backend == "interp" && mode.iter().any(|a| a == "--compact") {
+                continue;
+            }
             let (code, v) = check(&tla, &cfg, backend, mode);
             let what = format!("{backend} {mode:?}: {v}");
             assert_eq!(code, Some(12), "{what}");
