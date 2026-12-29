@@ -573,7 +573,12 @@ impl<'a> BfsMachine<'a> {
         log: Option<&'a mut dyn FnMut(LevelTiming)>,
     ) -> Result<(Self, BfsStep), SearchError> {
         crate::search_checks(meta)?;
-        let row_bytes = (meta.words.max(1) as u64).saturating_mul(8);
+        let row_bytes = (meta.words.max(1) as u64).checked_mul(8).ok_or_else(|| {
+            SearchError::CapacityLimit {
+                kind: CapacityKind::FrontierOverflow,
+                message: "frontier row size exceeds u64".into(),
+            }
+        })?;
         let bytes = limits.storage_bytes();
         let ordered = meta.needs_ordered_representatives();
         let candidate_limit = (bytes / row_bytes).min(u64::from(u32::MAX));
@@ -581,6 +586,11 @@ impl<'a> BfsMachine<'a> {
         cfg.max_frontier = cfg.max_frontier.min(bytes / row_bytes);
         if cfg.slots == 0 || cfg.max_slots == 0 {
             return Err(SearchError::Capacity("visited table does not fit".into()));
+        }
+        // Metal binds a table by its exponent, even when the byte limit is not a power of two.
+        if cfg.log2_grows {
+            cfg.max_slots = 1 << cfg.max_slots.ilog2();
+            cfg.slots = 1 << cfg.slots.ilog2();
         }
         if cfg.max_frontier == 0
             || meta.init_states() as u64 > cfg.max_frontier
@@ -603,6 +613,7 @@ impl<'a> BfsMachine<'a> {
             exchange: Rc::clone(&exchange),
             row_bytes,
             ordered,
+            log2_grows: cfg.log2_grows,
         };
         let search = Box::pin(async move {
             if ordered {
@@ -655,6 +666,7 @@ struct BfsPort {
     exchange: Rc<RefCell<Exchange>>,
     row_bytes: u64,
     ordered: bool,
+    log2_grows: bool,
 }
 
 macro_rules! request {
@@ -750,7 +762,9 @@ impl BfsPort {
     ) -> Result<Option<(u64, f64)>, SearchError> {
         let grown = request!(self, BfsAction::GrowTable { slots, bytes: slots * 8, added },
             BfsEvent::TableGrown(grown) => grown)?;
-        if grown.is_some_and(|(size, _)| !(from + 1..=slots).contains(&size)) {
+        if grown.is_some_and(|(size, _)| {
+            !(from + 1..=slots).contains(&size) || (self.log2_grows && !size.is_power_of_two())
+        }) {
             return Err(SearchError::Stopped("invalid grown table size".into()));
         }
         Ok(grown)

@@ -489,10 +489,13 @@ impl TraceConfig {
         (cursor_width(self.cursor_words) as u64).saturating_mul(8)
     }
 
+    fn input_capacity(self) -> usize {
+        (self.buffer_limit() / self.state_bytes().max(8)) as usize
+    }
+
     /// Maximum parents whose input and count columns can be bound.
     pub fn max_parents(self) -> usize {
-        let by_bytes = self.buffer_limit() / self.state_bytes().max(8);
-        self.max_run.clamp(1, MAX_RUN).min(by_bytes as usize)
+        self.max_run.clamp(1, MAX_RUN).min(self.input_capacity())
     }
 
     fn buffer_limit(self) -> u64 {
@@ -820,6 +823,7 @@ fn trace_stop(message: impl Into<String>) -> crate::SearchError {
 /// Platform-independent two-pass GPU tracer implementing [`warpspec_trace::Expand`].
 pub struct Tracer<D> {
     dev: D,
+    limits: crate::DeviceLimits,
     recovery: RecoveryCounts,
     words: usize,
     init: Vec<u64>,
@@ -835,17 +839,23 @@ pub struct Tracer<D> {
 }
 
 impl<D: TraceDevice> Tracer<D> {
-    fn reconstruct(&mut self, mode: TraceMode, states: &[u64]) -> Result<TraceOutput, D::Error> {
-        let config = TraceConfig {
+    fn config(&self) -> TraceConfig {
+        TraceConfig {
             words: self.words,
             cursor_words: self.cursor_words,
             max_run: self.max_run,
             check_deadlock: self.check_deadlock,
             flags: self.flags,
-            limits: crate::DeviceLimits::UNBOUNDED,
-        };
+            limits: self.limits,
+        }
+    }
+
+    fn reconstruct(&mut self, mode: TraceMode, states: &[u64]) -> Result<TraceOutput, D::Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let clock = crate::SystemClock::default();
+        #[cfg(target_arch = "wasm32")]
         let clock = crate::ManualClock::default();
-        let mut machine = TraceMachine::new(config, mode, states.len(), &clock)
+        let mut machine = TraceMachine::new(self.config(), mode, states.len(), &clock)
             .map_err(|error| D::stopped_error(error.to_string()))?;
         let mut uploaded = None;
         loop {
@@ -893,12 +903,23 @@ impl<D: TraceDevice> Tracer<D> {
 
     /// Build a tracer only after checking model eligibility and parsing the initial state tables
     pub fn new(dev: D, meta: &ModelMeta, max_run: usize) -> Result<Self, D::Error> {
+        Self::with_limits(dev, meta, max_run, crate::DeviceLimits::UNBOUNDED)
+    }
+
+    /// Bound the parent upload and every emission column to the device's binding limits.
+    pub fn with_limits(
+        dev: D,
+        meta: &ModelMeta,
+        max_run: usize,
+        limits: crate::DeviceLimits,
+    ) -> Result<Self, D::Error> {
         crate::search_checks(meta).map_err(|e| D::stopped_error(e.to_string()))?;
         let init = meta
             .init_evidence()
             .map_err(|e| D::stopped_error(e.to_string()))?;
-        Ok(Self {
+        let tracer = Self {
             dev,
+            limits,
             recovery: RecoveryCounts::default(),
             words: meta.words,
             init: meta.init.clone(),
@@ -919,7 +940,11 @@ impl<D: TraceDevice> Tracer<D> {
             check_deadlock: meta.check_deadlock,
             max_run: max_run.clamp(1, MAX_RUN),
             flags: meta.check_flags(),
-        })
+        };
+        if tracer.config().max_parents() == 0 {
+            return Err(D::stopped_error("trace parent does not fit".into()));
+        }
+        Ok(tracer)
     }
 
     pub fn dev(&self) -> &D {
@@ -989,7 +1014,7 @@ impl<D: TraceDevice> Expand for Tracer<D> {
     }
 
     fn max_run(&self) -> usize {
-        self.max_run
+        self.config().max_parents()
     }
 
     fn init_pruned(&self) -> &[u32] {
@@ -1002,8 +1027,25 @@ impl<D: TraceDevice> Expand for Tracer<D> {
 
     fn init(&mut self) -> Result<States, Self::Error> {
         self.recovery = RecoveryCounts::default();
-        let n = self.init.len() / self.words.max(1);
-        let (fingerprints, codes) = self.dev.eval(&self.init, n)?;
+        let width = self.words.max(1);
+        let n = self.init.len() / width;
+        let capacity = self.config().input_capacity();
+        let (fingerprints, codes) = if n <= capacity {
+            self.dev.eval(&self.init, n)?
+        } else {
+            let mut fingerprints = Vec::with_capacity(n);
+            let mut codes = Vec::with_capacity(n);
+            for chunk in self.init.chunks(capacity * width) {
+                let count = chunk.len() / width;
+                let (keys, checks) = self.dev.eval(chunk, count)?;
+                if keys.len() != count || checks.len() != count {
+                    return Err(D::stopped_error("incomplete Init evaluation".into()));
+                }
+                fingerprints.extend(keys);
+                codes.extend(checks);
+            }
+            (fingerprints, codes)
+        };
         self.evidence
             .seed(&codes, &fingerprints)
             .map_err(|e| D::stopped_error(e.to_string()))?;
@@ -1114,6 +1156,28 @@ mod tests {
             }
             o.rows(builds).map_err(|e| SearchError::Stopped(e.into()))
         }
+    }
+
+    #[test]
+    fn limited_tracer_keeps_init_order_and_splits_emission() {
+        let meta = base_meta(vec![1, 2, 3], vec![]);
+        let limits = crate::DeviceLimits {
+            max_buffer_size: 16,
+            ..Default::default()
+        };
+        let mut tracer = Tracer::with_limits(Device::<false, false>, &meta, 32, limits).unwrap();
+        assert_eq!(tracer.max_run(), 2);
+        let init = tracer.init().unwrap();
+        assert_eq!(init.fingerprints, [1, 2, 3]);
+        assert_eq!(init.codes, [0; 3]);
+        let rows = tracer.ordered_expand(&[1, 2]).unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 2);
+        let tiny = crate::DeviceLimits {
+            max_buffer_size: 7,
+            ..limits
+        };
+        assert!(Tracer::with_limits(Device::<false, false>, &meta, 32, tiny).is_err());
     }
 
     #[test]

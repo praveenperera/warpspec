@@ -352,6 +352,146 @@ fn bfs_caps_each_storage_buffer_and_uses_the_smaller_device_limit() {
     }
 }
 
+#[test]
+fn ordered_bfs_commits_the_earliest_representative_and_drains() {
+    use crate::bfs::{SymCommitResult, SymExpandResult};
+    let mut meta = base_meta(vec![0], vec![]);
+    meta.view = true;
+    let clock = ManualClock::default();
+    let cfg = PlainConfig {
+        max_frontier: 2,
+        ..plain()
+    };
+    let (mut machine, first) = BfsMachine::new(&meta, cfg, WEBGPU, &clock, None).unwrap();
+    assert!(
+        matches!(first, BfsStep::Action(BfsAction::Initialize(b)) if b.candidate_capacity == crate::bfs::MIN_SYM_CANDS)
+    );
+    assert!(matches!(
+        machine
+            .advance(BfsEvent::Initialized("mock".into()))
+            .unwrap(),
+        BfsStep::Action(BfsAction::Submit {
+            ordered: true,
+            count: 1,
+            ..
+        })
+    ));
+    let step = complete_batch(
+        &mut machine,
+        BfsControl {
+            n: 1,
+            widest: 1,
+            ..Default::default()
+        },
+        BfsStats {
+            added: 1,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        step,
+        BfsStep::Action(BfsAction::ExpandSpan {
+            current: 0,
+            offset: 0,
+            count: 1
+        })
+    ));
+    let expansion = SymExpandResult {
+        n_cand: 2,
+        gen_all: 2,
+        gen_in: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        machine
+            .advance(BfsEvent::SpanExpanded(expansion, 2))
+            .unwrap(),
+        BfsStep::Action(BfsAction::ReadCandidates(2))
+    ));
+    let step = machine
+        .advance(BfsEvent::Candidates(vec![9, 9], vec![1, 0]))
+        .unwrap();
+    assert!(
+        matches!(step, BfsStep::Action(BfsAction::Commit { next: 1, base: 0, winners }) if *winners == [1])
+    );
+    let commit = SymCommitResult {
+        added: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        machine.advance(BfsEvent::Committed(commit)).unwrap(),
+        BfsStep::Action(BfsAction::ExpandSpan {
+            current: 1,
+            offset: 0,
+            count: 1
+        })
+    ));
+    let last = SymExpandResult {
+        gen_all: 1,
+        gen_in: 1,
+        ..Default::default()
+    };
+    let BfsStep::Finished(out) = machine.advance(BfsEvent::SpanExpanded(last, 2)).unwrap() else {
+        panic!("no unseen successor remains")
+    };
+    assert_eq!(out.stop, None);
+    assert_eq!(
+        out.totals,
+        Totals {
+            init: 1,
+            gen_all: 4,
+            gen_in: 3,
+            distinct: 2,
+            depth: 1,
+            widest: 1
+        }
+    );
+    assert!(machine.advance(BfsEvent::Resumed).is_err());
+}
+
+#[test]
+fn exponent_tables_fit_irregular_binding_limits() {
+    let meta = base_meta(vec![0], vec![]);
+    let clock = ManualClock::default();
+    let limits = DeviceLimits {
+        max_buffer_size: 24 * 8,
+        ..WEBGPU
+    };
+    let cfg = PlainConfig {
+        log2_grows: true,
+        ..plain()
+    };
+    let (mut machine, _) = BfsMachine::new(&meta, cfg, limits, &clock, None).unwrap();
+    machine
+        .advance(BfsEvent::Initialized("mock".into()))
+        .unwrap();
+    let step = complete_batch(
+        &mut machine,
+        BfsControl {
+            stopped: STOP_DONE,
+            ..Default::default()
+        },
+        BfsStats {
+            added: 8,
+            err: ERR_TABLE_FULL,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        step,
+        BfsStep::Action(BfsAction::GrowTable {
+            slots: 16,
+            bytes: 128,
+            added: 8
+        })
+    ));
+    assert!(
+        machine
+            .advance(BfsEvent::TableGrown(Some((12, 0.0))))
+            .is_err()
+    );
+}
+
 fn trace_config(limits: DeviceLimits) -> TraceConfig {
     TraceConfig {
         words: 1,
