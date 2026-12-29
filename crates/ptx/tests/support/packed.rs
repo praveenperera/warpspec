@@ -286,7 +286,7 @@ struct Catalog {
 // models checked beside those in `model/gen`; `source` finds each one's spec and config.
 // `wide_fork` is omitted because without fork-count collapsing its 2^30 copies exceed the
 // simulator's fuel budget; `trace_sim` tests the fork-overflow ABI via a verified LIR module
-const FIXTURES: [&str; 26] = [
+const FIXTURES: [&str; 27] = [
     "abi_faults",
     "cdot_sites",
     "generated_site",

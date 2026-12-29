@@ -65,6 +65,8 @@ pub(super) enum Demand {
     /// A Boolean invariant, where a non-boolean result declines or traps because the packed
     /// invariant error bit cannot claim `NotBoolean` during replay
     Invariant,
+    /// IsInjective distinguishes a record set from its enumerated value.
+    Injectivity(ExprId),
 }
 
 impl Demand {
@@ -73,7 +75,8 @@ impl Demand {
     pub(super) fn satisfies(self, val: &CoreVal, needed: Self) -> bool {
         match (self, needed) {
             // assignment streams inspect set syntax rather than reusing a cached value
-            (Self::Assignment, _) | (_, Self::Assignment) => false,
+            (Self::Assignment | Self::Injectivity(_), _)
+            | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
             (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
@@ -295,6 +298,12 @@ impl<'a> Spec<'a> {
                 for x in xs {
                     vs.push(self.value(x, env, st)?);
                 }
+                // A literal is a TLC TupleValue, which visits pairs in position order.
+                if let Demand::Injectivity(call) = d
+                    && vs.len() <= 16
+                {
+                    return self.pairwise_injective(&vs, Some(call));
+                }
                 self.make_seq(vs, id)?
             }
             ExprKind::Record(fs) => {
@@ -311,7 +320,12 @@ impl<'a> Spec<'a> {
                 self.apply(r, k, id)?
             }
             ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st)?,
-            ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st)?,
+            ExprKind::RecordSet(fs) => {
+                if let Demand::Injectivity(call) = d {
+                    return self.record_set_injective(fs, env, st, Some(call));
+                }
+                self.record_set(fs, id, env, st)?
+            }
             ExprKind::Product(xs) => self.product_set(xs, id, env, st)?,
             ExprKind::Unchanged(x) => self.unchanged_value(x, env, st)?,
             ExprKind::SquareAct(a, v) => self.square(a, v, env, st)?,
@@ -363,6 +377,7 @@ impl<'a> Spec<'a> {
             Demand::Value | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Invariant => self.invariant_boolean(v, id),
+            Demand::Injectivity(call) => self.is_injective(v, Some(call)),
         }
     }
 
@@ -432,7 +447,7 @@ impl<'a> Spec<'a> {
             _ if self.target == FunctionTarget::KeepLazy => None,
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
-            (Demand::Assignment, _) | (_, None) => None,
+            (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
             (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
         };
         if let Some(frame) = cache_frame

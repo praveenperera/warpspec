@@ -27,6 +27,21 @@ A compiled search must establish that its operations preserve observable results
 
 An ALIAS evaluation error caught by TLC is part of the displayed state. An invalid format that would cause a Java formatting exception stops WarpSpec without an answer. A discrepancy in the number of recovered and displayed rows is an internal fault.
 
+## CommunityModules predicates
+
+The compiled backends check `IsInjective` when they can prove that comparing images is safe
+regardless of their order. TLC can sort the images of a function converted to a tuple or check
+pairs in a merged function's insertion order. If those choices can change an evaluation error,
+automatic selection uses the interpreter. This also applies to record sets whose field sets
+cannot be compared directly by a compiled backend.
+
+`IsPrefix` requires two strings or two sequences. A compiled check delegates to the interpreter
+when it cannot establish the operand kinds. Both graph reachability overrides require a record
+with enumerable `node` and `edge` fields. They validate the fields before checking membership,
+then scan the whole edge set when the requested endpoints are distinct nodes. A compiled graph
+search delegates when its pairwise walk could skip a failing edge comparison. A forced compiled
+backend stops without a verdict when it encounters one of these unsupported calls.
+
 ## Confirmed TLC soundness bugs
 
 This table lists confirmed TLC soundness bugs where differential testing or a user report may observe a divergence against TLC. In each case, WarpSpec's sound result is intentional and TLC's verdict must fail verification. The `Github1515*`, `Unicode*Fingerprint`, `Github742` and `symmetry/NQ/MC` models come from TLC's upstream `tlaplus/tlaplus` `test-model` suite (see [`results/tlc-suite/README.md`](../results/tlc-suite/README.md), which also tracks unconfirmed `SYMMETRY` liveness divergences such as `April22MC` and `UnsymmetricMCB`).

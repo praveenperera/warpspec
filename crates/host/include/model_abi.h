@@ -68,7 +68,7 @@
 #define WS_FAULT_UNDEFINED 32u
 /* beside an evaluation error (2): core vs standard-module error class is unknown statically */
 #define WS_FAULT_UNKNOWN 64u
-/* beside an overflow (1): 4-bit TrapReason identifier (1..=8; 0 is bare EncodingLimit);
+/* beside an overflow (1): 4-bit TrapReason identifier (1..=9; 0 is bare EncodingLimit);
    bit 7 (128) is reserved for overflow_next's fork sentinel (129 = 128 | 1) */
 #define WS_FAULT_TRAP_SHIFT 8u
 #define WS_FAULT_TRAP_MASK (0xfu << 8)
@@ -86,15 +86,15 @@
 /* flags in an invariants_hold code, beside 1 + the failing invariant's index */
 #define WS_INV_EVAL_ERROR (1u << 30)
 #define WS_INV_OVERFLOW (1u << 29)
-/* beside WS_INV_OVERFLOW alone: 4-bit TrapReason identifier (1..=8; 0 is bare overflow) */
+/* beside WS_INV_OVERFLOW alone: 4-bit TrapReason identifier (1..=9; 0 is bare overflow) */
 #define WS_INV_TRAP_SHIFT 23u
 #define WS_INV_TRAP_MASK (0xfu << 23)
 
 /* WS_PRUNED_PROPERTY: bits 0..22 hold the 1-based index. With WS_INV_EVAL_ERROR
    alone, zero detail means core; both flags with zero detail mean false Assert */
-#define WS_PRUNED_MODULE (9u << WS_INV_TRAP_SHIFT)
-#define WS_PRUNED_UNDEFINED (10u << WS_INV_TRAP_SHIFT)
-#define WS_PRUNED_UNKNOWN (11u << WS_INV_TRAP_SHIFT)
+#define WS_PRUNED_MODULE (13u << WS_INV_TRAP_SHIFT)
+#define WS_PRUNED_UNDEFINED (14u << WS_INV_TRAP_SHIFT)
+#define WS_PRUNED_UNKNOWN (15u << WS_INV_TRAP_SHIFT)
 
 /* ws_value_visitor.open kinds */
 #define WS_KIND_SET 0u

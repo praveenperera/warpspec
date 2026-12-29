@@ -403,7 +403,7 @@ mod tests {
         for id in 1..=15 {
             let detail = id << INV_TRAP_SHIFT;
             let code = PRUNED_PROPERTY | INV_EVAL_ERROR | detail | 1;
-            assert_eq!(decode_pruned_code(code).is_some(), (9..=11).contains(&id));
+            assert_eq!(decode_pruned_code(code).is_some(), (13..=15).contains(&id));
             assert_eq!(decode_pruned_code(code | INV_OVERFLOW), None);
             assert_eq!(decode_pruned_code(code & !INV_EVAL_ERROR), None);
             assert_eq!(decode_inv_code(code & !PRUNED_PROPERTY), None);

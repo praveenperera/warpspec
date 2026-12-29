@@ -37,7 +37,8 @@
 //!   fails on, beside comparisons TLC decides before reaching the infinite set
 //! - `subseq`: `SubSeq` with bounds from the state, which TLC's Sequences module fails on
 //!   outside the sequence, plus Java sequence predicates with state-dependent arguments, and
-//!   operands of `SubSeq`, comparisons and arithmetic that are no integer
+//!   operands of `SubSeq`, comparisons and arithmetic that are no integer, plus
+//!   order-sensitive injectivity and errors in graph reachability
 //! - `temporal`: temporal properties (`SPECIFICATION`, `INVARIANT`, `PROPERTY`) covering
 //!   labeled vs unlabeled `[]P`, nested `[][](P)`, `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`,
 //!   `<>[]P`, `[]<>P`, `P ~> Q`, `IF` and boolean absorption with undefined atoms and
@@ -4038,6 +4039,52 @@ Inv == x = <<2, "😀", "😀">>"#
         4 | 5 => {
             rng.next_u64();
             return operand_class(rng);
+        }
+        6..=8 => {
+            let (modules, call, feature) = *rng.pick(&[
+                (
+                    ", Functions",
+                    r#"~IsInjective([i \in {1,2,3} |-> IF i=3 THEN "a" ELSE x])"#,
+                    "injectivity_sort",
+                ),
+                (
+                    ", Functions",
+                    r#"~IsInjective("b":>x @@ "c":>x @@ "a":>"x")"#,
+                    "injectivity_merge_order",
+                ),
+                (
+                    ", Functions",
+                    "IsInjective(IF x=0 THEN [a : {x}, b : {1}] ELSE [a : {x}, b : {x}])",
+                    "injectivity_record_set",
+                ),
+                (
+                    ", SequencesExt",
+                    r#"IsPrefix(IF x=0 THEN "a" ELSE <<1>>, IF x=0 THEN "ab" ELSE <<1,2>>)"#,
+                    "prefix_operand_kind",
+                ),
+                (
+                    ", Graphs",
+                    r"AreConnectedIn(x,x,[i \in {1,2} |-> {x}])",
+                    "graph_argument",
+                ),
+                (
+                    ", Graphs",
+                    r#"~AreConnectedIn(0,1,[node |-> 0..2, edge |-> {<<2,"a">>}])"#,
+                    "graph_endpoint",
+                ),
+                (
+                    ", UndirectedGraphs",
+                    r#"~AreConnectedIn(0,1,[node |-> 0..2, edge |-> {{"a"}}])"#,
+                    "undirected_endpoint",
+                ),
+            ]);
+            return small_case(
+                modules,
+                format!("Init == x = 0\nNext == ({call}) /\\ x' = 1 - x"),
+                "",
+                true,
+                feature,
+            );
         }
         _ => {}
     }

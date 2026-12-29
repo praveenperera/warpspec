@@ -1,11 +1,12 @@
 //! TLC applies Java overrides only to matching declarations
 
 use crate::gen_error_class::{Answer as Whole, assert_answers};
+use crate::harness::AUTO_COLD;
 use crate::startup_checks::{
     Answer, NO_LAYOUT, NO_VALUES, Shown, assert_refused_everywhere, assert_tlc_or_stop,
     assert_tlc_or_stop_showing,
 };
-use crate::support::{Verdict, assert_startup_verdict as assert_verdict};
+use crate::support::{Verdict, assert_startup_verdict as assert_verdict, check_modes};
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
@@ -82,10 +83,6 @@ Inv == x = <<1>>
         &Whole::new(0, (1, 2, 1)),
     );
 
-    let is_prefix =
-        "unsupported feature: SequencesExt!IsPrefix, a Java method without a proven operand plan";
-    let contains =
-        "unsupported feature: SequencesExt!Contains, a Java method without a proven operand plan";
     // the sequence length changes at runtime. Java compares only present
     // elements, stopping at the first mismatch or the first hit
     let spec = r#"---- MODULE M ----
@@ -106,39 +103,54 @@ Inv == /\ IsPrefix(x,x)
        /\ ~IsPrefix(<<Len(x),1>>, <<5,"later">>)
 ====
 "#;
-    assert_tlc_or_stop(
-        "sequence predicates",
-        spec,
-        CFG,
-        &[],
-        Answer::ForcedDecline(is_prefix, &Answer::Ok(4, 5)),
-    );
+    assert_compiled_override_stop(spec);
     let whole = Whole::new(0, (4, 5, 4));
     assert_answers("sequence predicates", spec, CFG, &[], &whole);
 
-    for (call, why) in [
-        ("IsPrefix(x, <<>>)", is_prefix),
-        ("IsPrefix(<<>>, x)", is_prefix),
-        ("Contains(x, 1)", contains),
-    ] {
+    for call in ["IsPrefix(x, <<>>)", "IsPrefix(<<>>, x)", "Contains(x, 1)"] {
         let spec = format!(
             "---- MODULE M ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = [a |-> 1]\nNext == x' = x\nInv == {call}\n====\n"
         );
-        assert_tlc_or_stop(
-            call,
-            &spec,
-            CFG,
-            &[],
-            Answer::ForcedDecline(
-                why,
-                &Answer::Error {
-                    exit: 75,
-                    trace: &[],
-                },
-            ),
-        );
-        let whole = Whole::new(75, (1, 1, 1));
-        assert_answers(call, &spec, CFG, &[], &whole);
+        let backends: &[_] = if call == "Contains(x, 1)" {
+            assert_compiled_override_stop(&spec);
+            &[AUTO_COLD, "interp"]
+        } else {
+            &[AUTO_COLD, "interp", "jit", "rustc"]
+        };
+        for &backend in backends {
+            for (at, (code, report)) in check_modes(&spec, CFG, &[], backend) {
+                let context = format!("{call} on {at}: {report}");
+                assert_eq!(code, Some(75), "{context}");
+                assert_eq!(report["result"], "error", "{context}");
+                assert_eq!(report["error"]["kind"], "evaluation", "{context}");
+                assert_eq!(report["error"]["invariant"], "Inv", "{context}");
+                assert!(report["violation"].is_null(), "{context}");
+                assert!(report["trace"].is_null(), "{context}");
+                assert_eq!(report["prints"], serde_json::json!([]), "{context}");
+                let totals = if report["stopped_bfs"].is_null() {
+                    &report["compiled_bfs"]
+                } else {
+                    &report["stopped_bfs"]
+                };
+                for field in ["distinct", "generated", "depth"] {
+                    assert_eq!(totals[field], 1, "{context}");
+                }
+            }
+        }
+    }
+}
+
+fn assert_compiled_override_stop(spec: &str) {
+    for backend in ["jit", "rustc"] {
+        for (at, (code, report)) in check_modes(spec, CFG, &[], backend) {
+            assert_eq!(code, Some(1), "{at}: {report}");
+            assert_eq!(report["result"], "stopped", "{at}: {report}");
+            assert_eq!(report["error"]["reason"], "unsupported", "{at}: {report}");
+            for field in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+                assert!(report[field].is_null(), "{at}: {report}");
+            }
+            assert_eq!(report["prints"], serde_json::json!([]), "{at}: {report}");
+        }
     }
 }
 

@@ -26,17 +26,17 @@ fn raced_with(spec: &str, cfg: &str, env: &[(&str, &str)]) -> (Option<i32>, Valu
 
 #[test]
 fn tier0_answers_the_race_when_the_generator_refuses_the_spec() {
-    // the compiler has no operand plan for the Java override of IsInjective
+    // the compiler has no operand plan for the Java override of Contains
     let dir = tempfile::tempdir().unwrap();
     let (s, c) = write_spec(
         dir.path(),
         "Race",
         "---- MODULE Race ----
-EXTENDS Naturals, Functions
+EXTENDS Naturals, SequencesExt
 VARIABLE x
 Init == x = 0
 Next == x' = IF x < 5 THEN x + 1 ELSE x
-Inv == IsInjective(<<x, x + 1>>)
+Inv == Contains(<<x, x + 1>>, x)
 ====
 ",
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",

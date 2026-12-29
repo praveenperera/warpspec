@@ -260,7 +260,7 @@ pub(super) fn bag_method(check: BagCheck) -> JavaOverride {
 }
 
 /// Why a Java method whose operand order and checks are not proven has no application
-fn unplanned(java: JavaOverride) -> String {
+pub(super) fn unplanned(java: JavaOverride) -> String {
     let op = java.operator();
     format!(
         "{}!{}, a Java method without a proven operand plan",

@@ -21,7 +21,8 @@ use warpspec_value::{Fault, FaultClass};
 
 use super::bags::Combine;
 use super::env::{Bound, Env};
-use super::value::{SEQ_ROOM, all_static};
+use super::value::{Demand, SEQ_ROOM, all_static, comparable};
+use super::varying::ModelTypes;
 use crate::pipeline::analysis::{
     BagCall, BitCall, FoldMethod, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span, over_interval,
 };
@@ -62,20 +63,19 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         use BuiltinId as B;
         let unplanned = || {
-            let name = if let B::Java(method) = b {
-                method.name()
+            use crate::pipeline::analysis::{bag_method, unplanned};
+
+            let why = if let B::Java(method) = b {
+                unplanned(method.id())
             } else if let B::BagMethod(check) = b {
-                let op = crate::pipeline::analysis::bag_method(check).operator();
-                format!("{}!{}", op.module, op.name)
+                unplanned(bag_method(check))
             } else {
-                format!("{b:?}")
+                let forms: Vec<_> = args.iter().map(|a| operand_form(&a.kind)).collect();
+                format!("{b:?} at {:?} in {:?} ({forms:?})", e.id(), st.mode)
             };
-            let forms: Vec<_> = args.iter().map(|a| operand_form(&a.kind)).collect();
             Halt::Decline(super::Doubt {
                 trap: Some((TrapReason::UnsupportedBuiltin, id)),
-                reason: DeclineReason::UnsupportedFeature {
-                    why: format!("{name} at {:?} in {:?} ({forms:?})", e.id(), st.mode),
-                },
+                reason: DeclineReason::UnsupportedFeature { why },
             })
         };
         if let Some(method) = FoldMethod::of(b) {
@@ -104,17 +104,8 @@ impl<'a> Spec<'a> {
         if let (B::Domain, [operand]) = (b, args) {
             return self.function_domain(operand, env, st, id);
         }
-        // The Java override also accepts a record set, using its field
-        // expressions as images without enumerating their Cartesian product.
-        if let (B::Java(JavaNative::IsInjective), [operand]) = (b, args)
-            && let ExprKind::RecordSet(fields) = &operand.kind
-        {
-            let mut images = Vec::with_capacity(fields.len());
-            for (name, value) in fields {
-                images.push((self.string(*name)?, self.value(value, env, st)?));
-            }
-            let record = self.make_function(images, id)?;
-            return self.is_injective(record, id);
+        if let (B::Java(JavaNative::IsInjective), [operand]) = (b, args) {
+            return self.value_by(operand, env, st, Demand::Injectivity(e.id()));
         }
         if let (B::Permutations, [set]) = (b, args) {
             let v = self.value(set, env, st)?;
@@ -189,7 +180,6 @@ impl<'a> Spec<'a> {
         let arg = |i: usize| vals[i].clone();
         match b {
             B::Java(JavaNative::IsPrefix) => self.is_prefix(arg(0), arg(1), id),
-            B::Java(JavaNative::IsInjective) => self.is_injective(arg(0), id),
             B::Java(
                 method @ (JavaNative::AreConnectedIn | JavaNative::UndirectedAreConnectedIn),
             ) => self.connected(
@@ -197,6 +187,7 @@ impl<'a> Spec<'a> {
                 arg(1),
                 arg(2),
                 method == JavaNative::UndirectedAreConnectedIn,
+                st.mode,
                 id,
             ),
             B::Java(_) => {
@@ -417,49 +408,132 @@ impl<'a> Spec<'a> {
         goal: CoreVal,
         graph: CoreVal,
         undirected: bool,
+        mode: Mode,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let invalid = "AreConnectedIn expected a graph record with node and edge sets";
         let sort = sorts::of(&graph);
-        if !matches!(&sort, Sort::Record(fields) if fields.contains_key("node") && fields.contains_key("edge"))
-            && !matches!(
-                sort,
-                Sort::Dynamic | Sort::Variants(_) | Sort::Function { .. }
-            )
-        {
+        let rows = sorts::rows(&sort);
+        if rows.is_empty() {
+            if matches!(sort, Sort::Dynamic)
+                || matches!(sort, Sort::Function { dom, .. }
+                    if matches!(*dom, Sort::Str | Sort::Symbol | Sort::Dynamic))
+            {
+                return unsupported_builtin("AreConnectedIn needs a known graph record", id);
+            }
             return self.fail(FaultCause::ModuleError, invalid.into(), id);
         }
         let mut field = |name| {
+            if rows
+                .iter()
+                .all(|row| !matches!(row.get(name), Some(Sort::Set(_) | Sort::Dynamic)))
+            {
+                return self.fail(FaultCause::ModuleError, invalid.into(), id);
+            }
+            if !rows
+                .iter()
+                .all(|row| matches!(row.get(name), Some(Sort::Set(_))))
+            {
+                return unsupported_builtin("AreConnectedIn needs two known set fields", id);
+            }
             let key = CoreVal::Static(self.op(self.tree.str(self.ranked_name(name)?), id)?);
             let value = self.apply(graph.clone(), key, id)?;
-            let sort = sorts::of(&value);
-            if sort == Sort::Dynamic {
-                self.cardinality(value.clone(), id)?;
-            } else if !matches!(sort, Sort::Set(_)) {
-                return self.fail(FaultCause::ModuleError, invalid.into(), id);
+            if !matches!(sorts::of(&value), Sort::Set(_)) {
+                return unsupported_builtin("AreConnectedIn needs a known set element sort", id);
             }
             Ok(value)
         };
         let nodes = field("node")?;
         let edges = field("edge")?;
+        let node = sorts::elem(&sorts::of(&nodes));
+        if !comparison_is_total(&node, self.types) {
+            return unsupported_builtin("AreConnectedIn may fail to normalize graph nodes", id);
+        }
         let present = self.contains(start.clone(), nodes.clone(), id)?;
         let both = self.short(true, present, |s| {
             s.contains(goal.clone(), nodes.clone(), id)
         })?;
         self.short(true, both, |s| {
             let same = s.eq(start.clone(), goal.clone(), id)?;
-            // AbstractGraphs ignores edges which cannot yield two endpoints.
-            let edge = sorts::elem(&sorts::of(&edges));
-            let pairs = edge == Sort::Dynamic
-                || if undirected {
-                    matches!(edge, Sort::Set(_))
-                } else {
-                    is_sequence(&edge) || matches!(edge, Sort::Function { .. })
-                };
-            if !pairs || s.most(&edges) == Some(0) || s.most(&nodes) == Some(0) {
+            if s.most(&edges) == Some(0) {
                 return Ok(same);
             }
             s.short(false, same, |s| {
+                let edge = sorts::elem(&sorts::of(&edges));
+                if !comparison_is_total(&edge, s.types) {
+                    return unsupported_builtin(
+                        "AreConnectedIn may fail to normalize graph edges",
+                        id,
+                    );
+                }
+                let ends = match (&edge, undirected) {
+                    (Sort::Set(elem), true) | (Sort::Seq(elem), false) => vec![elem.as_ref()],
+                    (Sort::Tuple(items), false) if items.len() == 2 => items.iter().collect(),
+                    (Sort::Function { dom, range }, false) if **dom == Sort::Int => {
+                        // Membership in the edge set also handles a function on 1..2.
+                        vec![range.as_ref()]
+                    }
+                    _ => return Ok(s.bool(false)),
+                };
+                // TLC checks every parsed edge before searching. The pairwise
+                // reachability walk can skip that work only if those checks cannot fault.
+                if ends
+                    .iter()
+                    .any(|end| !comparison_is_total(&sorts::join(&node, end), s.types))
+                {
+                    return unsupported_builtin(
+                        "AreConnectedIn may compare incompatible edge endpoints",
+                        id,
+                    );
+                }
+                let linked = |s: &mut Self, from, to| {
+                    let pair = if undirected {
+                        s.make_set(vec![from, to], id)?
+                    } else {
+                        s.make_seq(vec![from, to], id)?
+                    };
+                    s.contains(pair, edges.clone(), id)
+                };
+                // Init needs a static result when all arguments are already known.
+                if mode == Mode::Init
+                    && let (
+                        CoreVal::Static(start),
+                        CoreVal::Static(goal),
+                        CoreVal::Static(nodes),
+                        CoreVal::Static(_),
+                    ) = (&start, &goal, &nodes, &edges)
+                    && let Some(nodes) = members(nodes)
+                {
+                    use std::collections::{HashSet, VecDeque};
+
+                    s.charge(nodes.len().saturating_mul(nodes.len()))?;
+                    let mut reached = HashSet::from([start.clone()]);
+                    let mut queue = VecDeque::from([start.clone()]);
+                    while let Some(from) = queue.pop_front() {
+                        let at_goal = s.eq(
+                            CoreVal::Static(from.clone()),
+                            CoreVal::Static(goal.clone()),
+                            id,
+                        )?;
+                        if static_bool(&at_goal).expect("equality of static values") {
+                            return Ok(s.bool(true));
+                        }
+                        for to in &nodes {
+                            if !reached.contains(to) {
+                                let linked = linked(
+                                    s,
+                                    CoreVal::Static(from.clone()),
+                                    CoreVal::Static(to.clone()),
+                                )?;
+                                if static_bool(&linked).expect("membership of static values") {
+                                    reached.insert(to.clone());
+                                    queue.push_back(to.clone());
+                                }
+                            }
+                        }
+                    }
+                    return Ok(s.bool(false));
+                }
                 let seed = s.make_set(vec![start], id)?;
                 let (rounds, _) = s.plan(vec![Domain::Set(nodes.clone())]);
                 let reached = s.fold_loop(seed, FoldSource::Members(rounds), id, |s, seen| {
@@ -473,12 +547,7 @@ impl<'a> Spec<'a> {
                             let known = s.contains(to.clone(), seen.clone(), id)?;
                             s.short(false, known, |s| {
                                 s.test_members(false, Domain::Set(seen), |s, from| {
-                                    let pair = if undirected {
-                                        s.make_set(vec![from, to], id)?
-                                    } else {
-                                        s.make_seq(vec![from, to], id)?
-                                    };
-                                    s.contains(pair, edges.clone(), id)
+                                    linked(s, from, to)
                                 })
                             })
                         })
@@ -516,28 +585,23 @@ impl<'a> Spec<'a> {
     }
 
     fn is_prefix(&mut self, prefix: CoreVal, seq: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let mut string = |v: &CoreVal| {
-            let sort = sorts::of(v);
-            if matches!(sort, Sort::Dynamic | Sort::Symbol) {
-                self.on_arena(ArenaOp::RecordKey, [v.clone()], id)
-            } else {
-                Ok(self.bool(sort == Sort::Str))
-            }
-        };
-        let p = string(&prefix)?;
-        let q = string(&seq)?;
-        let same_kind = self.eq(p.clone(), q, id)?;
-        self.check(
-            same_kind,
-            FaultCause::ModuleError,
-            "IsPrefix expected two sequences or two strings".into(),
-            id,
-        )?;
-        self.cond(
-            p,
-            |s| s.string_prefix(&prefix, &seq, id),
-            |s| s.sequence_prefix(&prefix, &seq, id),
-        )
+        let p = sorts::of(&prefix);
+        let q = sorts::of(&seq);
+        if [&p, &q]
+            .iter()
+            .any(|s| matches!(s, Sort::Dynamic | Sort::Symbol))
+        {
+            return unsupported_builtin("IsPrefix needs known string or sequence kinds", id);
+        }
+        match (p == Sort::Str, q == Sort::Str) {
+            (true, true) => self.string_prefix(&prefix, &seq, id),
+            (false, false) => self.sequence_prefix(&prefix, &seq, id),
+            _ => self.fail(
+                FaultCause::ModuleError,
+                "IsPrefix expected two sequences or two strings".into(),
+                id,
+            ),
+        }
     }
 
     /// Strings are interned atoms. Compare their text at specialization time
@@ -574,7 +638,7 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let sequence_len = |s: &mut Self, v: &CoreVal| {
             let sort = sorts::of(v);
-            if is_sequence(&sort) || matches!(sort, Sort::Dynamic | Sort::Symbol) {
+            if is_sequence(&sort) {
                 s.length(v, id)
             } else if let Sort::Function { dom, .. } = sort {
                 // A packed function need not have an arena handle. Its domain
@@ -643,10 +707,72 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// Test images pairwise. Building the range would sort the images and
-    /// compare values after an earlier pair has already decided the answer.
-    fn is_injective(&mut self, f: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    /// The Java override compares each field set as an image in its own right.
+    pub(super) fn record_set_injective(
+        &mut self,
+        fields: &'a [(warpspec_sema::hir::Name, Expr)],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let mut images = Vec::with_capacity(fields.len());
+        for (_, value) in fields {
+            if self.form(st, value, env).reduces() != Some(true) {
+                return unsupported_builtin("IsInjective on a record set with lazy fields", id);
+            }
+            images.push(self.value(value, env, st)?);
+        }
+        let sort = sorts::join_all(images.iter().map(sorts::of));
+        if !comparison_is_total(&sort, self.types) {
+            return unsupported_builtin(
+                "IsInjective may compare incompatible record-set fields",
+                id,
+            );
+        }
+        self.pairwise_injective(&images, id)
+    }
+
+    pub(super) fn pairwise_injective(
+        &mut self,
+        images: &[CoreVal],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.charge(images.len().saturating_mul(images.len()))?;
+        let mut ok = self.bool(true);
+        for (i, a) in images.iter().enumerate() {
+            for b in &images[i + 1..] {
+                ok = self.short(true, ok, |s| {
+                    let equal = s.eq(a.clone(), b.clone(), id)?;
+                    Ok(s.not(equal))
+                })?;
+            }
+        }
+        Ok(ok)
+    }
+
+    /// A canonical function loses the original order of a merge and the
+    /// distinction between tuple, interval and listed domains. TLC can sort
+    /// the images or stop at the first repeated image, depending on that
+    /// representation. Compile only when comparing images cannot fail.
+    pub(super) fn is_injective(&mut self, f: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let sort = sorts::of(&f);
+        // An empty set may have lost the element sort of a record set.
+        let possible_record_set = matches!(&sort, Sort::Set(elem)
+            if matches!(**elem, Sort::Bottom | Sort::Dynamic | Sort::Record(_) | Sort::Variants(_)));
+        if sort == Sort::Dynamic || possible_record_set {
+            return unsupported_builtin("IsInjective needs a known function or record set", id);
+        }
+        if !sort.is_function() {
+            return self.fail(
+                FaultCause::ModuleError,
+                "IsInjective expected a function".into(),
+                id,
+            );
+        }
+        let image = sorts::apply(&sort);
+        if !comparison_is_total(&image, self.types) {
+            return unsupported_builtin("IsInjective may compare incompatible function images", id);
+        }
         let different = |s: &mut Self, i, j| {
             let a = s.apply(f.clone(), i, id)?;
             let b = s.apply(f.clone(), j, id)?;
@@ -680,17 +806,7 @@ impl<'a> Spec<'a> {
                 },
             );
         }
-        let keys = if sort.is_function() {
-            self.domain(f.clone(), id)?
-        } else if sort == Sort::Dynamic {
-            self.on_arena(ArenaOp::ModuleDomain, [f.clone()], id)?
-        } else {
-            return self.fail(
-                FaultCause::ModuleError,
-                "IsInjective expected a function".into(),
-                id,
-            );
-        };
+        let keys = self.domain(f.clone(), id)?;
         if let CoreVal::Static(d) = &keys
             && let Some(xs) = members(d)
             && xs.len() <= 16
@@ -2118,6 +2234,18 @@ fn arity(b: BuiltinId, args: &[Expr]) -> Option<usize> {
         }
         B::Java(_) => return None,
     })
+}
+
+/// A Symbol sort can include both strings and typed model values.
+fn comparison_is_total(sort: &Sort, types: ModelTypes) -> bool {
+    comparable(sort, sort, types) && !(types.typed() && sorts::contains(sort, &Sort::Symbol))
+}
+
+fn unsupported_builtin<T>(why: &str, id: Option<ExprId>) -> R<T> {
+    Err(Halt::Decline(super::Doubt {
+        trap: Some((TrapReason::UnsupportedBuiltin, id)),
+        reason: DeclineReason::UnsupportedFeature { why: why.into() },
+    }))
 }
 
 /// Whether a value of sort `s` is a sequence whose length a run-time `Len` reads

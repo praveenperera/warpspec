@@ -5,10 +5,9 @@
 //! override (failing `Graphs!AreConnectedIn` with `Seq(...) is not enumerable` exit 76 on
 //! `MCEWD687a` instead of checking `TreeWithRoot` and finding the temporal violation, or
 //! mis-evaluating `Bags!IsABag`, `BagsExt!FoldBag`, and `TLCExt!TLCDefer`). Unimplemented
-//! Java overrides (`Graphs!SimplePath`, `Graphs!IsStronglyConnected`, `UndirectedGraphs!SimplePath`,
-//! `UndirectedGraphs!AreConnectedIn`) must also be refused cleanly rather than falling back to
-//! their unenumerable `Seq(G.node)` definitions, and `Graphs!AreConnectedIn` validates both
-//! `node` and `edge` set fields up front as `AbstractGraphs.toGraph` does
+//! Java overrides such as `Graphs!SimplePath` require a clean refusal of their unenumerable
+//! `Seq(G.node)` definitions. Both `AreConnectedIn` overrides validate the `node` and `edge`
+//! set fields up front as `AbstractGraphs.toGraph` does
 
 use crate::support::{Verdict, assert_verdict, assert_verdict_past};
 
@@ -16,9 +15,8 @@ const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
 /// `LET G == INSTANCE Graphs` dispatches `G!AreConnectedIn` (directly and inside
 /// `G!IsTreeWithRoot`) to TLC's Java override: with `VARIABLE x`, `Graphs` defines operators
-/// mentioning `x`, so TLC's `getLevelBound` treats `Inv` as state-level (evaluated by the
-/// interpreter and declined by compiled backends); with a non-colliding variable `state`,
-/// startup folds the constant invariant on every backend. Confirmed with TLC: 2 distinct,
+/// mentioning `x`, so TLC's `getLevelBound` treats `Inv` as state-level. With a non-colliding
+/// variable `state`, startup folds the constant invariant. Confirmed with TLC: 2 distinct,
 /// 3 generated states (exit 0)
 #[test]
 fn let_instance_graphs_dispatches_are_connected_in() {
@@ -38,12 +36,11 @@ Inv ==
      /\\ ~G!AreConnectedIn(1, 2, T)
 ====
 ";
-    assert_verdict_past(
+    assert_verdict(
         "LET G == INSTANCE Graphs (state-level via VARIABLE x)",
         tla,
         CFG,
         &[],
-        Verdict::Refused,
         Verdict::Ok(2, 3),
     );
     let folded = tla
@@ -182,9 +179,8 @@ Inv == LET E == INSTANCE TLCExt IN E!TLCDefer(1 \\div 0)
     );
 }
 
-/// Unimplemented Java overrides (`Graphs!SimplePath`, `UndirectedGraphs!AreConnectedIn`) are
-/// refused cleanly (exit 1) both directly and via `LET I == INSTANCE Mod` on every backend,
-/// never falling through to `Seq(G.node)` (exit 76)
+/// The unimplemented `Graphs!SimplePath` override stops cleanly (exit 1) both directly
+/// and through `LET I == INSTANCE Mod`.
 #[test]
 fn unimplemented_graph_java_overrides_refuse_cleanly() {
     let direct = "---- MODULE M ----
@@ -218,7 +214,10 @@ Inv == LET G == INSTANCE Graphs IN G!SimplePath([node |-> {1, 2}, edge |-> {<<1,
         &[],
         Verdict::Refused,
     );
+}
 
+#[test]
+fn let_instance_undirected_graphs_dispatches_are_connected_in() {
     let undirected = "---- MODULE M ----
 EXTENDS Naturals
 VARIABLE x
@@ -232,7 +231,7 @@ Inv == LET U == INSTANCE UndirectedGraphs IN U!AreConnectedIn(1, 2, [node |-> {1
         undirected,
         CFG,
         &[],
-        Verdict::Refused,
+        Verdict::Ok(1, 2),
     );
 }
 
@@ -251,12 +250,11 @@ Next == UNCHANGED x
 Inv == AreConnectedIn(1, 1, [node |-> {1}, edge |-> 42])
 ====
 ";
-    assert_verdict_past(
+    assert_verdict(
         "AreConnectedIn non-set edge field",
         bad_edge,
         CFG,
         &[],
-        Verdict::Refused,
         Verdict::Error(75),
     );
 
