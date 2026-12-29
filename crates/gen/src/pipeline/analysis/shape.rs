@@ -430,10 +430,7 @@ impl<'t> Shapes<'t> {
         }
         let shape = match (self.get(a).clone(), self.get(b).clone()) {
             (Shape::Atoms(x), Shape::Atoms(y)) => {
-                let mut all = Vec::with_capacity(x.len() + y.len());
-                all.extend(x.iter().cloned());
-                all.extend(y.iter().cloned());
-                let all = canonical_values(all);
+                let all = merge_canonical_values(&x, &y);
                 if all.len() <= MAX_SET_BITS {
                     Shape::Atoms(all.into())
                 } else if let (Some(xs), Some(ys)) = (self.uniform_tuple(a), self.uniform_tuple(b))
@@ -462,6 +459,27 @@ impl<'t> Shapes<'t> {
                 elem: self.join_with(x, y, mode),
                 card: n.zip(m).map(|(n, m)| n.max(m)),
             },
+            (Shape::Tuple(xs), Shape::Tuple(ys)) if xs.len() == ys.len() => {
+                let cols: Rc<[ShapeId]> = (xs.iter().zip(ys.iter()))
+                    .map(|(x, y)| self.join_with(*x, *y, mode))
+                    .collect();
+                let col_gap = xs
+                    .iter()
+                    .zip(ys.iter())
+                    .zip(cols.iter())
+                    .any(|((x, y), c)| {
+                        match (self.count(*c), self.count(*x).zip(self.count(*y))) {
+                            (Some(n), Some((l, r))) => n > l.saturating_add(r),
+                            (None, Some(_)) => true,
+                            _ => false,
+                        }
+                    });
+                if col_gap && let Some(vs) = self.mixed_lists(a, b) {
+                    Shape::Atoms(vs.into())
+                } else {
+                    Shape::Tuple(cols)
+                }
+            }
             (
                 Shape::Tuple(_) | Shape::Seq { .. } | Shape::Atoms(_),
                 Shape::Tuple(_) | Shape::Seq { .. } | Shape::Atoms(_),
@@ -1020,13 +1038,29 @@ impl<'t> Shapes<'t> {
                 )
             }
             (Shape::Records(xs), Shape::Records(ys)) => {
-                let rows = ys.iter().enumerate().map(|(i, y)| match xs.get(i) {
-                    Some(x) if x.same_names(y) => Row((x.0.iter().zip(y.0.iter()))
-                        .map(|((n, a), (_, b))| (n.clone(), self.widen(*a, *b, steps)))
-                        .collect()),
-                    _ => y.clone(),
-                });
-                Shape::Records(rows.collect())
+                let mut rows: Vec<Row> = ys
+                    .iter()
+                    .map(|y| {
+                        let matching: Vec<&Row> = xs
+                            .iter()
+                            .filter(|x| x.same_names(y) && !self.told_apart(x, y))
+                            .collect();
+                        match matching.as_slice() {
+                            [] => y.clone(),
+                            [x] => Row((x.0.iter().zip(y.0.iter()))
+                                .map(|((n, a), (_, b))| (n.clone(), self.widen(*a, *b, steps)))
+                                .collect()),
+                            many => Row((y.0.iter().enumerate())
+                                .map(|(i, (n, b))| {
+                                    let acc = self.join_all(many.iter().map(|x| x.0[i].1));
+                                    (n.clone(), self.widen(acc, *b, steps))
+                                })
+                                .collect()),
+                        }
+                    })
+                    .collect();
+                self.canonicalize_rows(&mut rows, JoinMode::Standard);
+                Shape::Records(rows.into())
             }
             (Shape::Fun { range: x, .. }, Shape::Fun { keys, range: y }) => Shape::Fun {
                 keys,
@@ -1637,7 +1671,7 @@ impl<'t> Shapes<'t> {
                         if maps == Maps::Stored
                             && universe.len() <= MAX_MAP_KEYS
                             && !sorts::has_dynamic(&dom)
-                            && one_leaf(&range, &bounds) =>
+                            && one_leaf(&range, &bounds, self.symbols) =>
                     {
                         (
                             Sort::Function {
@@ -1659,13 +1693,13 @@ impl<'t> Shapes<'t> {
 
 /// Whether a value of `sort` within `bounds` is stored in one packed leaf, which is what the
 /// state decoder reads at each key of a map
-fn one_leaf(sort: &Sort, bounds: &Bounds) -> bool {
+fn one_leaf(sort: &Sort, bounds: &Bounds, symbols: bool) -> bool {
     match (sort, bounds) {
         (Sort::Bool | Sort::Int, _) => true,
-        (
-            Sort::Str | Sort::Symbol | Sort::Model | Sort::Variants(_) | Sort::Dynamic,
-            Bounds::FiniteDomain(_),
-        ) => true,
+        (Sort::Str | Sort::Symbol | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(_)) => {
+            true
+        }
+        (Sort::Dynamic, Bounds::FiniteDomain(_)) => symbols,
         (Sort::Set(_), Bounds::SetCap { elem, .. }) => match &**elem {
             Bounds::FiniteDomain(vs) => vs.len() <= LEAF_BITS,
             Bounds::IntRange {
@@ -1695,8 +1729,37 @@ fn canonical_values(mut vs: Vec<CanonValue>) -> Vec<CanonValue> {
     vs
 }
 
+/// Merges two already-canonical value slices in linear time
+fn merge_canonical_values(xs: &[CanonValue], ys: &[CanonValue]) -> Vec<CanonValue> {
+    let mut out = Vec::with_capacity(xs.len() + ys.len());
+    let (mut i, mut j) = (0, 0);
+    while i < xs.len() && j < ys.len() {
+        match cmp_canon(&xs[i], &ys[j]) {
+            Ordering::Less => {
+                out.push(xs[i].clone());
+                i += 1;
+            }
+            Ordering::Greater => {
+                out.push(ys[j].clone());
+                j += 1;
+            }
+            Ordering::Equal => {
+                out.push(xs[i].clone());
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&xs[i..]);
+    out.extend_from_slice(&ys[j..]);
+    out
+}
+
 /// Total deterministic order over canonical values, independent of TLC comparability
 fn cmp_canon(a: &CanonValue, b: &CanonValue) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
     let tag = |v: &CanonValue| -> u8 {
         match v.node() {
             Node::Bool(_) => 0,
@@ -2142,6 +2205,72 @@ mod tests {
         assert_eq!(
             s.known(udom).cloned(),
             Some(tree.set(vec![tree.int(1), tree.int(2)]).unwrap())
+        );
+    }
+
+    #[test]
+    fn run_and_seq_ops_on_mixed_str_seq_atoms_stay_dynamic() {
+        let tree = Tree::new(NameTable::new(["abc", "de", "NIL"]));
+        let mut s = Shapes::new(&tree);
+
+        let str_abc = text(&tree, "abc");
+        let str_de = text(&tree, "de");
+        let seq1 = tree.seq(vec![tree.int(1)]).unwrap();
+        let seq2 = tree.seq(vec![tree.int(2)]).unwrap();
+
+        let x = s.atoms(vec![str_abc.clone(), seq1.clone()]);
+        let y = s.atoms(vec![str_de, seq2]);
+
+        assert_eq!(s.run(x), (Shapes::DYNAMIC, None));
+        assert_eq!(s.builtin(BuiltinId::Tail, &[x]), Shapes::DYNAMIC);
+        let one = s.value(tree.int(1));
+        let three = s.value(tree.int(3));
+        let len_x = s.builtin(BuiltinId::Len, &[x]);
+        assert_eq!(
+            s.builtin(BuiltinId::SubSeq, &[x, one, len_x]),
+            Shapes::DYNAMIC
+        );
+        assert_eq!(
+            s.builtin(BuiltinId::SubSeq, &[x, one, three]),
+            Shapes::DYNAMIC
+        );
+        assert_eq!(s.builtin(BuiltinId::Concat, &[x, y]), Shapes::DYNAMIC);
+        assert_eq!(len_x, s.int(Span::new(0, 3)));
+
+        // non-Seq atom (Model) alongside Seq also yields (DYNAMIC, None) from run
+        let with_nil = s.atoms(vec![model(&tree, "NIL"), seq1]);
+        assert_eq!(s.run(with_nil), (Shapes::DYNAMIC, None));
+    }
+
+    #[test]
+    fn widen_records_matches_by_tag_not_position() {
+        let tree = Tree::new(NameTable::new(["type", "v", "z", "y", "m", "a"]));
+        let mut s = Shapes::new(&tree);
+
+        let row = |s: &mut Shapes<'_>, tag: &str, lo: i64, hi: i64| {
+            let t = s.value(text(&tree, tag));
+            let v = s.int(Span::new(lo, hi));
+            s.add(Shape::Records(Rc::from([Row(Rc::from([
+                (Rc::from("type"), t),
+                (Rc::from("v"), v),
+            ]))])))
+        };
+
+        let rz = row(&mut s, "z", 1, 3);
+        let ry = row(&mut s, "y", 11, 13);
+        let rm = row(&mut s, "m", 21, 23);
+        let ra = row(&mut s, "a", 31, 33);
+
+        let old = s.join(rz, ry);
+        let with_m = s.widen(old, rm, &[4, 8, 16, 32]);
+        let with_a = s.widen(with_m, ra, &[4, 8, 16, 32]);
+
+        let listed = s.list(with_a, 64).expect("exact 12 records");
+        assert_eq!(
+            listed.len(),
+            12,
+            "widening late tags must not merge unrelated record rows, got {}",
+            listed.len()
         );
     }
 }

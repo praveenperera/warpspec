@@ -696,18 +696,18 @@ Inv ==
             assert_clean_stop(code, &report, &format!("LateLen {backend} {extra:?}"));
         }
 
-        // 2) Late unseen atom appended into [p \in Procs |-> Seq(FiniteDomain)] at depth 50
+        // 2) Late unseen atom appended into a bounded Seq(FiniteDomain) at depth 50
         let late_atom_body = format!(
             r#"EXTENDS Naturals, Sequences
 CONSTANTS NIL, Late, p1, Procs
 VARIABLES pc, args, q
-Init == pc = "s0" /\ args = NIL /\ q = [p \in Procs |-> <<>>]
+Init == pc = "s0" /\ args = NIL /\ q = <<>>
 Next ==
-    \/ /\ pc = "s0" /\ args = NIL /\ args' = <<1>> /\ q' = [q EXCEPT ![p1] = Append(@, NIL)] /\ UNCHANGED pc
-    \/ /\ pc = "s0" /\ args = <<1>> /\ args' = <<1, 2>> /\ q' = [q EXCEPT ![p1] = Append(@, <<1>>)] /\ UNCHANGED pc
+    \/ /\ pc = "s0" /\ args = NIL /\ args' = <<1>> /\ q' = Append(q, NIL) /\ UNCHANGED pc
+    \/ /\ pc = "s0" /\ args = <<1>> /\ args' = <<1, 2>> /\ q' = Append(q, <<1>>) /\ UNCHANGED pc
     \/ /\ pc = "s0" /\ args = <<1, 2>> /\ pc' = "s1" /\ UNCHANGED <<args, q>>
-{chain}    \/ /\ pc = "s49" /\ pc' = "s50" /\ q' = [q EXCEPT ![p1] = Append(@, Late)] /\ UNCHANGED args
-Inv == (pc = "s50") => (Len(q[p1]) = 3 /\ q[p1][3] = Late)
+{chain}    \/ /\ pc = "s49" /\ pc' = "s50" /\ q' = Append(q, Late) /\ UNCHANGED args
+Inv == (pc = "s50") => (Len(q) = 3 /\ q[3] = Late)
 "#
         );
 
@@ -726,14 +726,10 @@ Inv == (pc = "s50") => (Len(q[p1]) = 3 /\ q[p1][3] = Late)
         assert!(
             matches!(
                 &q_var.repr,
-                VarRepr::Function { range, .. }
-                    if matches!(
-                        range.as_ref(),
-                        VarRepr::Seq { elem, .. }
-                            if matches!(elem.as_ref(), VarRepr::Enum { values, .. } if values.len() == 2)
-                    )
+                VarRepr::Seq { elem, .. }
+                    if matches!(elem.as_ref(), VarRepr::Enum { values, .. } if values.len() == 2)
             ),
-            "expected narrow Function -> Seq(Enum(2)) missing Late, got {:?}",
+            "expected narrow Seq(Enum(2)) missing Late, got {:?}",
             q_var.repr
         );
         case2.stops(End::Pass, Some(expected2), None);
@@ -883,6 +879,9 @@ fn check_corpus_models_at(root: &Path) -> bool {
         "corpus/examples/specifications/btree/MCbtree.cfg",
         "corpus/examples/specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.cfg",
         "corpus/examples/specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg",
+        "corpus/examples/specifications/Disruptor/MCDisruptor_MPMC.cfg",
+        "corpus/examples/specifications/Disruptor/MCDisruptor_SPMC.cfg",
+        "corpus/examples/specifications/Bakery-Boulangerie/MCBoulanger.cfg",
     ];
     if !required.iter().all(|rel| root.join(rel).is_file()) {
         eprintln!("skipped: no corpus/examples checkout");
@@ -921,8 +920,9 @@ fn check_corpus_models_at(root: &Path) -> bool {
             "MCInternalMemory should stay packed: {:#?}",
             imem.plan().schema.vars
         );
-        assert!(
-            imem.plan().schema.state_words <= 4,
+        assert_eq!(
+            imem.plan().schema.state_words,
+            1,
             "MCInternalMemory state words regressed: {}",
             imem.plan().schema.state_words
         );
@@ -940,10 +940,51 @@ fn check_corpus_models_at(root: &Path) -> bool {
             "MCWriteThroughCache should stay packed: {:#?}",
             wtc.plan().schema.vars
         );
-        assert!(
-            wtc.plan().schema.state_words <= 8,
+        assert_eq!(
+            wtc.plan().schema.state_words,
+            1,
             "MCWriteThroughCache state words regressed: {}",
             wtc.plan().schema.state_words
+        );
+    });
+
+    for (name, max_words) in [("MCDisruptor_MPMC", 3u64), ("MCDisruptor_SPMC", 3u64)] {
+        Case::repo("corpus/examples/specifications/Disruptor", name, name).with_input(
+            cpu,
+            |input| {
+                let compiled =
+                    compile(input, Default::default()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                let schema = &compiled.plan().schema;
+                assert!(
+                    schema.state_words <= max_words,
+                    "{name} state words regressed to {} (expected <= {max_words}): {:#?}",
+                    schema.state_words,
+                    schema.vars
+                );
+            },
+        );
+    }
+
+    Case::repo(
+        "corpus/examples/specifications/Bakery-Boulangerie",
+        "MCBoulanger",
+        "MCBoulanger",
+    )
+    .with_input(cpu, |input| {
+        let boulanger = compile(input, Default::default()).expect("MCBoulanger compiles");
+        let schema = &boulanger.plan().schema;
+        assert_eq!(
+            schema.state_words,
+            1,
+            "MCBoulanger regressed from 1 state word (total_bits={}): {:#?}",
+            schema.total_bits.bits(),
+            schema.vars
+        );
+        assert!(
+            schema.total_bits.bits() <= 62,
+            "MCBoulanger regressed past 62 bits ({}): {:#?}",
+            schema.total_bits.bits(),
+            schema.vars
         );
     });
     true
@@ -1003,7 +1044,8 @@ Next ==
 
         // Tracked caching-memory-shaped model:
         // - memInt holds <<p, NoVal | RdRec | WrRec>> (uniform tuple with mixed FiniteDomain column)
-        // - buf holds [Proc -> Seq(NoVal | RdRec | WrRec)] (function to Seq of FiniteDomain)
+        // - buf holds [Proc -> NoVal | Val | RdRec | WrRec]
+        // - memQ holds bounded Seq(NoVal | RdRec | WrRec)
         let cache_cfg = "INIT Init
 NEXT Next
 CONSTANT NoVal = NoVal
@@ -1014,40 +1056,40 @@ CHECK_DEADLOCK FALSE
 ";
         let cache_body = r#"EXTENDS Naturals, Sequences
 CONSTANTS NoVal, Proc, Adr, Val
-VARIABLES ctl, buf, mem, memInt
+VARIABLES ctl, buf, mem, memInt, memQ
 RdReq(a) == [op |-> "Rd", adr |-> a]
 WrReq(a, v) == [op |-> "Wr", adr |-> a, val |-> v]
 Init ==
     /\ ctl = [p \in Proc |-> "rdy"]
-    /\ buf = [p \in Proc |-> <<>>]
+    /\ buf = [p \in Proc |-> NoVal]
     /\ mem = [a \in Adr |-> NoVal]
     /\ \E p \in Proc : memInt = <<p, NoVal>>
+    /\ memQ = <<>>
 Next ==
-    \/ \E p \in Proc :
-        /\ Len(buf[p]) < 2
-        /\ buf' = [buf EXCEPT ![p] = Append(@, NoVal)]
-        /\ memInt' = <<p, NoVal>>
-        /\ UNCHANGED <<ctl, mem>>
     \/ \E p \in Proc, a \in Adr :
-        /\ Len(buf[p]) < 2
-        /\ buf' = [buf EXCEPT ![p] = Append(@, RdReq(a))]
+        /\ ctl[p] = "rdy"
+        /\ buf' = [buf EXCEPT ![p] = RdReq(a)]
         /\ ctl' = [ctl EXCEPT ![p] = "busy"]
         /\ memInt' = <<p, RdReq(a)>>
-        /\ UNCHANGED mem
+        /\ UNCHANGED <<mem, memQ>>
     \/ \E p \in Proc, a \in Adr, v \in Val :
-        /\ Len(buf[p]) < 2
-        /\ buf' = [buf EXCEPT ![p] = Append(@, WrReq(a, v))]
+        /\ ctl[p] = "rdy"
+        /\ buf' = [buf EXCEPT ![p] = WrReq(a, v)]
         /\ ctl' = [ctl EXCEPT ![p] = "busy"]
         /\ memInt' = <<p, WrReq(a, v)>>
-        /\ UNCHANGED mem
+        /\ UNCHANGED <<mem, memQ>>
     \/ \E p \in Proc :
-        /\ Len(buf[p]) > 0
-        /\ IF Head(buf[p]) /= NoVal /\ Head(buf[p]).op = "Wr"
-           THEN mem' = [mem EXCEPT ![Head(buf[p]).adr] = Head(buf[p]).val]
-           ELSE UNCHANGED mem
-        /\ buf' = [buf EXCEPT ![p] = Tail(@)]
+        /\ ctl[p] = "busy" /\ Len(memQ) < 2
+        /\ memQ' = Append(memQ, buf[p])
+        /\ buf' = [buf EXCEPT ![p] = NoVal]
         /\ ctl' = [ctl EXCEPT ![p] = "rdy"]
-        /\ UNCHANGED memInt
+        /\ UNCHANGED <<mem, memInt>>
+    \/ /\ Len(memQ) > 0
+       /\ IF Head(memQ) /= NoVal /\ Head(memQ).op = "Wr"
+          THEN mem' = [mem EXCEPT ![Head(memQ).adr] = Head(memQ).val]
+          ELSE UNCHANGED mem
+       /\ memQ' = Tail(memQ)
+       /\ UNCHANGED <<ctl, buf, memInt>>
 "#;
         Case::new("SynthCache", cache_body, cache_cfg).with_input(cpu, |input| {
             let compiled = compile(input, Default::default()).expect("SynthCache compiles");
@@ -1058,7 +1100,7 @@ Next ==
                 schema.vars
             );
             assert!(
-                schema.state_words <= 4,
+                schema.state_words <= 2,
                 "SynthCache state_words regressed: {} ({:#?})",
                 schema.state_words,
                 schema.vars
@@ -1198,6 +1240,151 @@ CHECK_DEADLOCK FALSE
                 let (code, report) = run_cli(dir.path(), &name, "jit", &[]);
                 assert_cli_matches_counts(code, &report, (0, 4, 13, 2), &format!("{name} jit"));
             }
+        }
+    });
+}
+
+#[test]
+fn late_record_tags_do_not_mix_during_widening() {
+    on_checker_stack(|| {
+        let cfg = "INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+";
+        let body = r#"EXTENDS Naturals
+VARIABLES step, msgs
+Init == step = 0 /\ msgs = {[type |-> "z", v |-> 1]}
+Next ==
+    \/ /\ step = 0 /\ step' = 1 /\ msgs' = msgs \cup {[type |-> "z", v |-> k] : k \in 1..3}
+    \/ /\ step = 1 /\ step' = 2 /\ msgs' = msgs \cup {[type |-> "y", v |-> k] : k \in 11..13}
+    \/ /\ step = 2 /\ step' = 3 /\ UNCHANGED msgs
+    \/ /\ step = 3 /\ step' = 4 /\ UNCHANGED msgs
+    \/ /\ step = 4 /\ step' = 5 /\ UNCHANGED msgs
+    \/ /\ step = 5 /\ step' = 6 /\ msgs' = msgs \cup {[type |-> "m", v |-> k] : k \in 21..23}
+    \/ /\ step = 6 /\ step' = 7 /\ UNCHANGED msgs
+    \/ /\ step = 7 /\ step' = 8 /\ msgs' = msgs \cup {[type |-> "a", v |-> k] : k \in 31..33}
+"#;
+        let dir = write_case("LateTag", body, cfg);
+        let tlc = run_tlc(dir.path(), "LateTag", "LateTag.cfg");
+        let case = Case::new("LateTag", body, cfg);
+        let ran = case.run();
+        assert_eq!(ran.reference.end, End::Pass);
+        let expected = ran.reference.counts.expect("LateTag counts");
+        if let Some(tlc) = tlc {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected);
+        }
+        let compiled = case.compiles(End::Pass, expected);
+        let schema = &compiled.package.plan().schema;
+        assert_eq!(
+            schema.state_words, 1,
+            "LateTag regressed past 1 state word: {:#?}",
+            schema.vars
+        );
+        let msgs = schema
+            .vars
+            .iter()
+            .find(|v| v.name == "msgs")
+            .expect("msgs variable");
+        assert_eq!(
+            msgs.bit_width.bits(),
+            12,
+            "LateTag msgs widened unrelated tags: {msgs:#?}"
+        );
+    });
+}
+
+#[test]
+fn open_mixed_value_sequence_history_keeps_unlimited_length_on_jit() {
+    on_checker_stack(|| {
+        let cfg = "INIT Init
+NEXT Next
+CONSTANT NIL = NIL
+CONSTANT p1 = p1
+CHECK_DEADLOCK FALSE
+";
+        let body = r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, p1
+VARIABLES n, q
+Init == n = 0 /\ q = [p \in {p1} |-> <<>>]
+Next ==
+    /\ n < 17
+    /\ n' = n + 1
+    /\ q' = [q EXCEPT ![p1] = Append(@, IF n % 2 = 0 THEN NIL ELSE n % 9)]
+"#;
+        let dir = write_case("OpenHist17", body, cfg);
+        let tlc = run_tlc(dir.path(), "OpenHist17", "OpenHist17.cfg");
+        let case = Case::new("OpenHist17", body, cfg);
+        let ran = case.run();
+        assert_eq!(ran.reference.end, End::Pass);
+        let expected = ran.reference.counts.expect("OpenHist17 counts");
+        assert_eq!(expected.0, 18, "expected 18 distinct states for 17 appends");
+        if let Some(tlc) = tlc {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected);
+        }
+        let _compiled = case.compiles(End::Pass, expected);
+        for backend in ["auto", "jit"] {
+            let (code, report) = run_cli(dir.path(), "OpenHist17", backend, &[]);
+            assert_cli_matches_counts(
+                code,
+                &report,
+                (0, expected.0, expected.1, expected.2),
+                &format!("OpenHist17 {backend}"),
+            );
+        }
+    });
+}
+
+#[test]
+fn view_over_changing_domain_map_with_mixed_values_compiles_on_jit() {
+    on_checker_stack(|| {
+        let cfg = "INIT Init
+NEXT Next
+VIEW View
+CONSTANT NIL = NIL
+CONSTANT Keys = {k1, k2}
+CHECK_DEADLOCK FALSE
+";
+        let body = r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, Keys
+VARIABLES m, t
+Vals == {NIL} \cup {<<k>> : k \in Keys} \cup {<<k, 1>> : k \in Keys}
+Init == m = <<>> /\ t = 0
+Next ==
+    /\ t' = (t + 1) % 3
+    /\ \/ \E k \in Keys, v \in Vals :
+            m' = [x \in (DOMAIN m) \cup {k} |-> IF x = k THEN v ELSE m[x]]
+       \/ \E k \in DOMAIN m :
+            m' = [x \in (DOMAIN m) \ {k} |-> m[x]]
+View == <<m, t>>
+"#;
+        let dir = write_case("ViewMixedMap", body, cfg);
+        let expected = if let Some(tlc) = run_tlc(dir.path(), "ViewMixedMap", "ViewMixedMap.cfg") {
+            assert_eq!(tlc.exit, 0);
+            (tlc.distinct, tlc.generated, tlc.depth)
+        } else {
+            (108, 1261, 4)
+        };
+        let case = Case::new("ViewMixedMap", body, cfg);
+        case.with_input(parity::CPU, |input| {
+            compile(input, Default::default())
+                .expect("VIEW over changing-domain map with mixed values must compile on CPU");
+        });
+        for (backend, extra) in [
+            ("interp", &[][..]),
+            ("auto", &[]),
+            ("jit", &[]),
+            ("rustc", &[]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(dir.path(), "ViewMixedMap", backend, extra);
+            assert_cli_matches_counts(
+                code,
+                &report,
+                (0, expected.0, expected.1, expected.2),
+                &format!("ViewMixedMap {backend} {extra:?}"),
+            );
         }
     });
 }

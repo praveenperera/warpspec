@@ -249,7 +249,7 @@ impl Shapes<'_> {
                                 }
                                 (B::Len, Node::Str(s)) => {
                                     all_seq = false;
-                                    i64::try_from(s.as_str().len()).ok()
+                                    i64::try_from(s.as_str().encode_utf16().count()).ok()
                                 }
                                 _ => {
                                     all_seq = false;
@@ -283,10 +283,12 @@ impl Shapes<'_> {
                 if *x == Shapes::BOTTOM {
                     return Shapes::BOTTOM;
                 }
+                if self.may_be_str(*x) {
+                    return Shapes::DYNAMIC;
+                }
                 let opened = self.open(*x);
                 if let Shape::Atoms(vs) = self.get(opened).clone()
                     && vs.len() <= 64
-                    && !vs.iter().any(|v| matches!(v.node(), Node::Str(_)))
                 {
                     let mut out = Vec::new();
                     for v in vs.iter() {
@@ -309,6 +311,9 @@ impl Shapes<'_> {
                 if xs.contains(&Shapes::BOTTOM) {
                     return Shapes::BOTTOM;
                 }
+                if self.may_be_str(*x) {
+                    return Shapes::DYNAMIC;
+                }
                 if let (Some(lo), Some(hi)) = (self.span(*m), self.span(*n))
                     && let (Some(lo_min), Some(lo_max), Some(hi_min), Some(hi_max)) =
                         (lo.lo, lo.hi, hi.lo, hi.hi)
@@ -318,7 +323,6 @@ impl Shapes<'_> {
                     let opened = self.open(*x);
                     if let Shape::Atoms(vs) = self.get(opened).clone()
                         && vs.len() <= 64
-                        && !vs.iter().any(|v| matches!(v.node(), Node::Str(_)))
                     {
                         let mut out = Vec::new();
                         for v in vs.iter() {
@@ -357,6 +361,9 @@ impl Shapes<'_> {
                 if xs.contains(&Shapes::BOTTOM) {
                     return Shapes::BOTTOM;
                 }
+                if self.may_be_str(*x) {
+                    return Shapes::DYNAMIC;
+                }
                 let (elem, len) = self.run(*x);
                 self.add(Shape::Seq { elem, len })
             }
@@ -374,6 +381,9 @@ impl Shapes<'_> {
             (B::Concat, [x, y]) => {
                 if *x == Shapes::BOTTOM || *y == Shapes::BOTTOM {
                     return Shapes::BOTTOM;
+                }
+                if self.may_be_str(*x) || self.may_be_str(*y) {
+                    return Shapes::DYNAMIC;
                 }
                 let ((a, n), (b, m)) = (self.run(*x), self.run(*y));
                 let elem = self.join(a, b);
@@ -595,6 +605,14 @@ impl Shapes<'_> {
         xs.iter().map(|x| self.known(*x).cloned()).collect()
     }
 
+    fn may_be_str(&self, id: ShapeId) -> bool {
+        match self.get(id) {
+            Shape::Value(v) => matches!(v.node(), Node::Str(_)),
+            Shape::Atoms(vs) => vs.iter().any(|v| matches!(v.node(), Node::Str(_))),
+            _ => false,
+        }
+    }
+
     /// The element and the greatest length of the sequences `x` holds
     pub fn run(&mut self, x: ShapeId) -> (ShapeId, Option<u32>) {
         let x = self.open(x);
@@ -605,23 +623,20 @@ impl Shapes<'_> {
                 u32::try_from(xs.len()).ok(),
             ),
             Shape::Atoms(vs) => {
+                if vs.is_empty() || vs.iter().any(|v| !matches!(v.node(), Node::Seq(_))) {
+                    return (Shapes::DYNAMIC, None);
+                }
                 let mut elems = Vec::new();
-                let mut saw_seq = false;
                 let mut max_len: Option<u32> = Some(0);
                 for v in vs.iter() {
                     if let Node::Seq(xs) = v.node() {
-                        saw_seq = true;
                         max_len = max_len
                             .zip(u32::try_from(xs.len()).ok())
                             .map(|(a, b)| a.max(b));
                         elems.extend(xs.iter().cloned());
                     }
                 }
-                if saw_seq {
-                    (self.join_values(&elems), max_len)
-                } else {
-                    (Shapes::DYNAMIC, None)
-                }
+                (self.join_values(&elems), max_len)
             }
             Shape::Bottom => (Shapes::BOTTOM, Some(0)),
             _ => (Shapes::DYNAMIC, None),
