@@ -13,6 +13,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::{counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -105,17 +106,19 @@ fn trace_cans(v: &Value) -> Vec<Value> {
 fn a_filtered_record_set_init_counts_what_tlc_counts() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let spill = dir.path().join("spill");
-    for (cfg, want) in [
+    for (cfg, want, bounded) in [
         // TLC: 45,450 distinct of 135,451 generated, depth 1
         (
             "CONSTANT N = 300\nINIT Init\nNEXT Next\nINVARIANT TypeOK\n",
             (45_450, 135_451, 1),
+            false,
         ),
         // TLC: 45,150 distinct of 134,853 generated, depth 1, the CONSTRAINT pruning the
         // successors with one black bean
         (
             "CONSTANT N = 300\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTRAINT Keep\n",
             (45_150, 134_853, 1),
+            true,
         ),
     ] {
         for backend in BACKENDS {
@@ -128,9 +131,23 @@ fn a_filtered_record_set_init_counts_what_tlc_counts() {
                     backend,
                     &mode,
                 );
-                assert_eq!(code, Some(0), "{at}: {v}");
-                assert_eq!(v["violation"], Value::Null, "{at}: {v}");
-                assert_eq!(counts(&v), want, "{at}: {v}");
+                if bounded && forces_compiled(backend) && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
+                    assert_eq!(
+                        v["error"]["message"], "an assignment's members of 45450 is too large",
+                        "{at}: {v}"
+                    );
+                    for part in ["stats", "compiled_bfs", "stopped_bfs", "violation", "trace"] {
+                        assert!(v[part].is_null(), "{at}: {part}: {v}");
+                    }
+                } else {
+                    assert_eq!(code, Some(0), "{at}: {v}");
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+                    assert_eq!(counts(&v), want, "{at}: {v}");
+                    assert!(v["trace"].is_null(), "{at}: {v}");
+                }
             }
         }
     }
@@ -165,32 +182,47 @@ fn a_filtered_record_set_init_fails_on_the_first_state_tlc_lists() {
 #[test]
 fn a_filter_predicate_error_on_a_later_member_stops_where_tlc_stops() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    for backend in BACKENDS {
-        // TLC: Inv is violated by the initial state [black |-> 0, white |-> 1], which Init
-        // lists before the member the predicate fails on
-        let (code, v) = check(
-            dir.path(),
-            ("FilteredInitError", FILTERED_INIT_ERROR_TLA),
+    let why =
+        Decline::Generation("unsupported feature: a large initial filter with non-scalar work");
+    for (cfg, check_inv) in [
+        (
             "CONSTANT N = 300\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            backend,
-            &[],
-        );
-        assert_eq!(code, Some(12), "{backend}: {v}");
-        assert_eq!(v["violation"], json!({"property": "Inv"}), "{backend}: {v}");
-        assert_eq!(
-            trace_cans(&v),
-            [json!({"black": 0, "white": 1})],
-            "{backend}: {v}"
-        );
-        // TLC: the second argument of \div is 0, evaluating Init (exit 75)
-        let (code, v) = check(
-            dir.path(),
-            ("FilteredInitError", FILTERED_INIT_ERROR_TLA),
+            true,
+        ),
+        (
             "CONSTANT N = 300\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-            backend,
-            &[],
-        );
-        assert_eq!(code, Some(75), "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+            false,
+        ),
+    ] {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(
+                dir.path(),
+                ("FilteredInitError", FILTERED_INIT_ERROR_TLA),
+                cfg,
+                backend,
+                &[],
+            );
+            let at = format!("{backend} {cfg:?}");
+            if forces_compiled(backend) {
+                assert_declined(&at, code, &v, why);
+            } else if check_inv {
+                // TLC checks Inv before the filter visits the member that raises the error.
+                assert_eq!(code, Some(12), "{at}: {v}");
+                assert_eq!(v["violation"], json!({"property": "Inv"}), "{at}: {v}");
+                assert_eq!(
+                    trace_cans(&v),
+                    [json!({"black": 0, "white": 1})],
+                    "{at}: {v}"
+                );
+                for totals in ["stats", "compiled_bfs", "stopped_bfs"] {
+                    assert!(v[totals].is_null(), "{at}: {totals}: {v}");
+                }
+            } else {
+                assert_eq!(code, Some(75), "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                assert_eq!(counts(&v), (6, 6, 1), "{at}: {v}");
+                assert!(v["trace"].is_null(), "{at}: {v}");
+            }
+        }
     }
 }

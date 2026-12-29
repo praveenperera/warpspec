@@ -123,19 +123,25 @@ fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
         Tlc::Violated("Inv", &init),
         &Answer::initial(12, &["x = 0"]),
     );
-    // TLC shows x = 1..2 as written, and IntervalTrace's two states as intervals
-    let cases = [
-        ("KeepInterval", Answer::initial(12, &["x = 1..2"])),
-        (
-            "IntervalTrace",
-            Answer::new(12, (2, 2, 2)).trace(&["x = 1..2", "x = 1..3"]),
-        ),
-    ];
-    for (module, answer) in cases {
-        for backend in ["interp", AUTO_COLD, "auto"] {
-            let (code, v) = crate::support::check_fixture(module, backend);
-            answer.assert(&format!("{module} under {backend}"), code, &v);
-        }
+    // TLC shows x = 1..2 as written, and IntervalTrace's two states as intervals.
+    for backend in ["interp", AUTO_COLD, "auto"] {
+        let (code, v) = crate::support::check_fixture("KeepInterval", backend);
+        Answer::initial(12, &["x = 1..2"]).assert(
+            &format!("KeepInterval under {backend}"),
+            code,
+            &v,
+        );
+    }
+    let trace = [json!({"x": "1..2"}), json!({"x": "1..3"})];
+    let answer = crate::evaluation_order::Answer::violated("Inv", (2, 2, 2), &trace);
+    for backend in ["interp", AUTO_COLD, "auto", "jit"] {
+        let (code, v) = crate::support::check_fixture("IntervalTrace", backend);
+        crate::evaluation_order::assert_answer(
+            &format!("IntervalTrace under {backend}"),
+            code,
+            &v,
+            &answer,
+        );
     }
 }
 
@@ -426,12 +432,19 @@ fn a_quantifier_over_a_function_set_past_the_set_bound_is_tlcs_error() {
 #[test]
 fn a_non_boolean_constraint_on_an_initial_state_keeps_tlcs_totals() {
     // TLC stops at x = 1, the first of Init's three states, with 1 generated, 0 distinct
-    // and 0 on the queue; the generator refuses the constraint
-    for backend in ["interp", "auto"] {
+    // and 0 on the queue.
+    for backend in ["interp", AUTO_COLD, "auto", "jit"] {
         let v = assert_tlc("ConstraintNonBoolCounts", backend, &Tlc::InitEvaluation);
-        let bfs = &v["stopped_bfs"];
-        let totals = ["generated", "distinct", "queue"].map(|k| bfs[k].clone());
-        assert_eq!(totals, [json!(1), json!(0), json!(0)], "{backend}: {v}");
+        let bfs = crate::harness::continued_stop(&v);
+        let totals = ["generated", "distinct", "queue", "depth"].map(|k| bfs[k].as_u64());
+        assert_eq!(
+            totals,
+            [Some(1), Some(0), Some(0), Some(1)],
+            "{backend}: {v}"
+        );
+        let trace = v["trace"].as_array().expect("initial-state trace");
+        assert_eq!(trace.len(), 1, "{backend}: {v}");
+        assert_eq!(trace[0]["vars"], json!({"x": 1}), "{backend}: {v}");
     }
 }
 
