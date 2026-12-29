@@ -869,7 +869,7 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            Unanswered,
+            refuse_err("evaluation"),
         ),
         // SelectSeq and operator call memoization must distinguish structurally equal values
         // with different TLC runtime classes ([i \in {1} |-> 0] vs <<0>>). The first

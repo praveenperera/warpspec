@@ -14,7 +14,7 @@ use crate::fingerprint::{State, StateKey};
 use crate::list::List;
 use crate::live::{self, Plan, Recorder};
 use crate::memory::BudgetedVec;
-use crate::value::{Budget, Value};
+use crate::value::Value;
 
 use crate::check::judge::{Checks, InModel};
 use crate::check::report::Trace;
@@ -331,10 +331,9 @@ impl Search<'_, '_, Claimed> {
         let mut pos = 0;
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| {
             if pos == ordinal {
-                check(
-                    replay_matches(Budget::outside_eval(self.prog.integers), t.iter(), want)?,
-                    || WitnessMismatch::WitnessRootStateMismatch { ordinal },
-                )?;
+                check(replay_matches(self.m.budget(), t.iter(), want)?, || {
+                    WitnessMismatch::WitnessRootStateMismatch { ordinal }
+                })?;
                 check(
                     matches!(self.in_model(None, t.st(), 1, &Known::NONE)?, InModel::Kept),
                     || WitnessMismatch::WitnessRootNotKept { ordinal },
@@ -384,13 +383,12 @@ impl Search<'_, '_, Claimed> {
             if !cursor.matches(act.split(), occurrence)? {
                 return Ok(true);
             }
-            check(
-                replay_matches(Budget::outside_eval(self.prog.integers), t.iter(), want)?,
-                || WitnessMismatch::WitnessEdgeStateMismatch {
+            check(replay_matches(self.m.budget(), t.iter(), want)?, || {
+                WitnessMismatch::WitnessEdgeStateMismatch {
                     action: occurrence.action,
                     emission: occurrence.emission,
-                },
-            )?;
+                }
+            })?;
             check(
                 matches!(
                     self.in_model(Some(from), t.st(), level + 1, known)?,

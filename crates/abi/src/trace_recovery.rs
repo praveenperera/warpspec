@@ -89,6 +89,8 @@ pub enum TraceSlots {
 /// `outcome`, `code` and `site` operands
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildOutcome {
+    /// Counted by the worker without a successor.
+    Intermediate,
     /// Kept by the CONSTRAINT and ACTION_CONSTRAINT
     Kept,
     /// Pruned, its checks failing with `code`, 0 when they pass
@@ -104,11 +106,15 @@ impl BuildOutcome {
     /// or operands its outcome contradicts
     pub fn of_event(outcome: u32, code: u32, site: u64) -> Option<Self> {
         Some(match TracedBuild::from_wire(outcome)? {
+            TracedBuild::Intermediate if code == 0 && site == crate::NO_SITE => Self::Intermediate,
             TracedBuild::Kept if code == 0 && site == crate::NO_SITE => Self::Kept,
             TracedBuild::Pruned if site == crate::NO_SITE => Self::Pruned { code },
             TracedBuild::Failed => Self::Failed { fault: code, site },
             TracedBuild::Fork if code == 0 && site == TraceSlots::FORK_SITE => Self::Fork,
-            TracedBuild::Kept | TracedBuild::Pruned | TracedBuild::Fork => return None,
+            TracedBuild::Intermediate
+            | TracedBuild::Kept
+            | TracedBuild::Pruned
+            | TracedBuild::Fork => return None,
         })
     }
 
@@ -117,6 +123,7 @@ impl BuildOutcome {
     pub fn operands(self) -> (u32, u32, u64) {
         let none = crate::NO_SITE;
         match self {
+            Self::Intermediate => (TracedBuild::Intermediate.as_wire(), 0, none),
             Self::Kept => (TracedBuild::Kept.as_wire(), 0, none),
             Self::Pruned { code } => (TracedBuild::Pruned.as_wire(), code, none),
             Self::Failed { fault, site } => (TracedBuild::Failed.as_wire(), fault, site),
@@ -161,11 +168,19 @@ pub enum TracedBuild {
     Failed = 2,
     /// A count past `MULT_MAX`, one copy at [`TraceSlots::FORK_SITE`]
     Fork = 3,
+    /// Count only, with no candidate state.
+    Intermediate = 4,
 }
 
 impl TracedBuild {
     /// Every outcome, by wire value
-    pub const ALL: [Self; 4] = [Self::Kept, Self::Pruned, Self::Failed, Self::Fork];
+    pub const ALL: [Self; 5] = [
+        Self::Kept,
+        Self::Pruned,
+        Self::Failed,
+        Self::Fork,
+        Self::Intermediate,
+    ];
 
     /// The value the walk passes and devices store
     pub const fn as_wire(self) -> u32 {
@@ -179,6 +194,7 @@ impl TracedBuild {
             1 => Some(Self::Pruned),
             2 => Some(Self::Failed),
             3 => Some(Self::Fork),
+            4 => Some(Self::Intermediate),
             _ => None,
         }
     }
@@ -1814,6 +1830,7 @@ mod tests {
     fn event_operands_are_inverses() {
         use BuildOutcome::*;
         for expected in [
+            Intermediate,
             Kept,
             Pruned { code: 0 },
             Pruned { code: 7 },

@@ -49,3 +49,32 @@ fn register_reads_and_asserts_exit_as_tlc_exits() {
     assert_every_run("SetDivArgsNext", &[], &Expect::everywhere(division));
     assert_promoted("SetDivArgsNext", &division);
 }
+
+#[test]
+fn only_get_wraps_argument_failures() {
+    use crate::evaluation_order::{Answer, assert_answer};
+    use crate::gen_error_class::check_every_mode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let trace = [json!({"x":"0"})];
+    for (name, guard, exit) in [
+        ("GetDiv", r"TLCGet(1 \div 0) = 1", 75),
+        ("SetGetDiv", r"TLCSet(-1, TLCGet(1 \div 0))", 75),
+        ("SetDiv", r"TLCSet(-1, 1 \div 0)", 255),
+        ("GetAssert", r#"TLCGet(Assert(FALSE, "bad")) = 1"#, 75),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ {guard}\n====\n"
+        );
+        let answer = Answer::error(exit, "next_evaluation", (1, 1, 1), &trace);
+        check_every_mode(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\n",
+            |at, code, v| {
+                assert_answer(at, code, v, &answer);
+            },
+        );
+    }
+}

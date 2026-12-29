@@ -119,12 +119,11 @@ Next == UNCHANGED x
 Inv == LET B == INSTANCE Bags IN ~B!IsABag(1) /\\ B!IsABag(1 :> 2)
 ====
 ";
-    assert_verdict_past(
+    assert_verdict(
         "LET B == INSTANCE Bags IsABag (VARIABLE x)",
         bags,
         CFG,
         &[],
-        Verdict::Refused,
         Verdict::Ok(1, 2),
     );
     assert_verdict(
@@ -977,17 +976,9 @@ Inv == {inv}
 
 const TWO_STATES_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
-/// Asserts TLC's evaluation error for a literal passed as an operator, which the compiled
-/// checks may decline instead, but never answer
+/// A literal passed as an operator fails on the first state that reads it
 fn assert_literal_operator(what: &str, tla: &str, others: &[(&str, &str)]) {
-    assert_verdict_past(
-        what,
-        tla,
-        TWO_STATES_CFG,
-        others,
-        Verdict::Refused,
-        Verdict::Error(75),
-    );
+    assert_verdict(what, tla, TWO_STATES_CFG, others, Verdict::Error(75));
 }
 
 /// `Tool.lookup` gives a Java method the literal attached to a definition whose body is a
@@ -1087,10 +1078,20 @@ R == K!R
         "G(a, b) == 0\nI == INSTANCE PK WITH H <- G",
         "x = 1 => I!R = I!R",
     );
-    for fold in [
-        "FoldFunction(F, 0, <<>>)",
-        "FoldSet(F, 0, {})",
-        "SortSeq(<<1>>, F)",
+    use crate::evaluation_order::{
+        Answer, Decline, assert_answer, assert_declined, forces_compiled,
+    };
+    use crate::support::{BACKENDS, check_modes};
+
+    let trace = ["0", "1"].map(|x| serde_json::json!({"x":x}));
+    let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+    for (fold, decline) in [
+        ("FoldFunction(F, 0, <<>>)", None),
+        ("FoldSet(F, 0, {})", None),
+        (
+            "SortSeq(<<1>>, F)",
+            Some(Decline::Runner("unsupported construct in compiled model")),
+        ),
     ] {
         let pj = format!(
             "---- MODULE PJ ----
@@ -1101,14 +1102,19 @@ R == {fold}
 "
         );
         // the first state that reads the operator fails, so the check reaches both states
-        assert_verdict_past(
-            fold,
-            &tla,
-            TWO_STATES_CFG,
-            &[("PJ", &pj), ("PK", outer)],
-            Verdict::Refused,
-            Verdict::Error(76),
-        );
+        let others = [("PJ", pj.as_str()), ("PK", outer)];
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (label, (code, v)) in check_modes(&tla, TWO_STATES_CFG, &others, backend) {
+                let at = format!("{fold} on {label}");
+                if let Some(why) = decline
+                    && forces_compiled(backend)
+                {
+                    assert_declined(&at, code, &v, why);
+                } else {
+                    assert_answer(&at, code, &v, &want);
+                }
+            }
+        }
     }
     let unread = "---- MODULE PJ ----
 EXTENDS Sequences, FiniteSetsExt
@@ -1123,12 +1129,11 @@ Z(a) == 0
 R == SelectSeq(<<>>, Z) = <<>>
 ====
 ";
-    assert_verdict_past(
+    assert_verdict(
         "literal operators no method reads (VARIABLE x)",
         &two_states("G(a, b) == 0\nI == INSTANCE PK WITH H <- G", "I!R"),
         TWO_STATES_CFG,
         &[("PJ", unread), ("PK", outer), ("PS", select)],
-        Verdict::Refused,
         Verdict::Ok(2, 2),
     );
     let unread_folded = two_states("G(a, b) == 0\nI == INSTANCE PK WITH H <- G", "I!R")
@@ -1272,12 +1277,11 @@ fn an_instance_may_bind_the_name_of_the_operator_it_is_given() {
         &BIND_OP,
         Verdict::Ok(2, 2),
     );
-    assert_verdict_past(
+    assert_verdict(
         "definitions the invariant uses",
         &two_states(PASSES_OP, used),
         TWO_STATES_CFG,
         &BIND_OP,
-        Verdict::Refused,
         Verdict::Ok(2, 2),
     );
 }
@@ -1469,7 +1473,7 @@ Next == UNCHANGED {var}
 /// invariant violates on the initial state (exit 12). Confirmed against TLC (`-workers 1`)
 #[test]
 fn let_instance_false_invariant_exits_12_on_var_name_collision_and_151_otherwise() {
-    use crate::harness::{AUTO_COLD, counts, json, tier0};
+    use crate::harness::{counts, json, tier0};
     use crate::support::{BACKENDS, write_spec};
 
     let spec = |var: &str, inv: &str| {
@@ -1507,20 +1511,14 @@ Inv == {inv}
         .unwrap();
         let v = json(&out);
         let at = format!("collide FALSE on {backend}: {v}");
-        if matches!(backend, "interp" | AUTO_COLD) {
-            assert_eq!(out.status.code(), Some(12), "{at}");
-            assert_eq!(v["result"], "violation", "{at}");
-            assert_eq!(v["violation"]["property"], "Inv", "{at}");
-            let trace = v["trace"].as_array().expect("initial-state trace");
-            assert_eq!(trace.len(), 1, "{at}");
-            assert_eq!(trace[0]["vars"], serde_json::json!({"x": 0}), "{at}");
-            if !v["stats"].is_null() {
-                assert_eq!(counts(&v), (1, 1, 1), "{at}");
-            }
-        } else {
-            // compiled backends may decline unsupported FoldLeft on states, never exit 151
-            assert_eq!(out.status.code(), Some(1), "{at}");
-            assert_eq!(v["result"], "stopped", "{at}");
+        assert_eq!(out.status.code(), Some(12), "{at}");
+        assert_eq!(v["result"], "violation", "{at}");
+        assert_eq!(v["violation"]["property"], "Inv", "{at}");
+        let trace = v["trace"].as_array().expect("initial-state trace");
+        assert_eq!(trace.len(), 1, "{at}");
+        assert_eq!(trace[0]["vars"], serde_json::json!({"x": 0}), "{at}");
+        if !v["stats"].is_null() {
+            assert_eq!(counts(&v), (1, 1, 1), "{at}");
         }
     }
 
@@ -1534,12 +1532,11 @@ Inv == {inv}
     );
 
     // 3. Adjacent TRUE invariants: colliding checks on states, non-colliding folds at startup
-    assert_verdict_past(
+    assert_verdict(
         "colliding LET INSTANCE TRUE invariant",
         &spec("x", "T = 0"),
         TWO_STATES_CFG,
         &[("PJ", FOLDS_WITH_F)],
-        Verdict::Refused,
         Verdict::Ok(2, 2),
     );
     assert_verdict(

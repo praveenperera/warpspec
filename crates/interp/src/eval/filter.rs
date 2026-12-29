@@ -435,6 +435,28 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// A function can test an argument against its domain before it ever lists
+    /// the domain. Keep a fresh filter's predicate for that membership test.
+    pub(super) fn function_domain(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let Some(site) = self.fresh_filter(set, env, cx) else {
+            return self.eval(set, env, cx);
+        };
+        if let ExprKind::Call(id, _) = set.kind
+            && self.kept(id)?
+        {
+            return self.eval(set, env, cx);
+        }
+        self.frame(set, || {
+            let _depth = self.enter()?;
+            let base = self.function_domain(&site.bind.set, site.env, site.cx)?;
+            if value::is_reducible(&base) {
+                site.eval(self, base, None)
+            } else {
+                site.keep_lazy(self, base)
+            }
+        })
+    }
+
     /// The filter `{x \in S : P}` that `set` builds afresh at this use, written there or as
     /// the body of a definition of no arguments TLC does not keep (or has not yet listed),
     /// with the scope its predicate reads

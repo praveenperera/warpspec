@@ -1,7 +1,7 @@
 //! One dependency analysis for every decision that depends on what an evaluation may do beyond
 //! computing its value: [`Analysis`] gives each operator, expression and bound environment the
 //! [`Uses`] of the runtime operators it reaches, from each one's catalog effect
-//! ([`OverrideEffect`]), and [`ExecutionPlan`] groups them by the phase of the check that
+//! ([`Uses`]), and [`ExecutionPlan`] groups them by the phase of the check that
 //! evaluates them, once startup has resolved the PROPERTIES
 //!
 //! The analysis follows calls, operators passed as arguments, LET definitions, LAMBDAs and,
@@ -12,108 +12,13 @@
 use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, Names, OpDef, OpId};
-use warpspec_sema::overrides::OverrideEffect;
+pub(crate) use warpspec_sema::builtin::Uses;
+use warpspec_sema::builtin::{GetKey, Replay};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, Literal, Names, OpDef, OpId};
 
 use crate::eval::{Binding, Closure, Env, Frame, Machine, NAMED_PREFIX};
 use crate::live::ResolvedProps;
 use crate::load::Program;
-
-/// What evaluating something may do beyond computing a value, as a set of kinds of effect and
-/// dependency
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct Uses(u16);
-
-impl Uses {
-    pub(crate) const NONE: Self = Self(0);
-    /// Prints a line
-    pub(crate) const PRINTS: Self = Self(1);
-    /// Reads a TLC register or a search counter (`TLCGet`)
-    pub(crate) const READS_REGISTERS: Self = Self(1 << 1);
-    /// Writes a TLC register (`TLCSet`)
-    pub(crate) const WRITES_REGISTERS: Self = Self(1 << 2);
-    /// Consumes random draws
-    pub(crate) const DRAWS: Self = Self(1 << 3);
-    /// Reads a file, the environment or the clock
-    pub(crate) const READS_HOST: Self = Self(1 << 4);
-    /// Writes a file or runs a process
-    pub(crate) const WRITES_HOST: Self = Self(1 << 5);
-    /// Creates model values that later decoders see
-    pub(crate) const NAMES: Self = Self(1 << 6);
-    /// Depends on the run, the worker or the evaluation's context
-    pub(crate) const CONTEXT: Self = Self(1 << 7);
-    /// Reads the behavior leading to the state (`Trace`)
-    pub(crate) const TRACE: Self = Self(1 << 8);
-    /// Reads the level of the state being expanded
-    const LEVEL: Self = Self(1 << 9);
-    /// Every kind, for what the analysis cannot see into
-    pub(crate) const ALL: Self = Self((1 << 10) - 1);
-
-    /// Both sets' kinds
-    pub(crate) const fn with(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// The kinds that are not in `other`
-    pub(crate) const fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    /// Whether any kind of `other` is here
-    pub(crate) const fn any_of(self, other: Self) -> bool {
-        self.0 & other.0 != 0
-    }
-
-    /// Whether evaluating does nothing but compute a value from its inputs and the state
-    pub(crate) const fn is_pure(self) -> bool {
-        self.0 == 0
-    }
-
-    /// Whether evaluating changes what TLC prints or writes, or what a later evaluation sees
-    pub(crate) const fn observable(self) -> bool {
-        self.any_of(Self(
-            Self::PRINTS.0
-                | Self::WRITES_REGISTERS.0
-                | Self::DRAWS.0
-                | Self::WRITES_HOST.0
-                | Self::NAMES.0,
-        ))
-    }
-
-    /// Whether a later evaluation can see another value whatever the registers hold: it draws,
-    /// or reads the host, the run's context or the behavior
-    pub(crate) const fn varies(self) -> bool {
-        self.any_of(Self(
-            Self::DRAWS.0 | Self::READS_HOST.0 | Self::CONTEXT.0 | Self::TRACE.0 | Self::LEVEL.0,
-        ))
-    }
-
-    /// What one built-in does when it is evaluated
-    fn of_builtin(bi: BuiltinId) -> Self {
-        match bi {
-            BuiltinId::TlcGet => Self::READS_REGISTERS.with(Self::CONTEXT),
-            BuiltinId::TlcSet => Self::WRITES_REGISTERS,
-            BuiltinId::Print | BuiltinId::PrintT => Self::PRINTS,
-            BuiltinId::RandomElement => Self::DRAWS,
-            BuiltinId::JavaTime => Self::READS_HOST,
-            // its value is kept across calls only where nothing it reads changed
-            BuiltinId::DotDiGraph => Self::CONTEXT,
-            BuiltinId::Java(JavaNative::Trace) => Self::TRACE,
-            BuiltinId::Java(j) => match j.reach() {
-                OverrideEffect::Pure => Self::NONE,
-                OverrideEffect::Read => Self::READS_HOST,
-                // the catalog does not tell a print from a file write
-                OverrideEffect::Write => Self::WRITES_HOST.with(Self::PRINTS),
-                OverrideEffect::Process => Self::WRITES_HOST.with(Self::READS_HOST),
-                OverrideEffect::Names => Self::NAMES,
-                OverrideEffect::Registers => Self::READS_REGISTERS.with(Self::WRITES_REGISTERS),
-                OverrideEffect::State => Self::CONTEXT,
-                OverrideEffect::Random => Self::DRAWS,
-            },
-            _ => Self::NONE,
-        }
-    }
-}
 
 /// How the evaluations of a phase reach TLC's registers
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,7 +71,12 @@ impl Registers {
     /// The registers `e` reaches itself, apart from its children and the operators it calls
     fn own(e: &Expr, names: &Names) -> Self {
         match &e.kind {
-            ExprKind::Builtin(BuiltinId::TlcGet | BuiltinId::TlcSet, args) => {
+            ExprKind::Builtin(b, args)
+                if matches!(
+                    b.facts().replay(),
+                    Replay::ReadRegister | Replay::WriteRegister
+                ) =>
+            {
                 match args.first().map(|a| &a.kind) {
                     Some(ExprKind::Lit(Literal::Int(k))) => Self::other(*k),
                     // TLC's search counters and settings and `"exit"`, which name no register
@@ -179,7 +89,11 @@ impl Registers {
                     _ => Self::Any,
                 }
             }
-            ExprKind::Builtin(BuiltinId::Java(j), _) if j.reach() == OverrideEffect::Registers => {
+            ExprKind::Builtin(b, _)
+                if b.facts()
+                    .uses()
+                    .any_of(Uses::READS_REGISTERS.with(Uses::WRITES_REGISTERS)) =>
+            {
                 Self::Any
             }
             _ => Self::default(),
@@ -325,17 +239,21 @@ impl Analysis {
             _ => false,
         };
         let own = match &e.kind {
-            ExprKind::Builtin(BuiltinId::TlcGet, args) => match args.as_slice() {
-                [key] if numbered(key) => Uses::READS_REGISTERS,
-                [
-                    Expr {
-                        kind: ExprKind::Lit(Literal::Str(s)),
-                        ..
-                    },
-                ] if self.names.text(*s) == "level" => Uses::LEVEL,
-                _ => Uses::of_builtin(BuiltinId::TlcGet),
-            },
-            ExprKind::Builtin(bi, _) => Uses::of_builtin(*bi),
+            ExprKind::Builtin(b, args) if b.facts().replay() == Replay::ReadRegister => {
+                match args.as_slice() {
+                    [key] if numbered(key) => GetKey::Numbered.reads(),
+                    [
+                        Expr {
+                            kind: ExprKind::Lit(Literal::Str(s)),
+                            ..
+                        },
+                    ] => GetKey::literal(self.names.text(*s))
+                        .unwrap_or(GetKey::Other)
+                        .reads(),
+                    _ => b.facts().uses(),
+                }
+            }
+            ExprKind::Builtin(bi, _) => bi.facts().uses(),
             ExprKind::Call(id, _) | ExprKind::OpRef(id) => self.ops[id.index()],
             _ => Uses::NONE,
         };
@@ -614,18 +532,6 @@ impl ExecutionPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn builtins_map_to_their_catalog_effects() {
-        assert!(Uses::of_builtin(BuiltinId::TlcGet).varies());
-        assert_eq!(Uses::of_builtin(BuiltinId::TlcSet), Uses::WRITES_REGISTERS);
-        assert_eq!(Uses::of_builtin(BuiltinId::PrintT), Uses::PRINTS);
-        assert_eq!(Uses::of_builtin(BuiltinId::RandomElement), Uses::DRAWS);
-        assert_eq!(Uses::of_builtin(BuiltinId::Len), Uses::NONE);
-        assert!(Uses::of_builtin(BuiltinId::Java(JavaNative::Trace)).varies());
-        assert!(!Uses::READS_REGISTERS.varies());
-        assert!(Uses::DRAWS.observable() && Uses::DRAWS.varies());
-    }
 
     #[test]
     fn only_a_retry_of_the_same_expansion_preserves_the_level() {

@@ -97,7 +97,15 @@ impl Regions {
             domains: HashMap::new(),
         };
         // the search and the replay of one successor each walk Next
-        (p.next.iter()).for_each(|slot| finder.action(&slot.body, 2));
+        // Outlined statements return only a fault kind. Preserve the composed
+        // site on module errors by keeping such Next walks inline.
+        if !p
+            .sites
+            .iter()
+            .any(|s| matches!(s.cause, crate::pipeline::types::SiteCause::ComposedModule))
+        {
+            (p.next.iter()).for_each(|slot| finder.action(&slot.body, 2));
+        }
         (p.invariants.iter()).for_each(|inv| finder.block(&inv.body, 1));
         (p.live.iter().flat_map(|live| live.blocks())).for_each(|body| finder.block(body, 1));
         let Finder {
@@ -365,7 +373,7 @@ impl Finder<'_> {
             Action::Disabled
             | Action::Raise(_)
             | Action::Found
-            | Action::Generate(Generated::Incomplete { .. }) => {}
+            | Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => {}
             Action::Do(stmts, rest) => {
                 self.stmts(stmts, copies);
                 self.action(rest, copies);

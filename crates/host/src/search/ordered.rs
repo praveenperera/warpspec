@@ -393,14 +393,14 @@ impl<P: Spec> Search<'_, P> {
                     None => P::ordered_builds(&state, visitor),
                 },
             );
-            let emitted = row.log.emitted;
+            let emitted = row.log.emitted + row.log.intermediates;
             self.seen.tally.keep(row.log.kept)?;
             expanded += 1;
             let row_emissions = if self.rows.listed {
-                self.history.rows.push(Expansion { parent: index as u64, visit: row.visit, emissions: row.log.emissions });
-                Vec::new()
+                self.history.rows.push(Expansion { intermediates: row.log.intermediates, parent: index as u64, visit: row.visit, emissions: row.log.emissions });
+                (0, Vec::new())
             } else {
-                row.log.emissions
+                (row.log.intermediates, row.log.emissions)
             };
             let initial = (index as u64) < prefix.inserted;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
@@ -418,7 +418,7 @@ impl<P: Spec> Search<'_, P> {
                 return match stop {
                     RowStop::Storage(_) => unreachable!("handled above"),
                     RowStop::Fault(failure) => {
-                        self.fail(failure, index, emitted, &state, row_emissions, row_before, keep_all, step)
+                        self.fail(failure, index, row.log.emitted, &state, row_emissions, row_before, keep_all, step)
                     }
                     // a new state is not queued before its invariants pass
                     RowStop::Unchecked => Ok(refusal(
@@ -504,12 +504,12 @@ impl<P: Spec> Search<'_, P> {
                 let before = last_before.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
                 let lpath = self.lineage.path(last_row)?;
                 let stem = lineage::replay::<P>(&lpath, self.table, None)?;
-                let emissions = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
+                let (intermediates, emissions) = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
                 let stop = StopPath {
                     root: stem.root,
                     root_state: stem.root_state,
                     steps: stem.steps,
-                    last: Expansion { parent: last_row, visit: Visit::Dequeue, emissions },
+                    last: Expansion { intermediates, parent: last_row, visit: Visit::Dequeue, emissions },
                     before,
                 };
                 let lasso = lasso_from_lineage::<P>(&self.lineage, self.table, meta.live.checks[cycle.check].0, &cycle)?;
@@ -528,12 +528,12 @@ impl<P: Spec> Search<'_, P> {
             {
                 let lpath = self.lineage.path(last_row)?;
                 let stem = lineage::replay::<P>(&lpath, self.table, None)?;
-                let emissions = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
+                let (intermediates, emissions) = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
                 Some(StopPath {
                     root: stem.root,
                     root_state: stem.root_state,
                     steps: stem.steps,
-                    last: Expansion { parent: last_row, visit: Visit::Dequeue, emissions },
+                    last: Expansion { intermediates, parent: last_row, visit: Visit::Dequeue, emissions },
                     before,
                 })
             } else {
@@ -619,7 +619,7 @@ impl<P: Spec> Search<'_, P> {
         index: usize,
         emitted: u64,
         state: &P::St,
-        row_emissions: Vec<Emission>,
+        row_emissions: (u64, Vec<Emission>),
         row_before: Passed,
         keep_all: bool,
         step: impl FnOnce(&mut Recorder<P>) -> Result<Next<P::St>>,
@@ -705,7 +705,7 @@ impl<P: Spec> Search<'_, P> {
         status: TemporalStatus,
         index: usize,
         state: &P::St,
-        row_emissions: Vec<Emission>,
+        row_emissions: (u64, Vec<Emission>),
         row_before: Passed,
     ) -> Result<SearchExit> {
         let property = named_check(check, P::meta().live.checks[check].0).ok_or_else(|| eyre!("missing temporal property"))?;

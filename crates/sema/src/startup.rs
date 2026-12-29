@@ -226,9 +226,17 @@ pub enum ExpansionPolicy {
     Continue,
 }
 
+/// Whether state admission fingerprints a key. A VIEW can still hide parts of the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StateAdmission {
+    Fingerprint,
+    RandomWalk,
+}
+
 /// The checker options the run was loaded with, as TLC's command line gives them
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckerOptions {
+    pub admission: StateAdmission,
     /// Whether a false invariant prevents expansion of a kept state
     pub expansion: ExpansionPolicy,
     /// Arithmetic and literal semantics for the entire check
@@ -301,6 +309,8 @@ impl<'s> CompilerInput<'s> {
 
 /// What a compiler reads of a run's startup. A view alone is not a compiler input
 pub struct CompilerView<'s> {
+    /// JVM properties in effect for this check.
+    pub jvm: &'s crate::JvmProperties,
     /// Identity shared by projections of this exact snapshot
     pub identity: &'s StartupIdentity,
     /// The resolved spec
@@ -773,6 +783,8 @@ pub struct StartupIdentity {
 
 /// A compiled model supplies the decoder for its own states
 pub trait PackedModel {
+    /// Names outside startup, including the installed runner arena.
+    fn made_strings(&self) -> warpspec_value::canon::MadeStrings;
     /// Frozen startup that lowering consumed
     fn startup(&self) -> &StartupIdentity;
     /// Purpose and target of the projection

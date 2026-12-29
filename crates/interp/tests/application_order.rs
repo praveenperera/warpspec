@@ -71,6 +71,48 @@ Next == Step(x) /\ Step(x) /\ (IF Step(x) THEN TRUE ELSE FALSE)";
 }
 
 #[test]
+fn conversion_changes_domain_membership_and_which_key_the_body_receives() {
+    let check = |definition: &str, inv: &str, config: &str| {
+        run_configured(
+            &format!("{definition}\nInit == x = 0\nNext == x' = x\nInv == {inv}"),
+            AfterAssigned::Test,
+            &format!("INVARIANT Inv\n{config}"),
+        )
+    };
+    let subset = "CONSTANT m\nF == [s \\in SUBSET {1} |-> 0]";
+    let config = "CONSTANT m = m";
+    let r = check(subset, r"m \notin DOMAIN F", config);
+    assert!(matches!(
+        r.verdict,
+        Verdict::InvariantError {
+            at: InvariantErrorAt::Initial(_),
+            ..
+        }
+    ));
+    assert_eq!((r.stats.generated, r.stats.distinct), (1, 1));
+    assert_eq!(r.trace.unwrap().json["trace"][0]["vars"]["x"], 0);
+    let converted = check(subset, r"F = F /\ m \notin DOMAIN F", config);
+    let functions = r"F == [s \in [{1} -> {0}] |-> ToString(DOMAIN s)]";
+    let direct = check(functions, r#"x = 0 /\ F[<<0>>] = "1..1""#, "");
+    for r in [converted, direct] {
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (2, 1, 1)
+        );
+        assert!(r.trace.is_none() && r.prints.is_empty());
+    }
+    let r = check(functions, r#"x = 0 /\ F = F /\ F[<<0>>] = "1..1""#, "");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(r.trace.unwrap().json["trace"][0]["vars"]["x"], 0);
+}
+
+#[test]
 fn init_builds_before_the_key_but_next_walks_the_selected_body() {
     let r = run(
         r#"Init == [i \in {0} |-> x = i][Print("key",0)]
@@ -859,7 +901,7 @@ Next == x' = [i \in SUBSET {1} |-> 0][{2}]",
 }
 
 #[test]
-fn a_model_key_rejected_only_by_the_unlisted_bound_refuses() {
+fn an_unlisted_bound_rejects_a_model_key_before_conversion() {
     let config = "INVARIANT Inv CHECK_DEADLOCK FALSE CONSTANT m = m";
     let spec = |prefix: &str, key: &str| {
         format!(
@@ -871,9 +913,23 @@ Next == x = 0 /\ x' = 1
 Inv == x = 0 \/ ({prefix} [F EXCEPT ![{key}] = 1][{{}}] = 0)"
         )
     };
-    for prefix in ["", r"F = F /\"] {
-        refuses(&spec(prefix, "m"), config);
-    }
+    let r = run_configured(&spec("", "m"), AfterAssigned::Test, config);
+    assert!(matches!(
+        r.verdict,
+        Verdict::InvariantError {
+            at: InvariantErrorAt::Successor(_),
+            ..
+        }
+    ));
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.depth),
+        (2, 2, 2)
+    );
+    let trace = r.trace.unwrap().json;
+    assert_eq!(trace["trace"][0]["vars"]["x"], 0);
+    assert_eq!(trace["trace"][1]["vars"]["x"], 1);
+    // a converted union with repeated keys still lacks evidence for indexed use
+    refuses(&spec(r"F = F /\", "m"), config);
     refuses(&spec(r"F = F /\", "{2}"), config);
     let r = run_configured(&spec("", "{2}"), AfterAssigned::Test, config);
     assert_eq!(r.verdict, Verdict::Passed);

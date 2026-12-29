@@ -423,8 +423,7 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
 /// set, and read each variable as the model holds it. `LazyCupReplay` stores the constant
 /// lazy `(SUBSET {1}) \cup (SUBSET {2})`, which a printed state cannot carry: TLC's replay
 /// raises testing `2` against it (exit 75), where reading it listed skipped to the later
-/// Assert (exit 14), so a compiled run stops rather than guess, and tier 0, which holds the
-/// lazy union as TLC does, gives TLC's error. An ALIAS reads a variable holding
+/// Assert (exit 14). Both searches must retain the lazy union. An ALIAS reads a variable holding
 /// an interval, and the primed `s'` of a function keyed by a set, as the model holds them:
 /// TLC prints `{1, 2}` for `s \cup {}` and `{{1}}` for `DOMAIN s'`. TLC 2.19's answers, from
 /// `tla2tools.jar`
@@ -440,14 +439,9 @@ Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-        // tier 0 holds the lazy union as TLC does and gives TLC's answer: the error, the
-        // trace to v = 1, and 3 states generated, 2 distinct, depth 2
-        if tier0_on(at) {
-            let trace = ["0", "1"].map(|v| json!({"v": v, "s": "{{}, {1}, {2}}"}));
-            let want = Answer::invariant_error(75, "Inv", (3, 2, 2), &trace);
-            return assert_answer(at, code, v, &want);
-        }
-        assert_declined(at, code, v, Decline::LazyMembership);
+        let trace = ["0", "1"].map(|v| json!({"v": v, "s": "{{}, {1}, {2}}"}));
+        let want = Answer::invariant_error(75, "Inv", (3, 2, 2), &trace);
+        assert_answer(at, code, v, &want);
     });
 
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";

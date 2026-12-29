@@ -7,7 +7,7 @@ use warpspec_intern::{
     InternArena, NameOrder, Rt, Unanswered,
     gm::{self, SeedOp, encode_seed, seed_op},
 };
-use warpspec_lir::build::{BuildResult, ModuleBuilder};
+use warpspec_lir::build::{BlockBuilder, BuildResult, ModuleBuilder, StagedVal};
 use warpspec_lir::interp::{Error as InterpError, Sink, Value};
 use warpspec_lir::ir::{ArenaFn, Int, Intern, LazySet};
 use warpspec_value::canon::{CanonValue, Node, Read, Reader};
@@ -67,6 +67,33 @@ impl Seed {
         self.push(op)
     }
 
+    /// Seed the closed domain of a small mask, in bit order. Check that TLC can
+    /// normalize the universe before seeding any subset of it.
+    pub(super) fn small_sets(
+        &mut self,
+        tree: &warpspec_value::canon::Tree,
+        elems: &[CanonValue],
+    ) -> Rt<Option<Vec<u32>>> {
+        if elems.len() > 3 || tree.set(elems.to_vec()).is_err() {
+            return Ok(None);
+        }
+        let elems = elems
+            .iter()
+            .map(|v| self.value(v))
+            .collect::<Rt<Vec<_>>>()?;
+        let handles = (0..1 << elems.len())
+            .map(|mask| {
+                let members = elems
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &h)| (mask & (1 << i) != 0).then_some(h))
+                    .collect();
+                self.push(SeedOp::Set(members))
+            })
+            .collect::<Rt<_>>()?;
+        Ok(Some(handles))
+    }
+
     /// The id the arena knows the record field `name` by
     pub(super) fn field(&mut self, name: &str) -> Rt<u32> {
         self.push(SeedOp::Field(name.into()))
@@ -111,6 +138,15 @@ impl Seed {
             ..Intern::default()
         }
     }
+}
+
+/// Consume an abandoned scratch buffer without trying to intern its partial value.
+pub(super) fn discard_buffer(b: &mut BlockBuilder<'_, '_>, token: StagedVal) -> BuildResult<()> {
+    b.arena_stmt(
+        ArenaFn::VecPush,
+        vec![token.clone(), StagedVal::u32(gm::FAILED)],
+    )?;
+    b.arena_stmt(ArenaFn::SeqOfVec, vec![token])
 }
 
 /// LIR interpreter sink backed by a seeded [`CompiledArena`], used by compile-time initial

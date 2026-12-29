@@ -201,7 +201,7 @@ fn reads_run(e: &Expr, reads: &[bool]) -> bool {
         | ExprKind::Prime(_)
         | ExprKind::Unchanged(_)
         | ExprKind::Enabled(_) => true,
-        ExprKind::Builtin(bi, _) => bi.impure(),
+        ExprKind::Builtin(bi, _) => bi.facts().observes_run(),
         ExprKind::Call(id, _) | ExprKind::OpRef(id) => reads[id.index()],
         _ => false,
     }

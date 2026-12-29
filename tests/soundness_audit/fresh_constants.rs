@@ -8,9 +8,9 @@
 //! that is the filter itself it tests unlisted, as TLC does, member against the set and then
 //! the predicate
 
-use crate::gen_error_class::{Answer, Decline, assert_verdict_declined};
+use crate::evaluation_order::{Answer, assert_answer};
 use crate::harness::run;
-use crate::support::{Verdict, arg, assert_verdict, write_spec};
+use crate::support::{BACKENDS, Verdict, arg, assert_verdict, check_modes, write_spec};
 
 /// `G`, a filter TLC lists only when it must, over pairs of integers
 const G: &str = "G == {p \\in (1..2) \\X (1..2) : p[1] = 2}";
@@ -46,7 +46,7 @@ fn interp(tla: &str, cfg: &str, others: &[(&str, &str)]) -> Option<i32> {
 /// initial state is fingerprinted, and `Inv` tests the member against a use of its own, which
 /// TLC holds unlisted and stops on: exit 76 on the second state, 2 distinct of 2 generated.
 /// `--cpu-backend interp` stops as TLC does on both, whose uses are the filter itself. The
-/// compiled searches test listed members alone, so asked for by name they decline
+/// compiled searches also test the unlisted filter at each use
 #[test]
 fn a_use_tlc_computes_anew_is_tested_unlisted() {
     let subst = format!(
@@ -54,13 +54,16 @@ fn a_use_tlc_computes_anew_is_tested_unlisted() {
         steps("C")
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT C <- G\nCHECK_DEADLOCK FALSE\n";
-    let want = Verdict::ErrorTrace(76, "y", &["0", "1"]);
-    let why = Decline::LazyMembership;
-    let answer = Answer::new(76, (2, 2, 2)).trace(&[
-        "x = {<<2, 1>>, <<2, 2>>}, y = 0",
-        "x = {<<2, 1>>, <<2, 2>>}, y = 1",
-    ]);
-    assert_verdict_declined("SubstFreshInv2", &subst, cfg, &[], why, want, &answer);
+    let trace = ["0", "1"].map(|y| serde_json::json!({"x": "{<<2, 1>>, <<2, 2>>}", "y":y}));
+    let answer = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+    let check = |tla: &str, cfg: &str, others: &[(&str, &str)]| {
+        for backend in BACKENDS {
+            for (at, (code, v)) in check_modes(tla, cfg, others, backend) {
+                assert_answer(&at, code, &v, &answer);
+            }
+        }
+    };
+    check(&subst, cfg, &[]);
     assert_eq!(
         interp(&subst, cfg, &[]),
         Some(76),
@@ -74,7 +77,7 @@ fn a_use_tlc_computes_anew_is_tested_unlisted() {
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT K = 2\nCHECK_DEADLOCK FALSE\n";
     let others = [("MG", mg.as_str())];
-    assert_verdict_declined("ExtInstInv2", &ext_inst, cfg, &others, why, want, &answer);
+    check(&ext_inst, cfg, &others);
     assert_eq!(
         interp(&ext_inst, cfg, &[("MG", &mg)]),
         Some(76),

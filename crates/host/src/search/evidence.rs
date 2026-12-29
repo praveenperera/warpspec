@@ -45,6 +45,7 @@ pub(crate) fn later_successors<P: Spec>(
         }
         built = built.saturating_add(u64::from(b.copies));
         let kept = match b.outcome {
+            BuildOutcome::Intermediate => return false,
             BuildOutcome::Kept => true,
             BuildOutcome::Pruned { .. } => false,
             BuildOutcome::Failed { .. } | BuildOutcome::Fork => return true,
@@ -108,7 +109,7 @@ pub(crate) fn stop_path<P: Spec>(
     visited: &Visited,
     parent: u64,
     expected_parent: Option<&P::St>,
-    emissions: Vec<Emission>,
+    (intermediates, emissions): (u64, Vec<Emission>),
     before: Passed,
 ) -> Result<StopPath> {
     let path = lineage.path(parent)?;
@@ -117,14 +118,14 @@ pub(crate) fn stop_path<P: Spec>(
         root: stem.root,
         root_state: stem.root_state,
         steps: stem.steps,
-        last: Expansion { parent, visit: Visit::Dequeue, emissions },
+        last: Expansion { intermediates, parent, visit: Visit::Dequeue, emissions },
         before,
     })
 }
 
 /// Replays `state`'s ordered builds for a completed row that discovered no new states (every
 /// kept successor is already in the visited set)
-pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Result<Vec<Emission>> {
+pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Result<(u64, Vec<Emission>)> {
     let meta = P::meta();
     let mut counter = EmissionCounter::default();
     let mut emissions = Vec::new();
@@ -147,6 +148,7 @@ pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Resul
                 return true;
             };
             let admission = match b.outcome {
+                BuildOutcome::Intermediate => return false,
                 BuildOutcome::Kept => Admission::Visited,
                 BuildOutcome::Pruned { .. } => Admission::Pruned,
                 BuildOutcome::Failed { .. } | BuildOutcome::Fork => {
@@ -176,7 +178,7 @@ pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Resul
     if let Err(why) = check_ordered_walk(walked, built) {
         bail!("checker error: {why} replaying final row");
     }
-    Ok(emissions)
+    Ok((built - emissions.len() as u64, emissions))
 }
 
 /// The temporal step from discovery `source` to a state of `words`: the first successor
@@ -223,6 +225,7 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
                 return true;
             };
             match b.outcome {
+                BuildOutcome::Intermediate => false,
                 BuildOutcome::Kept => {
                     for copy in 0..b.copies {
                         let Some(number) = counter.number(action) else {

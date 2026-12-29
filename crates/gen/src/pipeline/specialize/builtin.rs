@@ -420,13 +420,24 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some(c) = self.selected_constructor(f, env, st)?
-            && (c.recursive
-                || self.target == FunctionTarget::KeepLazy
-                || matches!(f.kind, ExprKind::App(..)))
             && c.binds.len() == 1
         {
-            let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
-            return Ok(sets.remove(0));
+            // A receiver never needs to build an entry for DOMAIN. If the
+            // name already holds a graph, its entries already succeeded.
+            if self.target == FunctionTarget::KeepLazy
+                || c.recursive
+                || matches!(f.kind, ExprKind::App(..))
+                || c.binds
+                    .iter()
+                    .any(|b| self.form(st, &b.set, &c.env).reduces() == Some(false))
+            {
+                let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
+                return Ok(sets.remove(0));
+            }
+            if !c.fresh_at(f, env) && !self.func_kind(st, f, env).is_built() {
+                let value = self.raising(self.raising.entry(), |s| s.value(f, env, st))?;
+                return self.domain(value, id);
+            }
         }
         if let ExprKind::If(test, yes, no) = &f.kind {
             let cond = self.truth(test, env, st, "an IF condition")?;
@@ -850,8 +861,7 @@ impl<'a> Spec<'a> {
         Ok(())
     }
 
-    /// Writes an ordered effect where the walk stands
-    fn effect(&mut self, effect: Effect) -> R<()> {
+    pub(super) fn require_effects(&self) -> R<()> {
         if self.effects == EffectGrant::Denied {
             let why = match self.input.request.target().is_gpu() {
                 true => "a GPU target performs no print, register or random effect",
@@ -862,6 +872,12 @@ impl<'a> Spec<'a> {
                 why: why.into(),
             }));
         }
+        Ok(())
+    }
+
+    /// Writes an ordered effect where the walk stands
+    fn effect(&mut self, effect: Effect) -> R<()> {
+        self.require_effects()?;
         self.effect_gate()?;
         let site = self.b.effect_site(self.phase, self.loops > 0);
         self.b.effect(effect, site);
@@ -1082,7 +1098,7 @@ impl<'a> Spec<'a> {
         self.op(r, id).map(CoreVal::Static)
     }
 
-    fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match v {
             CoreVal::Static(c) => Ok(self.bool(matches!(c.node(), Node::Set(xs) if xs.is_empty()))),
             CoreVal::Dynamic(_, Sort::Set(_)) => {

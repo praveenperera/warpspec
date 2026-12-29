@@ -213,7 +213,7 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
         ),
         (
             "FreshString",
-            Decline::JavaText,
+            Decline::ToString,
             "ToString([alpha |-> 1, zeta |-> 2])",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
@@ -231,7 +231,7 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
         ),
         (
             "FreshOperator",
-            Decline::JavaText,
+            Decline::ToString,
             "ToString(Mk(1))",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
@@ -291,7 +291,7 @@ Inv == x = \"[alpha |-> 1, zeta |-> 2]\"
             // tier-0 interpreter preserves TLC's written record order and matches TLC directly
             Answer::new(0, (1, 2, 1)).assert(at, code, v);
         } else {
-            Decline::JavaText.assert(at, code, v);
+            Decline::ToString.assert(at, code, v);
         }
     });
 }
@@ -467,8 +467,12 @@ Inv == x = \"2\"
         verdict,
         cfg,
         |at, code, v, [a, b, c]| {
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+            if forced_run(at) {
+                Decline::JavaMethod("CSV!CSVRead").assert(at, code, v);
+            } else {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+            }
             assert_eq!(
                 [a, b, c],
                 [format!("2,1{nl}"), String::new(), String::new()]
@@ -857,15 +861,6 @@ fn cfg_overrides_take_their_place_in_startup_order() {
                 "---- MODULE {name} ----\nEXTENDS Sequences, TLC\n{defs}VARIABLE x\nInit == x = CHOOSE s \\in {set} : TRUE\nNext == UNCHANGED x\nInv == {inv}\n====\n"
             );
             check_all_modes(dir.path(), &name, &tla, &cfg(over), |at, code, v| {
-                if set.contains("\\o") && (at.contains(" jit ") || at.contains(" rustc ")) {
-                    crate::startup_checks::assert_unsupported(
-                        code,
-                        v,
-                        "a sequence operation on a string",
-                        &[],
-                    );
-                    return;
-                }
                 if miss {
                     assert_eq!(code, Some(12), "{at}: {v}");
                     assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");

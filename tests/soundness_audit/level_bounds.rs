@@ -169,3 +169,61 @@ fn a_kept_state_part_keeps_its_node_a_state_predicate() {
         Verdict::Ok(4, 5),
     );
 }
+
+#[test]
+fn higher_order_let_properties_preserve_the_operators_level() {
+    use crate::gen_error_class::EVERY_BACKEND;
+    use crate::support::{check, left_to_interpreter, stop_totals, write_spec};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, formula, unsupported) in [
+        ("Prop1", "LET P(v) == <>(x = v) IN []Apply(P, 1)", true),
+        ("Prop2", "LET P(v) == x = v IN <>Apply(P, 1)", false),
+        ("Prop3", "LET P(v) == <>(x = v) IN <>Apply(P, 1)", true),
+        (
+            "Rec",
+            "LET RECURSIVE P(_) P(v) == IF v = 0 THEN x = 1 ELSE P(v-1) IN <>Apply(P, 1)",
+            false,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Apply(Op(_), v) == Op(v)
+{name} == {formula}
+====
+"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\nPROPERTY {name}\nCHECK_DEADLOCK FALSE\n");
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
+        for b in EVERY_BACKEND {
+            let (code, v) = check(&spec, &conf, b, &[]);
+            if left_to_interpreter(name, (b, &[]), unsupported, code, &v) {
+                continue;
+            }
+            if name == "Prop1" {
+                assert_eq!(code, Some(75), "{b}: {v}");
+                assert_eq!(v["error"]["kind"], "evaluation");
+                assert_eq!(v["error"]["invariant"], name);
+                let totals = stop_totals(&v);
+                assert_eq!(totals["generated"], 1);
+                assert_eq!(totals["distinct"], 1);
+                assert_eq!(totals["queue"], 1);
+                assert_eq!(v["trace"][0]["vars"]["x"], 0);
+            } else {
+                assert_eq!(code, Some(13), "{b} {name}: {v}");
+                assert_eq!(v["violation"]["kind"], "temporal");
+                assert_eq!(v["violation"]["property"], name);
+                assert_eq!(crate::harness::counts(&v), (2, 3, 2));
+                let lasso = &v["lasso_trace"];
+                assert_eq!(lasso["stem"], serde_json::json!([]));
+                assert_eq!(lasso["cycle"].as_array().unwrap().len(), 1);
+                assert_eq!(lasso["cycle"][0]["vars"]["x"], 0);
+                assert_eq!(lasso["back_to"]["action"], "Stuttering");
+            }
+        }
+    }
+}

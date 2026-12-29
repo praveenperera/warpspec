@@ -94,6 +94,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         failure: &VerifiedFailure,
         counts: ReplayCounts,
     ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
+        // TLC prints an initial parent itself, which converts its functions before the replay
+        if depth == 1 {
+            for v in s.iter() {
+                v.convert_shown(self.m.budget())?;
+            }
+        }
         let m = self.m;
         let replay = || self.expand_again(i, s, depth, buf, failure, counts);
         m.output.prints.within(PrintPhase::Replay, replay)
@@ -262,7 +268,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Err(f) => return admission_error(f),
             };
             let norm = derived.state.clone();
-            let repeated = match self.evidence.standing(succ_seq, &t)? {
+            let repeated = match self.evidence.standing(self.m.budget(), succ_seq, &t)? {
                 RowStanding::New => false,
                 RowStanding::CheckedRepeat => true,
                 RowStanding::Repeats(prior) => {

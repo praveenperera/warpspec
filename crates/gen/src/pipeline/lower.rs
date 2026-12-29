@@ -146,6 +146,18 @@ pub(super) fn lower_under(
         core.layout().input().identity.clone(),
         artifact,
         super::types::CompiledFor {
+            made_strings: core
+                .layout()
+                .input()
+                .startup
+                .tree
+                .names()
+                .made_strings()
+                .map_err(|why| DeclineReason::IdentitySensitive {
+                    op: None,
+                    expr: None,
+                    why: why.to_string(),
+                })?,
             request,
             successor_sink: core.layout().program().compilation.successor_sink,
         },
@@ -861,6 +873,14 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
         warpspec_intern::Unanswered::InvalidHandle(h) => Err(LowerError::Internal(format!(
             "{what} passed an invalid arena handle: {h:?}"
         ))),
+        warpspec_intern::Unanswered::Declined(d @ warpspec_value::canon::Decline::NameOrder(_)) => {
+            Err(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: None,
+                why: d.to_string(),
+            }
+            .into())
+        }
         warpspec_intern::Unanswered::Declined(d) => {
             Err(unsupported(format!("{what} hit an arena decline: {d}")).into())
         }

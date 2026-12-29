@@ -294,6 +294,7 @@ impl Sink for Builds {
 /// How many builds of each outcome a comparison met
 #[derive(Debug, Default)]
 struct Outcomes {
+    intermediate: usize,
     kept: usize,
     passing_pruned: usize,
     failing_pruned: usize,
@@ -349,6 +350,7 @@ fn compare_ordered(
         for (_, _, outcome, cursor, t) in want.0 {
             seen.cursors += usize::from(cursor.iter().any(|&w| w != 0));
             match outcome {
+                Outcome::Intermediate => seen.intermediate += 1,
                 Outcome::Kept => {
                     seen.kept += 1;
                     if visited.len() < limit && visited.insert(t.clone()) {
@@ -384,6 +386,20 @@ fn family(next: &str) -> VerifiedModule {
     .lir()
     .unwrap()
     .clone()
+}
+
+#[test]
+fn composition_counts_only_the_outer_intermediate() {
+    let m = family(r"x = 0 /\ ((x' = 1) \cdot (x' = x + 1))");
+    let mut seen = Outcomes::default();
+    assert_eq!(
+        compare_ordered("composition", &m, vec![vec![0]], 3, &mut seen),
+        2
+    );
+    assert_eq!(
+        (seen.intermediate, seen.kept, seen.passing_pruned),
+        (1, 1, 0)
+    );
 }
 
 fn families() {

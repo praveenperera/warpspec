@@ -16,7 +16,7 @@ use super::Discoveries;
 use super::lineage::Lineage;
 use super::visited::{Admitted, IndexStop, Visited};
 use crate::check_order::{
-    ActionFail, AtomRaised, atom_name, eval_action_props, eval_init_props, raised_name, scan_invariants,
+    ActionFail, AtomRaised, PredicateFault, atom_name, eval_action_props, eval_init_props, scan_invariants,
 };
 use crate::generated::{BuildOutcome, Fault, LiveMeta, OrderedBuild, OrderedWalk, Spec};
 use crate::liveness::claim::{Next, Recorder};
@@ -55,6 +55,7 @@ pub(crate) fn occurrence<St>(
 
 /// The occurrences of the row being expanded: counted and listed
 pub(crate) struct RowLog {
+    pub(super) intermediates: u64,
     pub(super) emitted: u64,
     /// Those the constraints kept
     pub(super) kept: u64,
@@ -63,7 +64,7 @@ pub(crate) struct RowLog {
 
 impl RowLog {
     fn new() -> Self {
-        Self { emitted: 0, kept: 0, emissions: Vec::new() }
+        Self { intermediates: 0, emitted: 0, kept: 0, emissions: Vec::new() }
     }
 
     /// Counts an occurrence, `kept` where the constraints kept its state
@@ -192,25 +193,11 @@ impl RowStop {
     }
 }
 
-/// How evaluating a PROPERTY's predicate failed
-pub(crate) enum PredicateOutcome {
-    /// A TLC error the claim can report
-    Raised(Predicate),
-    /// A compiled encoding limit or typed trap, which is no answer of TLC's
-    Trap(Option<TrapReason>),
-}
-
-/// How evaluating a PROPERTY's predicate failed, as a claim states it
-pub(crate) fn raised_predicate(fault: Option<Fault>) -> Result<PredicateOutcome, &'static str> {
+fn claim_fault(fault: PredicateFault) -> Result<ClaimFault, RowStop> {
     match fault {
-        Some(Fault::Overflow) => Ok(PredicateOutcome::Trap(None)),
-        Some(Fault::Trap(reason)) => Ok(PredicateOutcome::Trap(Some(reason))),
-        fault => match raised_name(fault) {
-            Some(raised) if raised != RaisedKind::Unknown => Ok(PredicateOutcome::Raised(
-                Predicate::Raised { fault: ClaimFault { site: 0, raised } },
-            )),
-            _ => Err("missing property fault evidence"),
-        },
+        PredicateFault::Raised(Some(raised)) if raised != RaisedKind::Unknown => Ok(ClaimFault { site: 0, raised }),
+        PredicateFault::Raised(_) => Err(RowStop::Refusal("missing property fault evidence")),
+        PredicateFault::Trap(reason) => Err(RowStop::trap(warpspec_abi::NO_SITE, EncodingOrigin::Property, reason)),
     }
 }
 
@@ -230,12 +217,9 @@ pub(crate) fn failed_step<P: Spec>(
 ) -> RowStop {
     let (k, predicate) = match fail {
         ActionFail::Violated(k) => (k, Predicate::Violated {}),
-        ActionFail::Error(k) => match raised_predicate(fault()) {
-            Ok(PredicateOutcome::Raised(p)) => (k, p),
-            Ok(PredicateOutcome::Trap(reason)) => {
-                return RowStop::trap(warpspec_abi::NO_SITE, EncodingOrigin::Property, reason);
-            }
-            Err(why) => return RowStop::Refusal(why),
+        ActionFail::Error(k) => match claim_fault(fault().into()) {
+            Ok(fault) => (k, Predicate::Raised { fault }),
+            Err(stop) => return stop,
         },
     };
     let which = P::meta().live.action.get(k).and_then(|(name, _)| named_check(k, name));
@@ -262,13 +246,8 @@ pub(crate) fn initial_property<P: Spec>(
             let Some(k) = live.init.iter().position(|&(_, a)| a + 1 == code) else {
                 return Err(RowStop::Damaged("invalid initial property code"));
             };
-            match raised_predicate(Fault::from_code(P::atom_fault(state, state, code - 1))) {
-                Ok(PredicateOutcome::Raised(p)) => (k, p),
-                Ok(PredicateOutcome::Trap(reason)) => {
-                    return Err(RowStop::trap(warpspec_abi::NO_SITE, EncodingOrigin::Property, reason));
-                }
-                Err(why) => return Err(RowStop::Refusal(why)),
-            }
+            let fault = claim_fault(PredicateFault::initial::<P>(state, code))?;
+            (k, Predicate::Raised { fault })
         }
     };
     let which = named_check(k, live.init[k].0).ok_or(RowStop::Damaged("missing initial property"))?;
@@ -282,14 +261,7 @@ pub(crate) fn raised_atom<P: Spec>(
     let index = raised.base::<P>() + raised.code as usize - 1;
     let which = named_check(index, atom_name::<P>(raised.base::<P>(), raised.code))
         .ok_or(RowStop::Damaged("missing temporal atom"))?;
-    match raised_predicate(raised.fault::<P>()) {
-        Ok(PredicateOutcome::Raised(Predicate::Raised { fault })) => Ok((which, fault)),
-        Ok(PredicateOutcome::Trap(reason)) => {
-            Err(RowStop::trap(warpspec_abi::NO_SITE, EncodingOrigin::Property, reason))
-        }
-        Ok(PredicateOutcome::Raised(_)) => Err(RowStop::Damaged("invalid temporal atom fault")),
-        Err(why) => Err(RowStop::Refusal(why)),
-    }
+    Ok((which, claim_fault(raised.fault::<P>().into())?))
 }
 
 /// The stop a pruned successor's failing check `code` makes, as the device boundary settles
@@ -481,6 +453,12 @@ pub(super) fn ordered_row<P: Spec>(
             stop = Some(RowStop::Damaged("missing TLC action evidence"));
             return true;
         };
+        if b.outcome == BuildOutcome::Intermediate {
+            if rows.max_set_size.is_none() {
+                log.intermediates += u64::from(b.copies);
+            }
+            return false;
+        }
         if let Some(limit) = rows.max_set_size
             && matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. })
         {
@@ -517,6 +495,7 @@ pub(super) fn ordered_row<P: Spec>(
             return false;
         }
         match b.outcome {
+            BuildOutcome::Intermediate => unreachable!("counted above"),
             BuildOutcome::Kept => {
                 for copy in 0..b.copies {
                     let Some(number) = replay.number(action) else {
@@ -829,8 +808,8 @@ pub(super) fn ordered_row<P: Spec>(
     if let Err(why) = check_ordered_walk(walked, built) {
         stop = Some(RowStop::Damaged(why));
     }
-    // pruned successors count as generated, so only a row with no emission deadlocks
-    if stop.is_none() && log.emitted == 0 && rows.deadlock {
+    // pruned successors count as generated, so only a row with no generations deadlocks
+    if stop.is_none() && log.emitted == 0 && log.intermediates == 0 && rows.deadlock {
         stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
     }
     Row { log, visit, inserted: (seen.states.len() - before) as u64, kept, found, stop }

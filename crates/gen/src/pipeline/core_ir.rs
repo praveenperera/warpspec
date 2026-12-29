@@ -306,6 +306,8 @@ pub enum Action {
 /// A generated successor
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Generated {
+    /// Top-level composition counts an intermediate without checking or emitting it.
+    Intermediate,
     /// TLC counts it and stops: a variable is left unassigned. `site` names TLC's error
     Incomplete {
         assigned: Vec<Option<CoreVal>>,
@@ -509,6 +511,7 @@ fn walk_init(
     control.tick()?;
     let event = match a {
         Action::Disabled => return Ok(ControlFlow::Continue(())),
+        Action::Generate(Generated::Intermediate) => unreachable!("verified Init"),
         Action::Raise(site) | Action::Generate(Generated::Incomplete { site, .. }) => {
             InitEvent::Raise(*site)
         }
@@ -798,7 +801,7 @@ impl CoreProgram {
     pub fn traps(&self) -> Vec<Trap> {
         (self.sites.iter())
             .filter_map(|s| match s.cause {
-                SiteCause::Fault(_) => None,
+                SiteCause::Fault(_) | SiteCause::ComposedModule => None,
                 SiteCause::Trap { reason, .. } => Some(Trap {
                     reason,
                     label: s.label.clone(),
@@ -943,6 +946,16 @@ impl CoreBuilder {
             expr,
         });
         id
+    }
+
+    /// TLC classifies module errors raised while walking either operand specially.
+    pub fn composed_since(&mut self, first: usize) {
+        for site in &mut self.sites[first..] {
+            if matches!(site.cause, SiteCause::Fault(f) if f.cause() == warpspec_abi::FaultCause::ModuleError && f.stage() == warpspec_abi::FaultStage::Next)
+            {
+                site.cause = SiteCause::ComposedModule;
+            }
+        }
     }
 
     /// The fault sites recorded so far
@@ -1207,7 +1220,7 @@ pub fn each_action_stmt<'a>(a: &'a Action, f: &mut dyn FnMut(&'a Stmt)) {
             each_action_stmt(els, f);
         }
         Action::ForEach { body, .. } => each_action_stmt(body, f),
-        Action::Generate(Generated::Incomplete { .. }) => {}
+        Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => {}
         Action::Generate(Generated::Complete { judge, .. }) => each_judge_stmt(judge, f),
     }
 }
@@ -1245,7 +1258,7 @@ pub fn prunes(a: &Action) -> bool {
         Action::Choose(xs) => xs.iter().any(prunes),
         Action::If { then, els, .. } => prunes(then) || prunes(els),
         Action::ForEach { body, .. } => prunes(body),
-        Action::Generate(Generated::Incomplete { .. }) => false,
+        Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => false,
         Action::Generate(Generated::Complete { judge: j, .. }) => judge(j),
     }
 }

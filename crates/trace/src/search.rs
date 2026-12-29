@@ -43,6 +43,8 @@ pub enum BeforeInsertion {
 /// A concrete candidate before lookup, or after lookup with its discovery identity
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Candidate<K = u128> {
+    /// A counted intermediate with no successor state.
+    Intermediate,
     /// The raw state is distinct from the key, including under VIEW and symmetry
     Kept { state: Vec<u64>, key: K, code: u32 },
     /// No lookup, including when all checks pass
@@ -1450,6 +1452,10 @@ struct Recording {
 impl Candidate {
     fn admit<E>(self, q: &mut Queue, at: Origin) -> Result<Candidate<Admission>, Error<E>> {
         let width = match &self {
+            Self::Intermediate if matches!(at, Origin::Step { .. }) => {
+                return Ok(Candidate::Intermediate);
+            }
+            Self::Intermediate => return Err(Error::Evidence("intermediate in Init")),
             Self::Kept { state, .. }
             | Self::Pruned { state, .. }
             | Self::BeforeInsertion { state, .. } => state.len(),
@@ -1509,6 +1515,7 @@ impl Candidate {
                 site,
                 reason,
             },
+            Self::Intermediate => unreachable!(),
             Self::Incomplete(state) => Candidate::Incomplete(state),
         })
     }
@@ -1517,6 +1524,7 @@ impl Candidate {
 impl Candidate<Admission> {
     fn failure(&self) -> Option<VisitEnd> {
         match self {
+            Self::Intermediate => None,
             Self::Kept {
                 key: Admission::Seen(_),
                 ..
@@ -1536,9 +1544,10 @@ impl Candidate<Admission> {
         match self {
             Self::Incomplete(_) => InitEnd::Incomplete,
             Self::Fault { .. } | Self::Overflow { .. } => InitEnd::Generation,
-            Self::Kept { .. } | Self::Pruned { .. } | Self::BeforeInsertion { .. } => {
-                InitEnd::Check
-            }
+            Self::Intermediate
+            | Self::Kept { .. }
+            | Self::Pruned { .. }
+            | Self::BeforeInsertion { .. } => InitEnd::Check,
         }
     }
 }
@@ -1606,7 +1615,7 @@ impl<X: Expand> Visit<X> for Recording {
             let mut end = VisitEnd::Settled;
             let mut stop = (row.is_empty() && x.check_deadlock())
                 .then(|| (q.history.origins[parent], OrderedEnd::Deadlock));
-            let mut action_start = 0;
+            let mut action_index = 0u64;
             let mut last = None;
             let mut complete = 0;
             let mut copies = HashMap::new();
@@ -1630,7 +1639,7 @@ impl<X: Expand> Visit<X> for Recording {
                 }
                 *next += 1;
                 if last != Some(action) {
-                    action_start = j;
+                    action_index = 0;
                     last = Some(action);
                 }
                 let origin = Origin::Step {
@@ -1641,8 +1650,10 @@ impl<X: Expand> Visit<X> for Recording {
                 let result = b.result.admit(q, origin)?;
                 if b.copy != 0 {
                     let prior: &Edge = &edges[*first];
-                    if !matches!((&prior.result, &result),
-                        (Candidate::Kept { state: a, code: ca, .. }, Candidate::Kept { state: b, code: cb, key: Admission::Seen(_), .. })
+                    if !matches!(
+                        (&prior.result, &result),
+                        (Candidate::Intermediate, Candidate::Intermediate)
+                    ) && !matches!((&prior.result, &result), (Candidate::Kept { state: a, code: ca, .. }, Candidate::Kept { state: b, code: cb, key: Admission::Seen(_), .. })
                         | (Candidate::Pruned { state: a, code: ca }, Candidate::Pruned { state: b, code: cb }) if a == b && ca == cb)
                     {
                         return Err(Error::Evidence("inconsistent build copies"));
@@ -1650,16 +1661,18 @@ impl<X: Expand> Visit<X> for Recording {
                 }
                 let failure = result.failure();
                 complete += u64::from(result.init_end() == InitEnd::Check);
+                let emitted = !matches!(result, Candidate::Intermediate);
                 edges.push(Edge {
                     parent: parent as u64,
                     occurrence: j as u64,
                     action,
-                    action_index: (j - action_start) as u64,
+                    action_index,
                     slot: b.slot,
                     cursor: b.cursor,
                     copy: b.copy,
                     result,
                 });
+                action_index += u64::from(emitted);
                 if let Some(placement) = failure {
                     end = placement;
                     stop = Some((origin, OrderedEnd::Successor));

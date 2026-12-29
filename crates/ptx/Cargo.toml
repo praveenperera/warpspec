@@ -1,6 +1,6 @@
 [package]
 name = "warpspec-ptx"
-description = "A direct PTX emitter for warpspec-lir models: the default CUDA backend, with no NVRTC, nvcc or rustc required"
+description = "Direct PTX emitter for the default CUDA backend, with warpspec-lir input and no NVRTC, nvcc or rustc required"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

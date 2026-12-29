@@ -455,6 +455,7 @@ mod tests {
                 Ok(Completion::Encoding {
                     name: "x".into(),
                     limit: EncodingLimit::Integer {
+                        source: warpspec_gen::pipeline::types::LimitSource::Requested,
                         bits: 9,
                         available: 8,
                     },

@@ -1234,15 +1234,24 @@ impl<'p> Machine<'p> {
         let (Some(nodes), Some(edges)) = (listed(nodes), listed(edges)) else {
             return decline("whose node or edge field is no set the interpreter lists");
         };
-        // one kind of node, integers or strings, which compare as TLC compares them
+        // TLC compares model values only within one type, including the untyped group
+        #[derive(PartialEq, Eq)]
+        enum NodeKind {
+            Integer,
+            String,
+            Boolean,
+            Model(Option<char>),
+        }
         let kind = |v: &Value| match v {
-            Value::Int(_) => Some(0),
-            Value::Str(_) => Some(1),
+            Value::Int(_) => Some(NodeKind::Integer),
+            Value::Str(_) => Some(NodeKind::String),
+            Value::Bool(_) => Some(NodeKind::Boolean),
+            Value::Model(m) => Some(NodeKind::Model(crate::value::model_type(m))),
             _ => None,
         };
         let first = nodes.iter().next().and_then(kind);
         if nodes.iter().any(|n| kind(n).is_none() || kind(n) != first) {
-            return decline("whose nodes are not all integers or all strings");
+            return decline("whose nodes are not scalars of one kind");
         }
         let at = |v: &Value| nodes.iter().position(|n| n == v);
         let mut parent: Vec<usize> = (0..nodes.len()).collect();

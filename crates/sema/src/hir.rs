@@ -430,7 +430,7 @@ impl BuiltinId {
 
     /// Whether keeping its value across calls can hide an effect or a stale read
     pub fn impure(self) -> bool {
-        matches!(self, Self::DotDiGraph) || self.effect_source().is_some_and(|id| !id.pure())
+        self.facts().observes_run()
     }
 
     /// The built-in operator a name means, with its arity, when the name is one
@@ -642,13 +642,6 @@ impl JavaNative {
             self,
             IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate | Serialize | Deserialize
         )
-    }
-
-    /// Whether its value is the same wherever it is evaluated and it interns no new string:
-    /// no effect, no read, no register, and a value of numbers, Booleans or the strings it
-    /// was given
-    pub fn same_everywhere(self) -> bool {
-        self.reach() == OverrideEffect::Pure && !self.may_make_string(|_| false)
     }
 
     /// Whether TLC's Java may intern a string that is not among its arguments' and that `read`

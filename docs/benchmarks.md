@@ -351,13 +351,13 @@ If most baseline measurements are positive, use only those pairs to calculate th
 
 The command flags a lost baseline answer (`ANSWER_LOST`), a timeout or fault after a baseline stop (`FAULTED`), and models that left the JIT (`LOST`). It also reports models the baseline stopped on that the candidate now answers (`NEWLY_ANSWERED`). Use `--fail-on-newly-answered` to make these fail the check.
 
-Use `--corpus` instead of `--manifest` to check every model in the manifests under `corpus/examples/specifications`. The command pairs each module with the exact configurations listed for it. For example, `--filter MCNanoSmall` selects `MCNano.tla` with `MCNanoSmall.cfg`. Corpus checks use no exceptions. Each invocation of either binary gets a new temporary working directory. Files the model writes there are removed after the check.
+Use `--corpus` instead of `--manifest` to check every manifest entry under `corpus/examples/specifications` (narrowed only by `--filter`). The command pairs each module with the exact configurations listed for it. For example, `--filter MCNanoSmall` selects `MCNano.tla` with `MCNanoSmall.cfg`. Corpus checks use no exceptions. Each invocation of either binary gets a new temporary working directory. Files the model writes there are removed after the check.
 
 Only synthetic regression fixtures can have a `[[jit_exception]]`. Each entry needs an existing `.cfg` path under `specs/regress/` and a nonempty `reason`. Its module must also be under `specs/regress/`. Wildcards and parent directory references are invalid. A matching exception can cover a different engine or a result at startup. It can also cover a compiler decline (`Declined`), an unsupported operation (`Unsupported`) or a runner that cannot establish TLC's result (`Unsettled`). It cannot cover a tool fault, a capacity limit, a timeout or an unknown failure.
 
-With `--gate`, an unexcused JIT loss, a changed or lost answer, a fault, an unknown result or a timing regression above the specified limit fails the check. A candidate timeout always fails if the baseline gave an answer or stopped without one. A baseline fault, or a baseline timeout followed by a candidate stop or fault, is `UNKNOWN` and fails the check.
+With `--gate`, an unexcused JIT loss, a changed or lost answer, a fault, an unknown result or a timing regression above the specified limit fails the check. Any candidate timeout fails `--gate`, including a mutual timeout (`MUTUAL_TIMEOUT`) with `--corpus`.
 
-If both checks time out (`MUTUAL_TIMEOUT`), the comparison is incomplete and fails every `--gate` run, including `--corpus --gate`. If only the baseline times out and the candidate answers (`BASELINE_TIMEOUT`), the default and `--manifest` checks fail with `--gate`, but `--corpus --gate` permits the new answer. Neither result counts as a match or provides a timing comparison. Use `--timeout` to raise the default 60-second limit per check.
+If the baseline times out and the candidate answers (`BASELINE_TIMEOUT`), `--corpus --gate` accepts the answer. The default and `--manifest` gates fail in that case. A baseline timeout followed by a candidate stop or fault is `UNKNOWN` and fails the gate. Use `--timeout` to raise the default 60-second limit per check.
 
 ```sh
 cargo xtask bench jit-coverage --baseline v0.4.0/warpspec \
