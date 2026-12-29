@@ -112,6 +112,7 @@ class WindowsShards(unittest.TestCase):
         self.assertCountEqual(fast + slow, [
             "alias", "cache_doctor", "cache_eviction", "code_cache", "conform", "dfid",
             "metamorphic", "progress", "schema", "seq_errors", "single_binary", "upgrade",
+            "warm_traced_cache",
         ])
         self.assertCountEqual(slow, ["cache_eviction", "upgrade"])
         mac = workflow.split("\n  macos:\n")[1].split("\n  windows:\n")[0]

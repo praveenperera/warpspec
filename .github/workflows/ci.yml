@@ -59,7 +59,7 @@ env:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
   # Windows runs both groups together. Hosted macOS runs them in parallel
-  CLI_TESTS_CORE_FAST: --test alias --test cache_doctor --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary
+  CLI_TESTS_CORE_FAST: --test alias --test cache_doctor --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary --test warm_traced_cache
   CLI_TESTS_CORE_SLOW: --test cache_eviction --test upgrade
   # the tests named real_rustc compile a runner with cargo from a cold cache, which takes
   # minutes on the macOS and Windows runners; Linux runs them in its workspace pass
@@ -380,7 +380,7 @@ jobs:
           shared-key: host
 
       - name: Standalone host Clippy
-        run: cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test chaos -- -D warnings
+        run: cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test chaos --test perf_worker_liveness -- -D warnings
 
       - name: Host unit tests, chaos sizing and worker liveness
         env:
@@ -534,7 +534,7 @@ jobs:
             cargo test --locked -p warpspec-gen --no-fail-fast
             cargo test --locked -p warpspec-cachefile --no-fail-fast
             # shellcheck disable=SC2086 # the lists are words
-            cargo test --locked -p warpspec --no-fail-fast --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW --test warm_traced_cache -- $SKIP_SLOW
+            cargo test --locked -p warpspec --no-fail-fast --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW
           elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             python3 scripts/ci_tests.py run windows-tlc-smoke
           else

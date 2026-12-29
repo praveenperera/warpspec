@@ -1,8 +1,11 @@
 use serde_json::Value;
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 use warpspec_cranelift::wscode::Artifact;
 
@@ -64,8 +67,8 @@ fn run_tlc(root: &Path, spec: &str, cfg: &str) -> Option<TlcResult> {
     }
     let meta = root.join("tlc-meta");
     let _ = fs::remove_dir_all(&meta);
-    let output = Command::new("timeout")
-        .args(["30s", "java", "-XX:+UseParallelGC", "-cp"])
+    let mut child = Command::new("java")
+        .args(["-XX:+UseParallelGC", "-cp"])
         .arg(&jar)
         .args([
             "tlc2.TLC",
@@ -78,11 +81,40 @@ fn run_tlc(root: &Path, spec: &str, cfg: &str) -> Option<TlcResult> {
         .arg(&meta)
         .args(["-config", cfg, spec])
         .current_dir(root)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let code = output.status.code().expect("tlc exit code");
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stdout = String::from_utf8_lossy(&out_reader.join().unwrap()).into_owned();
+            let stderr = String::from_utf8_lossy(&err_reader.join().unwrap()).into_owned();
+            panic!("TLC timed out after 30s on {spec}/{cfg}:\n{stdout}\n{stderr}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    let stdout = String::from_utf8_lossy(&out_reader.join().unwrap()).into_owned();
+    let stderr_bytes = err_reader.join().unwrap();
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let code = status.code().expect("tlc exit code");
     let mut generated = None;
     let mut distinct = None;
     let mut violated_invariant = None;

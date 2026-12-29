@@ -337,7 +337,7 @@ Startup runs as it does in a check, but the build writes no file and starts no p
 | `--seq-words N` | Reserve 64-bit words per unbounded sequence (1 to 16) |
 | `--set-cap N` | Set member capacity for unbounded sparse sets (1 to 64) |
 | `--seq-cap-room` | Reserve one extra element in sequences capped by a constraint |
-| `--skip-liveness` | Omit properties that need a liveness pass |
+| `--skip-liveness` | Skip liveness, initial-state and `[][A]_v` `PROPERTY` checks (retaining only `[]P` invariants) |
 | `--lib DIR` | Add a module search directory. Repeat for more directories |
 | `--cache-dir DIR` | Select the cache directory for compiled code |
 | `--max-code-mb MB` | Cap generated Rust output at MB MiB. Zero removes the limit |
