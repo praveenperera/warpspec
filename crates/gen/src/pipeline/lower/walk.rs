@@ -1927,6 +1927,27 @@ impl<'m> Ctx<'m> {
             (Rep::Seq(..), Rep::Seq(..) | Rep::Fun(..)) if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom) => {
                 Ok(rep.zero(u)?)
             }
+            (Rep::Mask(src), Rep::Mask(dst)) => {
+                let (bits, inside) = self.remap(b, val, *src, *dst)?;
+                if let Some(inside) = inside {
+                    self.guard_fail(b, inside, None)?;
+                }
+                Ok(bits)
+            }
+            (Rep::Mask(_), Rep::Members(..)) | (Rep::Members(..), Rep::Mask(_)) => {
+                let Sort::Set(elem) = sort else {
+                    return bug("a set conversion without a member sort");
+                };
+                let src = b.share("set_src", val)?;
+                let out = b.let_val("set_dst", rep.zero(u)?)?;
+                let source = self.elem_rep(from)?;
+                let target = self.elem_rep(rep)?;
+                self.each_value(b, from, &src, &|b, item| {
+                    let item = self.coerce_in(b, item, &source, elem, &target)?;
+                    self.collect_value(b, &out, rep, &target, item)
+                })?;
+                Ok(out.get())
+            }
             (Rep::Members(fr, fcap), Rep::Members(tr, tcap)) => {
                 let src = b.share("set_src", val)?;
                 let len = b.share("len", src.clone().field(0)?)?;
@@ -3171,6 +3192,41 @@ impl<'m> Ctx<'m> {
         Ok(mask::add(b, rep, out, &at)?)
     }
 
+    /// A change of member sort can give the same value a different bit position.
+    fn remap(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        value: StagedVal,
+        src: UniverseId,
+        dst: UniverseId,
+    ) -> LR<(StagedVal, Option<StagedVal>)> {
+        let u = self.u();
+        let source = u.universe(src);
+        let target = u.universe(dst);
+        let value = b.share("bits", value)?;
+        let Some(bits) = Bits::of(&Rep::Mask(src), &value, u)? else {
+            return bug("a mask without words");
+        };
+        let pairs: Vec<_> = source
+            .values()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| target.position(v).map(|j| (i, j)))
+            .collect();
+        let inside = if pairs.len() == source.len() {
+            None
+        } else {
+            let allowed = mask::positions(pairs.iter().map(|&(i, _)| i), bits.words().len());
+            let mut fits = StagedVal::bool(true);
+            for (word, keep) in bits.words().iter().zip(allowed) {
+                fits = fits.and(word.clone().bit_and(u64v(!keep))?.eq(u64v(0))?)?;
+            }
+            Some(fits)
+        };
+        let words = mask::moved(bits.words(), pairs.into_iter(), mask::words(target.len()))?;
+        Ok((StagedVal::array(Ty::Int(Int::U64), words)?, inside))
+    }
+
     /// The set `v` in the form `rep` of bits, and whether every member of it has one, none
     /// where that is certain
     fn set_bits(
@@ -3180,6 +3236,14 @@ impl<'m> Ctx<'m> {
         rep: &Rep,
     ) -> LR<(StagedVal, Option<StagedVal>)> {
         let held = self.rep_of(v)?;
+        if matches!(v, CoreVal::Dynamic(_, Sort::Set(e)) if **e == Sort::Bottom) {
+            return Ok((rep.zero(self.u())?, None));
+        }
+        if let (Rep::Mask(src), Rep::Mask(dst)) = (&held, rep)
+            && src != dst
+        {
+            return self.remap(b, self.operand(v, &held)?, *src, *dst);
+        }
         let (CoreVal::Dynamic(t, _), Rep::Members(elem, _), Rep::Mask(_)) = (v, &held, rep) else {
             return Ok((b.share("bits", self.operand(v, rep)?)?, None));
         };
@@ -3325,12 +3389,16 @@ impl<'m> Ctx<'m> {
         {
             // a member of one side outside the universe is in no other side, so only a result
             // that would hold it has no form
-            let (left, inside) = self.set_bits(b, x, rep)?;
-            if let (Some(inside), SetOp::Union | SetOp::Difference) = (inside, op) {
-                self.guard_fail(b, inside, None)?;
+            let (left, left_in) = self.set_bits(b, x, rep)?;
+            if let (Some(inside), SetOp::Union | SetOp::Difference) = (&left_in, op) {
+                self.guard_fail(b, inside.clone(), None)?;
             }
-            let (right, inside) = self.set_bits(b, y, rep)?;
-            if let (Some(inside), SetOp::Union) = (inside, op) {
+            let (right, right_in) = self.set_bits(b, y, rep)?;
+            if let (Some(inside), SetOp::Union) = (&right_in, op) {
+                self.guard_fail(b, inside.clone(), None)?;
+            }
+            if let (Some(a), Some(c), SetOp::Intersect) = (left_in, right_in, op) {
+                let inside = a.or(c)?;
                 self.guard_fail(b, inside, None)?;
             }
             let (Some(left), Some(right)) = (Bits::of(rep, &left, u)?, Bits::of(rep, &right, u)?)

@@ -1,8 +1,7 @@
 //! Register forms shared by state, operations and trace visitors
 //!
-//! A bounded set holds its count and ordered members, not positions in a global
-//! integer universe. Only small closed scalar domains can use a mask. Temporary
-//! capacity comes from the producers and operands, independently of packed room
+//! Sets with small finite member domains use masks in TLC order. Other sets hold
+//! their count and ordered members, with room sized from producers and operands.
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
@@ -15,7 +14,7 @@ use warpspec_lir::build::{
 };
 use warpspec_lir::ir::{ConstVal, Int, Ty};
 use warpspec_sema::hir::VarId;
-use warpspec_value::canon::{CanonValue, Node, Tree};
+use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
 
 use super::compare::Compared;
 use super::mask::{Universe, UniverseId, words};
@@ -28,7 +27,7 @@ use crate::pipeline::core_ir::{
 };
 use crate::pipeline::specialize::{Registers, sorts};
 use crate::pipeline::symmetry::Group;
-use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
+use crate::pipeline::types::{DeclineReason, INT_SET, LayoutPlan, VarRepr};
 
 /// The most keys a represented function may have, or atoms a one-word set: one mask word
 pub const MAX_UNIVERSE: usize = 64;
@@ -1619,25 +1618,24 @@ fn holds_sym_sort(sort: &Sort) -> bool {
     }
 }
 
-/// Collects every `Sort::Seq(_)` nested anywhere inside `sort`
-fn seq_sorts(sort: &Sort, out: &mut Vec<Sort>) {
+/// Collects sequence and set sorts nested anywhere inside `sort`
+fn collection_sorts(sort: &Sort, out: &mut Vec<Sort>) {
     match sort {
-        Sort::Seq(e) => {
+        Sort::Seq(e) | Sort::Set(e) => {
             if !out.contains(sort) {
                 out.push(sort.clone());
             }
-            seq_sorts(e, out);
+            collection_sorts(e, out);
         }
-        Sort::Set(e) => seq_sorts(e, out),
-        Sort::Tuple(xs) => xs.iter().for_each(|x| seq_sorts(x, out)),
-        Sort::Record(fs) => fs.values().for_each(|x| seq_sorts(x, out)),
+        Sort::Tuple(xs) => xs.iter().for_each(|x| collection_sorts(x, out)),
+        Sort::Record(fs) => fs.values().for_each(|x| collection_sorts(x, out)),
         Sort::Variants(rows) => rows
             .iter()
             .flat_map(|fs| fs.values())
-            .for_each(|x| seq_sorts(x, out)),
+            .for_each(|x| collection_sorts(x, out)),
         Sort::Function { dom, range } => {
-            seq_sorts(dom, out);
-            seq_sorts(range, out);
+            collection_sorts(dom, out);
+            collection_sorts(range, out);
         }
         Sort::Bottom
         | Sort::Bool
@@ -1924,19 +1922,141 @@ impl ValInfo {
             (Self::Seq { elem, .. }, Self::Fun(r)) | (Self::Fun(r), Self::Seq { elem, .. }) => {
                 Self::Fun(Box::new(elem.join(r)))
             }
-            (Self::Record(fs), Self::Record(gs))
-                if fs.len() == gs.len() && fs.keys().eq(gs.keys()) =>
-            {
-                Self::Record(
-                    fs.iter()
-                        .zip(gs.values())
-                        .map(|((k, a), b)| (k.clone(), a.join(b)))
-                        .collect(),
-                )
+            (Self::Record(fs), Self::Record(gs)) => {
+                // A successful field read draws only from rows that have the field.
+                let mut fields = fs.clone();
+                for (key, value) in gs {
+                    let entry = fields.entry(key.clone()).or_insert(Self::Bottom);
+                    *entry = entry.join(value);
+                }
+                Self::Record(fields)
             }
             (Self::Set(a), Self::Set(b)) => Self::Set(Box::new(a.join(b))),
             (Self::Fun(a), Self::Fun(b)) => Self::Fun(Box::new(a.join(b))),
             _ => Self::Unknown,
+        }
+    }
+
+    /// Enumerate a bounded superset. Every runtime insertion still checks its position.
+    fn finite(&self, sort: &Sort, u: &Universes, tree: &Tree) -> Option<Vec<CanonValue>> {
+        fn product(
+            columns: &[Vec<CanonValue>],
+        ) -> Option<impl Iterator<Item = Vec<CanonValue>> + '_> {
+            let factors = columns.iter().map(Vec::as_slice).collect();
+            ops::product_rows(factors, INT_SET, "a temporary set universe").ok()
+        }
+        match (sort, self) {
+            (_, Self::Bottom) => Some(Vec::new()),
+            (Sort::Bool, _) => Some(u.bools.clone()),
+            (Sort::Int, Self::Int { min, max }) => {
+                let lo = i32::try_from(*min).ok()?;
+                let hi = i32::try_from(*max).ok()?;
+                (lo <= hi && hi.abs_diff(lo) < INT_SET as u32)
+                    .then(|| (lo..=hi).map(|i| tree.int(i)).collect())
+            }
+            (Sort::Model | Sort::Str | Sort::Symbol, Self::Atom(Some(values))) => {
+                Some(values.clone())
+            }
+            (Sort::Model | Sort::Str | Sort::Symbol, _) => {
+                let values = u.values(Kind::of(sort)?);
+                (values.len() <= INT_SET).then(|| values.to_vec())
+            }
+            (Sort::Seq(t), Self::Tuple(xs)) => {
+                let columns = xs
+                    .iter()
+                    .map(|x| x.finite(t, u, tree))
+                    .collect::<Option<Vec<_>>>()?;
+                product(&columns)?.map(|row| tree.seq(row).ok()).collect()
+            }
+            (Sort::Tuple(ts), Self::Tuple(xs)) if ts.len() == xs.len() => {
+                let columns = ts
+                    .iter()
+                    .zip(xs)
+                    .map(|(t, x)| x.finite(t, u, tree))
+                    .collect::<Option<Vec<_>>>()?;
+                product(&columns)?.map(|row| tree.seq(row).ok()).collect()
+            }
+            (Sort::Record(fs), Self::Record(xs)) => {
+                let names = fs
+                    .keys()
+                    .map(|n| tree.names().get(n))
+                    .collect::<Option<Vec<_>>>()?;
+                let columns = fs
+                    .iter()
+                    .map(|(n, t)| xs.get(n)?.finite(t, u, tree))
+                    .collect::<Option<Vec<_>>>()?;
+                product(&columns)?
+                    .map(|row| tree.record(names.iter().cloned().zip(row).collect()).ok())
+                    .collect()
+            }
+            (Sort::Variants(rows), Self::Record(_)) => {
+                let mut values = Vec::new();
+                for row in rows {
+                    values.extend(self.finite(&Sort::Record(row.clone()), u, tree)?);
+                    if values.len() > INT_SET {
+                        return None;
+                    }
+                }
+                Some(values)
+            }
+            (
+                Sort::Seq(t),
+                Self::Seq {
+                    max_len: Some(n),
+                    elem,
+                },
+            ) if (*n as usize) < INT_SET => {
+                let elems = elem.finite(t, u, tree)?;
+                let mut values = Vec::new();
+                for len in 0..=*n as usize {
+                    let rows = ops::product_rows(
+                        vec![elems.as_slice(); len],
+                        INT_SET - values.len(),
+                        "a temporary sequence universe",
+                    )
+                    .ok()?;
+                    for row in rows {
+                        values.push(tree.seq(row).ok()?);
+                    }
+                }
+                Some(values)
+            }
+            (Sort::Set(t), Self::Set(elem)) => {
+                let members = elem.finite(t, u, tree)?;
+                if members.len() > INT_SET.ilog2() as usize {
+                    return None;
+                }
+                let base = tree.set(members).ok()?;
+                let subsets = ops::subset::<_, OpError>(tree, &base).ok()?;
+                let Node::Set(values) = subsets.node() else {
+                    return None;
+                };
+                Some(values.to_vec())
+            }
+            (Sort::Function { dom, range }, Self::Fun(info)) => {
+                let keys = u.keys(u.keys_of(dom)?);
+                if keys.len() > MAX_UNIVERSE {
+                    return None;
+                }
+                let mut cells = vec![None];
+                cells.extend(info.finite(range, u, tree)?.into_iter().map(Some));
+                let rows = ops::product_rows(
+                    vec![cells.as_slice(); keys.len()],
+                    INT_SET,
+                    "a temporary function universe",
+                )
+                .ok()?;
+                rows.map(|row| {
+                    let entries = keys
+                        .iter()
+                        .zip(row)
+                        .filter_map(|(k, v)| v.map(|v| (k.clone(), v)))
+                        .collect();
+                    tree.function(entries).ok()
+                })
+                .collect()
+            }
+            _ => None,
         }
     }
 
@@ -1986,8 +2106,13 @@ impl ValInfo {
     }
 }
 
-/// Computes per-sort sequence capacities and sound element bounds over `p`
-fn collect_seq_ops(p: &CoreProgram, layout: &LayoutPlan, seq_rooms: &mut SeqRooms, joined: u32) {
+/// Computes sequence capacities and joins the member bounds of all sets sharing a form.
+fn collect_bounds(
+    p: &CoreProgram,
+    layout: &LayoutPlan,
+    seq_rooms: &mut SeqRooms,
+    joined: u32,
+) -> Vec<(Sort, ValInfo)> {
     let vars: HashMap<VarId, ValInfo> = layout
         .schema
         .vars
@@ -2019,6 +2144,32 @@ fn collect_seq_ops(p: &CoreProgram, layout: &LayoutPlan, seq_rooms: &mut SeqRoom
             seq_ops_block(body, &vars, seq_rooms, joined, &mut infos);
         }
     }
+    let mut stored = Vec::new();
+    for var in layout
+        .schema
+        .vars
+        .iter()
+        .chain(layout.view.iter().flat_map(|v| &v.vars))
+    {
+        collection_sorts(&var.sort, &mut stored);
+    }
+    let mut sets: Vec<(Sort, ValInfo)> = Vec::new();
+    for (id, sort) in (0..).zip(&p.temps) {
+        let Sort::Set(elem) = sort else { continue };
+        if sorts::has_dynamic(elem) || stored.contains(sort) {
+            continue;
+        }
+        let info = infos
+            .remove(&TempId(id))
+            .unwrap_or(ValInfo::Unknown)
+            .set_elem();
+        if let Some((_, prev)) = sets.iter_mut().find(|(s, _)| s == elem.as_ref()) {
+            *prev = prev.join(&info);
+        } else {
+            sets.push(((**elem).clone(), info));
+        }
+    }
+    sets
 }
 
 fn val_info(v: &CoreVal, infos: &HashMap<TempId, ValInfo>) -> ValInfo {
@@ -3027,7 +3178,7 @@ impl Universes {
             },
             Seen::State(..) => {}
         });
-        collect_seq_ops(program, layout, &mut seq_rooms, registers.joined);
+        let bounds = collect_bounds(program, layout, &mut seq_rooms, registers.joined);
         seq_rooms.propagate();
         let domain_seq_cap = domain_seq_sorts
             .iter()
@@ -3201,7 +3352,13 @@ impl Universes {
         u.build_seq_packs(program, layout, &static_sorts, symmetry);
         // set membership tables do not require compound function keys
         constants.append(&mut fun_keys);
-        u.list_sets(layout, constants, registers.set_integers.as_ref(), tree)?;
+        u.list_sets(
+            layout,
+            constants,
+            registers.set_integers.as_ref(),
+            bounds,
+            tree,
+        )?;
         Ok(u)
     }
 
@@ -3229,7 +3386,7 @@ impl Universes {
             .chain(self.seq_rooms.caps.iter().map(|(s, _)| s))
             .chain(self.seq_rooms.elem_bounds.iter().map(|(s, _)| s))
         {
-            seq_sorts(sort, &mut all);
+            collection_sorts(sort, &mut all);
         }
         for sort in all {
             let Sort::Seq(ref elem) = sort else {
@@ -3277,13 +3434,13 @@ impl Universes {
         }
     }
 
-    /// Lists the members of every sort some stored set of `layout` holds as bits: those the
-    /// layout gives it, and every value of the sort among `constants` or inside them
+    /// Build one ordered universe per member sort, including compatible constants.
     fn list_sets(
         &mut self,
         layout: &LayoutPlan,
         constants: Vec<CanonValue>,
         integers: Option<&BTreeSet<i32>>,
+        bounds: Vec<(Sort, ValInfo)>,
         tree: &Tree,
     ) -> Result<(), DeclineReason> {
         let mut stored: Vec<(Sort, Vec<CanonValue>)> = Vec::new();
@@ -3301,8 +3458,18 @@ impl Universes {
         let listed_ints = layout.lists_integers();
         if let Some(ints) = integers.filter(|_| !listed_ints && layout.view.is_none()) {
             let ints = ints.iter().map(|i| tree.int(*i));
-            let ints: Vec<_> = ints.chain(self.ints.iter().cloned()).collect();
-            stored.push((Sort::Int, ints));
+            stored.push((Sort::Int, ints.collect()));
+        }
+        for (elem, info) in bounds {
+            if stored.iter().any(|(s, _)| s == &elem)
+                || Kind::of(&elem)
+                    .is_some_and(|k| k != Kind::Int && self.values(k).len() <= MAX_UNIVERSE)
+            {
+                continue;
+            }
+            if let Some(values) = info.finite(&elem, self, tree) {
+                stored.push((elem, values));
+            }
         }
         if stored.is_empty() {
             return Ok(());
@@ -3318,7 +3485,7 @@ impl Universes {
         let parts: Vec<_> = parts.into_iter().map(|v| (sorts::of_value(v), v)).collect();
         for (sort, mut values) in stored {
             match Kind::of(&sort) {
-                Some(Kind::Int) => {}
+                Some(Kind::Int) => values.extend_from_slice(&self.ints),
                 Some(k) => values = self.values(k).to_vec(),
                 None => values.extend(
                     (parts.iter())
