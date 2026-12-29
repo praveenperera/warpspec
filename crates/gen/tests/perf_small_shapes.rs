@@ -1,0 +1,942 @@
+//! Compact known small value representations: order independence, finite-domain sequences,
+//! mixed-length tuple enumerations, backend/storage parity, and runtime encoding traps
+
+#[path = "support/parity.rs"]
+mod parity;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use parity::{Case, Decline, End, on_checker_stack};
+use serde_json::Value;
+use warpspec_gen::pipeline::{
+    CompileRequest, CompileTarget, DeclineReason, Sort, VarRepr, compile, lower::LowerError,
+};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repository root")
+}
+
+fn cli_binary() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let build = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "--bin",
+                "warpspec",
+                "--message-format=json",
+            ])
+            .current_dir(repo_root())
+            .output()
+            .expect("build warpspec CLI");
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        String::from_utf8(build.stdout)
+            .expect("cargo json output")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+            .expect("compiled warpspec executable")
+    })
+}
+
+fn tlc_jar() -> Option<PathBuf> {
+    let jar = std::env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("tools/tla2tools.jar"));
+    let java = Command::new("java").arg("-version").output();
+    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TlcAnswer {
+    exit: i32,
+    distinct: u64,
+    generated: u64,
+    depth: u64,
+}
+
+fn run_tlc(dir: &Path, module: &str, cfg: &str) -> Option<TlcAnswer> {
+    let jar = tlc_jar()?;
+    let meta = dir.join(format!("tlc-meta-{module}"));
+    let log = tempfile::NamedTempFile::new().expect("tlc log file");
+    let mut child = Command::new("java")
+        .args(["-XX:+UseSerialGC", "-Xmx1g", "-cp"])
+        .arg(&jar)
+        .args([
+            "tlc2.TLC",
+            "-workers",
+            "1",
+            "-cleanup",
+            "-noGenerateSpecTE",
+            "-metadir",
+        ])
+        .arg(&meta)
+        .args(["-config", cfg, module])
+        .current_dir(dir)
+        .stdout(log.reopen().expect("reopen tlc log"))
+        .spawn()
+        .expect("spawn TLC");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if child.try_wait().expect("poll TLC").is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "TLC timed out on {module}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let out: Output = child.wait_with_output().expect("collect TLC output");
+    let text = fs::read_to_string(log.path()).expect("read TLC log");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("TLC2 Version ") && line.ends_with("(rev: faafd17)")),
+        "expected pinned TLC faafd17, got:\n{text}"
+    );
+    let exit = out.status.code().expect("TLC exit code");
+    let (generated, distinct) = text
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let (g, rest) = line.split_once(" states generated, ")?;
+            let (d, _) = rest.split_once(" distinct states found")?;
+            Some((g.trim().parse::<u64>().ok()?, d.trim().parse::<u64>().ok()?))
+        })
+        .unwrap_or_else(|| panic!("missing TLC state counts for {module}:\n{text}"));
+    let depth = text
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let rest = line.strip_prefix("The depth of the complete state graph search is ")?;
+            rest.trim_end_matches('.').parse::<u64>().ok()
+        })
+        .unwrap_or(0);
+    Some(TlcAnswer {
+        exit,
+        distinct,
+        generated,
+        depth,
+    })
+}
+
+fn write_case(module: &str, body: &str, cfg: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join(format!("{module}.tla")),
+        format!("---- MODULE {module} ----\n{body}\n====\n"),
+    )
+    .expect("write spec");
+    fs::write(dir.path().join(format!("{module}.cfg")), cfg).expect("write cfg");
+    fs::create_dir(dir.path().join("spill")).expect("create spill dir");
+    dir
+}
+
+fn run_cli(dir: &Path, module: &str, backend: &str, extra: &[&str]) -> (i32, Value) {
+    let out = Command::new(cli_binary())
+        .current_dir(dir)
+        .args([
+            "check",
+            &format!("{module}.tla"),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .args(extra)
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .output()
+        .expect("run warpspec CLI");
+    let code = out.status.code().expect("CLI exit code");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid CLI JSON ({backend} {extra:?}, exit {code}): {e}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (code, report)
+}
+
+fn assert_cli_matches_counts(
+    code: i32,
+    report: &Value,
+    expected: (i32, u64, u64, u64),
+    label: &str,
+) {
+    let (exit, distinct, generated, depth) = expected;
+    assert_eq!(code, exit, "{label}: {report}");
+    assert_eq!(report["exit_code"], exit, "{label}: {report}");
+    if exit == 0 {
+        assert_eq!(report["result"], "ok", "{label}: {report}");
+    }
+    assert_eq!(report["stats"]["distinct"], distinct, "{label}: {report}");
+    assert_eq!(report["stats"]["generated"], generated, "{label}: {report}");
+    if depth > 0 {
+        assert_eq!(report["stats"]["depth"], depth, "{label}: {report}");
+    }
+}
+
+fn assert_clean_stop(code: i32, report: &Value, label: &str) {
+    assert_eq!(code, 1, "{label}: expected exit 1 stop, got {report}");
+    assert_eq!(report["result"], "stopped", "{label}: {report}");
+    assert_eq!(report["exit_code"], 1, "{label}: {report}");
+    for key in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+        assert!(
+            report[key].is_null(),
+            "{label}: stopped report leaked `{key}`: {report}"
+        );
+    }
+}
+
+#[test]
+fn branch_order_independence_preserves_compact_layout() {
+    on_checker_stack(|| {
+        let cfg = "\
+CONSTANT NIL = NIL
+CONSTANT Keys = {k1, k2}
+CONSTANT Vals = {1, 2}
+INIT Init
+NEXT Next
+INVARIANT Inv
+";
+        let order_a = r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, Keys, Vals
+VARIABLES args, last
+Init == args = NIL /\ last = 0
+Next ==
+    \/ /\ args' = NIL /\ last' = 0
+    \/ \E k \in Keys : args' = <<k>> /\ last' = 1
+    \/ \E k \in Keys, v \in Vals : args' = <<k, v>> /\ last' = v
+Inv ==
+    /\ args = NIL \/ Len(args) \in {1, 2}
+    /\ args /= NIL => args[1] \in Keys
+    /\ (args /= NIL /\ Len(args) = 2) => args[2] \in Vals
+"#;
+        let order_b = r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, Keys, Vals
+VARIABLES args, last
+Init == args = NIL /\ last = 0
+Next ==
+    \/ \E k \in Keys, v \in Vals : args' = <<k, v>> /\ last' = v
+    \/ \E k \in Keys : args' = <<k>> /\ last' = 1
+    \/ /\ args' = NIL /\ last' = 0
+Inv ==
+    /\ args = NIL \/ Len(args) \in {1, 2}
+    /\ args /= NIL => args[1] \in Keys
+    /\ (args /= NIL /\ Len(args) = 2) => args[2] \in Vals
+"#;
+
+        let dir_a = write_case("OrderA", order_a, cfg);
+        let expected = if let Some(tlc) = run_tlc(dir_a.path(), "OrderA", "OrderA.cfg") {
+            assert_eq!(tlc.exit, 0);
+            (tlc.distinct, tlc.generated, tlc.depth)
+        } else {
+            (7, 50, 2)
+        };
+
+        let compiled_a = Case::new("OrderA", order_a, cfg).compiles(End::Pass, expected);
+        let compiled_b = Case::new("OrderB", order_b, cfg).compiles(End::Pass, expected);
+        let schema_a = &compiled_a.package.plan().schema;
+        let schema_b = &compiled_b.package.plan().schema;
+        assert_eq!(schema_a.state_words, schema_b.state_words);
+        assert_eq!(schema_a.state_words, 1);
+        assert!(!schema_a.uses_intern);
+        assert!(!schema_b.uses_intern);
+        assert_eq!(
+            format!("{:?}", schema_a.vars[0].repr),
+            format!("{:?}", schema_b.vars[0].repr)
+        );
+        assert!(
+            matches!(&schema_a.vars[0].repr, VarRepr::Enum { values, .. } if values.len() == 7),
+            "expected compact 7-value Enum for args, got {:?}",
+            schema_a.vars[0].repr
+        );
+
+        for (backend, extra) in [
+            ("auto", &[][..]),
+            ("jit", &[]),
+            ("rustc", &[]),
+            ("jit", &["--compact", "1024"]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(dir_a.path(), "OrderA", backend, extra);
+            assert_cli_matches_counts(
+                code,
+                &report,
+                (0, expected.0, expected.1, expected.2),
+                &format!("OrderA {backend} {extra:?}"),
+            );
+        }
+    });
+}
+
+#[test]
+fn mixed_length_tuples_and_finite_domain_seqs_match_tlc_across_all_ops() {
+    on_checker_stack(|| {
+        let cfg = "\
+CONSTANT NIL = NIL
+CONSTANT Keys = {k1, k2}
+CONSTANT Procs = {p1, p2}
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+        let body = r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, Keys, Procs
+VARIABLES args, q
+Msg == {NIL} \cup {<<k>> : k \in Keys} \cup {<<k, n>> : k \in Keys, n \in 1..2}
+Init ==
+    /\ args = NIL
+    /\ q = [p \in Procs |-> <<>>]
+Next ==
+    \/ /\ args = NIL
+       /\ \E k \in Keys : args' = <<k>>
+       /\ UNCHANGED q
+    \/ /\ args /= NIL /\ Len(args) = 1
+       /\ args' = <<args[1], 1>>
+       /\ UNCHANGED q
+    \/ /\ args /= NIL /\ Len(args) = 2 /\ args[2] = 1
+       /\ args' = [args EXCEPT ![2] = 2]
+       /\ UNCHANGED q
+    \/ /\ args /= NIL /\ Len(args) = 2 /\ args[2] = 2
+       /\ args' = SubSeq(args, 1, 1)
+       /\ UNCHANGED q
+    \/ /\ args /= NIL /\ Len(args) = 2
+       /\ UNCHANGED q
+       /\ args' = Tail(args)
+       /\ FALSE
+    \/ \E p \in Procs :
+       /\ Len(q[p]) < 2
+       /\ q' = [q EXCEPT ![p] = Append(@, args)]
+       /\ UNCHANGED args
+    \/ \E p \in Procs :
+       /\ Len(q[p]) > 0
+       /\ args' = Head(q[p])
+       /\ q' = [q EXCEPT ![p] = Tail(@)]
+Inv ==
+    /\ args \in Msg
+    /\ (args /= NIL) => (1 \in DOMAIN args /\ args[1] \in Keys)
+    /\ (args /= NIL /\ Len(args) = 2) => (DOMAIN args = 1..2 /\ args[2] \in 1..2)
+    /\ \A p \in Procs :
+         /\ Len(q[p]) <= 2
+         /\ \A i \in 1..Len(q[p]) : q[p][i] \in Msg
+         /\ (Len(q[p]) > 0) => (Head(q[p]) = q[p][1] /\ Len(Tail(q[p])) = Len(q[p]) - 1)
+"#;
+        let dir = write_case("SmallOps", body, cfg);
+        let tlc = run_tlc(dir.path(), "SmallOps", "SmallOps.cfg");
+        let case = Case::new("SmallOps", body, cfg);
+        let ran = case.run();
+        assert_eq!(ran.reference.end, End::Pass);
+        let expected = ran.reference.counts.expect("reference counts");
+        if let Some(tlc) = tlc {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected);
+        }
+        let compiled = case.compiles(End::Pass, expected);
+        let schema = &compiled.package.plan().schema;
+        assert!(
+            !schema.uses_intern,
+            "SmallOps should stay packed without interning: {:#?}",
+            schema.vars
+        );
+        assert!(
+            matches!(&schema.vars[0].repr, VarRepr::Enum { values, .. } if values.len() == 7),
+            "expected Enum for args, got {:?}",
+            schema.vars[0].repr
+        );
+        assert!(
+            matches!(
+                &schema.vars[1].repr,
+                VarRepr::Function { range, .. }
+                    if matches!(
+                        range.as_ref(),
+                        VarRepr::Seq { elem, .. } if matches!(elem.as_ref(), VarRepr::Enum { .. })
+                    )
+            ),
+            "expected Function -> packed Seq(Enum) for q, got {:?}",
+            schema.vars[1].repr
+        );
+
+        for (backend, extra) in [
+            ("auto", &[][..]),
+            ("jit", &[]),
+            ("rustc", &[]),
+            ("jit", &["--compact", "4096"]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(dir.path(), "SmallOps", backend, extra);
+            assert_cli_matches_counts(
+                code,
+                &report,
+                (0, expected.0, expected.1, expected.2),
+                &format!("SmallOps {backend} {extra:?}"),
+            );
+        }
+    });
+}
+
+#[test]
+fn mixed_length_tuples_under_symmetry_and_view_match_tlc() {
+    on_checker_stack(|| {
+        let sym_cfg = "\
+CONSTANT NIL = NIL
+CONSTANT Keys = {k1, k2}
+SYMMETRY Sym
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+        let sym_body = r#"EXTENDS Naturals, Sequences, TLC
+CONSTANTS NIL, Keys
+VARIABLES args, q
+Sym == Permutations(Keys)
+Init == args = NIL /\ q = <<>>
+Next ==
+    \/ \E k \in Keys : args' = <<k>> /\ UNCHANGED q
+    \/ \E k \in Keys : args' = <<k, 1>> /\ UNCHANGED q
+    \/ /\ Len(q) < 2 /\ q' = Append(q, args) /\ UNCHANGED args
+    \/ /\ Len(q) > 0 /\ args' = Head(q) /\ q' = Tail(q)
+Inv ==
+    /\ (args /= NIL) => args[1] \in Keys
+    /\ Len(q) <= 2
+"#;
+        let sym_dir = write_case("SmallSym", sym_body, sym_cfg);
+        let sym_tlc = run_tlc(sym_dir.path(), "SmallSym", "SmallSym.cfg");
+        let sym_case = Case::new("SmallSym", sym_body, sym_cfg);
+        let sym_ran = sym_case.run();
+        assert_eq!(sym_ran.reference.end, End::Pass);
+        let sym_expected = sym_ran.reference.counts.expect("sym counts");
+        if let Some(tlc) = sym_tlc {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), sym_expected);
+        }
+        let sym_compiled = sym_case.compiles(End::Pass, sym_expected);
+        assert!(
+            matches!(
+                sym_compiled.package.plan().schema.vars[0].repr,
+                VarRepr::Enum { .. }
+            ),
+            "expected Enum under SYMMETRY, got {:?}",
+            sym_compiled.package.plan().schema.vars[0].repr
+        );
+        for (backend, extra) in [
+            ("auto", &[][..]),
+            ("jit", &[]),
+            ("rustc", &[]),
+            ("jit", &["--compact", "1024"]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(sym_dir.path(), "SmallSym", backend, extra);
+            assert_cli_matches_counts(
+                code,
+                &report,
+                (0, sym_expected.0, sym_expected.1, sym_expected.2),
+                &format!("SmallSym {backend} {extra:?}"),
+            );
+        }
+
+        let view_cfg = "\
+CONSTANT NIL = NIL
+CONSTANT Keys = {k1, k2}
+CONSTANT p1 = p1
+CONSTANT Procs = {p1}
+VIEW View
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+        let view_body = r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, Keys, p1, Procs
+VARIABLES args, q, tick
+View == <<args, q>>
+Init == args = NIL /\ q = [p \in Procs |-> <<>>] /\ tick = 0
+Next ==
+    /\ tick' = (tick + 1) % 3
+    /\ \/ /\ \E k \in Keys : args' = <<k>> /\ UNCHANGED q
+       \/ /\ \E k \in Keys : args' = <<k, 1>> /\ UNCHANGED q
+       \/ /\ Len(q[p1]) < 2 /\ q' = [q EXCEPT ![p1] = Append(@, args)] /\ UNCHANGED args
+Inv == (args /= NIL) => args[1] \in Keys
+"#;
+        let view_dir = write_case("SmallView", view_body, view_cfg);
+        let view_tlc = run_tlc(view_dir.path(), "SmallView", "SmallView.cfg");
+        let view_case = Case::new("SmallView", view_body, view_cfg);
+        let view_ran = view_case.run();
+        assert_eq!(view_ran.reference.end, End::Pass);
+        let view_expected = view_ran.reference.counts.expect("view counts");
+        if let Some(tlc) = view_tlc {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), view_expected);
+        }
+        view_case.declines(End::Pass, view_expected, Decline::Interned);
+        let (auto_code, auto_report) = run_cli(view_dir.path(), "SmallView", "auto", &[]);
+        assert_cli_matches_counts(
+            auto_code,
+            &auto_report,
+            (0, view_expected.0, view_expected.1, view_expected.2),
+            "SmallView auto",
+        );
+        for (backend, extra) in [
+            ("jit", &[][..]),
+            ("rustc", &[]),
+            ("jit", &["--compact", "1024"]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(view_dir.path(), "SmallView", backend, extra);
+            assert_clean_stop(code, &report, &format!("SmallView {backend} {extra:?}"));
+        }
+
+        // homogeneous mixed-length sequences under VIEW compile packed and match TLC everywhere
+        let view_homo_cfg = "\
+CONSTANT Keys = {k1, k2}
+VIEW View
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+        let view_homo_body = r#"EXTENDS Naturals, Sequences
+CONSTANT Keys
+VARIABLES args, tick
+View == <<args>>
+Init == args = <<>> /\ tick = 0
+Next ==
+    /\ tick' = (tick + 1) % 3
+    /\ \/ \E k \in Keys : args' = <<k>>
+       \/ \E k \in Keys : args' = <<k, k>>
+       \/ args' = <<>>
+Inv == Len(args) <= 2
+"#;
+        let view_homo_dir = write_case("SmallViewHomo", view_homo_body, view_homo_cfg);
+        let view_homo_tlc = run_tlc(view_homo_dir.path(), "SmallViewHomo", "SmallViewHomo.cfg");
+        let view_homo_case = Case::new("SmallViewHomo", view_homo_body, view_homo_cfg);
+        let view_homo_ran = view_homo_case.run();
+        assert_eq!(view_homo_ran.reference.end, End::Pass);
+        let view_homo_expected = view_homo_ran.reference.counts.expect("view homo counts");
+        if let Some(tlc) = view_homo_tlc {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), view_homo_expected);
+        }
+        view_homo_case.compiles(End::Pass, view_homo_expected);
+        for (backend, extra) in [
+            ("auto", &[][..]),
+            ("jit", &[]),
+            ("rustc", &[]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(view_homo_dir.path(), "SmallViewHomo", backend, extra);
+            assert_cli_matches_counts(
+                code,
+                &report,
+                (
+                    0,
+                    view_homo_expected.0,
+                    view_homo_expected.1,
+                    view_homo_expected.2,
+                ),
+                &format!("SmallViewHomo {backend} {extra:?}"),
+            );
+        }
+        // `--compact` under VIEW is intentionally refused cleanly
+        let (code, report) = run_cli(
+            view_homo_dir.path(),
+            "SmallViewHomo",
+            "jit",
+            &["--compact", "1024"],
+        );
+        assert_clean_stop(code, &report, "SmallViewHomo jit --compact");
+    });
+}
+
+#[test]
+fn homogeneous_mixed_length_tuples_compile_for_gpu_without_interning() {
+    on_checker_stack(|| {
+        let homo = Case::new(
+            "HomoSeq",
+            r#"EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = <<1>>
+Next ==
+    \/ x' = <<1>>
+    \/ x' = <<1, 2>>
+    \/ x' = <<>>
+Inv == Len(x) <= 2"#,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        homo.compiles(End::Pass, (3, 10, 2));
+        homo.with_input(CompileRequest::verdict(CompileTarget::Gpu), |input| {
+            let pkg = compile(input, Default::default()).expect("homogeneous seq compiles on GPU");
+            assert!(!pkg.plan().schema.uses_intern);
+            assert_eq!(
+                pkg.plan().schema.vars[0].sort,
+                Sort::Seq(Box::new(Sort::Int))
+            );
+        });
+
+        let hetero = Case::new(
+            "HeteroSeq",
+            r#"EXTENDS Naturals, Sequences
+CONSTANT NIL, k1
+VARIABLE x
+Init == x = NIL
+Next == x' \in {NIL, <<k1>>, <<k1, 1>>}"#,
+            "CONSTANT NIL = NIL\nCONSTANT k1 = k1\nINIT Init\nNEXT Next\n",
+        );
+        hetero.with_input(CompileRequest::verdict(CompileTarget::Gpu), |input| {
+            let err = compile(input, Default::default())
+                .expect_err("heterogeneous Dynamic enum must decline on GPU");
+            assert!(
+                matches!(
+                    err,
+                    LowerError::Declined(DeclineReason::InternedHandle { .. })
+                ),
+                "expected InternedHandle decline on GPU, got {err:?}"
+            );
+        });
+    });
+}
+
+/// Builds a chain `s1`..`s{count}` that outruns analysis's 48-round fixpoint cap,
+/// so `late_transition` only fires at runtime after layout selection has already closed `args`/`q`
+fn late_chain_clauses(count: usize) -> String {
+    let mut out = String::new();
+    for i in 1..count {
+        out.push_str(&format!(
+            "    \\/ /\\ pc = \"s{i}\" /\\ pc' = \"s{next}\" /\\ UNCHANGED <<args, q>>\n",
+            next = i + 1
+        ));
+    }
+    out
+}
+
+#[test]
+fn adversarial_late_tuple_length_and_atom_trap_cleanly_across_backends() {
+    on_checker_stack(|| {
+        let chain = late_chain_clauses(49);
+        let cfg = "\
+CONSTANT NIL = NIL
+CONSTANT Late = Late
+CONSTANT p1 = p1
+CONSTANT Procs = {p1}
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+
+        // 1) Late 3-tuple produced via Append at depth 50 after only NIL, <<1>>, <<1, 2>> were
+        //    seen statically; analysis omits <<1, 2, 3>> from `args`'s Enum domain.
+        let late_len_body = format!(
+            r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, Late, p1, Procs
+VARIABLES pc, args, q
+Init == pc = "s0" /\ args = NIL /\ q = [p \in Procs |-> <<>>]
+Next ==
+    \/ /\ pc = "s0" /\ args = NIL /\ args' = <<1>> /\ UNCHANGED <<pc, q>>
+    \/ /\ pc = "s0" /\ args = <<1>> /\ args' = <<1, 2>> /\ UNCHANGED <<pc, q>>
+    \/ /\ pc = "s0" /\ args = <<1, 2>> /\ pc' = "s1" /\ UNCHANGED <<args, q>>
+{chain}    \/ /\ pc = "s49" /\ pc' = "s50" /\ args' = Append(args, 3) /\ UNCHANGED q
+Inv ==
+    /\ (pc = "s50") => (Len(args) = 3 /\ args[3] = 3)
+    /\ (pc /= "s50") => (args = NIL \/ Len(args) \in {{1, 2}})
+"#
+        );
+
+        let dir1 = write_case("LateLen", &late_len_body, cfg);
+        let tlc1 = run_tlc(dir1.path(), "LateLen", "LateLen.cfg");
+        let case1 = Case::new("LateLen", &late_len_body, cfg);
+        let ran1 = case1.run();
+        assert_eq!(ran1.reference.end, End::Pass);
+        let expected1 = ran1.reference.counts.expect("LateLen counts");
+        if let Some(tlc) = tlc1 {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected1);
+        }
+        // confirm the compiled layout really omitted the late 3-tuple from `args`'s Enum
+        let compiled1 = case1.compile_only().expect("LateLen compiles");
+        let args_var = &compiled1.package.plan().schema.vars[1];
+        assert!(
+            matches!(&args_var.repr, VarRepr::Enum { values, .. } if values.len() == 3),
+            "expected narrow 3-value Enum missing <<1, 2, 3>>, got {:?}",
+            args_var.repr
+        );
+        // LIR interpreter and Cranelift must stop cleanly rather than corrupting bits or passing
+        case1.stops(End::Pass, Some(expected1), None);
+
+        // auto must fall back cleanly and match TLC; forced jit/rustc/compact/spill must stop cleanly
+        let (auto_code, auto_report) = run_cli(dir1.path(), "LateLen", "auto", &[]);
+        assert_cli_matches_counts(
+            auto_code,
+            &auto_report,
+            (0, expected1.0, expected1.1, expected1.2),
+            "LateLen auto",
+        );
+        for (backend, extra) in [
+            ("jit", &[][..]),
+            ("rustc", &[]),
+            ("jit", &["--compact", "1024"]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(dir1.path(), "LateLen", backend, extra);
+            assert_clean_stop(code, &report, &format!("LateLen {backend} {extra:?}"));
+        }
+
+        // 2) Late unseen atom appended into [p \in Procs |-> Seq(FiniteDomain)] at depth 50
+        let late_atom_body = format!(
+            r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, Late, p1, Procs
+VARIABLES pc, args, q
+Init == pc = "s0" /\ args = NIL /\ q = [p \in Procs |-> <<>>]
+Next ==
+    \/ /\ pc = "s0" /\ args = NIL /\ args' = <<1>> /\ q' = [q EXCEPT ![p1] = Append(@, NIL)] /\ UNCHANGED pc
+    \/ /\ pc = "s0" /\ args = <<1>> /\ args' = <<1, 2>> /\ q' = [q EXCEPT ![p1] = Append(@, <<1>>)] /\ UNCHANGED pc
+    \/ /\ pc = "s0" /\ args = <<1, 2>> /\ pc' = "s1" /\ UNCHANGED <<args, q>>
+{chain}    \/ /\ pc = "s49" /\ pc' = "s50" /\ q' = [q EXCEPT ![p1] = Append(@, Late)] /\ UNCHANGED args
+Inv == (pc = "s50") => (Len(q[p1]) = 3 /\ q[p1][3] = Late)
+"#
+        );
+
+        let dir2 = write_case("LateAtom", &late_atom_body, cfg);
+        let tlc2 = run_tlc(dir2.path(), "LateAtom", "LateAtom.cfg");
+        let case2 = Case::new("LateAtom", &late_atom_body, cfg);
+        let ran2 = case2.run();
+        assert_eq!(ran2.reference.end, End::Pass);
+        let expected2 = ran2.reference.counts.expect("LateAtom counts");
+        if let Some(tlc) = tlc2 {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected2);
+        }
+        let compiled2 = case2.compile_only().expect("LateAtom compiles");
+        let q_var = &compiled2.package.plan().schema.vars[2];
+        assert!(
+            matches!(
+                &q_var.repr,
+                VarRepr::Function { range, .. }
+                    if matches!(
+                        range.as_ref(),
+                        VarRepr::Seq { elem, .. }
+                            if matches!(elem.as_ref(), VarRepr::Enum { values, .. } if values.len() == 2)
+                    )
+            ),
+            "expected narrow Function -> Seq(Enum(2)) missing Late, got {:?}",
+            q_var.repr
+        );
+        case2.stops(End::Pass, Some(expected2), None);
+
+        let (auto_code, auto_report) = run_cli(dir2.path(), "LateAtom", "auto", &[]);
+        assert_cli_matches_counts(
+            auto_code,
+            &auto_report,
+            (0, expected2.0, expected2.1, expected2.2),
+            "LateAtom auto",
+        );
+        for (backend, extra) in [
+            ("jit", &[][..]),
+            ("rustc", &[]),
+            ("jit", &["--compact", "1024"]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(dir2.path(), "LateAtom", backend, extra);
+            assert_clean_stop(code, &report, &format!("LateAtom {backend} {extra:?}"));
+        }
+
+        // 3) Late unseen tuple produced via EXCEPT and SubSeq, and under SYMMETRY
+        let sym_cfg = "\
+CONSTANT NIL = NIL
+CONSTANT Keys = {k1, k2}
+SYMMETRY Sym
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+        let sym_chain = late_chain_clauses(49);
+        let late_sym_body = format!(
+            r#"EXTENDS Naturals, Sequences, TLC
+CONSTANTS NIL, Keys
+VARIABLES pc, args, q
+Sym == Permutations(Keys)
+Init == pc = "s0" /\ args = NIL /\ q = <<>>
+Next ==
+    \/ /\ pc = "s0" /\ args = NIL /\ \E k \in Keys : args' = <<k>> /\ UNCHANGED <<pc, q>>
+    \/ /\ pc = "s0" /\ args /= NIL /\ Len(args) = 1 /\ args' = Append(args, 1) /\ UNCHANGED <<pc, q>>
+    \/ /\ pc = "s0" /\ args /= NIL /\ Len(args) = 2 /\ pc' = "s1" /\ UNCHANGED <<args, q>>
+{sym_chain}    \/ /\ pc = "s49" /\ pc' = "s50" /\ args' = [Append(args, 2) EXCEPT ![2] = 9] /\ q' = SubSeq(args, 1, 1)
+Inv == (pc = "s50") => (Len(args) = 3 /\ args[2] = 9 /\ Len(q) = 1)
+"#
+        );
+        let dir3 = write_case("LateSym", &late_sym_body, sym_cfg);
+        let tlc3 = run_tlc(dir3.path(), "LateSym", "LateSym.cfg");
+        let case3 = Case::new("LateSym", &late_sym_body, sym_cfg);
+        let ran3 = case3.run();
+        assert_eq!(ran3.reference.end, End::Pass);
+        let expected3 = ran3.reference.counts.expect("LateSym counts");
+        if let Some(tlc) = tlc3 {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected3);
+        }
+        let (auto_code, auto_report) = run_cli(dir3.path(), "LateSym", "auto", &[]);
+        assert_cli_matches_counts(
+            auto_code,
+            &auto_report,
+            (0, expected3.0, expected3.1, expected3.2),
+            "LateSym auto",
+        );
+        for (backend, extra) in [
+            ("jit", &[][..]),
+            ("rustc", &[]),
+            ("jit", &["--compact", "1024"]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(dir3.path(), "LateSym", backend, extra);
+            if code == 0 {
+                assert_cli_matches_counts(
+                    code,
+                    &report,
+                    (0, expected3.0, expected3.1, expected3.2),
+                    &format!("LateSym {backend} {extra:?}"),
+                );
+            } else {
+                assert_clean_stop(code, &report, &format!("LateSym {backend} {extra:?}"));
+            }
+        }
+    });
+}
+
+#[test]
+fn depth_three_late_branch_and_misguessed_hints_never_misencode() {
+    on_checker_stack(|| {
+        let cfg = "\
+CONSTANT NIL = NIL
+CONSTANT Late = Late
+INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+        let body = r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, Late
+VARIABLES step, args
+Init == step = 0 /\ args = NIL
+Next ==
+    \/ /\ step = 0 /\ step' = 1 /\ args' = <<1>>
+    \/ /\ step = 1 /\ step' = 2 /\ args' = <<1, 2>>
+    \/ /\ step = 2 /\ step' = 3 /\ args' = Append(args, 3)
+    \/ /\ step = 3 /\ step' = 4 /\ args' = Late
+Inv ==
+    /\ (step = 3) => (Len(args) = 3 /\ args[3] = 3)
+    /\ (step = 4) => (args = Late)
+"#;
+        let dir = write_case("DepthThree", body, cfg);
+        let tlc = run_tlc(dir.path(), "DepthThree", "DepthThree.cfg");
+        let case = Case::new("DepthThree", body, cfg);
+        let (ran, verdict) = case.run_with_verdict();
+        assert_eq!(ran.reference.end, End::Pass);
+        let expected = ran.reference.counts.expect("DepthThree counts");
+        if let Some(tlc) = tlc {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected);
+        }
+        let compiled = case.compiles(End::Pass, expected);
+        for seed in 0..8 {
+            let run = compiled.misguessed_strict(&ran.reference, verdict.as_ref(), seed);
+            assert!(
+                !matches!(run.outcome, parity::Outcome::Wrong(_)),
+                "seed {seed} produced wrong outcome: {run:?}"
+            );
+        }
+        for (backend, extra) in [
+            ("auto", &[][..]),
+            ("jit", &[]),
+            ("rustc", &[]),
+            ("jit", &["--compact", "1024"]),
+            ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+        ] {
+            let (code, report) = run_cli(dir.path(), "DepthThree", backend, extra);
+            assert_cli_matches_counts(
+                code,
+                &report,
+                (0, expected.0, expected.1, expected.2),
+                &format!("DepthThree {backend} {extra:?}"),
+            );
+        }
+    });
+}
+
+#[test]
+fn corpus_models_keep_compact_state_words() {
+    on_checker_stack(|| {
+        let cpu = parity::CPU;
+
+        Case::repo("corpus/examples/specifications/btree", "MCbtree", "MCbtree").with_input(
+            cpu,
+            |input| {
+                let btree = compile(input, Default::default()).expect("MCbtree compiles");
+                let btree_schema = &btree.plan().schema;
+                assert_eq!(
+                    btree_schema.state_words, 6,
+                    "MCbtree regressed from 6 state words: {:#?}",
+                    btree_schema.vars
+                );
+                assert!(
+                    !btree_schema.uses_intern,
+                    "MCbtree should not require heap interning: {:#?}",
+                    btree_schema.vars
+                );
+            },
+        );
+
+        Case::repo(
+            "corpus/examples/specifications/SpecifyingSystems/CachingMemory",
+            "MCInternalMemory",
+            "MCInternalMemory",
+        )
+        .with_input(cpu, |input| {
+            let imem = compile(input, Default::default()).expect("MCInternalMemory compiles");
+            assert!(
+                !imem.plan().schema.uses_intern,
+                "MCInternalMemory should stay packed: {:#?}",
+                imem.plan().schema.vars
+            );
+            assert!(
+                imem.plan().schema.state_words <= 4,
+                "MCInternalMemory state words regressed: {}",
+                imem.plan().schema.state_words
+            );
+        });
+
+        Case::repo(
+            "corpus/examples/specifications/SpecifyingSystems/CachingMemory",
+            "MCWriteThroughCache",
+            "MCWriteThroughCache",
+        )
+        .with_input(cpu, |input| {
+            let wtc = compile(input, Default::default()).expect("MCWriteThroughCache compiles");
+            assert!(
+                !wtc.plan().schema.uses_intern,
+                "MCWriteThroughCache should stay packed: {:#?}",
+                wtc.plan().schema.vars
+            );
+            assert!(
+                wtc.plan().schema.state_words <= 8,
+                "MCWriteThroughCache state words regressed: {}",
+                wtc.plan().schema.state_words
+            );
+        });
+    });
+}

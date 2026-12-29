@@ -264,8 +264,8 @@ fn layout(
             values,
             Bounds::SeqLen {
                 max_len: OPEN_LEN,
-                ..
-            }
+                elem,
+            } if !matches!(&**elem, Bounds::FiniteDomain(_)) || input.plan.view.is_some()
         )
     {
         **range = Sort::Dynamic;

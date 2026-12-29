@@ -9,6 +9,7 @@
 mod ops;
 mod orbit;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -409,6 +410,7 @@ impl<'t> Shapes<'t> {
         if a == Self::DYNAMIC || b == Self::DYNAMIC {
             return Self::DYNAMIC;
         }
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
         if mode == JoinMode::Standard
             && let Some(j) = self.joined.get(&(a, b))
         {
@@ -428,10 +430,18 @@ impl<'t> Shapes<'t> {
         }
         let shape = match (self.get(a).clone(), self.get(b).clone()) {
             (Shape::Atoms(x), Shape::Atoms(y)) => {
-                let mut all = x.to_vec();
-                all.extend(y.iter().filter(|v| !x.contains(v)).cloned());
+                let mut all = Vec::with_capacity(x.len() + y.len());
+                all.extend(x.iter().cloned());
+                all.extend(y.iter().cloned());
+                let all = canonical_values(all);
                 if all.len() <= MAX_SET_BITS {
                     Shape::Atoms(all.into())
+                } else if self.is_seq_like(a) && self.is_seq_like(b) {
+                    let ((x, n), (y, m)) = (self.run(a), self.run(b));
+                    Shape::Seq {
+                        elem: self.join_with(x, y, mode),
+                        len: n.zip(m).map(|(n, m)| n.max(m)),
+                    }
                 } else {
                     Shape::Dynamic
                 }
@@ -449,7 +459,11 @@ impl<'t> Shapes<'t> {
                     .map(|(x, y)| self.join_with(*x, *y, mode))
                     .collect(),
             ),
-            (Shape::Tuple(_) | Shape::Seq { .. }, Shape::Tuple(_) | Shape::Seq { .. }) => {
+            (
+                Shape::Tuple(_) | Shape::Seq { .. } | Shape::Atoms(_),
+                Shape::Tuple(_) | Shape::Seq { .. } | Shape::Atoms(_),
+            ) if let Some(vs) = self.mixed_lists(a, b) => Shape::Atoms(vs.into()),
+            _ if self.is_seq_like(a) && self.is_seq_like(b) => {
                 let ((x, n), (y, m)) = (self.run(a), self.run(b));
                 Shape::Seq {
                     elem: self.join_with(x, y, mode),
@@ -461,6 +475,7 @@ impl<'t> Shapes<'t> {
                 for row in ys.iter() {
                     self.join_row(&mut rows, row, mode);
                 }
+                self.canonicalize_rows(&mut rows, mode);
                 Shape::Records(rows.into())
             }
             (Shape::Fun { keys, range: x }, Shape::Fun { keys: k, range: y }) if keys == k => {
@@ -476,11 +491,8 @@ impl<'t> Shapes<'t> {
                 }
                 _ => match (self.list(a, 64), self.list(b, 64)) {
                     (Some(mut xs), Some(ys)) => {
-                        for v in ys {
-                            if !xs.contains(&v) {
-                                xs.push(v);
-                            }
-                        }
+                        xs.extend(ys);
+                        let xs = canonical_values(xs);
                         if xs.len() <= 64 {
                             Shape::Atoms(xs.into())
                         } else {
@@ -494,8 +506,33 @@ impl<'t> Shapes<'t> {
         self.add(shape)
     }
 
+    /// Whether every value of `id` is a sequence
+    pub(super) fn is_seq_like(&self, id: ShapeId) -> bool {
+        match self.get(id) {
+            Shape::Tuple(_) | Shape::Seq { .. } => true,
+            Shape::Atoms(vs) => {
+                !vs.is_empty() && vs.iter().all(|v| matches!(v.node(), Node::Seq(_)))
+            }
+            _ => false,
+        }
+    }
+
+    /// The listed values of `a` and `b` in canonical order, when at least one is a sequence and
+    /// few enough to keep enumerated as packed codes
+    fn mixed_lists(&self, a: ShapeId, b: ShapeId) -> Option<Vec<CanonValue>> {
+        let (mut xs, ys) = (self.list(a, 64)?, self.list(b, 64)?);
+        let seq = |v: &CanonValue| matches!(v.node(), Node::Seq(_));
+        if !xs.iter().chain(&ys).any(seq) {
+            return None;
+        }
+        xs.extend(ys);
+        let xs = canonical_values(xs);
+        (xs.len() <= 64).then_some(xs)
+    }
+
     /// The functions on some of `keys` with their values in `range`
     pub fn map(&mut self, keys: Vec<CanonValue>, range: ShapeId) -> ShapeId {
+        let keys = canonical_values(keys);
         match keys.len() {
             0 => self.empty_seq(),
             n if n > MAX_SET_BITS => Self::DYNAMIC,
@@ -527,6 +564,62 @@ impl<'t> Shapes<'t> {
                     }
                 }
                 (keys, rows.iter().all(|r| r.same_names(&rows[0])))
+            }
+            Shape::Atoms(vs) if !vs.is_empty() => {
+                let mut keys = Vec::new();
+                let mut seen: HashSet<CanonValue> = HashSet::new();
+                let mut vals = Vec::new();
+                let mut sizes = Vec::with_capacity(vs.len());
+                for v in vs.iter() {
+                    match v.node() {
+                        Node::Seq(xs) => {
+                            sizes.push(xs.len());
+                            for (i, x) in xs.iter().enumerate() {
+                                let k = self.tree.int(i32::try_from(i + 1).ok()?);
+                                if seen.insert(k.clone()) {
+                                    keys.push(k);
+                                    if keys.len() > MAX_SET_BITS {
+                                        return None;
+                                    }
+                                }
+                                vals.push(x.clone());
+                            }
+                        }
+                        Node::Rec(fs) => {
+                            sizes.push(fs.len());
+                            for (n, x) in fs {
+                                let k = self.tree.str(self.tree.names().get(n.as_str())?).ok()?;
+                                if seen.insert(k.clone()) {
+                                    keys.push(k);
+                                    if keys.len() > MAX_SET_BITS {
+                                        return None;
+                                    }
+                                }
+                                vals.push(x.clone());
+                            }
+                        }
+                        Node::Fun(kv) => {
+                            sizes.push(kv.len());
+                            for (k, x) in kv {
+                                if seen.insert(k.clone()) {
+                                    keys.push(k.clone());
+                                    if keys.len() > MAX_SET_BITS {
+                                        return None;
+                                    }
+                                }
+                                vals.push(x.clone());
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                let exact = sizes.iter().all(|&n| n == keys.len());
+                let range = self.join_values(&vals);
+                return Some(Graph {
+                    keys: canonical_values(keys),
+                    range,
+                    exact,
+                });
             }
             Shape::Bottom
             | Shape::Value(_)
@@ -571,6 +664,55 @@ impl<'t> Shapes<'t> {
             (Some(x), Some(y)) => x != y,
             _ => false,
         })
+    }
+
+    /// Collapses rows that no longer stay distinct and sorts them canonically so record joins
+    /// do not depend on traversal order
+    fn canonicalize_rows(&mut self, rows: &mut Vec<Row>, mode: JoinMode) {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let tagged = rows.len() <= MAX_ROWS;
+            'merge: for i in 0..rows.len() {
+                for j in (i + 1)..rows.len() {
+                    if rows[i].same_names(&rows[j])
+                        && !(tagged && self.told_apart(&rows[i], &rows[j]))
+                    {
+                        let other = rows.remove(j);
+                        let old = rows[i].clone();
+                        rows[i] = Row((old.0.iter().zip(other.0.iter()))
+                            .map(|((n, x), (_, y))| (n.clone(), self.join_with(*x, *y, mode)))
+                            .collect());
+                        changed = true;
+                        break 'merge;
+                    }
+                }
+            }
+        }
+        rows.sort_by(|a, b| self.cmp_row(a, b));
+        rows.dedup();
+    }
+
+    fn cmp_row(&self, a: &Row, b: &Row) -> Ordering {
+        let names =
+            a.0.iter()
+                .map(|(n, _)| n.as_ref())
+                .cmp(b.0.iter().map(|(n, _)| n.as_ref()));
+        if names != Ordering::Equal {
+            return names;
+        }
+        for ((_, sa), (_, sb)) in a.0.iter().zip(b.0.iter()) {
+            let ord = match (self.known(*sa), self.known(*sb)) {
+                (Some(va), Some(vb)) => cmp_canon(va, vb),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.0.iter().map(|(_, s)| *s).cmp(b.0.iter().map(|(_, s)| *s))
     }
 
     /// The values of `a` that `b` may hold too, as far as shapes tell: none where they share
@@ -764,6 +906,7 @@ impl<'t> Shapes<'t> {
                 if kept.is_empty() {
                     Self::BOTTOM
                 } else {
+                    self.canonicalize_rows(&mut kept, JoinMode::Standard);
                     self.add(Shape::Records(kept.into()))
                 }
             }
@@ -771,7 +914,8 @@ impl<'t> Shapes<'t> {
         }
     }
 
-    pub fn atoms(&mut self, mut vs: Vec<CanonValue>) -> ShapeId {
+    pub fn atoms(&mut self, vs: Vec<CanonValue>) -> ShapeId {
+        let mut vs = canonical_values(vs);
         match vs.len() {
             0 => Self::BOTTOM,
             1 => {
@@ -818,7 +962,7 @@ impl<'t> Shapes<'t> {
                 elem: self.widen(x, y, steps),
                 card: grown(c, d),
             },
-            (Shape::Tuple(_) | Shape::Seq { .. }, Shape::Seq { elem: y, len: d }) => {
+            (_, Shape::Seq { elem: y, len: d }) if self.is_seq_like(o) => {
                 let (x, c) = self.run(o);
                 Shape::Seq {
                     elem: self.widen(x, y, steps),
@@ -907,6 +1051,41 @@ impl<'t> Shapes<'t> {
                         .map(|(_, s)| *s),
                 )
             }
+            Shape::Atoms(vs) => {
+                let keys = self
+                    .list(key, 64)
+                    .filter(|ks| vs.len().saturating_mul(ks.len()) <= 256);
+                let span = self.span(key);
+                let mut out = Vec::new();
+                for v in vs.iter() {
+                    match (v.node(), &keys) {
+                        (Node::Seq(_) | Node::Rec(_) | Node::Fun(_), Some(ks)) => {
+                            for k in ks {
+                                if let Ok(x) = canon::apply::<_, OpError>(self.tree, v, k) {
+                                    out.push(x);
+                                }
+                            }
+                        }
+                        (Node::Seq(xs), None) => {
+                            let within = |i: i64| {
+                                span.is_none_or(|s| {
+                                    s.lo.is_none_or(|l| i >= l) && s.hi.is_none_or(|h| i <= h)
+                                })
+                            };
+                            out.extend(
+                                (1i64..)
+                                    .zip(xs.iter())
+                                    .filter(|(i, _)| within(*i))
+                                    .map(|(_, x)| x.clone()),
+                            );
+                        }
+                        (Node::Rec(fs), None) => out.extend(fs.iter().map(|(_, x)| x.clone())),
+                        (Node::Fun(kv), None) => out.extend(kv.iter().map(|(_, x)| x.clone())),
+                        _ => {}
+                    }
+                }
+                self.join_values(&out)
+            }
             _ => Self::DYNAMIC,
         }
     }
@@ -985,6 +1164,7 @@ impl<'t> Shapes<'t> {
                 .count(*range)?
                 .checked_add(1)?
                 .checked_pow(u32::try_from(keys.len()).ok()?),
+            Shape::Seq { elem, len } if *len == Some(0) || *elem == Self::BOTTOM => Some(1),
             Shape::Seq { .. } | Shape::Dynamic => None,
         }
     }
@@ -1084,6 +1264,9 @@ impl<'t> Shapes<'t> {
                     .map(|g| self.tree.function(g).ok())
                     .collect()
             }
+            Shape::Seq { elem, len } if *len == Some(0) || *elem == Self::BOTTOM => {
+                self.tree.seq(Vec::new()).ok().map(|v| vec![v])
+            }
             Shape::Seq { .. } | Shape::Dynamic => None,
         }
     }
@@ -1121,15 +1304,99 @@ impl<'t> Shapes<'t> {
                     {
                         (sort, Bounds::FiniteDomain(vs))
                     }
-                    // a model value can stand for an empty cell beside an integer or
-                    // record. keep the checked list even when operations need the arena
+                    Some(vs) if sort == Sort::Int => {
+                        let (mut min, mut max) = (i64::MAX, i64::MIN);
+                        for v in &vs {
+                            if let Node::Int(i) = v.node() {
+                                let i = i64::from(i);
+                                min = min.min(i);
+                                max = max.max(i);
+                            }
+                        }
+                        if min <= max {
+                            (
+                                Sort::Int,
+                                Bounds::IntRange {
+                                    min,
+                                    max,
+                                    open_low: false,
+                                    open_high: false,
+                                },
+                            )
+                        } else {
+                            nothing
+                        }
+                    }
+                    Some(vs)
+                        if !sorts::has_dynamic(&sort)
+                            && vs.iter().all(|v| matches!(v.node(), Node::Seq(_))) =>
+                    {
+                        if let Sort::Tuple(_) = sort
+                            && let Some(first_len) = vs.first().and_then(|v| match v.node() {
+                                Node::Seq(xs) => Some(xs.len()),
+                                _ => None,
+                            })
+                            && first_len > 0
+                            && vs
+                                .iter()
+                                .all(|v| matches!(v.node(), Node::Seq(xs) if xs.len() == first_len))
+                        {
+                            let mut cols: Vec<Vec<CanonValue>> = vec![Vec::new(); first_len];
+                            for v in &vs {
+                                if let Node::Seq(xs) = v.node() {
+                                    for (col, x) in cols.iter_mut().zip(xs.iter()) {
+                                        col.push(x.clone());
+                                    }
+                                }
+                            }
+                            let col_shapes: Rc<[ShapeId]> =
+                                cols.iter().map(|c| self.join_values(c)).collect();
+                            let tuple_shape = self.add(Shape::Tuple(col_shapes));
+                            return self.project_with(tuple_shape, exact, maps);
+                        }
+                        let (elem, len) = self.run(id);
+                        let exact_elem = exact.and_then(|e| match self.get(e).clone() {
+                            Shape::Seq { elem, .. } => Some(elem),
+                            Shape::Tuple(xs) if !xs.is_empty() => {
+                                Some(self.join_all(xs.iter().copied()))
+                            }
+                            Shape::Atoms(_) if self.is_seq_like(e) => Some(self.run(e).0),
+                            _ => None,
+                        });
+                        let (elem_sort, elem_bounds) = self.project_with(elem, exact_elem, maps);
+                        let max_len = match elem_sort {
+                            Sort::Bottom => 0,
+                            _ => len.unwrap_or(u32::MAX),
+                        };
+                        (
+                            Sort::Seq(Box::new(elem_sort)),
+                            Bounds::SeqLen {
+                                max_len,
+                                elem: Box::new(elem_bounds),
+                            },
+                        )
+                    }
+                    // a model value can stand for an empty cell beside an integer, record or
+                    // small sequence, and mixed-length small tuples can be enumerated directly.
+                    // keep the checked list even when operations need the arena
                     Some(vs)
                         if sort == Sort::Dynamic
                             && vs.len() <= 64
-                            && vs.iter().any(|v| matches!(v.node(), Node::Model(_)))
+                            && vs
+                                .iter()
+                                .any(|v| matches!(v.node(), Node::Model(_) | Node::Seq(_)))
                             && vs.iter().all(|v| match v.node() {
                                 Node::Model(m) => m.model_type().is_none(),
                                 Node::Int(_) => true,
+                                Node::Seq(xs) => xs.iter().all(|x| {
+                                    matches!(
+                                        x.node(),
+                                        Node::Int(_)
+                                            | Node::Model(_)
+                                            | Node::Str(_)
+                                            | Node::Bool(_)
+                                    )
+                                }),
                                 Node::Rec(fs) => fs.iter().all(|(_, x)| {
                                     matches!(
                                         x.node(),
@@ -1192,6 +1459,13 @@ impl<'t> Shapes<'t> {
                     match (self.project_with(elem, exact_elem, Maps::Interned), listed) {
                         // the ints of a set keep their range, which orders them as their universe
                         (shape @ (Sort::Int | Sort::Bottom, _), _) | (shape, None) => shape,
+                        // mixed-length sequences keep their `SeqLen` form so lowering can still
+                        // coerce fixed-length tuple sets into them without a mask universe mismatch
+                        (shape @ (Sort::Seq(_), Bounds::SeqLen { .. }), Some(vs))
+                            if has_mixed_seq_lens(&vs) =>
+                        {
+                            shape
+                        }
                         (_, Some(vs)) => {
                             let sort = sorts::listed(&vs, self.symbols);
                             match sorts::has_dynamic(&sort) {
@@ -1358,7 +1632,10 @@ impl<'t> Shapes<'t> {
 fn one_leaf(sort: &Sort, bounds: &Bounds) -> bool {
     match (sort, bounds) {
         (Sort::Bool | Sort::Int, _) => true,
-        (Sort::Str | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(_)) => true,
+        (
+            Sort::Str | Sort::Symbol | Sort::Model | Sort::Variants(_) | Sort::Dynamic,
+            Bounds::FiniteDomain(_),
+        ) => true,
         (Sort::Set(_), Bounds::SetCap { elem, .. }) => match &**elem {
             Bounds::FiniteDomain(vs) => vs.len() <= LEAF_BITS,
             Bounds::IntRange {
@@ -1378,5 +1655,333 @@ pub(crate) fn text(v: &CanonValue) -> Option<String> {
     match v.node() {
         Node::Str(n) => Some(n.as_str().to_owned()),
         _ => None,
+    }
+}
+
+/// Deduplicates and sorts canonical values in a total deterministic order
+fn canonical_values(mut vs: Vec<CanonValue>) -> Vec<CanonValue> {
+    vs.sort_by(cmp_canon);
+    vs.dedup();
+    vs
+}
+
+/// Total deterministic order over canonical values, independent of TLC comparability
+fn cmp_canon(a: &CanonValue, b: &CanonValue) -> Ordering {
+    let tag = |v: &CanonValue| -> u8 {
+        match v.node() {
+            Node::Bool(_) => 0,
+            Node::Int(_) => 1,
+            Node::Str(_) => 2,
+            Node::Model(_) => 3,
+            Node::Set(_) => 4,
+            Node::Seq(_) => 5,
+            Node::Rec(_) => 6,
+            Node::Fun(_) => 7,
+        }
+    };
+    let cmp_slice = |xs: &[CanonValue], ys: &[CanonValue]| -> Ordering {
+        for (x, y) in xs.iter().zip(ys.iter()) {
+            let ord = cmp_canon(x, y);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        xs.len().cmp(&ys.len())
+    };
+    match (a.node(), b.node()) {
+        (Node::Bool(x), Node::Bool(y)) => x.cmp(&y),
+        (Node::Int(x), Node::Int(y)) => x.cmp(&y),
+        (Node::Str(x), Node::Str(y)) | (Node::Model(x), Node::Model(y)) => {
+            x.as_str().cmp(y.as_str())
+        }
+        (Node::Set(x), Node::Set(y)) | (Node::Seq(x), Node::Seq(y)) => cmp_slice(x, y),
+        (Node::Rec(x), Node::Rec(y)) => {
+            for ((nx, vx), (ny, vy)) in x.iter().zip(y.iter()) {
+                let ord = nx.as_str().cmp(ny.as_str()).then_with(|| cmp_canon(vx, vy));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (Node::Fun(x), Node::Fun(y)) => {
+            for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
+                let ord = cmp_canon(kx, ky).then_with(|| cmp_canon(vx, vy));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        _ => tag(a).cmp(&tag(b)),
+    }
+}
+
+/// Whether `vs` contains sequences of at least two different lengths
+fn has_mixed_seq_lens(vs: &[CanonValue]) -> bool {
+    let mut first: Option<usize> = None;
+    for v in vs {
+        if let Node::Seq(xs) = v.node() {
+            match first {
+                None => first = Some(xs.len()),
+                Some(len) if len != xs.len() => return true,
+                Some(_) => {}
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_sema::hir::BuiltinId;
+    use warpspec_value::canon::NameTable;
+
+    fn test_tree() -> Tree {
+        Tree::new(NameTable::new([
+            "NIL", "NoVal", "k1", "k2", "a1", "a2", "v1", "op", "adr", "val", "Rd", "Wr",
+        ]))
+    }
+
+    fn model(tree: &Tree, name: &str) -> CanonValue {
+        let id = tree.names().get(name).expect("interned name");
+        tree.model(id).expect("model value")
+    }
+
+    fn text(tree: &Tree, name: &str) -> CanonValue {
+        let id = tree.names().get(name).expect("interned name");
+        tree.str(id).expect("string value")
+    }
+
+    fn rec(tree: &Tree, fields: &[(&str, CanonValue)]) -> CanonValue {
+        let pairs: Vec<_> = fields
+            .iter()
+            .map(|(k, v)| (tree.names().get(k).expect("field"), v.clone()))
+            .collect();
+        tree.record(pairs).expect("record value")
+    }
+
+    #[test]
+    fn join_is_commutative_across_tuples_sequences_records_maps_and_atoms() {
+        let tree = test_tree();
+        let mut s = Shapes::new(&tree);
+
+        let nil = model(&tree, "NIL");
+        let k1 = model(&tree, "k1");
+        let k2 = model(&tree, "k2");
+        let a1 = model(&tree, "a1");
+        let a2 = model(&tree, "a2");
+        let v1 = model(&tree, "v1");
+        let rd = text(&tree, "Rd");
+        let wr = text(&tree, "Wr");
+
+        let empty_seq = tree.seq(vec![]).unwrap();
+        let seq1 = tree.seq(vec![k1.clone()]).unwrap();
+        let seq2 = tree.seq(vec![k1.clone(), tree.int(1)]).unwrap();
+        let rec_rd = rec(&tree, &[("op", rd), ("adr", a1.clone())]);
+        let rec_wr = rec(&tree, &[("op", wr), ("adr", a2.clone()), ("val", v1)]);
+
+        let k_atoms = s.atoms(vec![k1.clone(), k2.clone()]);
+        let i_small = s.int(Span::new(1, 2));
+        let i_wide = s.int(Span::new(1, 9));
+
+        let tup1 = s.add(Shape::Tuple(Rc::from([k_atoms])));
+        let tup2 = s.add(Shape::Tuple(Rc::from([k_atoms, i_small])));
+        let tup_big = s.add(Shape::Tuple(Rc::from([i_wide, i_wide])));
+        let seq_empty = s.add(Shape::Seq {
+            elem: Shapes::BOTTOM,
+            len: Some(0),
+        });
+        let seq_int = s.add(Shape::Seq {
+            elem: i_small,
+            len: Some(2),
+        });
+        let atoms_mixed = s.atoms(vec![nil.clone(), seq1.clone()]);
+        let atoms_seqs = s.atoms(vec![seq1.clone(), seq2.clone()]);
+        let atoms_recs = s.atoms(vec![nil.clone(), rec_rd.clone(), rec_wr.clone()]);
+        let rec_a = s.value(rec_rd);
+        let rec_b = s.value(rec_wr);
+        let records_ab = s.join(rec_a, rec_b);
+        let map_s = s.map(vec![a1.clone(), a2.clone()], i_small);
+        let fun_s = s.add(Shape::Fun {
+            keys: Rc::from([a1, a2]),
+            range: i_small,
+        });
+
+        let shapes = [
+            Shapes::BOTTOM,
+            Shapes::DYNAMIC,
+            s.value(nil),
+            s.value(empty_seq),
+            s.value(seq1),
+            s.value(seq2),
+            s.value(tree.int(0)),
+            tup1,
+            tup2,
+            tup_big,
+            seq_empty,
+            seq_int,
+            atoms_mixed,
+            atoms_seqs,
+            atoms_recs,
+            rec_a,
+            rec_b,
+            records_ab,
+            map_s,
+            fun_s,
+        ];
+
+        for &a in &shapes {
+            for &b in &shapes {
+                assert_eq!(
+                    s.join(a, b),
+                    s.join(b, a),
+                    "join({:?}, {:?}) was not commutative",
+                    s.get(a),
+                    s.get(b)
+                );
+                assert_eq!(
+                    s.join_with(a, b, JoinMode::KeepFinite),
+                    s.join_with(b, a, JoinMode::KeepFinite),
+                    "join_with(KeepFinite, {:?}, {:?}) was not commutative",
+                    s.get(a),
+                    s.get(b)
+                );
+            }
+        }
+
+        // overflowing past 64 tuples degrades to Seq in either order, never Dynamic
+        let over_ab = s.join(tup_big, tup1);
+        let over_ba = s.join(tup1, tup_big);
+        assert_eq!(over_ab, over_ba);
+        assert!(
+            matches!(s.get(over_ab), Shape::Seq { len: Some(2), .. }),
+            "expected Seq when mixed tuples exceed 64 values, got {:?}",
+            s.get(over_ab)
+        );
+    }
+
+    #[test]
+    fn mixed_length_tuples_join_identically_in_every_permutation() {
+        let tree = test_tree();
+        let mut s = Shapes::new(&tree);
+
+        let nil = model(&tree, "NIL");
+        let k1 = model(&tree, "k1");
+        let k2 = model(&tree, "k2");
+        let k_atoms = s.atoms(vec![k1, k2]);
+        let i_small = s.int(Span::new(1, 3));
+
+        // btree-style args: NIL, <<key>>, <<key, val>> (1 + 2 + 6 = 9 values)
+        let a = s.value(nil);
+        let b = s.add(Shape::Tuple(Rc::from([k_atoms])));
+        let c = s.add(Shape::Tuple(Rc::from([k_atoms, i_small])));
+        let perms = [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ];
+        let first_ab = s.join(perms[0][0], perms[0][1]);
+        let first = s.join(first_ab, perms[0][2]);
+        for [x, y, z] in perms {
+            let xy = s.join(x, y);
+            let left = s.join(xy, z);
+            let yz = s.join(y, z);
+            let right = s.join(x, yz);
+            assert_eq!(left, first);
+            assert_eq!(right, first);
+        }
+        assert!(matches!(s.get(first), Shape::Atoms(vs) if vs.len() == 9));
+        let (sort, bounds) = s.project_with(first, None, Maps::Stored);
+        assert_eq!(sort, Sort::Dynamic);
+        assert!(matches!(bounds, Bounds::FiniteDomain(vs) if vs.len() == 9));
+
+        // homogeneous mixed-length sequences: <<>>, <<1>>, <<1, 2>>
+        let h0 = s.value(tree.seq(vec![]).unwrap());
+        let i12 = s.int(Span::new(1, 2));
+        let v2 = s.value(tree.int(2));
+        let h1 = s.add(Shape::Tuple(Rc::from([i12])));
+        let h2 = s.add(Shape::Tuple(Rc::from([i12, v2])));
+        let h01 = s.join(h0, h1);
+        let h_first = s.join(h01, h2);
+        for [x, y, z] in [
+            [h0, h1, h2],
+            [h0, h2, h1],
+            [h1, h0, h2],
+            [h1, h2, h0],
+            [h2, h0, h1],
+            [h2, h1, h0],
+        ] {
+            let xy = s.join(x, y);
+            let yz = s.join(y, z);
+            assert_eq!(s.join(xy, z), h_first);
+            assert_eq!(s.join(x, yz), h_first);
+        }
+        let (h_sort, h_bounds) = s.project_with(h_first, None, Maps::Stored);
+        assert_eq!(h_sort, Sort::Seq(Box::new(Sort::Int)));
+        assert!(matches!(
+            h_bounds,
+            Bounds::SeqLen {
+                max_len: 2,
+                elem,
+            } if matches!(*elem, Bounds::IntRange { min: 1, max: 2, open_low: false, open_high: false })
+        ));
+    }
+
+    #[test]
+    fn atoms_apply_update_and_builtins_preserve_compact_shapes() {
+        let tree = test_tree();
+        let mut s = Shapes::new(&tree);
+
+        let nil = model(&tree, "NIL");
+        let k1 = model(&tree, "k1");
+        let k2 = model(&tree, "k2");
+        let a1 = model(&tree, "a1");
+        let a2 = model(&tree, "a2");
+        let v1 = model(&tree, "v1");
+
+        let seq1 = tree.seq(vec![k1.clone()]).unwrap();
+        let seq2 = tree.seq(vec![k2.clone(), tree.int(1)]).unwrap();
+        let seq3 = tree.seq(vec![k2.clone(), tree.int(2)]).unwrap();
+        let args = s.atoms(vec![nil.clone(), seq1, seq2, seq3]);
+
+        // known index application extracts precise element shapes instead of Dynamic
+        let idx1 = s.value(tree.int(1));
+        let idx2 = s.value(tree.int(2));
+        let got1 = s.apply(args, idx1);
+        let got2 = s.apply(args, idx2);
+        assert_eq!(got1, s.atoms(vec![k1.clone(), k2.clone()]));
+        assert_eq!(got2, s.int(Span::new(1, 2)));
+
+        // unknown integer index joins all elements across the sequences
+        let idx_any = s.int(Span::new(1, 2));
+        let got_any = s.apply(args, idx_any);
+        assert_ne!(got_any, Shapes::DYNAMIC);
+
+        // record field application on mixed Atoms of records + model value
+        let rec_rd = rec(&tree, &[("op", text(&tree, "Rd")), ("adr", a1.clone())]);
+        let rec_wr = rec(
+            &tree,
+            &[("op", text(&tree, "Wr")), ("adr", a2.clone()), ("val", v1)],
+        );
+        let buf = s.atoms(vec![nil, rec_rd, rec_wr]);
+        let adr_key = s.value(text(&tree, "adr"));
+        assert_eq!(s.apply(buf, adr_key), s.atoms(vec![a1, a2]));
+
+        // EXCEPT on small Atoms of sequences stays compact
+        let k1_val = s.value(k1);
+        let updated = s.updated(args, idx1, k1_val);
+        assert_ne!(updated, Shapes::DYNAMIC);
+        assert!(matches!(s.get(updated), Shape::Atoms(_)));
+
+        // Len keeps lo = 0 and bounded hi; Domain returns Shape::Set (never Shape::Value)
+        let len_shape = s.builtin(BuiltinId::Len, &[args]);
+        assert_eq!(len_shape, s.int(Span::new(0, 2)));
+        let dom_shape = s.builtin(BuiltinId::Domain, &[args]);
+        assert!(matches!(s.get(dom_shape), Shape::Set { .. }));
     }
 }
