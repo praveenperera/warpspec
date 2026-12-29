@@ -162,7 +162,32 @@ Next == \E p \in P : s' = s \cup {p} /\ x' = p",
     assert_eq!(s5.lir().meta.words, 1);
     assert_packed(&s5, "SymBitSetS5");
 
-    rustc_agrees(&[&s3, &s4, &multiword_s4, &full_empty, &s5]);
+    // S3 (5 non-identity members <= BASE_MAX_MEMBERS) with 7 short queues needs 35 rename
+    // loops and must stay on direct packed moves within MAX_TOTAL_UNITS
+    let s3_seven_queues = Case::new(
+        "SymS3SevenQueues",
+        r"EXTENDS Naturals, Sequences, TLC
+CONSTANTS p1, p2, p3
+P == {p1, p2, p3}
+VARIABLES q1, q2, q3, q4, q5, q6, q7
+Sym == Permutations(P)
+Init ==
+  /\ q1 = <<>> /\ q2 = <<>> /\ q3 = <<>> /\ q4 = <<>>
+  /\ q5 = <<>> /\ q6 = <<>> /\ q7 = <<>>
+Next ==
+  \/ q1 = <<>> /\ \E p \in P : q1' = <<p>> /\ UNCHANGED <<q2, q3, q4, q5, q6, q7>>
+  \/ q2 = <<>> /\ \E p \in P : q2' = <<p>> /\ UNCHANGED <<q1, q3, q4, q5, q6, q7>>
+  \/ q3 = <<>> /\ \E p \in P : q3' = <<p>> /\ UNCHANGED <<q1, q2, q4, q5, q6, q7>>
+  \/ q4 = <<>> /\ \E p \in P : q4' = <<p>> /\ UNCHANGED <<q1, q2, q3, q5, q6, q7>>
+  \/ q5 = <<>> /\ \E p \in P : q5' = <<p>> /\ UNCHANGED <<q1, q2, q3, q4, q6, q7>>
+  \/ q6 = <<>> /\ \E p \in P : q6' = <<p>> /\ UNCHANGED <<q1, q2, q3, q4, q5, q7>>
+  \/ q7 = <<>> /\ \E p \in P : q7' = <<p>> /\ UNCHANGED <<q1, q2, q3, q4, q5, q6>>",
+        "CONSTANTS p1 = p1 p2 = p2 p3 = p3\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+    )
+    .compiles(End::Pass, (2795, 15016, 8));
+    assert_packed(&s3_seven_queues, "SymS3SevenQueues");
+
+    rustc_agrees(&[&s3, &s4, &multiword_s4, &full_empty, &s5, &s3_seven_queues]);
 }
 
 /// `VIEW` and multi-word groups above the unrolled member cap fall back cleanly to the
@@ -206,7 +231,26 @@ Next == step < 2 /\ step' = step + 1 /\ \E p \in P : s' = s \cup {<<p, 1>>, <<p,
     assert!(uses_table_loop(multiword_s5.lir()));
     multiword_s5.runs_on_gpus();
 
-    rustc_agrees(&[&view_s4, &multiword_s5]);
+    // S4 (23 non-identity members > BASE_MAX_MEMBERS) with 2 queues needs 46 rename loops,
+    // exceeding MAX_LARGE_GROUP_SEQ_LOOPS and falling back cleanly to SYMMETRY_IMAGES
+    let s4_two_queues = Case::new(
+        "SymS4TwoQueues",
+        r"EXTENDS Naturals, Sequences, TLC
+CONSTANTS p1, p2, p3, p4
+P == {p1, p2, p3, p4}
+VARIABLES q1, q2
+Sym == Permutations(P)
+Init == q1 = <<>> /\ q2 = <<>>
+Next ==
+  \/ q1 = <<>> /\ \E p \in P : q1' = <<p>> /\ UNCHANGED q2
+  \/ q2 = <<>> /\ \E p \in P : q2' = <<p>> /\ UNCHANGED q1",
+        "CONSTANTS p1 = p1 p2 = p2 p3 = p3 p4 = p4\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+    )
+    .compiles(End::Pass, (5, 17, 3));
+    assert!(uses_table_loop(s4_two_queues.lir()));
+    s4_two_queues.runs_on_gpus();
+
+    rustc_agrees(&[&view_s4, &multiword_s5, &s4_two_queues]);
 }
 
 /// Every S4 orbit over a 72-bit cross-word bitset and a model scalar maps to one canonical
@@ -249,7 +293,7 @@ Next == UNCHANGED <<m, cur>>",
 #[derive(Debug, PartialEq)]
 enum CliEnd {
     Ok((u64, u64, u64)),
-    Violates(String, Vec<Value>),
+    Violates(String, (u64, u64, u64), Vec<Value>),
     Full,
 }
 
@@ -260,18 +304,30 @@ fn parse_cli_end(code: Option<i32>, report: &Value) -> CliEnd {
             report["stats"]["generated"].as_u64().expect("generated"),
             report["stats"]["depth"].as_u64().expect("depth"),
         )),
-        (Some(12), Some("violation")) => CliEnd::Violates(
-            report["violation"]["property"]
-                .as_str()
-                .expect("property")
-                .to_owned(),
-            report["trace"]
-                .as_array()
-                .expect("trace")
-                .iter()
-                .map(|s| s["tla"].clone())
-                .collect(),
-        ),
+        (Some(12), Some("violation")) => {
+            let counts = if !report["stopped_bfs"].is_null() {
+                &report["stopped_bfs"]
+            } else {
+                &report["compiled_bfs"]
+            };
+            CliEnd::Violates(
+                report["violation"]["property"]
+                    .as_str()
+                    .expect("property")
+                    .to_owned(),
+                (
+                    counts["distinct"].as_u64().expect("violation distinct"),
+                    counts["generated"].as_u64().expect("violation generated"),
+                    counts["depth"].as_u64().expect("violation depth"),
+                ),
+                report["trace"]
+                    .as_array()
+                    .expect("trace")
+                    .iter()
+                    .map(|s| s["tla"].clone())
+                    .collect(),
+            )
+        }
         (Some(1), Some("stopped")) if report["error"]["kind"] == "capacity" => CliEnd::Full,
         _ => panic!("unexpected CLI outcome ({code:?}): {report}"),
     }
@@ -418,8 +474,13 @@ AsymInv == p4 \notin s /\ <<p4, 18>> \notin m
             for slots in [&[][..], &["--slots", "4"], &["--slots", "2"]] {
                 let got_viol = run_cli("SymBitSetAsymViolated", slots);
                 match &got_viol {
-                    CliEnd::Violates(prop, trace) => {
+                    CliEnd::Violates(prop, counts, trace) => {
                         assert_eq!(prop, "AsymInv");
+                        assert_eq!(
+                            *counts,
+                            (2, 2, 2),
+                            "SymBitSetAsymViolated counts {backend} {storage_name} {slots:?}"
+                        );
                         assert_eq!(trace.len(), 2);
                         assert_eq!(trace[0]["step"], json!("0"));
                         assert_eq!(trace[0]["s"], json!("{p1}"));

@@ -22,7 +22,7 @@ const MAX_MEMBERS_SINGLE_WORD: usize = 120;
 const MAX_MEMBERS_MULTI_WORD: usize = 48;
 
 /// Maximum movement operations recorded for a single permutation member
-const MAX_MEMBER_MOVES: usize = 128;
+const MAX_MEMBER_MOVES: usize = 256;
 
 /// Maximum grouped `(from_leaf, to_leaf, shift)` bit moves for one `Field::BitSet`
 const MAX_BITSET_MOVES: usize = 64;
@@ -31,8 +31,12 @@ const MAX_BITSET_MOVES: usize = 64;
 /// well within the module node budget and codegen weight limits
 const MAX_TOTAL_UNITS: usize = 2_048;
 
-/// Maximum unrolled sequence-renaming loops across all permutations
-const MAX_SEQ_LOOPS: usize = 32;
+/// Non-identity group size up to which sequence-renaming loops are governed only by
+/// `MAX_TOTAL_UNITS`, preserving direct packed moves for small symmetry groups
+const BASE_MAX_MEMBERS: usize = 8;
+
+/// Maximum unrolled sequence-renaming loops when scaling past `BASE_MAX_MEMBERS`
+const MAX_LARGE_GROUP_SEQ_LOOPS: usize = 32;
 
 /// Bit mask for a packed leaf of `width` bits (`1..=64`)
 fn leaf_mask(width: u32) -> u64 {
@@ -632,7 +636,9 @@ pub(super) fn emit(
         total_units = total_units.saturating_add(member_units);
         let member_loops = plan.moves.iter().filter(|m| m.has_seq_loop()).count();
         total_seq_loops = total_seq_loops.saturating_add(member_loops);
-        if total_units > MAX_TOTAL_UNITS || total_seq_loops > MAX_SEQ_LOOPS {
+        if total_units > MAX_TOTAL_UNITS
+            || (group.len() > BASE_MAX_MEMBERS && total_seq_loops > MAX_LARGE_GROUP_SEQ_LOOPS)
+        {
             return None;
         }
         plans.push(plan.moves);
