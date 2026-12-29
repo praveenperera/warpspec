@@ -56,7 +56,7 @@ use std::rc::Rc;
 use analysis::PipelineFacts;
 use control::{CompileControl, ControlledError, PollState, Polling, Unbounded};
 use lower::Weight;
-use schema::Layout;
+use specialize::Specialized;
 use types::LowerError;
 use warpspec_lir::{Blocker, Dialect, GpuModule, RunnableGpu, VerdictReady};
 use warpspec_sema::startup::CompilerInput;
@@ -107,7 +107,10 @@ fn package(
     control.check()?;
     let layout = Rc::new(schema::infer_schema(facts)?);
     let (package, weight) = specialize::unrolled(
-        |unroll| written(layout.clone(), unroll, control),
+        layout,
+        control,
+        specialize::UNROLLS,
+        |specialized| written(specialized, control),
         |(_, weight)| weight.light(),
         |(_, weight), (_, least)| weight.under(*least),
     )?;
@@ -120,25 +123,20 @@ fn package(
     Ok(package)
 }
 
-/// The package of `layout` with quantifiers unrolled up to `unroll` contexts, and the most
-/// one was
+/// Lower a complete specialization and measure its size
 fn written(
-    layout: Rc<Layout<'_, '_>>,
-    unroll: usize,
+    specialized: Specialized<'_, '_>,
     control: Polling<'_>,
-) -> Result<((CompiledPackage, Weight), usize), ControlledError> {
-    control.check()?;
-    let specialized = specialize::specialize_under(layout, unroll, control)?;
-    let contexts = specialized.unrolled();
+) -> Result<(CompiledPackage, Weight), ControlledError> {
     // a run would report the error, but the interpreter owns what TLC shows of it
-    if core_ir::init_only_fails(&specialized.program().init)? {
+    if core_ir::init_only_fails(&specialized.program().init, control)? {
         return Err(DeclineReason::InitialEvaluation.into());
     }
     control.check()?;
     let core =
         core_ir::verify_core(specialized).map_err(|e| LowerError::Internal(format!("{e:?}")))?;
     control.check()?;
-    Ok((lower::lower_under(&core, control)?, contexts))
+    lower::lower_under(&core, control)
 }
 
 impl CompiledPackage {

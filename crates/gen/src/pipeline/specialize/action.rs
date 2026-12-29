@@ -17,6 +17,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::pipeline::analysis::{
@@ -37,8 +38,8 @@ use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_fra
 use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
-    Binding, Fails, Halt, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion, WitnessValue,
-    judge_prefix, prefix, sorts, static_bool, too_large, unsupported,
+    Binding, DeclineReason, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder,
+    WitnessUnion, WitnessValue, judge_prefix, prefix, sorts, static_bool, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
@@ -77,7 +78,38 @@ pub(super) enum Cont<'a> {
     Unchanged(Rc<[Same<'a>]>, usize, &'a Expr, Rc<Cont<'a>>),
 }
 
-impl Cont<'_> {
+impl<'a> Cont<'a> {
+    /// A constraint runs at the end of the same continuation. Keep its inputs
+    /// static too, so it can fold before trying to loop over other bindings
+    fn mentions(&self, spec: &Spec<'a>, v: VarId) -> R<bool> {
+        let mut pending: Vec<_> = spec
+            .input
+            .checks
+            .constraints
+            .iter()
+            .map(|c| c.expr)
+            .collect();
+        let mut rest = self;
+        while let Self::Then(e, _, next) = rest {
+            pending.push(*e);
+            rest = next;
+        }
+        let mut seen = HashSet::new();
+        while let Some(e) = pending.pop() {
+            spec.control.tick()?;
+            if matches!(e.kind, ExprKind::Var(id) if id == v) {
+                return Ok(true);
+            }
+            if let ExprKind::Call(op, _) | ExprKind::OpRef(op) = e.kind
+                && seen.insert(op)
+            {
+                pending.push(&spec.input.program.ops[op].body);
+            }
+            e.each_child(&mut |child| pending.push(child));
+        }
+        Ok(false)
+    }
+
     /// Guard trials and quantified tests end in Found even within Next
     fn generates(&self) -> bool {
         let mut at = self;
@@ -712,8 +744,13 @@ impl<'a> Spec<'a> {
             }
             Stream::Static(ms) => {
                 if st.mode == Mode::Init
-                    && ms.len() > LOOPED
-                    && let Some(each) = self.assign_each(v, &ms, &k, &st)?
+                    && matches!(binding, Binding::Stored)
+                    && match self.init_expansion {
+                        InitExpansion::UnrollOnly => false,
+                        InitExpansion::ShareStored => ms.len() > 1 && !k.mentions(self, v)?,
+                        InitExpansion::Standard | InitExpansion::CanShare => ms.len() > LOOPED,
+                    }
+                    && let Some(each) = self.init_trial(|s| s.assign_each(v, &ms, &k, &st))?
                 {
                     return Ok(each);
                 }
@@ -721,10 +758,20 @@ impl<'a> Spec<'a> {
                     return too_large("an assignment's members", Some(ms.len()), None);
                 }
                 let mut alts = Vec::with_capacity(ms.len());
+                let can_loop = st.mode == Mode::Init && (2..=LOOPED).contains(&ms.len());
                 for m in ms {
-                    alts.push(self.region(|sp| {
+                    let branch = self.region(|sp| {
                         sp.assign(v, CoreVal::Static(m), binding, k.clone(), st.clone())
-                    })?);
+                    });
+                    if can_loop
+                        && self.init_expansion == InitExpansion::Standard
+                        && let Err(Halt::Decline(d)) = &branch
+                        && matches!(d.reason, DeclineReason::Expansion(_))
+                        && !k.mentions(self, v)?
+                    {
+                        self.init_expansion = InitExpansion::CanShare;
+                    }
+                    alts.push(branch?);
                 }
                 Ok(choose(alts))
             }
@@ -759,38 +806,25 @@ impl<'a> Spec<'a> {
             return Ok(None);
         }
         let set = CoreVal::Static(set);
-        let mark = self.mark();
         let sort = sorts::elem(&sorts::of(&set));
         let elem = self.b.fresh_temp(sort.clone());
         let x = CoreVal::Dynamic(elem, sort.clone());
-        let body = self.region(|s| s.assign(v, x, &Binding::Stored, k.clone(), st.clone()));
+        let body = self.region(|s| s.assign(v, x, &Binding::Stored, k.clone(), st.clone()))?;
         let mut plain = true;
-        if let Ok(body) = &body {
-            each_action_stmt(body, &mut |s| plain &= matches!(s, Stmt::Effect { .. }));
+        each_action_stmt(&body, &mut |_| plain = false);
+        if !plain {
+            return Ok(None);
         }
-        match body {
-            Ok(body) if plain => {
-                self.keep(mark);
-                Ok(Some(Action::ForEach {
-                    plan: LoopPlan::Enumerate(IterPlan {
-                        bounds: vec![PlanBound {
-                            elem,
-                            sort,
-                            domain: Domain::Set(set),
-                        }],
-                    }),
-                    body: Box::new(body),
-                }))
-            }
-            Err(h @ Halt::Halted(_)) => {
-                self.forget(mark);
-                Err(h)
-            }
-            Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
-                self.forget(mark);
-                Ok(None)
-            }
-        }
+        Ok(Some(Action::ForEach {
+            plan: LoopPlan::Enumerate(IterPlan {
+                bounds: vec![PlanBound {
+                    elem,
+                    sort,
+                    domain: Domain::Set(set),
+                }],
+            }),
+            body: Box::new(body),
+        }))
     }
 
     /// `\E` in an action: each context of the bounds walks the body in TLC's order, its

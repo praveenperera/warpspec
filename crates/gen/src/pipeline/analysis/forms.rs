@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use warpspec_sema::alias::{self, Host as AliasHost, Local, Target as AliasTarget};
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetDef, LetGroup, LocalSlot, OpId, Ops,
     PathEl, VarId,
@@ -325,6 +326,10 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     /// definition of no arguments or an operator argument; none for an evaluated value or
     /// an operator
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)>;
+    /// An alias whose first evaluation cannot have inherited KeepLazy
+    fn eager_alias(&self, _slot: LocalSlot) -> Option<(&'a Expr, Self)> {
+        None
+    }
     /// What a local slot binds for variable-alias resolution
     fn local(&self, slot: LocalSlot) -> Local<'a, Self>;
     /// What is known of the evaluated value `slot` names
@@ -421,6 +426,9 @@ enum Asked {
     /// [`Asked::Computed`], and it computed the domain of every function in it and every set
     /// in a key
     Keyed,
+    /// Every function was built as a value, including functions stored in keys
+    /// and entries. A reducible domain alone does not imply this under KeepLazy
+    Built,
     /// TLC holds every sequence in it as a tuple, which a tuple of names binds, and none as a
     /// function on `1..n`, which it refuses to bind
     Tuples,
@@ -442,6 +450,7 @@ enum Asked {
 pub(crate) struct VarForms<T = Holders> {
     computed: T,
     keyed: T,
+    built: T,
     tuples: T,
     listed: T,
     records: T,
@@ -454,6 +463,7 @@ impl<T> VarForms<T> {
         Self {
             computed: f(Asked::Computed),
             keyed: f(Asked::Keyed),
+            built: f(Asked::Built),
             tuples: f(Asked::Tuples),
             listed: f(Asked::Listed),
             records: f(Asked::Records),
@@ -466,6 +476,7 @@ impl<T> VarForms<T> {
         match asked {
             Asked::Computed => &self.computed,
             Asked::Keyed => &self.keyed,
+            Asked::Built => &self.built,
             Asked::Tuples => &self.tuples,
             Asked::Listed => &self.listed,
             Asked::Records => &self.records,
@@ -525,6 +536,11 @@ impl FormScope<'_> {
 impl VarForms {
     fn holds(&self, v: VarId, asked: Asked) -> bool {
         self.of(asked).vars.get(v.index()).copied().unwrap_or(false)
+    }
+
+    /// Whether every assignment to `v` stores only built functions
+    pub(crate) fn built_functions(&self, v: VarId) -> bool {
+        self.holds(v, Asked::Built)
     }
 
     /// UNCHANGED copies the current variable, including its nested set forms
@@ -758,6 +774,23 @@ impl<'a, 'v> Forms<'a, 'v> {
         depth.checked_sub(1)
     }
 
+    /// A shared name may first be demanded in a receiver, including through
+    /// an argument passed on to another operator. Do not depend on use order
+    fn ordinary_demand(&self, e: &Expr, depth: u32) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        match &e.kind {
+            ExprKind::App(..) | ExprKind::CallLocal(..) => false,
+            ExprKind::Call(_, args) => args.is_empty(),
+            _ => {
+                let mut ordinary = true;
+                e.each_child(&mut |child| ordinary = ordinary && self.ordinary_demand(child, next));
+                ordinary
+            }
+        }
+    }
+
     /// The body `e` stands for with its frames, where it is a definition, an argument, a
     /// name for one, or a frozen variable with a single pure Init expression
     fn follow<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F) -> Option<(&'a Expr, F)> {
@@ -766,7 +799,13 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Fresh(f) if !matches!(self.vars, FormScope::Primed(..)) => {
                 Some((&f.sub, frames.clone()))
             }
+            ExprKind::Let(_, body)
+                if self.asked == Asked::Built && !self.ordinary_demand(e, DEPTH) =>
+            {
+                Some((body, frames.values()))
+            }
             ExprKind::Let(g, body) => Some((body, frames.let_group(g))),
+            ExprKind::Local(slot) if self.asked == Asked::Built => frames.eager_alias(*slot),
             ExprKind::Local(slot) => frames.alias(*slot),
             ExprKind::Var(v) => self
                 .frozen
@@ -782,6 +821,12 @@ impl<'a, 'v> Forms<'a, 'v> {
                 .then(|| {
                     let inner = match args.is_empty() {
                         true => F::global(),
+                        false
+                            if self.asked == Asked::Built
+                                && !self.ordinary_demand(&def.body, DEPTH) =>
+                        {
+                            F::global().values()
+                        }
                         false => F::global().arguments(args, frames),
                     };
                     (&def.body, inner)
@@ -1688,6 +1733,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         let of = |x: &'a Expr| self.settled(x, frames, next);
         let all = |xs: &'a [Expr]| xs.iter().all(&of);
         let tuples = self.asked == Asked::Tuples;
+        let built = self.asked == Asked::Built;
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
         let enum_sets = self.asked == Asked::EnumSets;
         let non_interval = self.asked == Asked::NonInterval;
@@ -1706,14 +1752,16 @@ impl<'a, 'v> Forms<'a, 'v> {
             | ExprKind::Quant(..) => true,
             ExprKind::Const(c) => match self.input.startup.cfg.form(*c) {
                 ConstantForm::Scalar | ConstantForm::ScalarSet => true,
-                ConstantForm::Unknown => !(listed || enum_sets || non_interval),
+                ConstantForm::Unknown => !(built || listed || enum_sets || non_interval),
             },
             ExprKind::Local(slot) => match frames.origin(*slot) {
                 Origin::Unknown => false,
                 // startup keeps the value alone, not how TLC holds a sequence or interval in it
-                Origin::Settled => !(tuples || listed || enum_sets || non_interval),
+                Origin::Settled => !(built || tuples || listed || enum_sets || non_interval),
                 Origin::Constant(props) => match self.asked {
                     Asked::Computed | Asked::Keyed => true,
+                    // a captured scalar cannot contain a lambda
+                    Asked::Built => props.listed,
                     Asked::Tuples => false,
                     Asked::Listed | Asked::Records => props.listed,
                     Asked::EnumSets => props.enum_sets,
@@ -1721,7 +1769,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 },
                 Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
                 Origin::PartOf(u, at) => self.settled_after(u.base, u.earlier, &at, next),
-                Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),
+                Origin::Parameter(body, i) => !built && !self.holders().lost.contains(&(body, i)),
             },
             ExprKind::Var(v) => self.vars.holds(*v, false, self.asked),
             ExprKind::Primed(v) => self.vars.holds(*v, true, self.asked),
@@ -1765,6 +1813,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 Asked::Computed
                 | Asked::Keyed
+                | Asked::Built
                 | Asked::Listed
                 | Asked::Records
                 | Asked::EnumSets => false,
@@ -1782,16 +1831,19 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
             }
             ExprKind::SetMap(body, binds) => self.settled(body, &bound(frames, binds), next),
-            // an application gives the body the argument itself, never the equal member of
-            // the domain
             ExprKind::FuncCons(binds, body) => {
-                let inner = binds.iter().fold(frames.clone(), |f, _| f.values());
                 // over a set TLC keeps, the function keeps it as its domain
                 let computed = |b: &'a Bind| {
                     self.class(&b.set, frames, next).reduces() == Some(true) && of(&b.set)
                 };
                 let keys = match self.asked {
                     Asked::Computed | Asked::EnumSets => true,
+                    // eager construction uses the actual domain members. A later
+                    // application can instead give the body an equal argument
+                    Asked::Built => {
+                        return binds.iter().all(computed)
+                            && self.settled(body, &bound(frames, binds), next);
+                    }
                     // a function of several arguments may give its domain as a product
                     Asked::Keyed => {
                         matches!(binds.as_slice(), [b] if !b.tuple && b.n == 1 && computed(b))
@@ -1811,9 +1863,13 @@ impl<'a, 'v> Forms<'a, 'v> {
                             ) && of(&binds[0].set)
                     }
                 };
+                let inner = binds.iter().fold(frames.clone(), |f, _| f.values());
                 keys && self.settled(body, &inner, next)
             }
-            ExprKind::Field(x, _) | ExprKind::App(x, _) => of(x),
+            // application sets KeepLazy for the entire receiver, even inside a
+            // tuple or record. Field selection passes the current control through
+            ExprKind::App(x, _) => !built && of(x),
+            ExprKind::Field(x, _) => of(x),
             ExprKind::Except(f, ups) => self.settled_after(f, ups, frames, next),
             ExprKind::Builtin(b, args) => match b {
                 B::Plus
@@ -1859,14 +1915,14 @@ impl<'a, 'v> Forms<'a, 'v> {
                     if enum_sets {
                         self.domain_class(&args[0], frames, next) == SetClass::Enumerated
                             && of(&args[0])
-                    } else if listed || non_interval {
+                    } else if built || listed || non_interval {
                         of(&args[0])
                     } else {
                         !tuples && self.settled_as(Asked::Keyed, &args[0], frames, next)
                     }
                 }
                 // the definition's own body gives a bag operation's result
-                B::BagMethod(_) => args.last().is_some_and(of),
+                B::BagMethod(_) => !built && args.last().is_some_and(of),
                 B::BigUnion => {
                     (tuples || non_interval || self.enumerates_sets(&args[0], frames, next))
                         && of(&args[0])
@@ -1930,7 +1986,7 @@ struct Scope<'a>(Option<Rc<(Layer<'a>, Scope<'a>)>>);
 
 #[derive(Clone)]
 enum Layer<'a> {
-    Let(&'a LetGroup),
+    Let(&'a LetGroup, FunctionTarget),
     Arguments(&'a [Expr], Scope<'a>),
     /// The names bound to members of a set
     Members(&'a Expr, Scope<'a>),
@@ -1956,7 +2012,7 @@ impl<'a> Scope<'a> {
 impl<'a> Scope<'a> {
     /// The LET definition taking arguments that `slot` names
     fn definition(&self, slot: LocalSlot) -> Option<&'a LetDef> {
-        let Layer::Let(g) = self.at(slot.depth)?.0.as_ref()?.0 else {
+        let Layer::Let(g, _) = self.at(slot.depth)?.0.as_ref()?.0 else {
             return None;
         };
         g.defs
@@ -1971,7 +2027,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
     }
 
     fn let_group(&self, g: &'a LetGroup) -> Self {
-        self.push(Layer::Let(g))
+        self.push(Layer::Let(g, FunctionTarget::Reduce))
     }
 
     fn arguments(&self, args: &'a [Expr], caller: &Self) -> Self {
@@ -1993,7 +2049,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)> {
         let at = self.at(slot.depth)?;
         match &at.0.as_ref()?.0 {
-            Layer::Let(g) => {
+            Layer::Let(g, _) => {
                 let d = g.defs.get(slot.idx as usize)?;
                 (d.params.is_empty() && !d.recursive).then(|| (&d.body, at.clone()))
             }
@@ -2006,6 +2062,13 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
         }
     }
 
+    fn eager_alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)> {
+        match self.at(slot.depth)?.0.as_ref()?.0 {
+            Layer::Let(_, FunctionTarget::Reduce) | Layer::Arguments(..) => self.alias(slot),
+            _ => None,
+        }
+    }
+
     fn local(&self, slot: LocalSlot) -> Local<'a, Self> {
         let Some(at) = self.at(slot.depth) else {
             return Local::Value;
@@ -2014,7 +2077,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             return Local::Value;
         };
         match &node.0 {
-            Layer::Let(g) => g
+            Layer::Let(g, _) => g
                 .defs
                 .get(slot.idx as usize)
                 .map_or(Local::Value, |d| Local::Let(d, at.clone())),
@@ -2034,7 +2097,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             Some((Layer::Updated(u, at), _)) => Origin::PartOf(*u, at.clone()),
             Some((Layer::Parameters(body), _)) => Origin::Parameter(*body, slot.idx),
             Some((Layer::Constants(props), _)) => Origin::Constant(*props),
-            Some((Layer::Let(_) | Layer::Arguments(..) | Layer::Values, _)) | None => {
+            Some((Layer::Let(..) | Layer::Arguments(..) | Layer::Values, _)) | None => {
                 Origin::Unknown
             }
         }
@@ -2376,7 +2439,7 @@ impl<'a> Forms<'a, '_> {
             ExprKind::FuncSet(d, r) => {
                 let keys = match self.asked {
                     Asked::Computed | Asked::EnumSets => true,
-                    Asked::Keyed => of(d),
+                    Asked::Keyed | Asked::Built => of(d),
                     Asked::Tuples => self.no_sequence(d),
                     Asked::Listed => self.class(d, frames, next) == SetClass::Enumerated && of(d),
                     Asked::Records => false,
@@ -2436,6 +2499,7 @@ impl<'a> Scan<'a> {
                 Asked::Listed,
                 Asked::Records,
                 Asked::Keyed,
+                Asked::Built,
                 Asked::Computed,
                 Asked::Tuples,
             ] {
@@ -2468,6 +2532,7 @@ impl<'a> Scan<'a> {
         let held = match asked {
             Asked::Computed => &mut all.computed,
             Asked::Keyed => &mut all.keyed,
+            Asked::Built => &mut all.built,
             Asked::Tuples => &mut all.tuples,
             Asked::Listed => &mut all.listed,
             Asked::Records => &mut all.records,
@@ -2521,7 +2586,8 @@ impl<'a> Scan<'a> {
 
     /// Visits the definitions of `g`, giving the frames the names inside it are read in
     fn group(&mut self, g: &'a LetGroup, scope: &Scope<'a>) -> Scope<'a> {
-        let inner = scope.let_group(g);
+        // a name captured from an enclosing action may already have been read
+        let inner = scope.push(Layer::Let(g, FunctionTarget::KeepLazy));
         for d in &g.defs {
             match d.params.is_empty() {
                 true => self.visit(&d.body, &inner),

@@ -1140,3 +1140,237 @@ V == f",
         }
     }
 }
+
+#[test]
+fn dependent_initial_bindings_leave_room_for_independent_loops() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE";
+    // TLC counts every initial candidate, including those dropped by Limit
+    for (name, body, cfg, initial, distinct) in [
+        (
+            "InitSpeculativeBurn",
+            r"VARIABLES a, b, c
+Init == a \in 1..2 /\ b \in 1..200 /\ c \in 1..200 /\ a = 1
+Next == UNCHANGED <<a, b, c>>",
+            cfg,
+            40_000,
+            40_000,
+        ),
+        (
+            "InitShareRetryBurn",
+            r"VARIABLES a, b, c, d, e, f, g
+Init == a \in 1..2 /\ b \in 1..8 /\ c \in 1..8 /\ d \in 1..8
+                   /\ e \in 1..8 /\ f \in 1..8 /\ g \in 1..8 /\ a = 1
+Next == UNCHANGED <<a, b, c, d, e, f, g>>",
+            cfg,
+            262_144,
+            262_144,
+        ),
+        (
+            "InitConstraintBurn",
+            r"VARIABLES a, b, c
+Init == a \in 1..2 /\ b \in 1..200 /\ c \in 1..200
+Limit == a = 1
+Next == UNCHANGED <<a, b, c>>",
+            "INIT Init\nNEXT Next\nCONSTRAINT Limit\nCHECK_DEADLOCK FALSE",
+            80_000,
+            40_000,
+        ),
+        // the first trial spends its allowance on an unreachable branch.
+        // with static members, the fallback never visits that branch
+        (
+            "FalseBranch",
+            r"VARIABLES a, b, c
+Init == a \in 1..257 /\ IF a % 300 = 0 THEN b \in 1..250 /\ c \in 1..250 /\ a = 1 ELSE b = 0 /\ c = 0
+Next == UNCHANGED <<a, b, c>>",
+            cfg,
+            257,
+            257,
+        ),
+    ] {
+        let spec = write(&Case { name, body, cfg }, dir.path());
+        let out = Command::new(binary())
+            .args([
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                "1",
+                "--json",
+                "--cache-dir",
+            ])
+            .arg(dir.path())
+            .arg(spec)
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{name}: {v}");
+        assert_eq!(v["result"], "ok", "{name}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+        let stats = &v["stats"];
+        assert_eq!(stats["init_generated"], initial, "{name}: {v}");
+        assert_eq!(stats["generated"], initial + distinct, "{name}: {v}");
+        assert_eq!(stats["distinct"], distinct, "{name}: {v}");
+        assert_eq!(stats["depth"], 1, "{name}: {v}");
+    }
+}
+
+#[test]
+fn shared_initial_bindings_keep_the_outer_member_slowest() {
+    let case = Case {
+        name: "Ordered",
+        body: r"VARIABLES x, y, z
+Row == x \in 1..193 /\ y \in 1..211 /\ z \in 0..1
+Init == Row \/ (x = 1 /\ y = 1 /\ z = 0) \/ (x = 1 /\ y = 2 /\ z = 2) \/ x = 1 \div 0
+Keep == z # 2
+TypeOK == x \in 1..193 /\ y \in 1..211 /\ z \in 0..2
+Next == UNCHANGED <<x, y, z>>",
+        cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK",
+    };
+    let target = CompileTarget::Cpu(EffectGrant::Denied);
+    let init = evidence(&case, target).unwrap();
+    assert_eq!(init.generated, 81_448);
+    assert_eq!(init.distinct(), 81_446);
+    assert_eq!(init.pruned.len(), 1);
+    assert_eq!(init.pruned[0].at, 81_447);
+    let InitEnd::Fault(fault) = init.end else {
+        panic!("missing final fault")
+    };
+    assert_eq!(fault.after, 81_448);
+    assert_eq!(fault.stage, InitStage::Init);
+    assert_eq!(fault.fault, FaultKind::ModuleError);
+    let pkg = package(&case, target).unwrap();
+    let mut rows = init.words.chunks_exact(init.state_words);
+    for x in 1..=193 {
+        for y in 1..=211 {
+            for z in 0..=1 {
+                let row = rows.next().unwrap();
+                let values = [0, 1, 2].map(|i| pkg.layout().decode_var(row, i).unwrap());
+                assert_eq!(values, [x, y, z].map(warpspec_trace::Val::Int));
+            }
+        }
+    }
+    assert_eq!(rows.next(), Some(&init.words[..init.state_words]));
+    assert_eq!(rows.next(), None);
+}
+
+#[test]
+fn each_initial_write_precedes_the_print_of_its_value() {
+    let case = Case {
+        name: "WritePrint",
+        body: r"VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == x \in 1..3 /\ TLCSet(1, x) /\ PrintT(x)
+Next == UNCHANGED x",
+        cfg: "INIT Init\nNEXT Next",
+    };
+    let init = evidence(&case, CompileTarget::Cpu(EffectGrant::Runtime)).unwrap();
+    assert_eq!(init.end, InitEnd::Complete);
+    assert_eq!(init.generated, 3);
+    assert_eq!(init.start.len(), 6);
+    for ((at, expected), actions) in [(0, 1), (1, 2), (2, 3)]
+        .into_iter()
+        .zip(init.start.as_chunks::<2>().0)
+    {
+        let [
+            (
+                write,
+                InitAction::WriteRegister {
+                    key: StartupRegister::Index(1),
+                    value,
+                },
+            ),
+            (print, InitAction::PrintT { value: shown }),
+        ] = actions
+        else {
+            panic!("expected a write and print at {at}")
+        };
+        assert_eq!((*write, *print), (InitEffect::Own(at), InitEffect::Own(at)));
+        assert_eq!(as_int(&Reader, value).unwrap(), expected);
+        assert_eq!(shown, value);
+    }
+}
+
+#[test]
+fn unreachable_writes_leave_every_initial_row_at_the_startup_value() {
+    let case = Case {
+        name: "DiscardedRegWritePass",
+        body: r"VARIABLES x, y
+ASSUME TLCSet(1, 0)
+Init == x \in 1..257 /\ (IF x = 0 THEN TLCSet(1, 1) ELSE TRUE) /\ y = TLCGet(1)
+Next == UNCHANGED <<x, y>>
+Inv == y = 1",
+        cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    };
+    for grant in [EffectGrant::Denied, EffectGrant::Runtime] {
+        let target = CompileTarget::Cpu(grant);
+        let init = evidence(&case, target).unwrap();
+        assert_eq!(init.end, InitEnd::Complete);
+        assert!(init.start.is_empty());
+        assert_eq!(init.generated, 257);
+        assert_eq!(init.distinct(), 257);
+        let pkg = package(&case, target).unwrap();
+        let mut rows = init.words.chunks_exact(init.state_words);
+        for x in 1..=257 {
+            let row = rows.next().unwrap();
+            let values = [0, 1].map(|i| pkg.layout().decode_var(row, i).unwrap());
+            assert_eq!(values, [x, 0].map(warpspec_trace::Val::Int));
+        }
+        assert_eq!(rows.next(), None);
+    }
+}
+
+#[test]
+fn unreachable_register_reads_allow_runtime_effects_in_next() {
+    for case in [
+        Case {
+            name: "DiscardedRead",
+            body: r"VARIABLES x, y
+ASSUME TLCSet(1, 0)
+Init == x \in 1..257 /\ y = IF x = 0 THEN TLCGet(1) ELSE 0
+Next == TLCSet(1, 1) /\ UNCHANGED <<x, y>>
+Inv == y = 0",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+        },
+        Case {
+            name: "DeadConstraint",
+            body: r"VARIABLES x, y
+ASSUME TLCSet(1, 0)
+Init == x \in 1..257 /\ y = 0
+Keep == IF x = 0 THEN TLCGet(1) = 0 ELSE TRUE
+Next == PrintT(x) /\ FALSE /\ UNCHANGED <<x, y>>
+Inv == y = 0",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE",
+        },
+    ] {
+        let pkg = package(&case, CompileTarget::Cpu(EffectGrant::Runtime)).unwrap();
+        let meta = &pkg.lir().unwrap().meta;
+        assert!(meta.runtime);
+        assert_eq!(meta.init_generated, 257);
+        assert!(!meta.recovery.as_ref().unwrap().init_reads);
+    }
+}
+
+#[test]
+fn a_folded_register_read_prevents_shared_expansion() {
+    let case = Case {
+        name: "ReadRegister",
+        body: r"VARIABLES x, y, z
+Row == x \in 1..193 /\ y \in 1..211 /\ z \in 0..1
+ASSUME TLCSet(1, 0)
+Init == Row /\ TLCGet(1) = 0
+Keep == z # 2
+TypeOK == x \in 1..193 /\ y \in 1..211 /\ z \in 0..2
+Next == UNCHANGED <<x, y, z>>",
+        cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK",
+    };
+    let result = evidence(&case, CompileTarget::Cpu(EffectGrant::Runtime));
+    assert!(
+        matches!(
+            result,
+            Err(LowerError::Declined(DeclineReason::Expansion(_)))
+        ),
+        "{result:?}"
+    );
+}

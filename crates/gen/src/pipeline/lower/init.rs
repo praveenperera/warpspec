@@ -18,11 +18,11 @@ use std::collections::HashSet;
 
 use warpspec_abi::{FaultKind, InitEffect};
 pub use warpspec_lir::meta::InitEmission;
-use warpspec_value::ResourceStop;
 use warpspec_value::canon::CanonValue;
 
 use super::rep::Universes;
 use super::state::Field;
+use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::core_ir::{InitAction, InitDecision, InitEvent, VerifiedProgram};
 use crate::pipeline::types::{DeclineReason, FaultSite, FaultSiteId};
 
@@ -158,10 +158,6 @@ pub struct PrunedInit {
     pub vals: Vec<CanonValue>,
 }
 
-/// The most initial states a module lists, past which a search that generates them as it runs
-/// is the better engine
-const MAX_INIT_STATES: u64 = 1 << 20;
-
 struct Packer<'a> {
     fields: &'a [Field],
     u: &'a Universes,
@@ -171,15 +167,6 @@ struct Packer<'a> {
 
 impl Packer<'_> {
     fn event(&mut self, event: InitEvent) -> Result<(), DeclineReason> {
-        if self.out.generated > MAX_INIT_STATES {
-            return Err(DeclineReason::ResourceLimit {
-                expr: None,
-                stop: ResourceStop::TooLarge {
-                    what: "the initial states",
-                    size: self.out.generated,
-                },
-            });
-        }
         let at = u32::try_from(self.out.generated).map_err(|_| DeclineReason::LayoutLimit {
             var: None,
             why: "more initial states than a place holds".into(),
@@ -267,7 +254,8 @@ pub(crate) fn states(
     fields: &[Field],
     u: &Universes,
     state_words: usize,
-) -> Result<InitStates, DeclineReason> {
+    control: Polling<'_>,
+) -> Result<InitStates, ControlledError> {
     let mut packer = Packer {
         fields,
         u,
@@ -282,6 +270,6 @@ pub(crate) fn states(
             state_words,
         },
     };
-    program.init_events(|event| packer.event(event))?;
+    program.init_events(control, |event| packer.event(event))?;
     Ok(packer.out)
 }

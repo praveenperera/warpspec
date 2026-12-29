@@ -1631,3 +1631,83 @@ Inv == [i \in 2..1 |-> x] \notin [a: {0}]
         audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x":"0"})]),
     );
 }
+
+#[test]
+fn interval_product_domains_precede_ordered_range_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, inv, exit) in [
+        (
+            "TupleDomains",
+            r"/\ f \in [(1..2) \X (1..3) -> 2..5]
+       /\ f \in [{2,1} \X (1..3) -> 2..5]
+       /\ f \notin [(1..2) \X (2..1) -> BOOLEAN]
+       /\ f \notin [(1..2) \X (1..3) -> 2..4]
+       /\ f \notin [(1..2) \X (1..2) -> SUBSET {1}]",
+            0,
+        ),
+        ("TupleRange", r"f \in [(1..2) \X (1..3) -> SUBSET {1}]", 75),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals
+VARIABLE f
+Init == f = [i \in 1..2, j \in 1..3 |-> i + j]
+Next == UNCHANGED f
+Inv == {inv}
+===="
+        );
+        check_every_mode(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            |at, code, v| {
+                assert_eq!(code, Some(exit), "{at}: {v}");
+                if exit == 0 {
+                    Answer::new(0, (1, 2, 1)).assert(at, code, v);
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                } else {
+                    assert_eq!(v["result"], "error", "{at}: {v}");
+                    assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+                    let totals = crate::harness::closing(v);
+                    for key in ["generated", "distinct", "depth", "queue"] {
+                        assert_eq!(totals[key], 1, "{at}: {v}");
+                    }
+                    let trace = v["trace"].as_array().unwrap();
+                    assert_eq!(trace.len(), 1);
+                    assert_eq!(
+                        trace[0]["vars"]["f"],
+                        json!([
+                            [[1, 1], 2],
+                            [[1, 2], 3],
+                            [[1, 3], 4],
+                            [[2, 1], 3],
+                            [[2, 2], 4],
+                            [[2, 3], 5]
+                        ])
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn btree_checks_all_invariants_on_the_jit() {
+    let root = crate::harness::repo().join("corpus/examples/specifications");
+    if !root.is_dir() {
+        eprintln!("skipped: no corpus/examples checkout");
+        return;
+    }
+    let path = root.join("btree/MCbtree");
+    let (code, v) = crate::support::check(
+        &path.with_extension("tla"),
+        &path.with_extension("cfg"),
+        "jit",
+        &["--threads".into(), "4".into()],
+    );
+    Answer::new(0, (374_727, 2_820_091, 38)).assert("MCbtree", code, &v);
+    assert_eq!(v["result"], "ok");
+    assert_eq!(v["stats"]["init_generated"], 1);
+    assert_eq!(v["cpu_backend"], "jit");
+}
