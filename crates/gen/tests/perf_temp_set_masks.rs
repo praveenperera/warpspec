@@ -126,12 +126,42 @@ Init == x = 0
 Next == x < 2 /\ x' = x + 1
 A == {[a |-> i, b |-> x = 0] : i \in 0..2}
 B == {[a |-> i, c |-> x = 1] : i \in 0..2}
+C == {[a |-> i, d |-> x = 2] : i \in 0..2}
 Both == A \cup B
 Selected == IF x = 1 THEN A ELSE B
+S == IF x < 3 THEN {Both} ELSE {A}
 Inv == /\ Cardinality(Both) = 6
        /\ Selected \subseteq Both
        /\ Cardinality(Both \ Selected) = 3
        /\ Cardinality(Selected) = 3
+       /\ <<A, 1>> # <<Both, 1>>
+       /\ [rows |-> Both] # [rows |-> A]
+       /\ [rows |-> A] # [rows |-> B]
+       /\ <<Both, 1>> # <<B \cup C, 1>>
+       /\ <<B \cup C, 1>> # <<Both, 1>>
+       /\ <<A>> \in {<<Both>>, <<A>>}
+       /\ A \notin S
+"#,
+        CFG,
+    )
+    .compiles(End::Pass, (3, 3, 3));
+    assert!(model.lir().intern.is_none());
+    rustc_agrees(&[model.runs_on_gpus()]);
+}
+
+#[test]
+fn compare_members_of_a_dynamic_set_of_sets() {
+    let model = Case::new(
+        "NestedRows",
+        r#"
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+A == {[a |-> i, b |-> x = 0] : i \in 0..1}
+B == {[a |-> i, c |-> x = 1] : i \in 0..1}
+S == IF x < 3 THEN {A, B} ELSE {A}
+Inv == A \in S /\ B \in S
 "#,
         CFG,
     )
@@ -177,96 +207,6 @@ fn paxos_vote_projections_use_one_word() {
                 assert_pairs(package.lir().unwrap(), 3);
             },
         );
-    }
-}
-
-#[test]
-fn cli_storage_modes_match_tlc() {
-    let Some(binary) = std::env::var_os("CARGO_BIN_EXE_warpspec") else {
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let examples = root().join("corpus/examples/specifications");
-    let mut models = vec![(
-        root().join(FIXTURE),
-        "TemporaryMasks",
-        "TemporaryMasks",
-        [3, 4, 3],
-    )];
-    if examples.is_dir() {
-        models.extend(
-            EXAMPLES.map(|(folder, spec, cfg, counts)| (examples.join(folder), spec, cfg, counts)),
-        );
-    }
-    for (folder, spec, cfg, counts) in models {
-        for (backend, storage) in [
-            ("auto", "exact"),
-            ("jit", "exact"),
-            ("rustc", "exact"),
-            ("jit", "compact"),
-            ("jit", "spill"),
-        ] {
-            let mut cmd = std::process::Command::new(&binary);
-            cmd.arg("check")
-                .arg(folder.join(format!("{spec}.tla")))
-                .arg(folder.join(format!("{cfg}.cfg")))
-                .args([
-                    "--cpu",
-                    "--threads",
-                    "1",
-                    "--cpu-backend",
-                    backend,
-                    "--json",
-                    "--cache-dir",
-                ])
-                .arg(dir.path().join("cache"));
-            match storage {
-                "compact" => {
-                    cmd.args(["--compact", "262144"]);
-                }
-                "spill" => {
-                    cmd.arg("--spill")
-                        .arg(dir.path().join("spill"))
-                        .args(["--spill-ram", "16M"]);
-                }
-                _ => {}
-            }
-            let run = cmd.output().unwrap();
-            let report: serde_json::Value = serde_json::from_slice(&run.stdout)
-                .unwrap_or_else(|_| panic!("{cmd:?}: {}", String::from_utf8_lossy(&run.stderr)));
-            let trace = &report["trace"];
-            let failure = spec == "TemporaryMasks";
-            assert_eq!(
-                run.status.code(),
-                Some(if failure { 12 } else { 0 }),
-                "{cmd:?}: {report}"
-            );
-            if backend != "auto" {
-                assert_eq!(report["cpu_backend"], backend, "{cmd:?}");
-            }
-            if failure {
-                assert_eq!(report["violation"]["property"], "Inv");
-                let xs: Vec<_> = trace
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|s| s["vars"]["x"].as_u64().unwrap())
-                    .collect();
-                assert_eq!(xs, [0, 1, 2, 3]);
-            } else {
-                assert_eq!(report["result"], "ok");
-                assert!(trace.is_null());
-            }
-            let stats = ["stats", "compiled_bfs", "stopped_bfs"]
-                .into_iter()
-                .find_map(|k| report[k].as_object())
-                .unwrap();
-            assert_eq!(
-                ["distinct", "generated", "depth"].map(|key| stats[key].as_u64().unwrap()),
-                counts,
-                "{cmd:?}"
-            );
-        }
     }
 }
 

@@ -1954,10 +1954,8 @@ impl ValInfo {
                 (lo <= hi && hi.abs_diff(lo) < INT_SET as u32)
                     .then(|| (lo..=hi).map(|i| tree.int(i)).collect())
             }
-            (Sort::Model | Sort::Str | Sort::Symbol, Self::Atom(Some(values))) => {
-                Some(values.clone())
-            }
-            (Sort::Model | Sort::Str | Sort::Symbol, _) => {
+            (Sort::Model | Sort::Str, Self::Atom(Some(values))) => Some(values.clone()),
+            (Sort::Model | Sort::Str, _) => {
                 let values = u.values(Kind::of(sort)?);
                 (values.len() <= INT_SET).then(|| values.to_vec())
             }
@@ -3459,13 +3457,14 @@ impl Universes {
             }
         });
         // sets of integers are lists unless every integer any of them may hold is known
-        let listed_ints = layout.lists_integers();
-        if let Some(ints) = integers.filter(|_| !listed_ints && layout.view.is_none()) {
+        let allow_ints = layout.view.is_none() && !layout.lists_integers();
+        if let Some(ints) = integers.filter(|_| allow_ints) {
             let ints = ints.iter().map(|i| tree.int(*i));
             domains.push((Sort::Int, ints.collect(), Domain::Known));
         }
         for (elem, info) in bounds {
-            if domains.iter().any(|(s, ..)| s == &elem)
+            if (elem == Sort::Int && !allow_ints)
+                || domains.iter().any(|(s, ..)| s == &elem)
                 || Kind::of(&elem)
                     .is_some_and(|k| k != Kind::Int && self.values(k).len() <= MAX_UNIVERSE)
             {
@@ -3979,6 +3978,16 @@ impl SetRooms {
     }
 }
 
+fn variant_domain(
+    ranks: impl Iterator<Item = Option<u32>>,
+) -> Result<(usize, Vec<u32>), DeclineReason> {
+    let mut ranks = ranks
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| unsupported("missing variant field rank".into()))?;
+    ranks.sort_unstable();
+    Ok((ranks.len(), ranks))
+}
+
 fn variant_names(sort: &Sort) -> Vec<&String> {
     match sort {
         Sort::Variants(rows) => rows
@@ -4082,11 +4091,25 @@ pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
 /// Widest common register form of `ra` and `rb` so neither operand narrows. `allow_handle` is
 /// true only when both operands are dynamic, so a static mixed-type constant does not promote
 /// to `Rep::Handle` without an arena
-pub(super) fn meet_rep(ra: Rep, rb: Rep, allow_handle: bool) -> Rep {
+pub(super) fn meet_rep(
+    u: &Universes,
+    tree: &Tree,
+    ra: Rep,
+    rb: Rep,
+    allow_handle: bool,
+) -> LR<Rep> {
     if ra == rb {
-        return ra;
+        return Ok(ra);
     }
-    match (ra, rb) {
+    let meet = |a, b| meet_rep(u, tree, a, b, allow_handle);
+    let members = |id| -> LR<Rep> {
+        let domain = u.universe(id);
+        Ok(Rep::Members(
+            Box::new(domain.rep().clone()),
+            index(domain.len())?,
+        ))
+    };
+    Ok(match (ra, rb) {
         (Rep::Atom(Kind::Symbol), Rep::Atom(_)) | (Rep::Atom(_), Rep::Atom(Kind::Symbol)) => {
             Rep::Atom(Kind::Symbol)
         }
@@ -4095,35 +4118,42 @@ pub(super) fn meet_rep(ra: Rep, rb: Rep, allow_handle: bool) -> Rep {
         // `Sort::Bottom` elements of empty sets and sequences pad as `Rep::Bool`, so a
         // non-Bool sibling supplies the real element form
         (Rep::Bool, other) if !matches!(other, Rep::Handle) => other,
-        (Rep::Record(_), rb @ Rep::Variants(_)) | (rb @ Rep::Variants(_), Rep::Record(_)) => rb,
-        (Rep::Members(..), rb @ Rep::Mask(_)) | (rb @ Rep::Mask(_), Rep::Members(..)) => rb,
+        (Rep::Mask(a), Rep::Mask(b)) => {
+            if u.universe(a).covers(u.universe(b)) {
+                Rep::Mask(a)
+            } else if u.universe(b).covers(u.universe(a)) {
+                Rep::Mask(b)
+            } else {
+                meet(members(a)?, members(b)?)?
+            }
+        }
+        (Rep::Mask(id), list @ Rep::Members(..)) => meet(members(id)?, list)?,
+        (list @ Rep::Members(..), Rep::Mask(id)) => meet(list, members(id)?)?,
         (Rep::Tuple(ts), Rep::Seq(e, spec)) | (Rep::Seq(e, spec), Rep::Tuple(ts)) => {
             let cap = spec.cap.max(u32::try_from(ts.len()).unwrap_or(u32::MAX));
-            let elem = ts
-                .into_iter()
-                .fold(*e, |acc, r| meet_rep(acc, r, allow_handle));
+            let elem = ts.into_iter().try_fold(*e, meet)?;
             Rep::Seq(Box::new(elem), SeqSpec::unpacked(cap))
         }
         (Rep::Seq(ae, aspec), Rep::Seq(be, bspec)) => {
             if aspec.cap == 0 && bspec.pack.is_some() && (*ae == *be || *ae == Rep::Bool) {
-                return Rep::Seq(be, bspec);
+                return Ok(Rep::Seq(be, bspec));
             }
             if bspec.cap == 0 && aspec.pack.is_some() && (*ae == *be || *be == Rep::Bool) {
-                return Rep::Seq(ae, aspec);
+                return Ok(Rep::Seq(ae, aspec));
             }
             Rep::Seq(
-                Box::new(meet_rep(*ae, *be, allow_handle)),
+                Box::new(meet(*ae, *be)?),
                 SeqSpec::unpacked(aspec.cap.max(bspec.cap)),
             )
         }
         (Rep::Members(ae, ac), Rep::Members(be, bc)) => {
-            Rep::Members(Box::new(meet_rep(*ae, *be, allow_handle)), ac.max(bc))
+            Rep::Members(Box::new(meet(*ae, *be)?), ac.max(bc))
         }
         (Rep::Tuple(xs), Rep::Tuple(ys)) if xs.len() == ys.len() => Rep::Tuple(
             xs.into_iter()
                 .zip(ys)
-                .map(|(x, y)| meet_rep(x, y, allow_handle))
-                .collect(),
+                .map(|(x, y)| meet(x, y))
+                .collect::<LR<_>>()?,
         ),
         (Rep::Record(xs), Rep::Record(ys))
             if xs.len() == ys.len() && xs.iter().zip(&ys).all(|((a, _), (b, _))| a == b) =>
@@ -4131,12 +4161,38 @@ pub(super) fn meet_rep(ra: Rep, rb: Rep, allow_handle: bool) -> Rep {
             Rep::Record(
                 xs.into_iter()
                     .zip(ys)
-                    .map(|((n, x), (_, y))| (n, meet_rep(x, y, allow_handle)))
-                    .collect(),
+                    .map(|((n, x), (_, y))| Ok((n, meet(x, y)?)))
+                    .collect::<LR<_>>()?,
             )
         }
+        (a @ (Rep::Record(_) | Rep::Variants(_)), b @ (Rep::Record(_) | Rep::Variants(_))) => {
+            let rows = |r| {
+                if let Rep::Variants(rows) = r {
+                    rows
+                } else {
+                    vec![r]
+                }
+            };
+            let mut cases = BTreeMap::new();
+            for row in rows(a).into_iter().chain(rows(b)) {
+                let Rep::Record(fields) = &row else {
+                    return super::stop::bug("a variant without a record");
+                };
+                let key = variant_domain(
+                    fields
+                        .iter()
+                        .map(|(name, _)| tree.names().get(name).map(|n| n.rank())),
+                )?;
+                let merged = match cases.remove(&key) {
+                    Some(prev) => meet(prev, row)?,
+                    None => row,
+                };
+                cases.insert(key, merged);
+            }
+            Rep::Variants(cases.into_values().collect())
+        }
         (ra, _) => ra,
-    }
+    })
 }
 
 /// The temporaries of `p` read only as the set of a membership test
@@ -4464,20 +4520,14 @@ impl Rep {
             Sort::Variants(rows) => {
                 let mut cases = Vec::new();
                 for fields in rows {
-                    let mut domain = Vec::new();
-                    for name in fields.keys() {
-                        let Some(i) = u
-                            .strs
-                            .iter()
-                            .position(|v| matches!(v.node(), Node::Str(s) if s.as_str() == name))
-                        else {
-                            return Err(unsupported("missing variant field rank".into()));
-                        };
-                        domain.push(i);
-                    }
-                    domain.sort_unstable();
+                    let domain = variant_domain(fields.keys().map(|name| {
+                        u.strs.iter().find_map(|v| {
+                            let Node::Str(s) = v.node() else { return None };
+                            (s.as_str() == name).then(|| s.rank())
+                        })
+                    }))?;
                     cases.push((
-                        (domain.len(), domain),
+                        domain,
                         Self::shape(&Sort::Record(fields.clone()), u, copies, width)?,
                     ));
                 }

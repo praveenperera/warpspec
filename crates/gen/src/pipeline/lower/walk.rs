@@ -2047,11 +2047,9 @@ impl<'m> Ctx<'m> {
             (Rep::Record(fs), Rep::Record(gs))
                 if fs.len() == gs.len() && fs.iter().zip(gs).all(|((a, _), (b, _))| a == b) =>
             {
-                let field_sorts = if let Sort::Record(map) = sort {
-                    Some(map)
-                } else {
-                    None
-                };
+                let field_sorts = sorts::rows(sort)
+                    .iter()
+                    .find(|row| row.keys().eq(fs.iter().map(|(name, _)| name)));
                 let mut parts = Vec::with_capacity(fs.len());
                 for (i, ((name, fr), (_, gr))) in fs.iter().zip(gs).enumerate() {
                     let fsort = field_sorts
@@ -2087,6 +2085,22 @@ impl<'m> Ctx<'m> {
                 };
                 let coerced = self.coerce_in(b, val, from, sort, &rows[i])?;
                 Ok(Rep::variant(rows, i, coerced, u)?)
+            }
+            (Rep::Variants(rows), Rep::Variants(_)) => {
+                let src = b.share("variant", val)?;
+                let out = b.let_val("widened", rep.zero(u)?)?;
+                for (i, row) in rows.iter().enumerate() {
+                    let tag = StagedVal::u32(super::rep::index(i)?);
+                    let active = src.clone().field(0)?.eq(tag)?;
+                    let value = src.clone().field(super::rep::index(i + 1)?)?;
+                    carry(|held| {
+                        b.if_then(active, |b| {
+                            let item = held.hold(self.coerce_in(b, value, row, sort, rep))?;
+                            b.assign_local(&out, item)
+                        })
+                    })?;
+                }
+                Ok(out.get())
             }
             (Rep::Tuple(rs), Rep::Seq(e, spec)) if rs.len() <= spec.cap as usize => {
                 let elem_sorts = if let Sort::Tuple(xs) = sort {
@@ -2319,21 +2333,28 @@ impl<'m> Ctx<'m> {
         ]))
     }
 
-    /// The common register form of two operands, from whichever is computed at run time. Of
-    /// two computed at run time, a record and the alternatives it is one of meet as the
-    /// alternatives, whichever side holds them
     fn pair_rep(&self, a: &CoreVal, b: &CoreVal) -> LR<Rep> {
+        let left = self.rep_of(a)?;
+        let right = self.rep_of(b)?;
+        let fits = |set: &CoreVal, mask: &Rep| -> LR<bool> {
+            Ok(match set {
+                CoreVal::Static(c) => mask.konst(c, self.u())?.is_some(),
+                CoreVal::Dynamic(_, sort) => matches!(sort, Sort::Set(e) if **e == Sort::Bottom),
+            })
+        };
+        match (&left, &right) {
+            (Rep::Mask(_), Rep::Members(..)) if fits(b, &left)? => Ok(left),
+            (Rep::Members(..), Rep::Mask(_)) if fits(a, &right)? => Ok(right),
+            _ => self.comparison_rep(a, left, b, right),
+        }
+    }
+
+    fn comparison_rep(&self, a: &CoreVal, left: Rep, b: &CoreVal, right: Rep) -> LR<Rep> {
+        let meet = |a, b, allow_handle| meet_rep(self.u(), self.l.tree, a, b, allow_handle);
         match (a, b) {
-            (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
-                Ok(meet_rep(self.rep_of(a)?, self.rep_of(b)?, true))
-            }
-            (CoreVal::Dynamic(..), CoreVal::Static(_)) => {
-                Ok(meet_rep(self.rep_of(a)?, self.rep_of(b)?, false))
-            }
-            (CoreVal::Static(_), CoreVal::Dynamic(..)) => {
-                Ok(meet_rep(self.rep_of(b)?, self.rep_of(a)?, false))
-            }
-            _ => self.rep_of(a),
+            (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => meet(left, right, true),
+            (CoreVal::Static(_), CoreVal::Dynamic(..)) => meet(right, left, false),
+            _ => meet(left, right, false),
         }
     }
 
@@ -3736,21 +3757,7 @@ impl<'m> Ctx<'m> {
                     return Ok(mask::has(&r, self.operand(y, &r)?, &at)?);
                 }
                 if let Rep::Members(e, _) = &r {
-                    let rx = self.rep_of(x)?;
-                    let cmp = match (x, y) {
-                        (CoreVal::Dynamic(..), CoreVal::Dynamic(..)) => {
-                            meet_rep(rx, (**e).clone(), true)
-                        }
-                        (CoreVal::Dynamic(..), CoreVal::Static(_)) => {
-                            meet_rep(rx, (**e).clone(), false)
-                        }
-                        (CoreVal::Static(_), CoreVal::Dynamic(..)) => {
-                            meet_rep((**e).clone(), rx, false)
-                        }
-                        (CoreVal::Static(_), CoreVal::Static(_)) => {
-                            meet_rep(rx, (**e).clone(), false)
-                        }
-                    };
+                    let cmp = self.comparison_rep(x, self.rep_of(x)?, y, (**e).clone())?;
                     let item = self.operand_in(b, x, &cmp)?;
                     let sv = self.operand_in(b, y, &r)?;
                     let set = b.let_val("haystack", sv)?;

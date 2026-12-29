@@ -605,6 +605,12 @@ impl Universe {
         self.values.len()
     }
 
+    /// Both domains are in TLC order, so containment is a subsequence check.
+    pub(super) fn covers(&self, other: &Self) -> bool {
+        let mut values = self.values.iter();
+        other.len() <= self.len() && other.values.iter().all(|v| values.any(|x| x == v))
+    }
+
     /// The position of `v`, none for no member
     pub fn position(&self, v: &CanonValue) -> Option<usize> {
         self.values.iter().position(|x| x == v)
