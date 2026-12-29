@@ -443,14 +443,17 @@ impl CheckMode {
             ],
             // DFID refuses liveness before it can call addInitState
             Self::Dfid => &[Constraint, Seen, Invariant, InitialProperty],
-            // `Simulator.simulate`: `isValid` over the invariants (offset 153), then
-            // `isInModel` (251). TLC omits `getImpliedInits`, which silently passes specs
-            // whose initial `PROPERTY` is false; check initial properties before `CONSTRAINT`
-            // so simulation never publishes TLC's missed violation as a pass
-            Self::Simulate | Self::Generate => &[Invariant, InitialProperty, Constraint],
+            // `Simulator.simulate`: `isValid` (153), then `isInModel` (251).
+            Self::Simulate | Self::Generate => &[Invariant, Constraint],
             // the CONSTRAINT filtered the candidates already (`crates/host/src/conform.rs`)
             Self::Conform => &[TemporalInitAtoms, Invariant, InitialProperty],
         }
+    }
+
+    /// TLC omits initial properties in simulation. Check them on the retained
+    /// states only after the entire batch has passed invariants and constraints.
+    pub const fn retained_init_properties(self) -> bool {
+        self.simulates()
     }
 
     /// The steps TLC takes on each successor of a state it expands, in order
@@ -686,9 +689,9 @@ impl Standing {
     }
 }
 
-/// Runs `checks` on an initial state in `mode`'s order, as TLC does: a state the CONSTRAINT
-/// prunes still has its invariants and initial properties checked, and one already seen has
-/// neither. Gives what became of the state, or the first failure with the step it failed in
+/// Runs one candidate's checks. A pruned candidate still runs the remaining
+/// per-state checks. [`CheckMode::retained_init_properties`] applies to the
+/// completed batch of kept states.
 pub fn walk_init<C: InitChecks>(
     mode: CheckMode,
     checks: &mut C,
@@ -1409,7 +1412,12 @@ mod tests {
                 ..Script::new()
             };
             assert_eq!(walk_init(mode, &mut s), Ok(Fate::Pruned));
-            assert_eq!(s.calls, ["invariants", "properties", "constraint"]);
+            assert_eq!(s.calls, ["invariants", "constraint"]);
+            assert!(mode.retained_init_properties());
+
+            let mut kept = Script::new();
+            assert_eq!(walk_init(mode, &mut kept), Ok(Fate::Kept));
+            assert_eq!(kept.calls, ["invariants", "constraint"]);
         }
     }
 
@@ -1503,6 +1511,11 @@ mod tests {
     fn every_mode_takes_each_step_at_most_once() {
         for mode in CheckMode::ALL {
             let init = mode.init_order();
+            assert_ne!(
+                init.contains(&InitStep::InitialProperty),
+                mode.retained_init_properties(),
+                "{mode:?}"
+            );
             for (i, a) in init.iter().enumerate() {
                 assert!(!init[i + 1..].contains(a), "{mode:?} {a:?}");
             }

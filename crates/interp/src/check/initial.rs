@@ -276,8 +276,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // totals it closes with, counting from 0 again. A compiled claim ends where
                 // this pass does, and the same second pass places its error
                 if let Some((site, fault, raised, stored)) = checked.failure() {
+                    let mut converted = false;
                     let context = if raised.at_state() {
-                        let (text, vars, tla) = show_state(prog, t.iter().map(Some))?;
+                        let (text, vars, tla) =
+                            show_state(prog, this.m.budget(), t.iter().map(Some))?;
+                        for v in t.iter() {
+                            converted |= v.convert_shown(this.m.budget())?;
+                        }
                         InitialContext::AtState(ShownState { text, vars, tla })
                     } else {
                         InitialContext::Predicate
@@ -289,6 +294,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     };
                     replay_check = Some((
                         InitReplay::Check {
+                            converted,
                             site,
                             stored,
                             fault,
@@ -498,7 +504,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                     Err(f) => {
                         if self.prog.plan.view.is_some() {
-                            self.evidence.failed_view(State::Built(&t), None, &f)?;
+                            self.evidence.failed_view(
+                                self.m.budget(),
+                                State::Built(&t),
+                                None,
+                                &f,
+                            )?;
                         }
                         return Err(f);
                     }
@@ -521,16 +532,24 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
         };
         if kept.is_none() {
-            self.evidence
-                .candidate(State::Built(&t), None, claim::Admission::Pruned)?;
+            self.evidence.candidate(
+                self.m.budget(),
+                State::Built(&t),
+                None,
+                claim::Admission::Pruned,
+            )?;
         }
         let (at, t) = match kept {
             Some(derived) => {
                 let norm = derived.state.clone();
                 self.room(Some(level))?;
                 let admitted = self.admit(State::Built(&t), derived, None, || None, 1)?;
-                self.evidence
-                    .candidate(State::Built(&t), None, admitted.disposition())?;
+                self.evidence.candidate(
+                    self.m.budget(),
+                    State::Built(&t),
+                    None,
+                    admitted.disposition(),
+                )?;
                 let id = match admitted {
                     Admitted::New(id) => id,
                     Admitted::Seen(id) => {
@@ -583,10 +602,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             for (k, inv) in self.props.invariants.iter().enumerate() {
                 let _level = self.m.at_level(1);
                 let name = &inv.name;
-                match self
-                    .m
-                    .eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&t)))
-                {
+                match self.m.initial_invariant(|| {
+                    self.m
+                        .eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&t)))
+                }) {
                     Ok(Value::Bool(true)) => {}
                     Ok(Value::Bool(false)) => {
                         let name = name.clone();
@@ -629,7 +648,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 }
             }
-        } else if !invariants_hold && let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
+        } else if !invariants_hold
+            && let Some((k, breach)) = self
+                .m
+                .initial_invariant(|| self.invariants(St::Full(&t), 1))?
+        {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
         }
         Ok(Initial::Checked(self.init_properties(St::Full(&t))?.map(

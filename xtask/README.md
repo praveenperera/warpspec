@@ -33,7 +33,10 @@ Run these commands from the checkout root.
 | `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
 | `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
-| `cargo xtask bench cli --baseline PATH [--gate]` | Time `warpspec check` against the pinned v0.4.0 binary on the cases in `specs/bench/cases.toml`; refuses `--gate` on a busy host unless `--allow-busy` is passed. See [Benchmarks](../docs/benchmarks.md#the-cli-against-v040). |
+| `cargo xtask bench cli --baseline PATH [--gate]` | Time `warpspec check` against the pinned v0.4.0 binary on the default cases in `specs/bench/cases.toml`. With `--gate`, the command refuses a busy host unless you pass `--allow-busy`. See [Benchmarks](../docs/benchmarks.md#the-cli-against-v040). |
+| `cargo xtask bench cli --baseline PATH --suite interp` | Force both interpreters on MCInnerSerial, SchedulingAllocator and MCKVsnap after `cargo fetch-corpus`. This suite uses the [release checks](../docs/benchmarks.md#release-comparisons). |
+| `cargo xtask bench cli --baseline PATH --confirm-rounds 3 --gate` | Flag a median ratio above 1.10 when the smallest candidate measurement exceeds the largest baseline measurement by at least 5 ms or 4 MiB. Use [five and nine pairs](../docs/benchmarks.md#paired-checks) for confirmation. |
+| `cargo xtask bench cli --baseline PATH --suite release` | Run the [nine release cases](../docs/benchmarks.md#release-comparisons) after `cargo fetch-corpus`. The command enforces fixed limits and the idle-host check without `--gate`. Use `--allow-busy` only for debugging. |
 | `cargo xtask bench jit-coverage --baseline PATH [--gate]` | Compare JIT coverage and answers on the regression manifest or use `--corpus` for all Examples models without JIT exceptions. Add `--gate --max-slowdown 1.5` to fail when a matching one-thread JIT run takes more than 1.5 times the baseline time. Set the minimum baseline time with `--min-baseline-s` (default 0.5 seconds). See [Benchmarks](../docs/benchmarks.md#the-cli-against-v040) for timeout rules. |
 
 For a failure in `Next` or `Init`, add the observed TLC exit to the model in `specs/regress/manifest.json`. For example, `"evaluation": {"kind": "next_evaluation", "exit": 255}` records a general error in `Next`. The sweep reports a mismatch if the entry is absent or the kind or exit differs.
@@ -68,6 +71,8 @@ wrapper (`env`, `sudo`, `timeout`, `bash -c`, ...), a redirection or a command s
 does. It exits 1 on any violation.
 
 ## TLC oracle results
+
+The [Examples release oracle](../docs/benchmarks.md#tlaplusexamples-coverage) must cover every exhaustive configuration exactly once. Only completed single-worker successes supply reference counts. Rebuild xtask after a refresh. The manifest export from `scan-features examples` lacks the live classifications and cannot replace the release table.
 
 Set `WARPSPEC_TLC_CACHE_DIR` to choose the shared TLC cache directory. The default
 is `~/.cache/warpspec/tlc-oracle`, or `$XDG_CACHE_HOME/warpspec/tlc-oracle` when
@@ -270,11 +275,13 @@ FuzzTLA: it generates its own specs (records, variant records, sequences, functi
 CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversarial family
 (`override`, `module-overrides`, `symmetry`, `hostile-text`, `multiplicity`, `runtime-set-tuple`, `set-quantifier`,
 `lazy-function`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
-`runtime-class-set`, `continued-deadlock`, `mixed-failures`, `community-io`,
-`statement-cache`, `simulation-order`, `bitwise`, `bag-queries`, `query-overflow`,
-`init-order`, `pruned-action`, `filter-fault`). The checks compare TLC with the interpreter,
-cold default, Cranelift and rustc searches, continuation, DFID and seeded walks. The
-thread and storage checks compare against rustc. Every mismatch is minimized into a module, cfg and `repro.json` under
+`runtime-class-set`, `continued-deadlock`, `community-io`, `statement-cache`, `mixed-failures`,
+`simulation-order`, `bitwise`, `bag-queries`, `query-overflow`, `init-order`, `pruned-action`,
+`filter-fault`, and `community` for sequence folds and nested SVG traces using
+`CommunityModules-deps.jar`). The checks compare the interpreter, cold
+default, Cranelift and rustc searches, continuation, DFID and seeded walks with pinned TLC.
+The thread checks (`threads*`) and storage checks (`compact`, `spill`) also compare directly
+against pinned TLC. Every mismatch is minimized into a module, cfg and `repro.json` under
 `<out>/mismatches/`, and the command exits 1 when there is any. `cargo xtask fuzz minimize`
 shrinks any module and cfg on which a check fails. Both commands require the pinned TLC revision, load the verified CommunityModules jar and use matching sources for replay. They need `java`, `tla2tools.jar`
 (`--tla2tools` or `TLA2TOOLS_JAR`) and a release `warpspec` (`--warpspec` or

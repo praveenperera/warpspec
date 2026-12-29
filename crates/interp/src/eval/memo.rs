@@ -9,16 +9,17 @@ use crate::diagnostic::ValueSource;
 use crate::eval::Machine;
 use crate::eval::context::{Control, Ctx, St};
 use crate::eval::env::{Binding, Env, Frame, LetFrom};
-use crate::eval::lazy::Callable;
+use crate::eval::lazy::{ArgumentWalk, Callable};
 use crate::eval::recursion::EntryState;
 use crate::value::{self, Value};
 
-impl LetFrom {
-    /// Value evaluation can also memoize a stable action LET. That does not
-    /// make the value a substitute for walking the definition as an action
-    pub(super) fn keeps_definition(self, d: &LetDef) -> bool {
-        d.memo || self.keeps_values()
-    }
+/// TLC supplies a LazyValue for expression and ENABLED definitions and
+/// operator arguments. A walked definition can only reuse a plain result.
+#[derive(Clone, Copy)]
+enum Retention {
+    Shared,
+    Immutable,
+    PerUse,
 }
 
 /// Environment stored inside a [`Memo`]'s cached lambda: [`CachedEnv::SelfFrame`] avoids
@@ -39,6 +40,7 @@ pub(super) enum Cached<'p> {
         sets: Vec<Value>,
         body: &'p Expr,
         env: CachedEnv<'p>,
+        walk: ArgumentWalk,
         state: EntryState,
     },
 }
@@ -53,6 +55,7 @@ impl<'p> Cached<'p> {
                 body,
                 env,
                 state,
+                walk,
             } => {
                 let cached_env = match (env, owner) {
                     (Some(f), Some(o)) if Rc::ptr_eq(f, o) => CachedEnv::SelfFrame,
@@ -63,6 +66,7 @@ impl<'p> Cached<'p> {
                     sets: sets.clone(),
                     body,
                     env: cached_env,
+                    walk: walk.clone(),
                     state: *state,
                 }
             }
@@ -78,6 +82,7 @@ impl<'p> Cached<'p> {
                 body,
                 env,
                 state,
+                walk,
             } => {
                 let env = match env {
                     CachedEnv::SelfFrame => owner.cloned(),
@@ -89,6 +94,7 @@ impl<'p> Cached<'p> {
                     body,
                     env,
                     state,
+                    walk,
                 }
             }
         }
@@ -142,11 +148,11 @@ impl Drop for LazyScope<'_, '_> {
 /// `LazyValue` caches one. `EvalControl.semanticallyEquivalent` lets Init and Clear
 /// share a value but distinguishes ENABLED and primed witness evaluation. Each
 /// variable assigned when the value was computed must still hold the same value
-pub(crate) struct Memo<'p>(pub(super) RefCell<Option<Kept<Cached<'p>>>>);
+pub(crate) struct Memo<'p>(pub(super) RefCell<Option<Kept<Cached<'p>>>>, Retention);
 
 impl Default for Memo<'_> {
     fn default() -> Self {
-        Memo(RefCell::new(None))
+        Memo(RefCell::new(None), Retention::Shared)
     }
 }
 
@@ -227,6 +233,42 @@ impl<T: Clone> Kept<T> {
 }
 
 impl<'p> Memo<'p> {
+    pub(super) fn definition(from: LetFrom, d: &LetDef) -> Self {
+        let retention = if from.in_tlc_context() {
+            Retention::Shared
+        } else if d.memo {
+            Retention::Immutable
+        } else {
+            Retention::PerUse
+        };
+        Memo(RefCell::new(None), retention)
+    }
+
+    /// A walked argument captures the partial state. Reusing it as a value
+    /// after assignment would evaluate its body on the wrong state.
+    pub(super) fn argument(
+        &self,
+        cx: &Ctx,
+        budget: value::Budget<'_>,
+    ) -> crate::error::R<Option<Callable<'p>>> {
+        let cached = self.get_callable(cx, budget, None);
+        if let Some(Callable::Lambda { walk, .. }) = &cached {
+            walk.check()?;
+        }
+        Ok(cached)
+    }
+
+    pub(super) fn may_keep(&self) -> bool {
+        !matches!(self.1, Retention::PerUse)
+    }
+
+    fn accepts(&self, v: &Value) -> bool {
+        match self.1 {
+            Retention::Shared => true,
+            Retention::Immutable => value::can_reuse(v),
+            Retention::PerUse => false,
+        }
+    }
     /// The materialized value kept for evaluating in `cx`, if one may be reused there. TLC
     /// evaluates a primed expression with no next state, where it never caches
     pub(super) fn get(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
@@ -255,7 +297,7 @@ impl<'p> Memo<'p> {
 
     /// Keeps `v`, computed in `cx`, in place of any value kept before
     pub(super) fn put(&self, cx: &Ctx, v: &Value) {
-        if cx.primed {
+        if cx.primed || !self.accepts(v) {
             return;
         }
         *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::Val(v.clone(), ValueSource::Unknown)));
@@ -272,7 +314,11 @@ impl<'p> Memo<'p> {
         owner: Option<&Rc<Frame<'p>>>,
         cyclic: &RefCell<Vec<Weak<Frame<'p>>>>,
     ) {
-        if cx.primed {
+        let accepted = match c {
+            Callable::Val(v, _) => self.accepts(v),
+            Callable::Lambda { .. } => matches!(self.1, Retention::Shared),
+        };
+        if cx.primed || !accepted {
             return;
         }
         if let (Callable::Lambda { env: Some(f), .. }, Some(o)) = (c, owner)
@@ -350,6 +396,7 @@ mod tests {
                     body: &body,
                     env: env.clone(),
                     state: EntryState::Use,
+                    walk: Default::default(),
                 };
                 memo.put_callable(&Ctx::CONSTANT, &lam, Some(frame), &cyclic);
                 assert!(cyclic.borrow().is_empty());
@@ -378,6 +425,7 @@ mod tests {
                     body: &body,
                     env: inner.clone(),
                     state: EntryState::Use,
+                    walk: Default::default(),
                 };
                 memo.put_callable(&Ctx::CONSTANT, &lam, Some(outer_frame), &cyclic);
                 assert_eq!(cyclic.borrow().len(), 1);

@@ -99,7 +99,10 @@ fn failing(b: &Build) -> Option<u64> {
         Candidate::Overflow { site, .. }
         | Candidate::Fault { site, .. }
         | Candidate::BeforeInsertion { site, .. } => Some(site),
-        Candidate::Kept { .. } | Candidate::Pruned { .. } | Candidate::Incomplete(_) => None,
+        Candidate::Intermediate
+        | Candidate::Kept { .. }
+        | Candidate::Pruned { .. }
+        | Candidate::Incomplete(_) => None,
     }
 }
 
@@ -378,6 +381,7 @@ fn level_search(meta: &ModelMeta, dev: &Device, table: Option<usize>) -> PlainOu
             for b in builds {
                 t.gen_all += 1;
                 match b.result {
+                    Candidate::Intermediate => {}
                     Candidate::Kept { state, code, .. } => {
                         t.gen_in += 1;
                         if seen.insert(state[0]) {
@@ -456,6 +460,7 @@ fn at(action: u32, n: u64, s: u64, admission: Admission) -> Emission {
 
 fn row(parent: u64, emissions: Vec<Emission>) -> Expansion {
     Expansion {
+        intermediates: 0,
         parent,
         visit: Visit::Dequeue,
         emissions,
@@ -699,6 +704,26 @@ fn a_kept_successor_failure_keeps_equal_children_and_pruned_siblings() {
             diameter: 3,
         })
     );
+}
+
+#[test]
+fn counted_intermediates_do_not_number_device_witnesses() {
+    let mut m = meta(vec![0], true);
+    m.tlc_action_ids[1] = 0;
+    let dev = Device {
+        stream: None,
+        next: |_| vec![build(0, 0, Candidate::Intermediate), kept(1, 2, 1)],
+        inv: no_inv,
+    };
+    let exit = run(&m, dev, None).unwrap();
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(failure)) = exit.claim().outcome() else {
+        panic!("missing violation")
+    };
+    let row = &failure.history.rows[0];
+    assert_eq!(row.intermediates, 1);
+    assert_eq!(row.emissions.len(), 1);
+    assert_eq!(row.emissions[0].occurrence.emission, 0);
+    assert_eq!(row.emissions[0].candidate.state, [2]);
 }
 
 /// A pruned successor fails before a kept one a later parent of the same level builds

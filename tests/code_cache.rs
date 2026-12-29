@@ -163,10 +163,10 @@ fn rustc_builds_use_a_managed_target_or_a_temporary_directory() {
     };
     let bypass = run(&["check", "M.tla", "--cpu-backend", "rustc", "--no-cache"]);
     assert_eq!(bypass["cpu_backend"], "rustc");
-    assert_eq!(bypass["error"]["kind"], "runner");
+    assert_eq!(bypass["error"]["kind"], "build", "{bypass}");
     assert!(!root.join("selected").exists());
     let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
-    assert_eq!(failed["error"]["kind"], "runner");
+    assert_eq!(failed["error"]["kind"], "build", "{failed}");
     let status = run(&["cache", "status"]);
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
@@ -1460,12 +1460,13 @@ Next == x < 100000 /\\ x' = x + 1
 }
 
 #[test]
-fn interned_arena_bfs_does_not_write_doomed_warm_entry() {
+fn interned_arena_bfs_persists_traced_and_reuses_warm_entry_only_with_traced() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cache = root.join("cache");
     // Heterogeneous record values require the interned-value arena so BFS always expands row 0
-    // via ordered_builds; warm BFS must not write a doomed .wswarm entry
+    // via ordered_builds; persisting the lazily built traced image lets subsequent runs take the
+    // warm fast path, while a .wscode image without traced falls through cleanly
     fs::write(
         root.join("ArenaBfs.tla"),
         "\
@@ -1511,22 +1512,78 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
         (output.status.code(), json)
     };
 
+    // Cold run lazily compiles trace walks for row 0, persists them into .wscode, and writes .wswarm
     let (c1, r1) = run();
     assert_eq!(c1, Some(0), "{r1}");
     assert_eq!(r1["stats"]["distinct"], 3, "{r1}");
+    assert_eq!(r1["stats"]["generated"], 4, "{r1}");
     assert_eq!(r1["cache"]["hit"], false, "{r1}");
+    let key = r1["cache"]["key"].as_str().unwrap();
+    let code_path = cache.join(format!("v1/code/{key}.wscode"));
+    let bytes = fs::read(&code_path).unwrap();
+    // SAFETY: decoded from the .wscode image this same binary just wrote
+    let upgraded = unsafe { Artifact::decode(&bytes, key.as_bytes()) }.unwrap();
     assert!(
-        !cache.join("v1/warm").exists()
-            || fs::read_dir(cache.join("v1/warm"))
-                .unwrap()
-                .next()
-                .is_none(),
-        "interned-arena BFS must not write a doomed .wswarm entry"
+        upgraded.model.has_traced(),
+        "cold interned-arena BFS must persist lazily built trace walks into .wscode"
+    );
+    assert_eq!(
+        fs::read_dir(cache.join("v1/warm")).unwrap().count(),
+        1,
+        "upgraded interned-arena BFS should write a working .wswarm entry"
     );
 
-    // Subsequent run still hits .wscode/.wsmeta cleanly without falling through .wswarm
+    // Warm run hits .wswarm + upgraded .wscode with zero generate or build time
     let (c2, r2) = run();
     assert_eq!(c2, Some(0), "{r2}");
     assert_eq!(r2["stats"]["distinct"], 3, "{r2}");
+    assert_eq!(r2["stats"]["generated"], 4, "{r2}");
     assert_eq!(r2["cache"]["hit"], true, "{r2}");
+    assert_eq!(r2["cache"]["key"], r1["cache"]["key"], "{r2}");
+    assert_eq!(r2["timings"]["generate_s"].as_f64().unwrap(), 0.0, "{r2}");
+    assert_eq!(r2["timings"]["build_s"].as_f64().unwrap(), 0.0, "{r2}");
+
+    // Replace .wscode with a traced-free image via `warpspec gen --emit-wscode` (while keeping
+    // .wswarm on disk): warm BFS must fall through cleanly instead of running a doomed warm
+    // search, then lazily re-persist traced into .wscode
+    fs::remove_file(&code_path).unwrap();
+    fs::remove_file(cache.join(format!("v1/meta/{key}.wsmeta"))).unwrap();
+    let gen_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(root)
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("XDG_CACHE_HOME")
+        .args([
+            "gen",
+            "ArenaBfs.tla",
+            "ArenaBfs.cfg",
+            "/dev/null",
+            "--cache-dir",
+        ])
+        .arg(&cache)
+        .arg("--emit-wscode")
+        .arg(root.join("out.wscode"))
+        .output()
+        .unwrap();
+    assert!(gen_out.status.success(), "{gen_out:?}");
+    let bare_bytes = fs::read(&code_path).unwrap();
+    // SAFETY: decoded from the .wscode image `gen` just wrote
+    let bare = unsafe { Artifact::decode(&bare_bytes, key.as_bytes()) }.unwrap();
+    assert!(
+        !bare.model.has_traced(),
+        "gen should write a bare .wscode without eager trace walks"
+    );
+
+    let (c3, r3) = run();
+    assert_eq!(c3, Some(0), "{r3}");
+    assert_eq!(r3["stats"]["distinct"], 3, "{r3}");
+    assert_eq!(r3["stats"]["generated"], 4, "{r3}");
+    assert_eq!(r3["cache"]["hit"], true, "{r3}");
+    let upgraded_again = fs::read(&code_path).unwrap();
+    // SAFETY: decoded from the upgraded .wscode image
+    let upgraded_again = unsafe { Artifact::decode(&upgraded_again, key.as_bytes()) }.unwrap();
+    assert!(
+        upgraded_again.model.has_traced(),
+        "warm fallthrough must re-persist lazy trace walks into .wscode"
+    );
 }

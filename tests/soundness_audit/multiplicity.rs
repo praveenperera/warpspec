@@ -1770,3 +1770,117 @@ Inv == x # 5
         assert_eq!(xs(&v), [0, 5]);
     }
 }
+
+/// The first value read of a predicate short-circuits its alternatives. Walking the same
+/// argument as an action must neither take the second path nor raise its assertion
+#[test]
+fn evaluated_predicates_keep_their_counts_on_cold_and_warm_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ["--cache-dir", arg(dir.path())].map(String::from);
+    for (name, init, next, guard, counts) in [
+        (
+            "InitAssertion",
+            r#"x \in 0..1 /\ P(x \in 0..1 \/ Assert(FALSE, "boom")) /\ y = 0"#,
+            "UNCHANGED <<x, y>>",
+            "",
+            (2, 4, 1),
+        ),
+        (
+            "InitOverlap",
+            r"x \in 0..1 /\ P(x = 0 \/ x < 5) /\ y = 0",
+            "UNCHANGED <<x, y>>",
+            "",
+            (2, 4, 1),
+        ),
+        (
+            "StepOverlap",
+            r"x = 0 /\ y = 0",
+            r"x' = 1 - x /\ P(x' = 0 \/ x' < 5)",
+            r" /\ y' = 0",
+            (2, 3, 2),
+        ),
+        (
+            "StepAssertion",
+            r"x = 0 /\ y = 0",
+            r#"x' = 1 - x /\ P(x \in 0..1 \/ Assert(FALSE, "boom"))"#,
+            r" /\ y' = 0",
+            (2, 3, 2),
+        ),
+    ] {
+        let model = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, Sequences, TLC
+VARIABLES x, y
+P(l) == (IF l THEN TRUE ELSE TRUE) /\ l{guard}
+Init == {init}
+Next == {next}
+Inv == TRUE
+===="
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &model,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for (backend, hit) in [
+            (AUTO_COLD, None),
+            ("interp", None),
+            ("jit", Some(false)),
+            ("rustc", Some(false)),
+            ("auto", Some(true)),
+            ("interp", None),
+            ("jit", Some(true)),
+            ("rustc", Some(true)),
+        ] {
+            let (code, v) = crate::support::check(&tla, &cfg, backend, &cache);
+            let at = format!("{name} on {backend}");
+            Answer::new(0, counts).assert(&at, code, &v);
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            if let Some(hit) = hit {
+                assert_eq!(v["cache"]["hit"], hit, "{at}: {v}");
+            }
+            if backend == "auto" {
+                assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+            } else if backend != AUTO_COLD {
+                assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "large filtered initial search in the interpreter"
+)]
+fn bakery_answers_on_the_interpreter_and_stops_cleanly_on_forced_jit() {
+    let root = crate::harness::repo().join("corpus/examples/specifications");
+    if !root.is_dir() {
+        eprintln!("skipped: no corpus/examples checkout");
+        return;
+    }
+    let path = root.join("Bakery-Boulangerie/MCBakery");
+    for backend in ["jit", AUTO_COLD, "interp"] {
+        let (code, v) = crate::support::check(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            backend,
+            &["--threads".into(), "4".into()],
+        );
+        if backend == "jit" {
+            assert_eq!(code, Some(1), "{v}");
+            assert_eq!(v["result"], "stopped");
+            assert_eq!(v["error"]["kind"], "generation");
+            assert_eq!(v["error"]["reason"], "unsupported");
+            for key in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
+                assert!(v[key].is_null(), "{key}: {v}");
+            }
+        } else {
+            Answer::new(0, (655_200, 3_403_584, 1)).assert(backend, code, &v);
+            assert_eq!(v["result"], "ok");
+            assert_eq!(v["cpu_backend"], "interp");
+            assert_eq!(v["stats"]["init_generated"], 655_200);
+        }
+    }
+}

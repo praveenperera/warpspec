@@ -1394,6 +1394,7 @@ mod compiled {
         History {
             roots: vec![root(0)],
             rows: vec![Expansion {
+                intermediates: 0,
                 parent: 0,
                 visit: Visit::Dequeue,
                 emissions: vec![Emission {
@@ -1481,6 +1482,7 @@ mod compiled {
 
     fn expansion(parent: u64, states: Vec<Candidate>) -> Expansion {
         Expansion {
+            intermediates: 0,
             parent,
             visit: Visit::Dequeue,
             emissions: states
@@ -2063,6 +2065,7 @@ Show == [n |-> x]"#,
                             },
                         ],
                         rows: vec![Expansion {
+                            intermediates: 0,
                             parent: 0,
                             visit: Visit::Dequeue,
                             emissions: vec![],

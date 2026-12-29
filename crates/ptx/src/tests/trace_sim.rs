@@ -1062,6 +1062,10 @@ fn wide_fork_module(outcome: BuildOutcome, inv_code: u32, pruned_code: u32) -> V
                 b.sink_overflow()?;
                 b.ret(V::u32(0))
             }
+            BuildOutcome::Intermediate => {
+                b.sink_generated()?;
+                b.ret(V::u32(1))
+            }
             BuildOutcome::Disabled => b.ret(V::u32(0)),
         }
     })
@@ -1160,6 +1164,28 @@ fn packed_slots(slots: &[(BuildOutcome, u32)]) -> VerifiedModule {
         assert_eq!(scalar(&raw), u64::from(pack_build(outcome, count)));
     }
     m
+}
+
+#[test]
+fn packed_intermediates_advance_only_the_worker_count() {
+    let m = packed_slots(&[(BuildOutcome::Disabled, 0), (BuildOutcome::Intermediate, 3)]);
+    let it = interp(&m);
+    let s = &m.meta.init[..m.meta.words as usize];
+    let ordered = interp_ordered(&it, s);
+    assert_eq!(
+        ptx_ordered(&ptx(&m), m.meta.words, m.shape().unwrap().famw, s),
+        ordered
+    );
+    let (count, Some(records)) = ordered.unwrap() else {
+        panic!("missing counts")
+    };
+    assert_eq!(count, 3);
+    assert_eq!(records.len(), 3);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.outcome == TracedBuild::Intermediate.as_wire())
+    );
 }
 
 #[test]
@@ -1427,13 +1453,11 @@ fn trace_kernels_trap_mixed_kind_lazy_unions() {
     }
 }
 
-/// cdot_sites from each initial state: `Comp` (`\cdot`) traps with `TrapReason::Unsupported`
-/// (`NO_SITE`) so the host hands off to the interpreter, and `Part` leaves `y` unassigned,
-/// naming `INCOMPLETE_SITE`. Also verify `COMPOSED_SITE` and `INCOMPLETE_SITE` round-trip
-/// through the PTX trace kernels directly
+/// Verify the worker count, the resulting candidate and both distinct fault sites
+/// against the LIR interpreter on every initial state.
 #[test]
 fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
-    use warpspec_abi::{COMPOSED_SITE, FaultKind, INCOMPLETE_SITE, TrapReason};
+    use warpspec_abi::{COMPOSED_SITE, FaultKind, INCOMPLETE_SITE};
     let m = model("cdot_sites");
     let it = interp(&m);
     let p = ptx(&m);
@@ -1447,9 +1471,24 @@ fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
             interp_traced(&m, &it, s).as_ref(),
             "x = {x}, y = {y}"
         );
+        if (x, y) == (0, 1) {
+            assert_eq!((got.generated, got.kept.len()), (2, 1));
+            assert!(got.pruned.is_empty());
+            let ordered = ptx_ordered(&p, m.meta.words, m.shape().unwrap().famw, s);
+            assert_eq!(ordered, interp_ordered(&it, s));
+            let (n, Some(records)) = ordered.unwrap() else {
+                panic!("missing builds")
+            };
+            assert_eq!(n, 2);
+            assert_eq!(records[0].outcome, TracedBuild::Intermediate.as_wire());
+            assert_eq!(records[1].outcome, TracedBuild::Kept.as_wire());
+            seen.push((x, y));
+            continue;
+        }
         let (want_over, want_site, want_kind) = match x {
-            0 => (0, NO_SITE, FaultKind::Trap(TrapReason::Unsupported)),
-            _ => (1, INCOMPLETE_SITE, FaultKind::EncodingLimit),
+            0 => (0, COMPOSED_SITE, FaultKind::ModuleError),
+            // Slot zero counts the intermediate, slot one emits the composed result.
+            _ => (2, INCOMPLETE_SITE, FaultKind::EncodingLimit),
         };
         assert_eq!(
             (got.over, got.site),
@@ -1761,6 +1800,7 @@ fn interp_step(
     let mut failing = false;
     for (slot, n, outcome, _, t) in builds.0 {
         let (kept, code) = match outcome {
+            Outcome::Intermediate => continue,
             Outcome::Kept => (true, judge(&t)),
             Outcome::Pruned { code } => (false, code),
             Outcome::Failed { .. } | Outcome::Fork => {
@@ -2420,6 +2460,7 @@ fn compare_ordered<P: Purpose>(name: &str, m: &Verified<P>, seen: &mut Seen) {
         seen.states += 1;
         for r in &records {
             match TracedBuild::from_wire(r.outcome).expect("an outcome the walk writes") {
+                TracedBuild::Intermediate => {}
                 TracedBuild::Kept => seen.kept += 1,
                 TracedBuild::Pruned if r.code == 0 => seen.passing_pruned += 1,
                 TracedBuild::Pruned => seen.failing_pruned += 1,

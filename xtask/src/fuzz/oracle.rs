@@ -20,7 +20,7 @@ use crate::util::{self, Waited};
 use crate::verify::conformance::Evidence;
 use crate::verify::trace_validate::{
     Expect, RowVerdict,
-    oracle::{Failure, Oracle},
+    oracle::{Failure, Oracle, Reason},
     report::{Counterexample, Parsed, parse_report},
     validate_prefix_report, validate_report,
 };
@@ -179,6 +179,10 @@ pub struct Run {
     pub backend: Option<String>,
     /// Configured worker count after eligibility checks, not the number of threads spawned
     pub threads: Option<u32>,
+    /// Peak participants in a batch, absent before the pool ran
+    pub workers_ran: Option<u32>,
+    /// Batches in which at least two workers took work
+    pub parallel_batches: Option<u64>,
     /// The interpreter supplied a result after another engine declined the search
     pub fallback: bool,
     /// The properties TLC lists together; the outcome then names none. TLC lists each one that
@@ -213,6 +217,8 @@ impl Run {
             detail: detail.into(),
             backend: None,
             threads: None,
+            workers_ran: None,
+            parallel_batches: None,
             fallback: false,
             one_of: Vec::new(),
             model_dir: None,
@@ -371,7 +377,6 @@ impl WsMode {
         }
     }
 
-    // the report can show a serial downgrade, not whether a frontier triggered dispatch
     pub(super) fn missing_execution(self, run: &Run) -> Option<(Unanswered, String)> {
         if self.compatibility().is_some() {
             return None;
@@ -436,8 +441,6 @@ pub struct Tlc {
     pub jar: PathBuf,
     /// Verified Java bindings for differential campaigns
     pub community: PathBuf,
-    /// Source modules used by the replay spec loader
-    pub modules: PathBuf,
     pub timeout: Duration,
 }
 
@@ -456,11 +459,11 @@ impl Tlc {
         };
         let oracle = Oracle::for_search(
             self.java.clone(),
-            self.classpath(),
+            self.jar.clone(),
+            self.community.clone(),
             self.timeout,
             self.cache.clone(),
-        )
-        .with_modules([self.modules.clone()]);
+        );
         let spec = dir.join(format!("{module}.tla"));
         let cfg = dir.join(format!("{module}.cfg"));
         let work = dir.join("replay");
@@ -468,10 +471,17 @@ impl Tlc {
             run.replay_failure = validate_prefix_report(&oracle, &spec, &cfg, raw, &work).err();
             return run;
         };
+        if expect == Expect::Safety
+            && let Ok(Parsed::Counterexamples(cxs)) = parse_report(raw)
+            && let [cx @ Counterexample::Safety(_)] = cxs.as_slice()
+        {
+            run.replay_failure = oracle.validate_counterexample(&spec, &cfg, cx, &work).err();
+            return run;
+        }
         let row = validate_report(&oracle, &spec, &cfg, raw, expect, &work);
         run.replay_failure = match row.verdict {
             RowVerdict::Pass => None,
-            RowVerdict::Unavailable => Some(Failure::Unavailable(row.detail)),
+            RowVerdict::Unavailable => Some(Failure::Unavailable(Reason::Unknown(row.detail))),
             RowVerdict::Fail | RowVerdict::Skip => Some(Failure::Refuted(row.detail)),
         };
         run
@@ -1117,6 +1127,8 @@ struct Report {
     cache: Option<ReportCache>,
     cpu_backend: Option<String>,
     threads: Option<u32>,
+    workers_ran: Option<u32>,
+    parallel_batches: Option<u64>,
     speculative: Option<Speculative>,
     tier0: Option<ReportTier0>,
 }
@@ -1162,8 +1174,9 @@ fn leaked_answer<'a>(raw: &'a Value, report: &Report) -> Option<&'a str> {
     let may_fill = |field: &str, value: &Value| match field {
         // how the check was asked for and ran, and why it stopped
         "tool" | "version" | "schema_version" | "result" | "exit_code" | "mode" | "spec"
-        | "cfg" | "backend" | "cpu_backend" | "threads" | "device" | "error" | "notes"
-        | "prints" | "gpu_ineligible" | "model" | "runner_log" | "timings" => true,
+        | "cfg" | "backend" | "cpu_backend" | "threads" | "workers_ran" | "parallel_batches"
+        | "device" | "error" | "notes" | "prints" | "gpu_ineligible" | "model" | "runner_log"
+        | "timings" => true,
         // how far a compiled search came before a value left its encoding
         "compiled_bfs" | "trace" => stop == Some(StopTag::Kind(StopKind::EncodingOverflow)),
         // a check after the search is shown only where it is what stopped the run, and then
@@ -1288,6 +1301,19 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
             format!("a stopped report may not fill `{field}`"),
         );
     }
+    match (report.threads, report.workers_ran, report.parallel_batches) {
+        (_, None, None) => {}
+        (Some(threads), Some(workers), Some(batches))
+            if (1..=threads).contains(&workers) && (workers > 1) == (batches > 0) => {}
+        (threads, workers, batches) => {
+            return Run::new(
+                Outcome::Fault,
+                format!(
+                    "inconsistent threads={threads:?}, workers_ran={workers:?}, parallel_batches={batches:?}"
+                ),
+            );
+        }
+    }
     let error = report.error.unwrap_or_default();
     let message = one_line(error.message.as_deref().unwrap_or(""));
     let violation_kind = report.violation.as_ref().and_then(|v| v.kind.clone());
@@ -1338,6 +1364,8 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     let mut run = Run::new(outcome, message);
     run.backend = report.cpu_backend;
     run.threads = report.threads;
+    run.workers_ran = report.workers_ran;
+    run.parallel_batches = report.parallel_batches;
     // auto can take the answer of tier zero's probe, which ran beside the compiled pipeline
     run.fallback = run.outcome.answered()
         && run.backend.as_deref() == Some("interp")
@@ -1402,6 +1430,19 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     } else {
         Some(run.evidence.trace_len() as u64).filter(|&n| n > 0)
     };
+    // compiled Init failures can precede pool creation, even with four threads requested
+    if report.result != "stopped"
+        && run.threads.is_some_and(|n| n > 1)
+        && run.workers_ran.is_none()
+        && (matches!(run.outcome, Outcome::Pass | Outcome::Deadlock)
+            || run.trace.is_some_and(|n| n > 1)
+            || run.evidence.depth.is_some_and(|d| d > 1))
+    {
+        return Run::new(
+            Outcome::Fault,
+            "multi-worker search omitted workers_ran and parallel_batches",
+        );
+    }
     if matches!(run.outcome, Outcome::EvalError(_))
         && run
             .before_stop
@@ -1467,11 +1508,15 @@ mod tests {
         let mode = WsMode::Threads(CpuBackend::Interp);
         let mut report = serde_json::json!({
             "result":"ok", "exit_code":0, "backend":"cpu","cpu_backend":"interp",
-            "stats":{"distinct":1,"generated":1,"depth":1}, "mode":"exhaustive","threads":4
+            "stats":{"distinct":1,"generated":1,"depth":1}, "mode":"exhaustive","threads":4,
+            "workers_ran":1,"parallel_batches":0
         });
         let ran = parse_native_mode(&report, Some(0), mode);
         assert_eq!(ran.outcome, Outcome::Pass);
         assert_eq!(mode.missing_execution(&ran), None);
+        assert_eq!((ran.workers_ran, ran.parallel_batches), (Some(1), Some(0)));
+        report["workers_ran"] = Value::Null;
+        report["parallel_batches"] = Value::Null;
         for (count, reason) in [
             (Value::Null, Unanswered::Backend),
             (Value::from(1), Unanswered::NoWorkers),
@@ -1486,6 +1531,28 @@ mod tests {
             );
         }
         report["threads"] = 4.into();
+        for (workers, batches) in [
+            (None, None),
+            (Some(2), None),
+            (None, Some(1)),
+            (Some(0), Some(0)),
+            (Some(5), Some(1)),
+            (Some(2), Some(0)),
+            (Some(1), Some(1)),
+        ] {
+            report["workers_ran"] = workers.into();
+            report["parallel_batches"] = batches.into();
+            assert_eq!(
+                parse_native_mode(&report, Some(0), mode).outcome,
+                Outcome::Fault,
+                "{report}"
+            );
+        }
+        report["workers_ran"] = 3.into();
+        report["parallel_batches"] = 8.into();
+        let ran = parse_native_mode(&report, Some(0), mode);
+        assert_eq!(ran.outcome, Outcome::Pass);
+        assert_eq!((ran.workers_ran, ran.parallel_batches), (Some(3), Some(8)));
         report["cpu_backend"] = "jit".into();
         assert_eq!(
             parse_native_mode(&report, Some(0), mode).outcome,
@@ -1627,6 +1694,7 @@ mod tests {
             "tool":"warpspec", "version":"0.5.0", "schema_version":1, "result":"stopped",
             "exit_code":1, "mode":"exhaustive", "spec":"R.tla", "cfg":"R.cfg", "backend":"cpu",
             "cpu_backend":"jit", "threads":4, "device":"GPU 0", "stats":null,
+            "workers_ran":2, "parallel_batches":1,
             "stopped_bfs":null, "compiled_bfs":null, "simulation":null, "violation":null,
             "trace":null, "lasso_trace":null, "notes":["Requested backend: CPU (jit)"],
             "prints":["17"], "gpu_ineligible":{"outcome":"cpu_fallback"},
@@ -1784,7 +1852,6 @@ mod tests {
             java: "java".into(),
             jar: dir.path().join("tla2tools.jar"),
             community: dir.path().join("deps.jar"),
-            modules: dir.path().into(),
             timeout: ws.timeout,
             cache: crate::tlc_cache::TlcCache::new(crate::tlc_cache::CacheSettings::LiveOnly),
         };

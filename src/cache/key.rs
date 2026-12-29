@@ -1,9 +1,9 @@
-use color_eyre::eyre::{Result, eyre};
+use color_eyre::eyre::{Result, ensure, eyre};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, CompiledPackage};
 use warpspec_interp::{CompilerInput, Options, PackedModel};
-use warpspec_syntax::{Library, SearchDir, check_file};
+use warpspec_syntax::{Library, check_file};
 
 include!(concat!(env!("OUT_DIR"), "/code_build.rs"));
 
@@ -55,15 +55,7 @@ fn feed_source_options(hash: &mut Sha256, opts: &Options) {
 
 /// Where a check run with `opts` looks for the modules its spec names
 pub(crate) fn library(opts: &Options) -> Library {
-    let dirs = opts
-        .lib_first
-        .iter()
-        .cloned()
-        .map(SearchDir::Dir)
-        .chain([SearchDir::RootDir])
-        .chain(opts.libs.iter().cloned().map(SearchDir::Dir))
-        .collect();
-    Library::with_path(dirs)
+    opts.library()
 }
 
 /// Whether `path` names a regular file that can be read more than once without draining a
@@ -84,6 +76,19 @@ impl Sources {
     pub(crate) fn read(spec: &Path, cfg: &Path, opts: &Options) -> Result<Self> {
         let mut hash = Sha256::new();
         let checked = check_file(spec, &library(opts));
+        // a failed load has no sources, not even the root. Hashing only the spec and cfg
+        // would let distinct INSTANCE implementations share compiled code
+        ensure!(
+            !checked.sources().is_empty(),
+            "cannot resolve source dependencies for {}: {}",
+            spec.display(),
+            checked
+                .errors()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
         for source in checked.sources() {
             field(&mut hash, source.name.as_bytes());
             if let Some(path) = &source.path {
@@ -228,6 +233,36 @@ mod tests {
         let key = finish(inputs.clone(), CODE_BUILD);
         assert_eq!(key.bytes(), finish(inputs.clone(), CODE_BUILD).bytes());
         assert_ne!(key.bytes(), finish(inputs, "different compiler").bytes());
+    }
+
+    #[test]
+    fn a_bundled_import_keeps_transitive_instances_in_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("M.tla");
+        let cfg = dir.path().join("M.cfg");
+        let local = dir.path().join("PJ.tla");
+        fs::write(
+            &spec,
+            "---- MODULE M ----\nEXTENDS SequencesExt\nI == INSTANCE PK\nVARIABLE x\nInit == x = I!R\nNext == x' = x\n====\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("PK.tla"),
+            "---- MODULE PK ----\nK == INSTANCE PJ\nR == K!R\n====\n",
+        )
+        .unwrap();
+        fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+        let read = || Sources::read_rereadable(&spec, &cfg, &Options::default());
+        assert!(read().is_err());
+        let digest = |n| {
+            fs::write(
+                &local,
+                format!("---- MODULE PJ ----\nEXTENDS Functions, FiniteSetsExt\nR == {n}\n====\n"),
+            )
+            .unwrap();
+            read().unwrap().digest()
+        };
+        assert_ne!(digest(0), digest(1));
     }
 
     #[test]

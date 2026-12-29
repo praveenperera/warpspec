@@ -37,7 +37,7 @@ use crate::error::Fault;
 use crate::eval::{Binding, Ctx, Deferral, Env, Machine, Queue, RootEntry, Stage};
 use crate::live::{Plan, PlanError, ResolvedProps};
 use crate::load::{FrozenProgram, PropPart, SpecConstant};
-use crate::par::{encode_value, value_holds_opaque};
+use crate::par::encode_value;
 use crate::snapshot::CompileDecline;
 use crate::value::Value;
 
@@ -840,7 +840,7 @@ struct Freezer {
 impl Freezer {
     /// The range `v` is encoded in, none for a value that lives in one machine
     fn value(&mut self, v: &Value) -> Option<Range<usize>> {
-        if value_holds_opaque(v) {
+        if v.has_opaque_lazy() {
             return None;
         }
         let s = self.buf.len();

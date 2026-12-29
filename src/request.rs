@@ -263,7 +263,7 @@ pub(crate) struct Check {
     spill_ram: Option<u64>,
     #[command(flatten)]
     generator: GeneratorFlags,
-    /// Depth-first iterative deepening up to MAX_DEPTH states
+    /// Depth-first iterative deepening up to MAX_DEPTH states (minimum 2)
     #[arg(
         long,
         value_name = "MAX_DEPTH",
@@ -371,7 +371,7 @@ fn parse_buckets(s: &str) -> Result<BucketCount, String> {
 fn parse_dfid(value: &str) -> Result<NonZeroU32, String> {
     value
         .parse()
-        .map_err(|_| "expected a depth of 1 or more states".into())
+        .map_err(|_| "expected a depth of 2 or more states".into())
 }
 
 fn parse_slots(s: &str) -> Result<u64, String> {

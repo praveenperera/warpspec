@@ -665,6 +665,7 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/value/src/canon",
         &[
             "intern_order",
+            "made_strings",
             "intern_unlift",
             "value_order",
             "record_order",

@@ -33,6 +33,7 @@ impl Input {
             },
             _ if self.count == 0 => Event::Fork,
             Kind::Constrained => Event::Pruned { code: self.code },
+            Kind::Intermediate => Event::Intermediate,
             Kind::Built => Event::Kept,
         };
         Some((self.count.max(1), event))
@@ -69,6 +70,7 @@ fn ordered_sequence() {
                         site: decoded.overflow_site(b.site),
                     },
                     _ if decoded.fork_overflow => Event::Fork,
+                    Kind::Intermediate => Event::Intermediate,
                     Kind::Built => Event::Kept,
                     Kind::Constrained => Event::Pruned { code: b.code },
                 };

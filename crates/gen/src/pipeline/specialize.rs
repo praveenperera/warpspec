@@ -51,7 +51,7 @@ use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
-use warpspec_sema::evaluation::FunctionTarget;
+use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, StartupRegister, TemporalAtom, TemporalTest,
@@ -66,9 +66,9 @@ use super::analysis::{
 };
 use super::control::{self, ControlledError, Polling};
 use super::core_ir::{
-    Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End,
-    Invariant, Judge, LiveProgram, Mark, SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt,
-    TempId, action_raises, needs_runtime,
+    Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, Domain, EffectPhase,
+    End, Generated, Invariant, IterPlan, Judge, LiveProgram, LoopPlan, Mark, SiteCause, Slot,
+    StateAtom, StateValue, StepAtom, Stmt, TempId, action_raises, needs_runtime,
 };
 use super::schema::Layout;
 use super::types::{
@@ -89,30 +89,76 @@ const MAX_UNROLL: usize = 4096;
 /// How many contexts a quantifier over sets known at compile time may have to be unrolled, which
 /// lets each member simplify its own copy: from the most, which runs fastest, to the fewest, for
 /// a program too large otherwise
-const UNROLLS: [usize; 3] = [MAX_UNROLL, 16, 2];
+pub(super) const UNROLLS: [usize; 4] = [MAX_UNROLL, 16, 2, 1];
 
-/// Compiles a program with the most unrolling that keeps it in bounds. `compile` answers the
-/// most contexts it unrolled a quantifier to beside what it made, and `fits` whether that is
-/// small enough; of those that are not, the least by `under` is given
-pub(crate) fn unrolled<T>(
-    mut compile: impl FnMut(usize) -> Result<(T, usize), ControlledError>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitExpansion {
+    UnrollOnly,
+    Standard,
+    /// Expansion ran out inside a binding the continuation may only store
+    CanShare,
+    ShareStored,
+}
+
+/// All Init loop trials share one allowance, including abandoned and nested walks
+#[derive(Default)]
+struct InitTrials {
+    work: NodeBudget,
+    active: bool,
+}
+
+/// Expand Init with its own unroll limit before trying smaller search expansions.
+pub(super) fn unrolled<'i, 's, T>(
+    layout: Rc<Layout<'i, 's>>,
+    control: Polling<'_>,
+    limits: impl IntoIterator<Item = usize>,
+    mut finish: impl FnMut(Specialized<'i, 's>) -> Result<T, ControlledError>,
     fits: impl Fn(&T) -> bool,
     under: impl Fn(&T, &T) -> bool,
 ) -> Result<T, ControlledError> {
     let mut least: Option<T> = None;
     let mut large = None;
     let mut used = usize::MAX;
-    for unroll in UNROLLS {
+    let facts = layout.program();
+    let mut expansion = if std::iter::once(facts.search.init)
+        .chain(layout.input().checks.constraints.iter().map(|c| c.expr))
+        .any(|e| facts.effects.at(e.id()).any())
+    {
+        InitExpansion::UnrollOnly
+    } else {
+        InitExpansion::Standard
+    };
+    let mut init_unroll = MAX_UNROLL;
+    let mut smaller_init_limits = UNROLLS.into_iter().skip(1);
+    for unroll in limits {
         // a program with nothing more to loop over is as large as it was
         if used <= unroll {
             continue;
         }
-        match compile(unroll) {
-            Ok((made, contexts)) => {
+        let (s, init) = loop {
+            match initialize(&layout, &mut expansion, control, init_unroll) {
+                Ok(initialized) => break initialized,
+                Err(
+                    e @ ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))),
+                ) => {
+                    let Some(smaller) = smaller_init_limits.next() else {
+                        return Err(e);
+                    };
+                    init_unroll = smaller;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let attempt = specialize_search(layout.clone(), s, init, unroll).and_then(|made| {
+            // Even if lowering overflows, a higher limit would emit the same code.
+            used = made.unrolled;
+            finish(made)
+        });
+        match attempt {
+            Ok(made) => {
                 if fits(&made) {
                     return Ok(made);
                 }
-                used = contexts;
                 if least.as_ref().is_none_or(|least| under(&made, least)) {
                     least = Some(made);
                 }
@@ -156,11 +202,6 @@ impl<'i, 's> Specialized<'i, 's> {
         &self.program
     }
 
-    /// The most contexts a quantifier over sets known at compile time was unrolled to
-    pub(crate) fn unrolled(&self) -> usize {
-        self.unrolled
-    }
-
     /// The layout and the program, with what its stored forms prove, for the verifier
     pub(crate) fn into_parts(self) -> (Rc<Layout<'i, 's>>, CoreProgram, NodeBudget, Stored<'i>) {
         (self.layout, self.program, self.budget, self.stored)
@@ -174,26 +215,23 @@ impl<'i, 's> Specialized<'i, 's> {
 pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>, LowerError> {
     let state = super::control::PollState::default();
     let control = Polling::new(&super::control::Unbounded, &state);
-    let layout = Rc::new(layout);
     unrolled(
-        |unroll| {
-            let made = specialize_under(layout.clone(), unroll, control)?;
-            let contexts = made.unrolled();
-            Ok((made, contexts))
-        },
+        Rc::new(layout),
+        control,
+        UNROLLS,
+        Ok,
         |_| true,
         |_, _| false,
     )
     .map_err(ControlledError::unbounded)
 }
 
-/// Specializes `layout` with quantifiers unrolled up to `unroll` contexts, checked against
-/// `control`
-pub(crate) fn specialize_under<'i, 's>(
-    layout: Rc<Layout<'i, 's>>,
+fn initialize<'a>(
+    layout: &'a Layout<'_, '_>,
+    expansion: &mut InitExpansion,
+    control: Polling<'a>,
     unroll: usize,
-    control: Polling<'_>,
-) -> Result<Specialized<'i, 's>, ControlledError> {
+) -> Result<(Spec<'a>, Action), ControlledError> {
     let input = layout.input();
     let plan = layout.plan();
     let vars = input.program.vars.len();
@@ -207,10 +245,49 @@ pub(crate) fn specialize_under<'i, 's>(
         }
         .into());
     }
-    let search = &layout.program().search;
-    // Init must yield concrete values even when the search retries with bounded loops
-    let mut s = Spec::new(layout.program(), plan, MAX_UNROLL, control);
-    let init = s.init(search.init)?;
+    let facts = layout.program();
+    let init = facts.search.init;
+    loop {
+        control.check()?;
+        let mut s = Spec::new(facts, plan, *expansion, control);
+        s.unroll = unroll;
+        match s.init(init) {
+            Ok(action) => return Ok((s, action)),
+            Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))))
+                if s.init_expansion == InitExpansion::CanShare =>
+            {
+                *expansion = InitExpansion::ShareStored;
+            }
+            Err(e @ ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) => {
+                if *expansion != InitExpansion::UnrollOnly
+                    && input.checks.constraints.is_empty()
+                    && input.startup.registers.is_empty()
+                {
+                    let mut compact = Spec::new(facts, plan, InitExpansion::ShareStored, control);
+                    compact.unroll = unroll;
+                    match compact.product(init) {
+                        Ok(Some(action)) => return Ok((compact, action)),
+                        Err(Halt::Halted(h)) => return Err(h.into()),
+                        Ok(None) | Err(_) => {}
+                    }
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn specialize_search<'i, 's>(
+    layout: Rc<Layout<'i, 's>>,
+    mut s: Spec<'_>,
+    init: Action,
+    unroll: usize,
+) -> Result<Specialized<'i, 's>, ControlledError> {
+    let input = layout.input();
+    let plan = layout.plan();
+    let vars = input.program.vars.len();
+    let search = &s.facts.search;
     s.unroll = unroll;
     s.unrolled = 0;
     s.freeze(&init)?;
@@ -218,7 +295,7 @@ pub(crate) fn specialize_under<'i, 's>(
     let can_expand = input.plan.view.is_none() || plan.view.is_some();
     let next = s.next(search, can_expand)?;
     let invariants = s.invariants(search)?;
-    let view = if !can_expand && super::core_ir::all_pruned(&init)? {
+    let view = if !can_expand && super::core_ir::all_pruned(&init, s.control)? {
         None
     } else {
         s.view()?
@@ -623,12 +700,28 @@ impl Assignment<'_> {
     }
 }
 
-/// The builder and shared argument uses must roll back together. An outermost
-/// mark starts the undo log and a nested mark saves its current length
+type RegisterValue = Result<CanonValue, AdmissionError>;
+
+/// Nested walks append to the same log so an outer rollback includes their changes.
+#[derive(Default)]
+struct Changes {
+    arguments: Vec<env::ArgumentChange>,
+    registers: Vec<(StartupRegister, Option<RegisterValue>)>,
+    held: Vec<(TempId, Option<ShapeId>)>,
+    branches: Vec<ExprId>,
+}
+
 #[must_use]
 struct SpecMark {
     core: Mark,
     outer: Option<usize>,
+    registers: usize,
+    held: usize,
+    branches: usize,
+    joined: u32,
+    init_reads: bool,
+    init_expansion: InitExpansion,
+    primed: Option<env::ReadMark>,
 }
 
 /// A proof describes a walk that will run separately. A folded result
@@ -642,6 +735,8 @@ enum Trial<T> {
 /// the current walk
 pub(crate) struct Spec<'a> {
     budget: NodeBudget,
+    init_trials: InitTrials,
+    init_expansion: InitExpansion,
     /// Cumulative node cost spent across speculative constant-mask probes
     fold_spent: u64,
     /// Whether `charge` is currently running inside a speculative constant-mask probe
@@ -662,13 +757,15 @@ pub(crate) struct Spec<'a> {
     held: HashMap<TempId, ShapeId>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
+    /// Unprimed source while specializing a right operand.
+    intermediate: Option<St<'a>>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
     kept_domains: HashMap<ExprId, CanonValue>,
     /// Deterministic allocator of lexical frame identifiers for this specialization run
     frames: env::FrameAlloc,
-    argument_changes: Option<Vec<env::ArgumentChange>>,
+    changes: Option<Changes>,
     /// Stack of active dynamic primed-read recorders for nested cached local evaluations
     primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
@@ -711,7 +808,7 @@ pub(crate) struct Spec<'a> {
     unlisted: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
-    regs: Option<BTreeMap<StartupRegister, Result<CanonValue, AdmissionError>>>,
+    regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
     /// The registers that hold an integer once Init is done, which Next may read at run time:
     /// Next writes only integers, so a read of one of these is an integer
     int_registers: BTreeSet<StartupRegister>,
@@ -736,11 +833,220 @@ fn kept_domains(input: &CompilerInput<'_>) -> HashMap<ExprId, CanonValue> {
     kept
 }
 
+/// One conjunct of a fully bound initial predicate. A short circuit can read
+/// different subsets of the slots. Index each result by exactly the inputs
+/// observed on its path, using the product's mixed-radix row number.
+struct InitTest<'a> {
+    expr: &'a Expr,
+    env: Env<'a>,
+    tables: Vec<(Vec<usize>, HashMap<usize, bool>)>,
+}
+
+impl<'a> InitTest<'a> {
+    fn holds(&mut self, s: &mut Spec<'a>, st: &St<'a>, digits: &[usize]) -> R<bool> {
+        let key = |slots: &[usize]| slots.iter().map(|&i| digits[i]).sum::<usize>();
+        for (slots, table) in &self.tables {
+            if let Some(answer) = table.get(&key(slots)) {
+                return Ok(*answer);
+            }
+        }
+        // Only the memo entry survives. All evaluations together spend the
+        // same trial allowance as the loops that supplied the domains.
+        std::mem::swap(&mut s.budget, &mut s.init_trials.work);
+        let result = s.trial(|s| {
+            s.open();
+            let (answer, reads) =
+                s.track_primed_reads(|s| s.truth(self.expr, &self.env, st, "an initial predicate"));
+            let statements = s.close();
+            let answer = answer?;
+            if !statements.is_empty() {
+                return unsupported("a residual initial predicate");
+            }
+            match static_bool(&answer) {
+                Some(b) => Ok((b, reads)),
+                None => unsupported("a dynamic initial predicate"),
+            }
+        });
+        std::mem::swap(&mut s.budget, &mut s.init_trials.work);
+        let (answer, reads) = result?;
+        s.charge(1)?;
+        let slots: Vec<_> = match reads.into_deps(st, s.changing) {
+            env::PrimedDeps::None => vec![],
+            env::PrimedDeps::Slots { slots, .. } => slots.into_iter().map(|(i, _)| i).collect(),
+        };
+        let index = key(&slots);
+        if let Some((_, table)) = self.tables.iter_mut().find(|(seen, _)| *seen == slots) {
+            table.insert(index, answer);
+        } else {
+            // Bound the cost of looking up a short circuit with many paths.
+            if self.tables.len() >= 16 {
+                return unsupported("too many initial predicate projections");
+            }
+            s.charge(slots.len())?;
+            self.tables.push((slots, HashMap::from([(index, answer)])));
+        }
+        Ok(answer)
+    }
+}
+
 impl<'a> Spec<'a> {
+    fn definition(&self, e: &'a Expr, entry: Entry) -> R<&'a Expr> {
+        Ok(match analysis::application(self.input, e, entry)? {
+            analysis::Application::Operator(analysis::OperatorCall::Global(op, [])) => {
+                &self.input.program.ops[op].body
+            }
+            _ => e,
+        })
+    }
+
+    /// Fold a bounded product followed by a universal conjunction. Require
+    /// the ordinary Init walk to prove the prefix assigns every slot once
+    /// from independent, ordered sets. Once bound, TLC tests the remainder
+    /// as a value, so each successful tuple contributes exactly one state.
+    fn product(&mut self, init: &'a Expr) -> R<Option<Action>> {
+        let ExprKind::And(parts) = &self.definition(init, Entry::Init)?.kind else {
+            return Ok(None);
+        };
+        let [prefix, guard] = parts.as_slice() else {
+            return Ok(None);
+        };
+        let ExprKind::Quant(true, binds, body) = &self.definition(guard, Entry::Value)?.kind else {
+            return Ok(None);
+        };
+        let ExprKind::And(tests) = &body.kind else {
+            return Ok(None);
+        };
+        let mut st = St {
+            mode: Mode::Init,
+            primed: vec![None; self.vars()],
+        };
+        let product = self.trial(|s| s.action_root(prefix, &None, st.clone()))?;
+        let mut at = &product;
+        let mut bounds = Vec::new();
+        while let Action::ForEach {
+            plan: LoopPlan::Enumerate(plan),
+            body,
+        } = at
+        {
+            let [b] = plan.bounds.as_slice() else {
+                return Ok(None);
+            };
+            let Domain::Set(CoreVal::Static(set)) = &b.domain else {
+                return Ok(None);
+            };
+            let Node::Set(xs) = set.node() else {
+                return Ok(None);
+            };
+            bounds.push((b, xs));
+            at = body;
+        }
+        let Action::Generate(Generated::Complete {
+            state,
+            judge: Judge::Keep,
+        }) = at
+        else {
+            return Ok(None);
+        };
+        if bounds.len() != state.len() {
+            return Ok(None);
+        }
+        // The innermost loop changes fastest. Its accepted subsets are
+        // shared across outer rows, without changing their enumeration order.
+        let mut size = 1usize;
+        let mut axes = Vec::new();
+        for (bound, xs) in bounds.into_iter().rev() {
+            let Some(i) = state
+                .iter()
+                .position(|v| matches!(v, CoreVal::Dynamic(t, _) if *t == bound.elem))
+            else {
+                return Ok(None);
+            };
+            axes.push((i, xs, size));
+            size = size.saturating_mul(xs.len());
+        }
+        // At most twice the Init walk's output limit in candidate tuples.
+        if size <= 1 || size > 1 << 21 {
+            return Ok(None);
+        }
+        let (last, members, _) = axes[0];
+        self.open();
+        let domains = self.bind_domains(binds, &None, &st, Some(guard.id()))?;
+        let Some(sets) = value::static_domains(&domains) else {
+            return Ok(None);
+        };
+        let mut checks = Vec::new();
+        for ctx in self.contexts(&sets)? {
+            let env = self.bind_context(binds, &ctx, &None, Some(guard.id()))?;
+            self.charge(tests.len())?;
+            checks.extend(tests.iter().map(|expr| InitTest {
+                expr,
+                env: env.clone(),
+                tables: Vec::new(),
+            }));
+        }
+        if !self.close().is_empty() || size.saturating_mul(checks.len()) > 1 << 25 {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        let mut digits = vec![0; state.len()];
+        let mut sets: HashMap<Vec<CanonValue>, CanonValue> = HashMap::new();
+        for start in (0..size).step_by(members.len()) {
+            for &(i, xs, stride) in &axes[1..] {
+                let n = (start / stride) % xs.len();
+                digits[i] = n * stride;
+                st.primed[i] = Some(Binding::Stored.bind(CoreVal::Static(xs[n].clone())));
+            }
+            let mut accepted = Vec::new();
+            'member: for (n, member) in members.iter().enumerate() {
+                self.control.tick()?;
+                digits[last] = n;
+                st.primed[last] = Some(Binding::Stored.bind(CoreVal::Static(member.clone())));
+                for test in &mut checks {
+                    if !test.holds(self, &st, &digits)? {
+                        continue 'member;
+                    }
+                }
+                accepted.push(member.clone());
+            }
+            if accepted.is_empty() {
+                continue;
+            }
+            self.charge(state.len() + 2)?;
+            let set = match sets.entry(accepted) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    self.charge(e.key().len())?;
+                    let Ok(set) = self.tree.set(e.key().clone()) else {
+                        return Ok(None);
+                    };
+                    e.insert(set).clone()
+                }
+            };
+            let (bound, val) = self.bound(Domain::Set(CoreVal::Static(set)));
+            let mut state: Vec<_> = st
+                .primed
+                .iter()
+                .flatten()
+                .map(|x| x.value.clone())
+                .collect();
+            state[last] = val;
+            rows.push(Action::ForEach {
+                plan: LoopPlan::Enumerate(IterPlan {
+                    bounds: vec![bound],
+                }),
+                body: Box::new(Action::Generate(Generated::Complete {
+                    state,
+                    judge: Judge::Keep,
+                })),
+            });
+        }
+        Ok(Some(Action::Choose(rows)))
+    }
+
     fn new(
         facts: &'a ProgramFacts<'a, 'a>,
         layout: &'a LayoutPlan,
-        unroll: usize,
+        init_expansion: InitExpansion,
         control: Polling<'a>,
     ) -> Self {
         let input = facts.input();
@@ -751,9 +1057,11 @@ impl<'a> Spec<'a> {
         );
         let mut s = Spec {
             budget: NodeBudget::default(),
+            init_trials: InitTrials::default(),
             fold_spent: 0,
             in_fold_trial: false,
-            unroll,
+            init_expansion,
+            unroll: MAX_UNROLL,
             unrolled: 0,
             control,
             input,
@@ -764,8 +1072,9 @@ impl<'a> Spec<'a> {
             vars: Vec::new(),
             held: HashMap::new(),
             fixed: HashMap::new(),
+            intermediate: None,
             frames: env::FrameAlloc::default(),
-            argument_changes: None,
+            changes: None,
             primed_reads: Vec::new(),
             names: vec![Vec::new()],
             joined: 0,
@@ -805,18 +1114,54 @@ impl<'a> Spec<'a> {
         if self.in_fold_trial {
             self.fold_spent = self.fold_spent.saturating_add(cost);
         }
+        if self.init_trials.active {
+            self.init_trials
+                .work
+                .charge(cost)
+                .map_err(DeclineReason::from)?;
+        }
         self.budget
             .charge(cost)
             .map_err(|e| DeclineReason::from(e).into())
     }
 
+    /// Whether an unprimed variable of `mode` is read from a state TLC fingerprinted whole. A
+    /// VIEW fingerprints only its own value, a random walk fingerprints nothing, and an
+    /// invariant also runs on the successors a constraint prunes before their fingerprint
+    fn reads_fingerprinted(&self, mode: Mode) -> bool {
+        let plan = &self.input.plan;
+        if plan.view.is_some()
+            || self.input.config.admission == warpspec_sema::startup::StateAdmission::RandomWalk
+        {
+            return false;
+        }
+        match mode {
+            Mode::Next | Mode::Step => true,
+            Mode::State => {
+                let checks = &self.input.checks;
+                checks.constraints.is_empty() && checks.action_constraints.is_empty()
+            }
+            // an ENABLED can sit in Init, a constraint or a prime
+            Mode::Init
+            | Mode::Witness
+            | Mode::WitnessPrime
+            | Mode::View
+            | Mode::Candidate
+            | Mode::Primed
+            | Mode::Atom
+            | Mode::Edge
+            | Mode::Post => false,
+        }
+    }
+
     /// All form queries read the same witness bindings, including queries in membership
     fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
-        let stored = &self.facts.forms;
+        let scope = analysis::FormScope::new(&self.facts.forms, &self.facts.recursion, self.target)
+            .fingerprinted(self.reads_fingerprinted(st.mode));
         match st.mode {
-            Mode::WitnessPrime => analysis::FormScope::Primed(stored, st),
-            Mode::Witness => analysis::FormScope::Witness(stored, st),
-            _ => analysis::FormScope::Stored(stored),
+            Mode::WitnessPrime => scope.primed(st),
+            Mode::Witness => scope.witness(st),
+            _ => scope,
         }
     }
 
@@ -830,13 +1175,13 @@ impl<'a> Spec<'a> {
 
     /// Notes the value of each variable no step changes, where every initial state gives it
     /// the same one
-    fn freeze(&mut self, init: &Action) -> Result<(), DeclineReason> {
+    fn freeze(&mut self, init: &Action) -> Result<(), ControlledError> {
         let frozen: Vec<VarId> = (0..self.vars())
             .map(VarId::from_index)
             .filter(|v| self.facts.frozen.holds(*v))
             .collect();
         if !frozen.is_empty() {
-            let values = super::core_ir::agreed(init, &frozen)?;
+            let values = super::core_ir::agreed(init, &frozen, self.control)?;
             self.fixed = frozen
                 .into_iter()
                 .zip(values)
@@ -962,33 +1307,90 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Keep a shared Init body only if it can run for every member. Charge the
+    /// selected code to the model and never refund the separate trial allowance
+    fn init_trial<T>(&mut self, f: impl FnOnce(&mut Self) -> R<Option<T>>) -> R<Option<T>> {
+        if self.init_trials.work.charge(1).is_err() {
+            return Ok(None);
+        }
+        let outer = std::mem::replace(&mut self.init_trials.active, true);
+        let mark = self.mark();
+        let saved = (self.budget, self.unrolled);
+        let result = f(self);
+        self.init_trials.active = outer;
+        if let Ok(Some(body)) = result {
+            self.keep(mark);
+            return Ok(Some(body));
+        }
+        self.forget(mark);
+        (self.budget, self.unrolled) = saved;
+        match result {
+            Err(h @ Halt::Halted(_)) => Err(h),
+            _ => Ok(None),
+        }
+    }
+
     fn mark(&mut self) -> SpecMark {
-        let outer = self.argument_changes.as_ref().map(Vec::len);
-        self.argument_changes.get_or_insert_default();
+        let outer = self.changes.as_ref().map(|log| log.arguments.len());
+        let log = self.changes.get_or_insert_default();
         SpecMark {
             core: self.b.mark(),
             outer,
+            registers: log.registers.len(),
+            held: log.held.len(),
+            branches: log.branches.len(),
+            joined: self.joined,
+            init_reads: self.init_reads,
+            init_expansion: self.init_expansion,
+            primed: self.primed_reads.last().map(env::PrimedReads::mark),
         }
     }
 
     /// Keep the changes visible to any enclosing trial
     fn keep(&mut self, mark: SpecMark) {
         if mark.outer.is_none() {
-            self.argument_changes = None;
+            self.changes = None;
         }
     }
 
     /// The folded value survives, but none of its temporaries can dominate later uses
     fn discard_code(&mut self, mark: SpecMark) {
         self.b.rewind(mark.core);
-        self.held.retain(|t, _| (t.0 as usize) < mark.core.temps());
+        self.joined = mark.joined;
+        self.init_expansion = mark.init_expansion;
+        let log = self.changes.as_mut().expect("active mark");
+        for (key, previous) in log.registers.drain(mark.registers..).rev() {
+            let regs = self.regs.as_mut().expect("Init register write");
+            if let Some(value) = previous {
+                regs.insert(key, value);
+            } else {
+                regs.remove(&key);
+            }
+        }
+        for (t, previous) in log.held.drain(mark.held..).rev() {
+            if let Some(shape) = previous {
+                self.held.insert(t, shape);
+            } else {
+                self.held.remove(&t);
+            }
+        }
+        for id in log.branches.drain(mark.branches..) {
+            self.branching.remove(&id);
+        }
         self.keep(mark);
     }
 
     /// Undo the discarded walk, including reads through aliases in enclosing scopes
     fn forget(&mut self, mark: SpecMark) {
-        let changes = self.argument_changes.as_mut().expect("active mark");
-        for change in changes.drain(mark.outer.unwrap_or(0)..).rev() {
+        self.init_reads = mark.init_reads;
+        if let Some(reads) = mark.primed {
+            self.primed_reads
+                .last_mut()
+                .expect("active recorder")
+                .rewind(reads);
+        }
+        let log = self.changes.as_mut().expect("active mark");
+        for change in log.arguments.drain(mark.outer.unwrap_or(0)..).rev() {
             change.undo();
         }
         self.discard_code(mark);
@@ -1030,6 +1432,10 @@ impl<'a> Spec<'a> {
 
     /// The frames startup froze, whose values need no evaluation
     fn environment(&mut self, frames: &[Capture<'a>]) -> Env<'a> {
+        self.captured(frames, env::Evaluation::MayShare)
+    }
+
+    fn captured(&mut self, frames: &[Capture<'a>], origin: env::Evaluation) -> Env<'a> {
         frames.iter().fold(None, |env, frame| match frame {
             Capture::Values(values) => self.push_env_from(
                 &env,
@@ -1039,7 +1445,7 @@ impl<'a> Spec<'a> {
                     .collect(),
                 env::Source::Startup,
             ),
-            Capture::Definitions(group) => self.let_env(group, &env),
+            Capture::Definitions(group) => origin.bind(&mut self.frames, group, &env),
         })
     }
 
@@ -1078,7 +1484,7 @@ impl<'a> Spec<'a> {
                 mode: Mode::Next,
                 primed: vec![None; self.vars()],
             };
-            let env = self.environment(&action.frames);
+            let env = self.captured(&action.frames, env::Evaluation::ActionLet);
             let body = if !can_expand {
                 Action::Disabled
             } else if can_raise {
@@ -1597,5 +2003,88 @@ pub(crate) fn static_str(v: &CanonValue) -> Option<String> {
     match v.node() {
         Node::Str(s) => Some(Reader.str_text(s).to_owned()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{CompileOptions, CompileRequest, CompileTarget, schema};
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    #[test]
+    fn a_discarded_outer_trial_undoes_inner_register_reads_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("NestedWrites.tla");
+        let cfg = path.with_extension("cfg");
+        std::fs::write(
+            &path,
+            r"---- MODULE NestedWrites ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == TLCSet(1, 1) /\ TLCSet(2, TLCGet(1)) /\ x = TLCGet(2)
+Next == UNCHANGED x
+Inv == x = 1
+====",
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .unwrap();
+        let snapshot = startup(
+            &path,
+            &cfg,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| match outcome {
+                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
+                StartupOutcome::Settled(_) => panic!("expected a search"),
+            },
+        )
+        .unwrap();
+        for grant in [EffectGrant::Runtime, EffectGrant::Denied] {
+            let input = snapshot
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(grant)))
+                .unwrap();
+            let layout =
+                schema::infer_schema(analysis::analyze(&input, CompileOptions::default()).unwrap())
+                    .unwrap();
+            let polls = control::PollState::default();
+            let control = Polling::new(&control::Unbounded, &polls);
+            let facts = layout.program();
+            let mut s = Spec::new(facts, layout.plan(), InitExpansion::Standard, control);
+            s.regs = Some(input.startup.registers.iter().cloned().collect());
+            let before = s.regs.clone();
+            let st = St {
+                mode: Mode::Init,
+                primed: vec![None],
+            };
+            if grant == EffectGrant::Denied {
+                assert!(matches!(
+                    s.action_root(facts.search.init, &None, st),
+                    Err(Halt::Decline(_))
+                ));
+            } else {
+                let result = s
+                    .init_trial(|s| {
+                        let kept = s.init_trial(|s| {
+                            s.action_root(facts.search.init, &None, st).map(Some)
+                        })?;
+                        assert!(kept.is_some() && s.init_reads);
+                        let regs = s.regs.as_ref().unwrap();
+                        for index in [1, 2] {
+                            let value = regs[&StartupRegister::Index(index)].as_ref().unwrap();
+                            assert!(matches!(value.node(), Node::Int(1)));
+                        }
+                        Ok(None::<Action>)
+                    })
+                    .unwrap();
+                assert!(result.is_none());
+            }
+            assert_eq!(s.regs, before);
+            assert!(!s.init_reads);
+        }
     }
 }

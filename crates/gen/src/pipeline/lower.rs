@@ -146,6 +146,18 @@ pub(super) fn lower_under(
         core.layout().input().identity.clone(),
         artifact,
         super::types::CompiledFor {
+            made_strings: core
+                .layout()
+                .input()
+                .startup
+                .tree
+                .names()
+                .made_strings()
+                .map_err(|why| DeclineReason::IdentitySensitive {
+                    op: None,
+                    expr: None,
+                    why: why.to_string(),
+                })?,
             request,
             successor_sink: core.layout().program().compilation.successor_sink,
         },
@@ -381,10 +393,11 @@ fn prepare_layout(
 /// and whether it ran to its end or stopped with an error after some of them
 pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, LowerError> {
     let state = PollState::default();
-    prepare(core, Polling::new(&Unbounded, &state))
+    let control = Polling::new(&Unbounded, &state);
+    prepare(core, control)
         .and_then(|p| {
             let words = p.words as usize;
-            Ok(init::states(core.verified(), &p.fields, &p.u, words)?)
+            init::states(core.verified(), &p.fields, &p.u, words, control)
         })
         .map_err(ControlledError::unbounded)
 }
@@ -421,7 +434,7 @@ fn build_raw(
         words,
     } = prepare(core, control)?;
     u.compared = Compared::of(program, &var_reps, &u, repeats);
-    let mut init = init::states(core.verified(), &fields, &u, words as usize)?;
+    let mut init = init::states(core.verified(), &fields, &u, words as usize, control)?;
     let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
         None
     } else {
@@ -860,6 +873,14 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
         warpspec_intern::Unanswered::InvalidHandle(h) => Err(LowerError::Internal(format!(
             "{what} passed an invalid arena handle: {h:?}"
         ))),
+        warpspec_intern::Unanswered::Declined(d @ warpspec_value::canon::Decline::NameOrder(_)) => {
+            Err(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: None,
+                why: d.to_string(),
+            }
+            .into())
+        }
         warpspec_intern::Unanswered::Declined(d) => {
             Err(unsupported(format!("{what} hit an arena decline: {d}")).into())
         }
@@ -1874,7 +1895,8 @@ mod tests {
         let control = Polling::new(&Unbounded, &state);
         let facts = analysis::analyze_under(&input, Default::default(), control).unwrap();
         let layout = std::rc::Rc::new(schema::infer_schema(facts).unwrap());
-        let specialized = specialize::specialize_under(layout, 0, control).unwrap();
+        let specialized =
+            specialize::unrolled(layout, control, [0], Ok, |_| true, |_, _| false).unwrap();
         let core = core_ir::verify_core(specialized).unwrap();
         test(&core, control);
     }

@@ -717,10 +717,18 @@ mod tests {
                 limit,
             })
         };
-        let int = |bits| EncodingLimit::Integer { bits, available: 8 };
+        let int = |bits| EncodingLimit::Integer {
+            source: warpspec_gen::pipeline::types::LimitSource::Requested,
+            bits,
+            available: 8,
+        };
         assert_eq!(needs(int(32)), "raise --int-bits to 32");
         assert_eq!(needs(int(33)), "");
-        let set = |len| EncodingLimit::Set { len, available: 4 };
+        let set = |len| EncodingLimit::Set {
+            source: warpspec_gen::pipeline::types::LimitSource::Requested,
+            len,
+            available: 4,
+        };
         assert_eq!(needs(set(64)), "raise --set-cap to 64");
         assert_eq!(needs(set(65)), "");
     }

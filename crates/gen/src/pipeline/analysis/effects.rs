@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use warpspec_sema::builtin::CompilerEffect;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LocalSlot, OpId};
 use warpspec_sema::startup::CompilerInput;
 
@@ -106,32 +107,14 @@ fn params(arities: &[u32]) -> Vec<Slot> {
 }
 
 fn builtin(b: BuiltinId) -> EffectSummary {
-    let none = EffectSummary::default();
-    match b {
-        BuiltinId::TlcGet => EffectSummary {
-            reads_registers: true,
-            ..none
-        },
-        BuiltinId::TlcSet => EffectSummary {
-            writes_registers: true,
-            ..none
-        },
-        BuiltinId::Print | BuiltinId::PrintT => EffectSummary {
-            prints: true,
-            ..none
-        },
-        BuiltinId::RandomElement => EffectSummary {
-            draws: true,
-            ..none
-        },
-        BuiltinId::JavaTime => EffectSummary {
-            unknown_call: true,
-            ..none
-        },
-        _ => EffectSummary {
-            unknown_call: b.effect_source().is_some_and(|j| !j.pure()),
-            ..none
-        },
+    let effect = b.facts().compiler();
+    EffectSummary {
+        reads_registers: effect == CompilerEffect::ReadRegister,
+        writes_registers: effect == CompilerEffect::WriteRegister,
+        prints: effect == CompilerEffect::Print,
+        draws: effect == CompilerEffect::Draw,
+        unknown_call: effect == CompilerEffect::Unknown,
+        ..EffectSummary::default()
     }
 }
 

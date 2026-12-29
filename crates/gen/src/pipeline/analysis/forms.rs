@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use warpspec_sema::alias::{self, Host as AliasHost, Local, Target as AliasTarget};
+use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetDef, LetGroup, LocalSlot, OpId, Ops,
     PathEl, VarId,
@@ -22,7 +23,7 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::callgraph::kept;
 use super::effects::EffectFacts;
-use super::recursion::constant;
+use super::recursion::{RecursionPlans, constant};
 use super::{Capture, SearchPlan};
 
 /// How many names and calls a form is followed through
@@ -60,6 +61,13 @@ pub(crate) enum FuncKind {
     /// A `FcnRcdValue` with an `IntervalValue` domain (`[i \in a..b |-> ..]`):
     /// requires integer EXCEPT keys even when empty; empty does not convert via `toRcd()`
     Interval,
+    /// Built, but the key check depends on the selected arm
+    BuiltNonInterval,
+    Built,
+    /// Single ordinary bound over a SetEnumValue. Its membership and graph key tests agree.
+    LazyListed,
+    /// An unconverted constructor over an interval
+    LazyInterval,
     /// A `FcnLambdaValue` with a lazy domain (`[i \in SUBSET S |-> ..]`):
     /// tests EXCEPT keys against the lazy domain; empty converts via `toRcd()`
     Lazy,
@@ -72,27 +80,66 @@ pub(crate) enum FuncKind {
     Unknown,
 }
 
+/// The key test of an already built function. Mixed forms require a key
+/// accepted by every possible receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GraphKeys {
+    Tuple,
+    Record,
+    Listed,
+    Interval,
+    Mixed,
+}
+
 impl FuncKind {
-    /// Whether an empty function of this kind converts to the empty record under TLC's `toRcd()`
+    pub(crate) fn graph_keys(self) -> Option<GraphKeys> {
+        match self {
+            Self::Tuple => Some(GraphKeys::Tuple),
+            Self::Record => Some(GraphKeys::Record),
+            Self::Listed => Some(GraphKeys::Listed),
+            Self::Interval => Some(GraphKeys::Interval),
+            Self::BuiltNonInterval | Self::Built => Some(GraphKeys::Mixed),
+            Self::Lazy
+            | Self::LazyListed
+            | Self::LazyInterval
+            | Self::NonInterval
+            | Self::Unknown
+            | Self::NotFunction => None,
+        }
+    }
+
+    pub(crate) fn is_built(self) -> bool {
+        self.graph_keys().is_some()
+    }
+
     pub(crate) fn converts_empty_to_record(self) -> Option<bool> {
         match self {
-            Self::Tuple | Self::Record | Self::Listed | Self::Lazy | Self::NonInterval => {
-                Some(true)
-            }
-            Self::Interval => Some(false),
-            Self::NotFunction | Self::Unknown => None,
+            Self::Tuple
+            | Self::Record
+            | Self::Listed
+            | Self::BuiltNonInterval
+            | Self::Lazy
+            | Self::LazyListed
+            | Self::NonInterval => Some(true),
+            Self::Interval | Self::LazyInterval => Some(false),
+            Self::Built | Self::NotFunction | Self::Unknown => None,
         }
     }
 
     fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (a, b) if a == b => a,
-            (Self::NotFunction, x) | (x, Self::NotFunction) => x,
-            (
-                Self::Tuple | Self::Record | Self::Listed | Self::Lazy | Self::NonInterval,
-                Self::Tuple | Self::Record | Self::Listed | Self::Lazy | Self::NonInterval,
-            ) => Self::NonInterval,
-            _ => Self::Unknown,
+        if self == other || other == Self::NotFunction {
+            return self;
+        }
+        if self == Self::NotFunction {
+            return other;
+        }
+        let non_interval = self.converts_empty_to_record() == Some(true)
+            && other.converts_empty_to_record() == Some(true);
+        match (self.is_built() && other.is_built(), non_interval) {
+            (true, true) => Self::BuiltNonInterval,
+            (true, false) => Self::Built,
+            (false, true) => Self::NonInterval,
+            (false, false) => Self::Unknown,
         }
     }
 }
@@ -129,6 +176,8 @@ impl UnionOrder {
 /// Structured set representation resolved through transparent definitions, LET bindings,
 /// labels, pure calls, and frozen initial bindings by the single owner in this module
 pub(crate) enum SetForm<'a, F> {
+    /// A shared function can expose its graph instead of the original bound.
+    SharedDomain,
     /// `Nat`
     Nat,
     /// `Int`
@@ -179,7 +228,7 @@ impl<'a, F> SetForm<'a, F> {
     pub(crate) fn tests_subsets(&self) -> bool {
         match self {
             Self::Nat | Self::Int | Self::Strings | Self::Interval(..) => false,
-            Self::Subset(_) | Self::BigUnionProduct { .. } => true,
+            Self::SharedDomain | Self::Subset(_) | Self::BigUnionProduct { .. } => true,
             Self::Sequences(base) | Self::Sourced(base) => base.tests_subsets(),
             Self::FuncSet(d, r) | Self::Intersect(d, r) | Self::Difference(d, r) => {
                 d.tests_subsets() || r.tests_subsets()
@@ -196,7 +245,7 @@ impl<'a, F> SetForm<'a, F> {
     /// Visits every frame captured by this form so a caller can register untracked frames
     pub(crate) fn for_each_frame(&self, f: &mut impl FnMut(&F)) {
         match self {
-            Self::Nat | Self::Int | Self::Strings => {}
+            Self::SharedDomain | Self::Nat | Self::Int | Self::Strings => {}
             Self::Interval(_, _, frames)
             | Self::BigUnionProduct { frames, .. }
             | Self::Value { frames, .. } => f(frames),
@@ -325,10 +374,17 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     /// definition of no arguments or an operator argument; none for an evaluated value or
     /// an operator
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)>;
+    /// Only a definition walked anew can rule out a prior conversion.
+    fn evaluates_per_use(&self, _slot: LocalSlot) -> bool {
+        false
+    }
     /// What a local slot binds for variable-alias resolution
     fn local(&self, slot: LocalSlot) -> Local<'a, Self>;
     /// What is known of the evaluated value `slot` names
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self>;
+    fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
+        self.origin(slot)
+    }
     /// Bind `@` to the part selected before this update
     fn updated(&self, update: ExceptUpdate<'a>) -> Self;
 }
@@ -339,6 +395,8 @@ pub(crate) enum Origin<'a, F> {
     Unknown,
     /// It holds no set, or startup normalized every set in it
     Settled,
+    /// Its evaluated sort admits no function anywhere
+    Functionless,
     /// Captured action-split constant values whose shape properties were inspected directly
     Constant(ConstProps),
     /// It is a member of a set, or a part of one
@@ -421,6 +479,11 @@ enum Asked {
     /// [`Asked::Computed`], and it computed the domain of every function in it and every set
     /// in a key
     Keyed,
+    /// Every function was built as a value, including functions stored in keys
+    /// and entries. A reducible domain alone does not imply this under KeepLazy
+    Built,
+    /// The value itself is no unconverted function, whatever its parts are
+    Graph,
     /// TLC holds every sequence in it as a tuple, which a tuple of names binds, and none as a
     /// function on `1..n`, which it refuses to bind
     Tuples,
@@ -442,6 +505,8 @@ enum Asked {
 pub(crate) struct VarForms<T = Holders> {
     computed: T,
     keyed: T,
+    built: T,
+    graph: T,
     tuples: T,
     listed: T,
     records: T,
@@ -454,6 +519,8 @@ impl<T> VarForms<T> {
         Self {
             computed: f(Asked::Computed),
             keyed: f(Asked::Keyed),
+            built: f(Asked::Built),
+            graph: f(Asked::Graph),
             tuples: f(Asked::Tuples),
             listed: f(Asked::Listed),
             records: f(Asked::Records),
@@ -466,6 +533,8 @@ impl<T> VarForms<T> {
         match asked {
             Asked::Computed => &self.computed,
             Asked::Keyed => &self.keyed,
+            Asked::Built => &self.built,
+            Asked::Graph => &self.graph,
             Asked::Tuples => &self.tuples,
             Asked::Listed => &self.listed,
             Asked::Records => &self.records,
@@ -486,24 +555,71 @@ pub(crate) trait WitnessForms {
 /// Which assignments a form query reads. Inside a prime, even a plain variable
 /// denotes a witness slot and cannot be replaced by its frozen Init expression
 #[derive(Clone, Copy)]
-pub(crate) enum FormScope<'v> {
-    Stored(&'v VarForms),
-    Witness(&'v VarForms, &'v dyn WitnessForms),
-    Primed(&'v VarForms, &'v dyn WitnessForms),
+pub(crate) struct FormScope<'v> {
+    stored: &'v VarForms,
+    recursion: &'v RecursionPlans,
+    target: FunctionTarget,
+    slots: Slots<'v>,
+    /// Unprimed variables are read from a state TLC fingerprinted whole, which converts
+    /// every function it stores
+    fingerprinted: bool,
 }
 
-impl FormScope<'_> {
-    fn stored(&self) -> &VarForms {
-        match self {
-            Self::Stored(vars) | Self::Witness(vars, _) | Self::Primed(vars, _) => vars,
+#[derive(Clone, Copy)]
+enum Slots<'v> {
+    Stored,
+    Witness(&'v dyn WitnessForms),
+    Primed(&'v dyn WitnessForms),
+}
+
+impl<'v> FormScope<'v> {
+    pub(crate) fn new(
+        stored: &'v VarForms,
+        recursion: &'v RecursionPlans,
+        target: FunctionTarget,
+    ) -> Self {
+        Self {
+            stored,
+            recursion,
+            target,
+            slots: Slots::Stored,
+            fingerprinted: false,
+        }
+    }
+
+    pub(crate) fn fingerprinted(self, fingerprinted: bool) -> Self {
+        Self {
+            fingerprinted,
+            ..self
+        }
+    }
+
+    pub(crate) fn witness(self, witness: &'v dyn WitnessForms) -> Self {
+        Self {
+            slots: Slots::Witness(witness),
+            ..self
+        }
+    }
+
+    pub(crate) fn primed(self, witness: &'v dyn WitnessForms) -> Self {
+        Self {
+            slots: Slots::Primed(witness),
+            ..self
         }
     }
 
     fn holds(self, v: VarId, primed: bool, asked: Asked) -> bool {
-        match self {
-            Self::Witness(vars, _) if !primed => vars.holds(v, asked),
-            Self::Stored(vars) => vars.holds(v, asked),
-            Self::Witness(_, witness) | Self::Primed(_, witness) => {
+        if self.fingerprinted
+            && !primed
+            && !matches!(self.slots, Slots::Primed(_))
+            && matches!(asked, Asked::Built | Asked::Graph)
+        {
+            return true;
+        }
+        match self.slots {
+            Slots::Witness(_) if !primed => self.stored.holds(v, asked),
+            Slots::Stored => self.stored.holds(v, asked),
+            Slots::Witness(witness) | Slots::Primed(witness) => {
                 witness.assigned_form(v).is_some_and(|form| *form.of(asked))
             }
         }
@@ -527,6 +643,11 @@ impl VarForms {
         self.of(asked).vars.get(v.index()).copied().unwrap_or(false)
     }
 
+    /// Whether every assignment to `v` stores only built functions
+    pub(crate) fn built_functions(&self, v: VarId) -> bool {
+        self.holds(v, Asked::Built)
+    }
+
     /// UNCHANGED copies the current variable, including its nested set forms
     pub(crate) fn current(&self, v: VarId) -> ValueForm {
         ValueForm::from_fn(|asked| self.holds(v, asked))
@@ -539,6 +660,8 @@ pub(crate) struct Holders {
     vars: Vec<bool>,
     /// Parameters some call gives a value the syntax does not tell this of
     lost: HashSet<(ExprId, u32)>,
+    /// Definitions some evaluation of whose body gives a value the syntax does not tell this of
+    results: HashSet<ExprId>,
 }
 
 /// The variables no step changes: each keeps the value the initial states give it
@@ -663,7 +786,7 @@ pub(crate) fn unwrap_set<'a, F: ShapeFrames<'a>>(
     for _ in 0..DEPTH {
         match &cur.kind {
             ExprKind::Label(x) => cur = x,
-            ExprKind::Fresh(f) if !matches!(vars, FormScope::Primed(..)) => cur = &f.sub,
+            ExprKind::Fresh(f) if !matches!(vars.slots, Slots::Primed(..)) => cur = &f.sub,
             ExprKind::Let(g, body) => {
                 env = env.let_group(g);
                 cur = body;
@@ -742,7 +865,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         Forms {
             input,
             vars,
-            frozen: if matches!(vars, FormScope::Primed(..)) {
+            frozen: if matches!(vars.slots, Slots::Primed(..)) {
                 None
             } else {
                 frozen
@@ -763,7 +886,7 @@ impl<'a, 'v> Forms<'a, 'v> {
     fn follow<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F) -> Option<(&'a Expr, F)> {
         match &e.kind {
             ExprKind::Label(x) => Some((x, frames.clone())),
-            ExprKind::Fresh(f) if !matches!(self.vars, FormScope::Primed(..)) => {
+            ExprKind::Fresh(f) if !matches!(self.vars.slots, Slots::Primed(..)) => {
                 Some((&f.sub, frames.clone()))
             }
             ExprKind::Let(g, body) => Some((body, frames.let_group(g))),
@@ -810,12 +933,16 @@ impl<'a, 'v> Forms<'a, 'v> {
         frames: &F,
         depth: u32,
     ) -> bool {
+        self.query_as(asked, |forms| forms.settled(e, frames, depth))
+    }
+
+    fn query_as(&self, asked: Asked, query: impl FnOnce(&Self) -> bool) -> bool {
         let forms = Forms {
             asked,
             steps: Cell::new(self.steps.get()),
             ..*self
         };
-        let res = forms.settled(e, frames, depth);
+        let res = query(&forms);
         self.steps.set(forms.steps.get());
         res
     }
@@ -906,23 +1033,140 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
+    // A prior application may have supplied KeepLazy to a shared name.
+    // An action LET and an alias with an eager first use have no such ambiguity.
+    fn shared_local<F: ShapeFrames<'a>>(e: &Expr, frames: &F) -> bool {
+        matches!(e.kind, ExprKind::Local(slot) if !frames.evaluates_per_use(slot))
+    }
+
+    fn through_alias<F: ShapeFrames<'a>, T>(
+        &self,
+        e: &Expr,
+        body: &Expr,
+        frames: &F,
+        query: impl FnOnce(&Self) -> T,
+    ) -> T {
+        let target = match &e.kind {
+            _ if Self::shared_local(e, frames) => self.shared_target(body),
+            ExprKind::Call(op, args) if args.is_empty() && kept(self.input, *op) => {
+                FunctionTarget::Reduce
+            }
+            _ => return query(self),
+        };
+        self.under_target(target, query)
+    }
+
+    fn shared_target(&self, body: &Expr) -> FunctionTarget {
+        match self.vars.recursion.keeps_lazy(body.id()) {
+            true => FunctionTarget::KeepLazy,
+            false => FunctionTarget::Reduce,
+        }
+    }
+
+    /// Whether every value `levels` applications of `e` can give is built, however deep
+    fn entries<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        levels: u32,
+        depth: u32,
+    ) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        match &e.kind {
+            ExprKind::FuncCons(binds, body) => {
+                let inner = bound(frames, binds);
+                binds.iter().all(|b| self.settled(&b.set, frames, next))
+                    && match levels {
+                        1 => self.settled(body, &inner, next),
+                        _ => self.entries(body, &inner, levels - 1, next),
+                    }
+            }
+            ExprKind::If(_, a, b) => {
+                self.entries(a, frames, levels, next) && self.entries(b, frames, levels, next)
+            }
+            ExprKind::Case(arms, other) => {
+                arms.iter()
+                    .all(|(_, x)| self.entries(x, frames, levels, next))
+                    && other
+                        .as_deref()
+                        .is_none_or(|x| self.entries(x, frames, levels, next))
+            }
+            ExprKind::App(f, args) => {
+                args.iter().all(|x| self.settled(x, frames, next))
+                    && self.entries(f, frames, levels + 1, next)
+            }
+            ExprKind::Call(op, _) if self.input.program.ops[*op].rec_fn => !self
+                .holders()
+                .results
+                .contains(&self.input.program.ops[*op].body.id()),
+            _ => match self.follow(e, frames) {
+                Some((body, _)) if self.vars.recursion.recursive_function(body.id()) => {
+                    !self.holders().results.contains(&body.id())
+                }
+                Some((body, inner)) if matches!(e.kind, ExprKind::Local(_)) => self
+                    .under_target(FunctionTarget::KeepLazy, |s| {
+                        s.entries(body, &inner, levels, next)
+                    }),
+                Some((body, inner)) => self.entries(body, &inner, levels, next),
+                None => self.under_target(FunctionTarget::KeepLazy, |s| s.settled(e, frames, next)),
+            },
+        }
+    }
+
+    fn under_target<T>(&self, target: FunctionTarget, query: impl FnOnce(&Self) -> T) -> T {
+        if self.vars.target == target {
+            return query(self);
+        }
+        let inner = Forms {
+            vars: FormScope {
+                target,
+                ..self.vars
+            },
+            steps: Cell::new(self.steps.get()),
+            ..*self
+        };
+        let result = query(&inner);
+        self.steps.set(inner.steps.get());
+        result
+    }
+
+    fn func_cons_builds<F: ShapeFrames<'a>>(
+        &self,
+        e: &Expr,
+        binds: &'a [Bind],
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        Constructor::of(
+            self.vars.recursion.recursive_function(e.id()),
+            binds
+                .iter()
+                .map(|b| self.class(&b.set, frames, depth).reduces() == Some(true)),
+        )
+        .builds(self.vars.target)
+    }
+
     /// The class of `DOMAIN f` in `frames`
     fn domain_class<F: ShapeFrames<'a>>(&self, f: &'a Expr, frames: &F, depth: u32) -> SetClass {
         let Some(next) = self.next(depth) else {
             return SetClass::Unknown;
         };
         if let Some((body, inner)) = self.follow(f, frames) {
-            return self.domain_class(body, &inner, next);
+            return self.through_alias(f, body, frames, |s| s.domain_class(body, &inner, next));
         }
         if let ExprKind::FuncCons(binds, _) = &f.kind {
             return match binds.as_slice() {
                 [b] => self.class(&b.set, frames, next),
-                _ => SetClass::Enumerated,
+                _ if self.func_cons_builds(f, binds, frames, next) => SetClass::Enumerated,
+                _ => SetClass::Lazy(LazyForm::Product),
             };
         }
         match self.func_kind(f, frames, next) {
-            FuncKind::Tuple | FuncKind::Interval => SetClass::Interval,
-            FuncKind::Record | FuncKind::Listed => SetClass::Enumerated,
+            FuncKind::Tuple | FuncKind::Interval | FuncKind::LazyInterval => SetClass::Interval,
+            FuncKind::Built | FuncKind::BuiltNonInterval => SetClass::Reduced,
+            FuncKind::Record | FuncKind::Listed | FuncKind::LazyListed => SetClass::Enumerated,
             FuncKind::Lazy | FuncKind::NonInterval | FuncKind::NotFunction | FuncKind::Unknown => {
                 if self.settled_as(Asked::Listed, f, frames, next) {
                     SetClass::Enumerated
@@ -946,6 +1190,12 @@ impl<'a, 'v> Forms<'a, 'v> {
             FuncKind::Listed
         } else if self.settled_as(Asked::Records, e, frames, depth) {
             FuncKind::Record
+        } else if self.settled_as(Asked::Graph, e, frames, depth) {
+            if self.settled_as(Asked::NonInterval, e, frames, depth) {
+                FuncKind::BuiltNonInterval
+            } else {
+                FuncKind::Built
+            }
         } else if self.settled_as(Asked::NonInterval, e, frames, depth) {
             FuncKind::NonInterval
         } else {
@@ -960,7 +1210,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             return FuncKind::Unknown;
         };
         if let Some((body, inner)) = self.follow(e, frames) {
-            return self.func_kind(body, &inner, next);
+            return self.through_alias(e, body, frames, |s| s.func_kind(body, &inner, next));
         }
         match &e.kind {
             ExprKind::Lit(_)
@@ -993,17 +1243,24 @@ impl<'a, 'v> Forms<'a, 'v> {
             },
             ExprKind::Tuple(_) => FuncKind::Tuple,
             ExprKind::Record(_) => FuncKind::Record,
-            ExprKind::FuncCons(binds, _) => match binds.as_slice() {
-                [b] => match self.class(&b.set, frames, next) {
-                    SetClass::Enumerated => FuncKind::Listed,
-                    SetClass::Interval => FuncKind::Interval,
-                    SetClass::Lazy(_) => FuncKind::Lazy,
-                    SetClass::Reduced | SetClass::Unknown => FuncKind::Unknown,
-                },
-                // multi-bound constructors keep a tuple-keyed domain that TLC evaluates lazily
-                // on EXCEPT, while an empty one still converts via `toRcd()`
-                _ => FuncKind::Lazy,
-            },
+            ExprKind::FuncCons(binds, _) => {
+                let built = self.func_cons_builds(e, binds, frames, next);
+                match binds.as_slice() {
+                    [b] => match (built, self.class(&b.set, frames, next)) {
+                        (true, SetClass::Enumerated) => FuncKind::Listed,
+                        (true, SetClass::Interval) => FuncKind::Interval,
+                        (true, SetClass::Reduced) => FuncKind::Built,
+                        (false, SetClass::Interval) => FuncKind::LazyInterval,
+                        (false, SetClass::Enumerated) if !b.tuple => FuncKind::LazyListed,
+                        (false, SetClass::Enumerated | SetClass::Lazy(_)) => FuncKind::Lazy,
+                        (true, SetClass::Lazy(_))
+                        | (false, SetClass::Reduced)
+                        | (_, SetClass::Unknown) => FuncKind::Unknown,
+                    },
+                    _ if built => FuncKind::Listed,
+                    _ => FuncKind::Lazy,
+                }
+            }
             ExprKind::Except(f, _) => self.func_kind(f, frames, next),
             ExprKind::If(c, a, b) => match &c.kind {
                 ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => {
@@ -1071,9 +1328,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Origin::PartOf(u, at) => {
                     self.kind_after(u.base, u.earlier, &at, u.path.len(), next)
                 }
-                Origin::Settled | Origin::Constant(_) | Origin::Unknown | Origin::Parameter(..) => {
-                    self.fallback_func_kind(e, frames, next)
-                }
+                Origin::Settled
+                | Origin::Functionless
+                | Origin::Constant(_)
+                | Origin::Unknown
+                | Origin::Parameter(..) => self.fallback_func_kind(e, frames, next),
             },
             _ => self.fallback_func_kind(e, frames, next),
         }
@@ -1094,7 +1353,9 @@ impl<'a, 'v> Forms<'a, 'v> {
             return FuncKind::Unknown;
         };
         if let Some((body, inner)) = self.follow(e, frames) {
-            return self.func_kind_at(body, &inner, path_depth, next);
+            return self.through_alias(e, body, frames, |s| {
+                s.func_kind_at(body, &inner, path_depth, next)
+            });
         }
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
@@ -1122,6 +1383,16 @@ impl<'a, 'v> Forms<'a, 'v> {
                     .func_kind_at(a, frames, path_depth, next)
                     .join(self.func_kind_at(b, frames, path_depth, next)),
             },
+            ExprKind::Case(arms, other) => arms
+                .iter()
+                .map(|(_, x)| self.func_kind_at(x, frames, path_depth, next))
+                .chain(
+                    other
+                        .as_deref()
+                        .map(|x| self.func_kind_at(x, frames, path_depth, next)),
+                )
+                .reduce(FuncKind::join)
+                .unwrap_or(FuncKind::Unknown),
             ExprKind::Except(f, ups) => self.kind_after(f, ups, frames, path_depth, next),
             _ => self.fallback_func_kind(e, frames, next),
         }
@@ -1184,7 +1455,9 @@ impl<'a, 'v> Forms<'a, 'v> {
             return FuncKind::Unknown;
         };
         if let Some((body, inner)) = self.follow(set, frames) {
-            return self.member_func_kind(body, &inner, next);
+            return self.through_alias(set, body, frames, |s| {
+                s.member_func_kind(body, &inner, next)
+            });
         }
         match &set.kind {
             ExprKind::SetEnum(xs) => xs
@@ -1199,7 +1472,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::FuncSet(d, _) => match self.class(d, frames, next) {
                 SetClass::Enumerated => FuncKind::Listed,
                 SetClass::Interval => FuncKind::Interval,
-                SetClass::Reduced | SetClass::Lazy(_) | SetClass::Unknown => FuncKind::Unknown,
+                SetClass::Reduced | SetClass::Lazy(_) | SetClass::Unknown => FuncKind::Built,
             },
             ExprKind::RecordSet(_) => FuncKind::Record,
             ExprKind::Product(_) => FuncKind::Tuple,
@@ -1335,7 +1608,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         };
         match &e.kind {
             ExprKind::Label(x) => self.inspect(x, effects, frames, fresh, next),
-            ExprKind::Fresh(f) if !matches!(self.vars, FormScope::Primed(..)) => {
+            ExprKind::Fresh(f) if !matches!(self.vars.slots, Slots::Primed(..)) => {
                 self.inspect(&f.sub, effects, frames, fresh, next)
             }
             ExprKind::Let(g, body) => {
@@ -1512,20 +1785,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 value(e, frames.clone())
             }
-            ExprKind::Builtin(B::Domain, args) if args.len() == 1 => {
-                if let Some((f, f_env)) = self.follow_func(&args[0], effects, frames, next)
-                    && let ExprKind::FuncCons(binds, _) = &f.kind
-                    && let [b] = binds.as_slice()
-                    && !b.tuple
-                    && self.class(&b.set, &f_env, next).reduces() == Some(false)
-                {
-                    let inner = self.inspect(&b.set, effects, &f_env, false, next);
-                    if !matches!(inner, SetForm::Value { .. }) {
-                        return sourced(inner);
-                    }
-                }
-                value(e, frames.clone())
-            }
+            ExprKind::Builtin(B::Domain, args) if args.len() == 1 => self
+                .domain_source(&args[0], effects, frames, next)
+                .map(sourced)
+                .unwrap_or_else(|| value(e, frames.clone())),
             ExprKind::SetFilter(b, p)
                 if !b.tuple && self.class(&b.set, frames, next).reduces() == Some(false) =>
             {
@@ -1542,50 +1805,48 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
-    /// Follows transparent definitions to a function expression (for `DOMAIN f`)
-    fn follow_func<F: ShapeFrames<'a>>(
+    fn domain_source<F: ShapeFrames<'a>>(
         &self,
         e: &'a Expr,
         effects: &EffectFacts,
         frames: &F,
         depth: u32,
-    ) -> Option<(&'a Expr, F)> {
-        let mut cur = e;
-        let mut env = frames.clone();
-        for _ in 0..depth {
-            match &cur.kind {
-                ExprKind::Label(x) => cur = x,
-                ExprKind::Fresh(f) if !matches!(self.vars, FormScope::Primed(..)) => cur = &f.sub,
-                ExprKind::Let(g, body) => {
-                    env = env.let_group(g);
-                    cur = body;
-                }
-                ExprKind::Local(slot) => {
-                    let (x, at) = env.alias(*slot)?;
-                    if effects.at(x.id()).any() {
-                        return Some((cur, env));
-                    }
-                    cur = x;
-                    env = at;
-                }
-                ExprKind::Call(op, args) if args.is_empty() => {
-                    let def = &self.input.program.ops[*op];
-                    if !def.recursive
-                        && !def.rec_fn
-                        && def.rec_dom_owner.is_none()
-                        && def.params.is_empty()
-                        && !effects.op(*op).any()
-                    {
-                        cur = &def.body;
-                        env = F::global();
-                    } else {
-                        return Some((cur, env));
-                    }
-                }
-                _ => return Some((cur, env)),
+    ) -> Option<SetForm<'a, F>> {
+        let next = self.next(depth)?;
+        if let ExprKind::FuncCons(binds, _) = &e.kind {
+            if self.func_cons_builds(e, binds, frames, next) {
+                return None;
             }
+            if binds
+                .iter()
+                .any(|b| b.shares_set && effects.at(b.set.id()).any())
+            {
+                return Some(SetForm::SharedDomain);
+            }
+            let inspect = |b: &'a Bind| self.inspect(&b.set, effects, frames, false, next);
+            return match binds.as_slice() {
+                [b] if self.class(&b.set, frames, next).reduces() == Some(true) => None,
+                [b] => Some(inspect(b)),
+                _ => Some(SetForm::Product(binds.iter().map(inspect).collect())),
+            };
         }
-        None
+        let (body, inner) = self.follow(e, frames)?;
+        match &e.kind {
+            ExprKind::Call(op, args) if !args.is_empty() || effects.op(*op).any() => return None,
+            ExprKind::Local(_) if effects.at(body.id()).any() => return None,
+            ExprKind::Var(_) => return None,
+            _ => {}
+        }
+        self.through_alias(e, body, frames, |s| {
+            let source = s.domain_source(body, effects, &inner, next)?;
+            // A shared lambda may already have been compared, replacing its
+            // original domain with the keys of its graph.
+            Some(if Self::shared_local(e, frames) {
+                SetForm::SharedDomain
+            } else {
+                source
+            })
+        })
     }
 
     /// Whether `arg` is a finite enumeration (`SetMap` or `SetEnum`) whose members are finite
@@ -1682,12 +1943,16 @@ impl<'a, 'v> Forms<'a, 'v> {
         let Some(next) = self.next(depth) else {
             return false;
         };
-        if let Some((e, frames)) = self.follow(e, frames) {
-            return self.settled(e, &frames, next);
+        if let Some((body, inner)) = self.follow(e, frames) {
+            return self.through_alias(e, body, frames, |s| s.settled(body, &inner, next));
         }
         let of = |x: &'a Expr| self.settled(x, frames, next);
         let all = |xs: &'a [Expr]| xs.iter().all(&of);
         let tuples = self.asked == Asked::Tuples;
+        let built = self.asked == Asked::Built;
+        if self.asked == Asked::Graph {
+            return self.is_graph(e, frames, next);
+        }
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
         let enum_sets = self.asked == Asked::EnumSets;
         let non_interval = self.asked == Asked::NonInterval;
@@ -1706,14 +1971,21 @@ impl<'a, 'v> Forms<'a, 'v> {
             | ExprKind::Quant(..) => true,
             ExprKind::Const(c) => match self.input.startup.cfg.form(*c) {
                 ConstantForm::Scalar | ConstantForm::ScalarSet => true,
-                ConstantForm::Unknown => !(listed || enum_sets || non_interval),
+                ConstantForm::Unknown => !(built || listed || enum_sets || non_interval),
             },
-            ExprKind::Local(slot) => match frames.origin(*slot) {
+            ExprKind::Local(slot) => match if built {
+                frames.graph_origin(*slot)
+            } else {
+                frames.origin(*slot)
+            } {
                 Origin::Unknown => false,
                 // startup keeps the value alone, not how TLC holds a sequence or interval in it
-                Origin::Settled => !(tuples || listed || enum_sets || non_interval),
+                Origin::Functionless => true,
+                Origin::Settled => !(built || tuples || listed || enum_sets || non_interval),
                 Origin::Constant(props) => match self.asked {
                     Asked::Computed | Asked::Keyed => true,
+                    // a captured scalar cannot contain a lambda
+                    Asked::Built | Asked::Graph => props.listed,
                     Asked::Tuples => false,
                     Asked::Listed | Asked::Records => props.listed,
                     Asked::EnumSets => props.enum_sets,
@@ -1729,12 +2001,12 @@ impl<'a, 'v> Forms<'a, 'v> {
                 self.vars
                     .holds(VarId::from_index(f.slot as usize), true, self.asked)
             }
-            ExprKind::Prime(x) => match self.vars {
-                FormScope::Stored(_) => of(x),
-                FormScope::Primed(..) => false,
-                FormScope::Witness(vars, witness) => {
+            ExprKind::Prime(x) => match self.vars.slots {
+                Slots::Stored => of(x),
+                Slots::Primed(..) => false,
+                Slots::Witness(witness) => {
                     let shifted = Forms {
-                        vars: FormScope::Primed(vars, witness),
+                        vars: self.vars.primed(witness),
                         frozen: None,
                         steps: Cell::new(self.steps.get()),
                         ..*self
@@ -1756,15 +2028,19 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Tuple(xs) => !listed && all(xs),
             ExprKind::Record(fs) => self.asked != Asked::Listed && fs.iter().all(|(_, x)| of(x)),
             // TLC lists none of these when it builds one
-            ExprKind::Product(xs) => (tuples || non_interval) && all(xs),
-            ExprKind::RecordSet(fs) => (tuples || non_interval) && fs.iter().all(|(_, x)| of(x)),
+            ExprKind::Product(xs) => (built || tuples || non_interval) && all(xs),
+            ExprKind::RecordSet(fs) => {
+                (built || tuples || non_interval) && fs.iter().all(|(_, x)| of(x))
+            }
             ExprKind::FuncSet(d, r) => match self.asked {
                 Asked::Tuples => self.no_sequence(d) && of(r),
                 Asked::NonInterval => {
                     self.class(d, frames, next) == SetClass::Enumerated && of(d) && of(r)
                 }
+                Asked::Built => of(d) && of(r),
                 Asked::Computed
                 | Asked::Keyed
+                | Asked::Graph
                 | Asked::Listed
                 | Asked::Records
                 | Asked::EnumSets => false,
@@ -1778,20 +2054,26 @@ impl<'a, 'v> Forms<'a, 'v> {
                     self.settled_parts(&b.set, frames, next)
                 } else {
                     of(&b.set)
-                        && (tuples || self.class(&b.set, frames, next).reduces() == Some(true))
+                        && (built
+                            || tuples
+                            || self.class(&b.set, frames, next).reduces() == Some(true))
                 }
             }
             ExprKind::SetMap(body, binds) => self.settled(body, &bound(frames, binds), next),
-            // an application gives the body the argument itself, never the equal member of
-            // the domain
             ExprKind::FuncCons(binds, body) => {
-                let inner = binds.iter().fold(frames.clone(), |f, _| f.values());
                 // over a set TLC keeps, the function keeps it as its domain
                 let computed = |b: &'a Bind| {
                     self.class(&b.set, frames, next).reduces() == Some(true) && of(&b.set)
                 };
                 let keys = match self.asked {
                     Asked::Computed | Asked::EnumSets => true,
+                    // eager construction uses the actual domain members. A later
+                    // application can instead give the body an equal argument
+                    Asked::Graph | Asked::Built => {
+                        return self.func_cons_builds(e, binds, frames, next)
+                            && binds.iter().all(|b| of(&b.set))
+                            && self.settled(body, &bound(frames, binds), next);
+                    }
                     // a function of several arguments may give its domain as a product
                     Asked::Keyed => {
                         matches!(binds.as_slice(), [b] if !b.tuple && b.n == 1 && computed(b))
@@ -1799,9 +2081,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                     Asked::Tuples => binds.len() > 1 || self.no_sequence(&binds[0].set),
                     Asked::Records => false,
                     Asked::Listed => {
-                        binds.len() > 1
-                            || self.class(&binds[0].set, frames, next) == SetClass::Enumerated
-                                && of(&binds[0].set)
+                        self.func_cons_builds(e, binds, frames, next)
+                            && (binds.len() > 1
+                                || self.class(&binds[0].set, frames, next) == SetClass::Enumerated)
+                            && binds.iter().all(|b| of(&b.set))
                     }
                     Asked::NonInterval => {
                         binds.len() > 1
@@ -1811,9 +2094,24 @@ impl<'a, 'v> Forms<'a, 'v> {
                             ) && of(&binds[0].set)
                     }
                 };
+                let inner = binds.iter().fold(frames.clone(), |f, _| f.values());
                 keys && self.settled(body, &inner, next)
             }
-            ExprKind::Field(x, _) | ExprKind::App(x, _) => of(x),
+            // application sets KeepLazy for the entire receiver, even inside a
+            // tuple or record. Field selection passes the current control through
+            ExprKind::App(x, args) if built => all(args) && self.entries(x, frames, 1, next),
+            ExprKind::Call(op, _) if built => {
+                let def = &self.input.program.ops[*op];
+                !def.rec_fn && !self.holders().results.contains(&def.body.id())
+            }
+            ExprKind::CallLocal(slot, _) if built => match frames.local(*slot) {
+                Local::Let(d, _) => !self.holders().results.contains(&d.body.id()),
+                _ => false,
+            },
+            ExprKind::App(x, _) => {
+                self.under_target(FunctionTarget::KeepLazy, |s| s.settled(x, frames, next))
+            }
+            ExprKind::Field(x, _) => of(x),
             ExprKind::Except(f, ups) => self.settled_after(f, ups, frames, next),
             ExprKind::Builtin(b, args) => match b {
                 B::Plus
@@ -1842,7 +2140,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     } else if non_interval {
                         all(args)
                     } else {
-                        (tuples || self.class_of_operands(args, frames, next)) && all(args)
+                        (built || tuples || self.class_of_operands(args, frames, next)) && all(args)
                     }
                 }
                 B::Intersect | B::SetMinus => {
@@ -1850,7 +2148,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                         (non_interval || self.class(e, frames, next) == SetClass::Enumerated)
                             && self.settled_parts(e, frames, next)
                     } else {
-                        (tuples || self.class_of_operands(args, frames, next)) && all(args)
+                        (built || tuples || self.class_of_operands(args, frames, next)) && all(args)
                     }
                 }
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
@@ -1859,26 +2157,106 @@ impl<'a, 'v> Forms<'a, 'v> {
                     if enum_sets {
                         self.domain_class(&args[0], frames, next) == SetClass::Enumerated
                             && of(&args[0])
-                    } else if listed || non_interval {
+                    } else if built || listed || non_interval {
                         of(&args[0])
                     } else {
                         !tuples && self.settled_as(Asked::Keyed, &args[0], frames, next)
                     }
                 }
                 // the definition's own body gives a bag operation's result
+                B::BagMethod(_) if built => all(&args[..args.len() - 1]),
                 B::BagMethod(_) => args.last().is_some_and(of),
+                B::Nat | B::IntSet | B::Strings | B::Real | B::ToString | B::JavaTime if built => {
+                    true
+                }
+                B::Permutations | B::TlcEval if built => all(args),
+                B::Print if built => args.last().is_some_and(of),
+                B::RandomElement if built => self.settled_parts(&args[0], frames, next),
                 B::BigUnion => {
-                    (tuples || non_interval || self.enumerates_sets(&args[0], frames, next))
+                    (built
+                        || tuples
+                        || non_interval
+                        || self.enumerates_sets(&args[0], frames, next))
                         && of(&args[0])
                 }
                 B::Permutations if self.asked == Asked::Records => false,
                 B::Permutations if non_interval || listed || enum_sets => args
                     .first()
                     .is_some_and(|x| self.is_empty_enum(x, frames, next)),
-                B::Subset | B::Seq | B::SelectSeq => (tuples || non_interval) && of(&args[0]),
+                B::Subset | B::Seq | B::SelectSeq => {
+                    (built || tuples || non_interval) && of(&args[0])
+                }
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    fn is_graph<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, next: u32) -> bool {
+        use BuiltinId as B;
+        let of = |x: &'a Expr| self.settled(x, frames, next);
+        match &e.kind {
+            ExprKind::Except(f, _) => of(f),
+            ExprKind::If(c, a, b) => match &c.kind {
+                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => of(a),
+                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)) => of(b),
+                _ => of(a) && of(b),
+            },
+            ExprKind::Case(arms, other) => {
+                arms.iter().all(|(_, x)| of(x)) && other.as_deref().is_none_or(of)
+            }
+            ExprKind::FuncCons(binds, _) => self.func_cons_builds(e, binds, frames, next),
+            ExprKind::Var(v) => self.vars.holds(*v, false, self.asked),
+            ExprKind::Primed(v) => self.vars.holds(*v, true, self.asked),
+            ExprKind::Fresh(f) => {
+                self.vars
+                    .holds(VarId::from_index(f.slot as usize), true, self.asked)
+            }
+            ExprKind::Prime(x) if matches!(self.vars.slots, Slots::Stored) => of(x),
+            ExprKind::Local(slot) => match frames.graph_origin(*slot) {
+                Origin::Functionless => true,
+                Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),
+                Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
+                _ => self.settled_as(Asked::Built, e, frames, next),
+            },
+            ExprKind::Call(op, _) => {
+                let def = &self.input.program.ops[*op];
+                !def.rec_fn && !self.holders().results.contains(&def.body.id())
+            }
+            ExprKind::CallLocal(slot, _) => match frames.local(*slot) {
+                Local::Let(d, _) => !self.holders().results.contains(&d.body.id()),
+                _ => false,
+            },
+            ExprKind::Tuple(_)
+            | ExprKind::Record(_)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetMap(..)
+            | ExprKind::SetFilter(..)
+            | ExprKind::FuncSet(..)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Product(_)
+            | ExprKind::Builtin(
+                B::AtAt
+                | B::ColonGt
+                | B::BagMethod(_)
+                | B::Tail
+                | B::Append
+                | B::Concat
+                | B::SubSeq
+                | B::SelectSeq
+                | B::SortSeq
+                | B::Union
+                | B::Intersect
+                | B::SetMinus
+                | B::Subset
+                | B::BigUnion
+                | B::Range
+                | B::Domain
+                | B::Seq
+                | B::Permutations,
+                _,
+            ) => true,
+            _ => self.settled_as(Asked::Built, e, frames, next),
         }
     }
 
@@ -1896,7 +2274,7 @@ impl<'a, 'v> Forms<'a, 'v> {
     }
 
     fn holders(&self) -> &Holders {
-        self.vars.stored().of(self.asked)
+        self.vars.stored.of(self.asked)
     }
 
     /// Whether no function on `keys` is one TLA+ calls a sequence
@@ -1922,6 +2300,27 @@ fn bound<'a, F: ShapeFrames<'a>>(frames: &F, binds: &'a [Bind]) -> F {
     binds
         .iter()
         .fold(frames.clone(), |f, b| f.members(b, frames))
+}
+
+/// `frames` inside a function's `binds`. An application gives a name its own argument, only
+/// equal to a member, which is as good as the member where every member is a scalar
+fn keyed<'a, F: ShapeFrames<'a>>(frames: &F, binds: &'a [Bind]) -> F {
+    binds.iter().fold(frames.clone(), |f, b| {
+        match matches!(
+            b.set.kind,
+            ExprKind::Builtin(
+                BuiltinId::Range
+                    | BuiltinId::Nat
+                    | BuiltinId::IntSet
+                    | BuiltinId::Boolean
+                    | BuiltinId::Strings,
+                _
+            )
+        ) {
+            true => f.members(b, frames),
+            false => f.values(),
+        }
+    })
 }
 
 /// The frames the scan of the assignments reads names in
@@ -2034,7 +2433,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             Some((Layer::Updated(u, at), _)) => Origin::PartOf(*u, at.clone()),
             Some((Layer::Parameters(body), _)) => Origin::Parameter(*body, slot.idx),
             Some((Layer::Constants(props), _)) => Origin::Constant(*props),
-            Some((Layer::Let(_) | Layer::Arguments(..) | Layer::Values, _)) | None => {
+            Some((Layer::Let(..) | Layer::Arguments(..) | Layer::Values, _)) | None => {
                 Origin::Unknown
             }
         }
@@ -2119,7 +2518,8 @@ fn scan_target<'a, F: ShapeFrames<'a>>(
     }
 }
 
-struct Scan<'a> {
+struct Scan<'a, 'r> {
+    recursion: &'r RecursionPlans,
     input: &'a CompilerInput<'a>,
     init: bool,
     sites: Vec<(VarId, Given, &'a Expr, Scope<'a>)>,
@@ -2127,6 +2527,8 @@ struct Scan<'a> {
     passed: Vec<((ExprId, u32), &'a Expr, Scope<'a>)>,
     /// Parameters given values the scan cannot see
     hidden: HashSet<(ExprId, u32)>,
+    /// Bodies of definitions no alias follows
+    bodies: Vec<(&'a Expr, Scope<'a>)>,
     /// Variables passed by name, whose assignments the scan cannot all see
     escaped: Vec<bool>,
     /// Variables passed by name to be read, unless a parameter is primed
@@ -2141,15 +2543,18 @@ struct Scan<'a> {
 /// What the assignments of the search say of each variable
 pub(super) fn variables<'a>(
     input: &'a CompilerInput<'a>,
+    recursion: &RecursionPlans,
     search: &SearchPlan<'a>,
 ) -> (VarForms, FrozenVars<'a>) {
     let vars = input.program.vars.len();
     let mut scan = Scan {
         input,
+        recursion,
         init: true,
         sites: Vec::new(),
         passed: Vec::new(),
         hidden: HashSet::new(),
+        bodies: Vec::new(),
         escaped: vec![false; vars],
         named: Vec::new(),
         indirect: false,
@@ -2368,15 +2773,38 @@ impl<'a> Forms<'a, '_> {
         let Some(next) = self.next(depth) else {
             return false;
         };
-        if let Some((e, frames)) = self.follow(e, frames) {
-            return self.settled_parts(e, &frames, next);
+        if let Some((body, inner)) = self.follow(e, frames) {
+            return self.through_alias(e, body, frames, |s| s.settled_parts(body, &inner, next));
         }
         let of = |x: &'a Expr| self.settled_parts(x, frames, next);
+        if self.asked == Asked::Graph
+            && !matches!(
+                e.kind,
+                ExprKind::SetEnum(_)
+                    | ExprKind::SetMap(..)
+                    | ExprKind::SetFilter(..)
+                    | ExprKind::FuncSet(..)
+                    | ExprKind::RecordSet(_)
+                    | ExprKind::Product(_)
+            )
+        {
+            return self.settled_as(Asked::Built, e, frames, next)
+                || matches!(e.kind, ExprKind::Builtin(_, _))
+                    && self.query_as(Asked::Built, |forms| forms.settled_parts(e, frames, next));
+        }
         match &e.kind {
+            ExprKind::SetEnum(xs) if self.asked == Asked::Graph => {
+                xs.iter().all(|x| self.settled(x, frames, next))
+            }
+            ExprKind::SetMap(body, binds) if self.asked == Asked::Graph => {
+                self.settled(body, &bound(frames, binds), next)
+            }
+            ExprKind::RecordSet(_) | ExprKind::Product(_) if self.asked == Asked::Graph => true,
             ExprKind::FuncSet(d, r) => {
                 let keys = match self.asked {
                     Asked::Computed | Asked::EnumSets => true,
-                    Asked::Keyed => of(d),
+                    Asked::Keyed | Asked::Built => of(d),
+                    Asked::Graph => return true,
                     Asked::Tuples => self.no_sequence(d),
                     Asked::Listed => self.class(d, frames, next) == SetClass::Enumerated && of(d),
                     Asked::Records => false,
@@ -2414,12 +2842,13 @@ impl<'a> Forms<'a, '_> {
     }
 }
 
-impl<'a> Scan<'a> {
+impl<'a> Scan<'a, '_> {
     /// The variables and parameters the scan sees everything given to
     fn unasked(&self) -> Holders {
         Holders {
             vars: self.escaped.iter().map(|e| !e).collect(),
             lost: self.hidden.clone(),
+            results: HashSet::new(),
         }
     }
 
@@ -2436,6 +2865,8 @@ impl<'a> Scan<'a> {
                 Asked::Listed,
                 Asked::Records,
                 Asked::Keyed,
+                Asked::Built,
+                Asked::Graph,
                 Asked::Computed,
                 Asked::Tuples,
             ] {
@@ -2451,23 +2882,53 @@ impl<'a> Scan<'a> {
     /// at least one of the finite set of claims still held
     fn refine(&self, asked: Asked, all: &mut VarForms) -> bool {
         let held = all.of(asked);
-        let settled = |given, e, scope| {
-            Forms::new(self.input, FormScope::Stored(all), None, asked).given(given, e, scope)
+        let settled = |given, e: &'a Expr, scope: &Scope<'a>, shared: bool| {
+            let target = match shared && self.recursion.keeps_lazy(e.id()) {
+                true => FunctionTarget::KeepLazy,
+                false => FunctionTarget::Reduce,
+            };
+            let forms = Forms::new(
+                self.input,
+                FormScope::new(all, self.recursion, target),
+                None,
+                asked,
+            );
+            match &e.kind {
+                ExprKind::FuncCons(..)
+                    if asked == Asked::Built && self.recursion.recursive_function(e.id()) =>
+                {
+                    forms.under_target(FunctionTarget::KeepLazy, |s| s.entries(e, scope, 1, DEPTH))
+                }
+                _ => forms.given(given, e, scope),
+            }
         };
         let vars: Vec<VarId> = (self.sites.iter())
-            .filter(|(v, given, e, scope)| held.vars[v.index()] && !settled(*given, e, scope))
+            .filter(|(v, given, e, scope)| {
+                held.vars[v.index()] && !settled(*given, e, scope, false)
+            })
             .map(|(v, ..)| *v)
             .collect();
         let lost: Vec<_> = (self.passed.iter())
-            .filter(|(p, e, scope)| !held.lost.contains(p) && !settled(Given::Value, e, scope))
+            .filter(|(p, e, scope)| {
+                !held.lost.contains(p) && !settled(Given::Value, e, scope, true)
+            })
             .map(|(p, ..)| *p)
             .collect();
-        if vars.is_empty() && lost.is_empty() {
+        let results: Vec<_> = (self.bodies.iter())
+            .filter(|_| matches!(asked, Asked::Built | Asked::Graph))
+            .filter(|(e, scope)| {
+                !held.results.contains(&e.id()) && !settled(Given::Value, e, scope, true)
+            })
+            .map(|(e, _)| e.id())
+            .collect();
+        if vars.is_empty() && lost.is_empty() && results.is_empty() {
             return false;
         }
         let held = match asked {
             Asked::Computed => &mut all.computed,
             Asked::Keyed => &mut all.keyed,
+            Asked::Built => &mut all.built,
+            Asked::Graph => &mut all.graph,
             Asked::Tuples => &mut all.tuples,
             Asked::Listed => &mut all.listed,
             Asked::Records => &mut all.records,
@@ -2476,6 +2937,7 @@ impl<'a> Scan<'a> {
         };
         vars.iter().for_each(|v| held.vars[v.index()] = false);
         held.lost.extend(lost);
+        held.results.extend(results);
         true
     }
 
@@ -2516,16 +2978,27 @@ impl<'a> Scan<'a> {
             true => Scope(None),
             false => Scope(None).push(Layer::Parameters(op.body.id())),
         };
+        self.bodies.push((&op.body, scope.clone()));
         self.visit(&op.body, &scope);
     }
 
     /// Visits the definitions of `g`, giving the frames the names inside it are read in
     fn group(&mut self, g: &'a LetGroup, scope: &Scope<'a>) -> Scope<'a> {
-        let inner = scope.let_group(g);
+        // a name captured from an enclosing action may already have been read
+        let inner = scope.push(Layer::Let(g));
         for d in &g.defs {
             match d.params.is_empty() {
-                true => self.visit(&d.body, &inner),
-                false => self.visit(&d.body, &inner.push(Layer::Parameters(d.body.id()))),
+                true => {
+                    if self.recursion.recursive_function(d.body.id()) {
+                        self.bodies.push((&d.body, inner.clone()));
+                    }
+                    self.visit(&d.body, &inner)
+                }
+                false => {
+                    let at = inner.push(Layer::Parameters(d.body.id()));
+                    self.bodies.push((&d.body, at.clone()));
+                    self.visit(&d.body, &at);
+                }
             }
         }
         inner
@@ -2587,7 +3060,7 @@ impl<'a> Scan<'a> {
             }
             ExprKind::FuncCons(binds, body) => {
                 binds.iter().for_each(|b| self.visit(&b.set, scope));
-                let inner = binds.iter().fold(scope.clone(), |s, _| s.values());
+                let inner = keyed(scope, binds);
                 self.visit(body, &inner);
             }
             ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {

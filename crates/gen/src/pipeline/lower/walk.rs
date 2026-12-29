@@ -1302,6 +1302,18 @@ impl<'m> Ctx<'m> {
                 }
                 None => bug("a witness outside a region of witnesses"),
             },
+            Action::Generate(Generated::Intermediate) => match self.role {
+                Role::Search => self.count_generated(b),
+                Role::Build | Role::BuildValue => self.emit_charged(b, warpspec_abi::DISABLED),
+                Role::Measure => Ok(()),
+                Role::Fault
+                | Role::LiveAtom(_)
+                | Role::InitialView
+                | Role::Check(_)
+                | Role::Atom(_)
+                | Role::Fingerprint
+                | Role::Region(_) => bug("intermediate outside a successor walk"),
+            },
             Action::Generate(Generated::Incomplete { .. }) => self.incomplete(b),
             Action::Generate(Generated::Complete { state, judge }) => {
                 self.complete(b, state)?;
@@ -1427,7 +1439,7 @@ impl<'m> Ctx<'m> {
                             let Some(cell) = entry.field.entry(entry.rep, col) else {
                                 return bug("missing fixed column");
                             };
-                            let x = self.operand(value, cell.rep)?;
+                            let x = self.operand_in(b, value, cell.rep)?;
                             let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
                             self.guard_fail(b, fits, None)?;
                             return cell.field.store(b, &t.place(), x, cell.rep, self.u());
@@ -1678,7 +1690,7 @@ impl<'m> Ctx<'m> {
             let Some(view) = &view.shape else {
                 return cx.fail(b, None);
             };
-            let x = cx.operand(v, &view.rep)?;
+            let x = cx.operand_in(b, v, &view.rep)?;
             let h = match view.alternatives {
                 Some(values) => {
                     let out = b.let_val("content_hash", u64v(0))?;
@@ -1701,7 +1713,8 @@ impl<'m> Ctx<'m> {
             let Some(view) = &view.shape else {
                 return cx.fail(b, None);
             };
-            let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
+            let val = cx.operand_in(b, v, &view.rep)?;
+            let x = b.let_val("view_value", val)?;
             view.field
                 .store(b, &key.place(), x.get(), &view.rep, cx.u())
         };
@@ -1717,7 +1730,8 @@ impl<'m> Ctx<'m> {
             let Some(view) = &view.shape else {
                 return cx.fail(b, None);
             };
-            let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
+            let val = cx.operand_in(b, v, &view.rep)?;
+            let x = b.let_val("view_value", val)?;
             let mut ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
             if let Some(values) = view.alternatives {
                 ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
@@ -1769,6 +1783,11 @@ impl<'m> Ctx<'m> {
     fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> LR<()> {
         let kind = match site {
             Some(s) => match self.l.sites.get(s.0 as usize) {
+                Some(fs)
+                    if matches!(fs.cause, crate::pipeline::types::SiteCause::ComposedModule) =>
+                {
+                    return self.fail_at(b, fs.fault(), warpspec_abi::COMPOSED_SITE);
+                }
                 Some(fs) => fs.fault(),
                 None => return bug("a check at an unknown site"),
             },
@@ -1789,6 +1808,10 @@ impl<'m> Ctx<'m> {
         } else {
             0
         };
+        self.fail_at(b, kind, at)
+    }
+
+    fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
         match &self.role {
             // leave faults to the real walk, in order with earlier candidates
             Role::Measure => Ok(b.ret(StagedVal::bool(true))?),
@@ -1947,11 +1970,18 @@ impl<'m> Ctx<'m> {
                 })?;
                 Ok(out.get())
             }
-            (Rep::Seq(fe, fcap), Rep::Seq(te, tcap)) => {
+            (Rep::Seq(fe, fspec), Rep::Seq(te, tspec)) => {
                 let src = b.share("seq_src", val)?;
-                let len = b.share("len", src.clone().field(0)?)?;
-                if *fcap > *tcap {
-                    self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
+                let len = match fspec.pack {
+                    Some(fid) => b.share("len", u.seq_pack(fid).len(&src)?)?,
+                    None => b.share("len", src.clone().field(0)?)?,
+                };
+                if fspec.cap > tspec.cap {
+                    self.guard_fail(b, len.clone().le(u64v(u64::from(tspec.cap)))?, None)?;
+                }
+                if fspec.cap == 0 || tspec.cap == 0 {
+                    self.guard_fail(b, len.eq(u64v(0))?, None)?;
+                    return Ok(rep.zero(u)?);
                 }
                 let esort = if let Sort::Seq(e) = sort {
                     e.as_ref()
@@ -1959,19 +1989,46 @@ impl<'m> Ctx<'m> {
                     &Sort::Dynamic
                 };
                 let out = b.let_val("seq_dst", rep.zero(u)?)?;
-                b.assign(out.place().field(0)?, len.clone())?;
-                carry(|held| {
-                    b.for_range_val("i", u64v(0), len, |b, i| {
-                        let item = src.clone().field(1)?.index(i.clone())?;
-                        let item = held.hold(self.coerce_in(b, item, fe, esort, te))?;
-                        b.assign(out.place().field(1)?.index(i)?, item)
-                    })
-                })?;
+                if let Some(tid) = tspec.pack {
+                    let tpack = u.seq_pack(tid);
+                    carry(|held| {
+                        b.for_range_val("i", u64v(0), len, |b, i| {
+                            let item = match fspec.pack {
+                                Some(fid) => u.seq_pack(fid).get(b, &src, i.clone())?,
+                                None => src.clone().field(1)?.index(i.clone())?,
+                            };
+                            let item = held.hold(self.coerce_in(b, item, fe, esort, te))?;
+                            if !tpack.elem.always_fits() {
+                                let ok = tpack.elem.fits(&item)?;
+                                held.hold(self.guard_fail(b, ok, None))?;
+                            }
+                            let code = tpack.elem.encode(&item)?;
+                            let updated = tpack.push_raw(b, &out.get(), &i, code)?;
+                            b.assign_local(&out, updated)
+                        })
+                    })?;
+                } else {
+                    b.assign(out.place().field(0)?, len.clone())?;
+                    carry(|held| {
+                        b.for_range_val("i", u64v(0), len, |b, i| {
+                            let item = match fspec.pack {
+                                Some(fid) => u.seq_pack(fid).get(b, &src, i.clone())?,
+                                None => src.clone().field(1)?.index(i.clone())?,
+                            };
+                            let item = held.hold(self.coerce_in(b, item, fe, esort, te))?;
+                            b.assign(out.place().field(1)?.index(i)?, item)
+                        })
+                    })?;
+                }
                 Ok(out.get())
             }
-            (Rep::Seq(fe, fcap), Rep::Tuple(ts)) if ts.len() <= *fcap as usize => {
+            (Rep::Seq(fe, fspec), Rep::Tuple(ts)) if ts.len() <= fspec.cap as usize => {
                 let src = b.share("seq_src", val)?;
-                self.guard_fail(b, src.clone().field(0)?.eq(u64v(ts.len() as u64))?, None)?;
+                let len = match fspec.pack {
+                    Some(fid) => u.seq_pack(fid).len(&src)?,
+                    None => src.clone().field(0)?,
+                };
+                self.guard_fail(b, len.eq(u64v(ts.len() as u64))?, None)?;
                 let esort = if let Sort::Seq(e) = sort {
                     e.as_ref()
                 } else {
@@ -1979,7 +2036,10 @@ impl<'m> Ctx<'m> {
                 };
                 let mut parts = Vec::with_capacity(ts.len());
                 for (i, tr) in ts.iter().enumerate() {
-                    let item = src.clone().field(1)?.index(u64v(i as u64))?;
+                    let item = match fspec.pack {
+                        Some(fid) => u.seq_pack(fid).get_const(b, &src, i)?,
+                        None => src.clone().field(1)?.index(u64v(i as u64))?,
+                    };
                     parts.push(self.coerce_in(b, item, fe, esort, tr)?);
                 }
                 Ok(StagedVal::tuple(parts))
@@ -2028,7 +2088,7 @@ impl<'m> Ctx<'m> {
                 let coerced = self.coerce_in(b, val, from, sort, &rows[i])?;
                 Ok(Rep::variant(rows, i, coerced, u)?)
             }
-            (Rep::Tuple(rs), Rep::Seq(e, cap)) if rs.len() <= *cap as usize => {
+            (Rep::Tuple(rs), Rep::Seq(e, spec)) if rs.len() <= spec.cap as usize => {
                 let elem_sorts = if let Sort::Tuple(xs) = sort {
                     Some(xs.as_slice())
                 } else {
@@ -2041,7 +2101,12 @@ impl<'m> Ctx<'m> {
                         .unwrap_or(&Sort::Dynamic);
                     parts.push(self.coerce_in(b, val.clone().field(i as u32)?, r, esort, e)?);
                 }
-                Ok(Rep::seq(e, *cap, parts, u)?)
+                match spec.pack {
+                    Some(id) => u
+                        .seq_pack(id)
+                        .pack_elems(b, &parts, &|b, ok| self.guard_fail(b, ok, None)),
+                    None => Ok(Rep::seq(e, spec.cap, parts, u)?),
+                }
             }
             (Rep::Tuple(rs), Rep::Fun(k @ Keys::Scalar(Kind::Int), e)) => {
                 let elem_sorts = if let Sort::Tuple(xs) = sort {
@@ -2157,7 +2222,12 @@ impl<'m> Ctx<'m> {
                 let coerced = self.coerce(val, from, sort, &rows[i])?;
                 Ok(Rep::variant(rows, i, coerced, self.u())?)
             }
-            (Rep::Tuple(rs), Rep::Seq(e, cap)) if rs.len() <= *cap as usize => {
+            (Rep::Tuple(rs), Rep::Seq(e, spec))
+                if rs.len() <= spec.cap as usize
+                    && spec
+                        .pack
+                        .is_none_or(|id| self.u().seq_pack(id).elem.always_fits()) =>
+            {
                 let elem_sorts = if let Sort::Tuple(xs) = sort {
                     Some(xs.as_slice())
                 } else {
@@ -2170,7 +2240,10 @@ impl<'m> Ctx<'m> {
                         .unwrap_or(&Sort::Dynamic);
                     parts.push(self.coerce(val.clone().field(i as u32)?, r, esort, e)?);
                 }
-                Ok(Rep::seq(e, *cap, parts, self.u())?)
+                match spec.pack {
+                    Some(id) => Ok(self.u().seq_pack(id).pack_elems_pure(&parts)?),
+                    None => Ok(Rep::seq(e, spec.cap, parts, self.u())?),
+                }
             }
             // a tuple or record is the function on its positions or names, which a
             // function whose domain changes may be
@@ -2417,7 +2490,13 @@ impl<'m> Ctx<'m> {
                 None => u64v(0),
             });
         }
-        Ok(self.operand(f, rep)?.field(0)?)
+        let val = self.operand(f, rep)?;
+        if let Rep::Seq(_, spec) = rep
+            && let Some(id) = spec.pack
+        {
+            return Ok(self.u().seq_pack(id).len(&val)?);
+        }
+        Ok(val.field(0)?)
     }
 
     /// Whether `x` is a key of `f`, which [`Self::tests_keys`] allowed
@@ -2608,7 +2687,8 @@ impl<'m> Ctx<'m> {
                             (_, Keys::Compound(_)) => bug("a set of compound keys as a mask"),
                         }
                     }
-                    ref r @ Rep::Seq(_, cap) => {
+                    ref r @ Rep::Seq(_, spec) => {
+                        let cap = spec.cap;
                         let n = b.share("len", self.sequence_len(v, r)?)?;
                         if let Rep::Members(e, size) = rep {
                             let out = b.let_val("domain", rep.zero(u)?)?;
@@ -2669,7 +2749,7 @@ impl<'m> Ctx<'m> {
                 },
                 CoreUnOp::Len => match self.rep_of(v)? {
                     Rep::Tuple(xs) => Ok(StagedVal::i64(xs.len() as i64)),
-                    r @ Rep::Seq(..) => Ok(self.operand(v, &r)?.field(0)?.cast(Int::I64)?),
+                    r @ Rep::Seq(..) => Ok(self.sequence_len(v, &r)?.cast(Int::I64)?),
                     Rep::Handle
                     | Rep::Bool
                     | Rep::Int
@@ -2682,38 +2762,157 @@ impl<'m> Ctx<'m> {
                     | Rep::Fun(..) => self.l.no("Len of a value that is no represented sequence"),
                 },
                 CoreUnOp::Head => {
-                    let r = self.seq_rep(v)?;
-                    let Rep::Seq(_, cap) = &r else {
-                        return bug("a sequence form that is no sequence");
-                    };
-                    if *cap == 0 {
-                        return self.l.no("Head of a sequence that holds no element");
+                    let vrep = self.rep_of(v)?;
+                    match &vrep {
+                        Rep::Tuple(rs) => {
+                            if rs.is_empty() {
+                                return self.l.no("Head of an empty tuple");
+                            }
+                            let tv = self.operand_in(b, v, &vrep)?;
+                            let first = tv.field(0)?;
+                            let vsort = sorts::of(v);
+                            let first_sort = if let Sort::Tuple(ts) = &vsort
+                                && let Some(slot) = ts.first()
+                            {
+                                slot.clone()
+                            } else {
+                                sorts::apply(&vsort)
+                            };
+                            self.coerce_in(b, first, &rs[0], &first_sort, rep)
+                        }
+                        Rep::Seq(e, spec) => {
+                            if spec.cap == 0 {
+                                return self.l.no("Head of a sequence that holds no element");
+                            }
+                            // the check before it rules out the empty sequence
+                            let sv = self.operand_in(b, v, &vrep)?;
+                            let head = match spec.pack {
+                                Some(id) => u.seq_pack(id).head(b, &sv)?,
+                                None => sv.field(1)?.index(u64v(0))?,
+                            };
+                            self.coerce_in(b, head, e, &sorts::apply(&sorts::of(v)), rep)
+                        }
+                        Rep::Handle
+                        | Rep::Bool
+                        | Rep::Int
+                        | Rep::Atom(_)
+                        | Rep::Set(_)
+                        | Rep::Mask(_)
+                        | Rep::Members(..)
+                        | Rep::Record(_)
+                        | Rep::Variants(_)
+                        | Rep::Fun(..) => {
+                            self.l.no("Head of a value that is no represented sequence")
+                        }
                     }
-                    // the check before it rules out the empty sequence
-                    Ok(self.operand(v, &r)?.field(1)?.index(u64v(0))?)
                 }
                 CoreUnOp::Tail => {
-                    let r = self.seq_rep(v)?;
-                    let Rep::Seq(e, cap) = &r else {
-                        return bug("a sequence form that is no sequence");
-                    };
-                    let s = b.let_val("tail", self.operand(v, &r)?)?;
-                    let n = b.share("len", s.get().field(0)?)?;
-                    if *cap == 0 {
-                        return Ok(s.get());
+                    let vrep = self.rep_of(v)?;
+                    match &vrep {
+                        Rep::Tuple(rs) => {
+                            if rs.is_empty() {
+                                return self.l.no("Tail of an empty tuple");
+                            }
+                            let tup = self.operand_in(b, v, &vrep)?;
+                            let tv = b.share("tup", tup)?;
+                            let vsort = sorts::of(v);
+                            let slot_sort = |j: usize| -> Sort {
+                                if let Sort::Tuple(ts) = &vsort
+                                    && let Some(slot) = ts.get(j)
+                                {
+                                    slot.clone()
+                                } else {
+                                    sorts::apply(&vsort)
+                                }
+                            };
+                            match rep {
+                                Rep::Seq(e, spec) => {
+                                    if rs.len() - 1 > spec.cap as usize {
+                                        return self
+                                            .l
+                                            .no("Tail of a tuple longer than its target sequence");
+                                    }
+                                    let mut parts = Vec::with_capacity(rs.len() - 1);
+                                    for (j, r) in rs.iter().enumerate().skip(1) {
+                                        let part = tv.clone().field(super::rep::index(j)?)?;
+                                        parts.push(self.coerce_in(b, part, r, &slot_sort(j), e)?);
+                                    }
+                                    match spec.pack {
+                                        Some(id) => {
+                                            u.seq_pack(id).pack_elems(b, &parts, &|b, ok| {
+                                                self.guard_fail(b, ok, None)
+                                            })
+                                        }
+                                        None => Ok(Rep::seq(e, spec.cap, parts, u)?),
+                                    }
+                                }
+                                Rep::Tuple(out_rs) if out_rs.len() == rs.len() - 1 => {
+                                    let mut parts = Vec::with_capacity(out_rs.len());
+                                    for (j, (r, out_r)) in rs.iter().skip(1).zip(out_rs).enumerate()
+                                    {
+                                        let part = tv.clone().field(super::rep::index(j + 1)?)?;
+                                        parts.push(self.coerce_in(
+                                            b,
+                                            part,
+                                            r,
+                                            &slot_sort(j + 1),
+                                            out_r,
+                                        )?);
+                                    }
+                                    Ok(StagedVal::tuple(parts))
+                                }
+                                Rep::Handle
+                                | Rep::Bool
+                                | Rep::Int
+                                | Rep::Atom(_)
+                                | Rep::Set(_)
+                                | Rep::Mask(_)
+                                | Rep::Members(..)
+                                | Rep::Tuple(_)
+                                | Rep::Record(_)
+                                | Rep::Variants(_)
+                                | Rep::Fun(..) => self.l.no("Tail in another form"),
+                            }
+                        }
+                        Rep::Seq(e, spec) => {
+                            if spec.cap == 0 {
+                                return self.l.no("Tail of a sequence that holds no element");
+                            }
+                            let sv = self.operand_in(b, v, &vrep)?;
+                            let tailed = if let Some(id) = spec.pack {
+                                u.seq_pack(id).tail(b, &sv)?
+                            } else {
+                                let s = b.let_val("tail", sv)?;
+                                let n = b.share("len", s.get().field(0)?)?;
+                                // the check before it rules out the empty sequence, and the length
+                                // never wraps whatever it proved
+                                b.if_then(n.clone().gt(u64v(0))?, |b| {
+                                    let last = b.share("last", n.wrapping_sub(u64v(1))?)?;
+                                    b.for_range_val("i", u64v(0), last.clone(), |b, i| {
+                                        let val = (s.get().field(1)?)
+                                            .index(i.clone().wrapping_add(u64v(1))?)?;
+                                        b.assign(s.place().field(1)?.index(i)?, val)
+                                    })?;
+                                    b.assign(s.place().field(1)?.index(last.clone())?, e.zero(u)?)?;
+                                    b.assign(s.place().field(0)?, last)
+                                })?;
+                                s.get()
+                            };
+                            self.coerce_in(b, tailed, &vrep, &sorts::of(v), rep)
+                        }
+                        Rep::Handle
+                        | Rep::Bool
+                        | Rep::Int
+                        | Rep::Atom(_)
+                        | Rep::Set(_)
+                        | Rep::Mask(_)
+                        | Rep::Members(..)
+                        | Rep::Record(_)
+                        | Rep::Variants(_)
+                        | Rep::Fun(..) => {
+                            self.l.no("Tail of a value that is no represented sequence")
+                        }
                     }
-                    // the check before it rules out the empty sequence, and the length never
-                    // wraps whatever it proved
-                    b.if_then(n.clone().gt(u64v(0))?, |b| {
-                        let last = b.share("last", n.wrapping_sub(u64v(1))?)?;
-                        b.for_range_val("i", u64v(0), last.clone(), |b, i| {
-                            let v = (s.get().field(1)?).index(i.clone().wrapping_add(u64v(1))?)?;
-                            b.assign(s.place().field(1)?.index(i)?, v)
-                        })?;
-                        b.assign(s.place().field(1)?.index(last.clone())?, e.zero(u)?)?;
-                        b.assign(s.place().field(0)?, last)
-                    })?;
-                    Ok(s.get())
                 }
             },
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
@@ -2768,12 +2967,17 @@ impl<'m> Ctx<'m> {
                         .map(|(v, r)| self.operand_in(b, v, r))
                         .collect::<LR<_>>()?,
                 )),
-                Rep::Seq(e, cap) if vs.len() <= *cap as usize => {
-                    let parts = vs
+                Rep::Seq(e, spec) if vs.len() <= spec.cap as usize => {
+                    let parts: Vec<_> = vs
                         .iter()
                         .map(|v| self.operand_in(b, v, e))
                         .collect::<LR<_>>()?;
-                    Ok(Rep::seq(e, *cap, parts, u)?)
+                    match spec.pack {
+                        Some(id) => u
+                            .seq_pack(id)
+                            .pack_elems(b, &parts, &|b, ok| self.guard_fail(b, ok, None)),
+                        None => Ok(Rep::seq(e, spec.cap, parts, u)?),
+                    }
                 }
                 Rep::Handle
                 | Rep::Bool
@@ -3307,7 +3511,7 @@ impl<'m> Ctx<'m> {
                         let value = if *id == edit.update {
                             self.operand_in(b, &edit.value, entry.rep)?
                         } else {
-                            self.operand(operand, entry.rep)?
+                            self.operand_in(b, operand, entry.rep)?
                         };
                         let s = self.state()?.get();
                         let other = match (edit.next, &self.t) {
@@ -3340,6 +3544,63 @@ impl<'m> Ctx<'m> {
                         true => same,
                         false => same.logical_not()?,
                     });
+                }
+                if let (Ok(rx), Ok(ry)) = (self.rep_of(x), self.rep_of(y)) {
+                    let is_empty_seq = |v: &CoreVal| matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Seq(xs) if xs.is_empty()));
+                    let empty_cmp = match (&rx, &ry) {
+                        (Rep::Seq(_, spec), _) if is_empty_seq(y) => Some((x, &rx, *spec)),
+                        (_, Rep::Seq(_, spec)) if is_empty_seq(x) => Some((y, &ry, *spec)),
+                        _ => None,
+                    };
+                    if let Some((sv_in, srep, spec)) = empty_cmp {
+                        let sv = self.operand_in(b, sv_in, srep)?;
+                        let len = match spec.pack {
+                            Some(id) => self.u().seq_pack(id).len(&sv)?,
+                            None => sv.field(0)?,
+                        };
+                        let same = len.eq(u64v(0))?;
+                        return Ok(if op == O::Eq {
+                            same
+                        } else {
+                            same.logical_not()?
+                        });
+                    }
+                    let seq_tup = match (&rx, &ry) {
+                        (Rep::Seq(e, spec), Rep::Tuple(ts))
+                            if spec.pack.is_some() && ts.iter().all(|t| t == e.as_ref()) =>
+                        {
+                            Some((x, &rx, e, *spec, y, &ry, ts))
+                        }
+                        (Rep::Tuple(ts), Rep::Seq(e, spec))
+                            if spec.pack.is_some() && ts.iter().all(|t| t == e.as_ref()) =>
+                        {
+                            Some((y, &ry, e, *spec, x, &rx, ts))
+                        }
+                        _ => None,
+                    };
+                    if let Some((sv_in, srep, elem_rep, spec, tv_in, trep, ts)) = seq_tup {
+                        let same = if ts.len() > spec.cap as usize {
+                            StagedVal::bool(false)
+                        } else {
+                            let pack = self.u().seq_pack(spec.pack.expect("checked Some"));
+                            let sv_val = self.operand_in(b, sv_in, srep)?;
+                            let sv = b.share("eq_seq", sv_val)?;
+                            let tv_val = self.operand_in(b, tv_in, trep)?;
+                            let tv = b.share("eq_tup", tv_val)?;
+                            let mut same = pack.len(&sv)?.eq(u64v(ts.len() as u64))?;
+                            for i in 0..ts.len() {
+                                let a = pack.get_const(b, &sv, i)?;
+                                let c = tv.clone().field(super::rep::index(i)?)?;
+                                same = same.and(eq(b, elem_rep, &a, &c, self.u())?)?;
+                            }
+                            same
+                        };
+                        return Ok(if op == O::Eq {
+                            same
+                        } else {
+                            same.logical_not()?
+                        });
+                    }
                 }
                 let r = self.pair_rep(x, y)?;
                 let r_eq = if let Rep::Mask(_) = &r {
@@ -3580,7 +3841,7 @@ impl<'m> Ctx<'m> {
         if let CoreVal::Dynamic(id, _) = f
             && self.l.parts.column(*id).is_some()
         {
-            return self.operand(f, rep);
+            return self.operand_in(b, f, rep);
         }
         if let Some(part) = self.l.parts.part(f)
             && let Some((_, range)) = self.l.vars().fixed(part.var(), k)
@@ -3655,7 +3916,10 @@ impl<'m> Ctx<'m> {
                     self.one_of(b, parts, rep)
                 }
             },
-            Rep::Seq(e, cap) => {
+            Rep::Seq(e, spec) => {
+                if spec.cap == 0 {
+                    return self.l.no("indexing a sequence that holds no element");
+                }
                 if **e != *rep {
                     return self.l.no("a sequence's element in another form");
                 }
@@ -3665,18 +3929,16 @@ impl<'m> Ctx<'m> {
                 let inside = i
                     .clone()
                     .ge(StagedVal::i64(1))?
-                    .and(i.clone().le(StagedVal::i64(i64::from(*cap)))?)?;
+                    .and(i.clone().le(StagedVal::i64(i64::from(spec.cap)))?)?;
                 let idx = StagedVal::select(
                     inside,
                     i.wrapping_sub(StagedVal::i64(1))?.cast(Int::U64)?,
                     u64v(0),
                 )?;
-                if *cap == 0 {
-                    return self
-                        .l
-                        .no("an application of a sequence that holds no element");
+                match spec.pack {
+                    Some(id) => Ok(self.u().seq_pack(id).get(b, &fv, idx)?),
+                    None => Ok(fv.field(1)?.index(idx)?),
                 }
-                Ok(fv.field(1)?.index(idx)?)
             }
             Rep::Variants(rows) => {
                 let CoreVal::Static(key) = k else {
@@ -3785,7 +4047,7 @@ impl<'m> Ctx<'m> {
                 CoreVal::Static(c) => match c.node() {
                     Node::Int(i) if i >= 1 && (i as usize) <= rs.len() => {
                         let j = i as usize - 1;
-                        let v = self.operand(value, &rs[j])?;
+                        let v = self.operand_in(b, value, &rs[j])?;
                         let parts = (0..rs.len())
                             .map(|n| {
                                 if n == j {
@@ -3815,7 +4077,8 @@ impl<'m> Ctx<'m> {
                         let v = match replacements.entry(r) {
                             Entry::Occupied(slot) => slot.into_mut(),
                             Entry::Vacant(slot) => {
-                                slot.insert(b.share("replacement", self.operand(value, r)?)?)
+                                let val = self.operand_in(b, value, r)?;
+                                slot.insert(b.share("replacement", val)?)
                             }
                         };
                         parts.push(StagedVal::select(
@@ -3827,15 +4090,39 @@ impl<'m> Ctx<'m> {
                     Ok(StagedVal::tuple(parts))
                 }
             },
-            Rep::Seq(e, cap) => {
+            Rep::Seq(e, spec) => {
                 // a position outside the domain leaves the sequence as it is
                 let s = b.let_val("ex", fv)?;
                 let i = self.int(key)?;
+                if let Some(id) = spec.pack {
+                    let pack = self.u().seq_pack(id);
+                    let n = pack.len(&s.get())?.cast(Int::I64)?;
+                    let inside = i.clone().ge(StagedVal::i64(1))?.and(i.clone().le(n)?)?;
+                    let inside = b.share("inside", inside)?;
+                    let v = self.operand_in(b, value, e)?;
+                    let idx = StagedVal::select(
+                        inside.clone(),
+                        i.wrapping_sub(StagedVal::i64(1))?.cast(Int::U64)?,
+                        u64v(0),
+                    )?;
+                    carry(|held| {
+                        b.if_then(inside, |b| {
+                            if !pack.elem.always_fits() {
+                                let ok = pack.elem.fits(&v)?;
+                                held.hold(self.guard_fail(b, ok, None))?;
+                            }
+                            let code = pack.elem.encode(&v)?;
+                            let updated = pack.set_raw(b, &s.get(), idx, code)?;
+                            b.assign_local(&s, updated)
+                        })
+                    })?;
+                    return Ok(s.get());
+                }
                 let n = s.get().field(0)?.cast(Int::I64)?;
                 let inside = i.clone().ge(StagedVal::i64(1))?.and(i.clone().le(n)?)?;
                 let inside = b.share("inside", inside)?;
-                let v = self.operand(value, e)?;
-                if *cap > 0 {
+                let v = self.operand_in(b, value, e)?;
+                if spec.cap > 0 {
                     let idx = StagedVal::select(
                         inside.clone(),
                         i.wrapping_sub(StagedVal::i64(1))?.cast(Int::U64)?,
@@ -3849,7 +4136,7 @@ impl<'m> Ctx<'m> {
             Rep::Record(fs) => match key {
                 CoreVal::Static(c) => match field_index(fs, c) {
                     Some(j) => {
-                        let v = self.operand(value, &fs[j].1)?;
+                        let v = self.operand_in(b, value, &fs[j].1)?;
                         let parts = (0..fs.len())
                             .map(|n| {
                                 if n == j {
@@ -3874,7 +4161,8 @@ impl<'m> Ctx<'m> {
                         let v = match replacements.entry(r) {
                             Entry::Occupied(slot) => slot.into_mut(),
                             Entry::Vacant(slot) => {
-                                slot.insert(b.share("replacement", self.operand(value, r)?)?)
+                                let val = self.operand_in(b, value, r)?;
+                                slot.insert(b.share("replacement", val)?)
                             }
                         };
                         let hit = key.clone().eq(self.field_rank(name)?)?;
@@ -3897,33 +4185,6 @@ impl<'m> Ctx<'m> {
 }
 
 impl Ctx<'_> {
-    /// The sequence form of a sequence operand, a tuple's taken as the sequence of its parts
-    fn seq_rep(&self, v: &CoreVal) -> LR<Rep> {
-        match self.rep_of(v)? {
-            r @ Rep::Seq(..) => Ok(r),
-            Rep::Tuple(rs) if rs.windows(2).all(|w| w[0] == w[1]) && !rs.is_empty() => {
-                let cap = self.u().seq_cap;
-                if rs.len() > cap as usize {
-                    return self.l.no("a tuple longer than every sequence held");
-                }
-                Ok(Rep::Seq(Box::new(rs[0].clone()), cap))
-            }
-            Rep::Handle
-            | Rep::Bool
-            | Rep::Int
-            | Rep::Atom(_)
-            | Rep::Set(_)
-            | Rep::Mask(_)
-            | Rep::Members(..)
-            | Rep::Tuple(_)
-            | Rep::Record(_)
-            | Rep::Variants(_)
-            | Rep::Fun(..) => self
-                .l
-                .no("a sequence operation on a value that is no represented sequence"),
-        }
-    }
-
     /// `Append(x, y)`: a sequence one longer, which stops with an encoding error past the
     /// longest a register holds
     fn append(
@@ -3933,14 +4194,21 @@ impl Ctx<'_> {
         y: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
-        let Rep::Seq(e, cap) = rep else {
+        let Rep::Seq(e, spec) = rep else {
             return self.l.no("Append in another form");
         };
         let sv = self.operand_in(b, x, rep)?;
+        if let Some(id) = spec.pack {
+            let yv = self.operand_in(b, y, e)?;
+            return self
+                .u()
+                .seq_pack(id)
+                .append(b, &sv, &yv, &|b, ok| self.guard_fail(b, ok, None));
+        }
         let s = b.let_val("app", sv)?;
         let n = b.share("len", s.get().field(0)?)?;
-        self.guard_fail(b, n.clone().lt(u64v(u64::from(*cap)))?, None)?;
-        if *cap > 0 {
+        self.guard_fail(b, n.clone().lt(u64v(u64::from(spec.cap)))?, None)?;
+        if spec.cap > 0 {
             let yv = self.operand_in(b, y, e)?;
             b.assign(s.place().field(1)?.index(n.clone())?, yv)?;
         }
@@ -3957,18 +4225,24 @@ impl Ctx<'_> {
         y: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
-        let Rep::Seq(_, cap) = rep else {
+        let Rep::Seq(_, spec) = rep else {
             return self.l.no("\\o in another form");
         };
         let lv = self.operand_in(b, x, rep)?;
-        let out = b.let_val("cat", lv)?;
         let rv = self.operand_in(b, y, rep)?;
+        if let Some(id) = spec.pack {
+            return self
+                .u()
+                .seq_pack(id)
+                .concat(b, &lv, &rv, &|b, ok| self.guard_fail(b, ok, None));
+        }
+        let out = b.let_val("cat", lv)?;
         let right = b.let_val("cat_r", rv)?;
         let m = b.share("len", out.get().field(0)?)?;
         let n = b.share("more", right.get().field(0)?)?;
         let total = b.share("total", m.clone().wrapping_add(n.clone())?)?;
-        self.guard_fail(b, total.clone().le(u64v(u64::from(*cap)))?, None)?;
-        if *cap > 0 {
+        self.guard_fail(b, total.clone().le(u64v(u64::from(spec.cap)))?, None)?;
+        if spec.cap > 0 {
             b.for_range_val("i", u64v(0), n, |b, i| {
                 let v = right.get().field(1)?.index(i.clone())?;
                 b.assign(out.place().field(1)?.index(m.clone().wrapping_add(i)?)?, v)

@@ -388,6 +388,30 @@ fn errors_in_properties_stop_matching() {
 }
 
 #[test]
+fn pruned_states_do_not_materialize_unobserved_values() {
+    for value in ["Nat", r"[n \in Nat |-> n]"] {
+        check(
+            &format!(
+                r"VARIABLES x, y
+Init == (x = 0 /\ y = 0) \/ (x = {value} /\ y = 1)
+Next == UNCHANGED <<x, y>>
+Keep == y = 0
+Inv == y \in 0..1"
+            ),
+            "CONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+            json!([{"x": 0}]),
+            Compilation::Unsupported,
+            0,
+            |v| {
+                assert_eq!(v["verdict"], "conforms");
+                assert_eq!(v["matched"], 1);
+                assert_eq!(v["behavior"][0]["vars"], json!({"x": 0, "y": 0}));
+            },
+        );
+    }
+}
+
+#[test]
 fn pruned_checks_can_stop_but_cannot_violate_the_log() {
     let config = "CONSTRAINT Keep\nINVARIANT Inv";
     // keep one initial state so both compilers can build the pruned Init checks

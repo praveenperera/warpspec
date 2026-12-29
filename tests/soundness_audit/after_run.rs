@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::evaluation_order::{Decline, assert_declined};
 use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, json, run};
 use crate::startup_checks::assert_unsupported;
@@ -339,15 +340,15 @@ fn every_search_reads_the_mode() {
     for b in EVERY_BACKEND {
         let (code, v) = read_config("mode", "\"bfs\"", b);
         if forced(b) {
-            crate::evaluation_order::assert_declined(
+            assert_declined(
                 b,
                 code,
                 &v,
-                crate::evaluation_order::Decline::Generation(r#"the named TLC register "config""#),
+                Decline::Generation(r#"unsupported effect: the named TLC register "config""#),
             );
-            continue;
+        } else {
+            Answer::new(0, (1, 2, 1)).assert(b, code, &v);
         }
-        Answer::new(0, (1, 2, 1)).assert(b, code, &v);
     }
 }
 

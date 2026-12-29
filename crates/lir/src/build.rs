@@ -2154,22 +2154,23 @@ pub mod abi {
         outcome: TypedVal<u32>,
         count: TypedVal<u32>,
     ) -> BuildResult<TypedVal<u32>> {
-        let masked_outcome = b.let_typed(
-            "abi_out",
-            outcome.bit_and(TypedVal::lit(warpspec_abi::OUTCOME_MASK)),
-        )?;
+        let tag = b.let_typed("abi_out", outcome)?;
         let cnt = b.let_typed("abi_cnt", count)?;
-        let is_disabled = masked_outcome
-            .get()
-            .eq(TypedVal::lit(warpspec_abi::DISABLED));
+        let is_disabled = tag.get().eq(TypedVal::lit(warpspec_abi::DISABLED));
+        let intermediate = tag.get().eq(TypedVal::lit(
+            warpspec_abi::BuildOutcome::Intermediate.to_bits(),
+        ));
         let in_range = cnt
             .get()
             .gt(TypedVal::lit(0u32))
             .and(cnt.get().le(TypedVal::lit(warpspec_abi::MULT_MAX)));
-        let raw_count = in_range.select(cnt.get(), TypedVal::lit(0u32));
+        let raw_count = in_range.clone().select(cnt.get(), TypedVal::lit(0u32));
         let packed = raw_count
             .wrapping_shl(TypedVal::lit(warpspec_abi::COUNT_SHIFT))
-            .bit_or(masked_outcome.get());
+            .bit_or(tag.get().bit_and(TypedVal::lit(warpspec_abi::OUTCOME_MASK)));
+        let packed = intermediate
+            .and(in_range.logical_not())
+            .select(TypedVal::lit(warpspec_abi::BUILT), packed);
         Ok(is_disabled.select(TypedVal::lit(warpspec_abi::DISABLED), packed))
     }
 

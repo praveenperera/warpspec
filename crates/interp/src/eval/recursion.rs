@@ -177,7 +177,7 @@ impl<'p> Machine<'p> {
         }
         let sets = match kept {
             Some(sets) => sets,
-            None => self.bind_sets(binds, &None, cx)?,
+            None => self.function_domains(binds, &None, cx)?,
         };
         Ok(RecursiveFunction {
             sets,

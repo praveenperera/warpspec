@@ -430,6 +430,7 @@ impl Expand for Rows<'_> {
                         cursor: cursor.to_vec(),
                         copy,
                         result: match outcome {
+                            Outcome::Intermediate => Candidate::Intermediate,
                             Outcome::Kept => Candidate::Kept {
                                 key: d.model.fingerprint(&state).into(),
                                 code: d.model.invariants_hold(&state),

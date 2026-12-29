@@ -241,7 +241,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// ([`OnFull::EndOfLevel`])
     pub(super) fn keep(&mut self, node: Node) -> R<u32> {
         let index = self.nodes.len();
-        if let Some(bound) = self.prog.slots
+        if E::LIVE
+            && let Some(bound) = self.prog.slots
             && self.props.bounded_by_slots()
             && self.stats.distinct >= bound.max
         {

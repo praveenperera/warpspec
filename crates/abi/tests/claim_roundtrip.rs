@@ -139,6 +139,7 @@ fn child(n: u32) -> Emission {
 }
 fn row(parent: u64, emissions: Vec<Emission>) -> Expansion {
     Expansion {
+        intermediates: 0,
         parent,
         visit: Visit::Dequeue,
         emissions,
@@ -175,6 +176,7 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
     for limit in [2, 3] {
         let mut e = ExpansionExit {
             history: history(vec![Expansion {
+                intermediates: 0,
                 parent: 0,
                 visit: Visit::Iteration {
                     limit: nz(2),
@@ -1010,6 +1012,7 @@ fn dfid_rebuilds_each_occurrence_in_each_iteration() {
     // TLCSet supplied a new target for the root's single action at each depth
     let rows = (2..=4)
         .map(|limit| Expansion {
+            intermediates: 0,
             parent: 0,
             visit: Visit::Iteration {
                 limit: nz(limit),
@@ -1045,16 +1048,19 @@ fn dfid_marks_require_the_active_stack_and_a_new_iteration_to_reexpand() {
     };
     let mut h = history(vec![
         Expansion {
+            intermediates: 0,
             parent: 0,
             visit: iteration(2, 1),
             emissions: vec![child(1)],
         },
         Expansion {
+            intermediates: 0,
             parent: 0,
             visit: iteration(3, 1),
             emissions: vec![emit(1, seen(1))],
         },
         Expansion {
+            intermediates: 0,
             parent: 1,
             visit: iteration(3, 2),
             emissions: vec![],

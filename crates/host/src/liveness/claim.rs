@@ -6,7 +6,7 @@
 //! states by their discovery. The search turns a result into the evidence its claim carries;
 //! nothing here reports a verdict
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, bail, eyre};
@@ -14,7 +14,7 @@ use warpspec_abi::wire::{ArrayBytes, LivenessStats, ProductStats};
 use warpspec_tableau::product::ViewAgreement;
 
 use super::product::Pair;
-use super::store::Mem;
+use super::store::{Column, Mem};
 use super::{LiveSpill, Rec, SafetyCheckers, observe_alias, pack, product, replay_view, view_error};
 use crate::check_order::{AtomOn, AtomRaised, NextStateOutcome, state_key, walk_next_state_solutions};
 use crate::generated::{AtomAt, FpKey, Spec, SpecMeta};
@@ -28,10 +28,8 @@ struct RecorderCore {
     mem: Mem,
     trackers: SafetyCheckers,
     agreement: ViewAgreement,
-    /// Whether each edge keeps the atoms of the state its step reached (VIEW with a tableau)
-    reached: bool,
-    /// Whether each edge keeps the hash of the state its step reached (VIEW)
-    hashes: bool,
+    layout: EdgeLayout,
+    prepared: Prepared,
     /// Whether this recorder runs the unreduced concrete-state pass under SYMMETRY (skipping
     /// initial-only PROPERTY atoms that belong to the reduced orbit search)
     full_states: bool,
@@ -103,6 +101,122 @@ impl Steps {
             state_key::<P::Fp>(t.as_ref()).put(more(&mut self.hashes, P::Fp::WORDS));
         }
         self.len += 1;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EdgeLayout {
+    step: usize,
+    arrived: usize,
+    hash: usize,
+}
+
+impl EdgeLayout {
+    fn of(graph: &Rec, view: bool) -> Self {
+        Self { step: graph.ebw, arrived: graph.dbw, hash: if view { graph.chw } else { 0 } }
+    }
+}
+
+/// The graph columns of a worker's rows, in that worker's expansion order.
+/// A failed preparation is observed only if the ordered search reaches its row.
+pub(crate) struct Prepared {
+    rows: VecDeque<Result<PreparedRow>>,
+    run: Vec<(u32, usize)>,
+    labels: Vec<u64>,
+    dst: Vec<u32>,
+    eb: Column<u8>,
+    db: Column<u8>,
+    ch: Vec<u64>,
+}
+
+struct PreparedRow {
+    src: u32,
+    edges: std::ops::Range<usize>,
+}
+
+impl Prepared {
+    pub(crate) fn new() -> Self {
+        Self {
+            rows: VecDeque::new(), run: Vec::new(), labels: Vec::new(), dst: Vec::new(),
+            eb: Column::new(), db: Column::new(), ch: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.rows.clear();
+        self.dst.clear();
+        self.eb.clear();
+        self.db.clear();
+        self.ch.clear();
+    }
+
+    pub(crate) fn push(&mut self, layout: EdgeLayout, src: usize, ids: impl Iterator<Item = Result<u32>>, steps: &Steps, first: usize) {
+        let row = self.build(layout, src, ids, steps, first);
+        self.rows.push_back(row);
+    }
+
+    fn build(&mut self, layout: EdgeLayout, src: usize, ids: impl Iterator<Item = Result<u32>>, steps: &Steps, first: usize) -> Result<PreparedRow> {
+        let src = u32::try_from(src)?;
+        self.run.clear();
+        for (i, id) in ids.enumerate() {
+            self.run.push((id?, first + i + 1));
+        }
+        self.run.push((src, first));
+        Ok(self.prepare(layout, src, steps, first))
+    }
+
+    fn prepare(&mut self, layout: EdgeLayout, src: u32, steps: &Steps, first: usize) -> PreparedRow {
+        let begin = self.dst.len();
+        let EdgeLayout { step, arrived, hash } = layout;
+        // Rank generated steps from zero. The preceding stutter gets usize::MAX.
+        self.run.sort_unstable_by_key(|&(id, e)| (id, e.wrapping_sub(first + 1)));
+        if hash == 0 && step <= 8 {
+            let mut last = None;
+            for &(id, e) in &self.run {
+                let label = steps.atoms[e];
+                if last != Some(id) {
+                    self.labels.clear();
+                    last = Some(id);
+                } else if self.labels.contains(&label) {
+                    continue;
+                }
+                self.labels.push(label);
+                self.dst.push(id);
+                pack(&[label], step, &mut self.eb);
+            }
+            return PreparedRow { src, edges: begin..self.dst.len() };
+        }
+        let ew = step.div_ceil(8);
+        let sw = arrived.div_ceil(8);
+        let bits = |e: usize, own: bool| (
+            &steps.atoms[e * ew..(e + 1) * ew],
+            &steps.arrived[e * sw..(e + 1) * sw],
+            if own { &steps.hashes[e * hash..(e + 1) * hash] } else { &[][..] },
+        );
+        let mut group = 0;
+        let mut unique = 0;
+        for i in 0..self.run.len() {
+            let (id, e) = self.run[i];
+            if unique != 0 && self.run[unique - 1].0 != id {
+                group = unique;
+            }
+            let own = arrived != 0 || id == src;
+            let label = bits(e, own);
+            if self.run[group..unique].iter().any(|&(_, f)| bits(f, own) == label) {
+                continue;
+            }
+            self.run[unique] = (id, e);
+            unique += 1;
+            self.dst.push(id);
+            pack(label.0, step, &mut self.eb);
+            if arrived != 0 {
+                pack(label.1, arrived, &mut self.db);
+            }
+            if hash != 0 {
+                self.ch.extend_from_slice(&steps.hashes[e * hash..(e + 1) * hash]);
+            }
+        }
+        PreparedRow { src, edges: begin..self.dst.len() }
     }
 }
 
@@ -190,12 +304,12 @@ impl RecorderCore {
         }
         Ok(Self {
             meta: m,
+            layout: EdgeLayout::of(&graph, track_view),
+            prepared: Prepared::new(),
             graph,
             mem,
             trackers: SafetyCheckers::empty(),
             agreement: ViewAgreement::default(),
-            reached,
-            hashes: track_view,
             full_states,
             raised: HashSet::new(),
             steps: Steps::default(),
@@ -243,57 +357,24 @@ impl RecorderCore {
         }
     }
 
-    /// Records the sorted, deduplicated edges for `src` and returns whether TLC's liveness step
-    /// must re-evaluate atoms on this row
-    fn record_edges(&mut self, src: u32, edge_ids: &[u32], fp_words: usize, steps: &Steps, first: usize) -> Result<bool> {
-        if src as usize + 1 != self.graph.off.len() {
+    fn record_edges(&mut self, src: u32, prepared: &mut Prepared, steps: &Steps) -> Result<bool> {
+        let PreparedRow { src: from, edges: row } = prepared.rows.pop_front().ok_or_else(|| eyre!("checker error: missing liveness row"))??;
+        if from != src || src as usize + 1 != self.graph.off.len() {
             bail!("checker error: state {src} was expanded out of order in the liveness graph");
         }
-        let live = &self.meta.live;
-        let (ew, sw, kw) = (words(live.step_atoms), words(live.state_atoms), fp_words);
-        let row = |width: usize| first * width..(first + edge_ids.len()) * width;
-        let step = &steps.atoms[row(ew)];
-        let arrived = if self.reached { &steps.arrived[row(sw)] } else { &[] };
-        let hash = if self.hashes { &steps.hashes[row(kw)] } else { &[] };
-        let evaluate = steps.reached || edge_ids.iter().any(|id| self.raised.contains(id));
-
-        let mut run: Vec<(u32, usize)> = edge_ids.iter().enumerate().map(|(e, &id)| (id, e)).collect();
-        if self.trackers.active() {
-            self.trackers.record_gen_succs(src, &run[1..]);
+        let dst = &prepared.dst[row.clone()];
+        let evaluate = steps.raised() || self.trackers.active() || (!self.raised.is_empty() && dst.iter().any(|id| self.raised.contains(id)));
+        let EdgeLayout { step, arrived, hash } = self.layout;
+        self.graph.dst.extend_from_slice(dst);
+        self.graph.eb.extend_from_slice(&prepared.eb.range(row.start * step, row.end * step)?);
+        if arrived != 0 {
+            self.graph.db.extend_from_slice(&prepared.db.range(row.start * arrived, row.end * arrived)?);
         }
-        // the graph keeps an edge per successor and distinct atoms, the stutter after the
-        // generated ones, and under a VIEW per concrete state a tableau or a replay tells apart
-        let bits = |e: usize| {
-            let own = self.reached || self.hashes && edge_ids[e] == src;
-            (
-                &step[e * ew..(e + 1) * ew],
-                if self.reached { &arrived[e * sw..(e + 1) * sw] } else { &[][..] },
-                if own { &hash[e * kw..(e + 1) * kw] } else { &[][..] },
-            )
-        };
-        run.sort_by_key(|&(id, e)| (id, e == 0));
-        let mut listed: Vec<(u32, usize)> = Vec::with_capacity(run.len());
-        let mut group = 0;
-        for &(id, e) in &run {
-            if listed.last().is_some_and(|&(last, _)| last != id) {
-                group = listed.len();
-            }
-            if !listed[group..].iter().any(|&(_, f)| bits(f) == bits(e)) {
-                listed.push((id, e));
-            }
-        }
-        for &(id, e) in &listed {
-            self.graph.dst.push(id);
-            pack(&step[e * ew..(e + 1) * ew], self.graph.ebw, &mut self.graph.eb);
-            if self.reached {
-                pack(&arrived[e * sw..(e + 1) * sw], self.graph.dbw, &mut self.graph.db);
-            }
-            if self.hashes {
-                self.graph.ch.extend_from_slice(&hash[e * kw..(e + 1) * kw]);
-            }
+        if hash != 0 {
+            self.graph.ch.extend_from_slice(&prepared.ch[row.start * hash..row.end * hash]);
         }
         self.graph.off.push(self.graph.dst.len() as u64);
-        Ok(steps.stepped || evaluate || self.trackers.active())
+        Ok(evaluate)
     }
 
     fn stats(&self) -> LivenessStats {
@@ -395,7 +476,7 @@ impl<P: Spec> Recorder<P> {
 
     /// An initial state or successor `s` of the view discovery `id` stands for
     pub(crate) fn alias(&mut self, id: u32, s: &P::St) -> Result<()> {
-        if self.core.hashes {
+        if self.core.layout.hash != 0 {
             let at = id as usize * P::W;
             let rep = P::load(&self.core.graph.states.range(at, at + P::W)?);
             observe_alias::<P>(&mut self.core.agreement, &rep, s);
@@ -418,27 +499,42 @@ impl<P: Spec> Recorder<P> {
         for (_, t) in kept {
             steps.push::<P>(s, t);
         }
-        let next = self.expanded_with(src, s, initial, kept, &steps, 0);
+        let mut prepared = std::mem::replace(&mut self.core.prepared, Prepared::new());
+        prepared.clear();
+        prepared.push(self.layout(), src as usize, kept.iter().map(|&(id, _)| Ok(id)), &steps, 0);
+        let next = self.expanded_with(src, s, initial, kept.iter().copied().map(Ok), &steps, &mut prepared);
+        self.core.prepared = prepared;
         self.core.steps = steps;
         next
     }
 
-    /// [`Self::expanded`] with the steps already evaluated, the ones of `steps` from `first` on
-    pub(crate) fn expanded_with(&mut self, src: u32, s: &P::St, initial: bool, kept: &[(u32, P::St)], steps: &Steps, first: usize) -> Result<Next<P::St>> {
-        let edge_ids: Vec<u32> = std::iter::once(src).chain(kept.iter().map(|(id, _)| *id)).collect();
-        let need_walk = self.core.record_edges(src, &edge_ids, P::Fp::WORDS, steps, first)?;
+    pub(crate) fn layout(&self) -> EdgeLayout {
+        self.core.layout
+    }
 
+    pub(crate) fn expanded_with(
+        &mut self, src: u32, s: &P::St, initial: bool,
+        kept: impl ExactSizeIterator<Item = Result<(u32, P::St)>>, steps: &Steps, prepared: &mut Prepared,
+    ) -> Result<Next<P::St>> {
+        let need_walk = self.core.record_edges(src, prepared, steps)?;
         // the walk evaluates the atoms again in TLC's order, which only an error or a finite
         // check can observe
         if need_walk {
-            let mut seen = HashSet::with_capacity(edge_ids.len());
+            let mut seen = HashSet::with_capacity(kept.len() + 1);
             let distinct = |t: &P::St, id: u32| if P::meta().view { Ok(state_key::<P::Fp>(t.as_ref())) } else { Err(id) };
-            let mut next: Vec<P::St> = Vec::with_capacity(edge_ids.len());
-            for (id, t) in kept {
-                if seen.insert(distinct(t, *id)) {
-                    next.push(*t);
+            let mut next = Vec::with_capacity(kept.len() + 1);
+            let generated = &mut prepared.run;
+            generated.clear();
+            for (i, edge) in kept.enumerate() {
+                let (id, t) = edge?;
+                if self.core.trackers.active() {
+                    generated.push((id, i + 1));
+                }
+                if seen.insert(distinct(&t, id)) {
+                    next.push(t);
                 }
             }
+            self.core.trackers.record_gen_succs(src, generated);
             if seen.insert(distinct(s, src)) {
                 next.push(*s);
             }
@@ -545,4 +641,58 @@ fn witness(meta: &'static SpecMeta, check: usize, stem: Vec<Pair>, cycle: Vec<Pa
         .ok_or_else(|| eyre!("checker error: the cycle violating {property} misses an acceptance set"))?;
     let nodes = stem.into_iter().chain(cycle).map(|p| (p.state, p.tableau)).collect();
     Ok(Cycle { check, nodes, close, witnesses })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_word_labels_are_distinct_per_destination_and_row() {
+        let mut prepared = Prepared::new();
+        let steps = Steps { atoms: vec![8, 7, 4, 7, 9, 7, 7, 7], len: 8, ..Steps::default() };
+        let layout = EdgeLayout { step: 1, arrived: 0, hash: 0 };
+        prepared.push(layout, 2, [2, 1, 1, 2, 2].into_iter().map(Ok), &steps, 0);
+        prepared.push(layout, 3, [2].into_iter().map(Ok), &steps, 6);
+        assert_eq!(prepared.dst, [1, 1, 2, 2, 2, 2, 3]);
+        assert_eq!(&*prepared.eb.range(0, 7).unwrap(), &[4, 7, 7, 9, 8, 7, 7]);
+    }
+
+    #[test]
+    fn keep_distinct_labels_in_generation_order_before_stutter() {
+        let mut prepared = Prepared::new();
+        let steps = Steps {
+            atoms: vec![0, 0, 0, 9, 4, 1, 4, 2, 4, 1, 4, 1, 4, 1],
+            arrived: vec![0, 7, 3, 3, 3, 5, 3],
+            hashes: [0, 9, 4, 4, 4, 4, 6].into_iter().flat_map(|v| [8, v]).collect(),
+            len: 7,
+            ..Steps::default()
+        };
+        let layout = EdgeLayout { step: 9, arrived: 1, hash: 2 };
+        let ids = [2, 2, 2, 2, 2];
+        prepared.push(layout, 2, ids.into_iter().map(Ok), &steps, 1);
+        assert_eq!(prepared.dst, [2; 5]);
+        let labels = prepared.eb.range(0, 45).unwrap();
+        assert_eq!(labels.as_chunks::<9>().0.iter().map(|b| (b[0], b[8])).collect::<Vec<_>>(), [(4, 1), (4, 2), (4, 1), (4, 1), (0, 9)]);
+        assert_eq!(&*prepared.db.range(0, 5).unwrap(), &[3, 3, 5, 3, 7]);
+        assert_eq!(prepared.ch, [8, 4, 8, 4, 8, 4, 8, 6, 8, 9]);
+    }
+
+    #[test]
+    fn view_replay_keeps_the_first_hash_for_other_destinations() {
+        let steps = Steps {
+            atoms: vec![1; 5],
+            hashes: vec![9, 2, 3, 9, 8],
+            len: 5,
+            ..Steps::default()
+        };
+        let mut prepared = Prepared::new();
+        let layout = EdgeLayout { step: 1, arrived: 0, hash: 1 };
+        for _ in 0..2 {
+            prepared.clear();
+            prepared.push(layout, 3, [3, 1, 3, 1].into_iter().map(Ok), &steps, 0);
+            assert_eq!(prepared.dst, [1, 3, 3]);
+            assert_eq!(prepared.ch, [3, 2, 9]);
+        }
+    }
 }

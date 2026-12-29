@@ -169,11 +169,16 @@ fn an_initial_property_is_checked_in_inits_order() {
         "Early == x # 0\nInv == x # 1",
     );
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nPROPERTY Early\nINVARIANT Inv\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for mode in [&[][..], &["--no-trace"][..], MODES[5]] {
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitProperty", &tla, cfg, b, mode);
             if mode.contains(&"--simulate") {
+                if forced(b) {
+                    assert_unsupported(b, code, &v);
+                    continue;
+                }
+                assert_eq!(v["simulation"]["states_generated"], 3, "{at}: {v}");
                 assert_eq!(code, Some(12), "{at}: {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
                 assert_eq!(xs(&v), [1], "{at}: {v}");
@@ -268,9 +273,10 @@ fn simulation_checks_an_initial_state_before_its_constraint() {
         let at = format!("{b} --simulate");
         let (code, v) = check("InitSimOrder", tla, cfg, b, MODES[5]);
         if forced(b) {
-            assert_declined(b, code, &v, EFFECT_WALK);
+            assert_walk_declined(b, code, &v, EFFECT_WALK);
             continue;
         }
+        assert_eq!(v["simulation"]["states_generated"], 3, "{at}: {v}");
         assert_eq!(code, Some(12), "{at}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
         assert_eq!(
@@ -299,10 +305,9 @@ Keep == PrintT(x) /\ x # 0
 Inv == x # 1
 ====";
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT Inv\n";
-    for b in BACKENDS.into_iter().chain(["interp"]) {
+    for b in EVERY_BACKEND {
         let (code, v) = check("SimPrune", tla, cfg, b, MODES[5]);
-        // dispatch can refuse simulation before backend selection
-        if code == Some(1) {
+        if forced(b) {
             assert_unsupported(b, code, &v);
             continue;
         }
@@ -340,6 +345,15 @@ Next == PrintT(TLCGet(1)) /\ UNCHANGED x
         assert_eq!(v["prints"], serde_json::json!(["4"]), "{b}: {v}");
         assert!(v["trace"].is_null(), "{b}: {v}");
     }
+}
+
+fn assert_walk_declined(b: &str, code: Option<i32>, v: &Value, why: Decline) {
+    assert_declined(b, code, v, why);
+    assert_eq!(
+        v["error"]["kind"],
+        crate::harness::refusal_kind(v),
+        "{b}: {v}"
+    );
 }
 
 fn assert_unsupported(b: &str, code: Option<i32>, v: &Value) {
@@ -413,8 +427,9 @@ NEXT Next\n\
 SYMMETRY Sym\n\
 INVARIANT Inv\n\
 CHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check("SimSymmetry", tla, cfg, b, MODES[5]);
+        assert_eq!(v["simulation"]["states_generated"], 2, "{b} sim: {v}");
         assert_eq!(code, Some(12), "{b} sim: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b} sim: {v}");
         assert_eq!(v["trace"][0]["vars"]["x"], "b", "{b} sim: {v}");
@@ -426,10 +441,8 @@ CHECK_DEADLOCK FALSE\n";
     }
 }
 
-/// TLC's BFS and DFID evaluate CONSTRAINT before INVARIANT on an initial state (exit 75),
-/// whereas TLC's `-simulate` checks invariants first (exit 12). warpspec matches TLC on BFS
-/// and DFID. Under `--simulate` the compiled models refuse the run, and the cold default
-/// hands it to the interpreter, which reports TLC's invariant violation on the failing state
+/// BFS and DFID evaluate the constraint first (exit 75). Simulation checks
+/// invariants first (exit 12). Compiled walks and DFID need a complete batch.
 #[test]
 fn simulation_checks_initial_invariants_before_a_constraint_error() {
     let cases = [
@@ -444,6 +457,7 @@ Inv == x\n\
 Keep == Assert(FALSE, \"constraint error\")\n\
 ====\n",
             Value::Bool(false),
+            1,
         ),
         (
             "SimLaterConstraint",
@@ -456,32 +470,37 @@ Inv == x = 0\n\
 Keep == IF x = 1 THEN Assert(FALSE, \"late constraint\") ELSE TRUE\n\
 ====\n",
             Value::from(1),
+            2,
         ),
     ];
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for (name, tla, failing) in cases {
+    for (name, tla, failing, generated) in cases {
         for b in EVERY_BACKEND {
             for mode in [&[][..], &["--dfid", "5"][..]] {
                 let (code, v) = check(name, tla, cfg, b, mode);
                 if forced(b) && mode.contains(&"--dfid") {
-                    assert_declined(b, code, &v, INIT_BATCH);
-                    continue;
+                    assert_walk_declined(b, code, &v, INIT_BATCH);
+                } else {
+                    assert_eq!(code, Some(75), "{name} {b} {mode:?}: {v}");
                 }
-                assert_eq!(code, Some(75), "{name} {b} {mode:?}: {v}");
             }
             let (code, v) = check(name, tla, cfg, b, MODES[5]);
-            if !forced(b) {
-                assert_eq!(code, Some(12), "{name} {b} sim: {v}");
-                assert_eq!(v["violation"]["property"], "Inv", "{name} {b} sim: {v}");
-                assert_eq!(
-                    v["trace"].as_array().map(Vec::len),
-                    Some(1),
-                    "{name} {b} sim: {v}"
-                );
-                assert_eq!(v["trace"][0]["vars"]["x"], failing, "{name} {b} sim: {v}");
-            } else {
-                assert_declined(b, code, &v, INIT_WALK);
+            if forced(b) {
+                assert_walk_declined(b, code, &v, INIT_WALK);
+                continue;
             }
+            assert_eq!(code, Some(12), "{name} {b} sim: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{name} {b} sim: {v}");
+            assert_eq!(
+                v["simulation"]["states_generated"], generated,
+                "{name} {b}: {v}"
+            );
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(1),
+                "{name} {b} sim: {v}"
+            );
+            assert_eq!(v["trace"][0]["vars"]["x"], failing, "{name} {b} sim: {v}");
         }
     }
 }
@@ -508,7 +527,7 @@ Keep == x # 0\n\
 P == x # 0\n\
 ====\n";
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nPROPERTY P\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for mode in [&[][..], &["--no-trace"][..]] {
             let (code, v) = check("PrunedPropertyError", err_tla, cfg, b, mode);
             assert_eq!(code, Some(75), "err {b} {mode:?}: {v}");
@@ -522,6 +541,10 @@ P == x # 0\n\
             ("PrunedPropertyFalse", false_tla),
         ] {
             let (code, v) = check(name, tla, cfg, b, MODES[5]);
+            if forced(b) {
+                assert_unsupported(b, code, &v);
+                continue;
+            }
             assert_eq!(code, Some(0), "sim {name} {b}: {v}");
             let sim = &v["simulation"];
             assert_eq!(sim["traces_completed"], 5, "sim {name} {b}: {v}");
@@ -613,18 +636,50 @@ fn initial_properties_respect_cfg_order_on_one_state() {
     }
 }
 
-/// TLC `-simulate num=5 -depth 5 -seed 1` does not check initial-state PROPERTY predicates
-/// on kept initial states either: it completes 5 traces (27 generated states) and exits 0
 #[test]
-fn simulation_skips_kept_initial_state_property() {
+fn simulation_counts_no_states_from_a_failed_init_batch() {
+    let tla = r#"---- MODULE LateError ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == (x = 0) \/ (x = 1) \/ (x = 2 /\ Assert(FALSE, "late init"))
+Next == UNCHANGED x
+Keep == x = 1 => Assert(FALSE, "constraint")
+Inv == x # 0
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for b in EVERY_BACKEND {
+        let (code, v) = check("LateError", tla, cfg, b, MODES[5]);
+        if forced(b) {
+            assert_unsupported(b, code, &v);
+            continue;
+        }
+        assert_eq!(code, Some(255), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
+        assert_eq!(v["simulation"]["states_generated"], 0, "{b}: {v}");
+        assert_eq!(v["simulation"]["traces_completed"], 0, "{b}: {v}");
+        assert!(v["trace"].is_null(), "{b}: {v}");
+    }
+}
+
+/// TLC misses the violation and completes 5 traces (27 generated).
+/// The retained initial state x = 0 violates P before any behavior starts.
+#[test]
+fn simulation_checks_kept_initial_state_properties() {
     let tla = "---- MODULE SimProps ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nP == x # 0\n====\n";
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check("SimProps", tla, cfg, b, MODES[5]);
-        assert_eq!(code, Some(0), "{b}: {v}");
-        assert_eq!(v["result"], "ok", "{b}: {v}");
-        assert_eq!(v["simulation"]["traces_completed"], 5, "{b}: {v}");
-        assert_eq!(v["simulation"]["states_generated"], 27, "{b}: {v}");
+        if forced(b) {
+            assert_unsupported(b, code, &v);
+            continue;
+        }
+        assert_eq!(code, Some(13), "{b}: {v}");
+        assert_eq!(v["violation"]["kind"], "initial", "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "P", "{b}: {v}");
+        assert_eq!(xs(&v), [0], "{b}: {v}");
+        assert_eq!(v["simulation"]["traces_completed"], 0, "{b}: {v}");
+        assert_eq!(v["simulation"]["states_generated"], 2, "{b}: {v}");
     }
 }
 

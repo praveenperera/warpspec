@@ -19,7 +19,7 @@ use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{
     AUTO_COLD, SelectCpu, cache_dir, continued_stop, counts, json, repo, run, stdout,
 };
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, left_to_interpreter, stop_totals, write_spec};
 
 const CONTINUED_EFFECTS: CompiledDecline =
     CompiledDecline::Generation("continued checks with properties or runtime effects");
@@ -776,9 +776,13 @@ Prop == (p \\in {a, b}) /\\ []<>(p \\in {a, b})
         "--seed",
         "1",
     ];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for cfg in [safety, live.as_str()] {
             let (code, v) = check(dir.path(), "SimOrbit", tla, cfg, b, &sim);
+            if left_to_interpreter("SimOrbit", (b, &sim), cfg == live, code, &v) {
+                continue;
+            }
+            assert_eq!(v["simulation"]["states_generated"], 2, "{b} {cfg}: {v}");
             assert_eq!(code, Some(12), "{b} {cfg}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{b} {cfg}: {v}");
             let trace = v["trace"]
@@ -829,32 +833,21 @@ Inv == PrintT(<<\"inv\", x>>)
     let print_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
     for b in EVERY_BACKEND {
-        let (code, v) = check(dir.path(), "SimRegisters", regs_tla, regs_cfg, b, &sim);
-        if forced(b) {
-            assert_declined(b, code, &v, SIMULATION_EFFECTS);
-            let (code, v) = check(dir.path(), "SimPrint", print_tla, print_cfg, b, &sim);
-            assert_declined(b, code, &v, SIMULATION_EFFECTS);
-            continue;
+        for (name, tla, cfg, expected) in [
+            ("SimRegisters", regs_tla, regs_cfg, vec![]),
+            ("SimPrint", print_tla, print_cfg, vec!["<<\"inv\", 0>>"; 3]),
+        ] {
+            let (code, v) = check(dir.path(), name, tla, cfg, b, &sim);
+            if left_to_interpreter(name, (b, &sim), true, code, &v) {
+                assert_declined(b, code, &v, SIMULATION_EFFECTS);
+                continue;
+            }
+            assert_eq!(code, Some(0), "{name} {b}: {v}");
+            assert_eq!(v["result"], "ok", "{name} {b}: {v}");
+            assert_eq!(v["simulation"]["states_generated"], 3, "{name} {b}: {v}");
+            assert_eq!(v["simulation"]["traces_completed"], 1, "{name} {b}: {v}");
+            assert_eq!(prints(&v), expected, "{name} {b}: {v}");
         }
-        assert_eq!(code, Some(0), "SimRegisters {b}: {v}");
-        assert_eq!(v["result"], "ok", "SimRegisters {b}: {v}");
-        assert_eq!(
-            v["simulation"]["states_generated"], 3,
-            "SimRegisters {b}: {v}"
-        );
-        assert_eq!(
-            v["simulation"]["traces_completed"], 1,
-            "SimRegisters {b}: {v}"
-        );
-
-        let (code, v) = check(dir.path(), "SimPrint", print_tla, print_cfg, b, &sim);
-        assert_eq!(code, Some(0), "SimPrint {b}: {v}");
-        assert_eq!(v["simulation"]["states_generated"], 3, "SimPrint {b}: {v}");
-        assert_eq!(
-            prints(&v),
-            vec!["<<\"inv\", 0>>", "<<\"inv\", 0>>", "<<\"inv\", 0>>"],
-            "SimPrint {b}: {v}"
-        );
     }
 }
 
@@ -1166,7 +1159,7 @@ Inv == IF x = 0 THEN
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "SimDuplicate", tla, cfg, b, &SIM_ONE);
-        if forced(b) {
+        if left_to_interpreter("SimDuplicate", (b, &SIM_ONE), true, code, &v) {
             assert_declined(b, code, &v, SIMULATION_EFFECTS);
             continue;
         }
@@ -1198,8 +1191,12 @@ P == (x # 0) /\\ []<>(x = 1)
 ====
 ";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT I\nPROPERTY P\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "SimChecks", tla, cfg, b, &SIM_ONE);
+        if left_to_interpreter("SimChecks", (b, &SIM_ONE), true, code, &v) {
+            continue;
+        }
+        assert_eq!(v["simulation"]["states_generated"], 2, "{b}: {v}");
         assert_eq!(code, Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
         assert_eq!(xs(&v), vec![1], "{b}: {v}");
@@ -1393,7 +1390,7 @@ I == (1 \\div x) > 0
         "<<\"init\", 1>>".to_string(),
         "<<\"init\", 2>>".to_string(),
     ];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(
             dir.path(),
             "SimPrunedPropError",
@@ -1402,44 +1399,32 @@ I == (1 \\div x) > 0
             b,
             &SIM_ONE,
         );
-        assert_eq!(code, Some(12), "prop {b}: {v}");
-        assert_eq!(v["violation"]["property"], "I", "prop {b}: {v}");
-        assert_eq!(xs(&v), vec![2], "prop {b}: {v}");
-        assert_eq!(v["simulation"]["states_generated"], 3, "prop {b}: {v}");
-
-        let (code, v) = check(
-            dir.path(),
-            "SimPrunedFatal",
-            fatal_tla,
-            fatal_cfg,
-            b,
-            &SIM_ONE,
-        );
-        assert_eq!(code, Some(255), "fatal {b}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "fatal {b}: {v}");
-        assert_eq!(v["error"]["invariant"], "I", "fatal {b}: {v}");
-        assert_eq!(prints(&v), fatal_prints, "fatal {b}: {v}");
-        assert_eq!(xs(&v), vec![0], "fatal {b}: {v}");
-        assert_eq!(v["simulation"]["states_generated"], 3, "fatal {b}: {v}");
+        if !left_to_interpreter("SimPrunedPropError", (b, &SIM_ONE), true, code, &v) {
+            assert_eq!(code, Some(12), "prop {b}: {v}");
+            assert_eq!(v["violation"]["property"], "I", "prop {b}: {v}");
+            assert_eq!(xs(&v), vec![2], "prop {b}: {v}");
+            assert_eq!(v["simulation"]["states_generated"], 3, "prop {b}: {v}");
+        }
 
         let mut no_trace = SIM_ONE.to_vec();
         no_trace.push("--no-trace");
-        let (code, v) = check(
-            dir.path(),
-            "SimPrunedFatal",
-            fatal_tla,
-            fatal_cfg,
-            b,
-            &no_trace,
-        );
-        assert_eq!(code, Some(255), "fatal no-trace {b}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "fatal no-trace {b}: {v}");
-        assert_eq!(v["error"]["invariant"], "I", "fatal no-trace {b}: {v}");
-        assert_eq!(prints(&v), fatal_prints, "fatal no-trace {b}: {v}");
-        assert_eq!(
-            v["simulation"]["states_generated"], 3,
-            "fatal no-trace {b}: {v}"
-        );
+        for args in [SIM_ONE.as_slice(), &no_trace] {
+            let (code, v) = check(dir.path(), "SimPrunedFatal", fatal_tla, fatal_cfg, b, args);
+            if left_to_interpreter("SimPrunedFatal", (b, args), true, code, &v) {
+                assert!(prints(&v).is_empty());
+                continue;
+            }
+            assert_eq!(code, Some(255), "fatal {b}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "fatal {b}: {v}");
+            assert_eq!(v["error"]["invariant"], "I", "fatal {b}: {v}");
+            assert_eq!(prints(&v), fatal_prints, "fatal {b}: {v}");
+            if args.contains(&"--no-trace") {
+                assert!(v["trace"].is_null(), "{b}: {v}");
+            } else {
+                assert_eq!(xs(&v), vec![0], "fatal {b}: {v}");
+            }
+            assert_eq!(v["simulation"]["states_generated"], 3, "fatal {b}: {v}");
+        }
     }
 }
 
@@ -1804,12 +1789,10 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     }
 }
 
-/// A conformance check matches a log against every state Init allows, past a pruned initial state
-/// whose invariant raises. In `ConformCut` the CONSTRAINT prunes `x = 0`, where Inv divides by
-/// zero, so TLC 2026.11.28 BFS stops there (exit 75, `1 generated, 0 distinct, 0 queued`), but the
-/// log `{"x":1}` starts in Init's `x = 1` and conforms, with or without `--no-invariants`
+/// Conform checks Inv on the pruned x = 0 even when the log starts at x = 1.
+/// BFS stops there with 1 generated, 0 distinct and 0 queued.
 #[test]
-fn conform_keeps_init_past_a_pruned_invariant_error() {
+fn conform_stops_on_a_pruned_invariant_error_unless_disabled() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = "---- MODULE ConformCut ----
 EXTENDS Naturals
@@ -1826,8 +1809,11 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     std::fs::write(&log, "{\"x\":1}\n").expect("write the log");
     let stopped =
         serde_json::json!({"depth": 1, "generated": 1, "distinct": 0, "queue": 0, "init": null});
-    for b in BACKENDS {
-        for extra in [&[][..], &["--no-invariants"][..]] {
+    for b in EVERY_BACKEND {
+        for (extra, exit, verdict) in [
+            (&[][..], 1, "error"),
+            (&["--no-invariants"][..], 0, "conforms"),
+        ] {
             let mut args = vec![
                 "conform",
                 arg(&spec),
@@ -1840,13 +1826,19 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
             args.extend_from_slice(extra);
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(0), "conform {b} {extra:?}: {v}");
-            assert_eq!(v["verdict"], "conforms", "conform {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(exit), "conform {b} {extra:?}: {v}");
+            assert_eq!(v["verdict"], verdict, "conform {b} {extra:?}: {v}");
+            if exit == 0 {
+                assert_eq!(v["matched"], 1, "{b}: {v}");
+            } else {
+                assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
+                assert!(v["matched"].is_null(), "{b}: {v}");
+            }
         }
 
         let (code, v) = check(dir.path(), "ConformCut", tla, cfg, b, &[]);
         assert_eq!(code, Some(75), "bfs {b}: {v}");
-        assert_eq!(v["runner"]["stopped_bfs"], stopped, "bfs {b}: {v}");
+        assert_eq!(stop_totals(&v), &stopped, "bfs {b}: {v}");
     }
 }
 

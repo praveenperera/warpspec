@@ -73,6 +73,12 @@ impl<T> crate::Items<(Value, T)> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyMode {
+    Print,
+    Graph,
+}
+
 impl Value {
     /// Class of the original TLC object even when a listing is cached
     pub fn runtime_class(&self) -> RuntimeClass {
@@ -206,8 +212,9 @@ impl Value {
 
     /// TLC tuple conversion, including an empty RecordValue and a function on 1..n
     pub fn tuple_items(&self, b: Budget<'_>) -> R<Option<crate::Items<Self>>> {
-        match self.tuple_candidate(b)? {
-            Self::Seq(xs, _) => Ok(Some(xs)),
+        match self {
+            Self::LazyFun(id) => b.lazy_eval()?.fun_tuple(*id, b),
+            Self::Seq(xs, _) => Ok(Some(xs.clone())),
             Self::Rec(fs, RecordForm::Record) if fs.is_empty() => Ok(Some(crate::Items::empty())),
             _ => Ok(None),
         }
@@ -390,32 +397,94 @@ impl Value {
             b.with_mutable_order().with_order_log(&log)
         };
         log.isolated(|| {
-            let copy = self.print_copy(copy_b)?;
+            let copy = self.copy_for(CopyMode::Print, copy_b)?;
             copy.deep_normalize(copy_b)?;
             render(&copy, copy_b)
         })
     }
 
+    /// Read stored entries without publishing the conversion to the search.
+    pub fn graph_copy(&self, b: Budget<'_>) -> R<Self> {
+        self.copy_for(CopyMode::Graph, b)
+    }
+
+    /// TLC prints the initial state itself before diagnostic replay. If an entry
+    /// fails, the printed constructor remains a lambda.
+    pub fn convert_shown(&self, b: Budget<'_>) -> R<bool> {
+        if !self.has_opaque_lazy() {
+            return Ok(false);
+        }
+        b.tick()?;
+        let mut changed = false;
+        let mut visit = |v: &Self| -> R<()> {
+            changed |= v.convert_shown(b)?;
+            Ok(())
+        };
+        match self {
+            Self::LazyFun(id) => {
+                let lazy = b.lazy_eval()?;
+                if let Some(graph) = lazy.fun_graph(*id) {
+                    visit(&graph)?;
+                } else if let Some(graph) = lazy.fun_for_message(*id)? {
+                    visit(&graph)?;
+                    return Ok(true);
+                }
+            }
+            Self::Seq(xs, _) | Self::Set(xs) => xs.iter().try_for_each(visit)?,
+            Self::Rec(fs, _) => fs.iter().try_for_each(|(_, v)| visit(v))?,
+            Self::Fun(kv, _) => kv.iter().try_for_each(|(k, v)| {
+                visit(k)?;
+                visit(v)
+            })?,
+            _ => {}
+        }
+        Ok(changed)
+    }
+
     // the same function can occur as both a key and an image
     // so restoring order after rendering alone would be too late
     // SetEnumValue.deepCopy returns the set itself, including its shared listing
-    fn print_copy(&self, b: Budget<'_>) -> R<Self> {
+    fn copy_for(&self, mode: CopyMode, b: Budget<'_>) -> R<Self> {
+        if mode == CopyMode::Graph && !self.has_opaque_lazy() {
+            return Ok(self.clone());
+        }
         b.tick()?;
         Ok(match self {
+            Self::LazyFun(id) => {
+                let lazy = b.lazy_eval()?;
+                match mode {
+                    CopyMode::Print => lazy.fun_print_copy(*id)?,
+                    CopyMode::Graph => lazy.fun_graph_copy(*id)?.graph_copy(b)?,
+                }
+            }
+            Self::Set(xs) if mode == CopyMode::Graph => {
+                Self::Set(xs.updated(b.try_collect(xs.iter().map(|v| v.graph_copy(b)))?, b)?)
+            }
             Self::Seq(xs, dom) => Self::Seq(
-                xs.updated(b.try_collect(xs.iter().map(|v| v.print_copy(b)))?, b)?,
+                xs.updated(b.try_collect(xs.iter().map(|v| v.copy_for(mode, b)))?, b)?,
                 *dom,
             ),
             Self::Rec(fs, form) => Self::Rec(
                 fs.updated(
-                    b.try_collect(fs.iter().map(|(n, v)| Ok((n.clone(), v.print_copy(b)?))))?,
+                    b.try_collect(
+                        fs.iter()
+                            .map(|(n, v)| Ok((n.clone(), v.copy_for(mode, b)?))),
+                    )?,
                     b,
                 )?,
                 *form,
             ),
             Self::Fun(kv, dom) => Self::Fun(
                 kv.updated(
-                    b.try_collect(kv.iter().map(|(k, v)| Ok((k.clone(), v.print_copy(b)?))))?,
+                    b.try_collect(kv.iter().map(|(k, v)| {
+                        Ok((
+                            match mode {
+                                CopyMode::Print => k.clone(),
+                                CopyMode::Graph => k.graph_copy(b)?,
+                            },
+                            v.copy_for(mode, b)?,
+                        ))
+                    }))?,
                     b,
                 )?,
                 *dom,

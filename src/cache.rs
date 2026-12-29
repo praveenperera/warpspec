@@ -28,7 +28,7 @@ use warpspec_lir::{
     meta::{Liveness, ModelMeta, Pruned},
 };
 use warpspec_trace::{Layout, Val};
-use warpspec_value::canon::{CanonValue, Tree};
+use warpspec_value::canon::{CanonValue, MadeStrings, Tree};
 
 pub(crate) fn root(dir: Option<PathBuf>) -> Result<PathBuf> {
     let dir =
@@ -72,10 +72,18 @@ pub(crate) fn lock(root: &Path, exclusive: bool) -> Result<LayoutLock> {
     Ok(LayoutLock(lock))
 }
 
+fn lock_publish(root: &Path) -> Result<LayoutLock> {
+    let layout = CacheDir::under(root, "v1");
+    layout.ensure_dir()?;
+    let lock = layout.open_or_create_lock("publish.lock")?;
+    lock.lock()?;
+    Ok(LayoutLock(lock))
+}
+
 /// Magic header for warm JIT metadata files in `v1/meta/{key}.wsmeta`
 pub(super) const META_MAGIC: &[u8; 8] = b"WSMETA\0\n";
 /// Wire format version for `v1/meta/{key}.wsmeta`
-const META_FORMAT: u32 = 1;
+const META_FORMAT: u32 = 2;
 /// Maximum encoded size of a single `.wsmeta` file; anything larger is neither written nor read
 const MAX_META_BYTES: usize = 64 << 20;
 /// Framing header size: magic (8) + format (4) + wscode_format (4) + host_version (8)
@@ -85,7 +93,7 @@ const META_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8 + 32;
 /// Magic header for pre-startup warm JIT files in `v1/warm/{source_key}.wswarm`
 pub(super) const WARM_MAGIC: &[u8; 8] = b"WSWARM\0\n";
 /// Wire format version for `v1/warm/{source_key}.wswarm`
-const WARM_FORMAT: u32 = 1;
+const WARM_FORMAT: u32 = 2;
 /// Maximum encoded size of a single `.wswarm` file
 const MAX_WARM_BYTES: usize = 4 << 20;
 /// Framing header size: magic (8) + format (4) + wscode_format (4) + host_version (8)
@@ -123,10 +131,19 @@ pub(crate) struct LoadedWarmStartup {
     pub(crate) jit: WarmJit,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "MadeStrings")]
+enum StoredStrings {
+    None,
+    Some,
+}
+
 /// Validated metadata persisted alongside a `.wscode` image so warm JIT runs skip
 /// `pipeline::compile` while keeping exact model metadata, arena seeds, and claim binding
 #[derive(Serialize, Deserialize)]
 struct CachedJitMeta {
+    #[serde(with = "StoredStrings")]
+    made_strings: MadeStrings,
     wscode_sha256: [u8; 32],
     module_digest: String,
     meta: ModelMeta,
@@ -143,6 +160,7 @@ warpspec_intern::arena_reader!(cached_arena_val, Val, '_, str::to_owned);
 
 /// A validated warm-cached JIT model bound to the current run's startup identity
 pub(crate) struct CachedModel {
+    made_strings: MadeStrings,
     startup: StartupIdentity,
     request: CompileRequest,
     artifact_id: ArtifactId,
@@ -194,6 +212,14 @@ impl CachedModel {
 }
 
 impl PackedModel for CachedModel {
+    fn made_strings(&self) -> MadeStrings {
+        self.made_strings.join(
+            self.arena
+                .as_ref()
+                .map_or(MadeStrings::None, |a| a.get().made_strings()),
+        )
+    }
+
     fn startup(&self) -> &StartupIdentity {
         &self.startup
     }
@@ -219,52 +245,8 @@ impl PackedModel for CachedModel {
         self.layout
             .try_decode_with(state, Some(&|id| self.resolve_handle(id)))?
             .into_iter()
-            .map(|(_, v)| canon_val(v, tree))
+            .map(|(_, v)| warpspec_gen::pipeline::types::canon(v, tree))
             .collect()
-    }
-}
-
-/// A value of the compiled layout as a canonical value of the projection's `tree`
-fn canon_val(v: Val, tree: &Tree) -> std::result::Result<CanonValue, String> {
-    let ranked = |s: &str| {
-        tree.names()
-            .get(s)
-            .ok_or_else(|| format!("unranked compiled name {s:?}"))
-    };
-    let err = |e: &dyn std::fmt::Display| e.to_string();
-    match v {
-        Val::Int(i) => Ok(tree.int(i.try_into().map_err(|e| err(&e))?)),
-        Val::Bool(b) => Ok(tree.bool(b)),
-        Val::Str(s) => tree.str(ranked(&s)?).map_err(|e| err(&e)),
-        Val::Model(s) => tree.model(ranked(&s)?).map_err(|e| err(&e)),
-        Val::Set(xs) => {
-            let members = xs
-                .into_iter()
-                .map(|x| canon_val(x, tree))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            tree.set(members).map_err(|e| err(&e))
-        }
-        Val::Seq(xs) => {
-            let elems = xs
-                .into_iter()
-                .map(|x| canon_val(x, tree))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            tree.seq(elems).map_err(|e| err(&e))
-        }
-        Val::Rec(fs) => {
-            let fields = fs
-                .into_iter()
-                .map(|(k, x)| Ok((ranked(&k)?, canon_val(x, tree)?)))
-                .collect::<std::result::Result<Vec<_>, String>>()?;
-            tree.record(fields).map_err(|e| err(&e))
-        }
-        Val::Fun(kvs) => {
-            let graph = kvs
-                .into_iter()
-                .map(|(k, x)| Ok((canon_val(k, tree)?, canon_val(x, tree)?)))
-                .collect::<std::result::Result<Vec<_>, String>>()?;
-            tree.function(graph).map_err(|e| err(&e))
-        }
     }
 }
 
@@ -431,21 +413,16 @@ fn read_warm_bytes(root: &Path, key: &Key) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write_jit_meta(root: &Path, key: &Key, package: &CompiledPackage, wscode_bytes: &[u8]) -> bool {
+fn build_jit_meta(key: &Key, package: &CompiledPackage, wscode_bytes: &[u8]) -> Option<Vec<u8>> {
     if package.request() != CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)) {
-        return false;
+        return None;
     }
-    let Some(m) = package.lir() else {
-        return false;
-    };
-    let Ok(lowered) = lower_cpu_module(m.clone(), package.name()) else {
-        return false;
-    };
-    let Ok(module_digest) = warpspec_lir::wire::module_digest(m.module()) else {
-        return false;
-    };
+    let m = package.lir()?;
+    let lowered = lower_cpu_module(m.clone(), package.name()).ok()?;
+    let module_digest = warpspec_lir::wire::module_digest(m.module()).ok()?;
     let wscode_sha256: [u8; 32] = Sha256::digest(wscode_bytes).into();
     let cached = CachedJitMeta {
+        made_strings: package.compiled_strings(),
         wscode_sha256,
         module_digest,
         meta: lowered.meta,
@@ -457,12 +434,23 @@ fn write_jit_meta(root: &Path, key: &Key, package: &CompiledPackage, wscode_byte
         slot_famw: m.shape().map(|s| s.famw),
         temps: package.temps(),
     };
-    let Ok(encoded) = encode_meta(key, &cached) else {
-        return false;
-    };
-    if encoded.len() > MAX_META_BYTES {
+    let encoded = encode_meta(key, &cached).ok()?;
+    (encoded.len() <= MAX_META_BYTES).then_some(encoded)
+}
+
+fn write_meta_bytes(root: &Path, key: &Key, encoded: &[u8]) -> bool {
+    let dir = CacheDir::under(root, "v1/meta");
+    if dir.ensure_dir().is_err() {
         return false;
     }
+    dir.write_atomic(format!("{key}.wsmeta"), encoded, Replace::Any)
+        .is_ok()
+}
+
+fn write_jit_meta(root: &Path, key: &Key, package: &CompiledPackage, wscode_bytes: &[u8]) -> bool {
+    let Some(encoded) = build_jit_meta(key, package, wscode_bytes) else {
+        return false;
+    };
     let dir = CacheDir::under(root, "v1/meta");
     let name = format!("{key}.wsmeta");
     // skip rewriting and trimming when matching metadata is already on disk
@@ -472,10 +460,23 @@ fn write_jit_meta(root: &Path, key: &Key, package: &CompiledPackage, wscode_byte
         }
         return false;
     }
-    if dir.ensure_dir().is_err() {
-        return false;
+    write_meta_bytes(root, key, &encoded)
+}
+
+fn build_refreshed_jit_meta(
+    root: &Path,
+    key: &Key,
+    old_wscode_sha256: [u8; 32],
+    new_wscode_bytes: &[u8],
+) -> Option<Vec<u8>> {
+    let meta_bytes = read_meta_bytes(root, key).ok()?;
+    let mut cached = decode_meta(key, &meta_bytes)?;
+    if cached.wscode_sha256 != old_wscode_sha256 {
+        return None;
     }
-    dir.write_atomic(name, &encoded, Replace::Any).is_ok()
+    cached.wscode_sha256 = Sha256::digest(new_wscode_bytes).into();
+    let encoded = encode_meta(key, &cached).ok()?;
+    (encoded.len() <= MAX_META_BYTES).then_some(encoded)
 }
 
 pub(crate) fn read(root: &Path, key: &Key) -> Result<Vec<u8>> {
@@ -570,6 +571,81 @@ fn hit(
     Ok(None)
 }
 
+/// Backfills `.wsmeta` for the current on-disk `.wscode` under the shared publication lock when
+/// metadata is missing or does not match `loaded_wscode_bytes`. Skips `publish.lock` and a second
+/// `.wscode` read/decode on the common warm-hit path where `.wsmeta` already matches the loaded
+/// image
+fn sync_jit_meta(
+    root: &Path,
+    key: &Key,
+    m: &VerifiedModule,
+    package: &CompiledPackage,
+    loaded_wscode_bytes: &[u8],
+) -> bool {
+    let Ok(_lock) = lock(root, false) else {
+        return false;
+    };
+    let loaded_sha: [u8; 32] = Sha256::digest(loaded_wscode_bytes).into();
+    if let Ok(meta_bytes) = read_meta_bytes(root, key)
+        && let Some(cached) = decode_meta(key, &meta_bytes)
+        && cached.wscode_sha256 == loaded_sha
+    {
+        let dir = CacheDir::under(root, "v1/meta");
+        if let Ok(file) = dir.open_regular(format!("{key}.wsmeta")) {
+            warpspec_cachefile::touch_if_stale(&file);
+        }
+        return false;
+    }
+    let Ok(_publish) = lock_publish(root) else {
+        return false;
+    };
+    let Ok(bytes) = read(root, key) else {
+        return false;
+    };
+    // SAFETY: only load this user's compiler cache for the freshly computed key
+    let Ok(artifact) = (unsafe { Artifact::decode(&bytes, key.bytes()) }) else {
+        return false;
+    };
+    if !artifact.matches_module(m) {
+        return false;
+    }
+    write_jit_meta(root, key, package, &bytes)
+}
+
+/// Publishes a freshly compiled `.wscode` image and its paired `.wsmeta` under the publication
+/// lock, rechecking the current entry first so a concurrent non-traced publish never downgrades an
+/// already-upgraded traced image or binds metadata to an earlier checksum
+fn publish_compiled_image(
+    root: &Path,
+    key: &Key,
+    m: &VerifiedModule,
+    package: &CompiledPackage,
+    include_traced: bool,
+    image: Artifact,
+    encoded: &[u8],
+) -> Result<Artifact> {
+    let _lock = lock(root, false)?;
+    let _publish = lock_publish(root)?;
+    let code = CacheDir::under(root, "v1/code");
+    code.ensure_dir()?;
+    let name = format!("{key}.wscode");
+    if let Ok(existing_bytes) = read(root, key)
+        // SAFETY: only load this user's compiler cache for the freshly computed key
+        && let Ok(existing) = unsafe { Artifact::decode(&existing_bytes, key.bytes()) }
+        && existing.matches_module(m)
+        && (existing.model.has_traced() || !include_traced)
+    {
+        if let Ok(file) = code.open_regular(&name) {
+            warpspec_cachefile::touch_if_stale(&file);
+        }
+        let _ = write_jit_meta(root, key, package, &existing_bytes);
+        return Ok(existing);
+    }
+    code.write_atomic(name, encoded, Replace::Any)?;
+    let _ = write_jit_meta(root, key, package, encoded);
+    Ok(image)
+}
+
 fn lookup(
     root: &Path,
     key: &Key,
@@ -578,22 +654,16 @@ fn lookup(
     include_traced: bool,
 ) -> Result<Lookup> {
     if let Some((artifact, bytes)) = hit(root, key, m, include_traced)? {
-        let wrote_meta = lock(root, false)
-            .ok()
-            .is_some_and(|_lock| write_jit_meta(root, key, package, &bytes));
+        let wrote_meta = sync_jit_meta(root, key, m, package, &bytes);
         return Ok(Lookup::Hit {
             artifact,
             wrote_meta,
         });
     }
-    let _lock = lock(root, false)?;
-    let code = CacheDir::under(root, "v1/code");
-    let name = format!("{key}.wscode");
     let image = compile(m, include_traced)?;
     let encoded = image.encode(key.bytes()).map_err(|e| eyre!(e))?;
-    code.write_atomic(name, &encoded, Replace::Any)?;
-    let _ = write_jit_meta(root, key, package, &encoded);
-    Ok(Lookup::Written(image))
+    let published = publish_compiled_image(root, key, m, package, include_traced, image, &encoded)?;
+    Ok(Lookup::Written(published))
 }
 
 use crate::{
@@ -793,6 +863,110 @@ impl Store {
         package: &'s CompiledPackage,
     ) -> Option<Keyed<'s>> {
         self.input_key(input, plan)?.bind(input, package)
+    }
+
+    /// Persists a lazily compiled `traced` image into the existing cached `.wscode` entry under
+    /// `key` and refreshes its paired `.wsmeta` checksum, respecting cache limits, source
+    /// immutability, and atomic replacement. Returns `true` when the on-disk `.wscode` entry now
+    /// carries compiled trace walks (whether newly upgraded or already present)
+    pub(crate) fn persist_traced(
+        &self,
+        key: &Key,
+        traced: warpspec_cranelift::TracedImage,
+        package: Option<&CompiledPackage>,
+    ) -> bool {
+        if !self.limits.keeps_images() || self.initial_digest.is_none() {
+            return false;
+        }
+        let Ok(sources) = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options)
+        else {
+            return false;
+        };
+        if Some(sources.digest()) != self.initial_digest {
+            return false;
+        }
+        let upgraded = {
+            let Ok(_lock) = lock(&self.root, false) else {
+                return false;
+            };
+            let Ok(_publish_lock) = lock_publish(&self.root) else {
+                return false;
+            };
+            let Ok(bytes) = read(&self.root, key) else {
+                return false;
+            };
+            // SAFETY: only load this user's compiler cache for the freshly computed key
+            let Ok(mut artifact) = (unsafe { Artifact::decode(&bytes, key.bytes()) }) else {
+                return false;
+            };
+            if let Some(m) = package.and_then(CompiledPackage::lir)
+                && !artifact.matches_module(m)
+            {
+                return false;
+            }
+            let old_sha: [u8; 32] = Sha256::digest(&bytes).into();
+            if artifact.model.has_traced() {
+                let meta_matches = read_meta_bytes(&self.root, key)
+                    .ok()
+                    .and_then(|meta| decode_meta(key, &meta))
+                    .is_some_and(|cached| cached.wscode_sha256 == old_sha);
+                if meta_matches {
+                    return true;
+                }
+                let Some(encoded_meta) = package.and_then(|pkg| build_jit_meta(key, pkg, &bytes))
+                else {
+                    return false;
+                };
+                let pair_bytes = (bytes.len() as u64).saturating_add(encoded_meta.len() as u64);
+                if !self.limits.fits_budget(pair_bytes) {
+                    return false;
+                }
+                return write_meta_bytes(&self.root, key, &encoded_meta);
+            }
+            let Ok(model) = artifact.model.with_traced(traced) else {
+                return false;
+            };
+            artifact.model = model;
+            let Ok(encoded) = artifact.encode(key.bytes()) else {
+                return false;
+            };
+            if encoded.len() > (512 << 20) {
+                return false;
+            }
+            let Some(encoded_meta) = build_refreshed_jit_meta(&self.root, key, old_sha, &encoded)
+                .or_else(|| package.and_then(|pkg| build_jit_meta(key, pkg, &encoded)))
+            else {
+                return false;
+            };
+            let pair_bytes = (encoded.len() as u64).saturating_add(encoded_meta.len() as u64);
+            if !self.limits.fits_budget(pair_bytes) {
+                return false;
+            }
+            let code = CacheDir::under(&self.root, "v1/code");
+            if code.ensure_dir().is_err() {
+                return false;
+            }
+            if code
+                .write_atomic(format!("{key}.wscode"), &encoded, Replace::Any)
+                .is_err()
+            {
+                return false;
+            }
+            write_meta_bytes(&self.root, key, &encoded_meta)
+        };
+        if !upgraded {
+            return false;
+        }
+        self.limits.trim(&self.root);
+        let Ok(_lock) = lock(&self.root, false) else {
+            return false;
+        };
+        CacheDir::under(&self.root, "v1/code")
+            .open_regular(format!("{key}.wscode"))
+            .is_ok()
+            && CacheDir::under(&self.root, "v1/meta")
+                .open_regular(format!("{key}.wsmeta"))
+                .is_ok()
     }
 
     /// Persists verified pure-startup metadata from the loader's recorded [`SourceDeps`] so a
@@ -1189,6 +1363,7 @@ fn load_warm_jit_locked(
         warpspec_cachefile::touch_if_stale(&file);
     }
     let model = CachedModel {
+        made_strings: cached.made_strings,
         startup,
         request,
         artifact_id,
@@ -1246,6 +1421,11 @@ const MODEL_MARKER: &str = ".warpspec-model";
 const RUNNER_STAMP: &str = ".warpspec-runner";
 
 impl Keyed<'_> {
+    /// The compiled package bound to this cache key
+    pub(crate) fn package(&self) -> &CompiledPackage {
+        self.package
+    }
+
     /// The JIT code image the cache already holds, none on a miss: a warm check starts its
     /// search without compiling native code
     pub(crate) fn cached(&self) -> Option<(Artifact, CodeUse)> {
@@ -1265,9 +1445,13 @@ impl Keyed<'_> {
         }
         let (artifact, wscode_bytes) =
             hit(&store.root, &self.code_key, self.module, require_traced).ok()??;
-        let wrote_meta = lock(&store.root, false).ok().is_some_and(|_lock| {
-            write_jit_meta(&store.root, &self.code_key, self.package, &wscode_bytes)
-        });
+        let wrote_meta = sync_jit_meta(
+            &store.root,
+            &self.code_key,
+            self.module,
+            self.package,
+            &wscode_bytes,
+        );
         if wrote_meta {
             store.limits.trim(&store.root);
         }
@@ -1444,6 +1628,14 @@ impl Limits {
 
     fn keeps_images(self) -> bool {
         self.enabled() && self.code != CacheLimit::Bytes(0)
+    }
+
+    fn fits_budget(self, bytes: u64) -> bool {
+        let fits = |limit| match limit {
+            CacheLimit::Bytes(max) => bytes <= max,
+            CacheLimit::Unlimited => true,
+        };
+        fits(self.code) && fits(self.limit.unwrap_or(DEFAULT_LIMIT))
     }
 
     fn new(limit: Option<CacheLimit>, code: Option<CacheLimit>) -> Self {
@@ -2278,6 +2470,188 @@ Inv == x # 1
                     eviction::trim(entries, eviction::Limit::Bytes(0), false).unwrap();
                 assert_eq!(evicted, 2);
                 assert!(!code_path.exists() && !meta_path.exists());
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn persist_traced_upgrades_cache_atomically_and_respects_budget_and_edits() {
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
+        use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tla = root.join("M.tla");
+        let cfg = root.join("M.cfg");
+        let body = "\
+---- MODULE M ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = [tag |-> \"num\", v |-> 0]
+Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
+        \\/ (x.tag = \"seq\" /\\ x' = [tag |-> \"num\", v |-> 0])
+====
+";
+        std::fs::write(&tla, body).unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+
+        let make_store = |code_limit: Option<CacheLimit>| {
+            let cache = crate::request::Cache {
+                policy: CachePolicy::Directory {
+                    dir: root.join("cache"),
+                    dir_origin: crate::request::CacheOrigin::Flag,
+                    limit: None,
+                },
+                code_limit,
+            };
+            test_support::store_for_model(&tla, &cfg, &Options::default(), &cache)
+                .unwrap()
+                .expect("cache enabled")
+        };
+
+        let store = make_store(None);
+        let effects = crate::dispatch::CheckEffects::new().unwrap();
+        startup(
+            &tla,
+            &cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: Default::default(),
+                options: Options::default(),
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready run");
+                };
+                let snap = ready.snapshot().unwrap().clone();
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+                let package = plan.compile(&input).unwrap();
+                let module = package.lir().expect("verdict LIR");
+                let input_key = store.input_key(&input, plan).unwrap();
+                let key = input_key.key().clone();
+                let keyed = input_key.bind(&input, &package).unwrap();
+                let (bare, used) = keyed.image().unwrap();
+                assert!(!used.hit);
+                assert!(!bare.model.has_traced());
+
+                let code_path = root.join(format!("cache/v1/code/{key}.wscode"));
+                let meta_path = root.join(format!("cache/v1/meta/{key}.wsmeta"));
+                let bare_bytes = std::fs::read(&code_path).unwrap();
+                let bare_meta_bytes = std::fs::read(&meta_path).unwrap();
+                let traced =
+                    warpspec_cranelift::TracedImage::compile(module, module.meta.runtime).unwrap();
+
+                // compute the exact upgraded image + metadata pair size (metadata encodes the new
+                // SHA-256 as JSON integers, so its byte length can differ from bare_meta_bytes)
+                let upgraded_probe = bare.model.with_traced(traced.clone()).unwrap();
+                let upgraded_probe_bytes = Artifact {
+                    model: upgraded_probe,
+                    live: bare.live,
+                }
+                .encode(key.bytes())
+                .unwrap();
+                let upgraded_probe_len = upgraded_probe_bytes.len();
+                let upgraded_meta_probe_len = build_jit_meta(&key, &package, &upgraded_probe_bytes)
+                    .expect("upgraded metadata")
+                    .len();
+                let exact_pair_bytes = (upgraded_probe_len + upgraded_meta_probe_len) as u64;
+
+                // both an image-only budget and a budget 1 byte short of the combined upgraded
+                // pair must refuse the upgrade without touching the usable original pair
+                for limit in [upgraded_probe_len as u64, exact_pair_bytes - 1] {
+                    let tight = make_store(Some(CacheLimit::Bytes(limit)));
+                    assert!(!tight.persist_traced(&key, traced.clone(), Some(&package)));
+                    assert_eq!(std::fs::read(&code_path).unwrap(), bare_bytes);
+                    assert_eq!(std::fs::read(&meta_path).unwrap(), bare_meta_bytes);
+                    assert!(matches!(
+                        tight
+                            .input_key(&input, plan)
+                            .unwrap()
+                            .warm_jit(&input, CompileOptions::default()),
+                        WarmLookup::Hit(_)
+                    ));
+                }
+
+                // corrupting .wscode makes persist_traced fail cleanly without panicking
+                std::fs::write(&code_path, b"truncated").unwrap();
+                assert!(!store.persist_traced(&key, traced.clone(), Some(&package)));
+                std::fs::write(&code_path, &bare_bytes).unwrap();
+
+                // a budget equal to the exact combined upgraded pair (image + upgraded metadata)
+                // succeeds and keeps both files after trim
+                let exact_pair_store = make_store(Some(CacheLimit::Bytes(exact_pair_bytes)));
+                assert!(exact_pair_store.persist_traced(&key, traced.clone(), Some(&package)));
+                let upgraded_bytes = std::fs::read(&code_path).unwrap();
+                let upgraded_meta_bytes = std::fs::read(&meta_path).unwrap();
+                assert!(upgraded_bytes.len() > bare_bytes.len());
+                let WarmLookup::Hit(warm) = store
+                    .input_key(&input, plan)
+                    .unwrap()
+                    .warm_jit(&input, CompileOptions::default())
+                else {
+                    panic!("expected warm_jit hit after persist_traced");
+                };
+                assert!(warm.artifact.model.has_traced());
+
+                // a stale non-traced publish (such as a concurrent --build-only that missed before
+                // the upgrade finished) must neither downgrade the traced .wscode nor replace
+                // .wsmeta with the earlier checksum
+                let stale_bare = compile(module, false).unwrap();
+                let published = publish_compiled_image(
+                    &store.root,
+                    &key,
+                    module,
+                    &package,
+                    false,
+                    stale_bare,
+                    &bare_bytes,
+                )
+                .unwrap();
+                assert!(published.model.has_traced());
+                assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
+                assert_eq!(std::fs::read(&meta_path).unwrap(), upgraded_meta_bytes);
+
+                // if .wsmeta was missing, a concurrent non-traced publish repairs .wsmeta against
+                // the current traced .wscode rather than the stale bare bytes
+                std::fs::remove_file(&meta_path).unwrap();
+                let stale_bare_2 = compile(module, false).unwrap();
+                let published_2 = publish_compiled_image(
+                    &store.root,
+                    &key,
+                    module,
+                    &package,
+                    false,
+                    stale_bare_2,
+                    &bare_bytes,
+                )
+                .unwrap();
+                assert!(published_2.model.has_traced());
+                assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
+                assert_eq!(std::fs::read(&meta_path).unwrap(), upgraded_meta_bytes);
+
+                // calling persist_traced again when already upgraded is a no-op returning true
+                assert!(store.persist_traced(&key, traced.clone(), None));
+                assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
+
+                // when .wsmeta is missing on an already-upgraded .wscode, persist_traced without a
+                // package reports false (cannot verify/rebuild meta), while passing package repairs
+                // .wsmeta without rewriting .wscode
+                std::fs::remove_file(&meta_path).unwrap();
+                assert!(!store.persist_traced(&key, traced.clone(), None));
+                assert!(store.persist_traced(&key, traced.clone(), Some(&package)));
+                assert!(meta_path.is_file());
+                assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
+
+                // editing the source file mid-run disables persist_traced
+                std::fs::write(&tla, format!("{body}\n(* edited *)\n")).unwrap();
+                assert!(!store.persist_traced(&key, traced, Some(&package)));
                 Ok(())
             },
         )

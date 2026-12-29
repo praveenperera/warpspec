@@ -243,6 +243,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let then_deadlocked = self.raised_first(count, cause);
             let broken = Failure::Next(Broken {
                 from: i,
+                in_compose: f.in_compose,
                 action: f.action.clone(),
                 message,
                 cause,
@@ -559,6 +560,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let broken = |message: CheckError, cause| {
             Ok(Some(Failure::Next(Broken {
                 from: i,
+                in_compose: false,
                 action: Some(act.name.clone()),
                 message,
                 cause,
@@ -594,8 +596,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Ok(d) => d,
                 Err(f) => {
                     if self.prog.plan.view.is_some() {
-                        self.evidence
-                            .failed_view(State::Held(t), Some(act.split()), &f)?;
+                        self.evidence.failed_view(
+                            self.m.budget(),
+                            State::Held(t),
+                            Some(act.split()),
+                            &f,
+                        )?;
                     }
                     return Err(f);
                 }
@@ -654,6 +660,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
         }
         self.evidence.candidate(
+            self.m.budget(),
             State::Held(t),
             Some(act.split()),
             match went {

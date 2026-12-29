@@ -65,9 +65,142 @@ pub(crate) struct RecursionPlans {
     /// By the body of the LET definition
     lets: HashMap<ExprId, RecursionPlan>,
     functions: HashSet<ExprId>,
+    /// Bodies and arguments TLC may first evaluate under KeepLazy, whose value it then shares
+    demanded: HashSet<ExprId>,
+}
+
+enum Names<'e> {
+    Defs(&'e LetGroup),
+    Params(ExprId),
+    Values,
+}
+
+/// Follows EvalControl.KeepLazy from each application's receiver to the shared names it reaches
+struct Demand<'e, 'p> {
+    input: &'e CompilerInput<'e>,
+    plans: &'p mut RecursionPlans,
+    names: Vec<Names<'e>>,
+    params: HashSet<(ExprId, usize)>,
+    changed: bool,
+}
+
+impl<'e> Demand<'e, '_> {
+    fn mark(&mut self, id: ExprId) {
+        self.changed |= self.plans.demanded.insert(id);
+    }
+    fn under(&mut self, names: Names<'e>, e: &'e Expr, keep: bool) {
+        self.names.push(names);
+        self.walk(e, keep);
+        self.names.pop();
+    }
+    fn binds(&mut self, binds: &'e [warpspec_sema::hir::Bind], body: &'e Expr, keep: bool) {
+        binds.iter().for_each(|b| self.walk(&b.set, keep));
+        let at = self.names.len();
+        self.names.extend(binds.iter().map(|_| Names::Values));
+        self.walk(body, keep);
+        self.names.truncate(at);
+    }
+    fn args(&mut self, body: Option<ExprId>, args: &'e [Expr], keep: bool) {
+        for (i, a) in args.iter().enumerate() {
+            let receives = body.is_none_or(|b| self.params.contains(&(b, i)));
+            if receives {
+                self.mark(a.id());
+            }
+            self.walk(a, keep || receives);
+        }
+    }
+    fn local(&self, slot: LocalSlot) -> Option<&Names<'e>> {
+        self.names
+            .len()
+            .checked_sub(1 + slot.depth as usize)
+            .map(|i| &self.names[i])
+    }
+    fn walk(&mut self, e: &'e Expr, keep: bool) {
+        match &e.kind {
+            ExprKind::App(f, args) => {
+                self.walk(f, true);
+                args.iter().for_each(|a| self.walk(a, keep));
+            }
+            ExprKind::OpRef(op) => self.mark(self.input.program.ops[*op].body.id()),
+            ExprKind::Local(slot) => match self.local(*slot) {
+                Some(Names::Defs(g)) => {
+                    if let Some(d) = g.defs.get(slot.idx as usize)
+                        && (keep || !d.params.is_empty())
+                    {
+                        self.mark(d.body.id());
+                    }
+                }
+                Some(Names::Params(body)) if keep => {
+                    let p = (*body, slot.idx as usize);
+                    self.changed |= self.params.insert(p);
+                }
+                Some(Names::Params(_) | Names::Values) | None => {}
+            },
+            ExprKind::Call(op, args) => {
+                let body = self.input.program.ops[*op].body.id();
+                if keep {
+                    self.mark(body);
+                }
+                self.args(Some(body), args, keep);
+            }
+            ExprKind::CallLocal(slot, args) => {
+                let body = match self.local(*slot) {
+                    Some(Names::Defs(g)) => g.defs.get(slot.idx as usize).map(|d| d.body.id()),
+                    _ => None,
+                };
+                if let Some(body) = body
+                    && keep
+                {
+                    self.mark(body);
+                }
+                self.args(body, args, keep);
+            }
+            ExprKind::Let(g, body) => {
+                self.names.push(Names::Defs(g));
+                for d in &g.defs {
+                    let keep = self.plans.demanded.contains(&d.body.id());
+                    if d.params.is_empty() {
+                        self.walk(&d.body, keep);
+                    } else {
+                        self.under(Names::Params(d.body.id()), &d.body, keep);
+                    }
+                }
+                self.walk(body, keep);
+                self.names.pop();
+            }
+            ExprKind::Lambda(l) => self.under(Names::Params(l.body.id()), &l.body, true),
+            ExprKind::Quant(_, binds, body) | ExprKind::SetMap(body, binds) => {
+                self.binds(binds, body, keep);
+            }
+            ExprKind::FuncCons(binds, body) => {
+                let keep = keep || self.plans.recursive_function(e.id());
+                self.binds(binds, body, keep);
+            }
+            ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+                self.binds(std::slice::from_ref(b), body, keep);
+            }
+            ExprKind::Except(f, ups) => {
+                self.walk(f, keep);
+                for (path, x) in ups {
+                    for el in path {
+                        if let warpspec_sema::hir::PathEl::Idx(ix) = el {
+                            ix.iter().for_each(|i| self.walk(i, keep));
+                        }
+                    }
+                    self.under(Names::Values, x, keep);
+                }
+            }
+            _ => e.each_child(&mut |c| self.walk(c, keep)),
+        }
+    }
 }
 
 impl RecursionPlans {
+    /// Whether the value TLC shares for `id` may have been computed for an application
+    pub fn keeps_lazy(&self, id: ExprId) -> bool {
+        self.demanded.contains(&id)
+    }
+
     pub fn of(input: &CompilerInput<'_>) -> Self {
         let mut plans = Self::default();
         for (id, op) in input.program.ops.iter() {
@@ -79,6 +212,26 @@ impl RecursionPlans {
                 plans.ops.insert(id, plan);
             }
             plans.lets_in(&op.body);
+        }
+        let mut demand = Demand {
+            input,
+            plans: &mut plans,
+            names: Vec::new(),
+            params: HashSet::new(),
+            changed: false,
+        };
+        loop {
+            demand.changed = false;
+            for (_, op) in input.program.ops.iter() {
+                let keep = demand.plans.demanded.contains(&op.body.id());
+                match op.params.is_empty() {
+                    true => demand.walk(&op.body, keep),
+                    false => demand.under(Names::Params(op.body.id()), &op.body, keep),
+                }
+            }
+            if !demand.changed {
+                break;
+            }
         }
         plans
     }

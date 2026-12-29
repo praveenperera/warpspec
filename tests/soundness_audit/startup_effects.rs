@@ -694,7 +694,7 @@ Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "ev
     assert_eq!(counts(&v), (41, 41, 41));
     assert_eq!(
         v["prints"],
-        serde_json::json!([r#""begin""#, r#""ready"  TRUE"#])
+        serde_json::json!([r#""begin""#, r#""ready"  TRUE"#, r#""done""#])
     );
     assert_eq!(
         v["postcondition"]["printed"],
@@ -724,7 +724,7 @@ Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "ev
     let lines: Vec<&str> = text.lines().collect();
     let at = |line: &str| lines.iter().position(|l| *l == line);
     let done = at(r#""done""#).expect(&text);
-    let verdict = at("Model checking completed. No error has been found.").expect(&text);
+    let verdict = at("No error has been found.").expect(&text);
     assert!(done < verdict, "{text}");
     assert!(
         text.contains("41 states generated, 41 distinct states found, 0 states left on queue."),

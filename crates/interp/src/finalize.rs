@@ -489,6 +489,11 @@ impl Finalizers {
         prog.finalizes.then(|| Self::configured(prog))
     }
 
+    pub(crate) fn has_user_finalizers(prog: &Program) -> bool {
+        let configured = Self::configured(prog);
+        configured.has_alias() || configured.has_checks()
+    }
+
     fn configured(prog: &Program) -> Self {
         let commands = |named| {
             (prog.command_checks.iter()).any(move |c: &ProgramCheck| c.op().is_some() == named)
@@ -582,7 +587,7 @@ impl Finalizers {
         match value {
             WitnessValue::Row(AliasRow::Shown(fields)) => {
                 let fields = fields_in_tlc_order(fields).cloned().collect::<Vec<_>>();
-                show_record(m.prog, &fields)
+                show_record(m.prog, m.budget(), &fields)
             }
             WitnessValue::NonRecord => Ok(DisplayRow {
                 kind: DisplayKind::NonRecord,
@@ -590,7 +595,7 @@ impl Finalizers {
             }),
             WitnessValue::Row(AliasRow::EvalError(message)) => Ok(DisplayRow {
                 kind: DisplayKind::EvalError,
-                ..show_record(m.prog, &eval_error_fields(m, state, message)?)?
+                ..show_record(m.prog, m.budget(), &eval_error_fields(m, state, message)?)?
             }),
             WitnessValue::LookupRaised => Err(Fault::unsupported(
                 "an ALIAS whose Trace TLC's own lookup fails on a shown state, with a \
@@ -946,7 +951,7 @@ fn changed_row(m: &Machine<'_>, before: &List<Value>, state: &List<Value>) -> R<
 
 /// The row of a state TLC prints raw
 pub(crate) fn raw_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
-    let (text, vars, tla) = show_state(m.prog, state.iter().map(Some))?;
+    let (text, vars, tla) = show_state(m.prog, m.budget(), state.iter().map(Some))?;
     Ok(DisplayRow {
         kind: DisplayKind::Raw,
         shown: ShownState { text, vars, tla },

@@ -437,7 +437,7 @@ fn walk<'a>(
             notes.push(note);
         }
         let (_, f) = frontier[0].violated.as_ref().expect("violated entry");
-        let trace = build_trace(prog, nodes.as_slice(), f.node)
+        let trace = build_trace(prog, m.budget(), nodes.as_slice(), f.node)
             .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
         return Ok(build_run_json(
             opts,
@@ -759,7 +759,7 @@ fn walk<'a>(
             let last_states: Vec<Json> = frontier
                 .iter()
                 .take(opts.nearest)
-                .map(|fe| state_vals_json(prog, &fe.state))
+                .map(|fe| state_vals_json(prog, m.budget(), &fe.state))
                 .collect::<R<Vec<_>>>()
                 .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
             let (nearest, from_node) = rank_step_candidates(
@@ -773,6 +773,7 @@ fn walk<'a>(
             // with no candidate, as when a matched state deadlocks, show how the first was reached
             let trace = build_trace(
                 prog,
+                m.budget(),
                 nodes.as_slice(),
                 from_node.unwrap_or_else(|| frontier[0].rep_node()),
             )
@@ -820,7 +821,7 @@ fn walk<'a>(
                 notes.push(note);
             }
             let (_, f) = frontier[0].violated.as_ref().expect("violated entry");
-            let trace = build_trace(prog, nodes.as_slice(), f.node)
+            let trace = build_trace(prog, m.budget(), nodes.as_slice(), f.node)
                 .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?;
             let hidden = nodes[f.node].line.is_none();
             return Ok(build_run_json(
@@ -873,7 +874,7 @@ fn walk<'a>(
             .find_map(|fe| fe.clean)
             .unwrap_or_else(|| frontier[0].rep_node());
         Some(
-            build_trace(prog, nodes.as_slice(), clean_node)
+            build_trace(prog, m.budget(), nodes.as_slice(), clean_node)
                 .map_err(|f| ConformStop::Stop(crate::check::stop(f)))?,
         )
     } else {
@@ -1182,12 +1183,12 @@ fn check_init_state<'p>(
     })
 }
 
-fn state_vals_json(prog: &Program, state: &[Value]) -> R<Json> {
-    let (_, vars, tla) = show_state(prog, state.iter().map(Some))?;
+fn state_vals_json(prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<Json> {
+    let (_, vars, tla) = show_state(prog, budget, state.iter().map(Some))?;
     Ok(json!({ "vars": vars, "tla": tla }))
 }
 
-fn build_trace(prog: &Program, nodes: &[Node], end: usize) -> R<Vec<Json>> {
+fn build_trace(prog: &Program, budget: Budget<'_>, nodes: &[Node], end: usize) -> R<Vec<Json>> {
     let mut chain = Vec::new();
     let mut cur = Some(end);
     while let Some(id) = cur {
@@ -1200,7 +1201,7 @@ fn build_trace(prog: &Program, nodes: &[Node], end: usize) -> R<Vec<Json>> {
         .enumerate()
         .map(|(i, id)| {
             let n = &nodes[id];
-            let (_, vars, tla) = show_state(prog, n.state.iter().map(Some))?;
+            let (_, vars, tla) = show_state(prog, budget, n.state.iter().map(Some))?;
             let mut step = json!({
                 "state": (i + 1) as u64,
                 "line": n.line,
@@ -1242,7 +1243,7 @@ fn rank_init_candidates(
         .map(|(idx, st)| {
             let diffs = compute_diffs(prog, st, obs, budget)?;
             let dist = diffs.len() as u64;
-            Ok((dist, idx, diffs, state_vals_json(prog, st)?))
+            Ok((dist, idx, diffs, state_vals_json(prog, budget, st)?))
         })
         .collect::<R<Vec<_>>>()?;
     ranked.sort_by_key(|(d, idx, _, _)| (*d, *idx));
@@ -1308,7 +1309,7 @@ fn rank_step_candidates(
                 "action": c.action,
                 "action_matches": c.action_matches,
                 "steps": c.steps,
-                "state": state_vals_json(prog, &c.state)?,
+                "state": state_vals_json(prog, budget, &c.state)?,
                 "diff": diff,
                 "from_line": c.from_line,
             });
@@ -1322,7 +1323,7 @@ fn rank_step_candidates(
 }
 
 fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<Vec<Json>> {
-    let (_, vars, tla) = show_state(prog, st.iter().map(Some))?;
+    let (_, vars, tla) = show_state(prog, budget, st.iter().map(Some))?;
     let mut diffs = Vec::new();
     for v in &obs.vars {
         if !v.value.matches(&actual(&st[v.var], budget)?) {
@@ -1363,7 +1364,7 @@ fn actual(v: &Value, budget: Budget<'_>) -> R<Actual> {
                 .map(|(k, v)| Ok((decode(k)?, decode(v)?)))
                 .collect::<R<_>>()?,
         ),
-        Value::LazyFun(id) => return decode(&budget.lazy_eval()?.fun_materialize(*id)?),
+        Value::LazyFun(_) => return decode(&v.graph_copy(budget)?),
         Value::Lazy(_) => Actual::Set(v.members(budget)?.iter().map(decode).collect::<R<_>>()?),
     })
 }

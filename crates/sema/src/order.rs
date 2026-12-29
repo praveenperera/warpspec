@@ -7,7 +7,7 @@
 //! 2. The names `warpspec_syntax::tlc_interned_names` collects from the spec,
 //! 3. Any strings created dynamically during TLC startup (constant definitions and `ASSUME`s).
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -68,22 +68,26 @@ fn environment_order(mut vars: Vec<(String, String)>) -> Result<Vec<(String, Str
         });
         (h ^ (h >> 16)) as usize
     };
-    // HashMap.putVal can move a tree root to the front before it checks the
-    // load threshold. Even a split into two short lists then retains that change
-    loop {
-        let inserted = vars.len().min(capacity * 3 / 4 + 1);
-        let mut counts = vec![0u8; capacity];
-        for (key, _) in &vars[..inserted] {
-            let count = &mut counts[hash(key) & (capacity - 1)];
-            *count += 1;
-            if *count >= 9 {
-                return Err("IOEnv iteration order in a tree bin".into());
+    // A ninth entry in one bin triggers a resize below MIN_TREEIFY_CAPACITY.
+    // At or above it, a tree bin can change the order within the bin, even if a
+    // later resize splits it into lists again.
+    let mut counts = vec![0u8; capacity];
+    for (i, (key, _)) in vars.iter().enumerate() {
+        let count = &mut counts[hash(key) & (capacity - 1)];
+        *count += 1;
+        let collision = *count >= 9;
+        if collision && capacity >= 64 {
+            return Err("IOEnv iteration order in a tree bin".into());
+        }
+        let inserted = i + 1;
+        if collision || inserted > capacity * 3 / 4 {
+            capacity *= 2;
+            counts.resize(capacity, 0);
+            counts.fill(0);
+            for (key, _) in &vars[..inserted] {
+                counts[hash(key) & (capacity - 1)] += 1;
             }
         }
-        if vars.len() <= capacity * 3 / 4 {
-            break;
-        }
-        capacity *= 2;
     }
     vars.sort_by_key(|(k, _)| hash(k) & (capacity - 1));
     Ok(vars)
@@ -525,7 +529,7 @@ impl fmt::Debug for Atom {
 pub struct Interner {
     id: u64,
     map: RefCell<HashMap<Box<str>, Atom>>,
-    unknown: OnceCell<UnknownOrder>,
+    unknown: RefCell<Option<UnknownOrder>>,
 }
 
 struct UnknownOrder {
@@ -534,42 +538,81 @@ struct UnknownOrder {
     reason: String,
 }
 
+struct InternCheckpoint<'a> {
+    names: &'a Interner,
+    ranked: usize,
+    compared: Option<bool>,
+}
+
+impl Drop for InternCheckpoint<'_> {
+    fn drop(&mut self) {
+        if self.names.ranked() != self.ranked {
+            self.names
+                .map
+                .borrow_mut()
+                .retain(|_, a| a.rank() < self.ranked);
+        }
+        let mut unknown = self.names.unknown.borrow_mut();
+        match self.compared {
+            None => *unknown = None,
+            Some(was) => unknown
+                .as_ref()
+                .expect("existing unknown order")
+                .compared
+                .set(was),
+        }
+    }
+}
+
 impl Default for Interner {
     fn default() -> Self {
         Self {
             id: NEXT_INTERNER_ID.fetch_add(1, AtomicOrdering::Relaxed),
             map: RefCell::new(HashMap::new()),
-            unknown: OnceCell::new(),
+            unknown: RefCell::default(),
         }
     }
 }
 
 impl Interner {
-    /// Mark the end of the known prefix before IOUtils interns the environment
-    pub fn unknown_environment(&self, reason: String) {
-        self.unknown.get_or_init(|| UnknownOrder {
-            prefix: self.ranked(),
-            compared: Rc::default(),
-            reason,
-        });
+    /// Names created inside `f` must not escape. Their ranks are available again on return.
+    pub fn rehearse<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _checkpoint = InternCheckpoint {
+            names: self,
+            ranked: self.ranked(),
+            compared: self.unknown.borrow().as_ref().map(|u| u.compared.get()),
+        };
+        f()
+    }
+
+    /// Mark the end of the known prefix before names of uncertain order arrive
+    pub fn unknown_order(&self, reason: String) {
+        self.unknown
+            .borrow_mut()
+            .get_or_insert_with(|| UnknownOrder {
+                prefix: self.ranked(),
+                compared: Rc::default(),
+                reason,
+            });
     }
 
     /// Only names in the known prefix can be replayed in insertion order
     pub fn known_prefix(&self) -> usize {
         self.unknown
-            .get()
+            .borrow()
+            .as_ref()
             .map_or_else(|| self.ranked(), |u| u.prefix)
     }
 
     /// Whether another interner can reproduce the order from a list of names
     pub fn can_snapshot_order(&self) -> bool {
-        self.unknown.get().is_none()
+        self.unknown.borrow().is_none()
     }
 
     /// Reject an evaluation that compared distinct names of unknown relative order
     #[inline]
     pub fn check_order(&self) -> Result<(), String> {
-        if let Some(u) = self.unknown.get()
+        if let Some(u) = self.unknown.borrow().as_ref()
             && u.compared.get()
         {
             return Err(u.reason.clone());
@@ -611,7 +654,11 @@ impl Interner {
             staged: None,
             interner_id: self.id,
             rank,
-            uncertain: self.unknown.get().map(|u| Rc::downgrade(&u.compared)),
+            uncertain: self
+                .unknown
+                .borrow()
+                .as_ref()
+                .map(|u| Rc::downgrade(&u.compared)),
             text: s.into(),
             model_type: model_type(s),
         }));
@@ -751,9 +798,35 @@ mod tests {
     }
 
     #[test]
+    fn rehearsal_restores_name_ranks_and_uncertain_comparisons() {
+        let names = Interner::with_order(["prefix".into()]);
+        names.rehearse(|| {
+            names.unknown_order("temporary".into());
+            assert!(names.atom("z") < names.atom("a"));
+            assert_eq!(names.check_order(), Err("temporary".into()));
+        });
+        assert!(names.can_snapshot_order());
+        assert_eq!(names.atom("a").rank(), 1);
+        assert_eq!(names.atom("z").rank(), 2);
+
+        names.unknown_order("existing".into());
+        let first = names.atom("first");
+        let second = names.atom("second");
+        names.rehearse(|| {
+            assert!(first < second);
+            assert_eq!(names.check_order(), Err("existing".into()));
+        });
+        assert_eq!(names.check_order(), Ok(()));
+        assert_eq!(names.known_prefix(), 3);
+        assert!(first < second);
+        names.rehearse(|| assert_eq!(names.atom("third").rank(), 5));
+        assert_eq!(names.check_order(), Err("existing".into()));
+    }
+
+    #[test]
     fn unknown_environment_keeps_the_prefix_and_refuses_only_uncertain_order() {
         let names = Interner::with_order(["prefix".into()]);
-        names.unknown_environment("unknown order".into());
+        names.unknown_order("unknown order".into());
         let z = names.atom("z");
         let a = names.atom("a");
         assert_eq!(names.known_prefix(), 1);

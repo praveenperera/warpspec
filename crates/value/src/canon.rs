@@ -44,7 +44,7 @@ pub use checked::{
 };
 pub use fault::{AdmissionError, Decline, OpError, OpErrorClass, OpFault};
 pub use fmt::{prints_as_record, to_tlc_string, write_tlc};
-pub use name::{Name, NameTable, TableId};
+pub use name::{MadeStrings, Name, NameTable, TableId};
 pub use order::{ComparablePair, Fcn, Key, cmp, eq};
 pub use ranked::{Lockstep, Pair, RankError, RankedFields, WalkEnd};
 pub use sort::{FcnClass, FcnSort, Sort, SortId, Sorts};
@@ -105,9 +105,19 @@ pub trait Read {
         model_type(self.model_name(m))
     }
 
+    /// Whether the name came after the known startup prefix
+    fn made_string(&self, s: &Self::Str) -> bool;
+
+    /// Record that the comparison used an order the search cannot prove
+    fn note_name_order(&self, s: &Self::Str);
+
     /// TLC's order on two strings: by when TLC first interned each
     fn str_cmp(&self, a: &Self::Str, b: &Self::Str) -> Ordering {
-        self.str_rank(a).cmp(&self.str_rank(b))
+        let order = self.str_rank(a).cmp(&self.str_rank(b));
+        if !order.is_eq() && self.made_string(a) && self.made_string(b) {
+            self.note_name_order(a);
+        }
+        order
     }
 
     /// TLC's order on two model values, by their names as strings are ordered

@@ -8,7 +8,7 @@
 //! A [`RankedFields`] holds one side of that walk, and [`RankedFields::lockstep`] is the plan of
 //! the walk itself, which every engine that compiles a record-set test reads
 
-use super::Name;
+use super::{Name, Read, Reader};
 
 /// Fields keyed by distinct names of one name table, held in the names' rank order
 #[derive(Clone, Debug)]
@@ -33,7 +33,7 @@ impl<T> RankedFields<T> {
         {
             return Err(RankError::Tables);
         }
-        fields.sort_by_key(|(n, _)| n.rank());
+        fields.sort_by(|(a, _), (b, _)| Reader.str_cmp(a, b));
         if let Some(w) = fields.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(RankError::Duplicate(w[0].0.as_str().to_owned()));
         }
@@ -127,6 +127,20 @@ pub enum WalkEnd {
 mod tests {
     use super::*;
     use crate::canon::NameTable;
+
+    #[test]
+    fn fields_require_order_only_between_distinct_new_names() {
+        use crate::canon::{Decline, MadeStrings};
+        let t = NameTable::new(["known"]);
+        let new = t.name("a1");
+        let known = t.name("known");
+        let fields = RankedFields::new(vec![(new.clone(), 1), (known.clone(), 2)]).unwrap();
+        assert_eq!(fields.iter().next(), Some((&known, &2)));
+        assert!(Reader.str_cmp(&new, &new).is_eq());
+        assert_eq!(t.made_strings(), Ok(MadeStrings::Some));
+        RankedFields::new(vec![(t.name("z1"), 1), (new, 2)]).unwrap();
+        assert!(matches!(t.made_strings(), Err(Decline::NameOrder(_))));
+    }
 
     #[test]
     fn a_walk_tests_the_matching_prefix_in_rank_order_then_ends() {

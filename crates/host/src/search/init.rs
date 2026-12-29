@@ -127,12 +127,13 @@ pub(super) fn admit<P: Spec>(
                 }))));
             }
         };
-        if !walk && fate == Fate::Kept {
+        let pending = if !walk && fate == Fate::Kept {
             table.start_row(seen.states.len());
-            let mut admitted = match seen.admit(table, mode, state) {
-                Ok(admitted) => admitted,
+            let slot = match seen.admit_for_check(table, mode, state) {
+                Ok(slot) => slot,
                 Err(stop) => return exits(full(stop)),
             };
+            let mut admitted = slot.admission();
             // a claim always lists every root, so a repeated one needs its number
             let key = table.key::<P>(&state);
             match admitted {
@@ -159,7 +160,10 @@ pub(super) fn admit<P: Spec>(
                     Err(stop) => stopped(seen, stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len())),
                 });
             }
-        }
+            Some(slot)
+        } else {
+            None
+        };
         let checks = match violations::<P>(mode, true, &state) {
             Ok(checks) => checks,
             Err(stop) => {
@@ -214,6 +218,9 @@ pub(super) fn admit<P: Spec>(
             Ok(None) => {}
             Ok(Some(failure)) => return exits(init_failure(take(roots), take(&mut rows.events), InitFault::Check(failure))),
             Err(stop) => return exits(stopped(seen, stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len()))),
+        }
+        if let Some(slot) = pending && let Err(stop) = slot.finish() {
+            return exits(full(stop));
         }
     }
     // a streamed Init raises only after the whole emitted prefix has passed its checks

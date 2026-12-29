@@ -2,8 +2,8 @@
 //!
 //! Each case in `specs/bench/cases.toml` runs with both binaries, in alternating order. A cold
 //! run starts from an empty cache and gives the time spent before the search. A warm run reuses
-//! that cache and gives the search time. Every report must carry the case's expected answer
-//! from the JIT, so an interpreter fallback or a wrong answer is never timed
+//! that cache and gives the search time. Only matching answers from the requested engines
+//! contribute to timing comparisons
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -26,9 +26,13 @@ use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+use warpspec_abi::wire::{StopDisposition, StopTag};
 
 use crate::bench::host::{self, IdleGate, LoadSample, RepoRoot, Tag};
 use crate::util;
+
+mod paired;
+pub use paired::Confirmation;
 
 /// The release every candidate is held to
 const BASELINE_TAG: &str = "v0.4.0";
@@ -276,9 +280,12 @@ pub struct CliRun {
     pub version: String,
     pub engine: CpuEngine,
     pub threads: NonZeroU32,
+    /// Absent on releases and engines that do not report dispatch statistics
+    pub parallel_batches: Option<u64>,
     pub answer: Answer,
     /// Whether the compiled model came from the cache, unknown for a run that kept none
     pub cache_hit: Option<bool>,
+    pub inputs_hit: Option<bool>,
     /// Everything before the search started: parsing, generating and compiling the model
     pub compile: Duration,
     /// `run_s`, the compiled run itself. `search_s` is no common clock: since v0.5 it starts
@@ -289,20 +296,44 @@ pub struct CliRun {
     pub peak_rss: Bytes,
 }
 
+impl CliRun {
+    fn warm_cache_missed(&self, side: Side) -> bool {
+        if self.engine == CpuEngine::Interp {
+            return false;
+        }
+        if self.version == "0.4.0" && self.inputs_hit == Some(false) {
+            return true;
+        }
+        match self.cache_hit {
+            Some(hit) => !hit,
+            None => side != Side::Baseline || self.version != "0.4.0",
+        }
+    }
+}
+
 /// Why a check gave no answer
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(into = "RawError")]
 pub struct Stop {
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub tag: StopTag,
     pub message: String,
+}
+
+impl From<Stop> for RawError {
+    fn from(stop: Stop) -> Self {
+        Self {
+            kind: stop.tag.kind().as_wire().into(),
+            reason: stop.tag.reason().map(|r| r.as_wire().into()),
+            message: stop.message,
+        }
+    }
 }
 
 impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.kind)?;
-        if let Some(reason) = &self.reason {
-            write!(f, ":{reason}")?;
+        write!(f, "{}", self.tag.kind().as_wire())?;
+        if let Some(reason) = self.tag.reason() {
+            write!(f, ":{}", reason.as_wire())?;
         }
 
         write!(f, ": {}", util::first_chars(&self.message, 160))
@@ -333,6 +364,7 @@ struct RawReport {
     cpu_backend: Option<CpuEngine>,
     #[serde(deserialize_with = "present")]
     threads: Option<NonZeroU32>,
+    parallel_batches: Option<u64>,
     #[serde(deserialize_with = "present")]
     stats: Option<RawTotals>,
     /// Where v0.4.0 puts the totals of a search that a failure stopped
@@ -348,7 +380,7 @@ struct RawReport {
     trace: Option<Vec<RawState>>,
     #[serde(deserialize_with = "present")]
     error: Option<RawError>,
-    #[serde(deserialize_with = "present")]
+    #[serde(default)]
     cache: Option<RawCache>,
     timings: RawTimings,
     /// Set when the interpreter's early probe gave the answer
@@ -385,10 +417,10 @@ struct RawState {
     tla: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RawError {
     kind: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     message: String,
 }
@@ -396,6 +428,7 @@ struct RawError {
 #[derive(Deserialize)]
 struct RawCache {
     hit: bool,
+    inputs_hit: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -438,9 +471,15 @@ impl CheckReport {
                 let e = raw
                     .error
                     .ok_or_else(|| eyre!("a stopped report without an error"))?;
+                let tag = StopTag::from_error(&e.kind, e.reason.as_deref())
+                    .ok_or_else(|| eyre!("invalid stop kind or reason for {}", e.kind))?;
+                ensure!(
+                    i32::from(tag.kind().exit_code()) == process.code,
+                    "invalid exit for {}",
+                    e.kind
+                );
                 return Ok(Self::Stopped(Stop {
-                    kind: e.kind,
-                    reason: e.reason,
+                    tag,
                     message: e.message,
                 }));
             }
@@ -490,7 +529,9 @@ impl CheckReport {
                 .threads
                 .ok_or_else(|| eyre!("an engine answered, but threads is null"))?,
             answer,
+            inputs_hit: raw.cache.as_ref().and_then(|c| c.inputs_hit),
             cache_hit: raw.cache.map(|c| c.hit),
+            parallel_batches: raw.parallel_batches,
             compile,
             search,
             wall: process.wall,
@@ -527,9 +568,50 @@ pub struct Walks {
     pub seed: u64,
 }
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Deserialize,
+    Serialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Suite {
+    #[default]
+    Default,
+    Release,
+    Interp,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Backend {
+    #[default]
+    Jit,
+    Auto,
+    Interp,
+}
+
+impl Backend {
+    fn accepts(self, engine: CpuEngine) -> bool {
+        match self {
+            Self::Jit => engine == CpuEngine::Jit,
+            Self::Interp => engine == CpuEngine::Interp,
+            Self::Auto => true,
+        }
+    }
+}
+
 /// One benchmark: a model, how to check it and the answer it must give
 #[derive(Clone, Debug)]
 pub struct Case {
+    backend: Backend,
     pub name: Tag,
     pub spec: PathBuf,
     pub cfg: PathBuf,
@@ -539,7 +621,7 @@ pub struct Case {
     pub quick: bool,
     pub expect: Answer,
     /// Why the candidate may answer it without the JIT
-    pub jit_exception: Option<String>,
+    jit_exception: Option<String>,
 }
 
 /// The benchmark cases, and the models that may leave the JIT
@@ -547,7 +629,7 @@ pub struct Case {
 pub struct CaseSet {
     pub cases: Vec<Case>,
     /// A reason for each cfg, by its path from the repository root
-    pub jit_exceptions: BTreeMap<String, String>,
+    jit_exceptions: BTreeMap<RegressionConfig, String>,
 }
 
 #[derive(Deserialize)]
@@ -562,6 +644,10 @@ struct RawCaseSet {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCase {
+    #[serde(default)]
+    suite: Suite,
+    #[serde(default)]
+    backend: Backend,
     name: String,
     spec: String,
     cfg: String,
@@ -576,40 +662,116 @@ struct RawCase {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawException {
-    cfg: String,
+    cfg: RegressionConfig,
     reason: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+struct RegressionConfig(String);
+
+impl std::borrow::Borrow<str> for RegressionConfig {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+fn require_fixture(root: &Path, file: &Path) -> Result<()> {
+    ensure!(
+        file.is_file()
+            && file
+                .canonicalize()?
+                .starts_with(root.canonicalize()?.join("specs/regress")),
+        "missing or external regression fixture {}",
+        file.display()
+    );
+    Ok(())
+}
+
+impl TryFrom<String> for RegressionConfig {
+    type Error = String;
+
+    fn try_from(cfg: String) -> Result<Self, Self::Error> {
+        let path = Path::new(&cfg);
+        if path.starts_with("specs/regress")
+            && path.extension().is_some_and(|ext| ext == "cfg")
+            && path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && !cfg.contains(['*', '?', '[', '\\'])
+        {
+            Ok(Self(cfg))
+        } else {
+            Err(format!(
+                "JIT exceptions require a fixture under specs/regress/: {cfg}"
+            ))
+        }
+    }
+}
+
 impl CaseSet {
-    /// Reads the cases in `file`, whose paths are relative to `root`. A model that is not
-    /// there is an error, never a skipped case
+    /// Reads the default suite, whose paths are relative to `root`
     pub fn load(root: &Path, file: &Path) -> Result<Self> {
-        let text = fs::read_to_string(file)
-            .wrap_err_with(|| format!("could not read {}", file.display()))?;
-        Self::parse(root, &text).wrap_err_with(|| format!("bad cases in {}", file.display()))
+        Self::load_suite(root, file, Suite::Default)
     }
 
-    fn parse(root: &Path, text: &str) -> Result<Self> {
+    fn load_suite(root: &Path, file: &Path, suite: Suite) -> Result<Self> {
+        let text = fs::read_to_string(file)
+            .wrap_err_with(|| format!("could not read {}", file.display()))?;
+        Self::parse(root, &text, suite).wrap_err_with(|| format!("bad cases in {}", file.display()))
+    }
+
+    fn parse(root: &Path, text: &str, suite: Suite) -> Result<Self> {
         let raw: RawCaseSet = toml::from_str(text)?;
         let mut jit_exceptions = BTreeMap::new();
-        for e in raw.jit_exceptions {
+        for RawException { cfg, reason } in raw.jit_exceptions {
             ensure!(
-                !e.reason.trim().is_empty(),
+                !reason.trim().is_empty(),
                 "the JIT exception for {} needs a reason",
-                e.cfg
+                cfg.0
             );
-            ensure!(
-                jit_exceptions.insert(e.cfg.clone(), e.reason).is_none(),
-                "{} has two JIT exceptions",
-                e.cfg
-            );
+            require_fixture(root, &root.join(&cfg.0))?;
+            match jit_exceptions.entry(cfg) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(reason);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    bail!("{} has two JIT exceptions", entry.key().0)
+                }
+            }
         }
 
         let mut names = BTreeSet::new();
         let mut cases = Vec::new();
         for c in raw.cases {
             let name: Tag = c.name.parse().map_err(|e: String| eyre!(e))?;
-            ensure!(names.insert(c.name), "two cases are named {name}");
+            ensure!(
+                names.insert((c.suite, c.name)),
+                "two cases are named {name}"
+            );
+            ensure!(
+                !c.quick || c.suite == Suite::Default,
+                "release case {name} cannot be quick"
+            );
+            ensure!(
+                matches!(
+                    (c.suite, c.backend),
+                    (Suite::Default | Suite::Release, Backend::Jit)
+                        | (Suite::Release, Backend::Auto)
+                        | (Suite::Interp, Backend::Interp)
+                ),
+                "invalid backend for {name} in {:?} suite",
+                c.suite
+            );
+            let spec = root.join(&c.spec);
+            let jit_exception = jit_exceptions.get(c.cfg.as_str()).cloned();
+            if jit_exception.is_some() {
+                require_fixture(root, &spec)?;
+            }
+            // a PR checkout need not have the examples corpus
+            if c.suite != suite {
+                continue;
+            }
             for file in [&c.spec, &c.cfg] {
                 let path = root.join(file);
                 ensure!(
@@ -620,9 +782,10 @@ impl CaseSet {
             }
 
             cases.push(Case {
+                backend: c.backend,
                 name,
-                spec: root.join(&c.spec),
-                jit_exception: jit_exceptions.get(&c.cfg).cloned(),
+                spec,
+                jit_exception,
                 cfg: root.join(&c.cfg),
                 storage: c.storage,
                 walks: c.walks,
@@ -789,8 +952,9 @@ impl<T> Pair<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
     Baseline,
     Candidate,
 }
@@ -798,10 +962,26 @@ enum Side {
 // ---------------------------------------------------------------------------------------------
 // running one check
 
+/// A process exit with user and system CPU time from the same wait
+#[derive(Debug)]
+pub struct MeasuredExit {
+    exit: Exited,
+    /// Total CPU time across all threads
+    pub cpu: Duration,
+}
+
+impl std::ops::Deref for MeasuredExit {
+    type Target = Exited;
+
+    fn deref(&self) -> &Exited {
+        &self.exit
+    }
+}
+
 /// A process that ended by itself, or was killed at its limit
 #[derive(Debug)]
 pub enum Waited {
-    Exited(Exited),
+    Exited(MeasuredExit),
     TimedOut,
 }
 
@@ -983,8 +1163,18 @@ fn await_exit_traced(pid: libc::pid_t) -> Result<Option<Bytes>> {
     }
 }
 
-/// Reaps an ended child for its wait status and its peak resident memory
-fn reap(pid: libc::pid_t) -> io::Result<(libc::c_int, Bytes)> {
+fn cpu_time(time: libc::timeval) -> io::Result<Duration> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid wait4 CPU time");
+    let seconds = u64::try_from(time.tv_sec).map_err(|_| invalid())?;
+    let micros = u32::try_from(time.tv_usec).map_err(|_| invalid())?;
+    if micros >= 1_000_000 {
+        return Err(invalid());
+    }
+    Ok(Duration::new(seconds, micros * 1000))
+}
+
+/// Reaps an ended child for its wait status, peak resident memory and CPU time
+fn reap(pid: libc::pid_t) -> io::Result<(libc::c_int, Bytes, Duration)> {
     let mut status = 0;
     // SAFETY: an all-zero rusage is a valid value for wait4 to overwrite
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -993,7 +1183,8 @@ fn reap(pid: libc::pid_t) -> io::Result<(libc::c_int, Bytes)> {
         if unsafe { libc::wait4(pid, &mut status, 0, &mut usage) } == pid {
             let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
             let peak = u64::try_from(usage.ru_maxrss).unwrap_or(0) * unit;
-            return Ok((status, Bytes(peak)));
+            let cpu = cpu_time(usage.ru_utime)? + cpu_time(usage.ru_stime)?;
+            return Ok((status, Bytes(peak), cpu));
         }
 
         let error = io::Error::last_os_error();
@@ -1004,7 +1195,7 @@ fn reap(pid: libc::pid_t) -> io::Result<(libc::c_int, Bytes)> {
 }
 
 /// Runs `cmd` in its own process group, killing the group after `limit`, and measures wall time
-/// and the child's own peak resident memory
+/// and the child's CPU time and peak resident memory
 pub fn measure(cmd: &mut Command, limit: Duration) -> Result<Waited> {
     let start = Instant::now();
     cmd.stdin(Stdio::null())
@@ -1065,7 +1256,7 @@ pub fn measure(cmd: &mut Command, limit: Duration) -> Result<Waited> {
     };
     #[cfg(not(target_os = "linux"))]
     waited.wrap_err("could not wait for the check")?;
-    let (status, rusage_rss) = reap(pid).wrap_err("could not reap the check")?;
+    let (status, rusage_rss, cpu) = reap(pid).wrap_err("could not reap the check")?;
     let (stdout, stderr) = (joined(stdout)?, joined(stderr)?);
     if late {
         return Ok(Waited::TimedOut);
@@ -1088,11 +1279,14 @@ pub fn measure(cmd: &mut Command, limit: Duration) -> Result<Waited> {
     #[cfg(target_os = "linux")]
     let _ = rusage_rss;
 
-    Ok(Waited::Exited(Exited {
-        code: libc::WEXITSTATUS(status),
-        stdout,
-        wall,
-        peak_rss,
+    Ok(Waited::Exited(MeasuredExit {
+        cpu,
+        exit: Exited {
+            code: libc::WEXITSTATUS(status),
+            stdout,
+            wall,
+            peak_rss,
+        },
     }))
 }
 
@@ -1164,7 +1358,12 @@ impl Observed {
     }
 }
 
-/// One `warpspec check` on the JIT
+struct TimedRun {
+    run: Box<CliRun>,
+    cpu: Duration,
+}
+
+/// One CPU check
 #[derive(Clone, Copy)]
 struct Check<'a> {
     bin: &'a Path,
@@ -1175,41 +1374,72 @@ struct Check<'a> {
 }
 
 impl Check<'_> {
-    /// The command, free of any `WARPSPEC_*` setting of the caller's
-    fn command(&self) -> Command {
+    fn command(&self, backend: Backend) -> Command {
         let mut cmd = Command::new(self.bin);
         for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("WARPSPEC_") {
+            if name != "WARPSPEC_NO_GPU" && name.to_string_lossy().starts_with("WARPSPEC_") {
                 cmd.env_remove(name);
             }
         }
 
-        cmd.arg("check")
-            .args([self.spec, self.cfg])
-            .args(["--json", "--cpu", "--cpu-backend", "jit", "--threads"])
-            .arg(self.threads.to_string());
+        cmd.env(
+            "WARPSPEC_NO_GPU",
+            std::env::var_os("WARPSPEC_NO_GPU").unwrap_or_else(|| "1".into()),
+        )
+        .env(
+            "CUDA_VISIBLE_DEVICES",
+            std::env::var_os("CUDA_VISIBLE_DEVICES").unwrap_or_default(),
+        )
+        .arg("check")
+        .args([self.spec, self.cfg])
+        .args([
+            "--json",
+            "--cpu",
+            "--cpu-backend",
+            match backend {
+                Backend::Jit => "jit",
+                Backend::Auto => "auto",
+                Backend::Interp => "interp",
+            },
+            "--threads",
+        ])
+        .arg(self.threads.to_string());
         cmd
     }
 
-    fn observe(&self, cmd: &mut Command) -> Observed {
-        let report = match measure(cmd, self.limit) {
-            Ok(Waited::Exited(process)) => CheckReport::parse(&process),
-            Ok(Waited::TimedOut) => return Observed::TimedOut,
-            Err(e) => Err(e),
+    fn execute(&self, cmd: &mut Command) -> Result<TimedRun, Observed> {
+        let fault = |e: color_eyre::Report| Observed::Faulted(format!("{e:#}"));
+        let Waited::Exited(process) = measure(cmd, self.limit).map_err(fault)? else {
+            return Err(Observed::TimedOut);
         };
-        match report {
-            Ok(CheckReport::Ran(run)) if run.engine != CpuEngine::Jit => Observed::OtherEngine {
+        match CheckReport::parse(&process).map_err(fault)? {
+            // the interpreter can keep a search on one worker to preserve evaluation order
+            CheckReport::Ran(run)
+                if run.threads != self.threads
+                    && !(run.engine == CpuEngine::Interp && run.threads.get() == 1) =>
+            {
+                Err(Observed::Faulted(format!(
+                    "it reports {} threads, not the {} asked for",
+                    run.threads, self.threads
+                )))
+            }
+            CheckReport::Ran(run) => Ok(TimedRun {
+                run,
+                cpu: process.cpu,
+            }),
+            CheckReport::Settled(answer) => Err(Observed::Settled(Box::new(answer))),
+            CheckReport::Stopped(stop) => Err(Observed::Stopped(stop)),
+        }
+    }
+
+    fn observe(&self, cmd: &mut Command) -> Observed {
+        match self.execute(cmd) {
+            Ok(TimedRun { run, .. }) if run.engine != CpuEngine::Jit => Observed::OtherEngine {
                 engine: run.engine,
                 answer: Box::new(run.answer),
             },
-            Ok(CheckReport::Ran(run)) if run.threads != self.threads => Observed::Faulted(format!(
-                "it reports {} threads, not the {} asked for",
-                run.threads, self.threads
-            )),
-            Ok(CheckReport::Ran(run)) => Observed::Jit(run),
-            Ok(CheckReport::Settled(answer)) => Observed::Settled(Box::new(answer)),
-            Ok(CheckReport::Stopped(stop)) => Observed::Stopped(stop),
-            Err(e) => Observed::Faulted(format!("{e:#}")),
+            Ok(timed) => Observed::Jit(timed.run),
+            Err(other) => other,
         }
     }
 }
@@ -1290,9 +1520,9 @@ fn slower(fast: &Spread<Duration>, slow: &Spread<Duration>, limit: f64) -> bool 
         && slow.median.saturating_sub(fast.median) > CLOCK_NOISE
 }
 
-/// Both binaries' warm runs at one thread count
+/// Both binaries' runs at one thread count
 #[derive(Clone, Debug, Serialize)]
-pub struct WarmRuns {
+pub struct RunGroup {
     pub threads: NonZeroU32,
     #[serde(rename = "search_s")]
     pub search: Pair<Spread<Duration>>,
@@ -1302,12 +1532,13 @@ pub struct WarmRuns {
     pub peak_rss: Pair<Spread<Bytes>>,
 }
 
-/// A case's measurements, taken only from runs that gave the expected answer on the JIT
+/// A case's measurements, taken only from runs that gave the expected answer
 #[derive(Clone, Debug, Serialize)]
 pub struct Ratios {
+    pub cold: Box<RunGroup>,
     #[serde(rename = "cold_compile_s")]
     pub compile: Pair<Spread<Duration>>,
-    pub warm: Vec<WarmRuns>,
+    pub warm: Vec<RunGroup>,
 }
 
 /// How the candidate did on a case
@@ -1319,10 +1550,15 @@ pub enum Comparison {
         baseline: Answer,
         candidate: Answer,
     },
-    /// The baseline runs the case on the JIT and the candidate does not
+    /// The candidate lost the baseline engine or failed to answer
     EngineLost {
         was: CpuEngine,
         now: EngineOutcome,
+    },
+    WarmCacheMiss {
+        round: u32,
+        threads: NonZeroU32,
+        side: Side,
     },
     Measured(Ratios),
 }
@@ -1333,13 +1569,42 @@ pub fn settle(
     expect: &Answer,
     round: Pair<Observed>,
 ) -> Result<ControlFlow<Comparison, Pair<CliRun>>> {
-    let baseline = match round.baseline {
-        Observed::Jit(run) => *run,
-        other => bail!("the baseline gave {}, not a run on the JIT", other.engine()),
-    };
+    settle_runs(
+        expect,
+        Backend::Jit,
+        round.map(|obs| match obs {
+            Observed::Jit(run) => Ok(run),
+            other => Err(other),
+        }),
+    )
+}
+
+fn settle_runs(
+    expect: &Answer,
+    backend: Backend,
+    round: Pair<Result<Box<CliRun>, Observed>>,
+) -> Result<ControlFlow<Comparison, Pair<CliRun>>> {
+    let baseline = *round
+        .baseline
+        .map_err(|other| eyre!("the baseline gave {}", other.engine()))?;
+    ensure!(
+        backend.accepts(baseline.engine),
+        "the baseline did not run on the requested {backend:?} engine"
+    );
     let candidate = match round.candidate {
-        Observed::Jit(run) => *run,
-        other => {
+        Ok(run) => *run,
+        Err(other) => {
+            ensure!(
+                baseline.answer == *expect,
+                "wrong baseline answer: {}",
+                baseline.answer
+            );
+            if let Some(answer) = other.answer().filter(|answer| *answer != expect) {
+                return Ok(ControlFlow::Break(Comparison::AnswerDiffers {
+                    baseline: baseline.answer,
+                    candidate: answer.clone(),
+                }));
+            }
             return Ok(ControlFlow::Break(Comparison::EngineLost {
                 was: baseline.engine,
                 now: other.engine(),
@@ -1347,15 +1612,22 @@ pub fn settle(
         }
     };
     Ok(
-        if baseline.answer == *expect && candidate.answer == *expect {
-            ControlFlow::Continue(Pair {
-                baseline,
-                candidate,
-            })
-        } else {
+        if baseline.answer != *expect || candidate.answer != *expect {
             ControlFlow::Break(Comparison::AnswerDiffers {
                 baseline: baseline.answer,
                 candidate: candidate.answer,
+            })
+        } else if !backend.accepts(candidate.engine)
+            || (baseline.engine == CpuEngine::Jit && candidate.engine != CpuEngine::Jit)
+        {
+            ControlFlow::Break(Comparison::EngineLost {
+                was: baseline.engine,
+                now: EngineOutcome::Ran(candidate.engine),
+            })
+        } else {
+            ControlFlow::Continue(Pair {
+                baseline,
+                candidate,
             })
         },
     )
@@ -1366,15 +1638,23 @@ pub fn settle(
 pub struct Limits {
     /// Fail when the median search or whole-process time passes this many times the baseline's,
     /// outside the spread of the runs
-    #[arg(long, default_value = "1.10", value_parser = ratio)]
+    #[arg(long, default_value_t = Limits::DEFAULT.max_search_ratio, value_parser = ratio)]
     pub max_search_ratio: f64,
     /// Fail when peak memory passes this many times the baseline's
-    #[arg(long, default_value = "1.10", value_parser = ratio)]
+    #[arg(long, default_value_t = Limits::DEFAULT.max_rss_ratio, value_parser = ratio)]
     pub max_rss_ratio: f64,
     /// Fail when a cold check spends this many times as long before its search, outside the
     /// spread of the runs
-    #[arg(long, default_value = "1.25", value_parser = ratio)]
+    #[arg(long, default_value_t = Limits::DEFAULT.max_compile_ratio, value_parser = ratio)]
     pub max_compile_ratio: f64,
+}
+
+impl Limits {
+    const DEFAULT: Self = Self {
+        max_search_ratio: 1.10,
+        max_rss_ratio: 1.10,
+        max_compile_ratio: 1.25,
+    };
 }
 
 fn ratio(text: &str) -> Result<f64, String> {
@@ -1392,12 +1672,41 @@ pub enum Metric {
     Wall,
     PeakRss,
     ColdCompile,
+    ColdWall,
+    ColdPeakRss,
+    Cpu,
+    ColdCpu,
 }
 
 /// One reason the candidate fails the gate
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateFailure {
+    WarmCacheMiss {
+        round: u32,
+        threads: NonZeroU32,
+        side: Side,
+    },
+    AbsoluteIncrease {
+        metric: Metric,
+        threads: NonZeroU32,
+        delta: u128,
+    },
+    RelativeScaling {
+        baseline: f64,
+        candidate: f64,
+    },
+    MissingParallelBatches {
+        round: u32,
+    },
+    /// A parallel run lost its batches or used too little CPU
+    UnderusedCpu {
+        round: u32,
+        baseline_effective_cores: f64,
+        cpu_s: f64,
+        wall_s: f64,
+        parallel_batches: u64,
+    },
     WrongAnswer {
         expected: Box<Answer>,
         baseline: Box<Answer>,
@@ -1426,6 +1735,45 @@ pub enum GateFailure {
 impl fmt::Display for GateFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::WarmCacheMiss {
+                round,
+                threads,
+                side,
+            } => write!(
+                f,
+                "{side:?} warm round {round} with {threads} threads has no compiled cache hit"
+            ),
+            Self::AbsoluteIncrease {
+                metric,
+                threads,
+                delta,
+            } => write!(
+                f,
+                "{metric:?} with {threads} threads increased by {delta} {} from a zero baseline",
+                metric.unit()
+            ),
+            Self::RelativeScaling {
+                baseline,
+                candidate,
+            } => write!(
+                f,
+                "four-worker speedup {candidate:.2} is below 90% of baseline speedup {baseline:.2}"
+            ),
+            Self::MissingParallelBatches { round } => write!(
+                f,
+                "warm round {round} with 4 threads did not report parallel_batches"
+            ),
+            Self::UnderusedCpu {
+                round,
+                baseline_effective_cores,
+                cpu_s,
+                wall_s,
+                parallel_batches,
+            } => write!(
+                f,
+                "warm round {round} with 4 threads used {:.2} cores against the baseline's {baseline_effective_cores:.2} over {wall_s:.3} s with {parallel_batches} parallel batches",
+                cpu_s / wall_s
+            ),
             Self::WrongAnswer {
                 expected,
                 baseline,
@@ -1460,6 +1808,10 @@ impl fmt::Display for GateFailure {
                     Metric::Wall => "process time",
                     Metric::PeakRss => "peak memory",
                     Metric::ColdCompile => "cold compile time",
+                    Metric::ColdWall => "cold process time",
+                    Metric::ColdPeakRss => "cold peak memory",
+                    Metric::Cpu => "CPU time",
+                    Metric::ColdCpu => "cold CPU time",
                 };
                 write!(f, "{what}")?;
                 if let Some(n) = threads {
@@ -1474,6 +1826,45 @@ impl fmt::Display for GateFailure {
 
 /// Every way `outcome` breaks the gate for `case`
 pub fn judge(case: &Case, outcome: &Comparison, limits: &Limits) -> Vec<GateFailure> {
+    judge_comparison(case, outcome, Policy::Default(*limits))
+}
+
+#[derive(Clone, Copy)]
+enum Policy {
+    Default(Limits),
+    Release,
+}
+
+impl Policy {
+    fn report(
+        self,
+        confirm: Option<Confirmation>,
+        threads: &BTreeSet<NonZeroU32>,
+    ) -> serde_json::Value {
+        let mut limits = match (confirm, self) {
+            (Some(c), _) => c.limits(),
+            (None, Self::Default(limits)) => json!(limits),
+            (None, Self::Release) => json!({
+                "max_wall_ratio": WALL_NS.ratio(),
+                "min_wall_delta_ns": WALL_NS.delta,
+                "max_rss_ratio": RSS_BYTES.ratio(),
+                "min_rss_delta_bytes": RSS_BYTES.delta,
+            }),
+        };
+        let four = threads.iter().any(|n| n.get() == CPU_WORKERS);
+        if matches!(self, Self::Release) {
+            limits["min_effective_cores"] = json!(four.then_some(MIN_CORES));
+            limits["min_effective_cores_ratio"] =
+                json!(four.then_some(f64::from(MIN_CORE_PERCENT) / 100.0));
+        }
+        let scaling = four && threads.contains(&NonZeroU32::MIN);
+        limits["min_baseline_speedup"] = json!(scaling.then_some(MIN_BASELINE_SPEEDUP));
+        limits["min_relative_speedup"] = json!(scaling.then_some(MIN_RELATIVE_SPEEDUP));
+        limits
+    }
+}
+
+fn judge_comparison(case: &Case, outcome: &Comparison, policy: Policy) -> Vec<GateFailure> {
     let ratios = match outcome {
         Comparison::AnswerDiffers {
             baseline,
@@ -1486,7 +1877,7 @@ pub fn judge(case: &Case, outcome: &Comparison, limits: &Limits) -> Vec<GateFail
             }];
         }
         Comparison::EngineLost { was, now } => {
-            return if excused(case.jit_exception.as_deref(), now) {
+            return if *was == CpuEngine::Jit && excused(case.jit_exception.as_deref(), now) {
                 Vec::new()
             } else {
                 vec![GateFailure::EngineLost {
@@ -1495,10 +1886,32 @@ pub fn judge(case: &Case, outcome: &Comparison, limits: &Limits) -> Vec<GateFail
                 }]
             };
         }
+        Comparison::WarmCacheMiss {
+            round,
+            threads,
+            side,
+        } => {
+            return vec![GateFailure::WarmCacheMiss {
+                round: *round,
+                threads: *threads,
+                side: *side,
+            }];
+        }
         Comparison::Measured(ratios) => ratios,
     };
 
-    let mut failures = Vec::new();
+    let mut failures: Vec<_> = relative_scaling(&ratios.warm).into_iter().collect();
+    let Policy::Default(limits) = policy else {
+        failures.extend(release_failures(
+            &ratios.cold,
+            Metric::ColdWall,
+            Metric::ColdPeakRss,
+        ));
+        for runs in &ratios.warm {
+            failures.extend(release_failures(runs, Metric::Wall, Metric::PeakRss));
+        }
+        return failures;
+    };
     let mut over = |failed: bool, metric, threads, ratio, limit| {
         if failed {
             failures.push(GateFailure::OverLimit {
@@ -1530,12 +1943,17 @@ pub fn judge(case: &Case, outcome: &Comparison, limits: &Limits) -> Vec<GateFail
         limit,
     );
 
-    let few = ratios.warm.iter().min_by_key(|r| r.threads);
-    let many = ratios.warm.iter().max_by_key(|r| r.threads);
+    failures.extend(search_scaling(&ratios.warm));
+    failures
+}
+
+fn search_scaling(warm: &[RunGroup]) -> Option<GateFailure> {
+    let few = warm.iter().min_by_key(|r| r.threads);
+    let many = warm.iter().max_by_key(|r| r.threads);
     if let (Some(few), Some(many)) = (few, many) {
         let (one, all) = (&few.search.candidate, &many.search.candidate);
         if one.median.max(all.median) > SCALING_FLOOR && slower(one, all, 1.0) {
-            failures.push(GateFailure::Scaling {
+            return Some(GateFailure::Scaling {
                 few: few.threads,
                 many: many.threads,
                 few_s: one.median.as_secs_f64(),
@@ -1544,6 +1962,81 @@ pub fn judge(case: &Case, outcome: &Comparison, limits: &Limits) -> Vec<GateFail
         }
     }
 
+    None
+}
+
+// compare integer units so equality at either threshold is exact
+struct ReleaseBound {
+    percent: u32,
+    delta: u128,
+}
+
+impl ReleaseBound {
+    fn exceeded(&self, old: u128, new: u128) -> bool {
+        new * 100 > old * u128::from(self.percent) && new.saturating_sub(old) >= self.delta
+    }
+
+    fn ratio(&self) -> f64 {
+        f64::from(self.percent) / 100.0
+    }
+}
+
+const WALL_NS: ReleaseBound = ReleaseBound {
+    percent: 125,
+    delta: Duration::from_millis(100).as_nanos(),
+};
+const RSS_BYTES: ReleaseBound = ReleaseBound {
+    percent: 150,
+    delta: 20_000_000,
+};
+const MIN_CORES: u32 = 2;
+const MIN_CORE_PERCENT: u32 = 90;
+const CPU_WORKERS: u32 = 4;
+const MIN_BASELINE_SPEEDUP: f64 = 1.5;
+const MIN_RELATIVE_SPEEDUP: f64 = 0.90;
+
+fn relative_scaling(warm: &[RunGroup]) -> Option<GateFailure> {
+    let one = &warm.iter().find(|r| r.threads.get() == 1)?.wall;
+    let four = &warm.iter().find(|r| r.threads.get() == CPU_WORKERS)?.wall;
+    if one.baseline.median <= Duration::from_secs(1)
+        || four.baseline.median.is_zero()
+        || four.candidate.median.saturating_sub(four.baseline.median) <= CLOCK_NOISE
+    {
+        return None;
+    }
+    let baseline = one.baseline.median.div_duration_f64(four.baseline.median);
+    let candidate = one.candidate.median.div_duration_f64(four.candidate.median);
+    (baseline >= MIN_BASELINE_SPEEDUP && candidate / baseline < MIN_RELATIVE_SPEEDUP).then_some(
+        GateFailure::RelativeScaling {
+            baseline,
+            candidate,
+        },
+    )
+}
+
+fn release_failures(runs: &RunGroup, wall: Metric, rss: Metric) -> Vec<GateFailure> {
+    let mut failures = Vec::new();
+    let threads = Some(runs.threads);
+    let old = runs.wall.baseline.median;
+    let new = runs.wall.candidate.median;
+    if WALL_NS.exceeded(old.as_nanos(), new.as_nanos()) {
+        failures.push(GateFailure::OverLimit {
+            metric: wall,
+            threads,
+            ratio: runs.wall.ratio(),
+            limit: WALL_NS.ratio(),
+        });
+    }
+    let Bytes(old) = runs.peak_rss.baseline.median;
+    let Bytes(new) = runs.peak_rss.candidate.median;
+    if RSS_BYTES.exceeded(old.into(), new.into()) {
+        failures.push(GateFailure::OverLimit {
+            metric: rss,
+            threads,
+            ratio: runs.peak_rss.ratio(),
+            limit: RSS_BYTES.ratio(),
+        });
+    }
     failures
 }
 
@@ -1552,7 +2045,12 @@ pub fn judge(case: &Case, outcome: &Comparison, limits: &Limits) -> Vec<GateFail
 fn excused(exception: Option<&str>, now: &EngineOutcome) -> bool {
     exception.is_some()
         && match now {
-            EngineOutcome::Ran(_) | EngineOutcome::Settled | EngineOutcome::Stopped(_) => true,
+            EngineOutcome::Ran(_) | EngineOutcome::Settled => true,
+            EngineOutcome::Stopped(stop) => matches!(
+                stop.tag,
+                StopTag::Declined
+                    | StopTag::Reason(StopDisposition::Unsupported | StopDisposition::Unsettled)
+            ),
             EngineOutcome::TimedOut | EngineOutcome::Faulted(_) => false,
         }
 }
@@ -1571,6 +2069,9 @@ pub struct CliBenchArgs {
     /// Run only these comma-separated cases
     #[arg(long = "case", value_name = "NAME", value_delimiter = ',')]
     pub cases: Vec<String>,
+    /// Release and interp use fixed limits and default to one and four workers
+    #[arg(long, value_enum, default_value = "default")]
+    pub suite: Suite,
     /// Run only the small set that pull requests run
     #[arg(long)]
     pub quick: bool,
@@ -1578,7 +2079,13 @@ pub struct CliBenchArgs {
     #[arg(long)]
     pub cases_file: Option<PathBuf>,
     /// Comma-separated thread counts. The gate compares the lowest with the highest
-    #[arg(long, value_delimiter = ',', default_value = "1,8")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "1,8",
+        default_value_if("suite", "release", "1,4"),
+        default_value_if("suite", "interp", "1,4")
+    )]
     pub threads: Vec<NonZeroU32>,
     /// Warm runs of each binary at each thread count
     #[arg(long, default_value = "7")]
@@ -1586,6 +2093,9 @@ pub struct CliBenchArgs {
     /// Runs of each binary from an empty cache
     #[arg(long, default_value = "3")]
     pub cold_rounds: NonZeroU32,
+    /// Compare matched pairs for both cold and warm runs (3 to flag, 5 or 9 to confirm)
+    #[arg(long, value_enum, conflicts_with_all = ["rounds", "cold_rounds"])]
+    pub confirm_rounds: Option<Confirmation>,
     /// One check's limit in seconds
     #[arg(long, default_value = "120")]
     pub timeout: NonZeroU64,
@@ -1593,14 +2103,14 @@ pub struct CliBenchArgs {
     #[arg(long, default_value_t = 600)]
     pub idle_wait: u64,
     #[command(flatten)]
-    pub limits: Limits,
+    pub limits: Option<Limits>,
     /// Where the measurements go [default: target/bench-cli/report.json]
     #[arg(long)]
     pub json_out: Option<PathBuf>,
-    /// Exit with a failure when a case is over a limit. Without it the failures are only listed
+    /// Enforce the default suite limits. Release and interp always enforce their limits
     #[arg(long)]
     pub gate: bool,
-    /// Allow `--gate` to proceed even when the host load exceeds the idle threshold (debugging only)
+    /// Allow a comparison on a busy host (debugging only)
     #[arg(long)]
     pub allow_busy: bool,
 }
@@ -1709,14 +2219,14 @@ pub fn finish_after_run(
         } => {
             if failed > 0 {
                 bail!(
-                    "refusing --gate verdict: {failed} case failure(s) occurred and host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
+                    "refusing a timing verdict: {failed} case failure(s) occurred and host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
                     before.load.three_text(),
                     after.load.three_text()
                 );
             }
 
             bail!(
-                "refusing --gate verdict: host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
+                "refusing a timing verdict: host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
                 before.load.three_text(),
                 after.load.three_text()
             );
@@ -1724,8 +2234,93 @@ pub fn finish_after_run(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CacheState {
+    Cold,
+    Priming,
+    Warm,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProcessSample {
+    pub cache_hit: Option<bool>,
+    pub inputs_hit: Option<bool>,
+    #[serde(serialize_with = "as_seconds", rename = "search_s")]
+    pub search: Duration,
+    #[serde(serialize_with = "as_seconds", rename = "compile_s")]
+    pub compile: Duration,
+    pub engine: CpuEngine,
+    pub threads: NonZeroU32,
+    pub parallel_batches: Option<u64>,
+    #[serde(serialize_with = "as_seconds", rename = "cpu_s")]
+    pub cpu: Duration,
+    #[serde(serialize_with = "as_seconds", rename = "wall_s")]
+    pub wall: Duration,
+    pub peak_rss_bytes: u64,
+}
+
+fn as_seconds<S: Serializer>(time: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(time.as_secs_f64())
+}
+
+impl ProcessSample {
+    fn new(timed: &TimedRun) -> Self {
+        let run = &timed.run;
+        Self {
+            engine: run.engine,
+            threads: run.threads,
+            cache_hit: run.cache_hit,
+            inputs_hit: run.inputs_hit,
+            search: run.search,
+            compile: run.compile,
+            parallel_batches: run.parallel_batches,
+            cpu: timed.cpu,
+            wall: run.wall,
+            peak_rss_bytes: run.peak_rss.0,
+        }
+    }
+}
+
+impl Pair<ProcessSample> {
+    pub fn warm_cpu_failure(&self, round: u32) -> Option<GateFailure> {
+        let old = &self.baseline;
+        let new = &self.candidate;
+        if new.threads.get() != CPU_WORKERS {
+            return None;
+        }
+        let Some(batches) = new.parallel_batches else {
+            return Some(GateFailure::MissingParallelBatches { round });
+        };
+        let lost_parallelism =
+            batches == 0 && old.cpu.as_nanos() >= old.wall.as_nanos() * u128::from(MIN_CORES);
+        let underused = new.cpu.as_nanos() < new.wall.as_nanos() * u128::from(MIN_CORES)
+            && new.cpu.as_nanos() * old.wall.as_nanos() * 100
+                < old.cpu.as_nanos() * new.wall.as_nanos() * u128::from(MIN_CORE_PERCENT);
+        (new.wall > Duration::from_secs(1) && (lost_parallelism || underused)).then(|| {
+            GateFailure::UnderusedCpu {
+                round,
+                baseline_effective_cores: old.cpu.div_duration_f64(old.wall),
+                cpu_s: new.cpu.as_secs_f64(),
+                wall_s: new.wall.as_secs_f64(),
+                parallel_batches: batches,
+            }
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Sample {
+    cache: CacheState,
+    round: u32,
+    requested_threads: NonZeroU32,
+    #[serde(flatten)]
+    processes: Pair<ProcessSample>,
+}
+
 /// A resolved comparison, ready to run
 struct CliBench {
+    library: Option<PathBuf>,
     baseline: PinnedRelease,
     candidate: PathBuf,
     /// Each count once, lowest first
@@ -1744,8 +2339,29 @@ pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
 
 /// Compares the candidate with the baseline on each case against `pre_gate`
 pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGate) -> Result<()> {
+    let suite = args.suite;
+    let confirm = args.confirm_rounds;
+    ensure!(
+        confirm.is_none() || args.limits.is_none(),
+        "--confirm-rounds has fixed limits"
+    );
+    let policy = match suite {
+        Suite::Default => Policy::Default(args.limits.unwrap_or(Limits::DEFAULT)),
+        Suite::Release | Suite::Interp => {
+            ensure!(
+                !args.quick,
+                "--quick cannot select the release suite or interpreter suite"
+            );
+            ensure!(
+                args.limits.is_none(),
+                "this suite has fixed limits and does not accept --max-*-ratio options"
+            );
+            Policy::Release
+        }
+    };
+    let gate = args.gate || suite != Suite::Default;
     let file = args.cases_file.unwrap_or_else(|| root.join(CASES));
-    let cases = CaseSet::load(root.path(), &file)?.select(&args.cases, args.quick)?;
+    let cases = CaseSet::load_suite(root.path(), &file, suite)?.select(&args.cases, args.quick)?;
     let out = root.join("target/bench-cli");
     fs::create_dir_all(&out)?;
     let json_out = match args.json_out {
@@ -1754,11 +2370,12 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
     };
     let scratch = tempfile::tempdir_in(&out)?;
     let bench = CliBench {
+        library: (suite != Suite::Default).then(|| root.join("crates/modules")),
         baseline: args.baseline.pin()?,
         candidate: candidate_bin(root.path(), args.candidate)?,
         threads: args.threads.into_iter().collect(),
-        rounds: args.rounds,
-        cold_rounds: args.cold_rounds,
+        rounds: confirm.map_or(args.rounds, Confirmation::rounds),
+        cold_rounds: confirm.map_or(args.cold_rounds, Confirmation::rounds),
         limit: Duration::from_secs(args.timeout.get()),
         work: scratch.path().to_path_buf(),
     };
@@ -1791,7 +2408,9 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
             "threads": bench.threads,
             "rounds": bench.rounds,
             "cold_rounds": bench.cold_rounds,
-            "limits": args.limits,
+            "suite": suite,
+            "confirm_rounds": confirm.map(Confirmation::rounds),
+            "limits": policy.report(confirm, &bench.threads),
             "gate_passed": failed == 0 && !busy_host_refused,
             "cases": rows,
         });
@@ -1800,7 +2419,7 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
         Ok(())
     };
 
-    match check_host_idle(BusyPhase::BeforeRun, &before, args.gate, args.allow_busy) {
+    match check_host_idle(BusyPhase::BeforeRun, &before, gate, args.allow_busy) {
         HostIdleDecision::Idle => {
             println!(
                 "{} against {}, load {}",
@@ -1812,7 +2431,7 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
         HostIdleDecision::BusyAllowed {
             load_one, max_load, ..
         } => {
-            let reason = if args.gate {
+            let reason = if gate {
                 "busy host overridden by --allow-busy: do not trust timing verdicts"
             } else {
                 "busy machine: do not trust small differences"
@@ -1829,7 +2448,7 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
         } => {
             write_report(None, true, 0, &[])?;
             bail!(
-                "refusing --gate on a busy host before starting: 1-minute load {load_one:.2} >= {max_load:.2} (load {}; waited up to {} s); re-run on an idle host or pass --allow-busy for debugging",
+                "refusing a comparison on a busy host before starting: 1-minute load {load_one:.2} >= {max_load:.2} (load {}; waited up to {} s); re-run on an idle host or pass --allow-busy for debugging",
                 before.load.three_text(),
                 args.idle_wait
             );
@@ -1840,23 +2459,41 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
     let mut failed = 0;
     let mut run_load = RunLoadTracker::new();
     for case in &cases {
+        let mut samples = Vec::new();
         let outcome = bench
-            .compare(case, pre_gate, &mut run_load)
+            .compare(case, pre_gate, &mut run_load, &mut samples)
             .wrap_err_with(|| format!("case {}", case.name))?;
-        let failures = judge(case, &outcome, &args.limits);
-        print_case(case, &outcome, &failures);
+        let mut failures = match (confirm, &outcome) {
+            (Some(c), Comparison::Measured(ratios)) => {
+                let mut failures = c.judge(ratios, &samples)?;
+                if suite == Suite::Default {
+                    failures.extend(search_scaling(&ratios.warm));
+                }
+                failures
+            }
+            _ => judge_comparison(case, &outcome, policy),
+        };
+        if suite != Suite::Default && matches!(outcome, Comparison::Measured(_)) {
+            failures.extend(
+                samples
+                    .iter()
+                    .filter(|s| matches!(s.cache, CacheState::Warm))
+                    .filter_map(|s| s.processes.warm_cpu_failure(s.round)),
+            );
+        }
+        print_case(case, &outcome, &samples, &failures);
         failed += failures.len();
-        rows.push(json!({"case": case.name.as_str(), "outcome": outcome, "failures": failures}));
+        rows.push(json!({"case": case.name.as_str(), "outcome": outcome, "samples": samples, "failures": failures}));
     }
 
     let after = run_load
         .worst()
         .cloned()
         .ok_or_else(|| eyre!("no post-stage load samples were recorded"))?;
-    let after_decision = check_host_idle(BusyPhase::AfterRun, &after, args.gate, args.allow_busy);
+    let after_decision = check_host_idle(BusyPhase::AfterRun, &after, gate, args.allow_busy);
     let busy_host_refused = matches!(after_decision, HostIdleDecision::RefuseGate { .. });
     write_report(Some(&after), busy_host_refused, failed, &rows)?;
-    finish_after_run(failed, args.gate, &before, &after, after_decision)
+    finish_after_run(failed, gate, &before, &after, after_decision)
 }
 
 fn write_json(path: &Path, value: &serde_json::Value) -> Result<()> {
@@ -1884,6 +2521,7 @@ impl CliBench {
         case: &Case,
         pre_gate: IdleGate,
         run_load: &mut RunLoadTracker,
+        samples: &mut Vec<Sample>,
     ) -> Result<Comparison> {
         let dir = self.work.join(case.name.as_str());
         fs::create_dir_all(&dir)?;
@@ -1901,7 +2539,7 @@ impl CliBench {
                 baseline: dir.join(format!("baseline-{round}")),
                 candidate: dir.join(format!("candidate-{round}")),
             };
-            match self.round(case, round, most, &caches)? {
+            match self.round(case, round, most, &caches, CacheState::Cold, samples)? {
                 ControlFlow::Break(outcome) => {
                     run_load.observe(pre_gate.allowing_threads(most).sample()?);
                     return Ok(outcome);
@@ -1920,32 +2558,51 @@ impl CliBench {
         }
         run_load.observe(pre_gate.allowing_threads(most).sample()?);
 
-        // the last cold round left each binary's cache warm
         let mut warm = Vec::new();
         for &threads in &self.threads {
+            // v0.4.0 caches generation inputs by worker count even on a native code hit
+            if case.backend != Backend::Interp
+                && threads != most
+                && let ControlFlow::Break(outcome) =
+                    self.round(case, 0, threads, &caches, CacheState::Priming, samples)?
+            {
+                run_load.observe(pre_gate.allowing_threads(threads).sample()?);
+                return Ok(outcome);
+            }
             let mut runs = Vec::new();
             for round in 0..self.rounds.get() {
-                match self.round(case, round, threads, &caches)? {
+                match self.round(case, round, threads, &caches, CacheState::Warm, samples)? {
                     ControlFlow::Break(outcome) => {
                         run_load.observe(pre_gate.allowing_threads(threads).sample()?);
                         return Ok(outcome);
                     }
-                    ControlFlow::Continue(pair) => runs.push(pair),
+                    ControlFlow::Continue(pair) => {
+                        for (side, run) in [
+                            (Side::Baseline, &pair.baseline),
+                            (Side::Candidate, &pair.candidate),
+                        ] {
+                            if run.warm_cache_missed(side) {
+                                run_load.observe(pre_gate.allowing_threads(threads).sample()?);
+                                return Ok(Comparison::WarmCacheMiss {
+                                    round: round + 1,
+                                    threads,
+                                    side,
+                                });
+                            }
+                        }
+                        runs.push(pair);
+                    }
                 }
             }
 
             run_load.observe(pre_gate.allowing_threads(threads).sample()?);
-            warm.push(WarmRuns {
-                threads,
-                search: spreads(&runs, |r| r.search)?,
-                wall: spreads(&runs, |r| r.wall)?,
-                peak_rss: spreads(&runs, |r| r.peak_rss)?,
-            });
+            warm.push(RunGroup::from_runs(threads, &runs)?);
         }
 
         // a case's caches are done with, and a full set of them adds up
         fs::remove_dir_all(&dir)?;
         Ok(Comparison::Measured(Ratios {
+            cold: Box::new(RunGroup::from_runs(most, &cold)?),
             compile: spreads(&cold, |r| r.compile)?,
             warm,
         }))
@@ -1958,6 +2615,8 @@ impl CliBench {
         round: u32,
         threads: NonZeroU32,
         caches: &Pair<PathBuf>,
+        cache: CacheState,
+        samples: &mut Vec<Sample>,
     ) -> Result<ControlFlow<Comparison, Pair<CliRun>>> {
         let observed = Pair::alternate(round, |side| {
             let (bin, cache) = match side {
@@ -1966,7 +2625,7 @@ impl CliBench {
             };
             self.check(case, bin, cache, threads)
         })?;
-        if let Observed::Jit(run) = &observed.baseline {
+        if let Ok(TimedRun { run, .. }) = &observed.baseline {
             ensure!(
                 run.version == self.baseline.tag.version(),
                 "the baseline reports version {}, not {}",
@@ -1975,7 +2634,22 @@ impl CliBench {
             );
         }
 
-        settle(&case.expect, observed)
+        if let (Ok(baseline), Ok(candidate)) = (&observed.baseline, &observed.candidate) {
+            samples.push(Sample {
+                cache,
+                round: round + 1,
+                requested_threads: threads,
+                processes: Pair {
+                    baseline: ProcessSample::new(baseline),
+                    candidate: ProcessSample::new(candidate),
+                },
+            });
+        }
+        settle_runs(
+            &case.expect,
+            case.backend,
+            observed.map(|result| result.map(|timed| timed.run)),
+        )
     }
 
     fn check(
@@ -1984,7 +2658,7 @@ impl CliBench {
         bin: &Path,
         cache: &Path,
         threads: NonZeroU32,
-    ) -> Result<Observed> {
+    ) -> Result<Result<TimedRun, Observed>> {
         let check = Check {
             bin,
             spec: &case.spec,
@@ -1992,8 +2666,11 @@ impl CliBench {
             threads,
             limit: self.limit,
         };
-        let mut cmd = check.command();
+        let mut cmd = check.command(case.backend);
         cmd.arg("--cache-dir").arg(cache);
+        if let Some(library) = &self.library {
+            cmd.arg("--lib").arg(library);
+        }
         // removed with its files once the check is done
         let spill = tempfile::tempdir_in(&self.work)?;
         match case.storage {
@@ -2017,7 +2694,18 @@ impl CliBench {
                 .args(["--seed", &w.seed.to_string()]);
         }
 
-        Ok(check.observe(&mut cmd))
+        Ok(check.execute(&mut cmd))
+    }
+}
+
+impl RunGroup {
+    fn from_runs(threads: NonZeroU32, runs: &[Pair<CliRun>]) -> Result<Self> {
+        Ok(Self {
+            threads,
+            search: spreads(runs, |r| r.search)?,
+            wall: spreads(runs, |r| r.wall)?,
+            peak_rss: spreads(runs, |r| r.peak_rss)?,
+        })
     }
 }
 
@@ -2035,7 +2723,7 @@ fn spreads<T: Quantity>(
     })
 }
 
-fn print_case(case: &Case, outcome: &Comparison, failures: &[GateFailure]) {
+fn print_case(case: &Case, outcome: &Comparison, samples: &[Sample], failures: &[GateFailure]) {
     println!("\n{}", case.name);
     if let Comparison::Measured(r) = outcome {
         let time = |label: &str, p: &Pair<Spread<Duration>>| {
@@ -2069,7 +2757,11 @@ fn print_case(case: &Case, outcome: &Comparison, failures: &[GateFailure]) {
         }
 
         time("cold compile", &r.compile);
-        if case.jit_exception.is_some() {
+        if case.jit_exception.is_some()
+            && samples
+                .iter()
+                .all(|s| s.processes.candidate.engine == CpuEngine::Jit)
+        {
             println!("  runs on the JIT again: remove its exception");
         }
     }
@@ -2099,7 +2791,7 @@ pub struct JitCoverageArgs {
     /// The models to run [default: specs/regress/manifest.json]
     #[arg(long)]
     pub manifest: Option<PathBuf>,
-    /// Run all models under corpus/examples without JIT exceptions
+    /// Check every corpus manifest entry under corpus/examples, with JIT exceptions disabled
     #[arg(long, conflicts_with = "manifest")]
     pub corpus: bool,
     /// Run only the models whose cfg path contains this text
@@ -2121,8 +2813,8 @@ pub struct JitCoverageArgs {
     #[arg(long, default_value = "0.5", value_parser = baseline_duration)]
     pub min_baseline_s: Duration,
     /// Fail on unexcused JIT losses, changed or lost answers, faults, unknown results,
-    /// timeouts or a slowdown above --max-slowdown. With --corpus, a baseline timeout
-    /// is not a failure only if the candidate answers
+    /// timeouts or a slowdown above --max-slowdown. With --corpus, accept a candidate
+    /// answer after a baseline timeout
     #[arg(long)]
     pub gate: bool,
     /// Also fail the gate when a previously stopped model is newly answered (requires TLC check)
@@ -2139,7 +2831,7 @@ fn baseline_duration(text: &str) -> Result<Duration, String> {
 
 struct CoverageInputs {
     models: Vec<util::ManifestModel>,
-    exceptions: BTreeMap<String, String>,
+    exceptions: BTreeMap<RegressionConfig, String>,
 }
 
 fn corpus_models(root: &Path) -> Result<Vec<util::ManifestModel>> {
@@ -2189,6 +2881,9 @@ impl CoverageInputs {
         }
         ensure!(!inputs.models.is_empty(), "no models to check");
         for model in &inputs.models {
+            if inputs.exceptions.contains_key(model.cfg_path.as_str()) {
+                require_fixture(root, &model.spec)?;
+            }
             for path in [&model.spec, &model.cfg] {
                 ensure!(path.is_file(), "missing model input {}", path.display());
             }
@@ -2399,7 +3094,7 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
             threads: NonZeroU32::MIN,
             limit,
         };
-        let mut cmd = check.command();
+        let mut cmd = check.command(Backend::Jit);
         cmd.current_dir(work.path())
             .arg("--no-cache")
             .arg("--lib")
@@ -2556,6 +3251,363 @@ mod tests {
         args: JitCoverageArgs,
     }
 
+    #[derive(Parser)]
+    struct BenchCommand {
+        #[command(flatten)]
+        args: CliBenchArgs,
+    }
+
+    #[test]
+    fn release_is_opt_in_and_keeps_the_pr_cases() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let file = root.join(CASES);
+        let standard = CaseSet::load(root, &file).unwrap();
+        assert_eq!(standard.cases.len(), 13);
+        let quick = standard.select(&[], true).unwrap();
+        assert_eq!(
+            quick.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            [
+                "grid",
+                "view",
+                "symmetry",
+                "liveness",
+                "deep-failure",
+                "tiny-levels"
+            ]
+        );
+        let raw: RawCaseSet = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        let names: BTreeSet<_> = raw.cases.iter().map(|c| (c.suite, &c.name)).collect();
+        assert_eq!(names.len(), raw.cases.len());
+        let release: Vec<_> = raw
+            .cases
+            .iter()
+            .filter(|c| c.suite == Suite::Release)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            release,
+            [
+                "ReadersWriters",
+                "MCPaxosSmall",
+                "PConProof",
+                "MCDisruptor_SPMC",
+                "MCbtree",
+                "EWD840",
+                "MCKVSSafetyMedium",
+                "ElevatorSafetySmall",
+                "MCKVsnap"
+            ]
+        );
+        let loaded = CaseSet::load_suite(root, &file, Suite::Release);
+        if root.join("corpus/examples/specifications").is_dir() {
+            let cases = loaded.unwrap().cases;
+            assert_eq!(cases.len(), 9);
+            assert!(cases.iter().all(|c| c.spec.is_file() && c.cfg.is_file()));
+            assert_eq!(cases.last().unwrap().backend, Backend::Auto);
+        } else {
+            assert!(format!("{:#}", loaded.unwrap_err()).contains("which is missing"));
+        }
+
+        let parse = |args: &[&str]| {
+            BenchCommand::parse_from(
+                ["bench", "--baseline", "old"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .args
+        };
+        let ordinary = parse(&["--quick"]);
+        assert_eq!(ordinary.suite, Suite::Default);
+        assert_eq!(
+            ordinary.threads.iter().map(|n| n.get()).collect::<Vec<_>>(),
+            [1, 8]
+        );
+        let release = parse(&["--suite", "release"]);
+        assert_eq!(release.suite, Suite::Release);
+        assert_eq!(
+            release.threads.iter().map(|n| n.get()).collect::<Vec<_>>(),
+            [1, 4]
+        );
+    }
+
+    #[test]
+    fn legacy_native_hit_can_still_regenerate_inputs() {
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/bench/v0.4.0-pass.json"))
+                .unwrap();
+        fixture["cache"] = json!({"hit":true,"inputs_hit":false});
+        let CheckReport::Ran(mut run) = CheckReport::parse(&Exited {
+            code: 0,
+            stdout: fixture.to_string(),
+            wall: Duration::from_secs(1),
+            peak_rss: Bytes(1024),
+        })
+        .unwrap() else {
+            panic!("expected an engine")
+        };
+        assert!(run.warm_cache_missed(Side::Baseline));
+        run.inputs_hit = None;
+        assert!(!run.warm_cache_missed(Side::Baseline));
+        run.inputs_hit = Some(false);
+        run.version = "0.5.0".into();
+        assert!(!run.warm_cache_missed(Side::Candidate));
+    }
+
+    #[test]
+    fn child_usage_and_reported_batches_reach_the_same_sample() {
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/bench/master-pass.json"))
+                .unwrap();
+        fixture["threads"] = json!(4);
+        fixture["parallel_batches"] = json!(17);
+        let check = Check {
+            bin: Path::new("printf"),
+            spec: Path::new("GridView.tla"),
+            cfg: Path::new("GridView.cfg"),
+            threads: NonZeroU32::new(4).unwrap(),
+            limit: Duration::from_secs(10),
+        };
+        let mut cmd = Command::new(check.bin);
+        cmd.arg("%s").arg(fixture.to_string());
+        let timed = check.execute(&mut cmd).unwrap();
+        let sample = ProcessSample::new(&timed);
+        assert_eq!(sample.parallel_batches, Some(17));
+        assert_eq!(sample.threads.get(), 4);
+        assert!(sample.cpu > Duration::ZERO && sample.wall > Duration::ZERO);
+        assert!(sample.peak_rss_bytes > 0);
+        let report = json!(sample);
+        assert_eq!(report["cpu_s"], timed.cpu.as_secs_f64());
+        assert_eq!(report["peak_rss_bytes"], timed.run.peak_rss.0);
+    }
+
+    #[test]
+    fn interpreter_cases_force_both_binaries_and_use_the_release_worker_counts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let raw: RawCaseSet =
+            toml::from_str(&fs::read_to_string(root.join(CASES)).unwrap()).unwrap();
+        let cases = raw
+            .cases
+            .into_iter()
+            .filter(|c| c.suite == Suite::Interp)
+            .map(|c| (c.name, c.backend))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cases,
+            [
+                ("MCInnerSerial".into(), Backend::Interp),
+                ("SchedulingAllocator".into(), Backend::Interp),
+                ("MCKVsnap".into(), Backend::Interp)
+            ]
+        );
+        for n in ["3", "5", "9"] {
+            let args = BenchCommand::parse_from([
+                "bench",
+                "--baseline",
+                "old",
+                "--suite",
+                "interp",
+                "--confirm-rounds",
+                n,
+            ])
+            .args;
+            assert_eq!(
+                args.threads.iter().map(|n| n.get()).collect::<Vec<_>>(),
+                [1, 4]
+            );
+            assert_eq!(args.confirm_rounds.unwrap().rounds().to_string(), n);
+        }
+        assert!(
+            BenchCommand::try_parse_from(["bench", "--baseline", "old", "--confirm-rounds", "7"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn release_limits_use_strict_ratios_and_inclusive_deltas() {
+        fn spread<T: Quantity>(value: T) -> Spread<T> {
+            Spread::of(vec![value]).unwrap()
+        }
+        let check = |old_ms, new_ms, old_mb: u64, new_mb: u64| {
+            let wall = Pair {
+                baseline: spread(Duration::from_millis(old_ms)),
+                candidate: spread(Duration::from_millis(new_ms)),
+            };
+            let runs = RunGroup {
+                threads: NonZeroU32::MIN,
+                wall,
+                search: wall,
+                peak_rss: Pair {
+                    baseline: spread(Bytes(old_mb * 1_000_000_u64)),
+                    candidate: spread(Bytes(new_mb * 1_000_000_u64)),
+                },
+            };
+            let warm = release_failures(&runs, Metric::Wall, Metric::PeakRss);
+            let cold = release_failures(&runs, Metric::ColdWall, Metric::ColdPeakRss);
+            assert_eq!(warm.len(), cold.len());
+            if !warm.is_empty() {
+                assert!(matches!(
+                    cold.as_slice(),
+                    [
+                        GateFailure::OverLimit {
+                            metric: Metric::ColdWall,
+                            ..
+                        },
+                        GateFailure::OverLimit {
+                            metric: Metric::ColdPeakRss,
+                            ..
+                        },
+                    ]
+                ));
+            }
+            warm
+        };
+        assert_eq!(check(1000, 1240, 100, 149), []);
+        assert_eq!(check(1000, 1250, 100, 150), []);
+        assert_eq!(check(200, 290, 20, 39), []);
+        for failures in [
+            check(1000, 1260, 100, 151),
+            check(400, 510, 40, 61),
+            check(300, 400, 30, 50),
+        ] {
+            assert!(matches!(
+                failures.as_slice(),
+                [
+                    GateFailure::OverLimit {
+                        metric: Metric::Wall,
+                        ..
+                    },
+                    GateFailure::OverLimit {
+                        metric: Metric::PeakRss,
+                        ..
+                    },
+                ]
+            ));
+        }
+    }
+
+    #[test]
+    fn release_checks_each_parallel_run_against_its_own_wall_clock() {
+        let check = |threads, batches, wall_ms, cpu_ms| {
+            let candidate = ProcessSample {
+                cache_hit: Some(true),
+                inputs_hit: Some(true),
+                search: Duration::ZERO,
+                compile: Duration::ZERO,
+                engine: CpuEngine::Jit,
+                threads: NonZeroU32::new(threads).unwrap(),
+                parallel_batches: batches,
+                wall: Duration::from_millis(wall_ms),
+                cpu: Duration::from_millis(cpu_ms),
+                peak_rss_bytes: 1234,
+            };
+            Pair {
+                baseline: ProcessSample {
+                    cpu: Duration::from_secs(7),
+                    wall: Duration::from_secs(2),
+                    parallel_batches: None,
+                    ..candidate
+                },
+                candidate,
+            }
+            .warm_cpu_failure(2)
+        };
+        assert_eq!(
+            check(4, Some(3), 1001, 2001),
+            Some(GateFailure::UnderusedCpu {
+                round: 2,
+                baseline_effective_cores: 3.5,
+                cpu_s: 2.001,
+                wall_s: 1.001,
+                parallel_batches: 3,
+            })
+        );
+        assert_eq!(check(4, Some(3), 1000, 1000), None);
+        assert_eq!(check(4, Some(3), 1001, 2002), None);
+        assert_eq!(check(4, Some(3), 1001, 3000), None);
+        assert_eq!(check(4, Some(0), 1000, 1000), None);
+        assert!(matches!(
+            check(4, Some(0), 1001, 1000),
+            Some(GateFailure::UnderusedCpu {
+                parallel_batches: 0,
+                ..
+            })
+        ));
+        assert_eq!(
+            check(4, None, 1000, 1000),
+            Some(GateFailure::MissingParallelBatches { round: 2 })
+        );
+        assert_eq!(check(1, None, 1001, 1000), None);
+        assert_eq!(check(1, Some(3), 1001, 1000), None);
+    }
+
+    #[test]
+    fn release_exceptions_cover_only_the_named_jit_loss() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let text = r#"
+[[case]]
+name = "view"
+suite = "release"
+spec = "specs/bench/GridView.tla"
+cfg = "specs/bench/GridView.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 226981, generated = 896762, depth = 181 }
+"#;
+        let case = |input| {
+            CaseSet::parse(root, input, Suite::Release)
+                .unwrap()
+                .cases
+                .remove(0)
+        };
+        let plain = case(text);
+        let allowed = case(&format!(
+            "{}[[jit_exception]]\ncfg = \"specs/regress/AcCdot.cfg\"\nreason = \"needs interpreter\"",
+            text.replace("specs/bench/GridView", "specs/regress/AcCdot")
+        ));
+        let CheckReport::Ran(run) = CheckReport::parse(&Exited {
+            code: 0,
+            stdout: include_str!("../../tests/fixtures/bench/master-pass.json").into(),
+            wall: Duration::from_secs(1),
+            peak_rss: Bytes(1024),
+        })
+        .unwrap() else {
+            panic!("expected a JIT run")
+        };
+        let mut interp = run.clone();
+        interp.engine = CpuEngine::Interp;
+        let compare = |baseline, candidate| {
+            settle_runs(
+                &plain.expect,
+                Backend::Auto,
+                Pair {
+                    baseline: Ok(baseline),
+                    candidate,
+                },
+            )
+            .unwrap()
+        };
+        assert!(compare(interp.clone(), Ok(interp.clone())).is_continue());
+        let stop = Stop {
+            tag: StopTag::Declined,
+            message: "cannot compile".into(),
+        };
+        for candidate in [Ok(interp.clone()), Err(Observed::Stopped(stop))] {
+            let outcome = compare(run.clone(), candidate).break_value().unwrap();
+            assert!(matches!(
+                judge_comparison(&plain, &outcome, Policy::Release).as_slice(),
+                [GateFailure::EngineLost { .. }]
+            ));
+            assert_eq!(judge_comparison(&allowed, &outcome, Policy::Release), []);
+        }
+        interp.answer.totals = None;
+        let wrong = compare(run.clone(), Ok(interp)).break_value().unwrap();
+        assert!(matches!(
+            judge_comparison(&allowed, &wrong, Policy::Release).as_slice(),
+            [GateFailure::WrongAnswer { .. }]
+        ));
+    }
+
     #[test]
     fn mutual_timeouts_fail_both_gates_but_corpus_accepts_a_new_answer() {
         let corpus =
@@ -2609,8 +3661,7 @@ mod tests {
         let args =
             TestCommand::parse_from(["test", "--baseline", "old", "--gate", "--corpus"]).args;
         let stopped = Observed::Stopped(Stop {
-            kind: "generation".into(),
-            reason: Some("unsupported".into()),
+            tag: StopTag::Declined,
             message: "unsupported operator".into(),
         });
         let fault = Observed::Faulted("bad report".into());
@@ -2676,7 +3727,7 @@ reason = "not a corpus waiver"
             let model = inputs.models.iter().find(|m| m.cfg_path == cfg).unwrap();
             assert_eq!(model.spec, examples.join(format!("{prefix}.tla")));
             assert_eq!(model.cfg, examples.join(&cfg));
-            assert!(!inputs.exceptions.contains_key(&cfg));
+            assert!(!inputs.exceptions.contains_key(cfg.as_str()));
         }
         assert!(
             TestCommand::try_parse_from([

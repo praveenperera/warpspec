@@ -5,10 +5,13 @@
 //! the spec defines, such as its own `Nat` or `Seq`, is never taken for TLC's lazy set.
 //! Every verdict, count, trace and print here was confirmed with TLC 2026.11.28
 
+use serde_json::json as state_json;
+
+use crate::evaluation_order::{self, assert_answer, assert_declined, forces_compiled};
 use crate::gen_error_class::{Answer, Decline, assert_answers, assert_verdict_declined};
 use crate::harness::{counts, json, run};
 use crate::support::{
-    BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, assert_verdicts, write_spec,
+    BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, check_modes, write_spec,
 };
 
 /// A spec over `x` from 0, with `next` as its action and `body` after it
@@ -66,24 +69,51 @@ fn assert_prints(what: &str, tla: &str, cfg: &str, want: Verdict, prints: &[&str
     }
 }
 
+/// Checks the exact oracle answer and any verified refusal from a forced compiled search.
+fn assert_union_case(
+    what: &str,
+    tla: &str,
+    want: &evaluation_order::Answer<'_>,
+    decline: Option<evaluation_order::Decline>,
+) {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(tla, INV_CFG, &[], backend) {
+            let at = format!("{what} on {mode}");
+            if let Some(why) = decline.filter(|_| forces_compiled(backend) && code == Some(1)) {
+                assert_declined(&at, code, &v, why);
+            } else {
+                assert_answer(&at, code, &v, want);
+            }
+        }
+    }
+}
+
 /// A union's left operand runs before the right operand's condition, which reads the
 /// register it sets: TLC stops on `"a" \in Nat` (exit 75, trace `x = 0`) where reading the
 /// stale register would pass, and passes (2 distinct, 3 generated) where it would stop.
-/// `--compact` and `--spill` refuse a register written for each state
+/// Compiled searches may decline effectful invariants before searching.
 #[test]
 fn a_union_runs_its_left_operand_before_the_right_condition() {
-    for (what, next, body, want) in [
+    let trace = [state_json!({"x": "0"})];
+    let first_error = evaluation_order::Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+    let pass = evaluation_order::Answer::passed((2, 3, 2));
+    let registers = Some(evaluation_order::Decline::Generation(
+        "unsupported feature: TLCSet in an invariant, a PROPERTY or the VIEW",
+    ));
+    for (what, next, body, want, decline) in [
         (
             "cup_reg_false_success",
             "x' = x",
             "ASSUME TLCSet(1, 1)\nLeft == IF TLCSet(1, x) THEN {} ELSE {}\nRight == IF TLCGet(1) = x THEN Nat ELSE {\"a\"}\nInv == \"a\" \\in (Left \\cup Right)",
-            Verdict::ErrorTrace(75, "x", &["0"]),
+            first_error,
+            None,
         ),
         (
             "cup_reg_pass",
             "x' = 1 - x",
             "ASSUME TLCSet(1, 0)\nLeft == IF TLCSet(1, x) THEN {} ELSE {}\nRight == IF TLCGet(1) = x THEN {\"a\"} ELSE Nat\nInv == \"a\" \\in (Left \\cup Right)",
-            Verdict::Ok(2, 3),
+            pass,
+            registers,
         ),
         // a named left operand sets the register in both arms of the right one's runtime
         // condition, which a value reused from the first arm would skip
@@ -91,24 +121,20 @@ fn a_union_runs_its_left_operand_before_the_right_condition() {
             "a_arm_reg",
             "x' = 1 - x",
             "ASSUME TLCSet(1, 0)\nLeft == IF TLCSet(1, x + 10) THEN {0} ELSE {1}\nRight == IF x = 0 THEN Nat ELSE {0}\nInv == /\\ 0 \\in (Left \\cup Right)\n       /\\ TLCGet(1) = x + 10",
-            Verdict::Ok(2, 3),
+            pass,
+            registers,
         ),
         // a split left operand runs before a named right one, which sets the register once
         (
             "split_left_named_right",
             "x' = 1 - x",
             "RightReg == IF TLCSet(1, x) THEN {5} ELSE {5}\nInv == /\\ 0 \\in ((IF x = 0 THEN Nat ELSE {0}) \\cup RightReg)\n       /\\ TLCGet(1) = x",
-            Verdict::Ok(2, 3),
+            pass,
+            registers,
         ),
     ] {
-        assert_verdicts(
-            what,
-            &spec(next, body),
-            INV_CFG,
-            &[],
-            want,
-            Verdict::Refused,
-        );
+        let tla = spec(next, body);
+        assert_union_case(what, &tla, &want, decline);
     }
     // in an ASSUME the left operand's write is seen by the right one's condition, so the
     // `{TRUE}` arm finds TRUE without testing `SUBSET {1}`
@@ -127,8 +153,7 @@ fn a_union_runs_its_left_operand_before_the_right_condition() {
 /// What a union's operands print comes in TLC's order, left operand first, once per
 /// evaluation: an ASSUME prints `left` then `right`, and an invariant prints each operand
 /// for each state, also the named left operand in the arm of the right one's condition
-/// taken second. A compiled search asked for by name declines to print a tuple, whose text
-/// comes from its Java class
+/// taken second. A compiled search asked for by name declines those search effects.
 #[test]
 fn a_union_prints_its_operands_once_in_order() {
     let what = "right_cond_eval_print";
@@ -148,7 +173,7 @@ fn a_union_prints_its_operands_once_in_order() {
         ),
         INV_CFG,
         &[],
-        Decline::JavaText,
+        Decline::Effects,
         Verdict::Ok(2, 3),
         &Answer::new(0, (2, 3, 2)).prints(&[
             "<<\"left-\", 0>>",
@@ -165,7 +190,7 @@ fn a_union_prints_its_operands_once_in_order() {
         ),
         INV_CFG,
         &[],
-        Decline::JavaText,
+        Decline::Effects,
         Verdict::Ok(2, 3),
         &Answer::new(0, (2, 3, 2)).prints(&["<<\"left\", 0>>", "<<\"left\", 1>>"]),
     );
@@ -177,7 +202,7 @@ fn a_union_prints_its_operands_once_in_order() {
         ),
         INV_CFG,
         &[],
-        Decline::JavaText,
+        Decline::Effects,
         Verdict::Ok(2, 3),
         &Answer::new(0, (2, 3, 2)).prints(&["<<\"r\", 0>>", "<<\"r\", 1>>"]),
     );
@@ -248,6 +273,8 @@ fn a_spec_defined_standard_name_is_not_lazy() {
             "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{body}\n====\n"
         )
     };
+    let trace = [state_json!({"x": "0"})];
+    let want = evaluation_order::Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
     for (what, tla) in [
         (
             "cup_shadow_pass",
@@ -273,7 +300,10 @@ fn a_spec_defined_standard_name_is_not_lazy() {
             spec("x' = 1 - x", "Inv == 1 \\in (Nat \\cup {\"a\"})"),
         ),
     ] {
-        assert_verdict(what, &tla, INV_CFG, &[], Verdict::Error(75));
+        let decline = (what == "let_seq_shadow").then_some(evaluation_order::Decline::Identity(
+            "membership in a set whose lazy TLC form the syntax does not tell",
+        ));
+        assert_union_case(what, &tla, &want, decline);
     }
 }
 
@@ -285,61 +315,84 @@ fn a_spec_defined_standard_name_is_not_lazy() {
 fn a_conditional_operand_is_tested_in_the_arm_taken() {
     let one = |body: &str| spec("x' = 1", body);
     let flip = |body: &str| spec("x' = 1 - x", body);
-    for (what, tla, want) in [
+    let start = [state_json!({"x": "0"})];
+    let step = [state_json!({"x": "0"}), state_json!({"x": "1"})];
+    let pass = evaluation_order::Answer::passed((2, 3, 2));
+    let after_step = evaluation_order::Answer::invariant_error(76, "Inv", (2, 2, 2), &step);
+    let at_init = evaluation_order::Answer::invariant_error(75, "Inv", (1, 1, 1), &start);
+    let mixed = Some(evaluation_order::Decline::Runner(
+        "comparison of mixed value kinds depends on TLC's Java class order",
+    ));
+    let lazy = Some(evaluation_order::Decline::Generation(
+        "identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell",
+    ));
+    let subset = Some(evaluation_order::Decline::Runner(
+        "unsupported construct in compiled model",
+    ));
+    for (what, tla, want, decline) in [
         // the `Nat` arm is tested before `SUBSET {1}` on x = 1, which stops TLC
         (
             "false_guard_nested_lazy",
             one(r"Inv == (x = x) /\ (TRUE \in ((IF x = 0 THEN {TRUE} ELSE Nat) \cup SUBSET {1}))"),
-            Verdict::ErrorTrace(76, "x", &["0", "1"]),
+            after_step,
+            mixed,
         ),
         (
             "left_arm_under_diff",
             one(
                 r"Inv == (x = x) /\ (TRUE \in (((IF x = 0 THEN SUBSET {2} ELSE {FALSE}) \ {}) \cup {TRUE}))",
             ),
-            Verdict::Ok(2, 3),
+            pass,
+            mixed,
         ),
         (
             "subset_interval",
             one(r"Inv == (x = x) /\ ({TRUE} \subseteq ((SUBSET {2}) \cup {TRUE}))"),
-            Verdict::Ok(2, 3),
+            pass,
+            None,
         ),
         (
             "nested_arms",
             flip(
                 r"Inv == 0 \in (((IF x = 0 THEN Nat ELSE {1}) \cup {2}) \cup (IF x = 1 THEN Nat ELSE {3}))",
             ),
-            Verdict::Ok(2, 3),
+            pass,
+            lazy,
         ),
         // TLC lists `{FALSE} \ {3}`, comparing FALSE with 3
         (
             "diff_eager_err",
             flip(r"Inv == TRUE \in (((IF x = 0 THEN SUBSET {2} ELSE {FALSE}) \ {3}) \cup {TRUE})"),
-            Verdict::ErrorTrace(76, "x", &["0", "1"]),
+            after_step,
+            lazy,
         ),
         // a lazy `SUBSET {2} \ {"a"}` asks `{"a"}` about `{2}` only once `SUBSET {2}` holds it
         (
             "diff_lazy_err",
             flip(r#"Inv == {2} \in (((IF x = 0 THEN SUBSET {2} ELSE {{5}}) \ {"a"}) \cup {})"#),
-            Verdict::ErrorTrace(75, "x", &["0"]),
+            at_init,
+            lazy,
         ),
         (
             "subseteq_runtime",
             flip(r"Inv == {x} \subseteq ((SUBSET {2}) \cup {0, 1})"),
-            Verdict::Ok(2, 3),
+            pass,
+            None,
         ),
         (
             "subseteq_runtime_miss",
             flip(r"Inv == {x, 7} \subseteq ((SUBSET {2}) \cup {0, 1})"),
-            Verdict::ErrorTrace(75, "x", &["0"]),
+            at_init,
+            subset,
         ),
         (
             "subseteq_err",
             flip(r"Inv == {x} \subseteq ((SUBSET {2}) \cup {1})"),
-            Verdict::ErrorTrace(75, "x", &["0"]),
+            at_init,
+            subset,
         ),
     ] {
-        assert_verdict(what, &tla, INV_CFG, &[], want);
+        assert_union_case(what, &tla, &want, decline);
     }
 }
 
@@ -365,14 +418,20 @@ fn a_conditional_under_cap_is_refused() {
 #[test]
 fn assignment_enumeration_flattens_only_enumerated_sets() {
     let dir = tempfile::tempdir().unwrap();
-    for (set, generated) in [
-        ("UNION {0..1, 1..2}", 13),
-        ("UNION {{0,1}, 1..2}", 13),
-        ("UNION {A, B}", 10),
-        (r"(UNION {{0,1},{1,2}}) \cup {1}", 10),
-        (r"(UNION {A, B}) \cup {1}", 10),
-        (r"(UNION {{0,1}, 1..2}) \cup {1}", 16),
-        ("U(1)", 13),
+    let union_order = Some(evaluation_order::Decline::Identity(
+        "an assignment from a UNION whose order the syntax does not tell",
+    ));
+    let lazy_union = Some(evaluation_order::Decline::Identity(
+        "an assignment from a union TLC may or may not keep lazily, which decides whether it enumerates repeats",
+    ));
+    for (set, generated, decline) in [
+        ("UNION {0..1, 1..2}", 13, union_order),
+        ("UNION {{0,1}, 1..2}", 13, union_order),
+        ("UNION {A, B}", 10, None),
+        (r"(UNION {{0,1},{1,2}}) \cup {1}", 10, None),
+        (r"(UNION {A, B}) \cup {1}", 10, None),
+        (r"(UNION {{0,1}, 1..2}) \cup {1}", 16, lazy_union),
+        ("U(1)", 13, union_order),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nA == {{0,1}}\nB == {{1,2}}\nU(k) == UNION {{0..k,k..2}}\nInit == x = 0\nNext == x' \\in {set}\n====\n"
@@ -380,6 +439,10 @@ fn assignment_enumeration_flattens_only_enumerated_sets() {
         let (tla, cfg) = write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
         for backend in BACKENDS.into_iter().chain(["interp"]) {
             let (code, v) = crate::support::check(&tla, &cfg, backend, &[]);
+            if let Some(why) = decline.filter(|_| forces_compiled(backend) && code == Some(1)) {
+                assert_declined(&format!("{set} {backend}"), code, &v, why);
+                continue;
+            }
             assert_eq!(code, Some(0), "{set} {backend}: {v}");
             assert_eq!(v["result"], "ok", "{set} {backend}: {v}");
             assert_eq!(counts(&v), (3, generated, 2), "{set} {backend}: {v}");

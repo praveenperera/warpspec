@@ -13,7 +13,7 @@
 
 use crate::gen_error_class::{Answer, Decline, assert_verdict_declined, forced};
 use crate::harness::AUTO_COLD;
-use crate::support::{BACKENDS, Verdict, assert_verdict, assert_verdicts, check_modes};
+use crate::support::{BACKENDS, Verdict, assert_verdict, check_modes};
 
 /// The Java override no compiled search has a proven operand order for
 const COMPONENTS: Decline = Decline::JavaMethod("UndirectedGraphs!ConnectedComponents");
@@ -84,7 +84,7 @@ fn one_kind_constant_graphs_give_tlcs_components() {
 fn one_kind_graphs_states_hold_give_tlcs_counts() {
     let edges = "Edges == {{a, b} : a \\in Nodes, b \\in Nodes} \\ {{n} : n \\in Nodes}";
     let grow = "\\E e \\in Edges \\ es : es' = es \\cup {e}";
-    assert_verdict(
+    assert_verdict_declined(
         "integer self-loops and sets of no or three elements",
         &dynamic(
             "",
@@ -93,9 +93,11 @@ fn one_kind_graphs_states_hold_give_tlcs_counts() {
         ),
         DYNAMIC_CFG,
         &[],
+        COMPONENTS,
         Verdict::Ok(16, 33),
+        &Answer::new(0, (16, 33, 5)),
     );
-    assert_verdict(
+    assert_verdict_declined(
         "model-value graphs under SYMMETRY",
         &dynamic(
             "Nodes == {m1, m2, m3}\nEdges == {{a, b} : a \\in Nodes, b \\in Nodes}\nSym == Permutations(Nodes)",
@@ -104,9 +106,11 @@ fn one_kind_graphs_states_hold_give_tlcs_counts() {
         ),
         &format!("{DYNAMIC_CFG}SYMMETRY Sym\n"),
         &[],
+        COMPONENTS,
         Verdict::Ok(20, 61),
+        &Answer::new(0, (20, 61, 7)),
     );
-    assert_verdict(
+    assert_verdict_declined(
         "Boolean graphs under a CONSTRAINT",
         &dynamic(
             "Bound == Cardinality(es) <= 1",
@@ -115,23 +119,38 @@ fn one_kind_graphs_states_hold_give_tlcs_counts() {
         ),
         &format!("{DYNAMIC_CFG}CONSTRAINT Bound\n"),
         &[],
+        COMPONENTS,
         Verdict::Ok(4, 10),
+        &Answer::new(0, (4, 10, 2)),
     );
-    assert_verdicts(
-        "string graphs under a VIEW of their components",
-        &dynamic(
-            &format!(
-                "Nodes == {{\"a\", \"b\", \"c\"}}\n{edges}\nV == Cardinality(ConnectedComponents([node |-> Nodes, edge |-> es]))"
-            ),
-            grow,
-            "V >= 1",
+    // VIEW rules out compact storage before the compiler gets to the Java call
+    let view = dynamic(
+        &format!(
+            "Nodes == {{\"a\", \"b\", \"c\"}}\n{edges}\nV == Cardinality(ConnectedComponents([node |-> Nodes, edge |-> es]))"
         ),
-        &format!("{DYNAMIC_CFG}VIEW V\n"),
-        &[],
-        Verdict::Ok(3, 7),
-        Verdict::Refused,
+        grow,
+        "V >= 1",
     );
-    assert_verdict(
+    let cfg = format!("{DYNAMIC_CFG}VIEW V\n");
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in check_modes(&view, &cfg, &[], b) {
+            if !forced(b) {
+                Answer::new(0, (3, 7, 3)).assert(&at, code, &v);
+            } else if at.ends_with("exact") {
+                COMPONENTS.assert(&at, code, &v);
+            } else {
+                crate::evaluation_order::assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    crate::evaluation_order::Decline::Generation(
+                        "--compact under the cfg's VIEW is not supported",
+                    ),
+                );
+            }
+        }
+    }
+    assert_verdict_declined(
         "string graphs that become connected",
         &dynamic(
             &format!("Nodes == {{\"a\", \"b\", \"c\"}}\n{edges}"),
@@ -140,7 +159,13 @@ fn one_kind_graphs_states_hold_give_tlcs_counts() {
         ),
         &DYNAMIC_CFG.replace("CHECK_DEADLOCK FALSE\n", ""),
         &[],
+        COMPONENTS,
         Verdict::Violated(12, "Inv"),
+        &Answer::new(12, (5, 5, 3)).trace(&[
+            "es = {}",
+            r#"es = {{"a", "b"}}"#,
+            r#"es = {{"a", "b"}, {"a", "c"}}"#,
+        ]),
     );
 }
 
@@ -285,12 +310,19 @@ fn model_values_of_two_types_are_refused() {
     ] {
         assert_refused(inv, &typed(inv), TYPED_CFG);
     }
-    for inv in [
-        "ConnectedComponents([node |-> {A_a, A_b}, edge |-> {{A_a, A_b}, {A_b}}]) = {{A_a, A_b}}",
-        "ConnectedComponents([node |-> {A_a, A_b}, edge |-> IF x = 0 THEN {} ELSE {{A_a, A_b}}]) # {}",
-    ] {
-        assert_verdict(inv, &typed(inv), TYPED_CFG, &[], Verdict::Ok(2, 3));
-    }
+    let fixed =
+        "ConnectedComponents([node |-> {A_a, A_b}, edge |-> {{A_a, A_b}, {A_b}}]) = {{A_a, A_b}}";
+    assert_verdict(fixed, &typed(fixed), TYPED_CFG, &[], Verdict::Ok(2, 3));
+    let varying = "ConnectedComponents([node |-> {A_a, A_b}, edge |-> IF x = 0 THEN {} ELSE {{A_a, A_b}}]) # {}";
+    assert_verdict_declined(
+        varying,
+        &typed(varying),
+        TYPED_CFG,
+        &[],
+        COMPONENTS,
+        Verdict::Ok(2, 3),
+        &Answer::new(0, (2, 3, 2)),
+    );
 }
 
 /// TLC reads the graph with `toRcd`, which stops on a function with a key that is no string
@@ -305,12 +337,18 @@ fn graph_functions_with_keys_that_are_no_strings_are_refused() {
     ] {
         assert_refused(inv, &typed(inv), TYPED_CFG);
     }
-    for inv in [
-        "ConnectedComponents([k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE {}]) = {{1}, {2}}",
-        "ConnectedComponents([k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {{1, 2}}]) # {}",
-    ] {
-        assert_verdict(inv, &typed(inv), TYPED_CFG, &[], Verdict::Ok(2, 3));
-    }
+    let fixed = "ConnectedComponents([k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE {}]) = {{1}, {2}}";
+    assert_verdict(fixed, &typed(fixed), TYPED_CFG, &[], Verdict::Ok(2, 3));
+    let varying = "ConnectedComponents([k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {{1, 2}}]) # {}";
+    assert_verdict_declined(
+        varying,
+        &typed(varying),
+        TYPED_CFG,
+        &[],
+        COMPONENTS,
+        Verdict::Ok(2, 3),
+        &Answer::new(0, (2, 3, 2)),
+    );
 }
 
 /// Graphs' `AreConnectedIn` reads its graph with the same `toRcd` (exit 75 on a model value

@@ -1,5 +1,6 @@
 //! Evaluating a function's target or a domain with TLC's KeepLazy, and TLC's lazy values
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
@@ -15,7 +16,49 @@ use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
-use crate::value::{self, Dom, Items, Lazy, LazySet, Value};
+use crate::value::{self, Conversion, Dom, FunctionView, Items, Lazy, LazySet, Value};
+
+/// Forwarding a lazy argument shares the original partial state, even
+/// through another parameter or an alias selected by an expression.
+#[derive(Clone, Default)]
+pub(super) enum ArgumentWalk {
+    #[default]
+    Independent,
+    Shared(Rc<Cell<Walk>>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Walk {
+    Ready,
+    Walked,
+}
+
+impl ArgumentWalk {
+    fn share(&mut self) {
+        if matches!(self, Self::Independent) {
+            *self = Self::Shared(Rc::new(Cell::new(Walk::Ready)));
+        }
+    }
+
+    pub(super) fn check(&self) -> R<()> {
+        if let Self::Shared(state) = self
+            && state.get() == Walk::Walked
+        {
+            return Err(Fault::unsupported(
+                "a second application of a function argument walked as an action",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin(&self) -> R<()> {
+        self.check()?;
+        if let Self::Shared(state) = self {
+            state.set(Walk::Walked);
+        }
+        Ok(())
+    }
+}
 
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
@@ -28,6 +71,7 @@ pub(super) enum Callable<'p> {
         body: &'p Expr,
         env: Env<'p>,
         state: EntryState,
+        walk: ArgumentWalk,
     },
 }
 
@@ -45,9 +89,8 @@ impl<'p> Machine<'p> {
         }
         let (memo, owner) = match binding {
             Binding::Arg(_, _, memo) => (memo, None),
-            // only an expression LET supplies a LazyValue. Even a pure
-            // action LET must visit disjuncts a value read short-circuited
-            Binding::Let(d, from, memo) if d.params.is_empty() && from.keeps_values() => {
+            // An action LET must visit disjuncts a value read short-circuited.
+            Binding::Let(d, super::env::LetFrom::Expression, memo) if d.params.is_empty() => {
                 (memo, Some(frame))
             }
             Binding::Let(..) | Binding::Thunk(..) | Binding::Val(_) | Binding::Op(_) => {
@@ -63,6 +106,7 @@ impl<'p> Machine<'p> {
                 body,
                 env,
                 state,
+                ..
             }) => {
                 // TLC formats the cached function for the non-Boolean error.
                 // If expansion fails it shows the expression, not the entry error
@@ -98,7 +142,7 @@ impl<'p> Machine<'p> {
         &self,
         pending: value::PendingFunction<LazyFunEntry<'p>>,
     ) -> R<Value> {
-        let entry = pending.unconverted("allocating a lazy function")?;
+        let entry = pending.entry();
         let extra = Self::snap_bytes(&entry.ctx.cur)
             .saturating_add(Self::snap_bytes(&entry.ctx.next))
             .saturating_add((entry.sets.len() * std::mem::size_of::<Value>()) as u64)
@@ -200,7 +244,7 @@ impl<'p> Machine<'p> {
         }
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
-                let sets = self.bind_sets(binds, env, cx)?;
+                let sets = self.function_domains(binds, env, cx)?;
                 let recursive = self
                     .function_helper(body, env, binds.len())
                     .is_some_and(|helper| helper.recursive);
@@ -222,6 +266,7 @@ impl<'p> Machine<'p> {
                     body,
                     env: env.clone(),
                     state: EntryState::Use,
+                    walk: ArgumentWalk::Independent,
                 })
             }
             ExprKind::App(f, args) => {
@@ -251,15 +296,18 @@ impl<'p> Machine<'p> {
                 match b {
                     Binding::Thunk(x, tenv) => self.eval_lazy_mode(x, tenv, cx, mode),
                     Binding::Arg(x, tenv, memo) => {
-                        if let Some(c) = memo.get_callable(cx, self.budget(), None) {
+                        if let Some(c) = memo.argument(cx, self.budget())? {
                             return Ok(c);
                         }
-                        let res = self.eval_lazy_mode(x, tenv, cx, mode)?;
+                        let mut res = self.eval_lazy_mode(x, tenv, cx, mode)?;
+                        if let Callable::Lambda { walk, .. } = &mut res {
+                            walk.share();
+                        }
                         memo.put_callable(cx, &res, None, &self.lazy.cyclic_frames);
                         Ok(res)
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {
-                        let keep = from.keeps_definition(d);
+                        let keep = memo.may_keep();
                         if keep && let Some(c) = memo.get_callable(cx, self.budget(), Some(frame)) {
                             return Ok(c);
                         }
@@ -304,8 +352,10 @@ impl<'p> Machine<'p> {
             // a cfg constant, a definition SpecProcessor computed at startup, or the result
             // of a module's Java method
             ExprKind::Const(_)
+            | ExprKind::FuncCons(..)
             | ExprKind::Builtin(
-                BuiltinId::Range
+                BuiltinId::ColonGt
+                | BuiltinId::Range
                 | BuiltinId::Nat
                 | BuiltinId::IntSet
                 | BuiltinId::Strings
@@ -333,11 +383,7 @@ impl<'p> Machine<'p> {
         };
         let lists = |x: &'p Expr| self.lists_members(x, &at.env, &at.cx);
         match &at.e.kind {
-            // a cfg writes each set member by member
-            ExprKind::Const(_)
-            | ExprKind::SetEnum(_)
-            | ExprKind::SetMap(..)
-            | ExprKind::Builtin(BuiltinId::Boolean | BuiltinId::Range, _) => true,
+            _ if Constructor::listed_bound(at.e) => true,
             ExprKind::SetFilter(b, _) => lists(&b.set),
             ExprKind::Builtin(BuiltinId::Union, sides) => sides.iter().all(lists),
             ExprKind::Builtin(BuiltinId::Intersect, sides) => sides.iter().any(lists),
@@ -532,6 +578,25 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Keep the selected branch as the operand source without evaluating its guard twice
+    pub(super) fn comparison_operand(
+        &self,
+        e: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<(&'p Expr, Value)> {
+        if self.in_diagnostic() && matches!(e.kind, ExprKind::If(..) | ExprKind::Case(..)) {
+            return self.frame(e, || {
+                let _guard = self.enter()?;
+                let Branch::Into { expr, env: None } = self.branch(e, env, cx)? else {
+                    unreachable!("a conditional selects a branch without binding names")
+                };
+                self.comparison_operand(expr, env, cx)
+            });
+        }
+        self.eval(e, env, cx).map(|value| (e, value))
+    }
+
     /// The source an error comparing two operands leaves through. TLC compares through the left
     /// value, `x.equals(y)`, and a scalar there only prints the right one
     pub(super) fn comparison(
@@ -562,6 +627,7 @@ impl<'p> Machine<'p> {
                 body,
                 env,
                 state,
+                ..
             } => self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
                 binds,
                 sets,
@@ -680,7 +746,10 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
         let funs = self.lazy.funs.borrow();
-        let entry = funs[id.0 as usize].unconverted("DOMAIN")?;
+        let entry = match funs[id.0 as usize].view()? {
+            FunctionView::Graph(graph) => return graph.domain(self.budget()),
+            FunctionView::Lambda(entry) => entry,
+        };
         Ok(match entry.sets.as_slice() {
             [set] => set.clone(),
             sets => Value::Lazy(LazySet::new(Lazy::Product(sets.to_vec()))),
@@ -691,17 +760,104 @@ impl<'p> value::LazyEval for Machine<'p> {
         self.inside_value(|| self.lazy_fun_select(id, k))
     }
 
+    fn fun_tuple(&self, id: value::LazyFunId, _: value::Budget<'_>) -> R<Option<Items<Value>>> {
+        self.inside_value(|| self.to_tuple(&Value::LazyFun(id)))
+            .inspect_err(|f| self.leaves_function(id, f))
+    }
+
+    fn fun_graph(&self, id: value::LazyFunId) -> Option<Value> {
+        self.lazy.funs.borrow()[id.0 as usize].graph().cloned()
+    }
+
+    fn fun_graph_copy(&self, id: value::LazyFunId) -> R<Value> {
+        let _guard = self.enter()?;
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        if let Some(graph) = pending.graph() {
+            return Ok(graph.clone());
+        }
+        if crate::load::diagnostic_has_effects(pending.entry().body, self.prog.hir.ops.defs()) {
+            return Err(Fault::unsupported(
+                "effects while reading a stored function for replay",
+            ));
+        }
+        self.build_graph(pending)
+    }
+
+    fn fun_print_copy(&self, id: value::LazyFunId) -> R<Value> {
+        let copy = self.lazy.funs.borrow()[id.0 as usize].clone();
+        self.alloc_lazy_fun(copy)
+    }
+
     fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
         self.materialize_fun(id)
             .inspect_err(|f| self.leaves_function(id, f))
     }
+
+    fn fun_for_message(&self, id: value::LazyFunId) -> R<Option<Value>> {
+        match self.materialize_fun(id) {
+            Ok(graph) => Ok(Some(graph)),
+            Err(f) if f.is_tlc_error() => {
+                let body = self.lazy.funs.borrow()[id.0 as usize].entry().body;
+                if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
+                    return Err(Fault::unsupported(
+                        "effects while formatting a lazy function",
+                    ));
+                }
+                self.caught_failure();
+                Ok(None)
+            }
+            Err(f) => Err(f),
+        }
+    }
+}
+
+/// Count the keys in a stored walk before normalization, not in the graph
+/// deduplicated for comparison. A walk of at most one key cannot reorder or repeat.
+fn short_key_walk(set: &Value) -> Option<usize> {
+    let keys = match set {
+        Value::Set(xs) => xs,
+        Value::Lazy(l) => match &**l {
+            Lazy::Unreduced(
+                xs,
+                _,
+                value::Origin::Diff(..) | value::Origin::Cap(..) | value::Origin::Enum,
+            ) => xs,
+            Lazy::Cup(a, b, _) => return short_key_walk(a)?.checked_add(short_key_walk(b)?),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (keys.len() <= 1 && keys.iter().all(value::can_reuse)).then_some(keys.len())
 }
 
 impl<'p> Machine<'p> {
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        let built = pending.materialize(|entry| {
+        if let Some(graph) = pending.graph() {
+            return Ok(graph.clone());
+        }
+        // a component of a product or record can contribute duplicate or reordered keys
+        let mut indexed = true;
+        for set in &pending.entry().sets {
+            if short_key_walk(set).is_some_and(|n| n <= 1) {
+                continue;
+            }
+            value::visit_lazy_values(set, &mut |l| {
+                indexed &= !value::unstable_walk(l);
+            });
+        }
+        let built = self.build_graph(pending)?;
+        self.lazy.funs.borrow()[id.0 as usize].converted(if indexed {
+            Conversion::Indexed(built.clone())
+        } else {
+            Conversion::WholeOnly(built.clone())
+        })?;
+        Ok(built)
+    }
+
+    fn build_graph(&self, pending: value::PendingFunction<LazyFunEntry<'p>>) -> R<Value> {
+        pending.materialize(|entry| {
             let budget = self.budget();
             // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
             // runtime error on non-enumerable domains or 32-bit product overflow
@@ -734,8 +890,6 @@ impl<'p> Machine<'p> {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }
             Ok(built)
-        })?;
-        self.lazy.funs.borrow()[id.0 as usize].mark_materialized();
-        Ok(built)
+        })
     }
 }
