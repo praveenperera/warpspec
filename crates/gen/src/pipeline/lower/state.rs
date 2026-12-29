@@ -969,8 +969,10 @@ impl Field {
                             words[run.pack_word] = words[run.pack_word].clone().bit_or(slice)?;
                         }
                     } else {
+                        let mut started = vec![false; pack.data_words()];
                         for (j, f) in elems.iter().enumerate().take(pack.cap as usize) {
                             let val = f.read(b, state, e, u)?;
+                            let val = b.share("elem", val)?;
                             let code = pack.elem.encode(&val)?;
                             let live =
                                 StagedVal::select(u64v(j as u64).lt(n.clone())?, code, u64v(0))?;
@@ -982,10 +984,16 @@ impl Field {
                             } else {
                                 live
                             };
-                            words[w] = words[w].clone().bit_or(shifted)?;
+                            let next = if started[w] {
+                                words[w].clone().bit_or(shifted)?
+                            } else {
+                                started[w] = true;
+                                shifted
+                            };
+                            words[w] = b.share("word", next)?;
                         }
                     }
-                    pack.assemble_words(n, words)?
+                    b.share("seq", pack.assemble_words(n, words)?)?
                 } else {
                     let mut parts = Vec::with_capacity(spec.cap as usize);
                     for j in 0..spec.cap as usize {
@@ -1131,7 +1139,7 @@ impl Field {
                     let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
                     if packed_seq_runs(elems, e, pack, u).is_none() {
                         for (j, f) in elems.iter().enumerate().take(pack.cap as usize) {
-                            let at = pack.get_const(v, j)?;
+                            let at = pack.get_const(b, v, j)?;
                             let past = StagedVal::u64(j as u64).ge(n.clone())?;
                             all = all.and(past.or(f.fits(b, &at, e, u)?)?)?;
                             all = b.share("fits", all)?;
@@ -1307,11 +1315,13 @@ impl Field {
                             f.clear(b, place)?;
                             continue;
                         }
-                        let at = pack.get_const(&v, j)?;
                         carry(|k| {
                             b.if_else(
                                 StagedVal::u64(j as u64).lt(n.clone())?,
-                                |b| k.hold(f.store(b, place, at, e, u)),
+                                |b| {
+                                    let at = pack.get_const(b, &v, j)?;
+                                    k.hold(f.store(b, place, at, e, u))
+                                },
                                 |b| f.clear(b, place),
                             )
                         })?;

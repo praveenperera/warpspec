@@ -98,19 +98,21 @@ Inv == /\ Len(q) <= 3
     let word_case = Case::new(
         "PackedWord",
         r#"EXTENDS Naturals, Sequences
-VARIABLES q, mode
-Init == q = <<>> /\ mode = "fill"
+VARIABLES q, mode, v
+Init == q = <<>> /\ mode = "fill" /\ v = 1
 Fill == /\ mode = "fill"
         /\ Len(q) < 21
-        /\ q' = Append(q, <<"read", (Len(q) % 3) + 1>>)
+        /\ q' = Append(q, <<"read", v>>)
+        /\ v' = (v % 3) + 1
         /\ mode' = IF Len(q) + 1 = 21 THEN "shift" ELSE "fill"
 Shift == /\ mode = "shift"
          /\ q' = Append(Tail(q), <<"write", 2>>)
+         /\ UNCHANGED v
          /\ mode' = "drain"
 Drain == /\ mode = "drain"
          /\ Len(q) > 0
          /\ q' = Tail(q)
-         /\ UNCHANGED mode
+         /\ UNCHANGED <<mode, v>>
 Next == Fill \/ Shift \/ Drain
 Inv == /\ Len(q) <= 21
        /\ (Len(q) >= 2 => Tail(q)[1] = q[2])
@@ -170,15 +172,196 @@ fn packed_queue_at_capacity_overflow_stops_cleanly() {
     let case = Case::new(
         "PackedCapOverflow",
         r#"EXTENDS Naturals, Sequences
-VARIABLES q, step
-Init == q = <<>> /\ step = 0
+VARIABLES q, step, k
+Init == q = <<>> /\ step = 0 /\ k = 0
 Next == /\ step < 20
         /\ step' = step + 1
-        /\ q' = Append(q, [k |-> step % 8, tag |-> IF step % 2 = 0 THEN "a" ELSE "b"])"#,
+        /\ k' = (k + 1) % 8
+        /\ q' = Append(q, [k |-> k, tag |-> IF k < 4 THEN "a" ELSE "b"])"#,
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
     // 21 distinct states (step 0..=20), 21 generated, depth 21
     case.stops(End::Pass, Some((21, 21, 21)), None);
+}
+
+#[test]
+fn tail_of_tuple_without_stored_sequence_matches_tlc() {
+    // No stored sequence exists: Tail(<<a, b, c>>) must reserve capacity >= 2 and never read 0.
+    let head_viol = Case::new(
+        "TailTupleHeadViol",
+        r#"EXTENDS Naturals, Sequences
+VARIABLES a, b, c
+Init == a = 0 /\ b = 0 /\ c = 0
+Next == a' \in 0..2 /\ b' \in 0..2 /\ c' = a
+Inv == Head(Tail(<<a, b, c>>)) /= 2"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let head_ran = head_viol.run();
+    let head_counts = head_ran.reference.counts.expect("tail tuple head counts");
+    assert_eq!(head_ran.reference.end, End::Violated("Inv".into()));
+    let head_model = head_viol.compiles(End::Violated("Inv".into()), head_counts);
+
+    let idx1_viol = Case::new(
+        "TailTupleIdx1Viol",
+        r#"EXTENDS Naturals, Sequences
+VARIABLES a, b, c
+Init == a = 0 /\ b = 0 /\ c = 0
+Next == a' \in 0..2 /\ b' \in 0..2 /\ c' = a
+Inv == Tail(<<a, b, c>>)[1] /= 2"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let idx1_ran = idx1_viol.run();
+    let idx1_counts = idx1_ran.reference.counts.expect("tail tuple idx1 counts");
+    assert_eq!(idx1_ran.reference.end, End::Violated("Inv".into()));
+    let idx1_model = idx1_viol.compiles(End::Violated("Inv".into()), idx1_counts);
+
+    let idx2_viol = Case::new(
+        "TailTupleIdx2Viol",
+        r#"EXTENDS Naturals, Sequences
+VARIABLES a, b, c
+Init == a = 0 /\ b = 0 /\ c = 0
+Next == a' \in 0..2 /\ b' \in 0..2 /\ c' = a
+Inv == Tail(<<a, b, c>>)[2] /= 2"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let idx2_ran = idx2_viol.run();
+    let idx2_counts = idx2_ran.reference.counts.expect("tail tuple idx2 counts");
+    assert_eq!(idx2_ran.reference.end, End::Violated("Inv".into()));
+    let idx2_model = idx2_viol.compiles(End::Violated("Inv".into()), idx2_counts);
+
+    // Branch joining a 1-tuple and Tail of a 3-tuple, plus direct Head=b and recursive Sum.
+    let branch_and_sum = Case::new(
+        "TailTupleBranchAndSum",
+        r#"EXTENDS Naturals, Sequences
+VARIABLES a, b, c
+RECURSIVE Sum(_)
+Sum(s) == IF s = <<>> THEN 0 ELSE Head(s) + Sum(Tail(s))
+Init == a = 0 /\ b = 0 /\ c = 0
+Next == a' \in 0..2 /\ b' \in 0..2 /\ c' = a
+Inv == /\ (LET t == IF a = 1 THEN <<a>> ELSE Tail(<<a, b, c>>) IN Len(t) \in 1..2)
+       /\ Head(Tail(<<a, b, c>>)) = b
+       /\ Sum(<<a, b, c>>) = a + b + c"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let bs_model = branch_and_sum.compiles(End::Pass, (27, 244, 3));
+
+    rustc_agrees(&[
+        &head_model,
+        &idx1_model,
+        &idx2_model,
+        bs_model.runs_on_gpus(),
+    ]);
+}
+
+#[test]
+fn temporary_elements_outside_state_range_do_not_overflow() {
+    let base = r#"EXTENDS Naturals, Sequences
+VARIABLES q, x
+Init == q = <<>> /\ x = 0
+Push == Len(q) < 3 /\ \E v \in 0..2 : q' = Append(q, v) /\ x' = v
+Pop  == Len(q) > 0 /\ q' = Tail(q) /\ x' = Head(q)
+Next == Push \/ Pop"#;
+    let invs = [
+        (
+            "TempAppendOor",
+            "Inv == Append(q, x + 100)[Len(q) + 1] = x + 100",
+        ),
+        (
+            "TempExceptOor",
+            "Inv == Len(q) > 0 => [q EXCEPT ![1] = @ + 50][1] = q[1] + 50",
+        ),
+        (
+            "TempConcatOor",
+            "Inv == (q \\o <<x + 7, x + 9>>)[Len(q) + 2] = x + 9",
+        ),
+        (
+            "TempFnCtorOor",
+            "Inv == LET f == [i \\in 1..Len(q) |-> q[i] + 10] IN Len(q) > 0 => f[1] = q[1] + 10",
+        ),
+        (
+            "TempTailTupleOor",
+            "Inv == Head(Tail(<<x, x + 5, x + 6>>)) = x + 5",
+        ),
+        (
+            "TempSetMapOor",
+            "Inv == \\A r \\in {Append(s, x + 3) : s \\in {q, <<x>>}} : r[Len(r)] = x + 3",
+        ),
+    ];
+    let mut models = Vec::new();
+    for (name, inv) in invs {
+        let case = Case::new(
+            name,
+            &format!("{base}\n{inv}"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        models.push(case.compiles(End::Pass, (66, 181, 5)));
+    }
+
+    // Queue of {"a", "b"} to which a variable holding "y" or "z" is appended
+    let str_case = Case::new(
+        "TempExtraStrAtoms",
+        r#"EXTENDS Naturals, Sequences
+VARIABLES q, extra
+Init == q = <<>> /\ extra = "y"
+Push == Len(q) < 2 /\ \E s \in {"a", "b"} : q' = Append(q, s) /\ extra' = IF extra = "y" THEN "z" ELSE "y"
+Pop  == Len(q) > 0 /\ q' = Tail(q) /\ UNCHANGED extra
+Next == Push \/ Pop
+Inv  == Append(q, extra)[Len(q) + 1] = extra"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let str_ran = str_case.run();
+    let str_counts = str_ran.reference.counts.expect("str counts");
+    assert_eq!(str_ran.reference.end, End::Pass);
+    let str_model = str_case.compiles(End::Pass, str_counts);
+    models.push(str_model);
+
+    let refs: Vec<&Compiled> = models.iter().collect();
+    rustc_agrees(&refs);
+}
+
+#[test]
+fn unknown_length_temporaries_reserve_full_capacity() {
+    let base = r#"EXTENDS Naturals, Sequences
+VARIABLES q, x
+Init == q = <<>> /\ x = 0
+Push == Len(q) < 3 /\ \E v \in 0..2 : q' = Append(q, v) /\ x' = v
+Pop  == Len(q) > 0 /\ q' = Tail(q) /\ x' = Head(q)
+Next == Push \/ Pop"#;
+    let cases = [
+        (
+            "UnknownLenQuant",
+            r#"Inv == \A s \in {q \o q, q} : Len(Append(s, 1)) \in {Len(q) + 1, 2 * Len(q) + 1}"#,
+        ),
+        (
+            "UnknownLenRecExcept",
+            r#"Inv == LET r == [a |-> q \o q, b |-> x] IN Len(Append([r EXCEPT !.b = 1].a, 1)) = 2 * Len(q) + 1"#,
+        ),
+        (
+            "UnknownLenChoose",
+            r#"Inv == LET s == CHOOSE t \in {q \o q, q \o q \o q} : Len(t) = 3 * Len(q) IN Len(Append(s, 2)) = 3 * Len(q) + 1"#,
+        ),
+        (
+            "UnknownLenSubSeq",
+            r#"Inv == \A s \in {SubSeq(q \o q, 1, n) : n \in 0..(2 * Len(q))} : Len(Append(s, 1)) = Len(s) + 1"#,
+        ),
+        (
+            "UnknownLenRecAcc",
+            r#"RECURSIVE Grow(_, _)
+Grow(n, s) == IF n = 0 THEN s ELSE Grow(n - 1, Append(s, 1))
+Inv == Len(Grow(4, q)) = Len(q) + 4"#,
+        ),
+    ];
+    let mut models = Vec::new();
+    for (name, inv) in cases {
+        let case = Case::new(
+            name,
+            &format!("{base}\n{inv}"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        models.push(case.compiles(End::Pass, (66, 181, 5)));
+    }
+    let refs: Vec<&Compiled> = models.iter().collect();
+    rustc_agrees(&refs);
 }
 
 #[test]

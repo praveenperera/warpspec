@@ -1956,6 +1956,10 @@ impl<'m> Ctx<'m> {
                 if fspec.cap > tspec.cap {
                     self.guard_fail(b, len.clone().le(u64v(u64::from(tspec.cap)))?, None)?;
                 }
+                if fspec.cap == 0 || tspec.cap == 0 {
+                    self.guard_fail(b, len.eq(u64v(0))?, None)?;
+                    return Ok(rep.zero(u)?);
+                }
                 let esort = if let Sort::Seq(e) = sort {
                     e.as_ref()
                 } else {
@@ -2010,7 +2014,7 @@ impl<'m> Ctx<'m> {
                 let mut parts = Vec::with_capacity(ts.len());
                 for (i, tr) in ts.iter().enumerate() {
                     let item = match fspec.pack {
-                        Some(fid) => u.seq_pack(fid).get_const(&src, i)?,
+                        Some(fid) => u.seq_pack(fid).get_const(b, &src, i)?,
                         None => src.clone().field(1)?.index(u64v(i as u64))?,
                     };
                     parts.push(self.coerce_in(b, item, fe, esort, tr)?);
@@ -2736,54 +2740,156 @@ impl<'m> Ctx<'m> {
                 },
                 CoreUnOp::Head => {
                     let vrep = self.rep_of(v)?;
-                    if let Rep::Tuple(rs) = &vrep {
-                        if rs.is_empty() {
-                            return Ok(rep.zero(u)?);
+                    match &vrep {
+                        Rep::Tuple(rs) => {
+                            if rs.is_empty() {
+                                return self.l.no("Head of an empty tuple");
+                            }
+                            let tv = self.operand_in(b, v, &vrep)?;
+                            let first = tv.field(0)?;
+                            let vsort = sorts::of(v);
+                            let first_sort = if let Sort::Tuple(ts) = &vsort
+                                && let Some(slot) = ts.first()
+                            {
+                                slot.clone()
+                            } else {
+                                sorts::apply(&vsort)
+                            };
+                            self.coerce_in(b, first, &rs[0], &first_sort, rep)
                         }
-                        let tv = self.operand_in(b, v, &vrep)?;
-                        let first = tv.field(0)?;
-                        return self.coerce_in(b, first, &rs[0], &sorts::apply(&sorts::of(v)), rep);
-                    }
-                    let r = self.seq_rep(v, rep)?;
-                    let Rep::Seq(_, spec) = &r else {
-                        return bug("a sequence form that is no sequence");
-                    };
-                    if spec.cap == 0 {
-                        return Ok(rep.zero(u)?);
-                    }
-                    // the check before it rules out the empty sequence
-                    let sv = self.operand_in(b, v, &r)?;
-                    match spec.pack {
-                        Some(id) => Ok(u.seq_pack(id).head(&sv)?),
-                        None => Ok(sv.field(1)?.index(u64v(0))?),
+                        Rep::Seq(e, spec) => {
+                            if spec.cap == 0 {
+                                return self.l.no("Head of a sequence that holds no element");
+                            }
+                            // the check before it rules out the empty sequence
+                            let sv = self.operand_in(b, v, &vrep)?;
+                            let head = match spec.pack {
+                                Some(id) => u.seq_pack(id).head(b, &sv)?,
+                                None => sv.field(1)?.index(u64v(0))?,
+                            };
+                            self.coerce_in(b, head, e, &sorts::apply(&sorts::of(v)), rep)
+                        }
+                        Rep::Handle
+                        | Rep::Bool
+                        | Rep::Int
+                        | Rep::Atom(_)
+                        | Rep::Set(_)
+                        | Rep::Mask(_)
+                        | Rep::Members(..)
+                        | Rep::Record(_)
+                        | Rep::Variants(_)
+                        | Rep::Fun(..) => {
+                            self.l.no("Head of a value that is no represented sequence")
+                        }
                     }
                 }
                 CoreUnOp::Tail => {
-                    let r = self.seq_rep(v, rep)?;
-                    let Rep::Seq(e, spec) = &r else {
-                        return bug("a sequence form that is no sequence");
-                    };
-                    let sv = self.operand_in(b, v, &r)?;
-                    if spec.cap == 0 {
-                        return Ok(sv);
+                    let vrep = self.rep_of(v)?;
+                    match &vrep {
+                        Rep::Tuple(rs) => {
+                            if rs.is_empty() {
+                                return self.l.no("Tail of an empty tuple");
+                            }
+                            let tup = self.operand_in(b, v, &vrep)?;
+                            let tv = b.share("tup", tup)?;
+                            let vsort = sorts::of(v);
+                            let slot_sort = |j: usize| -> Sort {
+                                if let Sort::Tuple(ts) = &vsort
+                                    && let Some(slot) = ts.get(j)
+                                {
+                                    slot.clone()
+                                } else {
+                                    sorts::apply(&vsort)
+                                }
+                            };
+                            match rep {
+                                Rep::Seq(e, spec) => {
+                                    if rs.len() - 1 > spec.cap as usize {
+                                        return self
+                                            .l
+                                            .no("Tail of a tuple longer than its target sequence");
+                                    }
+                                    let mut parts = Vec::with_capacity(rs.len() - 1);
+                                    for (j, r) in rs.iter().enumerate().skip(1) {
+                                        let part = tv.clone().field(super::rep::index(j)?)?;
+                                        parts.push(self.coerce_in(b, part, r, &slot_sort(j), e)?);
+                                    }
+                                    match spec.pack {
+                                        Some(id) => {
+                                            u.seq_pack(id).pack_elems(b, &parts, &|b, ok| {
+                                                self.guard_fail(b, ok, None)
+                                            })
+                                        }
+                                        None => Ok(Rep::seq(e, spec.cap, parts, u)?),
+                                    }
+                                }
+                                Rep::Tuple(out_rs) if out_rs.len() == rs.len() - 1 => {
+                                    let mut parts = Vec::with_capacity(out_rs.len());
+                                    for (j, (r, out_r)) in rs.iter().skip(1).zip(out_rs).enumerate()
+                                    {
+                                        let part = tv.clone().field(super::rep::index(j + 1)?)?;
+                                        parts.push(self.coerce_in(
+                                            b,
+                                            part,
+                                            r,
+                                            &slot_sort(j + 1),
+                                            out_r,
+                                        )?);
+                                    }
+                                    Ok(StagedVal::tuple(parts))
+                                }
+                                Rep::Handle
+                                | Rep::Bool
+                                | Rep::Int
+                                | Rep::Atom(_)
+                                | Rep::Set(_)
+                                | Rep::Mask(_)
+                                | Rep::Members(..)
+                                | Rep::Tuple(_)
+                                | Rep::Record(_)
+                                | Rep::Variants(_)
+                                | Rep::Fun(..) => self.l.no("Tail in another form"),
+                            }
+                        }
+                        Rep::Seq(e, spec) => {
+                            if spec.cap == 0 {
+                                return self.l.no("Tail of a sequence that holds no element");
+                            }
+                            let sv = self.operand_in(b, v, &vrep)?;
+                            let tailed = if let Some(id) = spec.pack {
+                                u.seq_pack(id).tail(b, &sv)?
+                            } else {
+                                let s = b.let_val("tail", sv)?;
+                                let n = b.share("len", s.get().field(0)?)?;
+                                // the check before it rules out the empty sequence, and the length
+                                // never wraps whatever it proved
+                                b.if_then(n.clone().gt(u64v(0))?, |b| {
+                                    let last = b.share("last", n.wrapping_sub(u64v(1))?)?;
+                                    b.for_range_val("i", u64v(0), last.clone(), |b, i| {
+                                        let val = (s.get().field(1)?)
+                                            .index(i.clone().wrapping_add(u64v(1))?)?;
+                                        b.assign(s.place().field(1)?.index(i)?, val)
+                                    })?;
+                                    b.assign(s.place().field(1)?.index(last.clone())?, e.zero(u)?)?;
+                                    b.assign(s.place().field(0)?, last)
+                                })?;
+                                s.get()
+                            };
+                            self.coerce_in(b, tailed, &vrep, &sorts::of(v), rep)
+                        }
+                        Rep::Handle
+                        | Rep::Bool
+                        | Rep::Int
+                        | Rep::Atom(_)
+                        | Rep::Set(_)
+                        | Rep::Mask(_)
+                        | Rep::Members(..)
+                        | Rep::Record(_)
+                        | Rep::Variants(_)
+                        | Rep::Fun(..) => {
+                            self.l.no("Tail of a value that is no represented sequence")
+                        }
                     }
-                    if let Some(id) = spec.pack {
-                        return Ok(u.seq_pack(id).tail(b, &sv)?);
-                    }
-                    let s = b.let_val("tail", sv)?;
-                    let n = b.share("len", s.get().field(0)?)?;
-                    // the check before it rules out the empty sequence, and the length never
-                    // wraps whatever it proved
-                    b.if_then(n.clone().gt(u64v(0))?, |b| {
-                        let last = b.share("last", n.wrapping_sub(u64v(1))?)?;
-                        b.for_range_val("i", u64v(0), last.clone(), |b, i| {
-                            let v = (s.get().field(1)?).index(i.clone().wrapping_add(u64v(1))?)?;
-                            b.assign(s.place().field(1)?.index(i)?, v)
-                        })?;
-                        b.assign(s.place().field(1)?.index(last.clone())?, e.zero(u)?)?;
-                        b.assign(s.place().field(0)?, last)
-                    })?;
-                    Ok(s.get())
                 }
             },
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),
@@ -3417,6 +3523,25 @@ impl<'m> Ctx<'m> {
                     });
                 }
                 if let (Ok(rx), Ok(ry)) = (self.rep_of(x), self.rep_of(y)) {
+                    let is_empty_seq = |v: &CoreVal| matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Seq(xs) if xs.is_empty()));
+                    let empty_cmp = match (&rx, &ry) {
+                        (Rep::Seq(_, spec), _) if is_empty_seq(y) => Some((x, &rx, *spec)),
+                        (_, Rep::Seq(_, spec)) if is_empty_seq(x) => Some((y, &ry, *spec)),
+                        _ => None,
+                    };
+                    if let Some((sv_in, srep, spec)) = empty_cmp {
+                        let sv = self.operand_in(b, sv_in, srep)?;
+                        let len = match spec.pack {
+                            Some(id) => self.u().seq_pack(id).len(&sv)?,
+                            None => sv.field(0)?,
+                        };
+                        let same = len.eq(u64v(0))?;
+                        return Ok(if op == O::Eq {
+                            same
+                        } else {
+                            same.logical_not()?
+                        });
+                    }
                     let seq_tup = match (&rx, &ry) {
                         (Rep::Seq(e, spec), Rep::Tuple(ts))
                             if spec.pack.is_some() && ts.iter().all(|t| t == e.as_ref()) =>
@@ -3441,7 +3566,7 @@ impl<'m> Ctx<'m> {
                             let tv = b.share("eq_tup", tv_val)?;
                             let mut same = pack.len(&sv)?.eq(u64v(ts.len() as u64))?;
                             for i in 0..ts.len() {
-                                let a = pack.get_const(&sv, i)?;
+                                let a = pack.get_const(b, &sv, i)?;
                                 let c = tv.clone().field(super::rep::index(i)?)?;
                                 same = same.and(eq(b, elem_rep, &a, &c, self.u())?)?;
                             }
@@ -3770,7 +3895,7 @@ impl<'m> Ctx<'m> {
             },
             Rep::Seq(e, spec) => {
                 if spec.cap == 0 {
-                    return Ok(rep.zero(self.u())?);
+                    return self.l.no("indexing a sequence that holds no element");
                 }
                 if **e != *rep {
                     return self.l.no("a sequence's element in another form");
@@ -4037,41 +4162,6 @@ impl<'m> Ctx<'m> {
 }
 
 impl Ctx<'_> {
-    /// The sequence form of a sequence operand, a tuple's taken as the sequence of its parts
-    fn seq_rep(&self, v: &CoreVal, target: &Rep) -> LR<Rep> {
-        match self.rep_of(v)? {
-            r @ Rep::Seq(..) => Ok(r),
-            Rep::Tuple(rs) if rs.windows(2).all(|w| w[0] == w[1]) && !rs.is_empty() => {
-                if let Rep::Seq(_, spec) = target
-                    && rs.len() <= spec.cap as usize
-                {
-                    return Ok(target.clone());
-                }
-                let cap = self
-                    .u()
-                    .seq_cap
-                    .max(u32::try_from(rs.len()).unwrap_or(u32::MAX));
-                Ok(Rep::Seq(
-                    Box::new(rs[0].clone()),
-                    super::rep::SeqSpec::unpacked(cap),
-                ))
-            }
-            Rep::Handle
-            | Rep::Bool
-            | Rep::Int
-            | Rep::Atom(_)
-            | Rep::Set(_)
-            | Rep::Mask(_)
-            | Rep::Members(..)
-            | Rep::Tuple(_)
-            | Rep::Record(_)
-            | Rep::Variants(_)
-            | Rep::Fun(..) => self
-                .l
-                .no("a sequence operation on a value that is no represented sequence"),
-        }
-    }
-
     /// `Append(x, y)`: a sequence one longer, which stops with an encoding error past the
     /// longest a register holds
     fn append(

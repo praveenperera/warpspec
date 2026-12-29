@@ -237,7 +237,7 @@ impl Ctx<'_> {
                 let mut parts = Vec::with_capacity(ts.len());
                 for (i, tr) in ts.iter().enumerate() {
                     let item = match fspec.pack {
-                        Some(fid) => u.seq_pack(fid).get_const(&x, i)?,
+                        Some(fid) => u.seq_pack(fid).get_const(b, &x, i)?,
                         None => x.clone().field(1)?.index(u64v(i as u64))?,
                     };
                     parts.push(self.recast(b, fe, item, tr, site)?);

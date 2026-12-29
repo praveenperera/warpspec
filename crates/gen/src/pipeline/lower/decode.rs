@@ -697,7 +697,7 @@ impl Visit<'_> {
                     let pack = u.seq_pack(id);
                     let n = b.let_val("len", pack.len(&x)?)?;
                     for j in 0..spec.cap as usize {
-                        let elem = pack.get_const(&x, j)?;
+                        let elem = pack.get_const(b, &x, j)?;
                         let shown = u64v(j as u64).lt(n.get())?;
                         carry(|held| b.if_then(shown, |b| held.hold(self.rep(b, elem, e))))?;
                     }
