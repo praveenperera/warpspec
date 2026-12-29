@@ -1,0 +1,44 @@
+name: Prepare and measure Arena
+description: Use the same Arena checkout and frozen leaderboard for every track
+inputs:
+  arena_ref:
+    description: Arena revision
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        repository: soasme/tlaplus-arena
+        ref: ${{ inputs.arena_ref == 'eef74ee0b695' && 'eef74ee0b695267129a37010a92fe118b7d668d1' || inputs.arena_ref }}
+        path: arena
+        persist-credentials: false
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        repository: soasme/tlaplus-arena
+        ref: 0b56580aac5bb032eb36c78cd5fb451074b87496
+        path: board
+        sparse-checkout: results
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+      with:
+        enable-cache: false
+    - if: github.job != 'summarize'
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+      with:
+        distribution: temurin
+        java-version: "25"
+    - if: github.job != 'summarize'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: binary
+        path: binary
+    - if: github.job != 'summarize'
+      shell: bash
+      run: bash scripts/arena_benchmark/run.sh
+    - if: always() && github.job != 'summarize'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ github.job }}
+        path: output/
+        if-no-files-found: error

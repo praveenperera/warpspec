@@ -1,0 +1,148 @@
+name: Arena benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: WarpSpec branch, tag or commit
+        type: string
+        required: true
+        default: master
+      arena_ref:
+        description: Arena tag or full commit matching the pinned corpus
+        type: string
+        required: true
+        default: eef74ee0b695
+      run_conformance:
+        description: Run both ranked tracks, examples and coverage
+        type: boolean
+        default: true
+      run_timing:
+        description: Measure both Manyan releases, TLC and WarpSpec on one VM
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arena-benchmark-${{ github.run_id }}
+
+env:
+  CUDA_VISIBLE_DEVICES: ""
+  WARPSPEC_NO_GPU: "1"
+  CARGO_BUILD_JOBS: "4"
+  RUST_TEST_THREADS: "4"
+  RAYON_NUM_THREADS: "4"
+
+jobs:
+  build-warpspec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - run: |
+          unset CARGO_TARGET_DIR
+          cargo build --locked --release --bin warpspec
+          mkdir binary
+          cp target/release/warpspec binary/
+          git log -1 --format='commit %H' | tee binary/VERSION
+          cd binary
+          sha256sum warpspec | tee SHA256
+          ./warpspec --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: binary
+          path: binary/
+          if-no-files-found: error
+
+  conformance-pbt:
+    needs: build-warpspec
+    if: inputs.run_conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/arena_benchmark
+      - uses: ./scripts/arena_benchmark
+        with:
+          arena_ref: ${{ inputs.arena_ref }}
+
+  conformance-gbt:
+    needs: build-warpspec
+    if: inputs.run_conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/arena_benchmark
+      - uses: ./scripts/arena_benchmark
+        with:
+          arena_ref: ${{ inputs.arena_ref }}
+
+  examples-and-coverage:
+    needs: build-warpspec
+    if: inputs.run_conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/arena_benchmark
+      - uses: ./scripts/arena_benchmark
+        with:
+          arena_ref: ${{ inputs.arena_ref }}
+
+  side-by-side-timing-and-engines:
+    needs: build-warpspec
+    if: inputs.run_timing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/arena_benchmark
+      - uses: ./scripts/arena_benchmark
+        with:
+          arena_ref: ${{ inputs.arena_ref }}
+
+  summarize:
+    needs: [build-warpspec, conformance-pbt, conformance-gbt, examples-and-coverage, side-by-side-timing-and-engines]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/arena_benchmark
+      - uses: ./scripts/arena_benchmark
+        with:
+          arena_ref: ${{ inputs.arena_ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: artifacts
+      - working-directory: arena
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          uv sync --frozen --no-dev
+          .venv/bin/python ../scripts/arena_benchmark/summary.py
+          cat ../report/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: arena-report
+          path: report/
+          if-no-files-found: error
