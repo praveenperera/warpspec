@@ -182,6 +182,56 @@ last 1 through 4 bits of one word and the first 0 through 4 bits of the next.
 The lower bound and value are arbitrary signed 64-bit integers whose
 difference fits the field. Each masked write must preserve both other fields.
 
+## Raw set entries and growth
+
+Run the [Kani workflow](../.github/workflows/kani.yml) checks with Kani
+0.68.0 and CBMC 6.11.0. To run only the entry proofs locally, use
+
+```sh
+unset CARGO_TARGET_DIR
+cargo kani -p warpspec-value --harness entries::proofs
+cargo kani -p warpspec-gen --harness entries::proofs
+```
+
+TLC checks `-maxSetSize` when a full `ValueVec` needs another slot. At
+bound 10, `{1,1,1,1,1,1,1,1,1,1,1}` fits its preallocated vector.
+`{1 : i \in 1..11}` evaluates the eleventh body and then fails to grow,
+even though the two expressions have the same mathematical members.
+Replacing the body with `1 \div (11-i)` raises division by zero first.
+
+- `warpspec_value::entries::Allocation::start` selects the literal length
+  or `VALUE_VEC_INITIAL` (10). `append_growth` checks `ValueVec::append`,
+  `ValueVec::limit` and `kind::value_vec_limit` against unsigned 128-bit
+  arithmetic for arbitrary 64-bit counts, capacities and bounds. The count
+  fits the capacity, which is at least the initial allocation. The check
+  includes full and spare capacity above the bound, zero capacity, overflow
+  and TLC's preferred array length of 2,147,483,639. `literal_vs_growing`
+  checks the two eleven-entry constructions at bound 10 (unwind 13).
+- In `warpspec-gen`, `pipeline::specialize::entries::proofs` checks
+  `union_entries`, `intersection_entries` and `difference_entries` through
+  `copy_entries`, used by `Spec::combine_sets` for statically listed operands
+  whose copies may exceed the limit. The receiver can be raw or already
+  normalized. Union enumerates distinct right members after the receiver
+  copies. An empty receiver returns the right operand in its prior form.
+- `set_map` and `set_filter` call `warpspec_value::entries::{map, filter}`,
+  the traversal functions used by `canon::ops::{map, filter}`. Their
+  append callback uses `ValueVec::append`. Body results can repeat,
+  each predicate can pass or fail, and any one evaluation can fault.
+
+The five stream proofs use unwind 14, zero to twelve events, three ordered
+atoms and bounds 1, 9, 10 and 11. Each input list has at most twelve entries.
+For union the receiver copies plus enumerated right members total at most
+twelve. An independent list fold compares the ordered successful prefix,
+the sequence of evaluations, probes and appends, the first stop and the
+normalized members. Covers require success, growth failure, prior
+normalization, empty union and a body fault at the growth boundary.
+
+The proofs assume a selected reducible receiver and total membership on
+comparable atoms. They model normalization with a presence table and atom
+mask. They exclude the sorting implementation, alias and cache history,
+lazy-set evaluation, allocation failures, JVM array limits, dynamic
+compiler analysis, generated instructions and execution of TLA+ bodies.
+
 ## Register representation joins
 
 Run `cargo kani -p warpspec-gen` with Kani 0.68.0 and CBMC 6.11.0.
