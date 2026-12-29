@@ -81,14 +81,6 @@ impl<'a> CallBindings<'a> {
                 .find_map(|key| self.bodies.get(key).copied())
         })
     }
-
-    /// Whether a call could take its level from a different definition
-    pub(super) fn has_replacements(&self) -> bool {
-        self.declarations
-            .values()
-            .chain(self.bodies.values())
-            .any(|binding| matches!(binding, Binding::Definition(_)))
-    }
 }
 
 /// A config entry names a definition, not a call in the root module

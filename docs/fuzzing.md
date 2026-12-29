@@ -249,7 +249,11 @@ Deterministic breadth-first checks compare every variable in every state, from t
 
 Replay resolves calls by declaration and definition body, not by spelling alone. Global bindings apply to the root declaration. Scoped bindings follow the body through `EXTENDS` and `INSTANCE`. For example, `P <- [Inner] Q` can affect `I!P` and calls inside `Inner`, but a global replacement of a copy in the root does not change calls to the original declaration. Global bindings take priority over scoped ones. Within each scope, replacements take priority over values and the last entry of each kind wins.
 
-Replay follows replacements before treating a property as an initial-state check: a replacement can introduce a temporal formula. If replay cannot express a required check through an instance, it reports that validation is unavailable. Like TLC, replay requires definitions for `INIT`, `NEXT` and `SPECIFICATION`, even for a lasso. A global value for a constraint, invariant or property must be `TRUE`.
+Replay classifies properties after applying replacements. A replacement can turn a state predicate into a temporal formula or turn the operand of `[]` into a state predicate that TLC checks at every state. The level calculation includes operator arguments, quantifier bounds and `LET` definitions. Replay keeps these state checks as boxed properties because TLC checks the static level of a configured `INVARIANT` before it applies replacements.
+
+A replacement of `I!P` itself takes effect before the instance substitutions. A replacement inside `P` keeps the substitutions. For example, with `I == INSTANCE Base WITH x <- y`, an inner replacement can check `y` instead of the root variable `x`. When replay cannot express that check or the next-state action with the same substitutions, it reports validation as unavailable. This applies to both finite traces and lassos.
+
+Like TLC, replay requires definitions for `INIT`, `NEXT` and `SPECIFICATION`, even for a lasso. A global value for a constraint, invariant or property must be `TRUE`.
 
 Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 
