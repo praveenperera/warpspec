@@ -89,7 +89,7 @@
 //! }
 //! ```
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
@@ -165,6 +165,7 @@ pub trait Phase: sealed::Phase {}
 
 /// Startup is done and the search has not begun
 pub struct Ready<'run> {
+    strings: OnceCell<SearchStrings>,
     walk: Option<crate::WalkPlan>,
     started: Box<Started<'run>>,
     snapshot: Result<Arc<StartupSnapshot>, CompileDecline>,
@@ -495,6 +496,7 @@ fn begin<'run, C: RunGrant, T>(
         start,
         output,
         phase: Ready {
+            strings: OnceCell::new(),
             started,
             snapshot,
             walk,
@@ -583,7 +585,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     fn finish_walk(self, evidence: Option<crate::simulate::Evidence>) -> Result<FinalReport, Stop> {
         let m = &self.m;
         let strings = match &evidence {
-            Some(_) => SearchStrings::compiled(m),
+            Some(_) => self.compiled_strings().clone(),
             None => SearchStrings::Available,
         };
         let Some(mut context) = m.search.walk.get() else {
@@ -621,6 +623,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             seconds: found.stats.seconds,
             ..Default::default()
         };
+        strings.admit_trace(&found.verdict)?;
         let finalized = crate::finalize::finish_walk(m, &found, strings)?;
         let result = Ok((
             (found.verdict, stats, found.trace, None, None, None),
@@ -715,11 +718,22 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.prog.plan.alias.is_some()
     }
 
-    /// Whether a finalizer can observe string ranks absent from a compiled claim.
+    fn compiled_strings(&self) -> &SearchStrings {
+        self.phase
+            .strings
+            .get_or_init(|| SearchStrings::compiled(&self.m))
+    }
+
+    /// Whether a trace or finalizer can observe string ranks absent from a compiled claim.
     pub fn finalizers_need_search_strings(&self) -> bool {
+        matches!(self.compiled_strings(), SearchStrings::Missing { .. })
+    }
+
+    /// Whether a compiled witness would need ranks that its decoder cannot recover.
+    pub fn trace_needs_search_strings(&self) -> bool {
         matches!(
-            SearchStrings::compiled(&self.m),
-            SearchStrings::MissingFor(_)
+            self.compiled_strings(),
+            SearchStrings::Missing { trace: true, .. }
         )
     }
 
@@ -881,7 +895,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
         let strings = match evidence {
-            SearchInput::Compiled(_) => SearchStrings::compiled(&self.m),
+            SearchInput::Compiled(_) => self.compiled_strings().clone(),
             _ => SearchStrings::Available,
         };
         let finalizing = Finalizers::for_search(prog, strings.clone()).map(Finalizing::new);
@@ -958,6 +972,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             ),
         };
         let (found, ending) = settle_result(&self.m, &self.limits, r)?;
+        strings.admit_trace(&found.0)?;
         let registers = match unused_registers {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunRegisters {

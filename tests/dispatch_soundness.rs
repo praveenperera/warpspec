@@ -39,7 +39,7 @@ fn check(dir: &Path, body: &str, cfg: &str, cpu: &str, options: &[&str], exit: i
 }
 
 #[test]
-fn a_declined_initial_check_respects_the_requested_engine() {
+fn initial_errors_before_a_search_name_no_backend() {
     let dir = tempfile::tempdir().unwrap();
     for (body, cfg, total) in [
         (
@@ -65,8 +65,10 @@ Inv == "a" \in (Left \cup Right)"#,
     ] {
         for cpu in ["jit", "rustc"] {
             for flags in [&[][..], &["--compact", "32", "--skip-liveness"]] {
-                let v = check(dir.path(), body, cfg, cpu, flags, 1);
-                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+                let v = check(dir.path(), body, cfg, cpu, flags, 75);
+                assert_eq!(v["result"], "error");
+                assert!(v["cpu_backend"].is_null(), "{v}");
+                assert_eq!(counts(&v), (total, total, total));
                 assert!(v["tier0"].is_null(), "{v}");
             }
         }
@@ -82,6 +84,29 @@ Inv == "a" \in (Left \cup Right)"#,
                 assert!(v["trace"].is_null());
             }
         }
+    }
+}
+
+#[test]
+fn a_lazy_function_only_fails_when_init_selects_the_bad_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+Variant(tag, val) == [t \in {tag} |-> val]
+Get(tag, v, d) == IF tag \in DOMAIN v THEN v[tag] ELSE d
+V == Get("A", Variant("B", CASE FALSE -> <<0>>), <<1,2,3>>)
+Init == x = LET r[t \in {V}] == Len(t) IN r[<<1,2,3>>]
+Next == UNCHANGED x"#;
+    let error = body.replace(r#"Get("A""#, r#"Get("B""#);
+    for cpu in ["jit", "rustc"] {
+        let v = check(dir.path(), body, "", cpu, &[], 0);
+        assert_eq!(v["cpu_backend"], cpu);
+        assert_eq!(counts(&v), (1, 2, 1));
+        let v = check(dir.path(), &error, "", cpu, &[], 75);
+        assert_eq!(v["result"], "error");
+        assert_eq!(v["error"]["kind"], "init_evaluation");
+        assert_eq!(counts(&v), (0, 0, 0));
+        assert!(v["cpu_backend"].is_null() && v["trace"].is_null(), "{v}");
     }
 }
 
@@ -131,6 +156,23 @@ fn postconditions_use_the_search_string_order_or_stop_before_printing() {
                 json!([format!(r#"<<"{name}", <<"z1", "a1">>>>"#)])
             );
         }
+        let out = warpspec(&["check", "M.tla", "--threads", "1", "--json"])
+            .current_dir(dir.path())
+            .args(mode)
+            .output()
+            .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(v["cpu_backend"], "interp");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
+        assert_eq!(
+            v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+            "{v}"
+        );
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!([format!(r#"<<"{name}", <<"z1", "a1">>>>"#)])
+        );
     }
     for cpu in ["jit", "rustc"] {
         let numeric = format!("{STRINGS}\nPost == TLCGet(\"distinct\") = 2 /\\ PrintT(2)");
@@ -138,6 +180,115 @@ fn postconditions_use_the_search_string_order_or_stop_before_printing() {
         assert_eq!(v["cpu_backend"], cpu);
         assert_eq!(counts(&v), (2, 3, 2));
         assert_eq!(v["postcondition"]["printed"], json!(["2"]));
+    }
+}
+
+#[test]
+fn both_alias_and_plain_trace_keep_strings_from_other_branches_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"EXTENDS Naturals, Sequences, SequencesExt, TLC
+VARIABLES n, x, s
+Init == n \in {1, 2} /\ x = "q" /\ s = {}
+Off == n = 1 /\ n' = 3 /\ x' = "a" \o "1" /\ s' = {}
+On == n = 2 /\ n' = 4 /\ x' = "z" \o "1" /\ s' = {"z" \o "1", "a" \o "1"}
+Next == Off \/ On
+Inv == n # 4
+Row == [x |-> x, str |-> ToString(s)]"#;
+    for (alias, first, last) in [
+        (
+            "ALIAS Row",
+            json!({"x":"q", "str":"{}"}),
+            json!({"x":"z1", "str":r#"{"a1", "z1"}"#}),
+        ),
+        (
+            "",
+            json!({"n":2,"s":[],"x":"q"}),
+            json!({"n":4,"s":["a1","z1"],"x":"z1"}),
+        ),
+    ] {
+        let cfg = format!("INVARIANT Inv\nCHECK_DEADLOCK FALSE\n{alias}");
+        for cpu in ["jit", "rustc"] {
+            let v = check(dir.path(), body, &cfg, cpu, &[], 1);
+            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        }
+        for cpu in ["auto", "interp"] {
+            let v = check(dir.path(), body, &cfg, cpu, &[], 12);
+            assert_eq!(v["cpu_backend"], "interp");
+            assert_eq!(v["violation"]["property"], "Inv");
+            assert_eq!(counts(&v), (4, 4, 2));
+            assert_eq!(v["trace"].as_array().unwrap().len(), 2);
+            assert_eq!(v["trace"][0]["vars"], first);
+            assert_eq!(v["trace"][1]["vars"], last);
+        }
+    }
+}
+
+#[test]
+fn integer_queue_updates_keep_the_compiled_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r"EXTENDS Naturals, Sequences
+CONSTANT P
+VARIABLES q, n
+Init == q = [p \in P |-> <<>>] /\ n = 0
+Send(p) == n < 4 /\ q' = [q EXCEPT ![p] = Append(@, n)] /\ n' = n + 1
+Recv(p) == q[p] # <<>> /\ q' = [q EXCEPT ![p] = Tail(@)] /\ n' = n
+Next == \E p \in P : Send(p) \/ Recv(p)
+Inv == \E p \in P : Len(q[p]) < 2
+Row == [q |-> q, lens |-> [p \in P |-> Len(q[p])]]";
+    let cfg = "CONSTANT P = {1, 2}\nINVARIANT Inv\nALIAS Row\nCHECK_DEADLOCK FALSE";
+    let spill = dir.path().join("spill");
+    for (cpu, flags) in [
+        ("jit", &[][..]),
+        ("rustc", &[]),
+        ("auto", &["--compact", "32"]),
+        ("auto", &["--spill", spill.to_str().unwrap()]),
+        ("auto", &[]),
+    ] {
+        let v = check(dir.path(), body, cfg, cpu, flags, 12);
+        assert_eq!(v["cpu_backend"], if cpu == "auto" { "jit" } else { cpu });
+        assert_eq!(v["violation"]["property"], "Inv");
+        assert_eq!(counts(&v), (27, 34, 5));
+        let rows: Vec<_> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| &s["vars"])
+            .collect();
+        assert_eq!(
+            json!(rows),
+            json!([
+                {"q":[[],[]],"lens":[0,0]},
+                {"q":[[0],[]],"lens":[1,0]},
+                {"q":[[0,1],[]],"lens":[2,0]},
+                {"q":[[0,1],[2]],"lens":[2,1]},
+                {"q":[[0,1],[2,3]],"lens":[2,2]},
+            ])
+        );
+    }
+}
+
+#[test]
+fn an_unrelated_status_string_does_not_turn_a_queue_into_a_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"EXTENDS Naturals, Sequences
+VARIABLES q, status
+Init == q = <<1, 2, 3>> /\ status = "ready"
+Next == q' = Tail(q) /\ UNCHANGED status
+Inv == Len(q) > 1
+Row == [q |-> q, values |-> {q[i] : i \in DOMAIN q}]"#;
+    let sliced = body.replace("Tail(q)", r"SubSeq(q, 2, Len(q)) \o <<>>");
+    for (cpu, model) in [("jit", body), ("auto", body), ("jit", sliced.as_str())] {
+        let v = check(
+            dir.path(),
+            model,
+            "INVARIANT Inv\nALIAS Row\nCHECK_DEADLOCK FALSE",
+            cpu,
+            &[],
+            12,
+        );
+        assert_eq!(v["cpu_backend"], "jit");
+        assert_eq!(counts(&v), (3, 3, 3));
+        assert_eq!(v["trace"][2]["vars"], json!({"q":[3], "values":[3]}));
     }
 }
 

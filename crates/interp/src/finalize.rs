@@ -22,7 +22,7 @@ use warpspec_abi::finalization::{
     WitnessEnd, reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, OpId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, OpId, VarId};
 use warpspec_sema::plan::CfgOp;
 use warpspec_tlc_value::order::fields_in_tlc_order;
 use warpspec_value::TlcException;
@@ -438,77 +438,247 @@ mod fold {
 
 pub use fold::{FinalizerDef, FoldEvidence};
 
+/// A collection can also expose its order through ordinary trace rendering.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrderUse {
+    Independent,
+    Observe,
+    Collection,
+}
+
+impl OrderUse {
+    fn of(e: &Expr) -> Self {
+        use ExprKind::*;
+        match &e.kind {
+            Builtin(b, _) => Self::builtin(*b),
+            SetEnum(_) | SetFilter(..) | SetMap(..) | FuncCons(..) | FuncSet(..) | RecordSet(_)
+            | Product(_) | Except(..) => Self::Collection,
+            Quant(..) | Choose(..) | In(..) | NotIn(..) | Eq(..) | Neq(..) | App(..)
+            | Enabled(_) => Self::Observe,
+            Lit(_) | Const(_) | EvalError(_) | Unsupported(_) | Local(_) | Label(_) | Var(_)
+            | Primed(_) | Prime(_) | Fresh(_) | Call(..) | CallLocal(..) | Lambda(_) | OpRef(_)
+            | And(_) | Or(_) | Not(_) | Implies(..) | Equiv(..) | If(..) | Case(..) | Let(..)
+            | Record(_) | Field(..) | Tuple(_) | Unchanged(_) | SquareAct(..) | AngleAct(..)
+            | Compose(..) | Temporal(..) => Self::Independent,
+        }
+    }
+
+    fn builtin(b: BuiltinId) -> Self {
+        use BuiltinId::*;
+        match b {
+            Java(j) => Self::native(j),
+            Union | Intersect | SetMinus | Subset | BigUnion | Domain | Seq | ColonGt | AtAt
+            | Permutations => Self::Collection,
+            BagMethod(_) | Subseteq | SelectSeq | IsFiniteSet | Cardinality | Print | PrintT
+            | Assert | SortSeq | RandomElement | ToString | TlcEval | FoldSet | FoldFunction
+            | FoldSeq | FoldFunctionOnSet | FoldLeft | FoldRight | FoldLeftDomain
+            | FoldRightDomain | Quantify | SelectInSeq | SelectInSubSeq | SelectLastInSeq
+            | SelectLastInSubSeq | RemoveFirstMatch | FoldBag | DotDiGraph => Self::Observe,
+            Plus | Minus | Times | Div | Mod | Pow | Lt | Gt | Le | Ge | Range | Neg | Nat
+            | IntSet | Real | Boolean | Strings | Len | Concat | Append | Head | Tail | SubSeq
+            | JavaTime | TlcGet | TlcSet | Any => Self::Independent,
+        }
+    }
+
+    fn native(j: JavaNative) -> Self {
+        use JavaNative::*;
+        match j {
+            ConnectedComponents
+            | BagCup
+            | AntiFunction
+            | AllSubSeqs
+            | Suffixes
+            | RandomSubset
+            | RandomSetOfSubsets
+            | RandomSubsetSet
+            | KSubset
+            | NodesOfDirectedMultiGraph => Self::Collection,
+            IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate | Serialize | CsvWrite
+            | CsvWriteRecord | ToJson | ToJsonArray | ToJsonObject | JsonSerialize
+            | NdJsonSerialize | ToCbor | CborSerialize | SvgElemToString | NodeOfRingNetwork
+            | PointOnLine | ChiSquare | TlcModelValue | SetToSeq | SetToSeqs | DyadicReduce
+            | CausalOrder | LongestCommonPrefix | IsABag | BagIn | CopiesIn | BagCardinality
+            | IsInjective | Contains | RemoveFirst | IsPrefix | AssertError | TlcDefer
+            | TlcCache | TlcFp | PickSuccessor | Trace | CounterExample | ToTrace | Counts
+            | IoSerialize | AreConnectedIn | ReplaceFirstSubSeq | ReplaceAllSubSeqs => {
+                Self::Observe
+            }
+            IoEnvField | IoEnvHas | IoEnv | Deserialize | Atoi | CsvRead | CsvRecords
+            | JsonDeserialize | NdJsonDeserialize | FromCbor | CborDeserialize
+            | TlcGetOrDefault | IoDeserialize | And | Or | Xor | BitNot | BitShiftR => {
+                Self::Independent
+            }
+        }
+    }
+}
+
+fn makes_string(prog: &Program, e: &Expr) -> bool {
+    // CSV writers format their arguments but return TRUE. CSVRecords only counts lines.
+    if matches!(
+        e.kind,
+        ExprKind::Builtin(
+            BuiltinId::Java(
+                JavaNative::CsvWrite | JavaNative::CsvWriteRecord | JavaNative::CsvRecords
+            ),
+            _
+        )
+    ) {
+        return false;
+    }
+    matches!(&e.kind, ExprKind::Builtin(b, _)
+        if b.may_make_string(|s| prog.interner.get(s).is_some()))
+}
+
+fn contains_string(value: &Value) -> bool {
+    match value {
+        Value::Int(_) | Value::Bool(_) | Value::Model(_) => false,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains_string),
+        Value::Fun(xs, _) => xs
+            .iter()
+            .any(|(k, v)| contains_string(k) || contains_string(v)),
+        Value::Str(_) | Value::Rec(..) | Value::Lazy(_) | Value::LazyFun(_) => true,
+    }
+}
+
+/// Tail, SubSeq and concatenation make strings only if a string can reach them.
+/// A scalar used only in literal comparisons and UNCHANGED cannot supply an operand.
+#[derive(Default)]
+struct StringInputs {
+    visited: std::collections::HashSet<OpId>,
+    assigned: std::collections::HashSet<VarId>,
+    read: std::collections::HashSet<VarId>,
+    source: bool,
+}
+
+impl StringInputs {
+    fn visit(&mut self, prog: &Program, e: &Expr) {
+        use ExprKind::*;
+        if self.source {
+            return;
+        }
+        if let Eq(lhs, rhs) | Neq(lhs, rhs) = &e.kind
+            && let Var(v) | Primed(v) = lhs.kind
+            && let Some(value) = prog.literal_value(rhs)
+        {
+            if contains_string(&value) {
+                self.assigned.insert(v);
+            }
+            return;
+        }
+        if let Unchanged(x) = &e.kind
+            && matches!(x.kind, Var(_))
+        {
+            return;
+        }
+        if let Var(v) | Primed(v) = e.kind {
+            self.read.insert(v);
+        }
+        if let Call(op, _) | OpRef(op) = e.kind
+            && self.visited.insert(op)
+        {
+            self.visit(prog, &prog.hir.ops[op].body);
+        }
+        self.source |= matches!(
+            &e.kind,
+            Lit(Literal::Str(_))
+                | Record(_)
+                | RecordSet(_)
+                | Builtin(BuiltinId::Strings | BuiltinId::TlcGet | BuiltinId::Any, _)
+        ) || matches!(e.kind, Const(c) if contains_string(prog.constant(c)));
+        e.each_child(&mut |child| self.visit(prog, child));
+    }
+}
+
 /// Compiled claims do not carry TLC's order of first use for strings made during search.
 #[derive(Clone)]
 pub(crate) enum SearchStrings {
     Available,
-    MissingFor(Rc<[OpId]>),
+    Missing { observers: Rc<[OpId]>, trace: bool },
 }
 
 impl SearchStrings {
     pub(crate) fn compiled(m: &Machine<'_>) -> Self {
         let prog = m.prog;
-        let mut roots = Finalizers::user_ops(prog).flatten().peekable();
-        if roots.peek().is_none() {
-            return Self::Available;
-        }
         let ops = prog.hir.ops.defs();
-        let produces = |e: &Expr| {
-            matches!(&e.kind, ExprKind::Builtin(b, _)
-            if b.may_make_string(|s| prog.interner.get(s).is_some()))
+        let search = || {
+            m.checked_exprs()
+                .chain(prog.prop_parts.iter().map(|p| p.expr()))
         };
-        let makers = ops_reaching_pred(ops, &produces);
-        if !m
-            .checked_exprs()
-            .chain(prog.prop_parts.iter().map(|p| p.expr()))
-            .any(|e| expr_reaches_pred(e, &makers, &produces))
-        {
+        let reaches = |pred: &dyn Fn(&Expr) -> bool| {
+            let test = |e: &Expr| pred(e);
+            let hit = ops_reaching_pred(ops, &test);
+            search().any(|e| expr_reaches_pred(e, &hit, &test))
+        };
+        if !reaches(&|e| makes_string(prog, e)) {
             return Self::Available;
         }
-        let orders = |e: &Expr| {
-            matches!(
-                &e.kind,
-                ExprKind::SetEnum(_)
-                    | ExprKind::SetMap(..)
-                    | ExprKind::SetFilter(..)
-                    | ExprKind::Choose(..)
-                    | ExprKind::Quant(..)
-                    | ExprKind::FuncCons(..)
-                    | ExprKind::Builtin(
-                        BuiltinId::Java(
-                            JavaNative::SetToSeq
-                                | JavaNative::SetToSeqs
-                                | JavaNative::TlcFp
-                                | JavaNative::IoSerialize
-                        ) | BuiltinId::SortSeq
-                            | BuiltinId::FoldSet
-                            | BuiltinId::FoldFunction
-                            | BuiltinId::FoldFunctionOnSet
-                            | BuiltinId::RandomElement
-                            | BuiltinId::Permutations
-                            | BuiltinId::Domain
-                            | BuiltinId::Union
-                            | BuiltinId::BigUnion,
-                        _
-                    )
-            )
+        if !reaches(&|e| {
+            makes_string(prog, e)
+                && !matches!(
+                    e.kind,
+                    ExprKind::Builtin(BuiltinId::Concat | BuiltinId::Tail | BuiltinId::SubSeq, _)
+                )
+        }) {
+            let mut inputs = StringInputs::default();
+            for e in search() {
+                inputs.visit(prog, e);
+            }
+            if !inputs.source && inputs.assigned.is_disjoint(&inputs.read) {
+                return Self::Available;
+            }
+        }
+        let dynamic = |e: &Expr| {
+            makes_string(prog, e)
+                || matches!(
+                    e.kind,
+                    ExprKind::Var(_)
+                        | ExprKind::Primed(_)
+                        | ExprKind::Builtin(
+                            BuiltinId::Java(JavaNative::Trace | JavaNative::CounterExample),
+                            _
+                        )
+                )
         };
-        let observers = ops_reaching_pred(ops, &orders);
-        let dynamic = ops_reaching_pred(ops, &|e| {
-            produces(e) || matches!(e.kind, ExprKind::Var(_) | ExprKind::Primed(_))
+        let values = ops_reaching_pred(ops, &dynamic);
+        let raw_trace = reaches(&|e| {
+            OrderUse::of(e) == OrderUse::Collection
+                && expr_reaches_pred(e, &values, &|x| {
+                    dynamic(x) || matches!(x.kind, ExprKind::Local(_))
+                })
         });
-        let affected: Vec<_> = roots
-            .filter(|id| observers[id.index()] && dynamic[id.index()])
+        let orders = ops_reaching_pred(ops, &|e| OrderUse::of(e) != OrderUse::Independent);
+        let affected: Vec<_> = Finalizers::user_ops(prog)
+            .flatten()
+            .filter(|id| orders[id.index()] && values[id.index()])
             .collect();
-        if affected.is_empty() {
+        let trace = raw_trace
+            || prog
+                .plan
+                .alias
+                .as_ref()
+                .and_then(CfgOp::op)
+                .is_some_and(|id| affected.contains(&id));
+        if affected.is_empty() && !trace {
             Self::Available
         } else {
-            Self::MissingFor(affected.into())
+            Self::Missing {
+                observers: affected.into(),
+                trace,
+            }
         }
     }
 
+    pub(crate) fn admit_trace(&self, verdict: &Verdict) -> Result<(), Stop> {
+        if matches!(self, Self::Missing { trace: true, .. }) && prints_state(verdict) {
+            return Err(Stop::Unsupported(
+                "the compiled trace lacks TLC's search string order".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn admit(&self, op: OpId) -> R<()> {
-        if let Self::MissingFor(observers) = self
+        if let Self::Missing { observers, .. } = self
             && observers.contains(&op)
         {
             return Err(Fault::unsupported(
