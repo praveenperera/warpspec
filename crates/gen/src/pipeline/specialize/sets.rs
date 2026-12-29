@@ -124,6 +124,10 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         }
     }
 
+    fn evaluates_per_use(&self, slot: LocalSlot) -> bool {
+        matches!(lookup(self, slot), Some((Bound::Let(_), Some(frame))) if frame.evaluates_per_use())
+    }
+
     fn local(&self, slot: LocalSlot) -> warpspec_sema::alias::Local<'a, Self> {
         use warpspec_sema::alias::Local;
         match lookup(self, slot) {
@@ -1693,6 +1697,9 @@ impl<'a> Spec<'a> {
     fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
         self.charge(1)?;
         match form {
+            SetForm::SharedDomain => {
+                unsupported("membership in the domain of a shared lazy function")
+            }
             SetForm::Nat => Ok(SetVal::Nat),
             SetForm::Int => Ok(SetVal::Int),
             SetForm::Strings => Ok(SetVal::Strings),

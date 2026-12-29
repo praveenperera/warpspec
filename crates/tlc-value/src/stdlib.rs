@@ -257,16 +257,7 @@ pub fn is_finite_set(v: &Value, b: Budget<'_>) -> R<bool> {
     match v {
         _ if v.runtime_class() == crate::RuntimeClass::FcnLambda => {
             // caching the graph does not change which Java isFinite method is called
-            let text = if let Value::LazyFun(id) = v {
-                let eval = b.lazy_eval()?;
-                if crate::tlc_enumerable(&eval.fun_domain(*id)?) {
-                    eval.fun_materialize(*id)?.to_tla_string(b)?
-                } else {
-                    eval.fun_source(*id).unwrap_or_else(|| v.to_string())
-                }
-            } else {
-                v.to_tla_string(b)?
-            };
+            let text = v.argument_text(b)?;
             Err(Method::IsFiniteSet.core(&format!(
                 "Attempted to check if the function:\n{}\nis a finite set.",
                 crate::formats::ppr(&text)

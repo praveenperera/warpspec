@@ -55,21 +55,11 @@ pub(crate) enum LetFrom {
     Expression,
     /// Walked as part of Init or an action: TLC evaluates a definition again at each use
     Action,
-    /// Walked while searching an ENABLED's witness, which TLC's `enabled` does with the
-    /// definitions in its context, as an expression's; each is evaluated again at each use,
-    /// as an action's
+    /// The witness walk binds LazyValues in its own context.
     Enabled,
 }
 
 impl LetFrom {
-    /// Whether the frame keeps each definition's value once computed
-    pub(crate) fn keeps_values(self) -> bool {
-        match self {
-            LetFrom::Expression => true,
-            LetFrom::Action | LetFrom::Enabled => false,
-        }
-    }
-
     /// Whether TLC holds the frame's definitions in its `Context`: its walk of Init and of
     /// an action (`getInitStates`, `getNextStates`, `getActions`) takes a LET's body without
     /// them, which keeps `TLCEval`'s cache of a constant there
@@ -114,7 +104,7 @@ pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> En
         env,
         g.defs
             .iter()
-            .map(|d| Binding::Let(d, from, Memo::default()))
+            .map(|d| Binding::Let(d, from, Memo::definition(from, d)))
             .collect(),
     )
 }
@@ -123,7 +113,7 @@ pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> En
 /// kept yet
 pub(crate) fn reentered<'p>(frame: &Frame<'p>, from: LetFrom) -> Env<'p> {
     let slots = frame.slots.iter().filter_map(|b| match b {
-        Binding::Let(d, ..) => Some(Binding::Let(d, from, Memo::default())),
+        Binding::Let(d, ..) => Some(Binding::Let(d, from, Memo::definition(from, d))),
         _ => None,
     });
     push(&frame.next, slots.collect())

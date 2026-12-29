@@ -45,9 +45,8 @@ impl<'p> Machine<'p> {
         }
         let (memo, owner) = match binding {
             Binding::Arg(_, _, memo) => (memo, None),
-            // only an expression LET supplies a LazyValue. Even a pure
-            // action LET must visit disjuncts a value read short-circuited
-            Binding::Let(d, from, memo) if d.params.is_empty() && from.keeps_values() => {
+            // An action LET must visit disjuncts a value read short-circuited.
+            Binding::Let(d, super::env::LetFrom::Expression, memo) if d.params.is_empty() => {
                 (memo, Some(frame))
             }
             Binding::Let(..) | Binding::Thunk(..) | Binding::Val(_) | Binding::Op(_) => {
@@ -259,7 +258,7 @@ impl<'p> Machine<'p> {
                         Ok(res)
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {
-                        let keep = from.keeps_definition(d);
+                        let keep = memo.may_keep();
                         if keep && let Some(c) = memo.get_callable(cx, self.budget(), Some(frame)) {
                             return Ok(c);
                         }
@@ -724,6 +723,23 @@ impl<'p> value::LazyEval for Machine<'p> {
     fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
         self.materialize_fun(id)
             .inspect_err(|f| self.leaves_function(id, f))
+    }
+
+    fn fun_for_message(&self, id: value::LazyFunId) -> R<Option<Value>> {
+        match self.materialize_fun(id) {
+            Ok(graph) => Ok(Some(graph)),
+            Err(f) if f.is_tlc_error() => {
+                let body = self.lazy.funs.borrow()[id.0 as usize].entry().body;
+                if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
+                    return Err(Fault::unsupported(
+                        "effects while formatting a lazy function",
+                    ));
+                }
+                self.caught_failure();
+                Ok(None)
+            }
+            Err(f) => Err(f),
+        }
     }
 }
 

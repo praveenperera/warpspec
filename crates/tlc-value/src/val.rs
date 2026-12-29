@@ -196,6 +196,16 @@ pub trait LazyEval {
     /// Materializes a lazy function to a concrete function value (TLC's `FcnLambdaValue.toFcnRcd`),
     /// raising `Fault::Eval` when a domain is non-enumerable or overflows 32 bits
     fn fun_materialize(&self, id: LazyFunId) -> R<Value>;
+
+    /// FcnLambdaValue.toString attempts conversion even inside a diagnostic.
+    /// A model error selects the constructor text, not a different error.
+    fn fun_for_message(&self, id: LazyFunId) -> R<Option<Value>> {
+        match self.fun_materialize(id) {
+            Ok(graph) => Ok(Some(graph)),
+            Err(f) if f.is_tlc_error() => Ok(None),
+            Err(f) => Err(f),
+        }
+    }
 }
 
 /// Time and set-size limits checked while building, listing and sorting large sets
@@ -1822,7 +1832,7 @@ impl Value {
     }
 
     /// Java module diagnostics use Value.toString(), not the ToString operator
-    pub(crate) fn argument_text(&self, budget: Budget<'_>) -> R<String> {
+    pub fn argument_text(&self, budget: Budget<'_>) -> R<String> {
         let mut s = String::new();
         self.write_as(&mut s, Writing::Argument(budget))?;
         Ok(s)
@@ -1930,17 +1940,24 @@ impl Value {
                 out.push(if record { ']' } else { ')' });
             }
             Value::LazyFun(id) => match mode {
-                Writing::Strict(budget) | Writing::Argument(budget) => {
-                    match budget.lazy_eval()?.fun_materialize(*id) {
-                        Ok(v) => v.write_as(out, mode)?,
-                        Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
-                        Err(_) => {
-                            return Err(Fault::unsupported(
-                                "ToString of an infinite lazy function, which TLC writes in its AST form",
-                            ));
+                Writing::Argument(budget) => {
+                    let eval = budget.lazy_eval()?;
+                    match eval.fun_for_message(*id)? {
+                        Some(graph) => graph.write_as(out, mode)?,
+                        None => {
+                            out.push_str(&eval.fun_source(*id).unwrap_or_else(|| self.to_string()))
                         }
                     }
                 }
+                Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
+                    Ok(v) => v.write_as(out, mode)?,
+                    Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
+                    Err(_) => {
+                        return Err(Fault::unsupported(
+                            "ToString of an infinite lazy function, which TLC writes in its AST form",
+                        ));
+                    }
+                },
                 Writing::Diagnostic => out.push_str("<function>"),
             },
             Value::Lazy(l) => match &**l {
@@ -3395,6 +3412,10 @@ pub fn finite_val(v: &Value, budget: Budget<'_>) -> R<bool> {
     match v {
         Value::Set(_) => Ok(true),
         Value::Lazy(l) => finite(l, budget),
+        Value::LazyFun(_) => Err(Fault::eval(format!(
+            "Attempted to check if the function:\n{}\nis a finite set.",
+            crate::formats::ppr(&v.argument_text(budget)?)
+        ))),
         _ => Err(Fault::eval(format!(
             "Attempted to check if {} {v} is a finite set",
             v.describe()
@@ -5556,6 +5577,11 @@ pub(crate) fn search(x: &Value, xs: &[Value], budget: Budget<'_>) -> R<Result<us
 pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
     match s {
         Value::Set(xs) => Ok(search(x, xs, budget)?.is_ok()),
+        Value::LazyFun(_) => Err(Fault::eval(format!(
+            "Attempted to check if the value:\n{}\nis an element of the function {}",
+            crate::formats::ppr(&x.argument_text(budget)?),
+            crate::formats::ppr(&s.argument_text(budget)?),
+        ))),
         Value::Lazy(l)
             if let Lazy::Perms(base) = &**l
                 && l.permutation_listing().is_some_and(Listed::known) =>

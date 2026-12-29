@@ -129,6 +129,8 @@ impl UnionOrder {
 /// Structured set representation resolved through transparent definitions, LET bindings,
 /// labels, pure calls, and frozen initial bindings by the single owner in this module
 pub(crate) enum SetForm<'a, F> {
+    /// A shared function can expose its graph instead of the original bound.
+    SharedDomain,
     /// `Nat`
     Nat,
     /// `Int`
@@ -179,7 +181,7 @@ impl<'a, F> SetForm<'a, F> {
     pub(crate) fn tests_subsets(&self) -> bool {
         match self {
             Self::Nat | Self::Int | Self::Strings | Self::Interval(..) => false,
-            Self::Subset(_) | Self::BigUnionProduct { .. } => true,
+            Self::SharedDomain | Self::Subset(_) | Self::BigUnionProduct { .. } => true,
             Self::Sequences(base) | Self::Sourced(base) => base.tests_subsets(),
             Self::FuncSet(d, r) | Self::Intersect(d, r) | Self::Difference(d, r) => {
                 d.tests_subsets() || r.tests_subsets()
@@ -196,7 +198,7 @@ impl<'a, F> SetForm<'a, F> {
     /// Visits every frame captured by this form so a caller can register untracked frames
     pub(crate) fn for_each_frame(&self, f: &mut impl FnMut(&F)) {
         match self {
-            Self::Nat | Self::Int | Self::Strings => {}
+            Self::SharedDomain | Self::Nat | Self::Int | Self::Strings => {}
             Self::Interval(_, _, frames)
             | Self::BigUnionProduct { frames, .. }
             | Self::Value { frames, .. } => f(frames),
@@ -325,6 +327,10 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     /// definition of no arguments or an operator argument; none for an evaluated value or
     /// an operator
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)>;
+    /// Only a definition walked anew can rule out a prior conversion.
+    fn evaluates_per_use(&self, _slot: LocalSlot) -> bool {
+        false
+    }
     /// What a local slot binds for variable-alias resolution
     fn local(&self, slot: LocalSlot) -> Local<'a, Self>;
     /// What is known of the evaluated value `slot` names
@@ -1513,12 +1519,15 @@ impl<'a, 'v> Forms<'a, 'v> {
                 value(e, frames.clone())
             }
             ExprKind::Builtin(B::Domain, args) if args.len() == 1 => {
-                if let Some((f, f_env)) = self.follow_func(&args[0], effects, frames, next)
+                if let Some((f, f_env, shared)) = self.follow_func(&args[0], effects, frames, next)
                     && let ExprKind::FuncCons(binds, _) = &f.kind
                     && let [b] = binds.as_slice()
                     && !b.tuple
                     && self.class(&b.set, &f_env, next).reduces() == Some(false)
                 {
+                    if shared {
+                        return SetForm::SharedDomain;
+                    }
                     let inner = self.inspect(&b.set, effects, &f_env, false, next);
                     if !matches!(inner, SetForm::Value { .. }) {
                         return sourced(inner);
@@ -1549,7 +1558,8 @@ impl<'a, 'v> Forms<'a, 'v> {
         effects: &EffectFacts,
         frames: &F,
         depth: u32,
-    ) -> Option<(&'a Expr, F)> {
+    ) -> Option<(&'a Expr, F, bool)> {
+        let mut shared = false;
         let mut cur = e;
         let mut env = frames.clone();
         for _ in 0..depth {
@@ -1561,9 +1571,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                     cur = body;
                 }
                 ExprKind::Local(slot) => {
+                    shared |= !env.evaluates_per_use(*slot);
                     let (x, at) = env.alias(*slot)?;
                     if effects.at(x.id()).any() {
-                        return Some((cur, env));
+                        return None;
                     }
                     cur = x;
                     env = at;
@@ -1579,10 +1590,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                         cur = &def.body;
                         env = F::global();
                     } else {
-                        return Some((cur, env));
+                        return None;
                     }
                 }
-                _ => return Some((cur, env)),
+                _ => return Some((cur, env, shared)),
             }
         }
         None

@@ -324,6 +324,305 @@ fn shared_model(name: &str, defs: &str, init: &str, next: &str, inv: &str) -> St
     )
 }
 
+fn check_function(dir: &Path, name: &str, tla: &str, want: Answer) {
+    crate::gen_error_class::check_every_mode(dir, name, tla, SHARED_CFG, |at, code, v| {
+        assert_answer(at, code, v, &want);
+    });
+}
+
+#[test]
+fn a_walked_let_rebuilds_functions_but_a_value_binding_shares_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let trace = [json!({"x":"0"})];
+    let next_error = Answer::error(75, "next_evaluation", (1, 1, 1), &trace);
+    let init_error = Answer::error(75, "init_evaluation", (0, 0, 0), &[]);
+    let pass = Answer::passed((2, 3, 2));
+    let shared = Decline::Generation("membership in the domain of a shared lazy function");
+    for (suffix, alias, compare) in [
+        ("Bare", "", "f = f"),
+        ("Tuple", "", "<<f>> = <<f>>"),
+        ("Set", "", r"f \in {f}"),
+        ("Alias", " g == f", "g = g"),
+    ] {
+        let test = format!(
+            r"LET f == [s \in SUBSET {{1}} |-> 0]{alias} IN {compare} /\ m \notin DOMAIN f"
+        );
+        let action = format!(r"{test} /\ x' = 1");
+        let initial = format!(r"{test} /\ x = 0");
+        for (scope, init, next, inv, want) in [
+            ("Init", initial.as_str(), "x' = x", "TRUE", init_error),
+            ("Next", "x = 0", action.as_str(), "TRUE", next_error),
+            ("Expr", "x = 0", "x' = 1", test.as_str(), pass),
+        ] {
+            let name = format!("{scope}{suffix}");
+            let tla = shared_model(&name, "", init, next, inv);
+            check_function(dir, &name, &tla, want);
+        }
+        let name = format!("Enabled{suffix}");
+        let tla = shared_model(&name, "", "x = 0", "x' = 1", &format!("ENABLED ({action})"));
+        check_conversion(dir, &name, &tla, SHARED_CFG, shared, pass);
+    }
+    for (name, defs, next, inv, why, want) in [
+        (
+            "Argument",
+            r"Test(u) == u = u /\ m \notin DOMAIN u",
+            r"Test([s \in SUBSET {1} |-> 0]) /\ x' = 1",
+            "TRUE",
+            shared,
+            pass,
+        ),
+        (
+            "EnabledCaller",
+            r"Make(i) == [s \in SUBSET {i} |-> i]",
+            "x' = 1",
+            r"ENABLED (LET f == Make(x) IN f = f /\ m \notin DOMAIN f /\ x' = 1)",
+            Decline::Runner("comparison of mixed value kinds"),
+            pass,
+        ),
+        (
+            "NextRecord",
+            "",
+            r"LET r == [k |-> [s \in SUBSET {1} |-> 0]] IN r = r /\ m \notin DOMAIN r.k /\ x' = 1",
+            "TRUE",
+            Decline::Generation("a shared record selected with a lazy function target"),
+            next_error,
+        ),
+        (
+            "LetPower",
+            "",
+            r"LET f == [s \in SUBSET {1} |-> 0] IN f = f /\ x' = [f EXCEPT ![m] = 1]",
+            "TRUE",
+            Decline::Generation("an EXCEPT at a key whose kind TLC tests against a lazy domain"),
+            next_error,
+        ),
+    ] {
+        let tla = shared_model(name, defs, "x = 0", next, inv);
+        check_conversion(dir, name, &tla, SHARED_CFG, why, want);
+    }
+    let next = r"LET f == [p \in (1..2) \X {} |-> x] IN f = f /\ [f EXCEPT ![1] = 5] = f /\ x' = 1";
+    let tla = shared_model("LetProduct", "", "x = 0", next, "x <= 1");
+    check_function(dir, "LetProduct", &tla, next_error);
+}
+
+#[test]
+fn an_action_comparison_cannot_hide_a_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let next = r#"LET f == [s \in [{1} -> {0}] |-> ToString(DOMAIN s)] IN x = 0 /\ f = f /\ f[<<0>>] = "1..1" /\ x' = 1"#;
+    let tla = shared_model("LetHidden", "", "x = 0", next, "x = 0");
+    let trace = [json!({"x":"0"}), json!({"x":"1"})];
+    let want = Answer::violated("Inv", (2, 2, 2), &trace);
+    check_conversion(dir.path(), "LetHidden", &tla, SHARED_CFG, UNBUILT, want);
+    let (spec, cfg) = write_spec(dir.path(), "LetHidden", &tla, SHARED_CFG);
+    for flags in [["--threads", "4"], ["--dfid", "5"]] {
+        let (code, v) = crate::support::check(&spec, &cfg, "interp", &flags.map(String::from));
+        assert_answer(&format!("{flags:?}"), code, &v, &want);
+    }
+}
+
+const EMPTY_FUNCTION: &str = r"F == [a \in SUBSET {1}, b \in {} |-> b]";
+
+#[test]
+fn a_failed_selection_must_not_succeed_by_printing_the_shared_function() {
+    let dir = tempfile::tempdir().unwrap();
+    const CHANGE: &str = "formatting a shared function changes its EXCEPT selection during replay";
+    let search = Refusals {
+        interp: Decline::Runner(CHANGE),
+        cold: Decline::Runner(CHANGE),
+        compiled: OPAQUE,
+    };
+    for (name, init, next, inv, why) in [
+        (
+            "SharedSelectInit",
+            "x = [F EXCEPT ![{1}] = 1]",
+            "x' = x",
+            "TRUE",
+            search,
+        ),
+        (
+            "SharedSelectNext",
+            "x = 0",
+            r"x = 0 /\ x' = [F EXCEPT ![{1}] = 1]",
+            "TRUE",
+            search,
+        ),
+        (
+            "SharedSelectInv",
+            "x = 0",
+            "x' = 1",
+            "[F EXCEPT ![{1}] = 1] = F",
+            Refusals::same(Decline::Generation(CHANGE)),
+        ),
+        (
+            "SharedStateSelect",
+            "x = 0",
+            "x' = 1",
+            "x = 0 => [F EXCEPT ![{1}] = 1] = F",
+            Refusals {
+                cold: Decline::Generation(CHANGE),
+                ..search
+            },
+        ),
+    ] {
+        let tla = shared_model(name, EMPTY_FUNCTION, init, next, inv);
+        why.check(dir.path(), name, &tla, SHARED_CFG);
+    }
+    let defs = format!("G == [s \\in SUBSET {{1}} |-> 0]\n{EMPTY_FUNCTION}");
+    let tla = shared_model(
+        "SharedNestedInv",
+        &defs,
+        "x = 0",
+        "x' = 1",
+        "[F EXCEPT ![{G}] = 1] = F",
+    );
+    Refusals::same(Decline::Generation(CHANGE)).check(
+        dir.path(),
+        "SharedNestedInv",
+        &tla,
+        SHARED_CFG,
+    );
+
+    let tla = shared_model(
+        "SharedForcedSelect",
+        r"F == [s \in SUBSET {1}, t \in {} |-> 0]",
+        "x = 0",
+        r"F = F /\ x' = [F EXCEPT ![m] = 1]",
+        "TRUE",
+    );
+    check_conversion(
+        dir.path(),
+        "SharedForcedSelect",
+        &tla,
+        SHARED_CFG,
+        OPAQUE,
+        Answer::passed((2, 3, 2)),
+    );
+}
+
+#[test]
+fn printing_the_arguments_preserves_function_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = [json!({"x":"0"})];
+    let next_error = Answer::error(75, "next_evaluation", (1, 1, 1), &trace);
+    for (op, value, invariant) in [
+        ("Apply", "F[{1}]", "F[{1}] = 1"),
+        ("Member", r"(m \in F)", r"m \in F"),
+        ("Finite", "IsFiniteSet(F)", "IsFiniteSet(F)"),
+    ] {
+        let name = format!("Shared{op}Inv");
+        let tla = shared_model(&name, EMPTY_FUNCTION, "x = 0", "x' = 1", invariant);
+        check_conversion(
+            dir.path(),
+            &name,
+            &tla,
+            SHARED_CFG,
+            OPAQUE,
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
+        );
+        let name = format!("Shared{op}Init");
+        let tla = shared_model(
+            &name,
+            EMPTY_FUNCTION,
+            &format!("x = {value}"),
+            "x' = x",
+            "TRUE",
+        );
+        check_opaque_function(
+            dir.path(),
+            &name,
+            &tla,
+            SHARED_CFG,
+            Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
+        );
+        let name = format!("Shared{op}Next");
+        let next = format!(r"x = 0 /\ x' = {value}");
+        let tla = shared_model(&name, EMPTY_FUNCTION, "x = 0", &next, "TRUE");
+        if op == "Apply" {
+            check_function(dir.path(), &name, &tla, next_error);
+        } else {
+            check_conversion(dir.path(), &name, &tla, SHARED_CFG, OPAQUE, next_error);
+        }
+    }
+    let next = format!(r"LET {EMPTY_FUNCTION} IN x = 0 /\ x' = [F EXCEPT ![{{1}}] = 1]");
+    let tla = shared_model("LocalSelectNext", "", "x = 0", &next, "TRUE");
+    check_conversion(
+        dir.path(),
+        "LocalSelectNext",
+        &tla,
+        SHARED_CFG,
+        UNBUILT,
+        next_error,
+    );
+    let tla = shared_model("PowerApply", POWER, "x = 0", "x' = F[m]", "TRUE");
+    check_function(dir.path(), "PowerApply", &tla, next_error);
+}
+
+#[test]
+fn a_wrong_width_tuple_must_first_be_a_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let defs = r"F == [<<a,b>> \in (SUBSET {1}) \X {1} \X {1} |-> 0]";
+    const NULL: &str = "a tuple member of the wrong width makes a lazy function return Java null";
+    let why = Refusals {
+        interp: Decline::Runner(NULL),
+        cold: Decline::Runner(NULL),
+        compiled: Decline::Generation(NULL),
+    };
+    let next = "x' = F[<<{},1,1>>]";
+    for (name, definitions, action) in [
+        ("SharedTupleWidth", defs, next.to_owned()),
+        ("LocalTupleWidth", "", format!("LET {defs} IN {next}")),
+    ] {
+        let tla = shared_model(name, definitions, "x = 0", &action, "TRUE");
+        why.check(dir.path(), name, &tla, SHARED_CFG);
+    }
+    let trace = [json!({"x":"0"})];
+    let tla = shared_model("WidthOutside", defs, "x = 0", "x' = F[<<{},1,2>>]", "TRUE");
+    check_function(
+        dir.path(),
+        "WidthOutside",
+        &tla,
+        Answer::error(75, "next_evaluation", (1, 1, 1), &trace),
+    );
+    let defs = r"F == [<<a,b>> \in (SUBSET {1}) \X {1} |-> 0]";
+    let tla = shared_model("WidthHit", defs, "x = 0", "x' = F[<<{},1>>]", "TRUE");
+    check_function(dir.path(), "WidthHit", &tla, Answer::passed((1, 2, 1)));
+}
+
+#[test]
+fn direct_key_uses_need_no_shared_function_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let want = Answer::passed((2, 3, 2));
+    for (name, defs, next) in [
+        (
+            "LookupRecursive",
+            r"F[n \in SUBSET {1,2}] == IF n = {} THEN 0 ELSE 1 + F[n \ {CHOOSE a \in n : TRUE}]",
+            "x' = F[{1,2}]",
+        ),
+        (
+            "LookupPower",
+            r"F == [n \in SUBSET {1,2} |-> Cardinality(n)]",
+            "x' = F[{1,2}]",
+        ),
+        (
+            "LookupFunction",
+            r"F == [n \in [{1} -> {1,2}] |-> n[1]]",
+            "x' = F[<<2>>]",
+        ),
+        (
+            "LookupTwo",
+            r"F == [n \in SUBSET {1,2}, i \in {1,2} |-> i]",
+            "x' = F[{1,2}, 2]",
+        ),
+    ] {
+        let tla = shared_model(name, defs, "x = 0", next, r"x \in 0..2");
+        check_function(dir.path(), name, &tla, want);
+        let (spec, cfg) = write_spec(dir.path(), name, &tla, SHARED_CFG);
+        let (code, v) = crate::support::check(&spec, &cfg, "auto", &[]);
+        assert_answer(name, code, &v, &want);
+        assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+    }
+}
+
 /// Only the first parent on the second level converts the function. Subsequent
 /// parents must use the same graph, including across worker windows
 #[test]
@@ -1768,8 +2067,9 @@ Inv == IF v = 0 THEN TRUE ELSE F[<<{},1,2>>] = 0",
     for (name, defs) in pass_cases {
         let tla = module(name, defs);
         match name {
-            "NormalizedFnStateDepControl" => WRONG_WIDTH.check(dir.path(), name, &tla, cfg),
-            "NormalizedFnUnnormSubsetMulti" => SHARED_WIDTH.check(dir.path(), name, &tla, cfg),
+            "NormalizedFnStateDepControl" | "NormalizedFnUnnormSubsetMulti" => {
+                WRONG_WIDTH.check(dir.path(), name, &tla, cfg);
+            }
             "NormalizedFnSubsetExcept" | "NormalizedFnSubsetExceptDomain" => {
                 check_opaque_function(dir.path(), name, &tla, cfg, Answer::passed((2, 2, 2)));
             }
@@ -3058,6 +3358,7 @@ Next == UNCHANGED x
     }
 
     // a stored or nested constructor must keep all the action's alternatives
+    let action = Decline::Runner("an action through a stored unbuilt function");
     let stored_unbuilt_cases = [
         (
             "NestedUnbuilt",
@@ -3070,6 +3371,13 @@ Next == G[1][{}] /\ y' = y
 ====
 ",
             "INIT Init\nNEXT Next\n",
+            Refusals {
+                interp: action,
+                cold: Decline::Generation(
+                    "an action through a stored unbuilt function. Compilation stopped because startup kept a lazy function or filter",
+                ),
+                compiled: OPAQUE,
+            },
         ),
         (
             "StoredUnbuilt",
@@ -3082,21 +3390,15 @@ Next == x = 0 /\ F[{1}] /\ x' = 1
 ====
 ",
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            Refusals {
+                interp: action,
+                cold: action,
+                compiled: Decline::SetOrder,
+            },
         ),
     ];
-    for (name, tla, cfg) in stored_unbuilt_cases {
-        let why = Refusals {
-            interp: Decline::Runner("an action through a stored unbuilt function"),
-            cold: Decline::Generation(
-                "an action through a stored unbuilt function. Compilation stopped because startup kept a lazy function or filter",
-            ),
-            compiled: OPAQUE,
-        };
-        let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
-        for backend in ["interp", crate::harness::AUTO_COLD, "jit", "rustc"] {
-            let (code, v) = crate::support::check(&spec, &conf, backend, &[]);
-            why.assert(&format!("{name} on {backend}"), code, &v);
-        }
+    for (name, tla, cfg, why) in stored_unbuilt_cases {
+        why.check(dir.path(), name, tla, cfg);
     }
 }
 

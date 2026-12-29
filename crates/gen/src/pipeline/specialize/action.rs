@@ -401,7 +401,11 @@ impl<'a> Spec<'a> {
             }
             ExprKind::Label(x) => self.act(x, env, k, st),
             ExprKind::Let(g, body) => {
-                let env = self.action_let_env(g, env);
+                let env = if st.mode == Mode::Witness {
+                    self.let_env(g, env)
+                } else {
+                    self.action_let_env(g, env)
+                };
                 self.act(body, &env, k, st)
             }
             ExprKind::If(c, a, b) => {

@@ -28,9 +28,15 @@ pub(super) enum FunctionBuild {
 }
 
 /// Only application supplies a new control and requires an exact tuple argument
+#[derive(Clone, Copy)]
 enum LazyAccess {
     Apply(Control),
     Select,
+}
+
+enum LambdaFailure {
+    Outside,
+    Pattern(LazyAccess),
 }
 
 /// One deferred `EXCEPT` update on a lazy function (`FcnLambdaValue.excepts`)
@@ -469,6 +475,7 @@ impl<'p> Machine<'p> {
     /// matching TLC's `FcnLambdaValue.select` / `apply`
     fn eval_lazy_fun_base(
         &self,
+        id: value::LazyFunId,
         entry: &LazyFunEntry<'p>,
         k: &Value,
         access: LazyAccess,
@@ -480,6 +487,14 @@ impl<'p> Machine<'p> {
         let member = |part: &Value, set: &Value| value::member(part, set, budget);
         let mut inner = entry.env.clone();
         let materialized;
+        let mismatch = || {
+            self.lambda_fault(
+                Ok(Value::LazyFun(id)),
+                entry.body,
+                k,
+                LambdaFailure::Pattern(access),
+            )
+        };
         let mut k = k;
         if entry.binds.len() == 1 {
             if !member(k, &entry.sets[0])? {
@@ -490,20 +505,19 @@ impl<'p> Machine<'p> {
             k = materialized.as_ref();
             if b.tuple {
                 let Value::Seq(xs, _) = k else {
-                    return Err(Fault::eval(format!(
-                        "In applying a function, the first argument {k} does not match its formal parameter."
-                    )));
+                    return Err(mismatch());
                 };
                 if xs.len() != b.n as usize {
+                    if matches!(access, LazyAccess::Apply(_)) {
+                        return Err(null_tuple_result());
+                    }
                     return Ok(None);
                 }
             }
             inner = push(&inner, destructure_slots(b, k)?);
         } else {
             let Some(xs) = self.to_tuple(k)? else {
-                return Err(Fault::eval(format!(
-                    "In applying a function, the argument list {k} does not match its formal parameter."
-                )));
+                return Err(mismatch());
             };
             check_key_width(entry.binds, xs.len())?;
             if xs.len() < entry.binds.len() {
@@ -521,15 +535,11 @@ impl<'p> Machine<'p> {
                 let part = arg.as_ref();
                 if b.tuple {
                     let Value::Seq(parts, _) = part else {
-                        return Err(Fault::eval(format!(
-                            "In applying a function, the argument {part} does not match its formal parameter."
-                        )));
+                        return Err(mismatch());
                     };
                     if parts.len() != b.n as usize {
                         if matches!(access, LazyAccess::Apply(_)) {
-                            return Err(Fault::eval(format!(
-                                "In applying a function, the argument {part} does not match its formal parameter."
-                            )));
+                            return Err(mismatch());
                         }
                         return Ok(None);
                     }
@@ -571,7 +581,7 @@ impl<'p> Machine<'p> {
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
-            None => match self.eval_lazy_fun_base(entry, k, access)? {
+            None => match self.eval_lazy_fun_base(id, entry, k, access)? {
                 Some(v) => v,
                 None => return Ok(None),
             },
@@ -601,34 +611,80 @@ impl<'p> Machine<'p> {
         Err(self.lambda_miss(Ok(Value::LazyFun(id)), body, k))
     }
 
-    /// TLC falls back to the constructor source when it cannot print a graph.
-    /// An unrelated entry error must not replace the domain error
     pub(super) fn lambda_miss(&self, function: R<Value>, body: &Expr, key: &Value) -> Fault {
-        let rendered = match function {
+        self.lambda_fault(function, body, key, LambdaFailure::Outside)
+    }
+
+    fn lambda_fault(
+        &self,
+        function: R<Value>,
+        body: &Expr,
+        key: &Value,
+        why: LambdaFailure,
+    ) -> Fault {
+        let budget = self.budget();
+        let function = match function {
+            Ok(f) => Some(f),
             Err(f) if f.is_refusal() => return f,
-            Err(f) => Err(f),
-            Ok(f) => f
-                .to_tla_string(self.budget())
-                .map(|text| (f, crate::formats::ppr(&text))),
-        };
-        let mut ks = String::new();
-        key.write_tla(&mut ks);
-        let arg = crate::formats::ppr(&ks);
-        match rendered {
-            Ok((f, text)) => self.evaluator_fault_formatting(&[key, &f], format!(
-                "In applying the function\n{text},\nthe first argument is:\n{arg}\nwhich is not in its domain.\n"
-            )),
-            Err(f) if self.expired() || self.limits.memory.stopped().is_some()
-                || matches!(f, Fault::Internal(_) | Fault::EffectRequired | Fault::MaybeEval(_)) => f,
             Err(_) => {
                 if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
-                    return Fault::unsupported("effects while printing a function outside its domain");
+                    return Fault::unsupported(
+                        "effects while printing a function outside its domain",
+                    );
                 }
                 self.caught_failure();
-                self.evaluator_fault_formatting(&[key], format!(
-                    "In applying the function,\nthe first argument is:\n{arg}\nwhich is not in its domain.\n"
-                ))
+                None
             }
+        };
+        let render = |v: &Value| {
+            v.argument_text(budget)
+                .map(|text| crate::formats::ppr(&text))
+        };
+        let text = match function.as_ref().map(render).transpose() {
+            Ok(Some(s)) => format!("\n{s}"),
+            Ok(None) => String::new(),
+            Err(f) => return f,
+        };
+        let arg = match render(key) {
+            Ok(s) => s,
+            Err(f) => return f,
+        };
+        // A startup graph survives diagnostic replay. Application must still
+        // fail on that graph, but selection can now skip the update entirely.
+        if let Some(Value::LazyFun(id)) = &function {
+            let graph = self.lazy.funs.borrow()[id.0 as usize].graph().cloned();
+            if let Some(graph) = graph {
+                match self.startup_holds_function(*id) {
+                    Err(f) => return f,
+                    Ok(true) => {
+                        if matches!(why, LambdaFailure::Pattern(LazyAccess::Select)) {
+                            return Fault::unsupported(
+                                "formatting a shared function changes its EXCEPT selection during replay",
+                            );
+                        }
+                        return match graph.select(key, budget) {
+                            Err(f) => f,
+                            Ok(_) => Fault::unsupported(
+                                "formatting a shared function changes its application during replay",
+                            ),
+                        };
+                    }
+                    Ok(false) => {}
+                }
+            }
+        }
+        let reason = match why {
+            LambdaFailure::Outside => {
+                format!("the first argument is:\n{arg}\nwhich is not in its domain.")
+            }
+            LambdaFailure::Pattern(_) => {
+                format!("the argument list is:\n{arg}\nwhich does not match its formal parameter.")
+            }
+        };
+        let message = format!("In applying the function{text},\n{reason}\n");
+        match &function {
+            Some(f) => self.evaluator_fault_formatting(&[f, key], message),
+            None => self.evaluator_fault_formatting(&[key], message),
         }
     }
 
@@ -668,13 +724,24 @@ impl<'p> Machine<'p> {
             if !value::member(part, set, self.budget())? {
                 return Err(domain_miss(&key));
             }
-            inner = push(
-                &inner,
-                destructure_slots(b, self.argument_tuple(part, b.tuple)?.as_ref())?,
-            );
+            let arg = self.argument_tuple(part, b.tuple)?;
+            if binds.len() == 1
+                && b.tuple
+                && matches!(arg.as_ref(), Value::Seq(xs, _) if xs.len() != b.n as usize)
+            {
+                return Err(null_tuple_result());
+            }
+            if b.tuple && !matches!(arg.as_ref(), Value::Seq(xs, _) if xs.len() == b.n as usize) {
+                return Err(domain_miss(&key));
+            }
+            inner = push(&inner, destructure_slots(b, arg.as_ref())?);
         }
         Ok((key.into_owned(), inner))
     }
+}
+
+fn null_tuple_result() -> Fault {
+    Fault::unsupported("a tuple member of the wrong width makes a lazy function return Java null")
 }
 
 /// A lambda binds a prefix, but its converted graph compares the whole key.

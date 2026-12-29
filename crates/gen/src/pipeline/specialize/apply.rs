@@ -21,6 +21,11 @@ use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
 use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
+enum TupleUse {
+    SingleFormal,
+    Binding,
+}
+
 /// The constructor a function expression stands for
 pub(super) struct Constructor<'a> {
     pub binds: &'a [Bind],
@@ -188,7 +193,11 @@ impl<'a> Spec<'a> {
         if let [b] = c.binds {
             let domain = domains.pop().flatten().expect("one bound has one domain");
             self.in_domain(key.clone(), &domain, st, id)?;
-            let slots = self.bind_member(b, key.clone(), id)?;
+            let slots = if b.tuple {
+                self.bind_tuple(&key, b.n as usize, TupleUse::SingleFormal, id)?
+            } else {
+                vec![Bound::Val(key.clone())]
+            };
             inner = self.push_env(&inner, slots);
         } else {
             let mut parts = Vec::with_capacity(c.binds.len());
@@ -257,6 +266,45 @@ impl<'a> Spec<'a> {
         })
     }
 
+    /// Only a member that converts to a tuple of the wrong width produces
+    /// Java null. Nonmembers and failed tuple conversions raise ordinary errors.
+    fn check_tuple_width(
+        &mut self,
+        key: &CoreVal,
+        width: usize,
+        usage: TupleUse,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let wrong = "Attempted to bind a value that is no tuple of as many parts";
+        let len = match key {
+            CoreVal::Static(c) => {
+                let Some(parts) = super::tuple_parts(c) else {
+                    return self.fail(FaultCause::EvalError, wrong.into(), id);
+                };
+                self.int(parts.len())?
+            }
+            CoreVal::Dynamic(_, Sort::Tuple(xs)) => self.int(xs.len())?,
+            CoreVal::Dynamic(_, Sort::Seq(_)) => {
+                self.bind(CoreExpr::Unary(CoreUnOp::Len, key.clone()), Sort::Int)
+            }
+            CoreVal::Dynamic(_, Sort::Dynamic) => {
+                self.on_arena(ArenaOp::TupleLen, [key.clone()], id)?
+            }
+            CoreVal::Dynamic(..) => return unsupported("a key of parts that is no tuple"),
+        };
+        let want = self.int(width)?;
+        let valid = self.eq(len, want, id)?;
+        match usage {
+            TupleUse::SingleFormal => self.trap_unless(
+                valid,
+                crate::pipeline::types::TrapReason::Unsupported,
+                "a tuple member of the wrong width makes a lazy function return Java null",
+                id,
+            ),
+            TupleUse::Binding => self.check(valid, FaultCause::EvalError, wrong.into(), id),
+        }
+    }
+
     /// Part `i` of the key of a function of `n` bounds, TLC's error for no tuple of that many
     pub(super) fn part(
         &mut self,
@@ -265,32 +313,10 @@ impl<'a> Spec<'a> {
         n: usize,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let wrong = "Attempted to bind a value that is no tuple of as many parts";
         if i == 0 {
-            let len = match key {
-                CoreVal::Static(c) => super::tuple_parts(c).map(|xs| xs.len()),
-                CoreVal::Dynamic(_, Sort::Tuple(xs)) => Some(xs.len()),
-                CoreVal::Dynamic(_, Sort::Seq(_)) => {
-                    let len = self.bind(CoreExpr::Unary(CoreUnOp::Len, key.clone()), Sort::Int);
-                    let want = CoreVal::Static(self.tree.int(i32::try_from(n).unwrap_or(0)));
-                    let ok = self.eq(len, want, id)?;
-                    self.check(ok, FaultCause::EvalError, wrong.into(), id)?;
-                    Some(n)
-                }
-                CoreVal::Dynamic(_, Sort::Dynamic) => {
-                    let len = self.on_arena(ArenaOp::TupleLen, [key.clone()], id)?;
-                    let want = self.int(n)?;
-                    let ok = self.eq(len, want, id)?;
-                    self.check(ok, FaultCause::EvalError, wrong.into(), id)?;
-                    Some(n)
-                }
-                CoreVal::Dynamic(..) => return unsupported("a key of parts that is no tuple"),
-            };
-            if len != Some(n) {
-                return self.fail(FaultCause::EvalError, wrong.into(), id);
-            }
+            self.check_tuple_width(key, n, TupleUse::Binding, id)?;
         }
-        let at = CoreVal::Static(self.tree.int(i32::try_from(i + 1).unwrap_or(i32::MAX)));
+        let at = self.int(i + 1)?;
         self.apply(key.clone(), at, id)
     }
 
@@ -304,9 +330,19 @@ impl<'a> Spec<'a> {
         if !b.tuple {
             return Ok(vec![Bound::Val(x)]);
         }
-        let n = b.n as usize;
-        (0..n)
-            .map(|i| self.part(&x, i, n, id).map(Bound::Val))
+        self.bind_tuple(&x, b.n as usize, TupleUse::Binding, id)
+    }
+
+    fn bind_tuple(
+        &mut self,
+        key: &CoreVal,
+        width: usize,
+        usage: TupleUse,
+        id: Option<ExprId>,
+    ) -> R<Vec<Bound<'a>>> {
+        self.check_tuple_width(key, width, usage, id)?;
+        (1..=width)
+            .map(|i| self.apply(key.clone(), self.int(i)?, id).map(Bound::Val))
             .collect()
     }
 

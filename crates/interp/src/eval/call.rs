@@ -61,7 +61,7 @@ impl<'p> Machine<'p> {
                 if !d.params.is_empty() {
                     return Err(Fault::unsupported("an operator used as a value"));
                 }
-                let keep = from.keeps_definition(d);
+                let keep = memo.may_keep();
                 if keep {
                     match memo.get_callable(cx, self.budget(), Some(frame)) {
                         Some(Callable::Val(v, _)) => return Ok(v),
@@ -75,7 +75,7 @@ impl<'p> Machine<'p> {
                             let v =
                                 self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                             // TLC evaluates one an action walks again, under the control of this use
-                            if from.keeps_values() {
+                            if from.in_tlc_context() {
                                 self.lazy.built_early.set(true);
                             }
                             memo.put(cx, &v);

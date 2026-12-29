@@ -314,6 +314,18 @@ impl<'p> Machine<'p> {
         })
     }
 
+    /// Startup values survive the diagnostic re-evaluation, including functions
+    /// reached through a container or another closure.
+    pub(super) fn startup_holds_function(&self, id: LazyFunId) -> R<bool> {
+        let mut live = self.closure_walk(false)?;
+        for op in &self.prog.caches {
+            live.values(op.memo.borrow().value())?;
+            live.values(op.rec_dom.borrow().value().into_iter().flatten())?;
+        }
+        self.follow_closures(&mut live)?;
+        Ok(live.functions[id.0 as usize])
+    }
+
     /// A trace boundary has no active evaluation stack or pending successor
     pub(crate) fn reclaim_closures(
         &self,
