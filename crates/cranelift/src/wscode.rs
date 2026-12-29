@@ -269,7 +269,7 @@ fn parts(r: &mut Reader<'_>) -> Result<ImageParts, String> {
     let one_by_one = flag(r)?;
     let image = Image::decode(r)?;
     let traced = if flag(r)? {
-        let traced = crate::TracedImage::decode(r)?;
+        let traced = crate::TracedImage::decode(r, meta.runtime, module_digest.clone())?;
         if traced.words() != meta.words {
             return Err("a traced image of another state width".into());
         }
@@ -574,5 +574,95 @@ mod tests {
             .encode(b"key")
             .expect_err("oversized liveness width must fail");
         assert!(err.contains("exceeds u32::MAX"), "{err}");
+    }
+
+    #[test]
+    fn model_image_with_traced_validates_module_width_and_runtime() {
+        use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
+        use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+
+        let compile_spec = |body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let tla = dir.path().join("M.tla");
+            let cfg = dir.path().join("M.cfg");
+            std::fs::write(&tla, body).unwrap();
+            std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+            startup(
+                &tla,
+                &cfg,
+                RunConfig::recorded(Options::default(), Default::default()),
+                |out| {
+                    let StartupOutcome::Ready(ready) = out else {
+                        panic!("expected ready run");
+                    };
+                    let snap = ready.snapshot().unwrap().clone();
+                    let input = snap
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Denied,
+                        )))
+                        .unwrap();
+                    let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
+                    Ok(package.lir().expect("verdict LIR").clone())
+                },
+            )
+            .unwrap()
+        };
+
+        let m1 = compile_spec(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n====\n",
+        );
+        let m2 = compile_spec(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 2) % 3\n====\n",
+        );
+        let m_wide = compile_spec(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y, z\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 1000000000 /\\ y' = (y + 1) % 1000000000 /\\ z' = (z + 1) % 1000000000\n====\n",
+        );
+        assert_ne!(m_wide.meta.words, m1.meta.words);
+
+        let base = ModelImage::compile(&m1, false).expect("compile base");
+        assert!(!base.has_traced());
+
+        // matching module succeeds and roundtrips cleanly through .wscode
+        let traced_m1 = crate::TracedImage::compile(&m1, false).expect("compile traced m1");
+        let attached = base
+            .clone()
+            .with_traced(traced_m1)
+            .expect("matching traced attaches");
+        assert!(attached.has_traced());
+        let artifact = Artifact {
+            model: attached.clone(),
+            live: None,
+        };
+        let encoded = artifact.encode(b"key").expect("encode");
+        // SAFETY: encoded from images compiled in this test
+        let decoded = unsafe { Artifact::decode(&encoded, b"key") }.expect("decode");
+        assert!(decoded.model.has_traced());
+        assert_eq!(decoded.model, attached);
+
+        // different module body with identical state width is rejected
+        let traced_m2 = crate::TracedImage::compile(&m2, false).expect("compile traced m2");
+        let err = base
+            .clone()
+            .with_traced(traced_m2)
+            .expect_err("different module digest must be rejected");
+        assert!(err.reason.contains("different module"), "{err}");
+
+        // different state width is rejected
+        if m_wide.meta.words != m1.meta.words {
+            let traced_wide =
+                crate::TracedImage::compile(&m_wide, false).expect("compile traced wide");
+            let err = base
+                .clone()
+                .with_traced(traced_wide)
+                .expect_err("different state width must be rejected");
+            assert!(err.reason.contains("state width"), "{err}");
+        }
+
+        // mismatched runtime requirement is rejected
+        let traced_rt = crate::TracedImage::compile(&m1, true).expect("compile traced runtime");
+        let err = base
+            .with_traced(traced_rt)
+            .expect_err("different runtime requirement must be rejected");
+        assert!(err.reason.contains("runtime"), "{err}");
     }
 }

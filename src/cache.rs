@@ -72,6 +72,14 @@ pub(crate) fn lock(root: &Path, exclusive: bool) -> Result<LayoutLock> {
     Ok(LayoutLock(lock))
 }
 
+fn lock_traced(root: &Path) -> Result<LayoutLock> {
+    let layout = CacheDir::under(root, "v1");
+    layout.ensure_dir()?;
+    let lock = layout.open_or_create_lock("traced.lock")?;
+    lock.lock()?;
+    Ok(LayoutLock(lock))
+}
+
 /// Magic header for warm JIT metadata files in `v1/meta/{key}.wsmeta`
 pub(super) const META_MAGIC: &[u8; 8] = b"WSMETA\0\n";
 /// Wire format version for `v1/meta/{key}.wsmeta`
@@ -478,6 +486,36 @@ fn write_jit_meta(root: &Path, key: &Key, package: &CompiledPackage, wscode_byte
     dir.write_atomic(name, &encoded, Replace::Any).is_ok()
 }
 
+fn refresh_jit_meta_hash(
+    root: &Path,
+    key: &Key,
+    old_wscode_sha256: [u8; 32],
+    new_wscode_bytes: &[u8],
+) -> bool {
+    let Ok(meta_bytes) = read_meta_bytes(root, key) else {
+        return false;
+    };
+    let Some(mut cached) = decode_meta(key, &meta_bytes) else {
+        return false;
+    };
+    if cached.wscode_sha256 != old_wscode_sha256 {
+        return false;
+    }
+    cached.wscode_sha256 = Sha256::digest(new_wscode_bytes).into();
+    let Ok(encoded) = encode_meta(key, &cached) else {
+        return false;
+    };
+    if encoded.len() > MAX_META_BYTES {
+        return false;
+    }
+    let dir = CacheDir::under(root, "v1/meta");
+    if dir.ensure_dir().is_err() {
+        return false;
+    }
+    dir.write_atomic(format!("{key}.wsmeta"), &encoded, Replace::Any)
+        .is_ok()
+}
+
 pub(crate) fn read(root: &Path, key: &Key) -> Result<Vec<u8>> {
     let file = CacheDir::under(root, "v1/code").open_regular(format!("{key}.wscode"))?;
     ensure!(file.metadata()?.len() <= 512 << 20, "oversized code image");
@@ -793,6 +831,92 @@ impl Store {
         package: &'s CompiledPackage,
     ) -> Option<Keyed<'s>> {
         self.input_key(input, plan)?.bind(input, package)
+    }
+
+    /// Persists a lazily compiled `traced` image into the existing cached `.wscode` entry under
+    /// `key` and refreshes its paired `.wsmeta` checksum, respecting cache limits, source
+    /// immutability, and atomic replacement. Returns `true` when the on-disk `.wscode` entry now
+    /// carries compiled trace walks (whether newly upgraded or already present)
+    pub(crate) fn persist_traced(
+        &self,
+        key: &Key,
+        traced: warpspec_cranelift::TracedImage,
+        package: Option<&CompiledPackage>,
+    ) -> bool {
+        if !self.limits.keeps_images() || self.initial_digest.is_none() {
+            return false;
+        }
+        let Ok(sources) = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options)
+        else {
+            return false;
+        };
+        if Some(sources.digest()) != self.initial_digest {
+            return false;
+        }
+        let upgraded = {
+            let Ok(_lock) = lock(&self.root, false) else {
+                return false;
+            };
+            let Ok(_traced_lock) = lock_traced(&self.root) else {
+                return false;
+            };
+            let Ok(bytes) = read(&self.root, key) else {
+                return false;
+            };
+            // SAFETY: only load this user's compiler cache for the freshly computed key
+            let Ok(mut artifact) = (unsafe { Artifact::decode(&bytes, key.bytes()) }) else {
+                return false;
+            };
+            if let Some(m) = package.and_then(CompiledPackage::lir)
+                && !artifact.matches_module(m)
+            {
+                return false;
+            }
+            let old_sha: [u8; 32] = Sha256::digest(&bytes).into();
+            if artifact.model.has_traced() {
+                let meta_matches = read_meta_bytes(&self.root, key)
+                    .ok()
+                    .and_then(|meta| decode_meta(key, &meta))
+                    .is_some_and(|cached| cached.wscode_sha256 == old_sha);
+                return meta_matches
+                    || package.is_some_and(|pkg| write_jit_meta(&self.root, key, pkg, &bytes));
+            }
+            let Ok(model) = artifact.model.with_traced(traced) else {
+                return false;
+            };
+            artifact.model = model;
+            let Ok(encoded) = artifact.encode(key.bytes()) else {
+                return false;
+            };
+            if encoded.len() > (512 << 20) || !self.limits.fits_budget(encoded.len() as u64) {
+                return false;
+            }
+            let code = CacheDir::under(&self.root, "v1/code");
+            if code.ensure_dir().is_err() {
+                return false;
+            }
+            if code
+                .write_atomic(format!("{key}.wscode"), &encoded, Replace::Any)
+                .is_err()
+            {
+                return false;
+            }
+            refresh_jit_meta_hash(&self.root, key, old_sha, &encoded)
+                || package.is_some_and(|pkg| write_jit_meta(&self.root, key, pkg, &encoded))
+        };
+        if !upgraded {
+            return false;
+        }
+        self.limits.trim(&self.root);
+        let Ok(_lock) = lock(&self.root, false) else {
+            return false;
+        };
+        CacheDir::under(&self.root, "v1/code")
+            .open_regular(format!("{key}.wscode"))
+            .is_ok()
+            && CacheDir::under(&self.root, "v1/meta")
+                .open_regular(format!("{key}.wsmeta"))
+                .is_ok()
     }
 
     /// Persists verified pure-startup metadata from the loader's recorded [`SourceDeps`] so a
@@ -1246,6 +1370,11 @@ const MODEL_MARKER: &str = ".warpspec-model";
 const RUNNER_STAMP: &str = ".warpspec-runner";
 
 impl Keyed<'_> {
+    /// The compiled package bound to this cache key
+    pub(crate) fn package(&self) -> &CompiledPackage {
+        self.package
+    }
+
     /// The JIT code image the cache already holds, none on a miss: a warm check starts its
     /// search without compiling native code
     pub(crate) fn cached(&self) -> Option<(Artifact, CodeUse)> {
@@ -1444,6 +1573,14 @@ impl Limits {
 
     fn keeps_images(self) -> bool {
         self.enabled() && self.code != CacheLimit::Bytes(0)
+    }
+
+    fn fits_budget(self, bytes: u64) -> bool {
+        let fits = |limit| match limit {
+            CacheLimit::Bytes(max) => bytes <= max,
+            CacheLimit::Unlimited => true,
+        };
+        fits(self.code) && fits(self.limit.unwrap_or(DEFAULT_LIMIT))
     }
 
     fn new(limit: Option<CacheLimit>, code: Option<CacheLimit>) -> Self {
@@ -2278,6 +2415,124 @@ Inv == x # 1
                     eviction::trim(entries, eviction::Limit::Bytes(0), false).unwrap();
                 assert_eq!(evicted, 2);
                 assert!(!code_path.exists() && !meta_path.exists());
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn persist_traced_upgrades_cache_atomically_and_respects_budget_and_edits() {
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
+        use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tla = root.join("M.tla");
+        let cfg = root.join("M.cfg");
+        let body = "\
+---- MODULE M ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = [tag |-> \"num\", v |-> 0]
+Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
+        \\/ (x.tag = \"seq\" /\\ x' = [tag |-> \"num\", v |-> 0])
+====
+";
+        std::fs::write(&tla, body).unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+
+        let make_store = |code_limit: Option<CacheLimit>| {
+            let cache = crate::request::Cache {
+                policy: CachePolicy::Directory {
+                    dir: root.join("cache"),
+                    dir_origin: crate::request::CacheOrigin::Flag,
+                    limit: None,
+                },
+                code_limit,
+            };
+            test_support::store_for_model(&tla, &cfg, &Options::default(), &cache)
+                .unwrap()
+                .expect("cache enabled")
+        };
+
+        let store = make_store(None);
+        let effects = crate::dispatch::CheckEffects::new().unwrap();
+        startup(
+            &tla,
+            &cfg,
+            RunConfig {
+                grant: effects.grant(),
+                limits: Default::default(),
+                options: Options::default(),
+            },
+            |outcome| {
+                let StartupOutcome::Ready(ready) = outcome else {
+                    panic!("expected ready run");
+                };
+                let snap = ready.snapshot().unwrap().clone();
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
+                    .unwrap();
+                let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
+                let package = plan.compile(&input).unwrap();
+                let module = package.lir().expect("verdict LIR");
+                let input_key = store.input_key(&input, plan).unwrap();
+                let key = input_key.key().clone();
+                let keyed = input_key.bind(&input, &package).unwrap();
+                let (bare, used) = keyed.image().unwrap();
+                assert!(!used.hit);
+                assert!(!bare.model.has_traced());
+
+                let code_path = root.join(format!("cache/v1/code/{key}.wscode"));
+                let bare_bytes = std::fs::read(&code_path).unwrap();
+                let traced =
+                    warpspec_cranelift::TracedImage::compile(module, module.meta.runtime).unwrap();
+
+                // a tight code cache budget that fits the bare image but not bare+traced refuses
+                // the upgrade without destroying the existing bare entry
+                let tight_store = make_store(Some(CacheLimit::Bytes(bare_bytes.len() as u64)));
+                assert!(!tight_store.persist_traced(&key, traced.clone(), Some(&package)));
+                assert_eq!(std::fs::read(&code_path).unwrap(), bare_bytes);
+
+                // corrupting .wscode makes persist_traced fail cleanly without panicking
+                std::fs::write(&code_path, b"truncated").unwrap();
+                assert!(!store.persist_traced(&key, traced.clone(), Some(&package)));
+                std::fs::write(&code_path, &bare_bytes).unwrap();
+
+                // upgrading succeeds, binds .wsmeta to the new .wscode SHA-256, and makes warm_jit
+                // hit with has_traced() == true
+                assert!(store.persist_traced(&key, traced.clone(), Some(&package)));
+                let upgraded_bytes = std::fs::read(&code_path).unwrap();
+                assert!(upgraded_bytes.len() > bare_bytes.len());
+                let WarmLookup::Hit(warm) = store
+                    .input_key(&input, plan)
+                    .unwrap()
+                    .warm_jit(&input, CompileOptions::default())
+                else {
+                    panic!("expected warm_jit hit after persist_traced");
+                };
+                assert!(warm.artifact.model.has_traced());
+
+                // calling persist_traced again when already upgraded is a no-op returning true
+                assert!(store.persist_traced(&key, traced.clone(), None));
+                assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
+
+                // when .wsmeta is missing on an already-upgraded .wscode, persist_traced without a
+                // package reports false (cannot verify/rebuild meta), while passing package repairs
+                // .wsmeta without rewriting .wscode
+                let meta_path = root.join(format!("cache/v1/meta/{key}.wsmeta"));
+                std::fs::remove_file(&meta_path).unwrap();
+                assert!(!store.persist_traced(&key, traced.clone(), None));
+                assert!(store.persist_traced(&key, traced.clone(), Some(&package)));
+                assert!(meta_path.is_file());
+                assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
+
+                // editing the source file mid-run disables persist_traced
+                std::fs::write(&tla, format!("{body}\n(* edited *)\n")).unwrap();
+                assert!(!store.persist_traced(&key, traced, Some(&package)));
                 Ok(())
             },
         )
