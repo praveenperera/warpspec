@@ -882,13 +882,16 @@ fn checks_box_properties_through_calls_and_config_replacements() {
         &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
         "state 3 violates Bounded (of PROPERTY ByCall) before the end of the trace",
     );
-    // `Loose <- Early` makes TLC check Early's x < 2 for Loose
+    // TLC reports Loose; WarpSpec can name its replacement Early.
     let c = Counter::new(
         "CONSTANT Loose <- Early\nINIT Init\nNEXT Next\nINVARIANT Low\nPROPERTY Loose\n",
     );
+    for name in ["Loose", "Early"] {
+        assert_pass(&c.check(&invariant(name, &counts(&[0, 1, 2]))));
+    }
     assert_fail(
         &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
-        "state 3 violates Early (of PROPERTY Loose) before the end of the trace",
+        "state 3 violates Loose before the end of the trace",
     );
 }
 

@@ -26,9 +26,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use warpspec_syntax::ast::{
-    DefKind, Expr, ExprKind, GeneralId, LetItem, Module, OpOrExpr, PathKind, Unit,
+    Decl, Def, DefKind, Expr, ExprKind, GeneralId, LetItem, Module, OpOrExpr, PathKind, Quant, Unit,
 };
 use warpspec_syntax::cfg::Value;
+use warpspec_syntax::lower::canonical_name;
 use warpspec_syntax::resolved::{DefRef, Level};
 use warpspec_syntax::{Checked, Library, Range, check_file};
 
@@ -64,6 +65,7 @@ pub struct Clause {
     pub property: String,
     /// The name TLC reports: a nullary box operand or the enclosing operator
     pub name: String,
+    pub target_name: Option<String>,
     pub kind: ClauseKind,
     pub formula: Formula,
 }
@@ -74,6 +76,7 @@ enum Frame {
     Call {
         parameters: String,
         arguments: String,
+        local: bool,
     },
 }
 
@@ -92,7 +95,7 @@ impl Formula {
         }
     }
 
-    /// Keep each callee in its own lexical scope, outside its caller's LETs
+    /// A module operator lives outside the caller's LETs, a local operator inside them.
     pub(super) fn define(&self, module: &mut String, name: &str, mut expression: String) {
         for (i, frame) in self.frames.iter().enumerate().rev() {
             expression = match frame {
@@ -100,10 +103,17 @@ impl Formula {
                 Frame::Call {
                     parameters,
                     arguments,
+                    local,
                 } => {
                     let helper = format!("{name}_Call{i}");
-                    let _ = writeln!(module, "{helper}({parameters}) == {expression}");
-                    format!("{helper}({arguments})")
+                    let definition = format!("{helper}({parameters}) == {expression}");
+                    let call = format!("{helper}({arguments})");
+                    if *local {
+                        format!("LET\n{definition}\nIN {call}")
+                    } else {
+                        let _ = writeln!(module, "{definition}");
+                        call
+                    }
                 }
             };
         }
@@ -117,6 +127,16 @@ impl Formula {
         let expression = format!("LET\n{operand} == {predicate}\nIN []{operand}");
         self.define(module, &name, expression);
         name
+    }
+
+    pub(super) fn boxed_action(&self, module: &mut String, name: &str, action: String) -> String {
+        let wrapper = format!("{name}_Box");
+        self.define(
+            module,
+            &wrapper,
+            format!("LET\n{name} == {action}\nIN {name}"),
+        );
+        wrapper
     }
 }
 
@@ -273,7 +293,7 @@ fn root_copy(text: &str, module: &Module) -> Option<RootCopy> {
 
 #[derive(Clone)]
 enum Local<'a> {
-    Let(&'a Expr),
+    Let { def: &'a Def, recursive: bool },
     Argument(&'a Expr, Rc<Scope<'a>>),
 }
 
@@ -284,13 +304,19 @@ struct Scope<'a> {
     context: Context<'a>,
     frames: Vec<Frame>,
     definitions: BTreeMap<String, Local<'a>>,
+    in_subst: bool,
+    target_name: Option<String>,
+    instance_predicate: Option<Formula>,
 }
 
 impl<'a> Scope<'a> {
     fn top(text: &'a str, context: Context<'a>) -> Self {
         Self {
             text,
+            in_subst: context.access.prefix().is_some(),
             context,
+            target_name: None,
+            instance_predicate: None,
             frames: Vec::new(),
             definitions: BTreeMap::new(),
         }
@@ -308,19 +334,38 @@ impl<'a> Scope<'a> {
     }
 }
 
-enum Site<'s, 'a> {
-    Configured(String),
-    Call {
-        caller: &'s Scope<'a>,
-        expr: &'a Expr,
-        written: &'s str,
-        args: &'a [OpOrExpr],
-    },
+#[derive(Clone, Copy)]
+enum Argument<'a> {
+    Expr(&'a Expr),
+    Operator(&'a OpOrExpr),
+}
+
+impl<'a> Argument<'a> {
+    fn range(self) -> Range {
+        match self {
+            Self::Expr(e) => e.range,
+            Self::Operator(op) => op.range(),
+        }
+    }
+}
+
+struct CallSite<'s, 'a> {
+    caller: &'s Scope<'a>,
+    expr: &'a Expr,
+    written: &'s str,
+    args: &'s [Argument<'a>],
+}
+
+impl CallSite<'_, '_> {
+    fn unfold(&self, recursive: bool) -> bool {
+        self.args.is_empty() || (!self.caller.in_subst && !recursive)
+    }
 }
 
 enum Checks<'s> {
     Property {
         name: &'s str,
+        lasso_target: bool,
         clauses: &'s mut Vec<Clause>,
     },
     Next(&'s mut Vec<Formula>),
@@ -344,65 +389,74 @@ impl<'a> Splitter<'_, 'a> {
         let def = root
             .definition(definition)
             .ok_or_else(|| format!("cannot find the definition of {name}"))?;
-        self.enter(
-            def,
-            Access::Root,
-            Site::Configured(format!("\n{op}")),
-            name,
-            0,
-        )
+        self.enter(def, Access::Root, None, name, 0)
     }
 
-    fn push(&mut self, name: &str, kind: ClauseKind, formula: Formula) {
+    fn push(&mut self, scope: &Scope<'a>, name: &str, kind: ClauseKind, formula: Formula) {
         if let Checks::Property {
             name: property,
             clauses,
+            ..
         } = &mut self.checks
         {
             clauses.push(Clause {
                 property: (*property).into(),
                 name: name.into(),
+                target_name: scope.target_name.clone(),
                 kind,
                 formula,
             });
         }
     }
 
+    fn nullary(
+        &mut self,
+        body: &'a Expr,
+        mut scope: Scope<'a>,
+        site: Option<&CallSite<'_, 'a>>,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        let level = self.levels.expr(&scope.context, body)?;
+        let kind = &unparen(body).kind;
+        let alias = matches!(kind, ExprKind::Name(id) if id.last().args.is_none());
+        match self.checks {
+            Checks::Next(_) if level == Level::State => return Ok(()),
+            Checks::Property { .. } if level == Level::Constant && !alias => {
+                return Err(format!("cannot establish a true constant property {name}"));
+            }
+            Checks::Property { .. }
+                if level == Level::State && scope.context.access.prefix().is_some() =>
+            {
+                // A qualified reference can stand for one predicate, not for
+                // multiple checks TLC schedules separately inside the instance.
+                let relation = matches!(kind, ExprKind::Infix(op, ..)
+                    if !matches!(&*op.name, "/\\" | "\\land") && !scope.context.user_operator(&op.name));
+                let Some(site) = site.filter(|_| alias || relation) else {
+                    return Err(format!("cannot split {name} through an instance"));
+                };
+                scope.instance_predicate = Some(match &site.caller.instance_predicate {
+                    Some(reference) => reference.clone(),
+                    None => site.caller.formula(site.expr.range)?,
+                });
+            }
+            Checks::Next(_) | Checks::Property { .. } => {}
+        }
+        self.walk(body, &scope, name, depth + 1)
+    }
+
     fn enter(
         &mut self,
         def: DefRef<'a>,
         access: Access,
-        site: Site<'_, 'a>,
+        site: Option<&CallSite<'_, 'a>>,
         name: &str,
         depth: usize,
     ) -> Result<(), String> {
-        let arity = match &site {
-            Site::Configured(_) => 0,
-            Site::Call { args, .. } => args.len(),
-        };
+        let arity = site.map_or(0, |site| site.args.len());
         if def.arity() != arity {
-            return Err(format!("cannot resolve the arguments of {}", def.name()));
+            return Err(format!("cannot resolve the arguments of {name}"));
         }
-        // keep constant aliases open: TLC consumes TRUE and rejects a false
-        // value binding rather than scheduling an initial-state check
-        if arity == 0 && self.levels.state_predicate(def, access.clone())? {
-            if matches!(self.checks, Checks::Next(_)) {
-                return Ok(());
-            }
-            if access.prefix().is_some() {
-                return Err(format!("cannot write {name} through an instance"));
-            }
-            let text = match site {
-                Site::Configured(text) => Formula::plain(text),
-                Site::Call { written, .. } if def.name() != written => {
-                    Formula::plain(format!("\n{}!:", def.name()))
-                }
-                Site::Call { caller, expr, .. } => caller.formula(expr.range)?,
-            };
-            self.push(name, ClauseKind::Init, text);
-            return Ok(());
-        }
-        let context = self.levels.enter(def, access)?;
         let (source, written) = self
             .levels
             .resolver
@@ -411,50 +465,165 @@ impl<'a> Splitter<'_, 'a> {
         let DefKind::Op { params, body } = &written.kind else {
             return Err(format!("cannot split {name} as an operator"));
         };
-        let mut inner = Scope::top(source, context);
-        if let Site::Call { caller, args, .. } = site
-            && !args.is_empty()
+        let mut inner = Scope::top(source, self.levels.enter(def, access)?);
+        if site.is_none()
+            && !inner.in_subst
+            && matches!(
+                self.checks,
+                Checks::Property {
+                    lasso_target: true,
+                    ..
+                }
+            )
+            && self.levels.whole_temporal_family(&inner.context, body)?
         {
-            let saved = Rc::new(caller.clone());
-            if args.len() != params.len() {
-                return Err(format!(
-                    "cannot bind {name} through a parameterized instance"
-                ));
+            return Ok(());
+        }
+        inner.target_name = (name != def.name()).then(|| def.name().to_string());
+        if let Some(site) = site {
+            inner.in_subst |= site.caller.in_subst;
+            if !site.args.is_empty() {
+                self.bind_arguments(&mut inner, params, site, false)?;
             }
-            let mut parameters = Vec::new();
-            let mut arguments = Vec::new();
-            for (param, arg) in params.iter().zip(args) {
-                let name = &*param.name.name;
-                let call = if param.arity == 0 {
-                    let OpOrExpr::Expr(expr) = arg else {
-                        return Err(format!("expected an expression for {name}"));
-                    };
+        }
+        if arity == 0 {
+            return self.nullary(body, inner, site, name, depth);
+        }
+        self.walk(body, &inner, name, depth + 1)
+    }
+
+    fn bind_arguments(
+        &mut self,
+        inner: &mut Scope<'a>,
+        params: &[Decl],
+        site: &CallSite<'_, 'a>,
+        local: bool,
+    ) -> Result<(), String> {
+        let caller = site.caller;
+        if site.args.len() != params.len() || caller.context.access.prefix().is_some() {
+            return Err(format!("cannot bind {} through an instance", site.written));
+        }
+        let saved = Rc::new(caller.clone());
+        let mut parameters = Vec::new();
+        let mut arguments = Vec::new();
+        for (param, &arg) in params.iter().zip(site.args) {
+            let name = &*param.name.name;
+            inner.definitions.remove(name);
+            let call = match (param.arity, arg) {
+                (0, Argument::Expr(expr)) => {
                     inner
                         .definitions
                         .insert(name.into(), Local::Argument(expr, saved.clone()));
                     Call::Atom(self.levels.expr(&caller.context, expr)?)
-                } else {
+                }
+                (0, _) => return Err(format!("expected an expression for {name}")),
+                (arity, Argument::Operator(op)) => {
+                    self.levels.resolver.operator(&caller.context, op, arity)?
+                }
+                (arity, Argument::Expr(expr)) => {
                     self.levels
                         .resolver
-                        .operator(&caller.context, arg, param.arity)?
-                };
-                inner.context.bind_local(name, param.arity, call);
-                parameters.push(placed(source, param.range).ok_or("cannot locate a parameter")?);
-                arguments
-                    .push(placed(caller.text, arg.range()).ok_or("cannot locate an argument")?);
-            }
-            if caller.context.access.prefix().is_some() {
-                return Err(format!(
-                    "cannot write arguments of {name} through an instance"
-                ));
-            }
-            inner.frames.clone_from(&caller.frames);
-            inner.frames.push(Frame::Call {
-                parameters: parameters.join(", "),
-                arguments: arguments.join(", "),
-            });
+                        .operator_expr(&caller.context, expr, arity)?
+                }
+            };
+            inner.context.bind_local(name, param.arity, call);
+            parameters.push(placed(inner.text, param.range).ok_or("cannot locate a parameter")?);
+            arguments.push(placed(caller.text, arg.range()).ok_or("cannot locate an argument")?);
         }
-        self.walk(body, &inner, def.name(), depth + 1)
+        inner.frames.clone_from(&caller.frames);
+        inner.frames.push(Frame::Call {
+            parameters: parameters.join(", "),
+            arguments: arguments.join(", "),
+            local,
+        });
+        Ok(())
+    }
+
+    fn call_site(
+        &mut self,
+        site: CallSite<'_, 'a>,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        let CallSite {
+            caller,
+            expr,
+            written,
+            args,
+        } = site;
+        let ctx = &caller.context;
+        if args.is_empty() {
+            match written {
+                "TRUE" => return Ok(()),
+                "FALSE" | "BOOLEAN" | "STRING" => {
+                    return Err(format!("{written} is not a true formula"));
+                }
+                _ => {}
+            }
+        }
+        if ctx.arity(written).is_some_and(|arity| arity != args.len()) {
+            return Err(format!("wrong arity for {written}"));
+        }
+        if let Some(local) = caller.definitions.get(written) {
+            return match local {
+                Local::Argument(arg, lexical) => self.walk(arg, lexical, name, depth + 1),
+                Local::Let { def, recursive } => {
+                    let DefKind::Op { params, body } = &def.kind else {
+                        return Err(format!("{written} is not a formula"));
+                    };
+                    if params.is_empty() {
+                        return self.nullary(body, caller.clone(), Some(&site), written, depth);
+                    }
+                    if !site.unfold(*recursive) {
+                        return self.leaf(expr, caller, name, false);
+                    }
+                    let mut inner = caller.clone();
+                    self.bind_arguments(&mut inner, params, &site, true)?;
+                    self.walk(body, &inner, written, depth + 1)
+                }
+            };
+        }
+        match self.levels.resolver.call(ctx, written)? {
+            Call::Value(Value::Bool(true)) if args.is_empty() => Ok(()),
+            Call::Value(_) => Err(format!("{written} is not a true formula")),
+            Call::Definition(def, access) => {
+                if !site.unfold(def.is_recursive()) || resolve::builtin_min_level(def).is_some() {
+                    self.leaf(expr, caller, name, false)
+                } else {
+                    self.enter(def, access, Some(&site), written, depth)
+                }
+            }
+            Call::Atom(Level::Constant) if args.is_empty() => Err(format!(
+                "cannot establish a true constant property {written}"
+            )),
+            Call::Atom(_) => self.leaf(expr, caller, name, true),
+        }
+    }
+
+    fn symbolic_call(
+        &mut self,
+        expr: &'a Expr,
+        scope: &Scope<'a>,
+        name: &str,
+        depth: usize,
+        op: &str,
+        args: &[Argument<'a>],
+    ) -> Result<(), String> {
+        let written = canonical_name(op).unwrap_or(op);
+        if scope.context.user_operator(written) {
+            self.call_site(
+                CallSite {
+                    caller: scope,
+                    expr,
+                    written,
+                    args,
+                },
+                name,
+                depth,
+            )
+        } else {
+            self.leaf(expr, scope, name, false)
+        }
     }
 
     fn walk(
@@ -468,7 +637,8 @@ impl<'a> Splitter<'_, 'a> {
             return Err(format!("{name} nests definitions too deep to follow"));
         }
         let ctx = &scope.context;
-        match &unparen(expr).kind {
+        let kind = &unparen(expr).kind;
+        match kind {
             ExprKind::Conj(items) => items
                 .iter()
                 .try_for_each(|item| self.walk(item, scope, name, depth)),
@@ -485,14 +655,21 @@ impl<'a> Splitter<'_, 'a> {
                 {
                     return self.action(action, sub, scope, name);
                 }
-                if matches!(self.checks, Checks::Property { .. })
-                    && self.levels.expr(ctx, inner)? <= Level::State
-                {
+                if self.levels.expr(ctx, inner)? <= Level::State {
+                    if matches!(self.checks, Checks::Next(_)) {
+                        return Err(format!("TLC rejects a boxed state predicate in {name}"));
+                    }
                     let operand = match &unparen(inner).kind {
-                        ExprKind::Name(id) if id.last().args.is_none() => direct_call(id),
+                        ExprKind::Name(id) if id.path.iter().all(|part| part.args.is_none()) => {
+                            Some(
+                                direct_call(id)
+                                    .ok_or_else(|| format!("cannot name a selector of {name}"))?,
+                            )
+                        }
                         _ => None,
                     };
                     self.push(
+                        scope,
                         operand.as_deref().unwrap_or(name),
                         ClauseKind::Invariant,
                         scope.formula(inner.range)?,
@@ -504,21 +681,24 @@ impl<'a> Splitter<'_, 'a> {
                 let mut inner = scope.clone();
                 self.levels.bind_let(&mut inner.context, items)?;
                 let mut frame = String::new();
+                let mut recursive = BTreeSet::new();
                 for item in items {
                     match item {
                         LetItem::Def(def) => {
-                            if let DefKind::Op { params, body } = &def.kind
-                                && params.is_empty()
-                            {
-                                inner
-                                    .definitions
-                                    .insert(def.name.name.to_string(), Local::Let(body));
-                            }
+                            let key = canonical_name(&def.name.name).unwrap_or(&def.name.name);
+                            inner.definitions.insert(
+                                key.to_string(),
+                                Local::Let {
+                                    def,
+                                    recursive: recursive.contains(key),
+                                },
+                            );
                             frame.push_str(
                                 &placed(scope.text, def.range).ok_or("cannot locate a LET")?,
                             );
                         }
                         LetItem::Recursive(decls) => {
+                            recursive.extend(decls.iter().map(|d| &*d.name.name));
                             let texts: Result<Vec<String>, String> = decls
                                 .iter()
                                 .map(|d| {
@@ -533,38 +713,84 @@ impl<'a> Splitter<'_, 'a> {
                 self.walk(body, &inner, name, depth)
             }
             ExprKind::Name(id) => {
-                let Some(written) = direct_call(id) else {
-                    if self.levels.expr(ctx, expr)? <= Level::State {
-                        return self.leaf(expr, scope, name, true);
-                    }
-                    return Err(format!("cannot split a selector of {name}"));
-                };
-                let args = id.last().args.as_ref().map_or(&[][..], |a| &a.items);
-                if let Some(local) = scope.definitions.get(&written) {
-                    return match local {
-                        Local::Let(body) => self.walk(body, scope, &written, depth + 1),
-                        Local::Argument(arg, caller) => self.walk(arg, caller, name, depth + 1),
-                    };
-                }
-                match self.levels.resolver.call(ctx, &written)? {
-                    Call::Value(Value::Bool(true)) => Ok(()),
-                    Call::Value(_) => Err(format!("{written} is not a true formula")),
-                    Call::Definition(def, access) => self.enter(
-                        def,
-                        access,
-                        Site::Call {
-                            caller: scope,
-                            expr,
-                            written: &written,
-                            args,
-                        },
-                        name,
-                        depth,
-                    ),
-                    Call::Atom(_) => self.leaf(expr, scope, name, true),
-                }
+                let written =
+                    direct_call(id).ok_or_else(|| format!("cannot split a selector of {name}"))?;
+                let args: Vec<_> = id
+                    .last()
+                    .args
+                    .iter()
+                    .flat_map(|a| &a.items)
+                    .map(|arg| match arg {
+                        OpOrExpr::Expr(expr) => Argument::Expr(expr),
+                        OpOrExpr::Op(_) | OpOrExpr::Lambda(_) => Argument::Operator(arg),
+                    })
+                    .collect();
+                self.call_site(
+                    CallSite {
+                        caller: scope,
+                        expr,
+                        written: &written,
+                        args: &args,
+                    },
+                    name,
+                    depth,
+                )
             }
-            _ => self.leaf(expr, scope, name, false),
+            ExprKind::Prefix(op, a) | ExprKind::Postfix(op, a) => {
+                self.symbolic_call(expr, scope, name, depth, &op.name, &[Argument::Expr(a)])
+            }
+            ExprKind::Infix(op, a, b) => self.symbolic_call(
+                expr,
+                scope,
+                name,
+                depth,
+                &op.name,
+                &[Argument::Expr(a), Argument::Expr(b)],
+            ),
+            ExprKind::Quant {
+                quant: Quant::Forall,
+                bounds,
+                ..
+            } if matches!(self.checks, Checks::Property { .. }) => {
+                for bound in bounds {
+                    if self.levels.expr(ctx, &bound.set)? != Level::Constant {
+                        return self.leaf(expr, scope, name, false);
+                    }
+                }
+                Err(format!(
+                    "cannot enumerate the constant bounds of \\A in {name}"
+                ))
+            }
+            ExprKind::TemporalQuant { .. } if matches!(self.checks, Checks::Next(_)) => {
+                Err(format!("TLC rejects a temporal quantifier in {name}"))
+            }
+            ExprKind::Number(_)
+            | ExprKind::Decimal(..)
+            | ExprKind::Str(_)
+            | ExprKind::Paren(_)
+            | ExprKind::Select(..)
+            | ExprKind::Label { .. }
+            | ExprKind::Disj(_)
+            | ExprKind::Times(_)
+            | ExprKind::SetEnum(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::BareBracket { .. }
+            | ExprKind::FcnAppl(..)
+            | ExprKind::SetOfFcns(..)
+            | ExprKind::Record(_)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Except(..)
+            | ExprKind::If(..)
+            | ExprKind::Case { .. }
+            | ExprKind::SetOfAll(..)
+            | ExprKind::FcnConst(..)
+            | ExprKind::Quant { .. }
+            | ExprKind::SubsetOf(..)
+            | ExprKind::Choose { .. }
+            | ExprKind::UnboundQuant { .. }
+            | ExprKind::Fairness { .. }
+            | ExprKind::TemporalQuant { .. }
+            | ExprKind::Action { .. } => self.leaf(expr, scope, name, false),
         }
     }
 
@@ -580,7 +806,11 @@ impl<'a> Splitter<'_, 'a> {
         }
         match self.levels.expr(&scope.context, expr)? {
             Level::Constant | Level::State => {
-                self.push(name, ClauseKind::Init, scope.formula(expr.range)?)
+                let formula = match &scope.instance_predicate {
+                    Some(reference) => reference.clone(),
+                    None => scope.formula(expr.range)?,
+                };
+                self.push(scope, name, ClauseKind::Init, formula)
             }
             Level::Action => {
                 return Err(format!(
@@ -606,6 +836,7 @@ impl<'a> Splitter<'_, 'a> {
     ) -> Result<(), String> {
         match &mut self.checks {
             Checks::Property { .. } => self.push(
+                scope,
                 name,
                 ClauseKind::Action {
                     sub: scope.formula(sub.range)?.body,
@@ -629,10 +860,14 @@ impl<'a> Splitter<'_, 'a> {
                     if def.arity() != 0 {
                         return Err(hidden());
                     }
-                    if access.prefix().is_some() {
-                        Formula::plain(format!("\n{prefix}{op}"))
+                    let body = if access.prefix().is_some() {
+                        format!("\n{prefix}{op}")
                     } else {
-                        Formula::plain(format!("\n{}!:", def.name()))
+                        format!("\n{}!:", def.name())
+                    };
+                    Formula {
+                        body,
+                        frames: scope.frames.clone(),
                     }
                 } else {
                     scope.formula(action.range)?
@@ -661,6 +896,16 @@ impl SpecInfo {
         library: &[PathBuf],
         cfg: &TlcCfg,
         work: &Path,
+    ) -> Result<Self, String> {
+        Self::load_for(spec, library, cfg, work, None)
+    }
+
+    pub(super) fn load_for(
+        spec: &Path,
+        library: &[PathBuf],
+        cfg: &TlcCfg,
+        work: &Path,
+        lasso_target: Option<&str>,
     ) -> Result<Self, String> {
         let spec = std::path::absolute(spec).map_err(|e| format!("{}: {e}", spec.display()))?;
         let dir = spec.parent().unwrap_or(Path::new("/")).to_path_buf();
@@ -713,6 +958,7 @@ impl SpecInfo {
                 levels: &mut levels,
                 checks: Checks::Property {
                     name,
+                    lasso_target: lasso_target == Some(name.as_str()),
                     clauses: &mut clauses,
                 },
             }
@@ -769,6 +1015,9 @@ impl SpecInfo {
                     .define(&mut module, &format!("{PROBE}_{k}"), formula);
             }
         }
+        if let Ok(next) = &info.next {
+            next.define(&mut module, &format!("{PROBE}_Next"), next.body.clone());
+        }
         module.push_str("====\n");
         fs::write(&path, module).map_err(|e| format!("writing {}: {e}", path.display()))?;
         check(&path, &lib).map_err(|why| format!("cannot write clauses in the wrapper: {why}"))?;
@@ -805,6 +1054,55 @@ mod tests {
     }
 
     #[test]
+    fn replay_does_not_turn_constant_formulas_or_split_instances_into_single_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Inner.tla"),
+            r"---- MODULE Inner ----
+VARIABLE x
+Both == x = 0 /\ TRUE
+Local == LET A == x = 0 IN A
+All == \A n \in {0} : x = n
+====",
+        )
+        .unwrap();
+        for prop in [
+            "FALSE", "BOOLEAN", "STRING", "1 = 1", "I!Both", "I!Local", "I!All",
+        ] {
+            let info = load(
+                dir.path(),
+                "Outer",
+                &format!(
+                    "---- MODULE Outer ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nI == INSTANCE Inner\nProp == {prop}\n===="
+                ),
+                "INIT Init NEXT Next PROPERTY Prop",
+            );
+            let why = info.clauses.expect_err(prop);
+            assert!(why.contains("PROPERTY Prop:"), "{prop}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_specification_cannot_hide_a_state_box_or_temporal_quantifier_beside_next() {
+        let dir = tempfile::tempdir().unwrap();
+        for (extra, reason) in [
+            (r"[](x = 0)", "boxed state predicate"),
+            (r"(\EE y : []<>(y = 0))", "temporal quantifier"),
+        ] {
+            let info = load(
+                dir.path(),
+                "BadSpec",
+                &format!(
+                    "---- MODULE BadSpec ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x /\\ {extra}\n===="
+                ),
+                "SPECIFICATION Spec",
+            );
+            let why = info.next.expect_err(extra);
+            assert!(why.contains(reason), "{extra}: {why}");
+        }
+    }
+
+    #[test]
     fn splits_properties_as_tlc_does() {
         let dir = tempfile::tempdir().expect("tempdir");
         let info = load(
@@ -833,15 +1131,15 @@ mod tests {
                 s("ByCall", "Bounded", ClauseKind::Invariant, "(x < n)"),
                 s("ByCall", "Bounded", sub, "x' >= x"),
                 s("ByLet", "ByLet", ClauseKind::Invariant, "(x < k)"),
-                // TLC names a clause by the operator it entered, not one it found to be a predicate
-                s("Both", "Both", ClauseKind::Init, "Start"),
-                s("Swapped", "Real", ClauseKind::Invariant, "(y = 0)"),
+                s("Both", "Start", ClauseKind::Init, "x = 0"),
+                s("Swapped", "Swapped", ClauseKind::Invariant, "(y = 0)"),
             ]
         );
         let clauses = info.clauses.as_ref().unwrap();
+        assert_eq!(clauses.last().unwrap().target_name.as_deref(), Some("Real"));
         assert_eq!(clauses[1].formula.frames, clauses[2].formula.frames);
         assert!(matches!(clauses[1].formula.frames.as_slice(),
-            [Frame::Call { parameters, arguments }] if parameters.trim() == "n" && arguments.trim() == "4"));
+            [Frame::Call { parameters, arguments, .. }] if parameters.trim() == "n" && arguments.trim() == "4"));
         assert!(
             matches!(clauses[3].formula.frames.as_slice(), [Frame::Let(defs)] if defs.trim() == "k == 2")
         );
@@ -884,7 +1182,7 @@ ViaValue == Masked
                     "Start".into(),
                     "Start".into(),
                     ClauseKind::Init,
-                    "Start!:".into()
+                    "x = 0".into()
                 ),
                 (
                     "Bound".into(),
@@ -894,7 +1192,7 @@ ViaValue == Masked
                 ),
                 (
                     "Nested".into(),
-                    "Other".into(),
+                    "Bound".into(),
                     ClauseKind::Invariant,
                     "(x < 1)".into()
                 ),
@@ -928,7 +1226,7 @@ Prop == P
             kinds(&info),
             [(
                 "Prop".into(),
-                "Early".into(),
+                "P".into(),
                 ClauseKind::Invariant,
                 "(x < 1)".into()
             )]
@@ -975,19 +1273,19 @@ ViaAlias == Indirect
             [
                 (
                     "ViaInstance".into(),
-                    "Early".into(),
+                    "Body".into(),
                     ClauseKind::Invariant,
                     "(x < 1)".into()
                 ),
                 (
                     "Initial".into(),
-                    "Initial".into(),
+                    "Start".into(),
                     ClauseKind::Init,
-                    "Initial".into()
+                    "I!Alias".into()
                 ),
                 (
                     "ViaAlias".into(),
-                    "Loose".into(),
+                    "Foo".into(),
                     ClauseKind::Invariant,
                     "(x < 9)".into()
                 ),
@@ -1116,7 +1414,7 @@ Changed == B!Alias
             kinds(&identity),
             [(
                 "Identity".into(),
-                "Bound".into(),
+                "Body".into(),
                 ClauseKind::Invariant,
                 "(x = 0)".into()
             )]
@@ -1164,9 +1462,9 @@ Changed == B!Alias
             kinds(&info),
             [(
                 "Type".to_string(),
-                "Type".to_string(),
+                "I!Typed".to_string(),
                 ClauseKind::Init,
-                "Type".to_string()
+                "I!Typed".to_string()
             )]
         );
     }

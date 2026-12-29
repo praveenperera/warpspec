@@ -80,7 +80,15 @@ impl<'a> Context<'a> {
         self.locals.insert(name.into(), Local { arity, call });
     }
 
-    fn arity(&self, name: &str) -> Option<usize> {
+    pub(super) fn user_operator(&self, name: &str) -> bool {
+        self.locals.contains_key(name)
+            || self
+                .module
+                .definition(name)
+                .is_some_and(|def| def.written().defined_in().is_some_and(|m| !m.is_standard()))
+    }
+
+    pub(super) fn arity(&self, name: &str) -> Option<usize> {
         self.locals
             .get(name)
             .map(|local| local.arity)
@@ -147,18 +155,38 @@ impl<'a> Resolver<'a> {
         arity: usize,
     ) -> Result<Call<'a>, String> {
         let name = match arg {
-            OpOrExpr::Expr(expr) => match &unparen(expr).kind {
-                ExprKind::Name(id) if id.last().args.is_none() => direct_call(id),
-                _ => None,
-            },
+            OpOrExpr::Expr(expr) => return self.operator_expr(ctx, expr, arity),
             OpOrExpr::Op(op) => Some(canonical_name(&op.name).unwrap_or(&op.name).to_string()),
             OpOrExpr::Lambda(_) => None,
         }
         .ok_or("cannot resolve an operator argument")?;
-        if ctx.arity(&name) != Some(arity) {
+        self.operator_name(ctx, &name, arity)
+    }
+
+    pub(super) fn operator_expr(
+        &self,
+        ctx: &Context<'a>,
+        expr: &Expr,
+        arity: usize,
+    ) -> Result<Call<'a>, String> {
+        let name = match &unparen(expr).kind {
+            ExprKind::Name(id) if id.last().args.is_none() => direct_call(id),
+            _ => None,
+        }
+        .ok_or("cannot resolve an operator argument")?;
+        self.operator_name(ctx, &name, arity)
+    }
+
+    fn operator_name(
+        &self,
+        ctx: &Context<'a>,
+        name: &str,
+        arity: usize,
+    ) -> Result<Call<'a>, String> {
+        if ctx.arity(name) != Some(arity) {
             return Err(format!("cannot resolve arity {arity} for {name}"));
         }
-        self.call(ctx, &name)
+        self.call(ctx, name)
     }
 
     pub(super) fn written(&self, def: DefRef<'a>) -> Option<(&'a str, &'a Def)> {
@@ -228,44 +256,80 @@ impl<'a> Resolver<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Bound {
-    level: Level,
-    needs_context: bool,
-}
-
-impl Bound {
-    fn fixed(level: Level) -> Self {
-        Self {
-            level,
-            needs_context: false,
-        }
-    }
-
-    fn operator_argument() -> Self {
-        Self {
-            level: Level::Constant,
-            needs_context: true,
-        }
-    }
-
-    fn join(self, other: Self) -> Self {
-        Self {
-            level: self.level.max(other.level),
-            needs_context: self.needs_context || other.needs_context,
-        }
+/// Java overrides supply a minimum level instead of their TLA+ fallback body.
+pub(super) fn builtin_min_level(def: DefRef<'_>) -> Option<Level> {
+    let source = def.written();
+    match (source.defined_in()?.name(), source.name()) {
+        ("TLCExt", "PickSuccessor") => Some(Level::Action),
+        ("TLC", "TLCGet")
+        | ("TLCExt", "Trace" | "CounterExample")
+        | ("_Possible", "_Counts")
+        | ("_TLCTrace" | "_JsonTrace", "_TLCState") => Some(Level::State),
+        _ => None,
     }
 }
 
 /// TLC's getLevelBound: all arguments, bounds and LET definitions contribute,
-/// except under a fixed-level operator. Never reuse a result across a WITH
+/// except under a fixed-level operator. Cache only complete calls with the same substitutions.
 pub(super) struct Levels<'a> {
     pub resolver: Resolver<'a>,
-    definitions: BTreeMap<(DeclKey, Access), Bound>,
+    definitions: BTreeMap<(DeclKey, Access), Level>,
     active: Vec<DeclKey>,
 }
 
 impl<'a> Levels<'a> {
+    /// A lasso checks its target intact under negation. There is nothing
+    /// to split out of a nonempty family of purely temporal obligations.
+    pub(super) fn whole_temporal_family(
+        &mut self,
+        ctx: &Context<'a>,
+        expr: &Expr,
+    ) -> Result<bool, String> {
+        let ExprKind::Quant {
+            quant: warpspec_syntax::ast::Quant::Forall,
+            bounds,
+            body,
+        } = &unparen(expr).kind
+        else {
+            return Ok(false);
+        };
+        let temporal = matches!(&unparen(body).kind, ExprKind::Prefix(op, _) if &*op.name == "<>")
+            || matches!(&unparen(body).kind, ExprKind::Infix(op, ..) if &*op.name == "~>");
+        if !temporal {
+            return Ok(false);
+        }
+        let [bound] = bounds.as_slice() else {
+            return Ok(false);
+        };
+        if bound.tuple || self.expr(ctx, &bound.set)? != Level::Constant {
+            return Ok(false);
+        }
+        let mut domain = unparen(&bound.set);
+        if let ExprKind::Name(id) = &domain.kind {
+            let Some(name) = id.simple() else {
+                return Ok(false);
+            };
+            match self.resolver.call(ctx, &name.name)? {
+                Call::Value(Value::Set(items)) => return Ok(!items.is_empty()),
+                Call::Definition(def, Access::Root) if def.source().is_none() => {
+                    let Some((
+                        _,
+                        Def {
+                            kind: DefKind::Op { body, .. },
+                            ..
+                        },
+                    )) = self.resolver.written(def)
+                    else {
+                        return Ok(false);
+                    };
+                    domain = unparen(body);
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(matches!(&domain.kind, ExprKind::SetEnum(items) if !items.is_empty()))
+    }
+
     pub(super) fn new(resolver: Resolver<'a>) -> Self {
         Self {
             resolver,
@@ -318,7 +382,7 @@ impl<'a> Levels<'a> {
                 .find(|s| canonical_name(&s.target.name).unwrap_or(&s.target.name) == target.name);
             let (level, alias) = match actual.map(|s| &s.value) {
                 None => (
-                    self.called(caller, &target.name)?.level,
+                    self.called(caller, &target.name)?,
                     Some(target.name.as_str()),
                 ),
                 Some(OpOrExpr::Expr(expr)) if target.arity == 0 => {
@@ -330,7 +394,7 @@ impl<'a> Levels<'a> {
                 }
                 Some(arg) => {
                     let op = self.resolver.operator(caller, arg, target.arity)?;
-                    (self.call_bound(op)?.level, None)
+                    (self.call_bound(op)?, None)
                 }
             };
             let root = alias.and_then(|alias| self.root_alias(caller, module, &target, alias));
@@ -387,24 +451,18 @@ impl<'a> Levels<'a> {
         })
     }
 
-    pub(super) fn state_predicate(
-        &mut self,
-        def: DefRef<'a>,
-        access: Access,
-    ) -> Result<bool, String> {
-        let bound = self.definition(def, access)?;
-        Ok(bound.level == Level::State && !bound.needs_context)
-    }
-
-    fn definition(&mut self, def: DefRef<'a>, access: Access) -> Result<Bound, String> {
+    pub(super) fn definition(&mut self, def: DefRef<'a>, access: Access) -> Result<Level, String> {
+        if let Some(level) = builtin_min_level(def) {
+            return Ok(level);
+        }
+        if self.active.contains(&def.key()) {
+            return Ok(Level::Constant);
+        }
         let key = (def.key(), access.clone());
         if let Some(level) = self.definitions.get(&key) {
             return Ok(*level);
         }
-        if def.is_recursive() && self.active.contains(&def.key()) {
-            return Ok(Bound::fixed(Level::Constant));
-        }
-        if self.active.len() >= MAX_DEPTH || self.active.contains(&def.key()) {
+        if self.active.len() >= MAX_DEPTH {
             return Err(format!("cannot unfold {} for its level", def.name()));
         }
         let written = def.written();
@@ -418,38 +476,34 @@ impl<'a> Levels<'a> {
             .and_then(|ctx| self.body(&ctx, body));
         self.active.pop();
         let bound = result?;
-        if !def.is_recursive() || self.active.is_empty() {
+        if self.active.is_empty() {
             self.definitions.insert(key, bound);
         }
         Ok(bound)
     }
 
-    fn called(&mut self, ctx: &Context<'a>, name: &str) -> Result<Bound, String> {
+    fn called(&mut self, ctx: &Context<'a>, name: &str) -> Result<Level, String> {
         self.call_bound(self.resolver.call(ctx, name)?)
     }
 
-    fn call_bound(&mut self, call: Call<'a>) -> Result<Bound, String> {
+    fn call_bound(&mut self, call: Call<'a>) -> Result<Level, String> {
         match call {
-            Call::Value(_) => Ok(Bound::fixed(Level::Constant)),
-            Call::Atom(level) => Ok(Bound::fixed(level)),
+            Call::Value(_) => Ok(Level::Constant),
+            Call::Atom(level) => Ok(level),
             Call::Definition(def, access) => self.definition(def, access),
         }
     }
 
-    fn body(&mut self, ctx: &Context<'a>, def: &Def) -> Result<Bound, String> {
+    fn body(&mut self, ctx: &Context<'a>, def: &Def) -> Result<Level, String> {
         match &def.kind {
             DefKind::Op { params, body } => {
                 let mut ctx = ctx.clone();
                 for param in params {
                     ctx.bind_local(&param.name.name, param.arity, Call::Atom(Level::Constant));
                 }
-                self.bound(&ctx, body)
+                self.expr(&ctx, body)
             }
-            DefKind::Fcn { bounds, body } => {
-                let mut ctx = ctx.clone();
-                ctx.bind(&def.name.name);
-                self.bounded(&ctx, bounds, body)
-            }
+            DefKind::Fcn { bounds, body } => self.bounded(ctx, bounds, body, Some(&def.name.name)),
             DefKind::Instance { .. } => Err("cannot resolve a LET instance".into()),
         }
     }
@@ -460,7 +514,7 @@ impl<'a> Levels<'a> {
         name: &str,
         params: &[Decl],
         instance: &Instance,
-    ) -> Result<Bound, String> {
+    ) -> Result<Level, String> {
         let target = &*instance.module.name;
         let module = ctx
             .module
@@ -473,9 +527,9 @@ impl<'a> Levels<'a> {
             caller.bind_local(&param.name.name, param.arity, Call::Atom(Level::Constant));
         }
         let access = self.instantiate(&caller, module, instance, Some(name))?;
-        let mut level = Bound::fixed(Level::Constant);
+        let mut level = Level::Constant;
         for op in module.definitions().filter(|op| !op.is_local()) {
-            level = level.join(self.definition(op, access.clone())?);
+            level = level.max(self.definition(op, access.clone())?);
             ctx.bind_local(
                 &format!("{name}!{}", op.name()),
                 params.len() + op.arity(),
@@ -489,31 +543,59 @@ impl<'a> Levels<'a> {
         &mut self,
         ctx: &mut Context<'a>,
         items: &[LetItem],
-    ) -> Result<Bound, String> {
-        let mut level = Bound::fixed(Level::Constant);
+    ) -> Result<Level, String> {
+        let mut recursive = BTreeMap::new();
+        for item in items {
+            if let LetItem::Recursive(decls) = item {
+                for decl in decls {
+                    recursive.insert(&*decl.name.name, Level::Constant);
+                }
+            }
+        }
+        for _ in 0..4 {
+            let mut inner = ctx.clone();
+            let level = self.let_pass(&mut inner, items, &recursive)?;
+            let mut stable = true;
+            for (name, prior) in &mut recursive {
+                let next = self.called(&inner, name)?;
+                stable &= *prior == next;
+                *prior = next;
+            }
+            if stable {
+                *ctx = inner;
+                return Ok(level);
+            }
+        }
+        Err("recursive LET levels did not settle".into())
+    }
+
+    fn let_pass(
+        &mut self,
+        ctx: &mut Context<'a>,
+        items: &[LetItem],
+        recursive: &BTreeMap<&str, Level>,
+    ) -> Result<Level, String> {
+        let mut level = Level::Constant;
         for item in items {
             match item {
                 LetItem::Recursive(decls) => {
                     for decl in decls {
-                        ctx.bind_local(&decl.name.name, decl.arity, Call::Atom(Level::Constant));
+                        let name = &*decl.name.name;
+                        ctx.bind_local(name, decl.arity, Call::Atom(recursive[name]));
                     }
                 }
                 LetItem::Def(def) => {
                     if let DefKind::Instance { params, instance } = &def.kind {
-                        level = level.join(self.bind_instance(
-                            ctx,
-                            &def.name.name,
-                            params,
-                            instance,
-                        )?);
+                        level =
+                            level.max(self.bind_instance(ctx, &def.name.name, params, instance)?);
                     } else {
                         let bound = self.body(ctx, def)?;
                         let arity = match &def.kind {
                             DefKind::Op { params, .. } => params.len(),
                             _ => 0,
                         };
-                        ctx.bind_local(&def.name.name, arity, Call::Atom(bound.level));
-                        level = level.join(bound);
+                        ctx.bind_local(&def.name.name, arity, Call::Atom(bound));
+                        level = level.max(bound);
                     }
                 }
             }
@@ -526,39 +608,41 @@ impl<'a> Levels<'a> {
         ctx: &Context<'a>,
         bounds: &[QuantBound],
         body: &Expr,
-    ) -> Result<Bound, String> {
-        let mut inner = ctx.clone();
-        let mut level = Bound::fixed(Level::Constant);
+        function: Option<&str>,
+    ) -> Result<Level, String> {
+        let mut level = Level::Constant;
         for bound in bounds {
-            level = level.join(self.bound(ctx, &bound.set)?);
+            level = level.max(self.expr(ctx, &bound.set)?);
+        }
+        let mut inner = ctx.clone();
+        if let Some(name) = function {
+            inner.bind(name);
+        }
+        for bound in bounds {
             for name in &bound.names {
                 inner.bind(&name.name);
             }
         }
-        Ok(level.join(self.bound(&inner, body)?))
+        Ok(level.max(self.expr(&inner, body)?))
     }
 
     pub(super) fn expr(&mut self, ctx: &Context<'a>, expr: &Expr) -> Result<Level, String> {
-        Ok(self.bound(ctx, expr)?.level)
-    }
-
-    fn bound(&mut self, ctx: &Context<'a>, expr: &Expr) -> Result<Bound, String> {
         use ExprKind::*;
-        let mut level = Bound::fixed(Level::Constant);
+        let mut level = Level::Constant;
         let mut visit = |child: &Expr| -> Result<(), String> {
-            level = level.join(self.bound(ctx, child)?);
+            level = level.max(self.expr(ctx, child)?);
             Ok(())
         };
         match &expr.kind {
             Number(_) | Decimal(..) | Str(_) => {}
-            Fairness { .. } | TemporalQuant { .. } => return Ok(Bound::fixed(Level::Temporal)),
-            Action { .. } => return Ok(Bound::fixed(Level::Action)),
+            Fairness { .. } | TemporalQuant { .. } => return Ok(Level::Temporal),
+            Action { .. } => return Ok(Level::Action),
             Prefix(op, a) | Postfix(op, a) | Infix(op, a, _) => {
                 let op = canonical_name(&op.name).unwrap_or(&op.name);
                 match op {
-                    "[]" | "<>" | "~>" | "-+->" => return Ok(Bound::fixed(Level::Temporal)),
-                    "'" | "UNCHANGED" | "\\cdot" => return Ok(Bound::fixed(Level::Action)),
-                    "ENABLED" => return Ok(Bound::fixed(Level::State)),
+                    "[]" | "<>" | "~>" | "-+->" => return Ok(Level::Temporal),
+                    "'" | "UNCHANGED" | "\\cdot" => return Ok(Level::Action),
+                    "ENABLED" => return Ok(Level::State),
                     _ => {}
                 }
                 visit(a)?;
@@ -566,7 +650,7 @@ impl<'a> Levels<'a> {
                     visit(b)?;
                 }
                 if ctx.module.symbol(op).is_some() || ctx.locals.contains_key(op) {
-                    level = level.join(self.called(ctx, op)?);
+                    level = level.max(self.called(ctx, op)?);
                 }
             }
             Name(id) => {
@@ -576,7 +660,7 @@ impl<'a> Levels<'a> {
                 if id.path.iter().all(|part| part.args.is_none())
                     && ctx.arity(&name).is_some_and(|n| n > 0)
                 {
-                    return Ok(Bound::operator_argument());
+                    return Ok(Level::Constant);
                 }
                 for arg in id
                     .path
@@ -584,12 +668,12 @@ impl<'a> Levels<'a> {
                     .filter_map(|part| part.args.as_ref())
                     .flat_map(|a| &a.items)
                 {
-                    level = level.join(match arg {
-                        OpOrExpr::Expr(arg) => self.bound(ctx, arg)?,
-                        OpOrExpr::Op(_) | OpOrExpr::Lambda(_) => Bound::operator_argument(),
+                    level = level.max(match arg {
+                        OpOrExpr::Expr(arg) => self.expr(ctx, arg)?,
+                        OpOrExpr::Op(_) | OpOrExpr::Lambda(_) => Level::Constant,
                     });
                 }
-                level = level.join(self.called(ctx, &name)?);
+                level = level.max(self.called(ctx, &name)?);
             }
             Paren(e) | Select(e, _) | Label { body: e, .. } => visit(e)?,
             Conj(items)
@@ -637,10 +721,10 @@ impl<'a> Levels<'a> {
                 }
             }
             SetOfAll(body, bounds) | FcnConst(bounds, body) | Quant { bounds, body, .. } => {
-                return self.bounded(ctx, bounds, body);
+                return self.bounded(ctx, bounds, body, None);
             }
             SubsetOf(bound, body) => {
-                return self.bounded(ctx, std::slice::from_ref(bound), body);
+                return self.bounded(ctx, std::slice::from_ref(bound), body, None);
             }
             Choose { names, body, .. } | UnboundQuant { names, body, .. } => {
                 if let Choose { set: Some(set), .. } = &expr.kind {
@@ -650,13 +734,13 @@ impl<'a> Levels<'a> {
                 for name in names {
                     inner.bind(&name.name);
                 }
-                level = level.join(self.bound(&inner, body)?);
+                level = level.max(self.expr(&inner, body)?);
             }
             Let(items, body) => {
                 let mut inner = ctx.clone();
                 level = self
                     .bind_let(&mut inner, items)?
-                    .join(self.bound(&inner, body)?);
+                    .max(self.expr(&inner, body)?);
             }
         }
         Ok(level)

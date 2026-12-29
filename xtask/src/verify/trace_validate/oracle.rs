@@ -197,7 +197,7 @@ struct TlcRun {
 
 static ERROR_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?m)^Error: (?:Invariant (\S+) is violated|Evaluating invariant (\S+) failed|Action property (.+) is violated|Property (\S+) is violated by the initial state|Temporal property (\S+) was violated|Evaluating action property (\S+) failed|(Deadlock reached)|(Temporal properties were violated))",
+        r"(?m)^Error: (?:Invariant (.+) is violated|Evaluating invariant (.+) failed|Action property (.+) is violated|Property (.+) is violated by the initial state|Temporal property (.+) was violated|Evaluating action property (.+) failed|(Deadlock reached)|(Temporal properties were violated))",
     )
     .expect("static regex")
 });
@@ -235,6 +235,15 @@ fn first_error(out: &str) -> Option<String> {
     Some(para.join(" "))
 }
 
+fn check_name(name: &str) -> &str {
+    static WRAPPER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"_Box(?:_Call\d+)?$").expect("static regex"));
+    let head = name.split_once('(').map_or(name, |(head, _)| head).trim();
+    WRAPPER
+        .find(head)
+        .map_or(head, |suffix| &head[..suffix.start()])
+}
+
 /// The wrapper definition whose line TLC names first among the expressions it was
 /// evaluating when an error stopped it
 fn evaluating(out: &str, module: &str) -> Option<String> {
@@ -245,7 +254,9 @@ fn evaluating(out: &str, module: &str) -> Option<String> {
         }
         let line = lines.get(c[1].parse::<usize>().ok()?.checked_sub(1)?)?;
         let (name, _) = line.split_once(" == ")?;
-        name.starts_with(MODULE).then(|| name.to_string())
+        let name = check_name(name);
+        // The lasso's initial predicate encloses every initial check.
+        (name.strip_prefix(MODULE)? != "_Init").then(|| name.to_owned())
     })
 }
 
@@ -435,6 +446,7 @@ impl Checks {
     }
 
     fn get(&self, name: &str) -> Option<&Check> {
+        let name = check_name(name);
         self.names.iter().find(|(n, _)| n == name).map(|(_, c)| c)
     }
 }
@@ -787,7 +799,10 @@ fn state_checks<'a>(model: &'a Model, clauses: &'a [Clause]) -> Vec<StateCheck<'
         .map(|c| StateCheck {
             predicate: Predicate::Property(&c.formula),
             label: clause_label(c),
-            answers: vec![c.name.as_str(), c.property.as_str()],
+            answers: [c.name.as_str(), c.property.as_str()]
+                .into_iter()
+                .chain(c.target_name.as_deref())
+                .collect(),
         });
     invariants.chain(boxes).collect()
 }
@@ -1123,15 +1138,14 @@ pub fn validate_safety(
                     format!("{MODULE}_Act{j}"),
                     Check::ActionProperty(clause_label(c)),
                 );
-                c.formula.define(
+                properties.push(c.formula.boxed_action(
                     &mut module,
                     &name,
                     format!(
                         "[][({steps}) => (({}) \\/ UNCHANGED ({sub}))]_{vars}",
                         c.formula.body
                     ),
-                );
-                properties.push(name);
+                ));
             }
         }
     }
@@ -1458,7 +1472,14 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             lasso.property
         ));
     }
-    let info = spec_info(oracle, model, work).map_err(Failure::Unavailable)?;
+    let info = SpecInfo::load_for(
+        model.spec,
+        &oracle.modules,
+        model.cfg,
+        &work.join("probe"),
+        Some(&lasso.property),
+    )
+    .map_err(Failure::Unavailable)?;
     check_variables(lasso.steps(), &info.variables)?;
     let steps: Vec<&Step> = lasso.steps().collect();
     let len = steps.len();
@@ -1582,7 +1603,7 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     // only, so a step that changes only variables outside the spec's subscript is none
     let next = info.next.clone().map_err(Failure::Unavailable)?;
     let edges = checks.add(format!("{MODULE}_Edges"), Check::Edges);
-    next.define(
+    let edges = next.boxed_action(
         &mut module,
         &edges,
         format!("[][({})]_{model_vars}", next.body),
@@ -1606,12 +1627,11 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             format!("{MODULE}_Act{j}"),
             Check::ActionProperty(clause_label(c)),
         );
-        c.formula.define(
+        properties.push(c.formula.boxed_action(
             &mut module,
             &name,
             format!("[][({}) \\/ UNCHANGED ({sub})]_{all_vars}", c.formula.body),
-        );
-        properties.push(name);
+        ));
     }
     let labelled = labels.len();
     let total = len - 1 + usize::from(closing_label.is_some());
@@ -1766,6 +1786,9 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
                 )),
                 Some(Check::Invariant(inv)) => refuted(format!(
                     "lasso state {state} violates {inv}, which TLC reports before any liveness violation{at}"
+                )),
+                Some(Check::InitialProperty(p)) if eval => refuted(format!(
+                    "evaluating {p} in lasso state 1 is an error, which TLC reports before any liveness violation{at}"
                 )),
                 Some(Check::InitialProperty(p)) => refuted(format!(
                     "lasso state 1 violates {p}, which TLC checks at the initial states{at}"
@@ -1971,6 +1994,12 @@ mod tests {
     use super::*;
     use crate::verify::trace_validate::cfg::parse_cfg;
 
+    fn live_oracle() -> Oracle {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tools = crate::verify::trace_validate::tools_dir(root, None).unwrap();
+        Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap()
+    }
+
     fn steps(xs: &[u32]) -> Vec<Step> {
         xs.iter()
             .enumerate()
@@ -1990,8 +2019,7 @@ mod tests {
         config: &str,
         replay: impl FnOnce(&Oracle, &Model, &Path) -> Verdict,
     ) -> Verdict {
-        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
-        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let oracle = live_oracle();
         let work = tempfile::tempdir().unwrap();
         let path = work.path().join("Fuzz.tla");
         fs::write(
@@ -2013,8 +2041,7 @@ mod tests {
     #[test]
     #[ignore = "requires Java and tools/tla2tools.jar"]
     fn inherited_and_overlapping_bindings_preserve_the_first_failure() {
-        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
-        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let oracle = live_oracle();
         let work = tempfile::tempdir().unwrap();
         let path = work.path().join("Outer.tla");
         let trace = SafetyTrace {
@@ -2200,8 +2227,7 @@ Next == x < 3 /\ x' = x + 1
         config: &str,
         replay: impl FnOnce(&Oracle, &Model, &Path) -> Verdict,
     ) -> (TlcRun, Verdict) {
-        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
-        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let oracle = live_oracle();
         let work = tempfile::tempdir().unwrap();
         for (name, body) in modules {
             fs::write(
@@ -2230,6 +2256,360 @@ Next == x < 3 /\ x' = x + 1
             search: Search::FirstFailure,
             steps: steps(states),
         }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn recursive_calls_and_substituted_calls_stay_temporal() {
+        let base = "VARIABLE x\nBody == []<>(x = 0)\nP == Body";
+        for (definitions, binding) in [
+            (
+                "RECURSIVE Guard(_)\nGuard(n) == [](x < n)\nProp == Guard(1)",
+                "",
+            ),
+            (
+                "Prop == LET RECURSIVE Guard(_) Guard(n) == [](x < n) IN Guard(1)",
+                "",
+            ),
+            (
+                "I == INSTANCE Base WITH x <- x\nGuard(n) == [](x < n)\nRootOp == Guard(1)\nProp == I!P",
+                "CONSTANT Body <- [Base] RootOp",
+            ),
+        ] {
+            for (limit, props, witness, exit) in [
+                (1, "Prop", Witness::Deadlock, 11),
+                (3, "Prop Other", Witness::Invariant("Other".into()), 12),
+            ] {
+                let trace = claim(witness, if limit == 1 { &[0, 1] } else { &[0, 1, 2] });
+                let (run, verdict) = original_and_replay(
+                    base,
+                    &format!(
+                        "{definitions}\nOther == [](x < 2)\nInit == x = 0\nNext == x < {limit} /\\ x' = x + 1"
+                    ),
+                    &format!("INIT Init NEXT Next PROPERTY {props} {binding}"),
+                    |o, m, w| validate_safety(o, m, &trace, w),
+                );
+                assert_eq!(run.exit_code, exit, "{definitions}: {:?}", run.error);
+                assert_eq!(
+                    run.error,
+                    if limit == 1 {
+                        TlcError::Deadlock
+                    } else {
+                        TlcError::Invariant("Other".into())
+                    }
+                );
+                verdict.unwrap_or_else(|e| panic!("{definitions}: {e:?}"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn recursive_helpers_have_their_own_level_outside_the_cycle() {
+        let trace = claim(Witness::Deadlock, &[0, 1, 2, 3]);
+        for formula in [
+            r"RECURSIVE F(_)
+H == F(0)
+F(n) == IF n = 0 THEN []<>(x = 0) ELSE H
+Prop == []F(0) /\ []H",
+            "Prop == LET RECURSIVE F(_) H == F(0) F(n) == IF n = 0 THEN []<>(x = 0) ELSE H IN []H",
+        ] {
+            let (run, verdict) = original_and_replay(
+                "VARIABLE x",
+                &format!("Init == x = 0\nNext == x < 3 /\\ x' = x + 1\n{formula}"),
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| validate_safety(o, m, &trace, w),
+            );
+            assert_eq!(
+                (run.exit_code, run.error, run.level),
+                (11, TlcError::Deadlock, 4)
+            );
+            verdict.unwrap_or_else(|e| panic!("{formula}: {e:?}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn quantifier_domains_decide_whether_replay_can_check_the_property() {
+        let trace = claim(Witness::Deadlock, &[0, 1, 2, 3]);
+        for (body, exit) in [
+            (r"\A n \in {1, 2} : [](x < n)", 12),
+            (r"\A n \in {} : [](x < n)", 77),
+            (r"\A n \in {x} : n = x", 11),
+        ] {
+            let (run, verdict) = original_and_replay(
+                "VARIABLE x",
+                &format!("Init == x = 0\nNext == x < 3 /\\ x' = x + 1\nProp == {body}"),
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| validate_safety(o, m, &trace, w),
+            );
+            assert_eq!(run.exit_code, exit, "{body}: {:?}", run.error);
+            if exit == 11 {
+                verdict.unwrap();
+            } else {
+                assert!(
+                    matches!(verdict, Err(Failure::Unavailable(ref why)) if why.contains("constant bounds")),
+                    "{verdict:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn the_lasso_oracle_checks_nonempty_temporal_families_intact() {
+        let lasso = Lasso {
+            property: "Goal".into(),
+            stem: vec![],
+            cycle: steps(&[0, 1]),
+            closing: Closing::Named("Next".into()),
+        };
+        for (domain, exit) in [("{2}", 13), ("{1}", 13), ("{}", 77)] {
+            let (run, verdict) = original_and_replay(
+                "VARIABLE x\nCONSTANT Procs",
+                r"Init == x = 0
+Next == x' = 1 - x
+Goal == \A p \in Procs : <>(x = p)",
+                &format!("INIT Init NEXT Next PROPERTY Goal CONSTANT Procs = {domain}"),
+                |o, m, w| validate_lasso(o, m, &lasso, w),
+            );
+            assert_eq!(run.exit_code, exit, "{domain}: {:?}", run.error);
+            match domain {
+                "{2}" => {
+                    verdict.unwrap();
+                }
+                "{1}" => assert!(
+                    matches!(&verdict, Err(Failure::Refuted(why)) if why.contains("satisfies Goal")),
+                    "{verdict:?}"
+                ),
+                "{}" => assert!(
+                    matches!(&verdict, Err(Failure::Unavailable(why)) if why.contains("constant bounds")),
+                    "{verdict:?}"
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn symbolic_and_local_calls_split_into_named_checks() {
+        let trace = claim(Witness::Invariant("Prop".into()), &[0, 1]);
+        for (defs, local) in [
+            (
+                r"a && b == [](x < a) /\ [](x < b)
+Prop == 1 && 2",
+                false,
+            ),
+            (
+                "Prop == LET Limit == 1 A(n) == [](x < n + Limit) IN A(0)",
+                true,
+            ),
+        ] {
+            let (run, verdict) = original_and_replay(
+                "VARIABLE x",
+                &format!("Init == x = 0\nNext == x < 3 /\\ x' = x + 1\n{defs}"),
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| {
+                    let wrong = validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1, 2, 3]), w);
+                    assert!(
+                        matches!(wrong, Err(Failure::Refuted(ref why)) if why.contains("state 2 violates")),
+                        "{wrong:?}"
+                    );
+                    validate_safety(o, m, &trace, w)
+                },
+            );
+            assert_eq!(
+                (run.exit_code, run.level),
+                (12, 2),
+                "{defs}: {:?}",
+                run.error
+            );
+            let TlcError::Invariant(label) = run.error else {
+                panic!("{:?}", run.error)
+            };
+            if local {
+                assert_eq!(label, "A");
+            } else {
+                assert!(
+                    label.starts_with("line ") && label.ends_with("of module _TV"),
+                    "{label}"
+                );
+            }
+            verdict.unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn a_duplicate_let_definition_is_not_a_witness_for_the_outer_operator() {
+        let source = r"---- MODULE _TV ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Prop == LET A == [](x < 1) IN LET A(n) == []<>(x = n) IN A(0)
+====";
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("_TV.tla");
+        fs::write(&path, source).unwrap();
+        let config = "INIT Init NEXT Next PROPERTY Prop";
+        let cfg = parse_cfg(config).unwrap();
+        let model = Model {
+            spec: &path,
+            cfg: &cfg,
+        };
+        let oracle = live_oracle();
+        let dir = work.path().join("original");
+        let original = oracle.run(&model, &dir, source, config);
+        assert!(matches!(original, Err(Failure::Unavailable(_))));
+        assert!(
+            fs::read_to_string(dir.join("tlc.out"))
+                .unwrap()
+                .contains("Multiply-defined symbol 'A'")
+        );
+        let trace = claim(Witness::Invariant("A".into()), &[0, 1]);
+        assert!(matches!(
+            validate_safety(&oracle, &model, &trace, work.path()),
+            Err(Failure::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn java_action_floor_is_not_the_level_of_the_fallback_body() {
+        let (run, result) = original_with_modules(
+            &[],
+            r"EXTENDS Integers, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Prop == PickSuccessor(TRUE)",
+            "INIT Init NEXT Next PROPERTY Prop",
+            |o, m, w| validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1, 2, 3]), w),
+        );
+        assert_eq!(run.exit_code, 151);
+        assert!(
+            matches!(result, Err(Failure::Unavailable(ref why)) if why.contains("action-level")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn action_call_frames_preserve_the_registered_check_on_paths_and_cycles() {
+        let lasso = Lasso {
+            property: "Never".into(),
+            stem: vec![],
+            cycle: steps(&[0, 1]),
+            closing: Closing::Named("Next".into()),
+        };
+        for cycle in [false, true] {
+            let next = if cycle {
+                "x' = 1 - x"
+            } else {
+                r"x < 3 /\ x' = x + 1"
+            };
+            let (run, result) = original_and_replay(
+                "VARIABLE x",
+                &format!(
+                    "Init == x = 0\nNext == {next}\nGuard(n) == [][x' < n]_x\nProp == Guard(1)\nNever == <>(x = 4)"
+                ),
+                "INIT Init NEXT Next PROPERTY Prop Never",
+                |o, m, w| {
+                    if cycle {
+                        validate_lasso(o, m, &lasso, w)
+                    } else {
+                        validate_safety(o, m, &claim(Witness::Deadlock, &[0, 1, 2, 3]), w)
+                    }
+                },
+            );
+            assert_eq!(
+                (run.exit_code, run.error),
+                (13, TlcError::ActionProperty("Guard".into()))
+            );
+            assert!(
+                matches!(result, Err(Failure::Refuted(ref why)) if why.contains("violates the action property Guard")),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn lasso_edges_keep_their_name_inside_a_specification_call() {
+        let mut cycle = pair_steps("y", &[0, 1]);
+        cycle[1].action = Action::Named("Up".into());
+        let lasso = Lasso {
+            property: "Never".into(),
+            stem: vec![],
+            cycle,
+            closing: Closing::Named("Down".into()),
+        };
+        let (run, result) = original_and_replay(
+            "VARIABLES x, y",
+            r"Init == x = 0 /\ y = 0
+Up == x' = x /\ y' = 1
+Down == x' = x /\ y' = 0
+Run(n) == [][x' = n /\ y' = y]_x
+Spec == Init /\ Run(1)
+Never == <>(y = 2)",
+            "SPECIFICATION Spec PROPERTY Never",
+            |o, m, w| validate_lasso(o, m, &lasso, w),
+        );
+        assert_eq!(run.exit_code, 13, "{:?}", run.error);
+        assert!(
+            matches!(result, Err(Failure::Refuted(ref why)) if why.contains("not a step of the next-state action")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn initial_evaluation_errors_in_call_frames_are_not_violations() {
+        for prop in [
+            r"Guard(n) == [](n \div x = 0)
+Prop == Guard(1)",
+            r"Guard(n) == [](n = x)
+Prop == Guard(1 \div 0)",
+        ] {
+            let (run, result) = original_and_replay(
+                "VARIABLE x",
+                &format!("Init == x = 0\nNext == x' = x\n{prop}"),
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| {
+                    validate_safety(
+                        o,
+                        m,
+                        &claim(Witness::InvariantError("Guard".into()), &[0]),
+                        w,
+                    )
+                },
+            );
+            assert_eq!(run.exit_code, 75);
+            result.unwrap_or_else(|e| panic!("{prop}: {e:?}"));
+        }
+        let lasso = Lasso {
+            property: "Never".into(),
+            stem: vec![],
+            cycle: steps(&[0, 1]),
+            closing: Closing::Named("Next".into()),
+        };
+        let (run, result) = original_and_replay(
+            "VARIABLE x",
+            r"Init == x = 0
+Next == x' = 1 - x
+Guard(n) == n \div x = 0
+Prop == Guard(1)
+Never == <>(x = 2)",
+            "INIT Init NEXT Next PROPERTY Prop Never",
+            |o, m, w| validate_lasso(o, m, &lasso, w),
+        );
+        assert_eq!(run.exit_code, 75);
+        assert!(
+            matches!(result, Err(Failure::Refuted(ref why)) if why.contains("evaluating Guard") && why.contains("lasso state 1 is an error")),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -2839,8 +3219,7 @@ Next == x < 3 /\ x' = x + 1"
     #[test]
     #[ignore = "requires Java and tools/tla2tools.jar"]
     fn a_lasso_cannot_replace_a_behavior_bound_to_a_value() {
-        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
-        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let oracle = live_oracle();
         let work = tempfile::tempdir().unwrap();
         let path = work.path().join("_TV.tla");
         let source = r"---- MODULE _TV ----
@@ -2953,8 +3332,7 @@ CONSTANT {binding} Loose = [Fuzz] FALSE Edge = [Fuzz] FALSE Prop <- [Fuzz] Other
     #[test]
     #[ignore = "requires Java and tools/tla2tools.jar"]
     fn scoped_override_replays_only_the_configured_initial_state_and_steps() {
-        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
-        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let oracle = live_oracle();
         let work = tempfile::tempdir().unwrap();
         let path = work.path().join("Fuzz.tla");
         let replay = |inv: &str, binding: &str, xs: &[u32]| {
