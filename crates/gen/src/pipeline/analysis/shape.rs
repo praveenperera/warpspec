@@ -1073,6 +1073,17 @@ impl<'t> Shapes<'t> {
                 keys,
                 range: self.widen(x, y, steps),
             },
+            (_, Shape::Atoms(_)) if steps.is_empty() => {
+                if self.is_seq_like(o) && self.is_seq_like(n) {
+                    let ((x, c), (y, d)) = (self.run(o), self.run(n));
+                    Shape::Seq {
+                        elem: self.widen(x, y, steps),
+                        len: grown(c, d),
+                    }
+                } else {
+                    Shape::Dynamic
+                }
+            }
             (_, shape) => shape,
         };
         self.add(shape)
@@ -2271,6 +2282,87 @@ mod tests {
             12,
             "widening late tags must not merge unrelated record rows, got {}",
             listed.len()
+        );
+    }
+
+    #[test]
+    fn widen_atoms_promotes_growing_lists_once_steps_are_exhausted() {
+        let tree = Tree::new(NameTable::new(["NIL", "ts", "a", "p1"]));
+        let mut s = Shapes::new(&tree);
+
+        let nil = model(&tree, "NIL");
+        let rec0 = rec(&tree, &[("ts", tree.int(0))]);
+        let rec1 = rec(&tree, &[("ts", tree.int(1))]);
+        let old_rec = s.atoms(vec![nil.clone(), rec0]);
+        let new_rec = s.value(rec1);
+        // while steps are available, exact atoms remain enumerated
+        let stepped = s.widen(old_rec, new_rec, &[16, 32]);
+        assert!(matches!(s.get(stepped), Shape::Atoms(vs) if vs.len() == 3));
+        // once steps are exhausted, heterogeneous growing atoms widen to Dynamic
+        assert_eq!(s.widen(old_rec, new_rec, &[]), Shapes::DYNAMIC);
+
+        // sequence-only growing atoms widen to Shape::Seq with widened elem and length
+        let empty = tree.seq(vec![]).unwrap();
+        let seq0 = tree.seq(vec![tree.int(0)]).unwrap();
+        let seq1 = tree.seq(vec![tree.int(1)]).unwrap();
+        let seq2 = tree.seq(vec![tree.int(1), tree.int(2)]).unwrap();
+        let old_seq = s.atoms(vec![empty.clone(), seq0]);
+        let new_seq = s.value(seq1);
+        let widened_seq = s.widen(old_seq, new_seq, &[]);
+        let open_nat = s.int(Span {
+            lo: Some(0),
+            hi: None,
+        });
+        assert_eq!(
+            s.get(widened_seq),
+            &Shape::Seq {
+                elem: open_nat,
+                len: Some(1),
+            }
+        );
+
+        let new_seq2 = s.value(seq2);
+        let widened_len = s.widen(old_seq, new_seq2, &[]);
+        assert_eq!(
+            s.get(widened_len),
+            &Shape::Seq {
+                elem: open_nat,
+                len: None,
+            }
+        );
+
+        // heterogeneous-element sequence atoms recursively widen their element to Dynamic
+        let a = text(&tree, "a");
+        let t0 = tree.seq(vec![a.clone(), tree.int(0)]).unwrap();
+        let t1 = tree.seq(vec![a, tree.int(1)]).unwrap();
+        let old_hetero_seq = s.atoms(vec![empty, t0]);
+        let new_t1 = s.value(t1);
+        let widened_hetero_seq = s.widen(old_hetero_seq, new_t1, &[]);
+        assert_eq!(
+            s.get(widened_hetero_seq),
+            &Shape::Seq {
+                elem: Shapes::DYNAMIC,
+                len: Some(2),
+            }
+        );
+
+        // nested inside Shape::Fun, growing Atoms range widens cleanly
+        let p1 = model(&tree, "p1");
+        let old_fun = s.add(Shape::Fun {
+            keys: Rc::from([p1.clone()]),
+            range: old_seq,
+        });
+        let new_fun = s.add(Shape::Fun {
+            keys: Rc::from([p1.clone()]),
+            range: new_seq,
+        });
+        let widened_fun = s.widen(old_fun, new_fun, &[]);
+        assert_eq!(
+            s.get(widened_fun),
+            &Shape::Fun {
+                keys: Rc::from([p1]),
+                range: widened_seq,
+            }
         );
     }
 }

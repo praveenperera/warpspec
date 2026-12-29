@@ -611,13 +611,14 @@ Next == x' \in {NIL, <<k1>>, <<k1, 1>>}"#,
     });
 }
 
-/// Builds a chain `s1`..`s{count}` that outruns analysis's 48-round fixpoint cap,
-/// so `late_transition` only fires at runtime after layout selection has already closed `args`/`q`
+/// Builds a record-tag chain `[tag |-> "s1"]`..`[tag |-> "s{count}"]` that outruns analysis's
+/// 48-round fixpoint cap (unlike string `Shape::Atoms`, which widens at `STEP_ROUNDS`), so the
+/// late transition only fires at runtime after layout selection has already closed `args`/`q`
 fn late_chain_clauses(count: usize) -> String {
     let mut out = String::new();
     for i in 1..count {
         out.push_str(&format!(
-            "    \\/ /\\ pc = \"s{i}\" /\\ pc' = \"s{next}\" /\\ UNCHANGED <<args, q>>\n",
+            "    \\/ /\\ pc = [tag |-> \"s{i}\"] /\\ pc' = [tag |-> \"s{next}\"] /\\ UNCHANGED <<args, q>>\n",
             next = i + 1
         ));
     }
@@ -645,15 +646,15 @@ CHECK_DEADLOCK FALSE
             r#"EXTENDS Naturals, Sequences
 CONSTANTS NIL, Late, p1, Procs
 VARIABLES pc, args, q
-Init == pc = "s0" /\ args = NIL /\ q = [p \in Procs |-> <<>>]
+Init == pc = [tag |-> "s0"] /\ args = NIL /\ q = [p \in Procs |-> <<>>]
 Next ==
-    \/ /\ pc = "s0" /\ args = NIL /\ args' = <<1>> /\ UNCHANGED <<pc, q>>
-    \/ /\ pc = "s0" /\ args = <<1>> /\ args' = <<1, 2>> /\ UNCHANGED <<pc, q>>
-    \/ /\ pc = "s0" /\ args = <<1, 2>> /\ pc' = "s1" /\ UNCHANGED <<args, q>>
-{chain}    \/ /\ pc = "s49" /\ pc' = "s50" /\ args' = Append(args, 3) /\ UNCHANGED q
+    \/ /\ pc = [tag |-> "s0"] /\ args = NIL /\ args' = <<1>> /\ UNCHANGED <<pc, q>>
+    \/ /\ pc = [tag |-> "s0"] /\ args = <<1>> /\ args' = <<1, 2>> /\ UNCHANGED <<pc, q>>
+    \/ /\ pc = [tag |-> "s0"] /\ args = <<1, 2>> /\ pc' = [tag |-> "s1"] /\ UNCHANGED <<args, q>>
+{chain}    \/ /\ pc = [tag |-> "s49"] /\ pc' = [tag |-> "s50"] /\ args' = Append(args, 3) /\ UNCHANGED q
 Inv ==
-    /\ (pc = "s50") => (Len(args) = 3 /\ args[3] = 3)
-    /\ (pc /= "s50") => (args = NIL \/ Len(args) \in {{1, 2}})
+    /\ (pc = [tag |-> "s50"]) => (Len(args) = 3 /\ args[3] = 3)
+    /\ (pc /= [tag |-> "s50"]) => (args = NIL \/ Len(args) \in {{1, 2}})
 "#
         );
 
@@ -701,13 +702,13 @@ Inv ==
             r#"EXTENDS Naturals, Sequences
 CONSTANTS NIL, Late, p1, Procs
 VARIABLES pc, args, q
-Init == pc = "s0" /\ args = NIL /\ q = <<>>
+Init == pc = [tag |-> "s0"] /\ args = NIL /\ q = <<>>
 Next ==
-    \/ /\ pc = "s0" /\ args = NIL /\ args' = <<1>> /\ q' = Append(q, NIL) /\ UNCHANGED pc
-    \/ /\ pc = "s0" /\ args = <<1>> /\ args' = <<1, 2>> /\ q' = Append(q, <<1>>) /\ UNCHANGED pc
-    \/ /\ pc = "s0" /\ args = <<1, 2>> /\ pc' = "s1" /\ UNCHANGED <<args, q>>
-{chain}    \/ /\ pc = "s49" /\ pc' = "s50" /\ q' = Append(q, Late) /\ UNCHANGED args
-Inv == (pc = "s50") => (Len(q) = 3 /\ q[3] = Late)
+    \/ /\ pc = [tag |-> "s0"] /\ args = NIL /\ args' = <<1>> /\ q' = Append(q, NIL) /\ UNCHANGED pc
+    \/ /\ pc = [tag |-> "s0"] /\ args = <<1>> /\ args' = <<1, 2>> /\ q' = Append(q, <<1>>) /\ UNCHANGED pc
+    \/ /\ pc = [tag |-> "s0"] /\ args = <<1, 2>> /\ pc' = [tag |-> "s1"] /\ UNCHANGED <<args, q>>
+{chain}    \/ /\ pc = [tag |-> "s49"] /\ pc' = [tag |-> "s50"] /\ q' = Append(q, Late) /\ UNCHANGED args
+Inv == (pc = [tag |-> "s50"]) => (Len(q) = 3 /\ q[3] = Late)
 "#
         );
 
@@ -767,13 +768,13 @@ CHECK_DEADLOCK FALSE
 CONSTANTS NIL, Keys
 VARIABLES pc, args, q
 Sym == Permutations(Keys)
-Init == pc = "s0" /\ args = NIL /\ q = <<>>
+Init == pc = [tag |-> "s0"] /\ args = NIL /\ q = <<>>
 Next ==
-    \/ /\ pc = "s0" /\ args = NIL /\ \E k \in Keys : args' = <<k>> /\ UNCHANGED <<pc, q>>
-    \/ /\ pc = "s0" /\ args /= NIL /\ Len(args) = 1 /\ args' = Append(args, 1) /\ UNCHANGED <<pc, q>>
-    \/ /\ pc = "s0" /\ args /= NIL /\ Len(args) = 2 /\ pc' = "s1" /\ UNCHANGED <<args, q>>
-{sym_chain}    \/ /\ pc = "s49" /\ pc' = "s50" /\ args' = [Append(args, 2) EXCEPT ![2] = 9] /\ q' = SubSeq(args, 1, 1)
-Inv == (pc = "s50") => (Len(args) = 3 /\ args[2] = 9 /\ Len(q) = 1)
+    \/ /\ pc = [tag |-> "s0"] /\ args = NIL /\ \E k \in Keys : args' = <<k>> /\ UNCHANGED <<pc, q>>
+    \/ /\ pc = [tag |-> "s0"] /\ args /= NIL /\ Len(args) = 1 /\ args' = Append(args, 1) /\ UNCHANGED <<pc, q>>
+    \/ /\ pc = [tag |-> "s0"] /\ args /= NIL /\ Len(args) = 2 /\ pc' = [tag |-> "s1"] /\ UNCHANGED <<args, q>>
+{sym_chain}    \/ /\ pc = [tag |-> "s49"] /\ pc' = [tag |-> "s50"] /\ args' = [Append(args, 2) EXCEPT ![2] = 9] /\ q' = SubSeq(args, 1, 1)
+Inv == (pc = [tag |-> "s50"]) => (Len(args) = 3 /\ args[2] = 9 /\ Len(q) = 1)
 "#
         );
         let dir3 = write_case("LateSym", &late_sym_body, sym_cfg);
@@ -877,8 +878,11 @@ Inv ==
 fn check_corpus_models_at(root: &Path) -> bool {
     let required = [
         "corpus/examples/specifications/btree/MCbtree.cfg",
+        "corpus/examples/specifications/btree/kvstore.cfg",
         "corpus/examples/specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.cfg",
         "corpus/examples/specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg",
+        "corpus/examples/specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg",
+        "corpus/examples/specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg",
         "corpus/examples/specifications/Disruptor/MCDisruptor_MPMC.cfg",
         "corpus/examples/specifications/Disruptor/MCDisruptor_SPMC.cfg",
         "corpus/examples/specifications/Bakery-Boulangerie/MCBoulanger.cfg",
@@ -948,21 +952,40 @@ fn check_corpus_models_at(root: &Path) -> bool {
         );
     });
 
-    for (name, max_words) in [("MCDisruptor_MPMC", 3u64), ("MCDisruptor_SPMC", 3u64)] {
-        Case::repo("corpus/examples/specifications/Disruptor", name, name).with_input(
-            cpu,
-            |input| {
-                let compiled =
-                    compile(input, Default::default()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-                let schema = &compiled.plan().schema;
-                assert!(
-                    schema.state_words <= max_words,
-                    "{name} state words regressed to {} (expected <= {max_words}): {:#?}",
-                    schema.state_words,
-                    schema.vars
-                );
-            },
-        );
+    for (dir, name, max_words) in [
+        (
+            "corpus/examples/specifications/SpecifyingSystems/Liveness",
+            "MCLiveInternalMemory",
+            1u64,
+        ),
+        (
+            "corpus/examples/specifications/SpecifyingSystems/Liveness",
+            "MCLiveWriteThroughCache",
+            1u64,
+        ),
+        ("corpus/examples/specifications/btree", "kvstore", 1u64),
+        (
+            "corpus/examples/specifications/Disruptor",
+            "MCDisruptor_MPMC",
+            3u64,
+        ),
+        (
+            "corpus/examples/specifications/Disruptor",
+            "MCDisruptor_SPMC",
+            3u64,
+        ),
+    ] {
+        Case::repo(dir, name, name).with_input(cpu, |input| {
+            let compiled =
+                compile(input, Default::default()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let schema = &compiled.plan().schema;
+            assert!(
+                schema.state_words <= max_words,
+                "{name} state words regressed to {} (expected <= {max_words}): {:#?}",
+                schema.state_words,
+                schema.vars
+            );
+        });
     }
 
     Case::repo(
@@ -1384,6 +1407,179 @@ View == <<m, t>>
                 &report,
                 (0, expected.0, expected.1, expected.2),
                 &format!("ViewMixedMap {backend} {extra:?}"),
+            );
+        }
+    });
+}
+
+#[test]
+fn growing_atoms_counters_widen_and_match_tlc_across_backends() {
+    on_checker_stack(|| {
+        let cli_modes: [(&str, &[&str]); 5] = [
+            ("jit", &[]),
+            ("rustc", &[]),
+            ("auto", &[]),
+            ("auto", &["--compact", "4096"]),
+            ("auto", &["--spill", "spill", "--spill-ram", "256M"]),
+        ];
+
+        // 1) NilRec bound sweep (45, 49, 60, 64, 66, 100): none may overflow at MAX_ROUNDS
+        let nil_cfg = "CONSTANT NIL = NIL\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        for bound in [45u64, 49, 60, 64, 66, 100] {
+            let name = format!("NilRec{bound}");
+            let body = format!(
+                "EXTENDS Naturals\nCONSTANT NIL\nVARIABLE m\nInit == m = NIL\n\
+                 Next == \\/ m = NIL /\\ m' = [ts |-> 0]\n        \
+                 \\/ m /= NIL /\\ m.ts < {bound} /\\ m' = [ts |-> m.ts + 1]\n"
+            );
+            let expected = (bound + 2, bound + 2, bound + 2);
+            let case = Case::new(&name, &body, nil_cfg);
+            let _compiled = case.compiles(End::Pass, expected);
+            let dir = write_case(&name, &body, nil_cfg);
+            if let Some(tlc) = run_tlc(dir.path(), &name, &format!("{name}.cfg")) {
+                assert_eq!(tlc.exit, 0, "{name} TLC exit");
+                assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected);
+            }
+            let modes: &[(&str, &[&str])] = if bound == 60 || bound == 100 {
+                &cli_modes
+            } else {
+                &[("jit", &[])]
+            };
+            for (backend, extra) in modes {
+                let (code, report) = run_cli(dir.path(), &name, backend, extra);
+                assert_cli_matches_counts(
+                    code,
+                    &report,
+                    (0, expected.0, expected.1, expected.2),
+                    &format!("{name} {backend} {extra:?}"),
+                );
+            }
+        }
+
+        // 2) CountEmpty, NilTup, NilInt, and CountFn across jit, rustc, default compact/spill
+        let pass_cases = [
+            (
+                "CountEmpty",
+                "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+                r#"EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = <<>>
+Next == \/ x = <<>> /\ x' = <<0>>
+        \/ x /= <<>> /\ x[1] < 100 /\ x' = <<x[1] + 1>>
+"#,
+                (102, 102, 102),
+            ),
+            (
+                "NilTup",
+                nil_cfg,
+                r#"EXTENDS Naturals, Sequences
+CONSTANT NIL
+VARIABLE m
+Init == m = NIL
+Next == \/ m = NIL /\ m' = <<"a", 0>>
+        \/ m /= NIL /\ m[2] < 100 /\ m' = <<"a", m[2] + 1>>
+"#,
+                (102, 102, 102),
+            ),
+            (
+                "NilInt",
+                nil_cfg,
+                r#"EXTENDS Naturals
+CONSTANT NIL
+VARIABLE m
+Init == m = NIL
+Next == \/ m = NIL /\ m' = 0
+        \/ m /= NIL /\ m < 100 /\ m' = m + 1
+"#,
+                (102, 102, 102),
+            ),
+            (
+                "CountFn",
+                "CONSTANT P = {p1}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+                r#"EXTENDS Naturals, Sequences
+CONSTANT P
+VARIABLE f
+Init == f = [p \in P |-> <<>>]
+Next == \E p \in P :
+    \/ f[p] = <<>> /\ f' = [f EXCEPT ![p] = <<0>>]
+    \/ f[p] /= <<>> /\ f[p][1] < 70 /\ f' = [f EXCEPT ![p] = <<@[1] + 1>>]
+"#,
+                (72, 72, 72),
+            ),
+        ];
+
+        for (name, cfg, body, expected) in pass_cases {
+            let dir = write_case(name, body, cfg);
+            if let Some(tlc) = run_tlc(dir.path(), name, &format!("{name}.cfg")) {
+                assert_eq!(tlc.exit, 0, "{name} TLC exit");
+                assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected);
+            }
+            let case = Case::new(name, body, cfg);
+            let _compiled = case.compiles(End::Pass, expected);
+            for (backend, extra) in cli_modes {
+                let (code, report) = run_cli(dir.path(), name, backend, extra);
+                assert_cli_matches_counts(
+                    code,
+                    &report,
+                    (0, expected.0, expected.1, expected.2),
+                    &format!("{name} {backend} {extra:?}"),
+                );
+            }
+        }
+
+        // 3) GDeepViol: NilRec counter with invariant failing at 80 must report exit 12 everywhere
+        let viol_cfg =
+            "CONSTANT NIL = NIL\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let viol_body = r#"EXTENDS Naturals
+CONSTANT NIL
+VARIABLE m
+Init == m = NIL
+Next == \/ m = NIL /\ m' = [ts |-> 0]
+        \/ m /= NIL /\ m.ts < 100 /\ m' = [ts |-> m.ts + 1]
+Inv == m = NIL \/ m.ts < 80
+"#;
+        let viol_dir = write_case("GDeepViol", viol_body, viol_cfg);
+        if let Some(tlc) = run_tlc(viol_dir.path(), "GDeepViol", "GDeepViol.cfg") {
+            assert_eq!(tlc.exit, 12, "GDeepViol TLC exit");
+            assert_eq!((tlc.distinct, tlc.generated), (82, 82));
+        }
+        for (backend, extra) in cli_modes {
+            let (code, report) = run_cli(viol_dir.path(), "GDeepViol", backend, extra);
+            assert_eq!(code, 12, "GDeepViol {backend} {extra:?}: {report}");
+            assert_eq!(
+                report["exit_code"], 12,
+                "GDeepViol {backend} {extra:?}: {report}"
+            );
+            assert_eq!(
+                report["result"], "violation",
+                "GDeepViol {backend} {extra:?}: {report}"
+            );
+            assert_eq!(
+                report["violation"]["property"], "Inv",
+                "GDeepViol {backend} {extra:?}: {report}"
+            );
+            let trace = report["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("GDeepViol missing trace {backend} {extra:?}: {report}"));
+            assert_eq!(
+                trace.len(),
+                82,
+                "GDeepViol trace length {backend} {extra:?}: {report}"
+            );
+            assert_eq!(
+                trace.last().unwrap()["vars"]["m"]["ts"],
+                80,
+                "GDeepViol final state {backend} {extra:?}: {report}"
+            );
+            let bfs = if !report["stats"].is_null() {
+                &report["stats"]
+            } else {
+                &report["runner"]["stopped_bfs"]
+            };
+            assert_eq!(
+                (bfs["distinct"].as_u64(), bfs["generated"].as_u64()),
+                (Some(82), Some(82)),
+                "GDeepViol counts {backend} {extra:?}: {report}"
             );
         }
     });
