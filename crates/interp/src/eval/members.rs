@@ -6,7 +6,7 @@ use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
-use crate::eval::env::{Env, bind_slots, destructure_slots, push};
+use crate::eval::env::{Env, bind_slots, enumeration_slots, push};
 use crate::value::{self, Atom, Dom, Items, Lazy, LazySet, Origin, Value};
 
 /// The members of a set value in one of TLC's enumeration orders, an interval kept as its
@@ -733,7 +733,7 @@ impl<'p> Machine<'p> {
                   keys: &mut Vec<Value>,
                   f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>|
          -> R<bool> {
-            let env2 = push(env, destructure_slots(b, x)?);
+            let env2 = push(env, enumeration_slots(b, x)?);
             keys.push(x.clone());
             let more = self.each_domain_key(rest, &domains[1..], &env2, keys, f)?;
             keys.pop();

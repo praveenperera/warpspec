@@ -417,6 +417,10 @@ impl<'p> Machine<'p> {
         Ok(Cow::Borrowed(arg))
     }
 
+    pub(super) fn converted_slots(&self, bind: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
+        destructure_slots(bind, self.argument_tuple(x, bind.tuple)?.as_ref())
+    }
+
     /// TLC's FcnLambdaValue.toTuple checks each key before selecting its value.
     /// Materializing the graph first would run bodies past a bad key and before EXCEPT
     pub(crate) fn to_tuple(&self, v: &Value) -> R<Option<Items<Value>>> {

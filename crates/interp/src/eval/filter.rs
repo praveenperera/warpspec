@@ -8,7 +8,7 @@ use crate::error::{Fault, R, TlcError, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx};
 use crate::eval::effects::Deferral;
-use crate::eval::env::{Binding, Env, bind_slots, destructure_slots, push};
+use crate::eval::env::{Binding, Env, bind_slots, enumeration_slots, push};
 use crate::eval::members::{Members, Walked};
 use crate::eval::startup::Folding;
 use crate::eval::state_memo::{MemoScope, StateResult};
@@ -28,7 +28,7 @@ pub(crate) struct LazyFilterEntry<'p> {
 impl<'p> LazyFilterEntry<'p> {
     /// Both membership and enumeration use the predicate's captured control
     pub(super) fn test(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
-        let env = push(&self.env, destructure_slots(self.bind, x)?);
+        let env = push(&self.env, m.converted_slots(self.bind, x)?);
         m.bool(self.body, &env, &self.ctx.as_ctx())
     }
 
@@ -252,7 +252,12 @@ impl<'p> FilterSite<'_, 'p> {
             let x = members.get(i, budget)?;
             // TLC binds a tuple bound to the member as it evaluates P on it; for non-reducible
             // sets `eval` captures any TlcError into `Lazy::FailedFilter`
-            let env2 = push(self.env, destructure_slots(self.bind, &x)?);
+            let slots = if reducible {
+                enumeration_slots(self.bind, &x)?
+            } else {
+                m.converted_slots(self.bind, &x)?
+            };
+            let env2 = push(self.env, slots);
             if m.bool(self.body, &env2, self.cx)? {
                 budget.push(out, x)?;
                 if reducible {
@@ -376,7 +381,7 @@ impl<'p> FilterSite<'_, 'p> {
             if !inside {
                 return Ok(false);
             }
-            let env = push(self.env, destructure_slots(self.bind, x)?);
+            let env = push(self.env, m.converted_slots(self.bind, x)?);
             let _deferred = m.defer(Deferral::FilterPredicate);
             m.bool(self.body, &env, self.cx)
         });

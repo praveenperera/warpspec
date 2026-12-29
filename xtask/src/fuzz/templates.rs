@@ -1821,6 +1821,28 @@ Test == {check}"
 }
 
 fn pruned_action(rng: &mut Rng) -> TextSpec {
+    if rng.chance(1, 4) {
+        let op = rng.pick(&[r"\cap", r"\"]);
+        let prefix = rng.pick(&["", r"{1} \X ", r"{} \X "]);
+        let keep = rng.pick(&["TRUE", "x = 0", r"y = {} /\ x = 0"]);
+        return small_case(
+            "",
+            format!(
+                r"VARIABLE y
+Init == x = 0 /\ y = {{}}
+Next == x = 0 /\ x' = 1 /\ y' = {prefix}((SUBSET {{0}}) {op} ({{0}} \X {{0}}))
+Keep == {keep}
+Inv == x = 0"
+            ),
+            rng.pick(&[
+                "CONSTRAINT Keep\n",
+                "CONSTRAINT Keep\nINVARIANT Inv\n",
+                "ACTION_CONSTRAINT Keep\n",
+            ]),
+            false,
+            "lazy_admission",
+        );
+    }
     let n = rng.range(1, 12);
     let (constraint, keep) = if rng.chance(1, 2) {
         ("CONSTRAINT", "x < N")
@@ -2041,6 +2063,28 @@ Post == TLCGet("distinct") = 1 /\ JsonSerialize("sub/a.json", <<{n}>>) /\ CSVRec
             // lookup walks insertion order below 32 keys and searches TLC's order above, and a
             // set's sort starts from the order it holds its members in
             let value = rng.range(1, 23);
+            if rng.chance(1, 8) {
+                let tuples = rng.range(7, 8);
+                let start = if tuples == 8 { 8 } else { 0 };
+                let mut bytes = format!("217,128,232,152,{}", 24 + tuples);
+                for j in (start..24).chain(0..start) {
+                    let _ = write!(bytes, ",130,162,97,97,{j},97,98,0,0");
+                }
+                for j in 1..=tuples {
+                    let _ = write!(bytes, ",130,129,{j},{j}");
+                }
+                return small_case(
+                    ", CBOR",
+                    format!(
+                        r"Init == x \in {{0,1}}
+Next == UNCHANGED x
+Inv == x # 0 \/ FromCBOR(<<{bytes}>>)[<<x+1>>] = 1"
+                    ),
+                    "INVARIANT Inv\n",
+                    false,
+                    "cbor_lookup",
+                );
+            }
             let comparison = match rng.range(0, 19) {
                 0 => format!(r"FromCBOR(<<217,1,2,130>> \o F(0) \o F({value})) = {{}}"),
                 1 => format!("FromCBOR(F({value}))[<<1>>] = {value}"),
@@ -5361,11 +5405,20 @@ Inv == ENABLED (s' = ({left} \cup {right}) /\ x' \in s'
         };
     }
     if rng.clone().chance(1, 16) {
+        let bound = rng.pick(&[
+            r"\E <<a,b>> \in {F} : TRUE",
+            r"{<<a,b>> \in {F} : a > 0} = {F}",
+            r"[<<a,b>> \in {F} |-> a] = (F :> F[1])",
+            r"(CHOOSE <<a,b>> \in {F} : a > 0) = F",
+            r"{a : <<a,b>> \in {F}} = {F[1]}",
+        ]);
         return small_case(
             "",
-            r"Init == x = 0
-Next == (\E <<a,b>> \in {[i \in 1..2 |-> (x % 2) + i]} : TRUE) /\ x' = (x+1)%3"
-                .into(),
+            format!(
+                r"Init == x = 0
+F == [i \in 1..2 |-> (x % 2) + i]
+Next == ({bound}) /\ x' = (x+1)%3"
+            ),
             "",
             true,
             "tuple_binder",
@@ -6635,7 +6688,12 @@ mod tests {
             ),
             (
                 Template::PrunedAction,
-                &["pruned_assert", "pruned_module", "pruned_violation"][..],
+                &[
+                    "pruned_assert",
+                    "pruned_module",
+                    "pruned_violation",
+                    "lazy_admission",
+                ][..],
             ),
             (
                 Template::FilterFault,
@@ -6672,6 +6730,7 @@ mod tests {
                     "cbor",
                     "cbor_mixed_set",
                     "cbor_domain",
+                    "cbor_lookup",
                     "write_only",
                     "pending_directory",
                     "hard_link",
