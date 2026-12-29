@@ -263,7 +263,7 @@ pub(crate) struct Check {
     spill_ram: Option<u64>,
     #[command(flatten)]
     generator: GeneratorFlags,
-    /// Depth-first iterative deepening up to MAX_DEPTH states
+    /// Depth-first iterative deepening up to MAX_DEPTH states (minimum 2)
     #[arg(
         long,
         value_name = "MAX_DEPTH",

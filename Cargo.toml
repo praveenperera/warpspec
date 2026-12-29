@@ -1,15 +1,12 @@
-# The stable-Rust workspace: the root `warpspec` CLI, the `warpspec-gen` generator, the
-# `warpspec-syntax` front end, the `warpspec-modules` built-in TLA+ modules, the
-# `warpspec-value` canonical value core, the `warpspec-tlc-value` TLC object model, the
-# `warpspec-intern` value arena, the `warpspec-store` visited-set storage the CPU and GPU
-# searches share, the `warpspec-lir` IR the Metal and CUDA backends lower models
-# through, the `warpspec-metal` and `warpspec-cuda` backends, the `warpspec-trace`
-# counterexample decoder, the `warpspec-cranelift` CPU JIT, the `warpspec-ptx` direct PTX
-# emitter, the `warpspec-pcal` PlusCal translator, the `warpspec-interp` tier-0 interpreter
-# and the `warpspec-tableau` property and liveness front end the generator and interpreter share.
+# The stable-Rust workspace includes the `warpspec` CLI.
+# The compiler uses warpspec-syntax, warpspec-sema, warpspec-gen, warpspec-lir and warpspec-tableau.
+# Models use warpspec-value, warpspec-tlc-value, warpspec-intern and warpspec-modules.
+# Execution uses warpspec-interp, warpspec-cranelift, warpspec-gpu, warpspec-metal,
+# warpspec-cuda and warpspec-ptx.
+# Shared runtime and storage use warpspec-abi, warpspec-cachefile, warpspec-store and warpspec-trace.
+# warpspec-pcal translates PlusCal.
 # crates/host stays standalone because `warpspec check` builds it against each generated model.
-# Every crate here but xtask/ is published to crates.io; `cargo xtask publish-order` prints the
-# order
+# xtask is a separate developer tool. `cargo xtask publish-order` prints the crates.io publish order.
 [workspace]
 resolver = "3"
 members = [

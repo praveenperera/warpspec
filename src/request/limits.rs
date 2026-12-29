@@ -24,7 +24,7 @@ pub(super) struct Limits {
     /// Member capacity for unbounded sparse sets, 1 to 64 (default 16)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=64))]
     set_cap: Option<u32>,
-    /// Stop if the proven layout needs more integer or sequence room
+    /// Stop if the proven layout needs more integer, sequence or sparse-set room
     #[arg(long)]
     no_auto_widen: bool,
     /// Maximum generated Rust size in MiB (0 removes the limit)

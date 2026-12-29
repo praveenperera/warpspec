@@ -267,14 +267,16 @@ Fuzz and conformance checks classify WarpSpec stops by tag or JSON error kind, r
 `init`, `run`, `report`, `extract`, `recheck`, `adapter`). `cargo xtask fuzz diff` needs no
 FuzzTLA: it generates its own specs (records, variant records, sequences, functions with
 `EXCEPT`, `CHOOSE`, `LOCAL` definitions, quantifiers, `\div` and `%` on negative values,
-CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversarial family
+CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from a `Template::ADVERSARIAL` family
 (`override`, `module-overrides`, `symmetry`, `hostile-text`, `multiplicity`, `runtime-set-tuple`, `set-quantifier`,
 `lazy-function`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
-`runtime-class-set`, `continued-deadlock`, `mixed-failures`, `community-io`,
-`statement-cache`, `simulation-order`, `bitwise`, `bag-queries`, `query-overflow`,
-`init-order`, `pruned-action`, `filter-fault`). The checks compare TLC with the interpreter,
-cold default, Cranelift and rustc searches, continuation, DFID and seeded walks. The
-thread and storage checks compare against rustc. Every mismatch is minimized into a module, cfg and `repro.json` under
+`runtime-class-set`, `continued-deadlock`, `community-io`, `statement-cache`, `mixed-failures`,
+`simulation-order`, `bitwise`, `bag-queries`, `query-overflow`, `init-order`, `pruned-action`,
+`filter-fault`). `--template community` is also available for sequence folds and nested SVG
+traces, which use `CommunityModules-deps.jar`. The checks compare the interpreter, cold
+default, Cranelift and rustc searches, continuation, DFID and seeded walks with pinned TLC.
+The thread checks (`threads*`) and storage checks (`compact`, `spill`) also compare directly
+against pinned TLC. Every mismatch is minimized into a module, cfg and `repro.json` under
 `<out>/mismatches/`, and the command exits 1 when there is any. `cargo xtask fuzz minimize`
 shrinks any module and cfg on which a check fails. Both commands require the pinned TLC revision, load the verified CommunityModules jar and use matching sources for replay. They need `java`, `tla2tools.jar`
 (`--tla2tools` or `TLA2TOOLS_JAR`) and a release `warpspec` (`--warpspec` or
