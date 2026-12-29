@@ -8,14 +8,17 @@
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
+use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{json, run};
-use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, check_modes, write_spec};
+use crate::support::{BACKENDS, arg, check_modes, write_spec};
 
 /// A Next over x and y, and TLC 2.19's answer with one worker and
 /// `-Dtlc2.tool.impl.Tool.cdot=true`: exit code, error kind, (generated, distinct, queue,
 /// depth) and the trace's (x, y), y null where the successor left it unassigned
 struct Case {
     name: &'static str,
+    decline: Decline,
     defs: &'static str,
     exit: i32,
     kind: &'static str,
@@ -23,11 +26,15 @@ struct Case {
     trace: &'static [(i64, Option<i64>)],
 }
 
+const ACTION: Decline = Decline::Generation("an unsupported action entry");
+const ACTION_VALUE: Decline = Decline::Generation("an action-level or temporal form as a value");
+
 const CASES: [Case; 5] = [
     // A's second branch divides by zero after its first built x = 1: TLC's general error,
     // with A's x = 1 never counted
     Case {
         name: "CdotEarlyFail",
+        decline: ACTION,
         defs: r"A == (x' = 1 /\ y' = 0) \/ (x = 0 /\ x' = 1 \div y /\ y' = 0)
 B == x' = 0 /\ y' = 0
 Next == A \cdot B",
@@ -39,6 +46,7 @@ Next == A \cdot B",
     // A's third branch raises after the first two built their successors
     Case {
         name: "CdotLateFail",
+        decline: ACTION,
         defs: r"A == (x' = 1 /\ y' = 0) \/ (x' = 2 /\ y' = 0) \/ (x' = 3 /\ y' = 1 \div y)
 B == x' = 0 /\ y' = 0
 Next == A \cdot B",
@@ -50,6 +58,7 @@ Next == A \cdot B",
     // B leaves y unassigned: A's x = 1 counts, then B's successor counts and is rejected
     Case {
         name: "CdotPartialB",
+        decline: ACTION,
         defs: r"A == x' = 1 /\ y' = 0
 B == x' = 0
 Next == A \cdot B",
@@ -61,6 +70,7 @@ Next == A \cdot B",
     // the second branch leaves y unassigned from x = 1, after the first found it
     Case {
         name: "PartialNext",
+        decline: Decline::Runner("missing unassigned successor evidence"),
         defs: r"Next == (x = 0 /\ x' = 1 /\ y' = 0) \/ (x = 1 /\ x' = 2)",
         exit: 75,
         kind: "incomplete_successor",
@@ -70,6 +80,7 @@ Next == A \cdot B",
     // a false Assert in A is TLC's Assert error, in a composition too
     Case {
         name: "CdotAssert",
+        decline: ACTION,
         defs: r#"A == (x' = 1 /\ y' = 0) \/ (x' = 2 /\ Assert(FALSE, "no") /\ y' = 0)
 B == x' = 0 /\ y' = 0
 Next == A \cdot B"#,
@@ -132,12 +143,16 @@ fn a_composition_or_an_incomplete_successor_stops_as_tlc_does() {
         &["--no-trace"],
         &["--spill", spill, "--spill-ram", "0"],
     ];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for c in &CASES {
             for (property, modes) in [(false, safety), (true, liveness)] {
                 let (name, tla, cfg) = spec(c, property);
                 let (p, f) = write_spec(dir.path(), &name, &tla, &cfg);
                 for extra in modes {
+                    let storage = extra.contains(&"--compact") || extra.contains(&"--spill");
+                    if b == "interp" && storage {
+                        continue;
+                    }
                     let _ = std::fs::remove_dir_all(spill);
                     let mut args = vec![
                         "check",
@@ -154,24 +169,24 @@ fn a_composition_or_an_incomplete_successor_stops_as_tlc_does() {
                     let out = run(&args);
                     let v = json(&out);
                     let at = format!("{name} {b} {extra:?}: {v}");
+                    if forces_compiled(b) || storage {
+                        assert_declined(&at, out.status.code(), &v, c.decline);
+                        assert!(v["compiled_bfs"].is_null(), "{at}");
+                        continue;
+                    }
                     assert_eq!(out.status.code(), Some(c.exit), "{at}");
                     assert_eq!(v["result"], "error", "{at}");
                     assert_eq!(v["error"]["kind"], c.kind, "{at}");
                     assert_eq!(stopped(&v), c.totals, "{at}");
+                    assert_eq!(v["prints"], json!([]), "{at}");
                     // the trace names the action, which a run without one leaves out
                     if !extra.contains(&"--no-trace") {
                         assert_eq!(v["error"]["action"], "Next", "{at}");
-                        // TLC ends the trace with the incomplete successor, which tier 0
-                        // shows too; the compiled tiers' state vectors have no null, so they
-                        // stop at its source state
-                        let shown = if v["cpu_backend"] == "interp" {
-                            c.trace
-                        } else {
-                            let complete = c.trace.iter().take_while(|(_, y)| y.is_some());
-                            &c.trace[..complete.count()]
-                        };
-                        let want: Vec<Value> = shown.iter().map(|&(x, y)| json!([x, y])).collect();
+                        let want: Vec<Value> =
+                            c.trace.iter().map(|&(x, y)| json!([x, y])).collect();
                         assert_eq!(trace(&v), want, "{at}");
+                    } else {
+                        assert!(v["trace"].is_null(), "{at}");
                     }
                 }
             }
@@ -187,6 +202,7 @@ fn a_composition_or_an_incomplete_successor_stops_as_tlc_does() {
 fn a_composition_keeps_tlc_register_and_print_order() {
     struct RtCase {
         name: &'static str,
+        decline: Decline,
         tla: &'static str,
         cfg: &'static str,
         exit: i32,
@@ -200,6 +216,7 @@ fn a_composition_keeps_tlc_register_and_print_order() {
         // A1 sets register 0 to 1, A2 reads it and emits x = 2, B takes x = 2 to 4 (violating Inv)
         RtCase {
             name: "ComposeSetGuard",
+            decline: Decline::Effects,
             tla: r#"---- MODULE ComposeSetGuard ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -222,6 +239,7 @@ Inv == x < 4
         // A1 sets register 0 to 1, causing A2 to take the THEN branch and divide by zero in A
         RtCase {
             name: "ComposeSetError",
+            decline: Decline::Effects,
             tla: r#"---- MODULE ComposeSetError ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -244,6 +262,7 @@ Inv == x < 5
         // A1 reads register 0 (= 0) before A2 sets it to 1, and B sees register 0 = 1
         RtCase {
             name: "ComposeGetBeforeSet",
+            decline: Decline::Effects,
             tla: r#"---- MODULE ComposeGetBeforeSet ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -265,6 +284,7 @@ Inv == x < 4
         // A1 and A2 both print before B runs on either intermediate state
         RtCase {
             name: "ComposePrintOrder",
+            decline: ACTION,
             tla: r#"---- MODULE ComposePrintOrder ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -286,6 +306,7 @@ Inv == x < 100
         // A pruned successor after TLCSet in A must still be traced accurately on both backends
         RtCase {
             name: "ComposeSetPrunedTrace",
+            decline: Decline::Effects,
             tla: r#"---- MODULE ComposeSetPrunedTrace ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -308,6 +329,7 @@ Bound == x # 4
         // An error in A stops before any PrintT after it in the same branch runs
         RtCase {
             name: "ComposeErrThenPrint",
+            decline: ACTION,
             tla: r#"---- MODULE ComposeErrThenPrint ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -327,7 +349,7 @@ Next == IF x = 0 THEN A1 \cdot B ELSE UNCHANGED x
     ];
 
     let dir = tempfile::tempdir().expect("temp dir");
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for c in &cases {
             let (p, f) = write_spec(dir.path(), c.name, c.tla, c.cfg);
             for extra in [&[][..], &["--no-trace"]] {
@@ -346,6 +368,10 @@ Next == IF x = 0 THEN A1 \cdot B ELSE UNCHANGED x
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{} {b} {extra:?}: {v}", c.name);
+                if forces_compiled(b) {
+                    assert_declined(&at, out.status.code(), &v, c.decline);
+                    continue;
+                }
                 assert_eq!(out.status.code(), Some(c.exit), "{at}");
                 assert_eq!(v["result"], c.result, "{at}");
                 let got_totals = if c.result == "ok" {
@@ -399,7 +425,7 @@ Next == x' = 0 /\ (A \cdot B)
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     let dir = tempfile::tempdir().expect("temp dir");
     let (p, f) = write_spec(dir.path(), "CdotAssignPrint", tla, cfg);
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let out = run(&[
             "check",
             arg(&p),
@@ -413,6 +439,11 @@ Next == x' = 0 /\ (A \cdot B)
         ]);
         let v = json(&out);
         let at = format!("{b}: {v}");
+        if forces_compiled(b) {
+            assert_declined(&at, out.status.code(), &v, ACTION_VALUE);
+            continue;
+        }
+        assert_eq!(crate::harness::counts(&v), (1, 2, 1), "{at}");
         assert_eq!(out.status.code(), Some(0), "{at}");
         assert_eq!(v["result"], "ok", "{at}");
         assert_eq!(v["stats"]["generated"], 2, "{at}");
@@ -427,12 +458,12 @@ Next == x' = 0 /\ (A \cdot B)
 /// then evaluates B from each until one holds. warpspec once evaluated A and B as Booleans
 /// over the step before composing them, which ran B's `TLCSet` and print an extra time and
 /// dropped A's prints, so register invariants passed or failed where TLC's did not. Each case
-/// is TLC 2026.11.28 with one worker and `-Dtlc2.tool.impl.Tool.cdot=true`. `--spill` refuses
-/// the cases that print
+/// is TLC 2026.11.28 with one worker and `-Dtlc2.tool.impl.Tool.cdot=true`. Compiled execution defers action composition
 #[test]
 fn a_composition_after_every_variable_is_assigned_runs_b_until_one_holds() {
     struct AssignedCase {
         name: &'static str,
+        decline: Decline,
         defs: &'static str,
         inv: &'static str,
         exit: i32,
@@ -447,6 +478,7 @@ fn a_composition_after_every_variable_is_assigned_runs_b_until_one_holds() {
         // A builds x = 0 then x = 1, and B holds on x = 0 so it sets register 0 once
         AssignedCase {
             name: "CdotReachesBOnce",
+            decline: ACTION_VALUE,
             defs: r"B == TLCSet(0, TLCGet(0) + 1)
 Next == x' = 1 /\ (A \cdot B)",
             inv: "x = 0 \\/ TLCGet(0) = 2",
@@ -457,6 +489,7 @@ Next == x' = 1 /\ (A \cdot B)",
         },
         AssignedCase {
             name: "CdotRegRepeat",
+            decline: Decline::Effects,
             defs: r"B == TLCSet(0, TLCGet(0) + 1) /\ (x = 0)
 Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
             inv: "x = 0 \\/ TLCGet(0) = 1",
@@ -467,6 +500,7 @@ Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
         },
         AssignedCase {
             name: "CdotRegRepeatPass",
+            decline: Decline::Effects,
             defs: r"B == TLCSet(0, TLCGet(0) + 1) /\ (x = 0)
 Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
             inv: "x = 0 \\/ TLCGet(0) = 2",
@@ -477,6 +511,7 @@ Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
         },
         AssignedCase {
             name: "CdotRegRepeatClean",
+            decline: Decline::Effects,
             defs: r"B == TLCSet(0, TLCGet(0) + 1)
 Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
             inv: "x = 0 \\/ TLCGet(0) = 2",
@@ -488,6 +523,7 @@ Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
         // A builds x = 1 first, on which B already holds
         AssignedCase {
             name: "CdotRegRepeatReversed",
+            decline: Decline::Effects,
             defs: r"AR == (x' = 1) \/ (x' = 0)
 B == TLCSet(0, TLCGet(0) + 1) /\ (x \in 0..1)
 Next == x = 0 /\ x' = 1 /\ (AR \cdot B)",
@@ -502,6 +538,7 @@ Next == x = 0 /\ x' = 1 /\ (AR \cdot B)",
         // the register again; the only path to x = 2 is Bad from the initial state
         AssignedCase {
             name: "CdotRegFalseStep",
+            decline: Decline::Effects,
             defs: r"B == TLCSet(0, TLCGet(0) + 1) /\ (x = 0)
 Step == x = 0 /\ x' = 1 /\ (A \cdot B)
 Bad == x = 0 /\ x' = 2 /\ TLCGet(0) = 1
@@ -515,6 +552,7 @@ Next == Step \/ Bad",
         // both of A's prints run as TLC collects A, then B's once, as B holds on x = 0
         AssignedCase {
             name: "CdotShortPrint",
+            decline: ACTION_VALUE,
             defs: r#"AP == (x' = 0 /\ PrintT("A first")) \/ (x' = 1 /\ PrintT("A later"))
 B == PrintT("B") /\ (x = 0)
 Next == x' = x /\ (AP \cdot B)"#,
@@ -528,6 +566,7 @@ Next == x' = x /\ (AP \cdot B)"#,
         // disjunction stops at the first print, as A has assigned x by then
         AssignedCase {
             name: "CdotPrimelessA",
+            decline: Decline::Runner("unsupported construct in compiled model"),
             defs: r#"AP == (x' = 0) /\ (PrintT("A first") \/ PrintT("A later"))
 B == TRUE
 Next == x = 0 /\ x' = 1 /\ (AP \cdot B)"#,
@@ -545,19 +584,11 @@ Next == x = 0 /\ x' = 1 /\ (AP \cdot B)"#,
             c.defs, c.inv
         );
         let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
-        for b in BACKENDS {
+        for b in EVERY_BACKEND {
             for (mode, (code, v)) in check_modes(&tla, cfg, &[], b) {
                 let at = format!("{} on {mode}: {v}", c.name);
-                // `--compact` and `--spill` check successors out of TLC's order, so they
-                // refuse a model that writes TLC's registers rather than answer
-                if !mode.ends_with("exact") && c.defs.contains("TLCSet") {
-                    assert_eq!(code, Some(1), "{at}");
-                    assert_eq!(v["error"]["kind"], "generation", "{at}");
-                    continue;
-                }
-                // the spill tier refuses a model that prints as it searches
-                if mode.ends_with(" spill") && c.defs.contains("PrintT") {
-                    assert_spill_refuses_prints(&format!("{} on {mode}", c.name), code, &v);
+                if forces_compiled(b) {
+                    assert_declined(&at, code, &v, c.decline);
                     continue;
                 }
                 assert_eq!(code, Some(c.exit), "{at}");

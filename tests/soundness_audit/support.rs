@@ -261,17 +261,28 @@ pub fn assert_tlc(module: &str, backend: &str, want: &Tlc) -> Value {
 /// Asserts the fixture `module`, checked with the extra flags `extra`, reports what `want`
 /// says on every [`Run`]
 pub fn assert_every_run(module: &str, extra: &[&str], want: &Expect) {
-    let spill = tempfile::tempdir().expect("a spill directory");
-    for run in Run::ALL {
-        let mut args = run.args(&spill.path().join("spill"));
-        args.extend(extra.iter().map(|s| s.to_string()));
-        let (code, v) = check_fixture_with(module, &args);
+    for_each_fixture_run(module, extra, |run, code, v| {
         assert_report(
             &format!("{module} {extra:?} on {run:?}"),
             code,
             v,
             &want.of(run),
         );
+    });
+}
+
+/// Checks a fixture in each storage mode, distinguishing warm automatic selection from forced compilation
+pub(crate) fn for_each_fixture_run(
+    module: &str,
+    extra: &[&str],
+    mut inspect: impl FnMut(Run, Option<i32>, Value),
+) {
+    let spill = tempfile::tempdir().expect("a spill directory");
+    for run in Run::ALL {
+        let mut args = run.args(&spill.path().join("spill"));
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let (code, v) = check_fixture_with(module, &args);
+        inspect(run, code, v);
     }
 }
 

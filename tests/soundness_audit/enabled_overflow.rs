@@ -4,8 +4,8 @@
 //! successor, so such a check stopped with exit 76 or 255 where TLC passes (the corpus's
 //! SDP_Attack_New_Solution_Spec, whose `WF_v(A)` built a successor past `--int-bits 5`)
 
-use crate::harness::{AUTO_COLD, counts};
-use crate::support::{BACKENDS, Verdict, assert_verdict, check, write_spec};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
+use crate::support::{Verdict, assert_verdict, check, write_spec};
 
 /// A spec whose Next counts `c` to 3 while `B`, an action outside Next, appends a record
 /// holding `c + 40`, past the integers a default layout holds, with `spec` its SPECIFICATION
@@ -19,7 +19,7 @@ fn spec(spec: &str, extra: &str) -> String {
 /// TLC 2026.12.01 passes each with 4 distinct and 4 generated states on both CPU backends
 /// under exact, `--compact` and `--spill`
 #[test]
-fn an_overflow_in_enabled_widens_as_one_in_a_successor_does() {
+fn enabled_checks_use_the_full_successor_range() {
     let cases = [
         // an invariant: once exit 76
         (
@@ -54,10 +54,9 @@ fn an_overflow_in_enabled_widens_as_one_in_a_successor_does() {
     }
 }
 
-/// Without widening the run stops on the overflow it met, naming where, with no hint that
-/// TLC raises it too; tier 0, which has no encoding to outgrow, gives TLC's verdict
+/// The inferred range includes the value computed only inside the fairness atom
 #[test]
-fn an_unwidened_enabled_overflow_names_its_atom() {
+fn enabled_fits_the_inferred_layout_without_widening() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let tla = spec(
         "Init /\\ [][A]_vars /\\ WF_vars(A) /\\ WF_vars(B)",
@@ -69,28 +68,12 @@ fn an_unwidened_enabled_overflow_names_its_atom() {
         &tla,
         "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in BACKENDS {
-        let (code, v) = check(&p, &c, b, &["--no-auto-widen".to_string()]);
-        if b == AUTO_COLD {
-            assert_eq!(code, Some(0), "{b}: {v}");
-            assert_eq!((counts(&v).0, counts(&v).1), (4, 4), "{b}: {v}");
-            assert_eq!(v["cpu_backend"], "interp", "{b}: {v}");
-            continue;
+    for b in EVERY_BACKEND {
+        for extra in [&[][..], &["--no-auto-widen".to_string()][..]] {
+            let (code, v) = check(&p, &c, b, extra);
+            Answer::new(0, (4, 4, 4)).assert(b, code, &v);
+            assert_eq!(v["result"], "ok", "{b}: {v}");
+            assert!(v["auto_widen"].is_null(), "{b}: {v}");
         }
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["result"], "stopped", "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");
-        assert_eq!(v["error"]["cause"]["kind"], "unknown", "{b}: {v}");
-        let atom = v["error"]["atom"].as_str().unwrap_or_default();
-        assert!(atom.contains("ENABLED"), "{b}: {v}");
-        let hint = v["error"]["hint"].as_str().unwrap_or_default();
-        assert!(hint.contains("outgrew the state encoding"), "{b}: {v}");
-
-        let (code, v) = check(&p, &c, b, &[]);
-        assert_eq!(code, Some(0), "{b}: {v}");
-        let steps = v["auto_widen"]["steps"].as_array().expect("one widening");
-        assert_eq!(steps.len(), 1, "{b}: {v}");
-        assert_eq!(steps[0]["cause"]["kind"], "unknown", "{b}: {v}");
-        assert_eq!(steps[0]["action"], serde_json::Value::Null, "{b}: {v}");
     }
 }

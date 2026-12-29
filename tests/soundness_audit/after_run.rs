@@ -338,6 +338,15 @@ fn a_random_fingerprint_is_refused() {
 fn every_search_reads_the_mode() {
     for b in EVERY_BACKEND {
         let (code, v) = read_config("mode", "\"bfs\"", b);
+        if forced(b) {
+            crate::evaluation_order::assert_declined(
+                b,
+                code,
+                &v,
+                crate::evaluation_order::Decline::Generation(r#"the named TLC register "config""#),
+            );
+            continue;
+        }
         Answer::new(0, (1, 2, 1)).assert(b, code, &v);
     }
 }

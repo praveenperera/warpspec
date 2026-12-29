@@ -43,8 +43,6 @@ pub(crate) enum Decline {
     /// It calls this operator (`Module!Name`), which TLC computes in Java, with no known order
     /// for its operands
     JavaMethod(&'static str),
-    /// It passes a LAMBDA to an operator TLC computes in Java, which the refusal does not name
-    LambdaJavaMethod,
     /// It builds a set whose members TLC cannot all compare
     MixedSet,
     /// It tests membership in a set TLC holds unlisted, whose own test may fail
@@ -67,7 +65,6 @@ impl Decline {
             Self::JavaMethod(name) => {
                 format!("{name}, a Java method without a proven operand plan")
             }
-            Self::LambdaJavaMethod => "): a Java method without a proven operand plan".to_string(),
             Self::MixedSet => "TLC's order cannot compare every pair of its members".to_string(),
             Self::LazyMembership => "membership in a lazy set whose member test may differ from \
                                      a comparison with the listed members"

@@ -13,7 +13,10 @@
 
 use serde_json::json;
 
-use crate::gen_error_class::{Answer, Decline, assert_verdict_declined};
+use crate::evaluation_order::{
+    Answer, Decline, assert_declined, assert_verdict_declined, forces_compiled,
+};
+use crate::startup_checks::JAVA;
 use crate::support::{
     Expect, Tlc, Verdict, assert_every_run, assert_tlc, assert_tlc_adapter, assert_verdict,
 };
@@ -132,26 +135,23 @@ fn quantify_lists_its_set_as_the_java_method_does() {
             "Inv == Quantify(b, LAMBDA e : e > 2) <= 1",
         ),
         BAG_CFG,
-        &[],
-        Decline::LambdaJavaMethod,
-        Verdict::Violated(12, "Inv"),
-        &Answer::new(12, (11, 17, 3)).trace(&["b = {}", "b = {3}", "b = {3, 4}"]),
+        Decline::Generation(JAVA),
+        Answer::violated(
+            "Inv",
+            (11, 17, 3),
+            &["{}", "{3}", "{3, 4}"].map(|b| json!({"b": b})),
+        ),
     );
 }
 
 #[test]
 fn map_then_fold_set_maps_each_element_as_its_definition_does() {
-    // Map(1) then Map(2) leaves register 0 at 2, so Inv fails on x = 0; --compact and
-    // --spill check a register-writing model out of TLC's order, so they refuse it
+    // Map(1) then Map(2) leaves register 0 at 2, so Inv fails before storage matters
     let init = [json!({ "x": 0 })];
     assert_every_run(
         "MapOrder",
         &[],
-        &Expect {
-            tier0: Tlc::Violated("Inv", &init),
-            compiled: Tlc::Violated("Inv", &init),
-            compact: Tlc::Stopped("generation"),
-        },
+        &Expect::everywhere(Tlc::Violated("Inv", &init)),
     );
     assert_tlc_adapter(
         "MapOrder",
@@ -291,7 +291,11 @@ fn a_java_select_stops_at_the_first_match() {
         if matches!(want, Tlc::Passed(_)) {
             for backend in crate::support::BACKENDS {
                 let (code, v) = crate::support::check(&spec, &cfg, backend, &[]);
-                crate::support::assert_report(method, code, v, &want);
+                if method == "RemoveFirstMatch" && forces_compiled(backend) {
+                    assert_declined(method, code, &v, Decline::Generation(JAVA));
+                } else {
+                    crate::support::assert_report(method, code, v, &want);
+                }
             }
         }
     }

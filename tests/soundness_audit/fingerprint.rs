@@ -28,7 +28,7 @@ fn a_successor_holding_an_unordered_set_is_an_error() {
         Verdict::Error(75),
         &Answer::new(75, (1, 2, 1)).trace(&["x = {}"]),
     );
-    assert_verdict_declined(
+    crate::evaluation_order::assert_verdict_declined(
         "chosen",
         &spec(
             "x, s",
@@ -36,10 +36,13 @@ fn a_successor_holding_an_unordered_set_is_an_error() {
             "x' = 1 /\\ s' = IF x = 0 THEN {1, TRUE} ELSE {}",
         ),
         CFG,
-        &[],
-        Decline::MixedSet,
-        Verdict::Error(75),
-        &Answer::new(75, (1, 2, 1)).trace(&["s = {}, x = 0"]),
+        crate::evaluation_order::Decline::SetOrder,
+        crate::evaluation_order::Answer::error(
+            75,
+            "next_evaluation",
+            (1, 2, 1),
+            &[serde_json::json!({"s": "{}", "x": "0"})],
+        ),
     );
 }
 

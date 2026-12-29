@@ -160,10 +160,22 @@ fn a_substitution_for_an_extended_constant_is_computed_once_only_when_it_only_re
                 &format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT N <- ReadN\n{post}"),
             );
             let (code, v) = check_in(dir.path(), name, name, b);
-            if name == "ReadSub" {
+            if name == "ReadSub" && crate::gen_error_class::forced(b) {
+                crate::gen_error_class::Decline::JavaMethod("Json!JsonDeserialize")
+                    .assert(b, code, &v);
+            } else if name == "ReadSub" {
                 assert_eq!(code, Some(0), "{b} {name}: {v}");
                 assert_eq!(counts(&v), (4, 4, 4), "{b} {name}: {v}");
-                if b == "interp" || b == crate::harness::AUTO_COLD {
+                assert_eq!(v["cpu_backend"], "interp", "{b} {name}: {v}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{b} {name}: {v}");
+                assert!(v["trace"].is_null(), "{b} {name}: {v}");
+                assert_eq!(
+                    v["postcondition"]["checked"][0]["outcome"], "true",
+                    "{b} {name}: {v}"
+                );
+                if b == crate::harness::AUTO_COLD {
+                    assert_eq!(v["tier0"]["outcome"], "fallback", "{b} {name}: {v}");
+                } else {
                     assert!(tier0_checked(&v), "{b} {name}: {v}");
                 }
             } else {

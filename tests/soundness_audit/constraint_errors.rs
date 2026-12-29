@@ -8,7 +8,7 @@ use tempfile::tempdir;
 
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
-use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
+use crate::support::{BACKENDS, arg, write_spec};
 
 /// `Con` divides by zero at x = 1
 fn spec(name: &str, init: &str) -> String {
@@ -37,15 +37,17 @@ fn check(name: &str, init: &str, backend: &str) -> (Option<i32>, Value) {
 /// TLC 2.19 on `Init == x \in {1, 2}` stops on the division by zero (exit 75) before any state
 #[test]
 fn a_constraint_error_on_the_first_initial_state_stops_init() {
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check("CN2", "{1, 2}", b);
-        assert_eq!(code, Some(75), "{b}: {v}");
+        crate::evaluation_order::assert_answer(
+            b,
+            code,
+            &v,
+            &crate::evaluation_order::Answer::error(75, "init_evaluation", (0, 1, 1), &[]),
+        );
         assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
         let message = v["error"]["message"].as_str().expect("a message");
-        assert_eq!(
-            message, r"Error: Evaluating Init failed: The second argument of \div is 0.",
-            "{b}"
-        );
+        assert_eq!(message, r"The second argument of \div is 0.", "{b}");
     }
 }
 
@@ -129,8 +131,11 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
         ),
         ("no-trace", &["--no-trace"]),
     ];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for (label, mode) in modes {
+            if b == "interp" && matches!(label, "compact" | "spill") {
+                continue;
+            }
             let dir = tempdir().unwrap();
             let (p, c) = write_spec(dir.path(), "IR1", tla, cfg);
             let spill = dir.path().join("spill");
@@ -149,6 +154,17 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
             let out = run(&args);
             let v = json(&out);
             let at = format!("{b} {label}");
+            if forced(b) && matches!(label, "dfid" | "simulate") {
+                use crate::evaluation_order::{Decline, assert_declined};
+                let why = match label {
+                    "dfid" => Decline::Runner("incomplete Init batch"),
+                    _ => Decline::Generation(
+                        "compiled walks require safety checks and a complete initial vector without VIEW",
+                    ),
+                };
+                assert_declined(&at, out.status.code(), &v, why);
+                continue;
+            }
             assert_eq!(out.status.code(), Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
             if label == "no-trace" {
@@ -167,16 +183,12 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
 /// search reports `Inv` violated by x = 0 (exit 12). Like TLC's `-continue`, `check --continue`
 /// reports that violation and then stops on the CONSTRAINT error at x = 1, exiting 75 after 2
 /// states generated and 1 distinct. LateCut stops on the CONSTRAINT error (exit 75) after
-/// Init's and the CONSTRAINT's prints in Init's order, in each breadth-first mode here (exact,
-/// `--compact` and `--continue`); `--spill` refuses it, as its CONSTRAINT prints. TLC's `-dfid` and `-simulate` compute all of
-/// Init first: TLC 2026.11 stops on LateError's Init Assert (exit 75 and 255) and prints
-/// LateCut's third Init line before the CONSTRAINT's, which the model leaves out, so the
-/// compiled engines refuse those modes. A cold default `--simulate` falls back to the
-/// interpreter, whose simulation computes all of Init first as TLC's simulator does, so it
-/// gives TLC's answers: exit 255 on LateError's Init Assert with nothing printed, and exit
-/// 255 on LateCut's CONSTRAINT after all three Init lines and the first two CONSTRAINT lines
+/// the two Init and CONSTRAINT print pairs. DFID and simulation compute all of Init
+/// first and print its three lines before the two CONSTRAINT lines
 #[test]
 fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
+    use crate::evaluation_order::{Decline, assert_declined};
+
     let late_error = "---- MODULE LateError ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == (x = 0) \\/ (x = 1) \\/ (x = 2 /\\ Assert(FALSE, \"late init\"))\nNext == UNCHANGED x\nKeep == x = 1 => Assert(FALSE, \"constraint\")\nInv == x # 0\n====\n";
     let late_cut = "---- MODULE LateCut ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2 /\\ PrintT(<<\"init\", x>>)\nNext == UNCHANGED x\nKeep == PrintT(<<\"keep\", x>>) /\\ (x = 1 => Assert(FALSE, \"constraint\"))\n====\n";
     let error_cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
@@ -217,12 +229,15 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
         "<<\"keep\", 0>>",
         "<<\"keep\", 1>>"
     ]);
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for (name, tla, cfg) in [
             ("LateError", late_error, error_cfg),
             ("LateCut", late_cut, cut_cfg),
         ] {
             for (label, mode) in modes {
+                if b == "interp" && mode.contains(&"--compact") {
+                    continue;
+                }
                 let dir = tempdir().unwrap();
                 let (p, c) = write_spec(dir.path(), name, tla, cfg);
                 let spill = dir.path().join("spill");
@@ -241,11 +256,40 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} on {b} {label}");
+                let decline = match (name, label) {
+                    ("LateError", "dfid") if forced(b) => {
+                        Some(Decline::Runner("incomplete Init batch"))
+                    }
+                    ("LateError", "simulate") if forced(b) => Some(Decline::Generation(
+                        "compiled walks require safety checks and a complete initial vector without VIEW",
+                    )),
+                    ("LateCut", "simulate") if forced(b) => Some(Decline::Generation(
+                        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
+                    )),
+                    ("LateCut", "continue") if forced(b) => Some(Decline::Generation(
+                        "continued checks with properties or runtime effects require the interpreter",
+                    )),
+                    ("LateCut", _) if forced(b) || mode.contains(&"--compact") => {
+                        Some(Decline::Effects)
+                    }
+                    _ => None,
+                };
+                if let Some(why) = decline {
+                    assert_declined(&at, out.status.code(), &v, why);
+                    continue;
+                }
                 match (name, label) {
-                    (_, "simulate") if b == AUTO_COLD => {
+                    (_, "simulate") => {
                         assert_eq!(out.status.code(), Some(255), "{at}: {v}");
                         assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
-                        assert_eq!(v["tier0"]["outcome"], "fallback", "{at}: {v}");
+                        if b == AUTO_COLD {
+                            assert_eq!(v["tier0"]["outcome"], "fallback", "{at}: {v}");
+                        }
+                        if name == "LateCut" {
+                            assert_eq!(v["simulation"]["states_generated"], 3, "{at}: {v}");
+                            assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}: {v}");
+                            assert_eq!(v["trace"][0]["vars"]["x"], 1, "{at}: {v}");
+                        }
                         let message = v["error"]["message"].as_str().expect("a message");
                         let (raised, prints) = match name {
                             "LateError" => ("\"late init\"", serde_json::json!([])),
@@ -254,19 +298,17 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                         assert!(message.contains(raised), "{at}: {message}");
                         assert_eq!(v["prints"], prints, "{at}: {v}");
                     }
-                    (_, "dfid" | "simulate") => {
-                        assert_eq!(out.status.code(), Some(1), "{at}: {v}");
-                        assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
-                        let message = v["error"]["message"].as_str().expect("a message");
-                        assert!(
-                            message.starts_with("unsupported: ")
-                                && message.contains("compute all of Init"),
-                            "{at}: {message}"
-                        );
-                        assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
-                    }
-                    ("LateCut", "spill") => {
-                        assert_spill_refuses_prints(&at, out.status.code(), &v);
+                    (_, "dfid") => {
+                        assert_eq!(out.status.code(), Some(75), "{at}: {v}");
+                        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                        assert!(v["trace"].is_null(), "{at}: {v}");
+                        let (totals, prints) = if name == "LateCut" {
+                            ((1, 3, 1), simulated_cut_prints.clone())
+                        } else {
+                            ((0, 0, 0), serde_json::json!([]))
+                        };
+                        assert_eq!(counts(&v), totals, "{at}: {v}");
+                        assert_eq!(v["prints"], prints, "{at}: {v}");
                     }
                     ("LateError", "continue") => {
                         assert_eq!(out.status.code(), Some(75), "{at}: {v}");
@@ -291,6 +333,8 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     _ => {
                         assert_eq!(out.status.code(), Some(75), "{at}: {v}");
                         assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                        assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+                        assert!(v["trace"].is_null(), "{at}: {v}");
                         assert_eq!(v["prints"], cut_prints, "{at}: {v}");
                     }
                 }

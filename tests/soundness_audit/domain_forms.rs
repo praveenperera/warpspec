@@ -6,7 +6,8 @@
 
 use serde_json::json;
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::evaluation_order::{Decline, assert_declined};
+use crate::gen_error_class::{Answer, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, Expect, Tlc, arg, assert_every_run, assert_promoted, write_spec};
 
@@ -33,8 +34,7 @@ fn a_function_keeps_the_form_of_the_domain_it_was_built_on() {
 
 /// TLC's `RandomElement` on a `SetOfFcnsValue` lists its domain keys (`{1, 2}` rather than
 /// `1..2`), normalizes drawn `SetOfRcdsValue` fields in intern order, and preserves interval
-/// domains when drawing from products or unions (`1..2`). Tier 0 and `interp` match TLC (exit 0,
-/// `(1, 2, 1)`); explicit compiled backends stop cleanly with an unsupported generation refusal
+/// domains when drawing from products or unions (`1..2`). The draws finish at startup before the search runs
 #[test]
 fn random_element_function_domain_is_listed_across_backends() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -68,27 +68,14 @@ Next == x' = x\n\
             "--json",
         ]);
         let v = json(&out);
-        if b == AUTO_COLD || b == "interp" {
-            assert_eq!(out.status.code(), Some(0), "{b}: {v}");
-            assert_eq!(v["result"], "ok", "{b}: {v}");
-            assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
-        } else {
-            assert_eq!(out.status.code(), Some(1), "{b}: {v}");
-            assert_eq!(v["result"], "stopped", "{b}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
-            assert!(v["stats"].is_null(), "{b}: {v}");
-            assert_eq!(v["prints"], json!([]), "{b}: {v}");
-        }
+        Answer::new(0, (1, 2, 1)).assert(b, out.status.code(), &v);
+        assert_eq!(v["result"], "ok", "{b}: {v}");
     }
 }
 
 /// TLC distinguishes interval (`1..2`) and listed (`{1, 2}`) integer sets in `PrintT`, `Print`,
 /// and `ToString` across `1..2`, `{1, 2}`, `TLCEval(1..2)`, `DOMAIN` of tuples and functions,
-/// unions with `{}`, tuples, records, and singleton sets of sets (`(2, 3, 2)`). Proven forms
-/// match TLC on every backend (`AUTO_COLD`, `jit`, `rustc`, `interp`), while ambiguous forms
-/// (`IF x = 0 THEN 1..2 ELSE {1, 2}` and `TLCEval({1..2})`) match TLC on `AUTO_COLD` and
-/// `interp` and refuse cleanly with an unsupported generation stop on explicit compiled backends
+/// unions with `{}`, tuples, records, and singleton sets of sets (`(2, 3, 2)`). The interpreter preserves the Java text of printed sets
 #[test]
 fn print_of_domain_and_interval_never_diverges_from_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -149,7 +136,12 @@ Next ==\n\
         ]);
         let v = json(&out);
         if forced(b) {
-            Decline::JavaText.assert(b, out.status.code(), &v);
+            assert_declined(
+                b,
+                out.status.code(),
+                &v,
+                Decline::Identity("a print of a value holding a set"),
+            );
             continue;
         }
         let answer = Answer::new(0, (2, 3, 2)).prints(&want_prints);
@@ -184,12 +176,12 @@ Next == x' = 1 - x /\\ PrintT(IF x = 0 THEN 1..2 ELSE {1, 2}) /\\ PrintT(TLCEval
             assert_eq!(counts(&v), (2, 3, 2), "ambiguous {b}: {v}");
             assert_eq!(v["prints"], amb_prints, "ambiguous {b}: {v}");
         } else {
-            assert_eq!(out.status.code(), Some(1), "ambiguous {b}: {v}");
-            assert_eq!(v["result"], "stopped", "ambiguous {b}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "ambiguous {b}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "ambiguous {b}: {v}");
-            assert!(v["stats"].is_null(), "ambiguous {b}: {v}");
-            assert_eq!(v["prints"], json!([]), "ambiguous {b}: {v}");
+            assert_declined(
+                b,
+                out.status.code(),
+                &v,
+                Decline::Identity("a print of a value holding a set"),
+            );
         }
     }
 }

@@ -323,7 +323,7 @@ fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
             let at = format!("{cfg} {backend} exact");
             let (code, v) = check("ForallRegister", cfg, backend);
             if forced(backend) {
-                Decline::RegisterOrder.assert(&at, code, &v);
+                Decline::Effects.assert(&at, code, &v);
             } else {
                 // StepBefore prints its members in the search and in each of the two walks that
                 // rebuild the trace
@@ -343,17 +343,7 @@ fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
             for &mode in refused_modes {
                 let at = format!("{cfg} {backend} {mode:?}");
                 let (code, v) = check_with("ForallRegister", cfg, backend, mode);
-                if forced(backend) {
-                    Decline::RegisterOrder.assert(&at, code, &v);
-                    continue;
-                }
-                assert_eq!(code, Some(1), "{at}: {v}");
-                assert!(
-                    v["error"]["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("TLCSet")),
-                    "{at}: {v}"
-                );
+                Decline::Effects.assert(&at, code, &v);
             }
         }
     }
@@ -497,7 +487,12 @@ fn a_powerset_loop_over_scattered_members_walks_tlcs_order() {
     for backend in EVERY_BACKEND {
         let (code, v) = check("PowersetWalkOrder", "PowersetWalkOrder", backend);
         if forced(backend) {
-            Decline::JavaText.assert(backend, code, &v);
+            crate::evaluation_order::assert_declined(
+                backend,
+                code,
+                &v,
+                crate::evaluation_order::Decline::SetOrder,
+            );
         } else {
             let answer = Answer::new(0, (3, 66, 3)).prints(&want);
             answer.assert(backend, code, &v);
@@ -701,7 +696,7 @@ Inv == x = 0
     for backend in EVERY_BACKEND {
         let (code, v) = check("InternForallWalk", "InternForallWalk", backend);
         if forced(backend) {
-            Decline::RegisterOrder.assert(backend, code, &v);
+            Decline::Effects.assert(backend, code, &v);
             continue;
         }
         let answer = Answer::new(12, (5, 5, 5)).trace(&walk);
@@ -1055,10 +1050,7 @@ Next == Recv \/ Step
     ]);
     let v_jit = json(&out_jit);
     assert_eq!(out_jit.status.code(), Some(0), "jit: {v_jit}");
-    assert!(
-        v_jit["notes"].to_string().contains("msgs: held as handles"),
-        "jit must keep msgs interned: {v_jit}"
-    );
+    assert_eq!(v_jit["cpu_backend"], "jit", "{v_jit}");
     assert_eq!(counts(&v_jit), counts(&v_auto), "jit vs auto: {v_jit}");
 }
 

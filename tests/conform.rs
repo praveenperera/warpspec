@@ -1437,10 +1437,27 @@ fn frontier_limit_stops_without_a_partial_answer() {
 }
 
 #[test]
-fn explicit_compilers_refuse_unsupported_properties_runtime_and_shapes() {
+fn compiled_matching_checks_action_properties_and_nested_states() {
     let dir = tempfile::tempdir().unwrap();
     let partial = log(dir.path(), "partial.jsonl", &["{}"]);
-    for model in [MERGE, TEMPORAL, INIT_ERROR, RUNTIME_REGISTERS, KVS] {
+    for (model, frontier) in [(MERGE, 2), (KVS, 1)] {
+        for backend in ["jit", "rustc"] {
+            let (code, v) = conform_json(model, &partial, &["--cpu-backend", backend]);
+            assert_eq!(code, Some(0), "{backend}: {v}");
+            assert_eq!(v["exit_code"], 0);
+            assert_eq!(v["cpu_backend"], backend);
+            assert_eq!(v["verdict"], "conforms");
+            assert_eq!(v["matched"], 1);
+            assert_eq!(v["frontier"], frontier);
+        }
+    }
+}
+
+#[test]
+fn explicit_compilers_stop_on_property_errors_and_unsupported_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let partial = log(dir.path(), "partial.jsonl", &["{}"]);
+    for model in [TEMPORAL, INIT_ERROR, RUNTIME_REGISTERS] {
         for backend in ["jit", "rustc"] {
             let (code, v) = conform_json(model, &partial, &["--cpu-backend", backend]);
             assert_eq!(code, Some(1), "{backend}: {v}");
@@ -1537,9 +1554,8 @@ fn assert_stop(code: i32, report: &Value, kind: &str) {
 }
 
 #[test]
-fn incomplete_compiled_checks_cannot_decide_the_log() {
+fn compiled_matching_checks_dynamic_singletons() {
     let dir = tempfile::tempdir().unwrap();
-    // the dynamic singleton needs a set member absent from the compiled universe
     for (body, config, frontier) in [
         (
             "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == {x} /= {}",
@@ -1571,20 +1587,50 @@ Inv == y = 0",
                 &["--behavior"],
                 backend,
             );
-            if matches!(backend, "jit" | "rustc") {
-                assert_eq!(v["cpu_backend"], backend, "{v}");
-                assert_stop(code, &v, "generation");
+            let engine = if backend == harness::AUTO_COLD {
+                "jit"
             } else {
-                assert_eq!(code, 0, "{backend}: {v}");
-                assert_eq!(v["cpu_backend"], "interp");
-                assert_eq!(v["verdict"], "conforms");
-                assert_eq!(v["matched"], 2);
-                assert_eq!(v["frontier"], frontier);
-                assert_eq!(v["behavior"][1]["vars"]["x"], 1);
-                if frontier == 2 {
-                    assert_eq!(v["behavior"][1]["vars"]["y"], 0);
-                }
+                backend
+            };
+            assert_eq!(code, 0, "{backend}: {v}");
+            assert_eq!(v["cpu_backend"], engine);
+            assert_eq!(v["verdict"], "conforms");
+            assert_eq!(v["matched"], 2);
+            assert_eq!(v["frontier"], frontier);
+            assert_eq!(v["behavior"][1]["vars"]["x"], 1);
+            if frontier == 2 {
+                assert_eq!(v["behavior"][1]["vars"]["y"], 0);
             }
+        }
+    }
+}
+
+#[test]
+fn auto_cold_falls_back_to_interp() {
+    let dir = tempfile::tempdir().unwrap();
+    for backend in CPU_SELECTIONS {
+        let (code, v) = case(
+            dir.path(),
+            "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == ToString(x) # \"\"",
+            "INVARIANT Inv",
+            &[r#"{"x":0}"#, r#"{"x":1}"#],
+            &["--behavior"],
+            backend,
+        );
+        if matches!(backend, "jit" | "rustc") {
+            assert_stop(code, &v, "generation");
+            assert!(v["cpu_backend"].is_null(), "{v}");
+            assert_eq!(
+                v["error"]["message"],
+                "unsupported feature: the operator ToString"
+            );
+        } else {
+            assert_eq!(code, 0, "{backend}: {v}");
+            assert_eq!(v["cpu_backend"], "interp");
+            assert_eq!(v["verdict"], "conforms");
+            assert_eq!(v["matched"], 2);
+            assert_eq!(v["frontier"], 1);
+            assert_eq!(v["behavior"][1]["vars"]["x"], 1);
         }
     }
 }

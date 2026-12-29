@@ -12,6 +12,8 @@ use serde_json::json;
 
 use std::process::Command;
 
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
+use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{AUTO_COLD, cache_dir, counts, gen_cmd, json, run, stdout};
 use crate::support::{
     BACKENDS, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdict_past,
@@ -248,11 +250,10 @@ fn a_union_with_a_filter_over_a_state_variable_keeps_tlcs_trace() {
     }
 }
 
-/// Where TLC's answer depends on which form it holds the set in, the compiled check refuses
-/// with exit 1, and the default check's tier 0 gives TLC 2026.11.28's counts where it walks
-/// the value TLC holds
+/// A filter over a merged set can run immediately. A predicate on an unbuilt
+/// set may need to wait until the search reads a member
 #[test]
-fn a_filter_whose_form_decides_the_answer_is_refused() {
+fn a_filter_preserves_the_evaluation_order_of_its_base() {
     let lazy_base = |pred: &str| {
         module(
             "Naturals, TLC",
@@ -278,10 +279,9 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
             ),
         )
     };
-    // (name, module, cfg, tier 0's verdict, the interpreter's)
-    let cases: Vec<(&str, String, String, Verdict, Verdict)> = vec![
-        // TLC enumerates the new set built where it merged the union and unbuilt where it
-        // did not, which the compiled check cannot tell apart
+    let trace =
+        [("0", "{}"), ("1", "{0}"), ("2", "{1}")].map(|(now, seen)| json!({"now":now,"seen":seen}));
+    let cases = [
         (
             "MemberLater",
             stepping_z(
@@ -289,8 +289,8 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
                 "z' \\in seen'",
             ),
             cfg(true, ""),
-            Verdict::Ok(10, 21),
-            Verdict::Ok(10, 21),
+            Answer::passed((10, 21, 4)),
+            None,
         ),
         // the same in the next step, under a VIEW that leaves the variable unfingerprinted
         (
@@ -301,8 +301,8 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
             )
             .replace("TypeOK ==", "V == <<now, z>>\nTypeOK =="),
             cfg(true, "VIEW V\n"),
-            Verdict::Ok(9, 17),
-            Verdict::Ok(9, 17),
+            Answer::passed((9, 17, 4)),
+            None,
         ),
         // TLC prints each member a built set's filter tests as it builds it, and a lazy
         // one's only as it lists it
@@ -310,18 +310,47 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
             "Prints",
             stepping("{x \\in seen : PrintT(x) /\\ x > now} \\cup {now}", ""),
             cfg(true, ""),
-            Verdict::Ok(4, 4),
-            Verdict::Ok(4, 4),
+            Answer::passed((4, 4, 4)).printing(&["0", "1"]),
+            Some(Decline::Effects),
         ),
-        // TLC fails on `1` as it builds the filter (exit 255, 3 distinct/3 generated), which
-        // tier 0 and the interpreter reproduce while compiled backends refuse
         (
             "Fails",
             stepping("{x \\in seen : 6 \\div (x - 1) > 0} \\cup {now}", ""),
             cfg(true, ""),
-            Verdict::ErrorTrace(255, "seen", &["{}", "{0}", "{1}"]),
-            Verdict::ErrorTrace(255, "seen", &["{}", "{0}", "{1}"]),
+            Answer::error(255, "next_evaluation", (3, 3, 3), &trace),
+            None,
         ),
+        (
+            "FailsUnbuilt",
+            lazy_base("6 \\div (x[1] - 1) > 0"),
+            cfg(true, ""),
+            Answer::passed((1, 1, 1)),
+            Some(Decline::MemberOrder),
+        ),
+    ];
+    for (name, tla, cfg, answer, decline) in cases {
+        for backend in EVERY_BACKEND {
+            for (mode, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], backend) {
+                let at = format!("{name} {mode}");
+                if name == "ViewEnumerates" && forces_compiled(backend) && !mode.ends_with(" exact")
+                {
+                    assert_declined(
+                        &at,
+                        code,
+                        &v,
+                        Decline::Generation("--compact under the cfg's VIEW is not supported"),
+                    );
+                } else if let Some(why) = decline
+                    && forces_compiled(backend)
+                {
+                    assert_declined(&at, code, &v, why);
+                } else {
+                    assert_answer(&at, code, &v, &answer);
+                }
+            }
+        }
+    }
+    let cases = [
         // the filter over an unbuilt union stays lazy, so TLC 2026.11.28 never tests its
         // predicate before `n > 5` disables the step: 1 distinct, 1 generated, no print and
         // no error; tier 0 and the interpreter match TLC on the lazy-error case while refusing
@@ -333,14 +362,6 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
                 .to_string(),
             Verdict::Refused,
             Verdict::Refused,
-        ),
-        (
-            "FailsUnbuilt",
-            lazy_base("6 \\div (x[1] - 1) > 0"),
-            "INIT Init\nNEXT Next\nCONSTANT Prune = TRUE\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n"
-                .to_string(),
-            Verdict::Ok(1, 1),
-            Verdict::Ok(1, 1),
         ),
         // TLC 2026.11.28 prints only `99`, 1 distinct and 1 generated: the filter's own
         // `PrintT`, a second use of an operator the step already ran, still refuses
@@ -515,8 +536,16 @@ fn a_union_past_max_set_size_is_never_passed() {
                     text.contains("Attempted to construct a set with too many elements (>10)."),
                     "{at}"
                 );
-            } else {
+            } else if name == "Interval" {
                 assert!(text.contains("past -maxSetSize 10"), "{at}");
+            } else {
+                let entries = if name == "Filtered" { 21 } else { 11 };
+                assert!(
+                    text.contains(&format!(
+                        "set size: building {entries} entries may pass TLC's limit of 10"
+                    )),
+                    "{at}"
+                );
             }
         }
     }
@@ -582,7 +611,7 @@ fn assert_union_exit(at: &str, text: &str, exit: i32) {
             "{at}"
         ),
         1 => assert!(
-            text.contains("may hold 11 members, past -maxSetSize 10"),
+            text.contains("set size: building 11 entries may pass TLC's limit of 10"),
             "{at}"
         ),
         _ => assert!(
@@ -621,7 +650,10 @@ fn an_interned_union_past_max_set_size_is_never_passed() {
         let at = format!("Interned on {backend}: {text}");
         assert_eq!(out.status.code(), Some(exit), "{at}");
         if exit == 1 {
-            assert!(text.contains("Encoding overflow"), "{at}");
+            assert!(
+                text.contains("set size may exceed TLC's -maxSetSize limit"),
+                "{at}"
+            );
         } else {
             assert!(
                 text.contains("Attempted to construct a set with too many elements (>10)."),

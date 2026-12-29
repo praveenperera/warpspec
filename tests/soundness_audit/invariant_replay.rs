@@ -3,8 +3,7 @@
 //! (`ModelChecker.doNext` with its call-stack tool), keeping each one it had not seen: it
 //! exits 75 where an invariant fails to evaluate on one of those too, and otherwise 76, with
 //! the states the replay kept in its totals. Tier 0, and every CPU backend after it, once
-//! exited 76 with the totals from before the replay. The compiled runners cannot replay the
-//! step, so on the default backend tier 0 replaces their answer. Tier 0's replay once listed
+//! exited 76 with the totals from before the replay. Tier 0's replay once listed
 //! every successor first and kept the states past its memory and state limits, so a replay
 //! too large for them aborted the process
 
@@ -19,17 +18,8 @@ fn an_invariant_error_on_a_successor_exits_as_tlcs_replay_does() {
     let start = json!({"x": 0});
     let to_empty = [start.clone(), json!({"x": []})];
     let to_one = [start, json!({"x": 1})];
-    // the generator refuses x' \subseteq {0}, so tier 0 answers on every run that has it
     let raised = Tlc::InvReplay(75, &to_empty, (3, 0));
-    assert_every_run(
-        "ReplaySubset",
-        &[],
-        &Expect {
-            tier0: raised,
-            compiled: Tlc::Refused,
-            compact: Tlc::Refused,
-        },
-    );
+    assert_every_run("ReplaySubset", &[], &Expect::everywhere(raised));
     assert_promoted("ReplaySubset", &raised);
     // the compiled tiers check these and replay the step as TLC does, so a check promoted
     // past tier 0 gives TLC's exit too
@@ -52,12 +42,11 @@ fn the_replay_keeps_states_within_the_searchs_limits() {
     for backend in ["interp", "auto"] {
         assert_tlc("ReplayFan", backend, &want);
     }
-    // past tier 0's state limit, the replay promotes a cold check, and the interpreter that
-    // the compiled runner hands its error back to replays the step within its own limit
+    // the compiled search completes the replay past the interpreter’s state limit
     let args = ["--no-cache", "--cpu-backend", "auto"].map(String::from);
     let (code, v) = check_fixture_env("ReplayFan", &args, &[("WARPSPEC_TIER0_MAX_STATES", "1000")]);
     let v = crate::support::assert_report("ReplayFan past tier 0's limit", code, v, &want);
-    assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
+    assert_eq!(v["tier0"]["outcome"], "promoted", "{v}");
 }
 
 #[cfg(target_os = "linux")]

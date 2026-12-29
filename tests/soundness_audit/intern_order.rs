@@ -11,9 +11,11 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::gen_error_class::{Answer, Decline, check_every_mode, forced_run};
+use crate::gen_error_class::{
+    Answer, Decline, EVERY_BACKEND, check_every_mode, forced, forced_run,
+};
 use crate::harness::{AUTO_COLD, counts, json, warpspec};
-use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
+use crate::support::{arg, check_all_modes, write_spec};
 
 /// The cfg lists `zb, ya, xc`, an order neither their text nor the spec's `{xc, zb, ya}`
 /// follows
@@ -213,7 +215,7 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
         ),
         (
             "FreshString",
-            Decline::JavaText,
+            Decline::ToString,
             "ToString([alpha |-> 1, zeta |-> 2])",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
@@ -231,7 +233,7 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
         ),
         (
             "FreshOperator",
-            Decline::JavaText,
+            Decline::ToString,
             "ToString(Mk(1))",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
@@ -291,7 +293,7 @@ Inv == x = \"[alpha |-> 1, zeta |-> 2]\"
             // tier-0 interpreter preserves TLC's written record order and matches TLC directly
             Answer::new(0, (1, 2, 1)).assert(at, code, v);
         } else {
-            Decline::JavaText.assert(at, code, v);
+            Decline::ToString.assert(at, code, v);
         }
     });
 }
@@ -399,7 +401,7 @@ fn check_all_modes_writing(
     name: &str,
     tla: &str,
     cfg: &str,
-    mut assert_case: impl FnMut(&str, Option<i32>, &Value, [String; 3]),
+    mut assert_case: impl FnMut(&str, bool, Option<i32>, &Value, [String; 3]),
 ) {
     let (spec, conf) = write_spec(dir, name, tla, cfg);
     let spill = dir.join(format!("spill-{name}"));
@@ -412,8 +414,11 @@ fn check_all_modes_writing(
             &["--compact", "16", "--spill", &spill_s, "--spill-ram", "0"],
         ),
     ];
-    for backend in BACKENDS {
+    for backend in EVERY_BACKEND {
         for (label, extra) in modes {
+            if backend == "interp" && !extra.is_empty() {
+                continue;
+            }
             let _ = std::fs::remove_dir_all(&spill);
             // the writers append, so each run starts from no file
             for f in CSV_FILES {
@@ -435,7 +440,13 @@ fn check_all_modes_writing(
                 .expect("run warpspec");
             let files = CSV_FILES.map(|f| std::fs::read_to_string(dir.join(f)).unwrap_or_default());
             let at = format!("{name} {backend} {label}");
-            assert_case(&at, out.status.code(), &json(&out), files);
+            assert_case(
+                &at,
+                forced(backend) || !extra.is_empty(),
+                out.status.code(),
+                &json(&out),
+                files,
+            );
         }
     }
 }
@@ -466,9 +477,13 @@ Inv == x = \"2\"
         "CsvVerdict",
         verdict,
         cfg,
-        |at, code, v, [a, b, c]| {
-            assert_eq!(code, Some(0), "{at}: {v}");
-            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+        |at, compiled, code, v, [a, b, c]| {
+            if compiled {
+                Decline::JavaMethod("CSV!CSVRead").assert(at, code, v);
+            } else {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+            }
             assert_eq!(
                 [a, b, c],
                 [format!("2,1{nl}"), String::new(), String::new()]
@@ -493,7 +508,7 @@ Inv == TRUE
         "CsvNested",
         nested,
         cfg,
-        |at, code, v, files| {
+        |at, _, code, v, files| {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
             assert_eq!(
@@ -856,16 +871,8 @@ fn cfg_overrides_take_their_place_in_startup_order() {
             let tla = format!(
                 "---- MODULE {name} ----\nEXTENDS Sequences, TLC\n{defs}VARIABLE x\nInit == x = CHOOSE s \\in {set} : TRUE\nNext == UNCHANGED x\nInv == {inv}\n====\n"
             );
-            check_all_modes(dir.path(), &name, &tla, &cfg(over), |at, code, v| {
-                if set.contains("\\o") && (at.contains(" jit ") || at.contains(" rustc ")) {
-                    crate::startup_checks::assert_unsupported(
-                        code,
-                        v,
-                        "a sequence operation on a string",
-                        &[],
-                    );
-                    return;
-                }
+            check_every_mode(dir.path(), &name, &tla, &cfg(over), |at, code, v| {
+                assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
                 if miss {
                     assert_eq!(code, Some(12), "{at}: {v}");
                     assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");

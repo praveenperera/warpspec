@@ -205,7 +205,7 @@ fn an_error_on_an_initial_state_counts_by_what_raised_it() {
 
 /// The body of a function TLC lists fails where it is, whether the set it is on is written
 /// there, named, given by the cfg or filtered from one of these. On a set TLC holds unlisted it
-/// computes no entry yet, which the interpreter refuses rather than report the error
+/// computes no entry and the invariant holds
 #[test]
 fn a_function_on_a_named_set_reports_its_body() {
     let body = |set: &str| {
@@ -225,11 +225,37 @@ fn a_function_on_a_named_set_reports_its_body() {
         }
         .assert_everywhere();
     }
-    let dir = module(&body("SUBSET S"), cfg);
-    let (code, text) = tlc(dir.path(), "interp", &["-deadlock", "M"]);
-    assert_eq!(code, Some(1), "{text}");
-    assert!(text.contains("a function TLC keeps lazy"), "{text}");
-    assert!(!text.contains("distinct states found"), "{text}");
+    let lazy = body("SUBSET S");
+    let dir = module(&lazy, cfg);
+    for backend in crate::gen_error_class::EVERY_BACKEND {
+        let (code, v) = check(
+            &dir.path().join("M.tla"),
+            &dir.path().join("M.cfg"),
+            backend,
+            &[],
+        );
+        if crate::gen_error_class::forced(backend) {
+            crate::evaluation_order::assert_declined(
+                backend,
+                code,
+                &v,
+                crate::evaluation_order::Decline::Generation("a function entry that fails"),
+            );
+        } else {
+            crate::gen_error_class::Answer::new(0, (1, 2, 1)).assert(backend, code, &v);
+            Answer {
+                body: &lazy,
+                cfg,
+                args: &[],
+                exit: 0,
+                has: &[
+                    "2 states generated, 1 distinct states found",
+                    "depth of the complete state graph search is 1",
+                ],
+            }
+            .assert_on(backend);
+        }
+    }
 }
 
 const PREDICATES: &str = r"VARIABLE x

@@ -103,11 +103,16 @@ struct Case {
     declines: [Option<Decline>; 5],
 }
 
-const FIRST_INIT: Option<Decline> = Some(Decline::Generation(
-    "ConstraintError(AssertFalse) at C-ERR) after 0 initial states",
+const INCOMPLETE_WALK: Option<Decline> = Some(Decline::Generation(
+    "compiled walks require safety checks and a complete initial vector without VIEW",
 ));
-const SECOND_INIT: Decline =
-    Decline::Generation("ConstraintError(AssertFalse) at C-ERR) after 1 initial states");
+const INIT_DECLINES: [Option<Decline>; 5] = [
+    None,
+    Some(Decline::Runner("incomplete Init batch")),
+    INCOMPLETE_WALK,
+    INCOMPLETE_WALK,
+    None,
+];
 const DFID: Option<Decline> = Some(Decline::Runner("incomplete depth-first action vector"));
 const GENERATE: Option<Decline> = Some(Decline::Runner(
     "generation where a failed build leaves the choices incomplete",
@@ -141,7 +146,7 @@ const INIT_SCAN: Case = Case {
     ],
     counts: None,
     walked: 2,
-    declines: [Some(SECOND_INIT); 5],
+    declines: INIT_DECLINES,
 };
 
 crate::support::case_tests! {
@@ -164,7 +169,7 @@ crate::support::case_tests! {
         ],
         counts: Some((1, 1, 0, 1)),
         walked: 1,
-        declines: [FIRST_INIT; 5],
+        declines: INIT_DECLINES,
     },
     init_scan => INIT_SCAN,
     // successor: CONSTRAINT before ACTION_CONSTRAINT in every mode
@@ -644,10 +649,6 @@ fn check_continue_ranks_where_tlc_continue_takes_the_last_raise() {
     let (p, c) = write_spec(dir.path(), case.name, &tla, &cfg);
     for backend in BACKENDS {
         let (code, v) = check(&p, &c, backend, &["--continue".to_string()]);
-        if forces_compiled(backend) {
-            assert_declined(backend, code, &v, SECOND_INIT);
-            continue;
-        }
         assert_eq!(code, Some(75), "{backend}: {v}");
         assert_eq!(stopped_counts(&v), (1, 2, 1));
         assert_eq!(crate::support::stop_totals(&v)["queue"], 1);

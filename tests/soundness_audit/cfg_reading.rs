@@ -45,11 +45,7 @@ fn a_cfg_value_outranks_the_definition_it_names() {
 fn the_first_failed_property_is_the_cfgs_first() {
     // `PROPERTIES P Q` with `P == []A /\ x = 0` and `Q == []B`, both failing at x = 0
     let init = [json!({ "x": 0 })];
-    let want = Expect {
-        // the liveness pass checks `x = 0` on its own graph, which --compact does not keep
-        compact: Tlc::Stopped("runner"),
-        ..Expect::everywhere(Tlc::Violated("A", &init))
-    };
+    let want = Expect::everywhere(Tlc::Violated("A", &init));
     assert_every_run("PropOrderNamed", &[], &want);
 }
 

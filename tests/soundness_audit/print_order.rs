@@ -7,6 +7,7 @@ use std::path::Path;
 use serde_json::{Value, json as value};
 
 use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
+use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{AUTO_COLD, counts, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -76,12 +77,12 @@ fn prints_keep_tlc_order_while_the_table_grows() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = spec("PrintLevel", "", "");
     let want = tlc_prints();
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for extra in [&[][..], &["--slots", "1048576"][..]] {
             let (code, v) = check(dir.path(), "PrintLevel", &tla, b, extra);
             if forces_compiled(b) {
                 let at = format!("{b} {extra:?}");
-                assert_declined(&at, code, &v, Decline::PrintedText);
+                assert_declined(&at, code, &v, Decline::Effects);
                 assert!(prints(&v).is_empty(), "{at}: {v}");
                 continue;
             }
@@ -118,12 +119,12 @@ fn a_violation_mid_growth_prints_nothing_after_it() {
         .expect("the violating state's print");
     let mut want = all[..=end].to_vec();
     want.extend([r#"<<"fan", 499>>"#; 2].map(str::to_owned));
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for extra in [&[][..], &["--slots", "1048576"][..]] {
             let (code, v) = check(dir.path(), "PrintLevelStop", &tla, b, extra);
             if forces_compiled(b) {
                 let at = format!("{b} {extra:?}");
-                assert_declined(&at, code, &v, Decline::PrintedText);
+                assert_declined(&at, code, &v, Decline::Effects);
                 assert!(prints(&v).is_empty(), "{at}: {v}");
                 continue;
             }
@@ -241,25 +242,22 @@ fn a_pruned_initial_state_with_invariant_effects_is_refused() {
         (
             "PrunedPrint",
             "First == x # 1\nLater == PrintT(<<\"later\", x>>)\n",
-            "invariant Later runs TLC's TLCSet, Print or PrintT on an initial state the CONSTRAINT prunes",
         ),
         // Passing pruned state whose invariant still prints out of Init's order
         (
             "PrunedPrintPass",
             "First == TRUE\nLater == PrintT(<<\"later\", x>>)\n",
-            "invariant Later runs TLC's TLCSet, Print or PrintT on an initial state the CONSTRAINT prunes",
         ),
         // Pruned x = 1 fails without printing, while kept x = 2 after it prints in Later
         (
             "KeptPrintAfterPrunedFail",
             "First == x # 1\nLater == x = 1 \\/ PrintT(<<\"later\", x>>)\n",
-            "invariant Later runs TLC's TLCSet, Print or PrintT on a later initial state after an initial state the CONSTRAINT prunes failed",
         ),
     ];
 
     let cfg =
         "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANTS First Later\nCHECK_DEADLOCK FALSE\n";
-    for (name, invs, why) in cases {
+    for (name, invs) in cases {
         let tla = format!(
             "---- MODULE {name} ----
 EXTENDS Naturals, TLC
@@ -271,7 +269,7 @@ Small == x # 1
 "
         );
         let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
-        for b in BACKENDS {
+        for b in EVERY_BACKEND {
             for extra in [&[][..], &["--continue"][..]] {
                 let mut args = vec![
                     "check",
@@ -287,7 +285,7 @@ Small == x # 1
                 args.extend_from_slice(extra);
                 let out = run(&args);
                 let v = json(&out);
-                if b == AUTO_COLD {
+                if !forces_compiled(b) {
                     // a cold check answers from the interpreter, which checks the initial states
                     // in Init's order, invariants and effects as TLC does, so its stopping run is
                     // TLC's (2026.11.28, -workers 1): the print on x = 0 and First on the pruned
@@ -316,14 +314,12 @@ Small == x # 1
                     }
                     continue;
                 }
-                assert_eq!(out.status.code(), Some(1), "{name} {b} {extra:?}: {v}");
-                assert_eq!(v["result"], "stopped", "{name} {b} {extra:?}: {v}");
-                assert_eq!(
-                    v["error"]["kind"], "generation",
-                    "{name} {b} {extra:?}: {v}"
-                );
-                let msg = v["error"]["message"].as_str().expect("error message");
-                assert!(msg.contains(why), "{name} {b} {extra:?}: {v}");
+                let why = if extra.is_empty() {
+                    Decline::Effects
+                } else {
+                    Decline::Generation("continued checks with properties or runtime effects")
+                };
+                assert_declined(&format!("{name} {b} {extra:?}"), out.status.code(), &v, why);
             }
         }
     }
@@ -372,7 +368,7 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
         "--spill-ram",
         "0",
     ];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (spec, conf) = write_spec(dir.path(), "CompactPrint", COMPACT_PRINT, cfg);
         let out = run(&[
             "check",
@@ -386,49 +382,58 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
-        assert_eq!(v["violation"]["property"], "Early", "{b}: {v}");
-        let trace: Vec<(i64, i64)> = v["trace"]
-            .as_array()
-            .unwrap_or_else(|| panic!("a trace: {v}"))
-            .iter()
-            .map(|s| {
-                (
-                    s["vars"]["x"].as_i64().expect("x"),
-                    s["vars"]["y"].as_i64().expect("y"),
-                )
-            })
-            .collect();
-        assert_eq!(trace, vec![(1, 0), (1, 1)], "{b}: {v}");
-        assert_eq!(
-            prints(&v),
-            [
-                "<<\"inv\", 1, 0>>",
-                "<<\"inv\", 2, 0>>",
-                "<<\"fan\", 1>>",
-                "<<\"inv\", 1, 1>>",
-                "<<\"fan\", 1>>",
-                "<<\"fan\", 1>>"
-            ],
-            "{b}: {v}"
-        );
+        if forces_compiled(b) {
+            assert_declined(b, out.status.code(), &v, Decline::Effects);
+            let (code, v) = check(dir.path(), "CompactPrintOK", &ok, b, &[]);
+            assert_declined(b, code, &v, Decline::Effects);
+        } else {
+            assert_eq!(counts(&v), (3, 3, 2), "{b}: {v}");
+            assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "Early", "{b}: {v}");
+            let trace: Vec<(i64, i64)> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a trace: {v}"))
+                .iter()
+                .map(|s| {
+                    (
+                        s["vars"]["x"].as_i64().expect("x"),
+                        s["vars"]["y"].as_i64().expect("y"),
+                    )
+                })
+                .collect();
+            assert_eq!(trace, vec![(1, 0), (1, 1)], "{b}: {v}");
+            assert_eq!(
+                prints(&v),
+                [
+                    "<<\"inv\", 1, 0>>",
+                    "<<\"inv\", 2, 0>>",
+                    "<<\"fan\", 1>>",
+                    "<<\"inv\", 1, 1>>",
+                    "<<\"fan\", 1>>",
+                    "<<\"fan\", 1>>"
+                ],
+                "{b}: {v}"
+            );
 
-        let (code, v) = check(dir.path(), "CompactPrintOK", &ok, b, &[]);
-        assert_eq!(code, Some(0), "{b}: {v}");
-        assert_eq!(counts(&v), (4, 6, 2), "{b}: {v}");
-        assert_eq!(
-            prints(&v),
-            [
-                "<<\"inv\", 1, 0>>",
-                "<<\"inv\", 2, 0>>",
-                "<<\"fan\", 1>>",
-                "<<\"inv\", 1, 1>>",
-                "<<\"fan\", 2>>",
-                "<<\"inv\", 2, 1>>"
-            ],
-            "{b}: {v}"
-        );
-
+            let (code, v) = check(dir.path(), "CompactPrintOK", &ok, b, &[]);
+            assert_eq!(code, Some(0), "{b}: {v}");
+            assert_eq!(counts(&v), (4, 6, 2), "{b}: {v}");
+            assert_eq!(
+                prints(&v),
+                [
+                    "<<\"inv\", 1, 0>>",
+                    "<<\"inv\", 2, 0>>",
+                    "<<\"fan\", 1>>",
+                    "<<\"inv\", 1, 1>>",
+                    "<<\"fan\", 2>>",
+                    "<<\"inv\", 2, 1>>"
+                ],
+                "{b}: {v}"
+            );
+        }
+        if b == "interp" {
+            continue;
+        }
         for (name, tla) in [
             ("CompactPrint", COMPACT_PRINT),
             ("CompactPrintOK", ok.as_str()),
@@ -450,17 +455,7 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
                 args.extend_from_slice(extra);
                 let out = run(&args);
                 let (code, v) = (out.status.code(), json(&out));
-                assert_eq!(code, Some(1), "{name} {b} {extra:?}: {v}");
-                assert_eq!(v["result"], "stopped", "{name} {b} {extra:?}: {v}");
-                let msg = v["error"]["message"]
-                    .as_str()
-                    .unwrap_or_else(|| panic!("an error: {v}"));
-                assert!(
-                    msg.contains("Print or PrintT as it searches on one worker")
-                        && msg.contains("which --compact and --spill check out of TLC's order"),
-                    "{name} {b} {extra:?}: {v}"
-                );
-                assert!(prints(&v).is_empty(), "{name} {b} {extra:?}: {v}");
+                assert_declined(&format!("{name} {b} {extra:?}"), code, &v, Decline::Effects);
             }
         }
     }
@@ -584,11 +579,10 @@ Inv == {inv}
     assert_eq!(prints(&v), want, "{v}");
 }
 
-/// A model that only reads `TLCGet("level")` neither writes registers nor prints, so `--compact`
-/// and `--compact --spill` on one worker must run it instead of refusing it as a printing model,
-/// and still evaluate `TLCGet("level")` at each state's actual depth
+/// The interpreter reads the level at each state's actual depth. Compiled searches
+/// decline the named register even when the model only reads it
 #[test]
-fn read_only_tlcget_runs_under_compact_and_spill_on_one_worker() {
+fn read_only_tlcget_level_requires_the_interpreter() {
     let dir = tempfile::tempdir().expect("temp dir");
     let ok_tla = "---- MODULE ReadOnlyLevel ----
 EXTENDS Integers, TLC
@@ -620,7 +614,7 @@ Inv == TLCGet(\"level\") <= 2
         "--spill-ram",
         "0",
     ];
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in ["auto", AUTO_COLD, "interp", "jit", "rustc"] {
         let run_case = |name: &str, tla: &str, extra: &[&str]| {
             let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
             let mut args = vec![
@@ -641,6 +635,21 @@ Inv == TLCGet(\"level\") <= 2
         };
 
         for extra in [&[][..], &compact[..], &spilled[..]] {
+            if backend == "interp" && !extra.is_empty() {
+                continue;
+            }
+            if forces_compiled(backend) || !extra.is_empty() {
+                for (name, tla) in [("ReadOnlyLevel", ok_tla), ("ReadOnlyLevelFail", fail_tla)] {
+                    let (code, v) = run_case(name, tla, extra);
+                    assert_declined(
+                        backend,
+                        code,
+                        &v,
+                        Decline::Generation(r#"the named TLC register "level""#),
+                    );
+                }
+                continue;
+            }
             let (code, v) = run_case("ReadOnlyLevel", ok_tla, extra);
             assert_eq!(code, Some(0), "ok {backend} {extra:?}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "ok {backend} {extra:?}: {v}");
@@ -651,6 +660,8 @@ Inv == TLCGet(\"level\") <= 2
                 v["violation"]["property"], "Inv",
                 "fail {backend} {extra:?}: {v}"
             );
+            assert_eq!(counts(&v), (3, 3, 3), "{backend}: {v}");
+            assert!(prints(&v).is_empty(), "{backend}: {v}");
             let trace: Vec<i64> = v["trace"]
                 .as_array()
                 .unwrap_or_else(|| panic!("trace for {backend} {extra:?}: {v}"))
@@ -662,13 +673,10 @@ Inv == TLCGet(\"level\") <= 2
     }
 }
 
-/// On two workers the compact set does Init's invariant prints once: Init's walk in TLC's
-/// order prints them as it checks the initial states, and the seed inserts those states
-/// without checking them again. TLC (2026.11.28, `-workers 2`): 100, 101, 102, with 4 states
-/// generated, 3 distinct, depth 3. The invariant prints on every state, so `--spill` refuses
-/// the model before Init runs, printing nothing
+/// TLC prints 100, 101 and 102 once each on two workers. A compiled search
+/// must decline before printing anything
 #[test]
-fn compact_and_spill_print_init_invariants_once() {
+fn init_invariants_print_once_or_compilation_declines() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = "---- MODULE InitPrintTwice ----
 EXTENDS TLC, Integers
@@ -683,7 +691,7 @@ I == PrintT(100 + x)
     let spill = dir.path().join("spill");
     let compact = ["--compact", "1024", "--slots", "1024"];
     let spilled = [&compact[..], &["--spill", arg(&spill), "--spill-ram", "0"]].concat();
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let base = [
             "check",
             arg(&spec),
@@ -695,24 +703,21 @@ I == PrintT(100 + x)
             "2",
             "--json",
         ];
-        for extra in [&[][..], &compact[..]] {
+        for extra in [&[][..], &compact[..], &spilled[..]] {
+            if b == "interp" && !extra.is_empty() {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(&spill);
             let out = run(&[&base[..], extra].concat());
             let v = json(&out);
+            if forces_compiled(b) || !extra.is_empty() {
+                assert_declined(b, out.status.code(), &v, Decline::Effects);
+                continue;
+            }
             assert_eq!(out.status.code(), Some(0), "{b} {extra:?}: {v}");
             assert_eq!(counts(&v), (3, 4, 3), "{b} {extra:?}: {v}");
             assert_eq!(prints(&v), ["100", "101", "102"], "{b} {extra:?}: {v}");
         }
-        let _ = std::fs::remove_dir_all(&spill);
-        let out = run(&[&base[..], &spilled[..]].concat());
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{b} spill: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("prints with Print or PrintT")),
-            "{b} spill: {v}"
-        );
-        assert!(prints(&v).is_empty(), "{b} spill: {v}");
     }
 }
 
@@ -755,16 +760,12 @@ Next == /\\ PrintT(<<\"exp\", x>>)
             let out = run(&args);
             let v = json(&out);
             if forces_compiled(b) {
-                let why = match extra {
-                    [] => "shows a set, sequence, record or function",
-                    _ => "continued checks with properties or runtime effects",
+                let why = if extra.is_empty() {
+                    Decline::Effects
+                } else {
+                    Decline::Generation("continued checks with properties or runtime effects")
                 };
-                assert_eq!(out.status.code(), Some(1), "{b} {extra:?}: {v}");
-                assert_eq!(v["result"], "stopped", "{b} {extra:?}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{b} {extra:?}: {v}");
-                let message = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(message.contains(why), "{b} {extra:?}: {v}");
-                assert_eq!(prints(&v), [""; 0], "{b} {extra:?}: {v}");
+                assert_declined(b, out.status.code(), &v, why);
                 continue;
             }
             assert_eq!(out.status.code(), Some(75), "{b} {extra:?}: {v}");

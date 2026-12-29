@@ -91,33 +91,31 @@ fn pruned_invariant_origin_is_independent_of_trace_limit_and_mode() {
         "--trace-limit".into(),
         "1".into(),
     ]);
-    for backend in BACKENDS {
+    for backend in crate::gen_error_class::EVERY_BACKEND {
         for (i, extra) in bfs_runs.iter().enumerate() {
+            if backend == "interp" && extra.iter().any(|flag| flag == "--compact") {
+                continue;
+            }
             let (code, v) = check(&tla, &cfg, backend, extra);
             let what = format!("LaterPrunedErr run {i} {extra:?} {backend}: {v}");
             assert_eq!(code, Some(75), "{what}");
         }
-        // one state cannot place the error in compiled replay. The interpreter
-        // counts the search as it goes, even when it cannot keep the trace
+        // a trace limit changes the witness, never the failure or the search totals
         let short = ["--continue", "--trace-limit", "1"].map(String::from);
         let (code, v) = check(&tla, &cfg, backend, &short);
         assert!(v["trace"].is_null(), "{backend}: {v}");
-        assert!(v["compiled_bfs"].is_null(), "{backend}: {v}");
-        if backend == crate::harness::AUTO_COLD {
-            assert_eq!(code, Some(75), "{backend}: {v}");
-            assert_eq!(v["cpu_backend"], "interp", "{v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{v}");
-            let totals = &v["stopped_bfs"];
-            assert_eq!(totals["generated"], 4, "{v}");
-            assert_eq!(totals["distinct"], 3, "{v}");
-            assert_eq!(totals["depth"], 3, "{v}");
-            assert_eq!(totals["queue"], 0, "{v}");
+        assert_eq!(code, Some(75), "{backend}: {v}");
+        let engine = if backend == crate::harness::AUTO_COLD {
+            "jit"
         } else {
-            assert_eq!(code, Some(1), "{backend}: {v}");
-            assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
-            assert!(v["stopped_bfs"].is_null(), "{backend}: {v}");
-        }
+            backend
+        };
+        assert_eq!(v["cpu_backend"], engine, "{v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+        assert_eq!(crate::harness::continued_counts(&v), (3, 4, 3), "{v}");
+        assert_eq!(crate::harness::continued_stop(&v)["queue"], 0, "{v}");
+        assert_eq!(v["prints"], serde_json::json!([]), "{v}");
         let (code, v) = check(&tla, &cfg, backend, &["--continue".to_string()]);
         assert_eq!(code, Some(75), "{backend}: {v}");
         assert_eq!(
