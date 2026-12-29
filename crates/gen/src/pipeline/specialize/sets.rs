@@ -34,7 +34,7 @@ use super::env::{
     Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
     push_untracked, push_untracked_from, track_env,
 };
-use super::value::{Demand, comparable, mixed};
+use super::value::{Demand, Evaluated, RawEntries, comparable, mixed};
 use super::varying::varies;
 use super::{
     Halt, MAX_UNROLL, R, Raising, Spec, St, Trial, members, model_member, sorts, static_bool,
@@ -111,7 +111,11 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
     }
 
     fn updated(&self, update: ExceptUpdate<'a>) -> Self {
-        push_untracked_from(self, Vec::new(), Source::PartOf(update, self.clone()))
+        push_untracked_from(
+            self,
+            Vec::new(),
+            Source::PartOf(update, self.clone(), RawEntries::Bound(None)),
+        )
     }
 
     fn alias(&self, slot: LocalSlot) -> Option<(&'a Expr, Self)> {
@@ -146,7 +150,7 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         };
         match &frame.from {
             // even a set-free value selected by EXCEPT can have a form-sensitive domain
-            Source::PartOf(update, outer) => Origin::PartOf(*update, outer.clone()),
+            Source::PartOf(update, outer, _) => Origin::PartOf(*update, outer.clone()),
             _ if matches!(frame.slots.get(slot.idx as usize), Some(Bound::Val(v)) if !holds_set(&sorts::of(v))) => {
                 Origin::Settled
             }
@@ -596,7 +600,7 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn check_listed(&mut self, n: u64, id: Option<ExprId>) -> R<()> {
-        if n <= self.input.config.max_set_size.max(10) {
+        if n <= self.vector_limit() {
             return Ok(());
         }
         self.check_set_size(self.bool(false), id)
@@ -614,51 +618,165 @@ impl<'a> Spec<'a> {
         )
     }
 
-    /// TLC copies the nonempty reducible receiver even beside an empty right
-    /// operand. An interval has no raw repeats, so the resulting cardinality
-    /// counts exactly the entries appended by IntervalValue.cup.
+    pub(super) fn vector_limit(&self) -> u64 {
+        warpspec_value::value_vec_limit(self.input.config.max_set_size)
+    }
+
+    /// Upper bound on what diff/cap can retain or cup can copy. An
+    /// unproven bound may never be replaced by the canonical cardinality.
+    pub(super) fn raw_bound(&mut self, raw: &RawEntries, value: &CoreVal) -> Option<u64> {
+        match raw {
+            RawEntries::Stored | RawEntries::Distinct => self.most(value).map(u64::from),
+            RawEntries::Exact(n) => Some(*n),
+            RawEntries::Domain(_) => Some(self.vector_limit()),
+            RawEntries::Bound(n) => *n,
+        }
+    }
+
+    /// A cap or difference tests each raw entry and appends only survivors.
+    /// If the receiver could exceed the limit we need its multiplicities to
+    /// predict the fault, so decline before operating on a canonical copy.
+    fn retained_entries(&mut self, receiver: &Evaluated, id: Option<ExprId>) -> R<RawEntries> {
+        if receiver.raw.distinct() {
+            return Ok(RawEntries::Distinct);
+        }
+        let bound = self.raw_bound(&receiver.raw, &receiver.value);
+        if bound.is_none_or(|n| n > self.vector_limit()) {
+            self.lists(bound, id)?;
+        }
+        Ok(RawEntries::Bound(bound))
+    }
+
+    /// TLC selects the first reducible operand for intersection and only
+    /// the left operand for difference. Evaluate both in written order.
+    pub(super) fn narrow_value(
+        &mut self,
+        intersect: bool,
+        [left, right]: [&'a Expr; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let [a, b] = [left, right].map(|e| self.form(st, e, env).reduces());
+        let (source, receiver, target) = match (a, b) {
+            (Some(true), Some(false) | None) => {
+                let receiver = self.evaluated(left, env, st, Demand::Value)?;
+                (left, receiver, self.set_val(right, env, st)?)
+            }
+            (Some(false), Some(true)) if intersect => {
+                let target = self.set_val(left, env, st)?;
+                (
+                    right,
+                    self.evaluated(right, env, st, Demand::Value)?,
+                    target,
+                )
+            }
+            _ => {
+                let x = self.evaluated(left, env, st, Demand::Value)?;
+                let y = self.evaluated(right, env, st, Demand::Value)?;
+                let raw = if a == Some(false) {
+                    RawEntries::Bound(None)
+                } else {
+                    let kept = self.retained_entries(&x, id)?;
+                    if intersect && a.is_none() && b != Some(false) {
+                        self.retained_entries(&y, id)?;
+                        RawEntries::Bound(Some(self.vector_limit()))
+                    } else {
+                        kept
+                    }
+                };
+                let computed = self.computed_val(st, left, env, &x.value)
+                    && self.computed_val(st, right, env, &y.value);
+                self.compared(&sorts::of(&x.value), &sorts::of(&y.value), id, |_| {
+                    !computed
+                })?;
+                let op = if intersect {
+                    SetOp::Intersect
+                } else {
+                    SetOp::Difference
+                };
+                let reduces = [a, b].map(|r| r == Some(true));
+                let value = self.order_free(computed, id, |s| {
+                    s.set_op(op, x.value, y.value, reduces, id)
+                })?;
+                return Ok(Evaluated { value, raw });
+            }
+        };
+        let raw = self.retained_entries(&receiver, id)?;
+        let known = self.computed_val(st, source, env, &receiver.value);
+        let kind = self.member_func_kind(st, source, env);
+        let outer = std::mem::replace(&mut self.unlisted, !known);
+        let result = self.order_free(known, id, |s| {
+            s.filter_by_set_val(receiver.value, &target, intersect, kind, st, id)
+        });
+        self.unlisted = outer;
+        Ok(Evaluated {
+            value: result?,
+            raw,
+        })
+    }
+
+    fn member_count(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match v {
+            CoreVal::Static(c) => {
+                let n = self.set_members(c, id)?.len();
+                self.int(n)
+            }
+            CoreVal::Dynamic(..) => self.cardinality(v.clone(), id),
+        }
+    }
+
+    /// A nonempty reducible receiver copies its vector, then appends each
+    /// new member of the normalized right operand once.
     pub(super) fn union_value(
         &mut self,
         [left, right]: [&'a Expr; 2],
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
-    ) -> R<CoreVal> {
-        let a = self.value(left, env, st)?;
-        let b = self.value(right, env, st)?;
+    ) -> R<Evaluated> {
+        let Evaluated { value: a, raw } = self.evaluated(left, env, st, Demand::Value)?;
+        let rhs = self.evaluated(right, env, st, Demand::Value)?;
         let ca = self.form(st, left, env);
         let cb = self.form(st, right, env);
         let reduces = [ca, cb].map(|c| c.reduces() == Some(true));
-        let known = self.computed_val(st, left, env, &a) && self.computed_val(st, right, env, &b);
-        let (sa, sb) = (sorts::of(&a), sorts::of(&b));
+        let known =
+            self.computed_val(st, left, env, &a) && self.computed_val(st, right, env, &rhs.value);
+        let (sa, sb) = (sorts::of(&a), sorts::of(&rhs.value));
         self.compared(&sa, &sb, id, |_| !known)?;
         let empty = |v: &CoreVal| matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()));
         if reduces[0] && empty(&a) {
-            return Ok(b);
+            return Ok(rhs);
         }
-        let limit = self.input.config.max_set_size.max(10);
-        // A fresh literal is preallocated, but cup copies its raw entries
-        // before membership can normalize duplicates.
-        if reduces[1]
-            && let ExprKind::SetEnum(items) = &left.kind
-        {
-            self.check_listed(items.len() as u64, id)?;
-            if let CoreVal::Static(x) = &a {
-                let unique = self.set_members(x, id)?.len();
-                self.lists(Some((items.len() - unique) as u64), id)?;
-            }
-        }
-        let distinct =
-            ca == SetClass::Interval || matches!(left.kind, ExprKind::SetFilter(..)) && reduces[0];
-        if distinct
-            && reduces[1]
-            && matches!((&sa, &sb), (Sort::Set(_), Sort::Set(_)))
-            && comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
-        {
-            let max = self
-                .most(&a)
-                .zip(self.most(&b))
-                .map(|(n, m)| u64::from(n) + u64::from(m));
+        let Evaluated {
+            value: b,
+            raw: right_raw,
+        } = rhs;
+        let limit = self.vector_limit();
+        let max = self
+            .raw_bound(&raw, &a)
+            .zip(self.most(&b))
+            .and_then(|(n, m)| n.checked_add(u64::from(m)));
+        let eager = reduces == [true, true];
+        let may_copy = ca.reduces() != Some(false) && cb.reduces() != Some(false);
+        let comparable_sets = matches!((&sa, &sb), (Sort::Set(_), Sort::Set(_)))
+            && comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types);
+        let needs_check = max.is_none_or(|n| n > limit);
+        let checked = eager
+            && comparable_sets
+            && (raw.distinct() || needs_check && !matches!(raw, RawEntries::Bound(_)));
+        let bound = if raw.distinct() && right_raw.distinct() {
+            RawEntries::Distinct
+        } else if matches!(a, CoreVal::Static(_)) && reduces[0] {
+            RawEntries::Bound(max)
+        } else {
+            // An empty receiver returns its operand, including all repeats.
+            RawEntries::Bound(
+                max.zip(self.raw_bound(&right_raw, &b))
+                    .map(|(n, m)| n.max(m)),
+            )
+        };
+        if checked {
             let result = if empty(&b) {
                 a.clone()
             } else if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
@@ -670,36 +788,70 @@ impl<'a> Spec<'a> {
                     id,
                 )?
             };
-            if max.is_none_or(|n| n > limit) {
-                // An empty receiver returns its operand without growing a vector.
-                let nonempty = match &a {
-                    CoreVal::Static(_) => self.bool(true),
-                    CoreVal::Dynamic(..) => {
-                        let n = self.cardinality(a, id)?;
-                        self.compare(CoreBinOp::Gt, n, CoreVal::Static(self.tree.int(0)), id)?
-                    }
-                };
+            if needs_check {
+                let is_empty = self.is_empty_set(&a, id)?;
+                let nonempty = self.not(is_empty);
                 self.short(true, nonempty, |s| {
-                    s.check_materialized(&result, id)?;
+                    s.check_union_growth(&raw, &a, &result, id)?;
                     Ok(s.bool(true))
                 })?;
             }
-            return Ok(result);
+            return Ok(Evaluated {
+                value: result,
+                raw: bound,
+            });
         }
-        if reduces[1]
+        let value = if reduces[1]
             && empty(&b)
             && ca.reduces() != Some(false)
             && matches!(sa, Sort::Set(_) | Sort::Dynamic)
         {
-            let most = self.most(&a).map(u64::from);
-            self.lists(most, id)?;
-            return Ok(a);
+            a
+        } else {
+            self.order_free(known, id, |s| s.set_op(SetOp::Union, a, b, reduces, id))?
+        };
+        // The ordinary operation charges canonical sizes. Even when it
+        // short-circuits, guard the raw copy if either class is uncertain.
+        if may_copy && needs_check && matches!(sa, Sort::Set(_) | Sort::Dynamic) {
+            self.lists(max, id)?;
         }
-        self.order_free(known, id, |s| s.set_op(SetOp::Union, a, b, reduces, id))
+        Ok(Evaluated { value, raw: bound })
+    }
+
+    fn check_union_growth(
+        &mut self,
+        raw: &RawEntries,
+        a: &CoreVal,
+        result: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let copied = match raw {
+            RawEntries::Stored | RawEntries::Distinct => {
+                return self.check_materialized(result, id);
+            }
+            RawEntries::Exact(n) if *n > self.vector_limit() => return self.check_listed(*n, id),
+            RawEntries::Exact(n) => self.int(*n as usize)?,
+            RawEntries::Domain(domain) => self.member_count(domain, id)?,
+            RawEntries::Bound(n) => return self.lists(*n, id),
+        };
+        let Ok(limit) = i32::try_from(self.vector_limit()) else {
+            return self.lists(None, id);
+        };
+        let before = self.member_count(a, id)?;
+        let after = self.member_count(result, id)?;
+        let extra = self.arith(CoreBinOp::Sub, after, before, id)?;
+        let room = self.arith(
+            CoreBinOp::Sub,
+            CoreVal::Static(self.tree.int(limit)),
+            copied,
+            id,
+        )?;
+        let fits = self.compare(CoreBinOp::Le, extra, room, id)?;
+        self.check_set_size(fits, id)
     }
 
     pub(super) fn check_materialized(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<()> {
-        let limit = self.input.config.max_set_size.max(10);
+        let limit = self.vector_limit();
         let fits = match set {
             CoreVal::Static(c) => {
                 let n = self.set_members(c, id)?.len() as u64;
@@ -3142,7 +3294,7 @@ impl<'a> Spec<'a> {
         let set = self.enumerable(set, id)?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
         let listed = self.listed_contexts(st, one, sets, env, id)?;
-        let limit = self.input.config.max_set_size.max(10);
+        let limit = self.vector_limit();
         let count =
             self.form(st, &b.set, env).reduces() == Some(true) && listed.is_none_or(|n| n > limit);
         if !count {

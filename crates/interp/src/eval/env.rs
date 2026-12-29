@@ -114,7 +114,7 @@ pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> En
         env,
         g.defs
             .iter()
-            .map(|d| Binding::Let(d, from, Memo::default()))
+            .map(|d| Binding::Let(d, from, Memo::definition(from)))
             .collect(),
     )
 }
@@ -123,7 +123,7 @@ pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> En
 /// kept yet
 pub(crate) fn reentered<'p>(frame: &Frame<'p>, from: LetFrom) -> Env<'p> {
     let slots = frame.slots.iter().filter_map(|b| match b {
-        Binding::Let(d, ..) => Some(Binding::Let(d, from, Memo::default())),
+        Binding::Let(d, ..) => Some(Binding::Let(d, from, Memo::definition(from))),
         _ => None,
     });
     push(&frame.next, slots.collect())

@@ -119,41 +119,6 @@ impl<'a> Spec<'a> {
                 return self.subset_of(left, right, env, st, id);
             }
         }
-        // `\cap` or `\` with one reducible side and one lazy/unknown side iterates the
-        // reducible set and tests each member against the other side's `SetForm` without
-        // forcing the lazy set
-        if let (B::Intersect | B::SetMinus, [left, right]) = (b, args) {
-            let left_red = self.form(st, left, env).reduces();
-            let right_red = self.form(st, right, env).reduces();
-            match (b, left_red, right_red) {
-                (B::Intersect | B::SetMinus, Some(true), Some(false) | None) => {
-                    let base = self.value(left, env, st)?;
-                    let known = self.computed_val(st, left, env, &base);
-                    let member_kind = self.member_func_kind(st, left, env);
-                    let target = self.set_val(right, env, st)?;
-                    let outer = std::mem::replace(&mut self.unlisted, !known);
-                    let r = self.order_free(known, id, |s| {
-                        s.filter_by_set_val(base, &target, b == B::Intersect, member_kind, st, id)
-                    });
-                    self.unlisted = outer;
-                    return r;
-                }
-                (B::Intersect, Some(false) | None, Some(true)) => {
-                    // TLC evaluates left before right, then iterates the reducible right side
-                    let target = self.set_val(left, env, st)?;
-                    let base = self.value(right, env, st)?;
-                    let known = self.computed_val(st, right, env, &base);
-                    let member_kind = self.member_func_kind(st, right, env);
-                    let outer = std::mem::replace(&mut self.unlisted, !known);
-                    let r = self.order_free(known, id, |s| {
-                        s.filter_by_set_val(base, &target, true, member_kind, st, id)
-                    });
-                    self.unlisted = outer;
-                    return r;
-                }
-                _ => {}
-            }
-        }
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
             vals.push(self.value(a, env, st)?);
@@ -201,24 +166,7 @@ impl<'a> Spec<'a> {
                 self.op(self.tree.set(xs), id).map(CoreVal::Static)
             }
             B::Union | B::Intersect | B::SetMinus => {
-                let op = if b == B::Union {
-                    SetOp::Union
-                } else if b == B::Intersect {
-                    SetOp::Intersect
-                } else {
-                    SetOp::Difference
-                };
-                let computed = args
-                    .iter()
-                    .zip(&vals)
-                    .all(|(a, v)| self.computed_val(st, a, env, v));
-                let reduces = [
-                    self.form(st, &args[0], env).reduces() == Some(true),
-                    self.form(st, &args[1], env).reduces() == Some(true),
-                ];
-                let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
-                self.compared(&sorts[0], &sorts[1], id, |_| !computed)?;
-                self.order_free(computed, id, |s| s.set_op(op, arg(0), arg(1), reduces, id))
+                unreachable!("set operands retain their entry counts")
             }
             B::Subseteq => {
                 let sorts = [arg(0), arg(1)].map(|v| sorts::of(&v));
@@ -1082,7 +1030,7 @@ impl<'a> Spec<'a> {
         self.op(r, id).map(CoreVal::Static)
     }
 
-    fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match v {
             CoreVal::Static(c) => Ok(self.bool(matches!(c.node(), Node::Set(xs) if xs.is_empty()))),
             CoreVal::Dynamic(_, Sort::Set(_)) => {

@@ -51,3 +51,17 @@ fn packed_walk_emits_search_and_simulation_kernels() {
         assert!(simulation.contains(&format!(".entry {entry}(")), "{entry}");
     }
 }
+
+#[test]
+fn raw_union_growth_reaches_the_gpu_fault_table() {
+    let (model, _) = packed::recorded("raw_set_union").unwrap();
+    assert!(
+        model
+            .meta
+            .sites
+            .iter()
+            .any(|site| site.fault.cause() == warpspec_abi::FaultCause::EvalError)
+    );
+    let gpu = GpuModule::try_from(model).unwrap();
+    emit(&gpu, Target::new(89).unwrap()).unwrap();
+}

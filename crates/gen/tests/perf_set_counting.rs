@@ -165,3 +165,55 @@ Next == Choice[1] = {1,2} /\ x' = 1",
     )
     .compiles(End::Pass, (2, 3, 2));
 }
+
+#[test]
+fn a_raw_receiver_counts_only_entries_that_survive() {
+    for (name, rhs, end) in [
+        ("Outside", r"{x,x,x,x,x,x} \cup {3,4,5,6,7}", End::NextError),
+        ("Overlap", r"{x,x,x,x,x,x} \cup {1,2,3,4,5}", End::Pass),
+        (
+            "MapGrowth",
+            r"{1 : i \in 1..(4*x+4)} \cup {2,3,4}",
+            End::NextError,
+        ),
+        (
+            "MapOverlap",
+            r"{1 : i \in 1..(4*x+4)} \cup {1,2}",
+            End::Pass,
+        ),
+        ("OnlyRight", r"{2} \cup {1,1,1,1,1,1,1,1,1,1,1}", End::Pass),
+    ] {
+        Case::new(
+            name,
+            &format!(
+                r"EXTENDS Naturals
+VARIABLES x,t
+Init == x \in {{1,2}} /\ t = {{}}
+Next == x = 1 /\ t' = ({rhs}) /\ FALSE /\ x' = x"
+            ),
+            CFG,
+        )
+        .tlc_ints()
+        .max_set_size(10)
+        .compiles(end, (2, 2, 1));
+    }
+}
+
+#[test]
+fn filtering_a_raw_receiver_can_keep_duplicates() {
+    for op in [r"\cap {1}", r"\ {2}"] {
+        Case::new(
+            "Repeated",
+            &format!(
+                r"EXTENDS Naturals
+VARIABLE t
+Init == t = {{}}
+Next == t' = ({{1,1,1,1,1,1,1,1,1,1,1}} {op}) /\ FALSE"
+            ),
+            CFG,
+        )
+        .tlc_ints()
+        .max_set_size(10)
+        .declines(End::NextError, (1, 1, 1), Decline::Set);
+    }
+}

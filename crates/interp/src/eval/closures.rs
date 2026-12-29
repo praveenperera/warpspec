@@ -238,7 +238,7 @@ impl Reachable<'_> {
     }
 
     fn memo(&mut self, memo: &Memo<'_>) -> R<()> {
-        if let Some(kept) = memo.0.borrow().as_ref() {
+        if let Some(kept) = memo.kept.borrow().as_ref() {
             self.values(kept.seen.iter().flatten())?;
             match &kept.value {
                 Cached::Val(v, _) => self.value(v)?,

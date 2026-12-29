@@ -497,27 +497,164 @@ fn a_union_past_max_set_size_is_never_passed() {
             &tla,
             "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
         );
-        let cache = dir.path().join(format!("cache-{name}"));
-        for backend in ["interp", "auto", "jit", "auto", "rustc"] {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
-                .arg(&spec)
-                .env(
-                    "WARPSPEC_CACHE_DIR",
-                    if backend == "rustc" {
-                        cache_dir()
-                    } else {
-                        cache.clone()
-                    },
-                )
-                .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", backend)
-                .output()
-                .expect("run warpspec tlc");
-            let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
-            let at = format!("{name} on {backend}: {text}");
-            assert_eq!(out.status.code(), Some(75), "{at}");
-            assert_union_exit(&at, &text, 75);
+        check_set_limit(&spec, &dir.path().join(name), [75, 75], (1, 1));
+    }
+}
+
+#[test]
+fn raw_set_entries_survive_value_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let copies = "{1,1,1,1,1,1,1,1,1,1,1}";
+    let cases = [
+        (
+            "Named", 1, 75,
+            format!(r"VARIABLE t
+Init == t = {{}}
+Next == LET S == {copies} IN t' = (S \cup {{}}) /\ FALSE"),
+        ),
+        (
+            "Applied", 1, 75,
+            r"VARIABLE t
+Op(y) == {y,y,y,y,y,y,y,y,y,y,y}
+Init == t = {}
+Next == t' = (Op(1) \cup {}) /\ FALSE".into(),
+        ),
+        (
+            "Conditional", 2, 75,
+            format!(r"VARIABLES x,t
+Init == x \in {{0,1}} /\ t = {{}}
+Next == (t' = ((IF x = 0 THEN {copies} ELSE {{}}) \cup {{}}) /\ FALSE /\ x' = x) \/ UNCHANGED <<x,t>>"),
+        ),
+        (
+            "Dynamic", 2, 75,
+            r"VARIABLES x,t
+Init == x \in {1,2} /\ t = {}
+Next == (t' = ({x,x,x,x,x,x} \cup {3,4,5,6,7}) /\ FALSE /\ x' = x) \/ (x' = 3-x /\ t' = t)".into(),
+        ),
+        (
+            "Mapped", 2, 75,
+            r"VARIABLES x,t
+Init == x \in {8,12} /\ t = {}
+Next == (x = 8 /\ t' = ({1 : i \in 1..x} \cup {2,3,4}) /\ FALSE /\ x' = x) \/ UNCHANGED <<x,t>>".into(),
+        ),
+        (
+            "Mixed", 2, 1,
+            r"VARIABLES r,t
+Init == r \in {{}, SUBSET {1}} /\ t = {}
+Next == (r = {} /\ t' = ({{1},{1},{1},{1},{1},{1},{1},{1},{1},{1},{1}} \cup r) /\ FALSE /\ r' = r) \/ UNCHANGED <<r,t>>".into(),
+        ),
+    ];
+    for (name, count, forced, body) in cases {
+        let tla = format!("---- MODULE {name} ----\nEXTENDS Naturals\n{body}\n====\n");
+        let (spec, _) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        check_set_limit(&spec, &dir.path().join(name), [75, forced], (count, count));
+    }
+}
+
+#[test]
+fn action_let_rebuilds_entries_while_expression_let_shares_the_value() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, next, exit) in [
+        (
+            "ActionLet",
+            r"LET S == Copies(t) IN t' = (IF Cardinality(S) = 1 THEN S \cup {} ELSE {})",
+            75,
+        ),
+        (
+            "ExpressionLet",
+            r"t' = (LET S == Copies(t) IN IF Cardinality(S) = 1 THEN S \cup {} ELSE {})",
+            0,
+        ),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets
+VARIABLE t
+Copies(y) == {{1,1,1,1,1,1,1,1,1,1,1}}
+Init == t = {{}}
+Next == {next} /\ FALSE
+====
+"
+        );
+        let (spec, _) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        check_set_limit(&spec, &dir.path().join(name), [exit, 1], (1, 1));
+    }
+}
+
+#[test]
+fn pointwise_choice_observes_the_function_count_before_the_range() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, constants, exit, counts) in [
+        ("EmptyKeys", "Nodes = {} R = 3", 0, (3, 2)),
+        ("ManyFunctions", "Nodes = {1,2} R = {1,2,3,4}", 75, (1, 1)),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS Nodes, R
+VARIABLE x
+Choice == CHOOSE f \in [Nodes -> SUBSET R] : \A k \in Nodes : Cardinality(f[k]) = 2
+Init == x = 0
+Next == Choice = <<>> /\ x' = 1
+====
+"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT {constants}\n");
+        let (spec, _) = write_spec(dir.path(), name, &tla, &cfg);
+        check_set_limit(&spec, &dir.path().join(name), [exit, exit], counts);
+    }
+}
+
+fn check_set_limit(
+    spec: &std::path::Path,
+    cache: &std::path::Path,
+    [reference, forced]: [i32; 2],
+    (generated, distinct): (u64, u64),
+) {
+    for backend in ["interp", "auto", "jit", "auto", "rustc"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
+            .arg(spec)
+            .env(
+                "WARPSPEC_CACHE_DIR",
+                if backend == "rustc" {
+                    cache_dir()
+                } else {
+                    cache.to_path_buf()
+                },
+            )
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .output()
+            .expect("run warpspec tlc");
+        let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+        let at = format!("{} on {backend}: {text}", spec.display());
+        let exit = if matches!(backend, "interp" | "auto") {
+            reference
+        } else {
+            forced
+        };
+        assert_eq!(out.status.code(), Some(exit), "{at}");
+        if exit == 75 {
+            assert_union_exit(&at, &text, exit);
+        }
+        if exit != 1 {
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found"
+                )),
+                "{at}"
+            );
         }
     }
 }

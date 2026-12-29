@@ -68,7 +68,7 @@ pub(crate) enum Source<'a> {
     /// Each is a member of the scoped set expression, or a part of one
     MemberOf(Scoped<'a>),
     /// The value selected before this EXCEPT clause
-    PartOf(ExceptUpdate<'a>, Env<'a>),
+    PartOf(ExceptUpdate<'a>, Env<'a>, super::value::RawEntries),
 }
 
 /// What a local name stands for
@@ -405,7 +405,7 @@ pub(super) struct LookupCtx<'a> {
 /// under a compatible [`LookupCtx`] has
 pub(super) struct Named {
     pub key: NamedKey,
-    pub value: CoreVal,
+    pub result: super::value::Evaluated,
 }
 
 impl Named {
@@ -438,7 +438,7 @@ impl Named {
             && *stage == want_stage
             && *phase == want_phase
             && raising.satisfies(want_raising)
-            && demand.satisfies(&self.value, want_demand)
+            && demand.satisfies(&self.result.value, want_demand)
             && primed.matches(st, changing)
     }
 }
@@ -453,7 +453,7 @@ mod tests {
         push_untracked, track_env,
     };
     use crate::pipeline::core_ir::{EffectPhase, TempId};
-    use crate::pipeline::specialize::value::Demand;
+    use crate::pipeline::specialize::value::{Demand, Evaluated};
     use crate::pipeline::specialize::{Binding, Mode, Raising, St};
     use crate::pipeline::types::{CoreVal, Sort};
 
@@ -524,7 +524,7 @@ mod tests {
                     changing: Some(false),
                 },
             },
-            value: dyn_val,
+            result: Evaluated::opaque(dyn_val),
         };
         let base_ctx = LookupCtx {
             frame: f0,
@@ -701,7 +701,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
-            value: truth_val.clone(),
+            result: Evaluated::opaque(truth_val.clone()),
         };
         assert!(unprimed_bool.matches(&make_ctx(
             f0,
@@ -744,7 +744,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
-            value: one.clone(),
+            result: Evaluated::opaque(one.clone()),
         };
         assert!(entry_cached.matches(&make_ctx(
             f0,
@@ -780,7 +780,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
-            value: dynamic_val,
+            result: Evaluated::opaque(dynamic_val),
         };
         assert!(non_bool.matches(&make_ctx(
             f0,
@@ -820,7 +820,7 @@ mod tests {
                     changing: None,
                 },
             },
-            value: two.clone(),
+            result: Evaluated::opaque(two.clone()),
         };
         assert!(primed_slot0.matches(&make_ctx(
             f0,
@@ -860,7 +860,7 @@ mod tests {
                     changing: Some(false),
                 },
             },
-            value: two,
+            result: Evaluated::opaque(two),
         };
         assert!(primed_unassigned.matches(&make_ctx(
             f0,

@@ -1654,7 +1654,7 @@ fn fresh_frame<'p>(f: &Rc<Frame<'p>>) -> Rc<Frame<'p>> {
                 Closure::Lambda(l, e) => Closure::Lambda(l, fresh(e)),
                 Closure::Let(d, fr) => Closure::Let(d, fresh_frame(fr)),
             }),
-            Binding::Let(d, from, _) => Binding::Let(d, *from, Memo::default()),
+            Binding::Let(d, from, _) => Binding::Let(d, *from, Memo::definition(*from)),
         })
         .collect();
     Rc::new(Frame::new(slots, fresh(&f.next)))

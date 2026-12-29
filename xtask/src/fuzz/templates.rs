@@ -5054,6 +5054,28 @@ fn empty_factor(rng: &mut Rng) -> TextSpec {
 
 /// The first bound advances before the second, so swapping them changes which event wins
 fn set_quantifier_spec(rng: &mut Rng) -> TextSpec {
+    if rng.clone().below(32) == 5 {
+        rng.next_u64();
+        let receiver = if rng.chance(1, 2) {
+            r"{1 : i \in 1..x}"
+        } else {
+            "{x,x,x,x,x,x,x,x,x,x,x}"
+        };
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    r"VARIABLES x, t
+Init == x \in {{8,12}} /\ t = {{}}
+Next == (LET S == {receiver} IN x = 8 /\ t' = (S \cup {{2,3,4}}) /\ FALSE /\ x' = x)
+        \/ UNCHANGED <<x,t>>
+"
+                ),
+            ),
+            cfg: cfg(&[], &[], "", false),
+            features: BTreeSet::from(["raw_set_receiver"]),
+        };
+    }
     if rng.clone().below(16) == 2 {
         // the primed set must retain the order of the lazy products until the witness search
         rng.next_u64();
@@ -6641,6 +6663,7 @@ mod tests {
                     "lazy_before_store",
                     "tuple_binder",
                     "enabled_primed_union",
+                    "raw_set_receiver",
                     "repeat_domain",
                     "narrowed_domain",
                     "record_lockstep",

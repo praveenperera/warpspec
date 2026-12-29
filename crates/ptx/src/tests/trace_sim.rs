@@ -2008,7 +2008,7 @@ fn simulation_matches_the_interpreter() {
         .iter()
         .filter(|(_, m, _)| !m.meta.init.is_empty());
     for (name, m, _) in walked {
-        let it = Interp::new(m).expect("an interpreter");
+        let it = interp(m);
         for rule in [by_action(m), StepRule::Successor] {
             let p = sim_ptx(m, rule);
             for dl in [false, true] {

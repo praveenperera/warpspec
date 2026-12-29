@@ -1580,7 +1580,7 @@ impl<'a> Spec<'a> {
     /// `-maxSetSize` error growing it. The count runs over the whole path, so it covers the
     /// repeats a set TLC keeps lazily lists
     fn lists(&mut self, n: Option<u64>, expr: Option<ExprId>) -> R<()> {
-        let limit = self.input.config.max_set_size.max(10);
+        let limit = self.vector_limit();
         let entries = n.and_then(|n| self.entries.checked_add(n));
         match entries {
             Some(n) if n <= limit => {

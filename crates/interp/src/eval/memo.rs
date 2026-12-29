@@ -142,12 +142,10 @@ impl Drop for LazyScope<'_, '_> {
 /// `LazyValue` caches one. `EvalControl.semanticallyEquivalent` lets Init and Clear
 /// share a value but distinguishes ENABLED and primed witness evaluation. Each
 /// variable assigned when the value was computed must still hold the same value
-pub(crate) struct Memo<'p>(pub(super) RefCell<Option<Kept<Cached<'p>>>>);
-
-impl Default for Memo<'_> {
-    fn default() -> Self {
-        Memo(RefCell::new(None))
-    }
+#[derive(Default)]
+pub(crate) struct Memo<'p> {
+    pub(super) kept: RefCell<Option<Kept<Cached<'p>>>>,
+    fresh: bool,
 }
 
 pub(super) struct Kept<T> {
@@ -227,6 +225,24 @@ impl<T: Clone> Kept<T> {
 }
 
 impl<'p> Memo<'p> {
+    pub(crate) fn definition(from: LetFrom) -> Self {
+        Self {
+            fresh: !from.keeps_values(),
+            ..Self::default()
+        }
+    }
+
+    /// An action walks its LET definition afresh. Reusing an enumeration
+    /// with repeats could let a previous consumer remove entries from it.
+    fn store(&self, cx: &Ctx, value: Cached<'p>) {
+        let mut slot = self.kept.borrow_mut();
+        if self.fresh && matches!(&value, Cached::Val(v, _) if value::unsorted_enum(v).is_some()) {
+            *slot = None;
+        } else {
+            *slot = Some(Kept::of(cx, &value));
+        }
+    }
+
     /// The materialized value kept for evaluating in `cx`, if one may be reused there. TLC
     /// evaluates a primed expression with no next state, where it never caches
     pub(super) fn get(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
@@ -246,7 +262,7 @@ impl<'p> Memo<'p> {
         if cx.primed {
             return None;
         }
-        self.0
+        self.kept
             .borrow()
             .as_ref()?
             .reuse(cx, |a, b| value::same(a, b, budget))
@@ -258,7 +274,7 @@ impl<'p> Memo<'p> {
         if cx.primed {
             return;
         }
-        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::Val(v.clone(), ValueSource::Unknown)));
+        self.store(cx, Cached::Val(v.clone(), ValueSource::Unknown));
     }
 
     /// Keeps `c` (either a materialized value or a lazy function closure), computed in `cx`,
@@ -281,12 +297,12 @@ impl<'p> Memo<'p> {
         {
             cyclic.borrow_mut().push(Rc::downgrade(o));
         }
-        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::from_callable(c, owner)));
+        self.store(cx, Cached::from_callable(c, owner));
     }
 
     /// Breaks a cached lambda cycle without evicting memoized values used by escaped closures
     fn clear_cyclic_lambda(&self, owner: &Rc<Frame<'p>>) {
-        let mut slot = self.0.borrow_mut();
+        let mut slot = self.kept.borrow_mut();
         if let Some(Kept {
             value:
                 Cached::Lambda {

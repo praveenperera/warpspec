@@ -212,13 +212,16 @@ pub fn recorded_policies(name: &str) -> Result<CompiledPolicies, Refusal> {
         },
         ..Default::default()
     };
-    let interp_opts = Options {
+    let mut interp_opts = Options {
         skip_liveness: matches!(
             name,
             "voting" | "german_control" | "german_data" | "german_cmp"
         ),
         ..Options::default()
     };
+    if name == "raw_set_union" {
+        interp_opts.max_set_size = 10;
+    }
     let out = startup(
         &spec,
         &cfg,
@@ -286,7 +289,7 @@ struct Catalog {
 // models checked beside those in `model/gen`; `source` finds each one's spec and config.
 // `wide_fork` is omitted because without fork-count collapsing its 2^30 copies exceed the
 // simulator's fuel budget; `trace_sim` tests the fork-overflow ABI via a verified LIR module
-const FIXTURES: [&str; 26] = [
+const FIXTURES: &[&str] = &[
     "abi_faults",
     "cdot_sites",
     "generated_site",
@@ -306,6 +309,7 @@ const FIXTURES: [&str; 26] = [
     "pruned_cup",
     "pruned_family",
     "pruning_fault",
+    "raw_set_union",
     "runtime_effect",
     "sim_pruned_copies",
     "sym_bitset_wide",
@@ -333,7 +337,7 @@ fn catalog() -> &'static Catalog {
             .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
             .collect();
         assert!(checked.len() >= 30, "{checked:?}");
-        checked.extend(FIXTURES.map(str::to_owned));
+        checked.extend(FIXTURES.iter().copied().map(str::to_owned));
         checked.sort();
         checked.dedup();
         for name in checked {
