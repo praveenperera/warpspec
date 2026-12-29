@@ -32,7 +32,7 @@ use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 pub(super) use self::callgraph::private_union;
 use self::callgraph::{CallGraph, kept};
@@ -283,10 +283,9 @@ pub(crate) fn application<'p>(
         ExprKind::Call(id, args) => {
             let op = &ops[*id];
             if args.is_empty() {
-                match input.startup.memos.get(id.index()) {
-                    Some(Some(Ok(v))) => return Ok(Application::Kept(v)),
-                    Some(Some(Err(_))) => return gap("a definition startup did not admit"),
-                    Some(None) | None => {}
+                // Admission proves when the body can stand in for a noncanonical memo.
+                if let Some(Some(Ok(v))) = input.startup.memos.get(id.index()) {
+                    return Ok(Application::Kept(v));
                 }
                 // startup can leave a constant definition for its first use. TLC tests its
                 // value once, even when the body would fork the current action walk
@@ -478,7 +477,8 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         let prepared = PreparedPlan::prepare(input)?;
         let graph = CallGraph::new(input, prepared.roots(input));
         unsupported(input, &graph)?;
-        admission(input, &graph)?;
+        let effects = EffectFacts::of(input, &graph);
+        admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
         let search = prepared.admit()?;
@@ -767,8 +767,50 @@ fn startup_functions(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(),
     Ok(())
 }
 
-/// Declines where a startup value the search reads is not canonical
-fn admission(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {
+/// Constructors whose source still describes the value startup kept. Leave membership,
+/// enumeration and whole-value demands to their respective specializers. In particular,
+/// never turn a filter with a deferred predicate into an eagerly computed set.
+fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
+    use BuiltinId as B;
+    match &e.kind {
+        ExprKind::Lit(_) | ExprKind::Const(_) => return true,
+        // Admission checks each referenced memo separately, including through aliases.
+        ExprKind::Call(id, args) if args.is_empty() => {
+            return input.program.ops[*id].body.is_bare_literal()
+                || matches!(input.startup.memos.get(id.index()), Some(Some(_)));
+        }
+        ExprKind::Label(_)
+        | ExprKind::RecordSet(_)
+        | ExprKind::FuncSet(..)
+        | ExprKind::Product(_)
+        | ExprKind::Tuple(_)
+        | ExprKind::Record(_)
+        | ExprKind::SetEnum(_)
+        | ExprKind::Builtin(
+            B::Subset
+            | B::Union
+            | B::ColonGt
+            | B::AtAt
+            | B::Range
+            | B::Minus
+            | B::Plus
+            | B::Neg
+            | B::Boolean,
+            _,
+        ) => {}
+        _ => return false,
+    }
+    let mut safe = true;
+    e.each_child(&mut |child| safe = safe && startup_constructor(input, child));
+    safe
+}
+
+/// A startup slot needs either a canonical value or a pure constructor the search can compile.
+fn admission(
+    input: &CompilerInput<'_>,
+    graph: &CallGraph,
+    effects: &EffectFacts,
+) -> Result<(), DeclineReason> {
     let startup = &input.startup;
     let mut consts = std::collections::BTreeSet::new();
     let mut reads_registers = false;
@@ -792,10 +834,18 @@ fn admission(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), Decline
             continue;
         }
         if let Some(Some(Err(err))) = startup.memos.get(id.index()) {
-            return Err(DeclineReason::StartupAdmission {
-                slot: format!("definition {}", op.name),
-                err: err.clone(),
-            });
+            let replay = matches!(err, AdmissionError::Decline(Decline::Identity(_)))
+                && op.startup.keeps_value()
+                && !op.startup_reads_state
+                && !op.recursive
+                && !effects.op(id).any()
+                && startup_constructor(input, &op.body);
+            if !replay {
+                return Err(DeclineReason::StartupAdmission {
+                    slot: format!("definition {}", op.name),
+                    err: err.clone(),
+                });
+            }
         }
         if let Some(Some(doms)) = startup.rec_doms.get(id.index())
             && let Some(Err(err)) = doms.iter().find(|d| d.is_err())

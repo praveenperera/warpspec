@@ -775,12 +775,12 @@ impl<'p> Machine<'p> {
                 Effects::Run => {}
                 Effects::Deferred(Deferral::FixedRegisters) if bi == BuiltinId::TlcGet => {}
                 Effects::Deferred(at) => {
-                    // a witness can fail while computing the arguments, before a register
-                    // write is reached. Nested effects remain deferred
-                    if bi == BuiltinId::TlcSet
-                        && matches!(at, Deferral::Verification | Deferral::FixedRegisters)
-                    {
-                        both()?;
+                    // A witness can fail while computing the arguments, before the
+                    // effect is reached. Nested effects remain deferred.
+                    if matches!(at, Deferral::Verification | Deferral::FixedRegisters) {
+                        for arg in args {
+                            self.eval(arg, env, cx)?;
+                        }
                     }
                     return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
                 }
@@ -2470,6 +2470,46 @@ mod tests {
     use crate::eval::stack_for;
     use crate::load::{LoadMode, Options, load};
     use std::path::Path;
+
+    #[test]
+    fn witness_verification_defers_prints_with_valid_arguments() {
+        use warpspec_sema::hir::Literal;
+
+        let int = |n| Expr::new(ExprKind::Lit(Literal::Int(n)));
+        let args = [int(1)];
+        let nested = [
+            Expr::new(ExprKind::Builtin(BuiltinId::PrintT, vec![int(1)])),
+            int(2),
+        ];
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SimClosures");
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &Options::default(),
+            LoadMode::Simulate { seed: None },
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        for at in [Deferral::Verification, Deferral::FixedRegisters] {
+            let _deferred = m.defer_as(at);
+            for (builtin, args) in [
+                (BuiltinId::PrintT, args.as_slice()),
+                (BuiltinId::Print, nested.as_slice()),
+            ] {
+                assert!(matches!(
+                    m.builtin(builtin, args, &None, &Ctx::CONSTANT),
+                    Err(Fault::Unsupported(reason)) if reason == "PrintT in compiled witness verification"
+                ));
+            }
+            assert_eq!(m.output.prints.len(), 0);
+        }
+    }
 
     #[test]
     fn big_union_lists_symbolic_permutations_under_the_machine_limit() {

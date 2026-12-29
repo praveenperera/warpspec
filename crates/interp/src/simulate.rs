@@ -1,6 +1,7 @@
 //! Random-walk simulation on tier 0 (`warpspec-interp`), matching `crates/host/src/simulate.rs`
-//! and TLC's `-simulate`: computes all initial states first, then checks each in the
-//! simulator's order (`CheckMode::Simulate`: its invariants, then its CONSTRAINT), walks
+//! and TLC's `-simulate`. Init counts only when it finishes. Each initial state must
+//! pass its invariants before its CONSTRAINT runs. WarpSpec then checks the initial
+//! PROPERTY predicates on every retained state, which TLC omits. The simulator walks
 //! `traces` behaviors (or `--replay N`) of up to `depth` steps seeded with SplitMix64 by
 //! `(seed, trace_id)`, checks each successor in that order too (invariants and `[][A]_v` action
 //! properties before the CONSTRAINT and ACTION_CONSTRAINT), then deadlock, and optionally
@@ -342,34 +343,22 @@ fn walk<'a>(
         ..
     } = started;
     let generate = kind == WalkKind::Generate;
+    let mode = match kind {
+        WalkKind::Generate => CheckMode::Generate,
+        WalkKind::Simulate => CheckMode::Simulate,
+    };
     let temporal_checks = temporal.as_ref().map_or(0, |plan| plan.checks.len());
-    if temporal.as_ref().is_some_and(|plan| {
-        plan.checks
-            .windows(2)
-            .any(|w| w[0].property != w[1].property)
-    }) {
-        return Err(Stop::Unsupported(
-            "simulation with multiple temporal properties needs TLC’s joint violation report"
-                .into(),
-        ));
-    }
-    if temporal.is_some()
-        && (prog.plan.view.is_some() || prog.plan.symmetry.is_some() || prog.uses_trace)
-    {
-        return Err(Stop::Unsupported(
-            "simulated liveness with VIEW, SYMMETRY or Trace".into(),
-        ));
-    }
-
     // Init must finish all writes at level zero before the first invariant
-    let mut raw_init: BudgetedVec<Vec<Value>> = BudgetedVec::new();
+    let mut raw_init: BudgetedVec<Option<Vec<Value>>> = BudgetedVec::new();
     let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
     m.enter_stage(Stage::Init);
     let init_res = {
         let mut ordinal = 0;
-        let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
+        let mut emit = |vars: &[Option<Value>], _: &Act| {
+            let state = Succ::complete(vars);
             m.budget().tick()?;
             if let Some(w) = witness {
+                let t = state.ok_or_else(mismatch)?;
                 if ordinal != w.ordinal {
                     ordinal += 1;
                     return Ok(true);
@@ -378,12 +367,14 @@ fn walk<'a>(
                     return Err(mismatch());
                 }
             }
-            raw_init.push(t.iter().cloned().collect(), Some(&m.limits.memory), || {
-                "simulation initial states".into()
-            })?;
+            raw_init.push(
+                state.map(|t| t.iter().cloned().collect()),
+                Some(&m.limits.memory),
+                || "simulation initial states".into(),
+            )?;
             Ok(witness.is_none())
         };
-        let mut sink = Sink::new(&mut emit);
+        let mut sink = Sink::Batch(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
     m.enter_stage(Stage::Search);
@@ -391,53 +382,49 @@ fn walk<'a>(
         return Err(invalid());
     }
 
+    let initial_stats = |states_generated| {
+        let seconds = start.elapsed().as_secs_f64();
+        SimStats {
+            temporal_checks,
+            states_generated,
+            failing_trace: Some(0),
+            seconds,
+            states_per_s: rate(states_generated, seconds),
+            ..Default::default()
+        }
+    };
     if let Err(e) = init_res {
-        return match e.fault {
-            f if f.is_refusal() => Err(crate::check::stop(f)),
-            f => {
-                let secs = start.elapsed().as_secs_f64();
-                let at = if e.partial.is_some() {
-                    InitStep::Incomplete
-                } else {
-                    InitStep::State(InitTotals::SoFar)
-                };
-                Ok(WalkResult {
-                    verdict: Verdict::InitError {
-                        message: if at == InitStep::Incomplete {
-                            CheckError::Incomplete(f.to_string())
-                        } else {
-                            CheckError::raised(f).map_err(crate::check::stop)?
-                        },
-                        at,
-                    },
-                    stats: SimStats {
-                        temporal_checks,
-                        states_generated: raw_init.len() as u64,
-                        failing_trace: Some(0),
-                        seconds: secs,
-                        states_per_s: rate(raw_init.len() as u64, secs),
-                        ..Default::default()
-                    },
-                    trace: None,
-                    walked: Walked::Nothing,
-                })
-            }
-        };
+        return Ok(WalkResult {
+            verdict: Verdict::InitError {
+                message: CheckError::raised(e.fault).map_err(crate::check::stop)?,
+                at: InitStep::Predicate,
+            },
+            stats: initial_stats(0),
+            trace: None,
+            walked: Walked::Nothing,
+        });
     }
 
-    // check each initial state at level 1 in TLC's simulator order
-    // (`CheckMode::Simulate`): its invariants, then its CONSTRAINT, so an invariant the state
-    // violates stops the run even where the CONSTRAINT would raise an error on that state.
-    // TLC counts all generated initial states before checking any of them
     let mut init_states: BudgetedVec<Vec<Value>> = BudgetedVec::new();
     let mut states_generated: u64 = raw_init.len() as u64;
-    for st_vals in raw_init.drain(..) {
+    for state in raw_init.drain(..) {
+        let Some(st_vals) = state else {
+            return Ok(WalkResult {
+                verdict: Verdict::InitError {
+                    message: CheckError::Incomplete("current state is not a legal state".into()),
+                    at: InitStep::Incomplete,
+                },
+                stats: initial_stats(states_generated),
+                trace: None,
+                walked: Walked::Nothing,
+            });
+        };
         let mut checks = SimInit {
             m,
             props: &props,
             state: &st_vals,
         };
-        let failed = match walk_init(CheckMode::Simulate, &mut checks) {
+        let failed = match walk_init(mode, &mut checks) {
             Ok(fate) => Ok(fate),
             Err((_, SimFail::Fault(f))) => return Err(stop_without_verdict(f)),
             Err((_, fail)) => Err(fail),
@@ -449,11 +436,8 @@ fn walk<'a>(
             Err(fail) => {
                 let failed = Walked::Initial(st_vals.as_slice().into());
                 // as on a successor, only an effect-free constraint may annotate a violation
-                let pruned = matches!(
-                    fail,
-                    SimFail::Invariant(_, SimBreach::False)
-                        | SimFail::InitialProperty(_, crate::check::Breach::False)
-                ) && m.state_constraints().all(|c| prog.uses.expr(c).is_pure())
+                let pruned = matches!(fail, SimFail::Invariant(_, SimBreach::False))
+                    && m.state_constraints().all(|c| prog.uses.expr(c).is_pure())
                     && matches!(checks.constraint(), Ok(false));
                 let (verdict, mut trace) = match fail {
                     SimFail::Constraint(_, f) => (
@@ -505,64 +489,18 @@ fn walk<'a>(
                             ),
                         }
                     }
-                    SimFail::InitialProperty(k, breach) => match breach {
-                        crate::check::Breach::False => {
-                            let name = props.init_props[k].name.clone();
-                            (
-                                Verdict::PropertyViolated {
-                                    kind: PropertyKind::Initial,
-                                    property: name.clone(),
-                                },
-                                render_sim_trace(
-                                    prog,
-                                    &[(st_vals, None)],
-                                    "property",
-                                    Some(&name),
-                                    &format!(
-                                        "Error: Property {name} is violated by the initial state:"
-                                    ),
-                                )
-                                .map_err(stop_without_verdict)?,
-                            )
-                        }
-                        crate::check::Breach::Error { message, .. } => {
-                            let atom = props.init_props[k].atom();
-                            (
-                                Verdict::InitPropertyError {
-                                    atom: atom.clone(),
-                                    message,
-                                    totals: InitTotals::SoFar,
-                                },
-                                render_sim_trace(
-                                    prog,
-                                    &[(st_vals, None)],
-                                    "initial property evaluation error",
-                                    Some(&atom),
-                                    &format!("Error: Evaluating property {atom} failed."),
-                                )
-                                .map_err(stop_without_verdict)?,
-                            )
-                        }
-                    },
-                    SimFail::ActionProperty(..) | SimFail::Fault(_) => {
-                        unreachable!("an initial state has no step and its faults returned above")
+                    SimFail::Property(..) | SimFail::Fault(_) => {
+                        unreachable!(
+                            "properties run on the retained batch and faults returned above"
+                        )
                     }
                 };
                 if pruned {
                     trace.json["trace"][0]["pruned"] = json!(true);
                 }
-                let secs = start.elapsed().as_secs_f64();
                 return Ok(WalkResult {
                     verdict,
-                    stats: SimStats {
-                        temporal_checks,
-                        traces_completed: 0,
-                        states_generated,
-                        failing_trace: Some(0),
-                        seconds: secs,
-                        states_per_s: rate(states_generated, secs),
-                        ..Default::default()
-                    },
+                    stats: initial_stats(states_generated),
                     trace: Some(trace),
                     walked: failed,
                 });
@@ -575,6 +513,91 @@ fn walk<'a>(
                 })
                 .map_err(stop_without_verdict)?;
         }
+    }
+
+    if mode.retained_init_properties() && !props.init_props.is_empty() {
+        let failure = m.rehearse_init(|| {
+            init_states.iter().find_map(|state| {
+                SimInit {
+                    m,
+                    props: &props,
+                    state,
+                }
+                .initial_properties()
+                .err()
+                .map(|failure| (state, failure))
+            })
+        });
+        if let Some((state, failure)) = failure {
+            let (k, breach) = match failure {
+                SimFail::Property(k, breach) => (k, breach),
+                SimFail::Fault(f) => return Err(stop_without_verdict(f)),
+                SimFail::Constraint(..) | SimFail::Invariant(..) => {
+                    unreachable!("initial properties cannot fail a constraint or invariant")
+                }
+            };
+            let (verdict, trace) = match breach {
+                crate::check::Breach::False => {
+                    let name = props.init_props[k].name.clone();
+                    (
+                        Verdict::PropertyViolated {
+                            kind: PropertyKind::Initial,
+                            property: name.clone(),
+                        },
+                        render_sim_trace(
+                            prog,
+                            &[(state.clone(), None)],
+                            "property",
+                            Some(&name),
+                            &format!("Error: Property {name} is violated by the initial state:"),
+                        )
+                        .map_err(stop_without_verdict)?,
+                    )
+                }
+                crate::check::Breach::Error { message, .. } => {
+                    let atom = props.init_props[k].atom();
+                    (
+                        Verdict::InitPropertyError {
+                            atom: atom.clone(),
+                            message,
+                            totals: InitTotals::SoFar,
+                        },
+                        render_sim_trace(
+                            prog,
+                            &[(state.clone(), None)],
+                            "initial property evaluation error",
+                            Some(&atom),
+                            &format!("Error: Evaluating property {atom} failed."),
+                        )
+                        .map_err(stop_without_verdict)?,
+                    )
+                }
+            };
+            return Ok(WalkResult {
+                verdict,
+                stats: initial_stats(states_generated),
+                trace: Some(trace),
+                walked: Walked::Initial(state.as_slice().into()),
+            });
+        }
+    }
+
+    if temporal.as_ref().is_some_and(|plan| {
+        plan.checks
+            .windows(2)
+            .any(|w| w[0].property != w[1].property)
+    }) {
+        return Err(Stop::Unsupported(
+            "simulation with multiple temporal properties needs TLC’s joint violation report"
+                .into(),
+        ));
+    }
+    if temporal.is_some()
+        && (prog.plan.view.is_some() || prog.plan.symmetry.is_some() || prog.uses_trace)
+    {
+        return Err(Stop::Unsupported(
+            "simulated liveness with VIEW, SYMMETRY or Trace".into(),
+        ));
     }
 
     // Once trace workers start, TLCGet("diameter") returns the worker's trace count, which
@@ -724,14 +747,7 @@ fn walk<'a>(
                             next: &next_vals,
                             level: cur_depth,
                         };
-                        let fail = match walk_successor(
-                            if generate {
-                                CheckMode::Generate
-                            } else {
-                                CheckMode::Simulate
-                            },
-                            &mut checks,
-                        ) {
+                        let fail = match walk_successor(mode, &mut checks) {
                             Ok(Fate::Kept) => None,
                             Ok(Fate::Pruned) => return Ok(VisitStep::Pruned),
                             Ok(Fate::Seen) => {
@@ -1225,20 +1241,18 @@ enum PropBreach {
 }
 
 /// Why a simulated state's checks stopped the walk
-enum SimFail {
+enum SimFail<P = PropBreach> {
     /// The CONSTRAINT or ACTION_CONSTRAINT raised an error
     Constraint(Pruner, Fault),
     /// The invariant at this index is false or raised an error
     Invariant(usize, SimBreach),
-    /// The initial `PROPERTY` predicate at this index is false or raised an error
-    InitialProperty(usize, crate::check::Breach),
-    /// The `[][A]_v` conjunct at this index is false or raised an error
-    ActionProperty(usize, PropBreach),
+    /// An initial or action property is false or raised an error
+    Property(usize, P),
     /// The interpreter cannot decide the check, which stops the simulation
     Fault(Fault),
 }
 
-impl SimFail {
+impl<P> SimFail<P> {
     /// A constraint's error, or the fault that stops the simulation when the interpreter
     /// cannot evaluate it
     fn constraint(by: Pruner, f: Fault) -> Self {
@@ -1257,21 +1271,21 @@ struct SimInit<'a, 'm> {
 }
 
 impl InitChecks for SimInit<'_, '_> {
-    type Fail = SimFail;
+    type Fail = SimFail<crate::check::Breach>;
 
-    fn constraint(&mut self) -> Result<bool, SimFail> {
+    fn constraint(&mut self) -> Result<bool, Self::Fail> {
         check_constraint(self.m, self.state, 1).map_err(|(by, f)| SimFail::constraint(by, f))
     }
 
-    fn seen(&mut self) -> Result<bool, SimFail> {
+    fn seen(&mut self) -> Result<bool, Self::Fail> {
         unreachable!("TLC's simulator puts no state in a fingerprint set")
     }
 
-    fn temporal_init_atoms(&mut self) -> Result<(), SimFail> {
+    fn temporal_init_atoms(&mut self) -> Result<(), Self::Fail> {
         unreachable!("TLC's simulator builds no liveness tableau as it walks")
     }
 
-    fn invariants(&mut self) -> Result<(), SimFail> {
+    fn invariants(&mut self) -> Result<(), Self::Fail> {
         match check_invariants(self.m, self.props, self.state, 1) {
             Ok(None) => Ok(()),
             Ok(Some((k, breach))) => Err(SimFail::Invariant(k, breach)),
@@ -1279,10 +1293,10 @@ impl InitChecks for SimInit<'_, '_> {
         }
     }
 
-    fn initial_properties(&mut self) -> Result<(), SimFail> {
+    fn initial_properties(&mut self) -> Result<(), Self::Fail> {
         match self.m.init_properties(self.props, St::Full(self.state)) {
             Ok(None) => Ok(()),
-            Ok(Some((k, breach))) => Err(SimFail::InitialProperty(k, breach)),
+            Ok(Some((k, breach))) => Err(SimFail::Property(k, breach)),
             Err(f) => Err(SimFail::Fault(f)),
         }
     }
@@ -1326,7 +1340,7 @@ impl SuccChecks for SimStep<'_, '_> {
     fn action_properties(&mut self) -> Result<(), SimFail> {
         match check_action_props(self.m, self.props, self.cur, self.next, self.level) {
             Ok(None) => Ok(()),
-            Ok(Some((k, breach))) => Err(SimFail::ActionProperty(k, breach)),
+            Ok(Some((k, breach))) => Err(SimFail::Property(k, breach)),
             Err(f) => Err(SimFail::Fault(f)),
         }
     }
@@ -1399,7 +1413,7 @@ fn step_failure(
                 ),
             }
         }
-        SimFail::ActionProperty(k, breach) => {
+        SimFail::Property(k, breach) => {
             let name = props.action_props[k].name.clone();
             match breach {
                 PropBreach::False => (
@@ -1424,8 +1438,8 @@ fn step_failure(
                 }
             }
         }
-        SimFail::InitialProperty(..) | SimFail::Fault(_) => {
-            unreachable!("initial property and refusal faults stop before step reporting")
+        SimFail::Fault(_) => {
+            unreachable!("refusal faults stop before step reporting")
         }
     })
 }
