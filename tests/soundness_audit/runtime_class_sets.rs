@@ -475,8 +475,7 @@ fn a_folded_condition_keeps_the_order_of_the_arm_it_picks() {
 /// TLC 2026.11.28 under `-maxSetSize 10` stops with exit 75 building the 11 members of
 /// `seen \cup {11}` before a later conjunct disables the step, whether or not `seen` is
 /// filtered first, and those of `1..11 \cup {}` where the interval is built at run time.
-/// The compiled checks, which cannot count a set built at run time while generating,
-/// refuse it, and the interpreter and the default check give TLC's error
+/// A cold automatic check and one after the JIT has cached the model must agree.
 #[test]
 fn a_union_past_max_set_size_is_never_passed() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -498,26 +497,27 @@ fn a_union_past_max_set_size_is_never_passed() {
             &tla,
             "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
         );
-        for (backend, exit) in [("interp", 75), ("auto", 75), ("jit", 1), ("rustc", 1)] {
+        let cache = dir.path().join(format!("cache-{name}"));
+        for backend in ["interp", "auto", "jit", "auto", "rustc"] {
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
                 .arg(&spec)
-                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env(
+                    "WARPSPEC_CACHE_DIR",
+                    if backend == "rustc" {
+                        cache_dir()
+                    } else {
+                        cache.clone()
+                    },
+                )
                 .env("WARPSPEC_NO_GPU", "1")
                 .env("WARPSPEC_CPU_BACKEND", backend)
                 .output()
                 .expect("run warpspec tlc");
             let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
             let at = format!("{name} on {backend}: {text}");
-            assert_eq!(out.status.code(), Some(exit), "{at}");
-            if exit == 75 {
-                assert!(
-                    text.contains("Attempted to construct a set with too many elements (>10)."),
-                    "{at}"
-                );
-            } else {
-                assert!(text.contains("past -maxSetSize 10"), "{at}");
-            }
+            assert_eq!(out.status.code(), Some(75), "{at}");
+            assert_union_exit(&at, &text, 75);
         }
     }
 }

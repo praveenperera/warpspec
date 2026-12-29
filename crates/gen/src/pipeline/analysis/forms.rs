@@ -1679,6 +1679,10 @@ impl<'a, 'v> Forms<'a, 'v> {
             return self.is_plain_product_expr(body, &inner, next);
         }
         match &e.kind {
+            ExprKind::If(_, yes, no) => {
+                self.is_plain_product_expr(yes, frames, next)
+                    && self.is_plain_product_expr(no, frames, next)
+            }
             ExprKind::FuncSet(d, r) => {
                 self.class(d, frames, next).reduces() == Some(true)
                     && self.class(r, frames, next).reduces() == Some(true)

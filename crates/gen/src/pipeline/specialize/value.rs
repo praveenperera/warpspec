@@ -46,7 +46,7 @@ use crate::pipeline::types::{DeclineReason, TrapReason};
 pub(super) const SEQ_ROOM: u32 = 64;
 
 /// Most members a set of functions, records or tuples may list in Init, whose walk runs once
-const INIT_LISTED: usize = 1 << 20;
+pub(super) const INIT_LISTED: usize = 1 << 20;
 
 /// TLC's error where no member of a `CHOOSE`'s set satisfies its predicate, the empty set
 /// included
@@ -217,6 +217,9 @@ impl<'a> Spec<'a> {
                 Application::Operator(OperatorCall::Local(slot, args)) => {
                     return self.call_local(slot, args, env, st, d);
                 }
+                Application::Builtin(BuiltinId::Union, [a, b]) => {
+                    self.union_value([a, b], env, st, id)?
+                }
                 Application::Builtin(b, args) => self.builtin(b, args, env, st, e)?,
                 Application::Walk | Application::Predicate | Application::Value => {
                     return unsupported("a call with no value entry");
@@ -310,7 +313,7 @@ impl<'a> Spec<'a> {
                 let k = CoreVal::Static(self.string(*n)?);
                 self.apply(r, k, id)?
             }
-            ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st)?,
+            ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false)?,
             ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st)?,
             ExprKind::Product(xs) => self.product_set(xs, id, env, st)?,
             ExprKind::Unchanged(x) => self.unchanged_value(x, env, st)?,
@@ -2438,7 +2441,22 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let binds = std::slice::from_ref(b);
-        let domain = self.value(&b.set, env, st)?;
+        if let Some(chosen) = self.uniform_choice(b, body, env, st)? {
+            return Ok(CoreVal::Static(chosen));
+        }
+        // CHOOSE requests normalized enumeration. Unlike direct assignment it
+        // forces a lazy product (or its filtered output) before the first test.
+        let domain = if let ExprKind::SetFilter(bind, pred) = &b.set.kind
+            && !self.facts.effects.at(b.set.id()).any()
+            && let Some(rows) = self.product_filter(bind, pred, env, st)?
+        {
+            self.check_listed(rows.len() as u64, id)?;
+            CoreVal::Static(self.op(self.tree.set(rows), id)?)
+        } else if let ExprKind::FuncSet(d, r) = &b.set.kind {
+            self.func_set(d, r, Some(b.set.id()), env, st, true)?
+        } else {
+            self.value(&b.set, env, st)?
+        };
         let sets = [self.enumerable(domain, id)?];
         let Some(statics) = all_static(&sets) else {
             let [domain] = sets;
@@ -2526,15 +2544,39 @@ impl<'a> Spec<'a> {
         // TLC adds a member per context to a growing vector before it normalizes them,
         // which -maxSetSize bounds even where the normalized set is small
         let listed = self.listed_contexts(st, binds, &sets, env, id)?;
-        self.lists(listed, id)?;
+        let exact = binds
+            .iter()
+            .all(|b| self.form(st, &b.set, env).lists_canonically());
+        let count = exact && listed.is_none_or(|n| n > self.input.config.max_set_size.max(10));
         let Some(statics) = all_static(&sets) else {
+            if count
+                && let [domain] = sets.as_slice()
+                && !self.facts.effects.at(body.id()).any()
+            {
+                let first = self.b.sites().len();
+                let result =
+                    self.collect_set(Collect::Map, (binds, sets.clone()), body, env, st, id)?;
+                if self.b.sites().len() == first {
+                    // A total map appends once per input, including duplicates.
+                    self.check_materialized(domain, id)?;
+                } else {
+                    self.lists(listed, id)?;
+                }
+                return Ok(result);
+            }
+            self.lists(listed, id)?;
             return self.collect_set(Collect::Map, (binds, sets), body, env, st, id);
         };
         let ctxs = self.contexts(&statics)?;
+        if !count {
+            self.lists(listed, id)?;
+        }
         let mut vs = Vec::with_capacity(ctxs.len());
         for ctx in ctxs {
             let benv = self.bind_context(binds, &ctx, env, id)?;
             vs.push(self.value(body, &benv, st)?);
+            // ValueVec grows after evaluating the body, before deduplication.
+            self.check_listed(vs.len() as u64, id)?;
         }
         let sort = sorts::join_all(vs.iter().map(sorts::of));
         self.compared(&sort, &sort, id, |s| {
@@ -2622,6 +2664,8 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(body.id());
         let mut keyed: Vec<(CanonValue, CoreVal)> = Vec::new();
+        let base = self.entries;
+        let mut total = Some(0u64);
         for ctx in self.contexts(statics)? {
             let benv = self.bind_context(binds, &ctx, env, id)?;
             let key = match <[CanonValue; 1]>::try_from(ctx) {
@@ -2629,9 +2673,15 @@ impl<'a> Spec<'a> {
                 // several bounds key the function by the tuple of their members
                 Err(ks) => self.op(self.tree.seq(ks), id)?,
             };
+            // Sibling keys do not receive one another's results as operands.
+            // Preserve all their entries for later consumers of the function.
+            self.entries = base;
             let v = self.raising(raising, |s| s.value(body, &benv, st))?;
+            total = total.and_then(|n| n.checked_add(self.entries - base));
             keyed.push((key, v));
         }
+        self.entries = base;
+        self.lists(total, id)?;
         self.make_function(keyed, id)
     }
 
@@ -2746,6 +2796,90 @@ impl<'a> Spec<'a> {
         ))
     }
 
+    /// For a pointwise constraint on a function, the lexicographically first
+    /// solution uses the first admissible range element at every key. Check the
+    /// full normalization cost before skipping any rows of the function set.
+    fn uniform_choice(
+        &mut self,
+        bind: &'a Bind,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<CanonValue>> {
+        let ExprKind::FuncSet(dom, rng) = &bind.set.kind else {
+            return Ok(None);
+        };
+        let ExprKind::Quant(true, keys, test) = &body.kind else {
+            return Ok(None);
+        };
+        let [key] = keys.as_slice() else {
+            return Ok(None);
+        };
+        // The only free input of this test must be f[k]. In particular the
+        // predicate cannot relate different keys, fail on a later value, or
+        // observe how often we evaluate it.
+        let ExprKind::Eq(lhs, rhs) = &test.kind else {
+            return Ok(None);
+        };
+        let ExprKind::Builtin(BuiltinId::Cardinality, args) = &lhs.kind else {
+            return Ok(None);
+        };
+        let [arg] = args.as_slice() else {
+            return Ok(None);
+        };
+        let ExprKind::App(f, index) = &arg.kind else {
+            return Ok(None);
+        };
+        let [k] = index.as_slice() else {
+            return Ok(None);
+        };
+        if bind.tuple
+            || key.tuple
+            || !matches!(f.kind, ExprKind::Local(LocalSlot { depth: 1, idx: 0 }))
+            || !matches!(k.kind, ExprKind::Local(LocalSlot { depth: 0, idx: 0 }))
+            || !matches!(rhs.kind, ExprKind::Lit(Literal::Int(_)))
+            || !matches!((&dom.kind, &key.set.kind), (ExprKind::Const(a), ExprKind::Const(b)) if a == b)
+            || !matches!(&rng.kind, ExprKind::Builtin(BuiltinId::Subset, xs)
+                if matches!(xs.as_slice(), [x] if matches!(x.kind, ExprKind::Const(_))))
+            || !self.enumerates_distinct(st, &bind.set, env)
+        {
+            return Ok(None);
+        }
+        let id = Some(bind.set.id());
+        let domain = self.value(dom, env, st)?;
+        let range = self.value(rng, env, st)?;
+        let (CoreVal::Static(d), CoreVal::Static(r)) = (domain, range) else {
+            return unsupported("a pointwise choice with dynamic bounds");
+        };
+        let keys = self.set_members(&d, id)?;
+        let values = self.set_members(&r, id)?;
+        let count = u32::try_from(keys.len())
+            .ok()
+            .and_then(|n| (values.len() as u64).checked_pow(n));
+        if let Some(n) = count {
+            self.check_listed(n, id)?;
+        } else {
+            self.lists(None, id)?;
+        }
+        for value in values {
+            let graph = keys.iter().map(|k| (k.clone(), value.clone())).collect();
+            let candidate = self.op(self.tree.function(graph), id)?;
+            let at = self.bind_context(
+                std::slice::from_ref(bind),
+                std::slice::from_ref(&candidate),
+                env,
+                id,
+            )?;
+            let holds = self.truth(body, &at, st, "a CHOOSE predicate")?;
+            match static_bool(&holds) {
+                Some(true) => return Ok(Some(candidate)),
+                Some(false) => {}
+                None => return unsupported("a dynamic pointwise choice"),
+            }
+        }
+        self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id)
+    }
+
     /// A set of functions `[d -> r]`, evaluating domain and range once in order
     fn func_set(
         &mut self,
@@ -2754,6 +2888,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         env: &Env<'a>,
         st: &St,
+        normalize: bool,
     ) -> R<CoreVal> {
         let dom = self.value(d, env, st)?;
         let rng = self.value(r, env, st)?;
@@ -2770,6 +2905,17 @@ impl<'a> Spec<'a> {
         let rng = self.enumerable(rng, id)?;
         if let (CoreVal::Static(dc), CoreVal::Static(rc)) = (&dom, &rng) {
             let keys = self.set_members(dc, id)?.to_vec();
+            if normalize
+                && self.form(st, d, env).reduces() == Some(true)
+                && self.form(st, r, env).reduces() == Some(true)
+            {
+                let n = self.set_members(rc, id)?.len() as u64;
+                if let Ok(power) = u32::try_from(keys.len())
+                    && let Some(count) = n.checked_pow(power)
+                {
+                    self.check_listed(count, id)?;
+                }
+            }
             let choices = vec![rc.clone(); keys.len()];
             return self
                 .build_static_product(keys, choices, "a set of functions", id)

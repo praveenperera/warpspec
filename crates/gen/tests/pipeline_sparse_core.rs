@@ -332,7 +332,7 @@ fn set_maps_and_unions_bound_the_members_built_before_normalizing() {
 Next == s' = s
 Inv == Cardinality({x % 2 : x \in s, y \in s}) = 2",
             true,
-            false,
+            true,
         ),
         (
             r"Init == s = {{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}}
@@ -374,7 +374,12 @@ Inv == Cardinality({x % 2 : x \in s, y \in s}) = 2",
                 assert!(compiled, "{body}");
                 let m = p.lir().unwrap();
                 let jit = CompiledModel::compile(m).unwrap();
-                assert_eq!(jit.invariants_hold(&m.meta.init), 0, "{body}");
+                let expected = if tlc_raises {
+                    m.meta.inv_eval_error | 1
+                } else {
+                    0
+                };
+                assert_eq!(jit.invariants_hold(&m.meta.init), expected, "{body}");
             }
             Err(pipeline::CompileError::Compile(LowerError::Declined(
                 DeclineReason::UnboundedSet {
@@ -625,7 +630,7 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..8",
             r"Cardinality(s \cup s) = 8".to_string(),
             false,
-            Built::Declines(Some(16)),
+            Built::Compiles,
         ),
         (
             "1..3",
