@@ -64,20 +64,40 @@ fn check_steps<'a>(dir: &Path, cases: impl IntoIterator<Item = Step<'a>>) {
     }
 }
 
+fn check_opaque_function(dir: &Path, name: &str, tla: &str, cfg: &str, want: Answer) {
+    use crate::gen_error_class::{check_every_mode, forced_run};
+
+    check_every_mode(dir, name, tla, cfg, |at, code, v| {
+        if forced_run(at) {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            for key in ["stats", "stopped_bfs", "compiled_bfs", "trace", "violation"] {
+                assert!(v[key].is_null(), "{at}: {v}");
+            }
+            assert_eq!(v["prints"], json!([]));
+        } else {
+            assert_answer(at, code, v, &want);
+        }
+    });
+    // also require the right answer when automatic selection starts without tier zero
+    let (spec, conf) = write_spec(dir, name, tla, cfg);
+    let (code, v) = crate::support::check(&spec, &conf, "auto", &[]);
+    assert_answer(name, code, &v, &want);
+}
+
 /// A state-level FALSE fails on the initial state. Only the constant form fails at startup
 #[test]
 fn conversion_changes_the_domain_test_and_lookup_key() {
-    use crate::gen_error_class::{check_every_mode, forced_run};
-
     let dir = tempfile::tempdir().unwrap();
     let state = [json!({"x":"0"})];
     let pass = Answer::passed((1, 2, 1));
     enum Startup<'a> {
         Opaque(Answer<'a>),
-        Converted(Answer<'a>),
         False,
     }
-    use Startup::{Converted, False, Opaque};
+    use Startup::{False, Opaque};
 
     let subset = "CONSTANT m\nF == [s \\in SUBSET {1} |-> 0]";
     let functions = r"F == [s \in [{1} -> {0}] |-> ToString(DOMAIN s)]";
@@ -95,7 +115,7 @@ fn conversion_changes_the_domain_test_and_lookup_key() {
             subset,
             model,
             r"F = F /\ m \notin DOMAIN F",
-            Converted(pass),
+            Opaque(pass),
         ),
         (
             "Funcs",
@@ -123,22 +143,85 @@ fn conversion_changes_the_domain_test_and_lookup_key() {
             "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\n{def}\nInit == x = 0\nNext == x' = x\nInv == {inv}\n====\n"
         );
         let cfg = format!("INIT Init\nNEXT Next\n{cfg}\nINVARIANT Inv\n");
-        check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| match &startup {
-            Opaque(_) if forced_run(at) => {
-                assert_eq!(code, Some(1), "{at}: {v}");
-                assert_eq!(v["result"], "stopped");
-                assert_eq!(v["error"]["kind"], "generation");
-                assert_eq!(v["error"]["reason"], "unsupported");
-                assert!(v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null());
-                assert_eq!(v["prints"], json!([]));
-            }
-            Opaque(want) | Converted(want) => assert_answer(at, code, v, want),
+        match startup {
+            Opaque(want) => check_opaque_function(dir.path(), name, &tla, &cfg, want),
             False => {
-                assert_eq!(code, Some(151), "{at}: {v}");
-                assert_eq!(v["error"]["kind"], "config");
-                assert!(v["stats"].is_null() && v["trace"].is_null());
+                crate::gen_error_class::check_every_mode(
+                    dir.path(),
+                    name,
+                    &tla,
+                    &cfg,
+                    |at, code, v| {
+                        assert_eq!(code, Some(151), "{at}: {v}");
+                        assert_eq!(v["error"]["kind"], "config");
+                        assert!(v["stats"].is_null() && v["trace"].is_null());
+                    },
+                );
             }
-        });
+        }
+    }
+}
+
+/// Filtering the converted domain tests the second key even though the first one matches.
+/// Unfolding F back to its constructor would skip the division by zero
+#[test]
+fn startup_conversion_survives_automatic_backend_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let filter = r"{} \in {s \in DOMAIN F : IF s = {} THEN TRUE ELSE 1 \div 0 = 0}";
+    let initial = format!(r"x = 0 /\ ({filter})");
+    let action = format!(r"x' = x /\ ({filter})");
+    let delayed = format!(r"x < 29999 \/ ({filter})");
+    let trace: Vec<_> = (0..30_000).map(|x| json!({"x": x.to_string()})).collect();
+    let stutter = "x' = x";
+    let pass = Answer::passed((1, 2, 1));
+    for (name, next, inv, view, want) in [
+        (
+            "FilterOverConvertedDomShort",
+            stutter,
+            initial.as_str(),
+            None,
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
+        ),
+        (
+            "FilterOverConvertedDomNext",
+            action.as_str(),
+            "x = 0",
+            None,
+            Answer::error(255, "next_evaluation", (1, 1, 1), &trace[..1]),
+        ),
+        (
+            "AutoConvertedDomBug",
+            r"x < 30000 /\ x' = x + 1",
+            delayed.as_str(),
+            None,
+            Answer::invariant_error(76, "Inv", (30_000, 30_000, 30_000), &trace),
+        ),
+        (
+            "AssumeConvDomModel",
+            stutter,
+            r"x = 0 /\ m \notin DOMAIN F",
+            None,
+            pass,
+        ),
+        ("CompareConverted", stutter, r"x = 0 /\ F = F", None, pass),
+        (
+            "AssumeConvDomView",
+            "x' = 1",
+            "x <= 1",
+            Some(r"V == <<x, m \in DOMAIN F>>"),
+            Answer::passed((2, 3, 2)),
+        ),
+    ] {
+        let (definition, option) = view.map_or(("", ""), |v| (v, "VIEW V"));
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANT m\nVARIABLE x\n\
+             F == [s \\in SUBSET {{1}} |-> 0]\nASSUME F = F\nInit == x = 0\n\
+             Next == {next}\nInv == {inv}\n{definition}\n====\n"
+        );
+        let cfg = format!(
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT m = m\nCHECK_DEADLOCK FALSE\n{option}\n"
+        );
+        check_opaque_function(dir.path(), name, &tla, &cfg, want);
     }
 }
 

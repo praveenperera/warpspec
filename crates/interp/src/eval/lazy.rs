@@ -742,9 +742,7 @@ impl<'p> Machine<'p> {
         let mut indexed = true;
         for set in &pending.entry().sets {
             value::visit_lazy_values(set, &mut |l| {
-                if matches!(&**l, Lazy::Cup(..) | Lazy::Union(_) | Lazy::Unreduced(..)) {
-                    indexed = false;
-                }
+                indexed &= !value::unstable_walk(l);
             });
         }
         let built = self.build_graph(pending)?;

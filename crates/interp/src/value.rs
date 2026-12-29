@@ -54,6 +54,19 @@ pub(crate) fn can_reuse(v: &Value) -> bool {
     stable
 }
 
+/// Whether listing this set can change the order or multiplicity of its keys
+pub(crate) fn unstable_walk(set: &Lazy) -> bool {
+    matches!(
+        set,
+        Lazy::Union(_)
+            | Lazy::Perms(_)
+            | Lazy::Cup(..)
+            | Lazy::Filter(_)
+            | Lazy::FailedFilter(..)
+            | Lazy::Unreduced(..)
+    )
+}
+
 /// Only reuse a completed walk with stable enumeration order and no lazy
 /// objects in its output. A union can lose duplicates when TLC lists it
 pub(crate) fn can_reuse_filter(base: &Value, xs: &Items<Value>) -> bool {
@@ -68,13 +81,7 @@ pub(crate) fn can_reuse_filter(base: &Value, xs: &Items<Value>) -> bool {
                     Lazy::Unreduced(items, _, Origin::Enum) => {
                         items.len() <= 1 || l.sorted_literal().is_some()
                     }
-                    Lazy::Union(_)
-                    | Lazy::Perms(_)
-                    | Lazy::Cup(..)
-                    | Lazy::Filter(_)
-                    | Lazy::FailedFilter(..)
-                    | Lazy::Unreduced(..) => false,
-                    _ => true,
+                    set => !unstable_walk(set),
                 },
                 _ => true,
             };

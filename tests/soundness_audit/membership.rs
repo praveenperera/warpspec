@@ -1519,13 +1519,12 @@ fn lazy_except_uses_the_application_key() {
         )
     };
     let (tla, cfg) = case.spec();
-    let why = audit::Refusals {
-        compiled: MIXED,
-        ..audit::Refusals::same(Stop::Runner(
-            "an error in selecting a model value from a lazy function, which TLC evaluates only where it is used: Attempted to check if the non-enumerable value m is element of {{}, {1}}",
-        ))
-    };
-    why.check(dir.path(), case.name, &tla, &cfg);
+    let trace = [json!({"v":"0"}), json!({"v":"1"})];
+    let want = audit::Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+    declined(dir.path(), case.name, &tla, &cfg, MIXED, want);
+    let (spec, conf) = write_spec(dir.path(), case.name, &tla, &cfg);
+    let (code, v) = crate::support::check(&spec, &conf, "auto", &[]);
+    audit::assert_answer(case.name, code, &v, &want);
     declined_step(
         dir.path(),
         Step {
