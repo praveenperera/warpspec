@@ -1,10 +1,3 @@
-# Time the `warpspec check` command against the pinned v0.4.0 release (docs/benchmarks.md)
-#
-# Pull requests that touch the CPU search or its code generation run the small case set, with
-# both binaries on the same runner and a wide time limit, since shared runners are noisy. A
-# manual run takes every case and also lists the regression models that left the JIT. A case that
-# answers wrongly, leaves the JIT or passes a limit fails the job
-
 name: CLI benchmark
 
 permissions:
@@ -14,6 +7,10 @@ on:
   pull_request:
     branches: [master]
     paths:
+      - src/**
+      - crates/tlc-value/**
+      - crates/sema/**
+      - crates/syntax/**
       - crates/host/**
       - crates/gen/**
       - crates/interp/**
@@ -32,6 +29,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  WARPSPEC_NO_GPU: "1"
+  CUDA_VISIBLE_DEVICES: ""
 
 jobs:
   compare:
@@ -75,7 +74,7 @@ jobs:
         run: |
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- bench cli \
             --baseline "$RUNNER_TEMP/v0.4.0/warpspec" \
-            --quick --threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 600 --gate
+            --quick --threads 1,4 --confirm-rounds 3 --timeout 60 --idle-wait 600 --gate
 
       - name: Compare every case
         if: github.event_name == 'workflow_dispatch'

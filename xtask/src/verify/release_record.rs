@@ -2296,18 +2296,10 @@ mod tests {
 
     /// A corpus model the Examples oracle records no TLC success for
     fn unjudged_model() -> &'static str {
-        let oracle: BTreeSet<&str> = include_str!("../../../results/examples-oracle.tsv")
-            .lines()
-            .filter_map(|l| l.split('\t').next())
-            .collect();
-        include_str!("../../../results/examples-models.tsv")
-            .lines()
-            .filter_map(|l| {
-                let mut fields = l.split('\t');
-                let cfg = fields.nth(1)?;
-                (fields.next()? == "exhaustive search" && !oracle.contains(cfg)).then_some(cfg)
-            })
-            .next()
+        summaries::oracles()
+            .unwrap()
+            .into_iter()
+            .find_map(|(cfg, row)| row.success().is_none().then_some(cfg))
             .unwrap()
     }
 
@@ -2527,12 +2519,9 @@ mod tests {
         let rows = v["summaries"]["corpus"]["cpu"]["rows"]
             .as_object_mut()
             .unwrap();
-        let oracle: BTreeSet<&str> = include_str!("../../../results/examples-oracle.tsv")
-            .lines()
-            .filter_map(|l| l.split('\t').next())
-            .collect();
+        let oracle = summaries::oracles().unwrap();
         for (name, pair) in rows.iter_mut() {
-            if oracle.contains(name.as_str()) {
+            if oracle[name.as_str()].success().is_some() {
                 pair["baseline"] = json!("timeout");
                 pair["candidate"] = json!("timeout");
             }

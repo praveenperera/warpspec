@@ -160,6 +160,7 @@ pub fn corpus_runs() -> Value {
         include_str!("../../../results/examples-oracle.tsv")
             .lines()
             .skip(1)
+            .filter(|l| l.split('\t').nth(5) == Some("success"))
             .map(|l| {
                 let f: Vec<_> = l.split('\t').collect();
                 (

@@ -793,7 +793,6 @@ impl Corpus {
             invalid("unexpected Examples or previous release revision".into());
         }
         let oracles = oracles()?;
-        let models = models(MODELS)?;
         for (config, runs) in self.configs() {
             let label = config.label();
             if runs.requested != config.requested() {
@@ -801,7 +800,12 @@ impl Corpus {
                     "{label} corpus runs record another requested backend"
                 ));
             }
-            if !runs.rows.keys().eq(models.keys()) {
+            if !runs
+                .rows
+                .keys()
+                .map(String::as_str)
+                .eq(oracles.keys().copied())
+            {
                 invalid(format!("incomplete {label} corpus inventory"));
             }
             let verified = runs.judge(config, &oracles, invalid);
@@ -830,13 +834,17 @@ impl CorpusRuns {
     fn judge(
         &self,
         config: CorpusConfig,
-        oracles: &BTreeMap<&str, Totals>,
+        oracles: &BTreeMap<&str, OracleResult>,
         invalid: &mut impl FnMut(String),
     ) -> u64 {
         let label = config.label();
         let mut verified = 0;
         for (name, pair) in &self.rows {
-            match judge_pair(config, pair, oracles.get(name.as_str())) {
+            let Some(result) = oracles.get(name.as_str()) else {
+                invalid(format!("{label} unknown corpus model {name}"));
+                continue;
+            };
+            match judge_pair(config, pair, result.success()) {
                 Ok(ok) => verified += u64::from(ok),
                 Err(why) => invalid(format!("{label} corpus answer for {name}: {why}")),
             }
@@ -845,22 +853,69 @@ impl CorpusRuns {
     }
 }
 
-/// The Examples oracle's TLC totals by cfg
-fn oracles() -> Result<BTreeMap<&'static str, Totals>> {
+#[derive(Debug)]
+pub(super) enum OracleResult {
+    Success(Totals),
+    SafetyFailure,
+    LivenessFailure,
+    Error,
+    Unsupported,
+    Timeout,
+}
+
+impl OracleResult {
+    pub(super) fn success(&self) -> Option<&Totals> {
+        match self {
+            Self::Success(totals) => Some(totals),
+            Self::SafetyFailure
+            | Self::LivenessFailure
+            | Self::Error
+            | Self::Unsupported
+            | Self::Timeout => None,
+        }
+    }
+}
+
+pub(super) fn oracles() -> Result<BTreeMap<&'static str, OracleResult>> {
+    parse_oracles(ORACLE)
+}
+
+fn parse_oracles(tsv: &str) -> Result<BTreeMap<&str, OracleResult>> {
+    let mut lines = tsv.lines();
+    if lines.next() != Some("cfg\tdistinct\ttotal\tdepth\truntime\tresult\tworkers") {
+        bail!("unexpected Examples oracle header");
+    }
     let mut oracles = BTreeMap::new();
-    for line in ORACLE.lines().skip(1) {
+    for line in lines {
         let fields: Vec<_> = line.split('\t').collect();
-        let [cfg, distinct, generated, depth, _, "success", _] = fields.as_slice() else {
-            bail!("malformed Examples oracle row: {line}");
+        let [cfg, distinct, generated, depth, runtime, result, "1"] = fields.as_slice() else {
+            bail!("malformed single-worker Examples oracle row: {line}");
         };
-        oracles.insert(
-            *cfg,
-            Totals::Counts(Counts {
-                distinct: distinct.parse()?,
-                generated: generated.parse()?,
-                depth: depth.parse()?,
-            }),
-        );
+        let outcome = match (*result, *distinct, *generated, *depth) {
+            ("success", distinct, generated, depth) => {
+                OracleResult::Success(Totals::Counts(Counts {
+                    distinct: distinct.parse()?,
+                    generated: generated.parse()?,
+                    depth: depth.parse()?,
+                }))
+            }
+            ("safety failure", "", "", "") => OracleResult::SafetyFailure,
+            ("liveness failure", "", "", "") => OracleResult::LivenessFailure,
+            ("error", "", "", "") => OracleResult::Error,
+            ("unsupported", "", "", "") => OracleResult::Unsupported,
+            ("timeout", "", "", "") => OracleResult::Timeout,
+            _ => bail!("inconsistent Examples oracle result: {line}"),
+        };
+        if runtime.is_empty() || oracles.insert(*cfg, outcome).is_some() {
+            bail!("missing runtime or duplicate Examples oracle row: {line}");
+        }
+    }
+    if !oracles
+        .keys()
+        .copied()
+        .eq(models(MODELS)?.keys().map(String::as_str))
+    {
+        bail!("Examples oracle differs from the exhaustive model inventory");
     }
     Ok(oracles)
 }
@@ -917,5 +972,76 @@ pub(super) fn judge_pair(
             Err("the baseline's answer was lost to a timeout".into())
         }
         Judgment::Refused | Judgment::Unanswered | Judgment::Deviation => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_oracle_has_every_exhaustive_model_once() {
+        let rows = oracles().unwrap();
+        assert_eq!(rows.len(), 191);
+        for (cfg, distinct, generated, depth) in [
+            ("byzpaxos/VoteProof", 6962, 318877, 14),
+            ("Prisoners_Single_Switch/PrisonerLightUnknown", 62, 188, 10),
+            ("SpanningTree/SpanTree", 1236, 10278, 5),
+            ("braf/BufferedRandomAccessFile", 3316, 128581, 10),
+            ("MultiCarElevator/ElevatorLivenessMedium", 4122, 14296, 36),
+            ("MultiCarElevator/ElevatorLivenessLarge", 50653, 230899, 39),
+            (
+                "MultiCarElevator/ElevatorSafetyMedium",
+                17997111,
+                120792180,
+                54,
+            ),
+            (
+                "MultiCarElevator/ElevatorSafetyLarge",
+                59007145,
+                545537067,
+                44,
+            ),
+            ("allocator/SchedulingAllocator", 1690, 5854, 7),
+            ("ewd998/EWD998ChanTrace", 659, 11171, 655),
+            ("ewd998/SmokeEWD998_SC", 0, 0, 0),
+            ("MultiCarElevator/ElevatorSafetySmall", 4122, 14296, 36),
+            ("btree/kvstore", 2641, 28585, 9),
+            ("ewd840/EWD840", 302, 2001, 9),
+            (
+                "SpecifyingSystems/AdvancedExamples/MCInnerSerial",
+                195,
+                6181,
+                5,
+            ),
+            ("KeyValueStore/MCKVsnap", 32293, 63082, 13),
+        ] {
+            assert_eq!(
+                rows[format!("specifications/{cfg}.cfg").as_str()].success(),
+                Some(&Totals::Counts(Counts {
+                    distinct,
+                    generated,
+                    depth
+                })),
+                "{cfg}"
+            );
+        }
+        assert!(matches!(
+            rows["specifications/DieHard/MCDieHardest.cfg"],
+            OracleResult::SafetyFailure
+        ));
+        assert!(matches!(
+            rows["specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg"],
+            OracleResult::LivenessFailure
+        ));
+        assert!(matches!(
+            rows["specifications/ewd998/EWD998.cfg"],
+            OracleResult::Timeout
+        ));
+        let first = ORACLE.lines().nth(1).unwrap();
+        assert!(parse_oracles(&ORACLE.replacen(&format!("{first}\n"), "", 1)).is_err());
+        assert!(parse_oracles(&format!("{ORACLE}{first}\n")).is_err());
+        assert!(parse_oracles(&ORACLE.replacen("\tsuccess\t1", "\ttimeout\t1", 1)).is_err());
+        assert!(parse_oracles(&ORACLE.replacen("\tsuccess\t1", "\tsuccess\t4", 1)).is_err());
     }
 }
