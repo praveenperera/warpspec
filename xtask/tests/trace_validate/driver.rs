@@ -259,6 +259,57 @@ Live == <>[][x'=x]_x"
 
 #[test]
 #[ignore = "requires pinned TLC"]
+fn only_repeatable_searches_can_refute_a_trace_without_a_witness() {
+    let probe = |declarations: &str, predicate: &str| {
+        Counter::with_spec(
+            "Probe",
+            &format!(
+                "---- MODULE Probe ----
+EXTENDS Integers, TLC
+VARIABLE x
+R == RandomElement(1..1000)
+{declarations}
+Init == x = 0
+Next == x' = 1
+Inv == {predicate}
+====\n"
+            ),
+            CFG,
+        )
+    };
+    let report = inv(&["0", "1"]);
+    for (declarations, predicate) in [
+        ("", "x = 1 => R > 0"),
+        ("ASSUME R = 0", "x = 0"),
+        ("", r#"TLCGet("level") < 4 /\ (x = 1 => R > 0)"#),
+        ("", r#"x = 1 => TLCGet("duration") >= 0"#),
+        ("Env == INSTANCE IOUtils", "x = 1 => Env!IOEnv = Env!IOEnv"),
+    ] {
+        let c = probe(declarations, predicate);
+        let row = c.check(&report);
+        assert_eq!(row.verdict, RowVerdict::Unavailable, "{}", row.detail);
+        assert!(
+            row.detail.contains("random choices or external inputs"),
+            "{}",
+            row.detail
+        );
+        assert!(!c.dir.path().join("oracle-cache").exists());
+    }
+    let exact = probe("", "x = 1 => R = 0");
+    assert_pass(&exact.check(&report));
+    assert!(!exact.dir.path().join("oracle-cache").exists());
+    assert_fail(
+        &probe("", r#"TLCGet("level") < 4"#).check(&report),
+        "TLC completed the search without a violation",
+    );
+    assert_fail(
+        &probe("ASSUME FALSE", "x = 0").check(&report),
+        "TLC rejected the model",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
 fn only_exact_search_witnesses_can_depend_on_history() {
     for (modules, init, next, inv_body) in [
         ("TLC", "x = 0", "x' = x+1", r#"TLCGet("level") < 3"#),

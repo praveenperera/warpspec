@@ -215,7 +215,9 @@ impl ResultRecord {
         } = self;
         let completed = success && ec == 0 && exit == 0;
         if completed && failure.is_none() && continued.is_empty() {
-            return Search::NoError;
+            return Search::NoError {
+                dependency: traits.dependency,
+            };
         }
         if claim.continued
             && let Some(found) = continued.into_iter().find(|f| *f == claim.failure)
@@ -230,6 +232,7 @@ impl ResultRecord {
             return Search::Rejected {
                 code: ec,
                 detail: format!("TLC rejected the model (exit {exit})"),
+                dependency: traits.dependency,
             };
         }
         if let Some(candidate) = initialization {
@@ -320,6 +323,7 @@ impl<'a> Driver<'a> {
             |out| {
                 serde_json::from_str::<ResultRecord>(&out.stdout).is_ok_and(|r| {
                     r.exit == out.exit_code
+                        && r.traits.dependency.repeatable()
                         && (r.rejected
                             || r.success
                             || r.failure.is_some()
@@ -438,7 +442,7 @@ mod tests {
     fn unreadable_search_values_are_not_trace_mismatches() {
         let record = serde_json::json!({
             "ec":2110, "exit":12, "tlcSuccess":false, "rejected":false,
-            "traits":{"history_dependent":false,"reduced_search":false},
+            "traits":{"dependency":"Pure","reduced_search":false},
             "continued":[], "failure":{"kind":"Invariant","name":"Inv"},
             "trace":{"steps":[{"state":{"x":"SUBSET (1.."},"labels":[]}]}
         });
@@ -467,7 +471,7 @@ mod tests {
         let other = serde_json::json!({"kind":"Invariant","name":"InvA"});
         let mut data = serde_json::json!({
             "ec":0, "exit":0, "tlcSuccess":true, "rejected":false,
-            "traits":{"history_dependent":false,"reduced_search":false},
+            "traits":{"dependency":"Pure","reduced_search":false},
             "continued":[other], "failure":other,
             "trace":{"steps":[{"state":{"x":"0"},"labels":[]}]}
         });
@@ -491,7 +495,7 @@ mod tests {
         data["failure"] = serde_json::Value::Null;
         assert!(matches!(search(data.clone()), Search::Unknown { .. }));
         data["continued"] = serde_json::json!([]);
-        assert!(matches!(search(data), Search::NoError));
+        assert!(matches!(search(data), Search::NoError { .. }));
     }
 
     #[test]
@@ -507,7 +511,7 @@ mod tests {
         for (ec, exit, success) in [(0, 0, false), (999999, 255, false), (999999, 0, true)] {
             let record: ResultRecord = serde_json::from_value(
                 serde_json::json!({"ec":ec,"exit":exit,"tlcSuccess":success,"rejected":false,
-                "traits":{"history_dependent":false,"reduced_search":false},"continued":[]}),
+                "traits":{"dependency":"Pure","reduced_search":false},"continued":[]}),
             )
             .unwrap();
             assert!(matches!(record.search(&claim), Search::Unknown { .. }));
@@ -615,7 +619,10 @@ Prop == [][x' = 0]_x
                 (output.status.code(), record.exit, record.ec),
                 (Some(12), 12, 2110)
             );
-            assert!(record.traits.history_dependent);
+            assert_eq!(
+                record.traits.dependency,
+                super::super::oracle::Dependency::History
+            );
             let class = dir.path().join(CLASS);
             let mut bytes = fs::read(&class).unwrap();
             bytes[6..8].copy_from_slice(&u16::MAX.to_be_bytes());

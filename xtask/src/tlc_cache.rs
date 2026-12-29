@@ -31,7 +31,8 @@
 //! a live run, and a run whose inputs changed meanwhile is not stored. A key that cannot
 //! be computed (an unreadable file, a missing run directory) makes the run live and
 //! unstored, with a warning. A model that draws from TLC's random seed or the clock gets
-//! the draw its stored run made, which a live run could have made.
+//! the draw its stored run made, which a live run could have made. Trace validation
+//! excludes such runs from both reads and writes through its acceptance predicate.
 //!
 //! Jars and classpath directories are read once per process while their size, inode and
 //! times stay the same; one rewritten in place to the same size within a clock tick of the

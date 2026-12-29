@@ -106,6 +106,7 @@ pub enum Reason {
     UnreadableValue(String),
     Unknown(String),
     History,
+    External,
     Reduced,
     OtherFailure(String),
 }
@@ -116,6 +117,7 @@ impl std::fmt::Display for Reason {
             Self::Driver(s) | Self::Unknown(s) => f.write_str(s),
             Self::UnreadableValue(name) => write!(f, "unsupported printed TLA+ value for {name}"),
             Self::History => f.write_str("TLC needs the original search history"),
+            Self::External => f.write_str("TLC depends on random choices or external inputs"),
             Self::Reduced => f.write_str("TLC timed out with VIEW or SYMMETRY"),
             Self::OtherFailure(s) => write!(f, "TLC found a different failure: {s}"),
         }
@@ -362,9 +364,41 @@ impl Trace {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub(super) enum Dependency {
+    Pure,
+    History,
+    External,
+}
+
+impl Dependency {
+    pub(super) fn repeatable(self) -> bool {
+        match self {
+            Self::Pure | Self::History => true,
+            Self::External => false,
+        }
+    }
+
+    fn require_walkable(self) -> Result<(), Failure> {
+        match self {
+            Self::Pure => Ok(()),
+            Self::History => Err(Failure::Unavailable(Reason::History)),
+            Self::External => Err(Failure::Unavailable(Reason::External)),
+        }
+    }
+
+    fn refutation(self, detail: String) -> Failure {
+        if self.repeatable() {
+            Failure::Refuted(detail)
+        } else {
+            Failure::Unavailable(Reason::External)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub(super) struct ModelTraits {
-    pub history_dependent: bool,
+    pub dependency: Dependency,
     pub reduced_search: bool,
 }
 
@@ -380,8 +414,11 @@ pub(super) enum Search {
     Rejected {
         code: i32,
         detail: String,
+        dependency: Dependency,
     },
-    NoError,
+    NoError {
+        dependency: Dependency,
+    },
     InitializationFailed {
         candidate: InitialCandidate,
         traits: ModelTraits,
@@ -486,19 +523,21 @@ fn decide(
     walk: impl FnOnce() -> Result<(ModelTraits, Walk), Failure>,
 ) -> Verdict {
     let searched = match search {
-        Search::Rejected { code, detail } => {
-            return Err(Failure::Refuted(format!("{detail} [EC {code}]")));
+        Search::Rejected {
+            code,
+            detail,
+            dependency,
+        } => {
+            return Err(dependency.refutation(format!("{detail} [EC {code}]")));
         }
-        Search::NoError => {
-            return Err(Failure::Refuted(
-                "TLC completed the search without a violation".into(),
-            ));
+        Search::NoError { dependency } => {
+            return Err(
+                dependency.refutation("TLC completed the search without a violation".into())
+            );
         }
         Search::Unknown { reason } => return Err(Failure::Unavailable(Reason::Unknown(reason))),
         Search::InitializationFailed { candidate, traits } => {
-            if traits.history_dependent {
-                return Err(Failure::Unavailable(Reason::History));
-            }
+            traits.dependency.require_walkable()?;
             let (traits, result) = walk()?;
             let ordinal = checked_path(traits, result)?;
             let same = match candidate {
@@ -521,9 +560,7 @@ fn decide(
             if failure == claim.failure && trace.as_ref().is_some_and(|t| t.matches(claim)) {
                 return Ok(claim.confirmed());
             }
-            if traits.history_dependent {
-                return Err(Failure::Unavailable(Reason::History));
-            }
+            traits.dependency.require_walkable()?;
             Some(failure)
         }
         Search::TimedOut => None,
@@ -541,9 +578,7 @@ fn decide(
 }
 
 fn checked_path(traits: ModelTraits, walk: Walk) -> Result<NonZeroUsize, Failure> {
-    if traits.history_dependent {
-        return Err(Failure::Unavailable(Reason::History));
-    }
+    traits.dependency.require_walkable()?;
     match walk {
         Walk::Contradicts { fault, reason } => {
             Err(Failure::Refuted(format!("{reason} ({fault:?})")))
@@ -619,7 +654,7 @@ mod tests {
     #[test]
     fn exact_history_match_needs_no_walk_but_an_unattributed_lasso_does() {
         let traits = ModelTraits {
-            history_dependent: true,
+            dependency: Dependency::History,
             reduced_search: true,
         };
         let claim = Claim {
@@ -663,7 +698,7 @@ mod tests {
             Err(Failure::Unavailable(Reason::History))
         );
         let pure = ModelTraits {
-            history_dependent: false,
+            dependency: Dependency::Pure,
             ..traits
         };
         assert_eq!(

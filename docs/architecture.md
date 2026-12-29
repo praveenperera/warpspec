@@ -970,7 +970,9 @@ With `--continue`, TLC can exit successfully after reporting violations. Replay 
 
 For a WarpSpec encoding overflow, TLC checks only the path to the reported state and the checks before it. TLC does not use WarpSpec's encoding, so it need not fail at that state or anywhere else.
 
-A valid alternative path confirms the same failure, not a different failure found elsewhere. A timeout can still yield confirmation from the walk unless the model uses `VIEW` or `SYMMETRY`. For models that use search history, random choices or external state, only the original search witness can confirm the report. Missing evidence and unsupported evaluations are not refutations.
+A valid alternative path confirms the same failure, not a different failure found elsewhere. A timeout can still yield confirmation from the walk unless the model uses `VIEW` or `SYMMETRY`. For models that use search history, random choices or external state, only the original search witness can confirm the report.
+
+A completed search without a violation can refute a claim that depends on deterministic search history, such as `TLCGet("level")`. With random choices or external inputs, a different run can succeed or fail an `ASSUME` even when the reported trace is valid. In those cases replay reports `UNAVAILABLE` and does not reuse or store the search result. Missing evidence and unsupported evaluations are not refutations.
 
 Each row in `results/gen/trace-validate.tsv` gives the config, claim, length, verdict and detail. `PASS` means TLC confirmed the witness. `FAIL` means the report was malformed, refuted or missing a required trace. `UNAVAILABLE` means the check was inconclusive. `SKIP` means no trace was required or the manifest permits that specific missing trace. Both `FAIL` and `UNAVAILABLE` make the command exit unsuccessfully. Diagnostics are under `target/trace-validate/`.
 

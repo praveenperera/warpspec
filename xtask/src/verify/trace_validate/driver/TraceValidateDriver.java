@@ -101,7 +101,8 @@ public final class TraceValidateDriver {
     }
     record Step(Map<String, String> state, List<String> labels) {}
     record Trace(List<Step> steps, Integer back, List<String> closing) {}
-    record Traits(boolean history_dependent, boolean reduced_search) {}
+    enum Dependency { Pure, History, External }
+    record Traits(Dependency dependency, boolean reduced_search) {}
     sealed interface InitialCandidate {}
     record InitialState(Map<String, String> state) implements InitialCandidate {}
     record InitialOrdinal(long ordinal) implements InitialCandidate {}
@@ -211,12 +212,11 @@ public final class TraceValidateDriver {
         synchronized Search finish(int ec, AbstractChecker checker) {
             var tool = checker == null ? null : checker.tool;
             int exit = EC.ExitStatus.errorConstantToExitStatus(ec);
-            var traits = traits(tool);
-            boolean rejected = exit == EC.ExitStatus.ERROR_CONFIG_PARSE
-                    || exit == EC.ExitStatus.ERROR_SPEC_PARSE
-                    || ec == EC.TLC_ASSUMPTION_FALSE || ec == EC.TLC_ASSUMPTION_EVALUATION_ERROR
+            boolean invalidModel = exit == EC.ExitStatus.ERROR_CONFIG_PARSE || exit == EC.ExitStatus.ERROR_SPEC_PARSE
                     || ec == EC.TLC_LIVE_CANNOT_HANDLE_FORMULA || ec == EC.TLC_LIVE_WRONG_FORMULA_FORMAT
                     || ec == EC.TLC_LIVE_ENCOUNTERED_ACTIONS;
+            var traits = tool == null && invalidModel ? new Traits(Dependency.Pure, false) : traits(tool);
+            boolean rejected = invalidModel || ec == EC.TLC_ASSUMPTION_FALSE || ec == EC.TLC_ASSUMPTION_EVALUATION_ERROR;
             InitialCandidate initialization = null;
             if (failure == null && initializing && checker != null && exit == EC.ExitStatus.FAILURE_SPEC_EVAL) {
                 if (initial != null) {
@@ -272,13 +272,13 @@ public final class TraceValidateDriver {
     }
 
     private static Traits traits(ITool tool) {
-        if (tool == null) return new Traits(true, true);
+        if (tool == null) return new Traits(Dependency.External, true);
         var config = tool.getModelConfig();
         boolean reduced = !config.getView().isEmpty() || !config.getSymmetry().isEmpty();
         try {
-            return new Traits(new Dependencies(tool).historyDependent(), reduced);
+            return new Traits(new Dependencies(tool).classify(), reduced);
         } catch (RuntimeException | AssertionError unknown) {
-            return new Traits(true, reduced);
+            return new Traits(Dependency.External, reduced);
         }
     }
 
@@ -291,10 +291,11 @@ public final class TraceValidateDriver {
         private final ITool tool;
         private final Deque<SemanticNode> pending = new ArrayDeque<>();
         private final Set<SemanticNode> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        private Dependency dependency = Dependency.Pure;
 
         Dependencies(ITool tool) { this.tool = tool; }
 
-        boolean historyDependent() {
+        Dependency classify() {
             var init = tool.getInitStateSpec();
             for (int i = 0; i < init.size(); i++) pending.add(init.elementAt(i).pred);
             if (tool.getNextStateSpec() != null) pending.add(tool.getNextStateSpec().pred);
@@ -309,21 +310,22 @@ public final class TraceValidateDriver {
             var config = tool.getModelConfig();
             for (String name : List.of(config.getSpec(), config.getInit(), config.getNext(),
                     config.getView(), config.getSymmetry())) {
-                if (!name.isEmpty() && root(name)) return true;
+                if (!name.isEmpty() && root(name)) return Dependency.External;
             }
             for (var names : List.of(config.getProperties(), config.getInvariants(),
                     config.getConstraints(), config.getActionConstraints())) {
-                for (int i = 0; i < names.size(); i++) if (root(names.elementAt(i).toString())) return true;
+                for (int i = 0; i < names.size(); i++)
+                    if (root(names.elementAt(i).toString())) return Dependency.External;
             }
             while (!pending.isEmpty()) {
                 var node = pending.pop();
                 if (!visited.add(node)) continue;
                 if (node instanceof OpApplNode call) {
-                    if (operator(call.getOperator())) return true;
+                    if (operator(call.getOperator(), call.getArgs())) return Dependency.External;
                 } else if (node instanceof OpArgNode arg) {
-                    if (operator(arg.getOp())) return true;
+                    if (operator(arg.getOp())) return Dependency.External;
                 } else if (node instanceof OpDefNode def) {
-                    if (stateful(def)) return true;
+                    if (external(def)) return Dependency.External;
                     if (def.getBody() != null) pending.add(def.getBody());
                     continue;
                 } else if (node instanceof NumeralNode || node instanceof StringNode
@@ -332,11 +334,21 @@ public final class TraceValidateDriver {
                     continue;
                 } else if (!(node instanceof LetInNode || node instanceof SubstInNode
                         || node instanceof APSubstInNode || node instanceof LabelNode || node instanceof AtNode)) {
-                    return true;
+                    return Dependency.External;
                 }
                 for (var child : node.getListOfChildren()) if (child != null) pending.add(child);
             }
-            return false;
+            return dependency;
+        }
+
+        private boolean externalRead(OpDefNode def, ExprOrOpArgNode[] args) {
+            if (!def.getSource().getName().toString().equals("TLCGet")) return false;
+            if (args.length != 1) return true;
+            if (args[0] instanceof NumeralNode) return false;
+            if (!(args[0] instanceof StringNode literal)) return true;
+            String key = literal.getRep().toString();
+            return !key.startsWith("s:") && !Set.of("level", "distinct", "generated", "diameter",
+                    "initial", "queue", "all", "all:named", "action", "behavior").contains(key);
         }
 
         private boolean root(String name) {
@@ -345,22 +357,25 @@ public final class TraceValidateDriver {
             return operator(def);
         }
 
-        private boolean operator(SymbolNode symbol) {
+        private boolean operator(SymbolNode symbol, ExprOrOpArgNode... args) {
             if (symbol instanceof FormalParamNode || symbol instanceof OpDeclNode && symbol.getKind() == ASTConstants.VariableDeclKind)
                 return false;
             Object binding = tool.lookup(symbol);
             if (symbol instanceof OpDefNode def) {
                 if (def.getKind() == ASTConstants.BuiltInKind) return false;
                 pending.add(def);
+                if (externalRead(def, args)) return true;
             }
-            if (binding instanceof OpDefNode target) pending.add(target);
-            else if (binding instanceof EvaluatingValue eval) pending.add(eval.getOpDef());
-            else if (binding instanceof MethodValue && !(symbol instanceof OpDefNode)) return true;
-            else if (!(binding instanceof tlc2.value.IValue)) return true;
-            return false;
+            if (binding instanceof EvaluatingValue eval) binding = eval.getOpDef();
+            if (binding instanceof OpDefNode target) {
+                pending.add(target);
+                return externalRead(target, args);
+            }
+            if (binding instanceof MethodValue && !(symbol instanceof OpDefNode)) return true;
+            return !(binding instanceof tlc2.value.IValue);
         }
 
-        private boolean stateful(OpDefNode def) {
+        private boolean external(OpDefNode def) {
             var source = def.getSource();
             var module = source.getOriginallyDefinedInModuleNode();
             String owner = module == null ? "" : module.getName().toString();
@@ -370,9 +385,13 @@ public final class TraceValidateDriver {
             if (body instanceof OpDefNode target) pending.add(target);
             boolean java = value instanceof MethodValue || value instanceof EvaluatingValue
                     || body instanceof MethodValue || body instanceof EvaluatingValue;
-            if (Set.of("TLCGet", "TLCSet", "Trace", "TLCDefer", "PickSuccessor", "RandomElement",
-                    "Print", "PrintT", "TLCNow", "JavaTime").contains(name)
-                    && (owner.equals("TLC") || owner.equals("TLCExt") || java)) return true;
+            if (owner.equals("TLC") || owner.equals("TLCExt") || java) {
+                if (Set.of("RandomElement", "PickSuccessor", "TLCNow", "JavaTime").contains(name)) return true;
+                if (Set.of("TLCGet", "TLCSet", "Trace", "TLCDefer", "Print", "PrintT").contains(name)) {
+                    dependency = Dependency.History;
+                    return false;
+                }
+            }
             if (Set.of("Randomization", "IOUtils", "CSV", "Json", "JSON", "TLCIO", "TLCExt").contains(owner))
                 return true;
             if (owner.equals("SVG")) return name.equals("SVGSerialize");
@@ -516,7 +535,7 @@ public final class TraceValidateDriver {
             FP64.Init();
             var tool = new FastTool(spec, cfg, resolver);
             traits = traits(tool);
-            if (traits.history_dependent) return Walk.unknown("search history required", traits);
+            if (traits.dependency != Dependency.Pure) return Walk.unknown("original search required", traits);
             if (tool.checkAssumptions() != EC.NO_ERROR) return Walk.unknown("assumptions failed", traits);
             var solutions = tool.livenessIsTrue() ? new OrderOfSolution[0] : Liveness.processLiveness(tool, true);
             int ordinal = new PathWalk(tool, request, solutions).check();
