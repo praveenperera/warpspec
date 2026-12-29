@@ -1146,16 +1146,16 @@ pub fn words(s: &[u64]) -> Value {
 }
 
 /// A sink that keeps what one expansion hands it
-struct Collect<'h> {
+pub struct Collect<'h> {
     arena: Option<&'h Arena>,
-    generated: u64,
-    overflow: u64,
-    kept: Vec<Vec<u64>>,
-    pruned: Vec<u32>,
+    pub generated: u64,
+    pub overflow: u64,
+    pub kept: Vec<Vec<u64>>,
+    pub pruned: Vec<u32>,
 }
 
 impl<'h> Collect<'h> {
-    fn new(hosts: &'h Hosts) -> Self {
+    pub fn new(hosts: &'h Hosts) -> Self {
         Self {
             arena: hosts.arena.as_deref(),
             generated: 0,
@@ -1199,7 +1199,7 @@ impl Sink for Collect<'_> {
 
 /// The checker's runtime as the host keeps it for one worker: a numbered print or register
 /// write is done once per state expanded, and a numbered read is read once
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TestRuntime {
     starting: bool,
     regs: BTreeMap<i64, i64>,
@@ -1277,9 +1277,26 @@ thread_local! {
     static RT: RefCell<TestRuntime> = RefCell::default();
 }
 
+/// What the model printed since the last call, for a walk that compares prints step by step
+pub fn take_prints() -> Vec<Vec<String>> {
+    RT.with_borrow_mut(|rt| std::mem::take(&mut rt.prints))
+}
+
+/// Runs `walk` on a copy of the runtime that is then dropped, so a second walk of a state
+/// repeats no effect the first one had
+pub fn on_scratch_runtime<T>(walk: impl FnOnce() -> T) -> T {
+    let kept = RT.with_borrow(TestRuntime::clone);
+    let out = walk();
+    RT.with_borrow_mut(|rt| *rt = kept);
+    out
+}
+
 /// Readies the runtime and an arena for one search of `m`, does Init's effects and gives what
 /// the search printed
-fn with_runtime<T>(m: &VerifiedModule, search: impl FnOnce(&Hosts) -> T) -> (T, Vec<Vec<String>>) {
+pub fn with_runtime<T>(
+    m: &VerifiedModule,
+    search: impl FnOnce(&Hosts) -> T,
+) -> (T, Vec<Vec<String>>) {
     let hosts = Hosts::new(m, m.meta.runtime.then(jit_runtime));
     RT.with_borrow_mut(|rt| *rt = TestRuntime::default());
     if m.meta.runtime {
