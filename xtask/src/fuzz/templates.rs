@@ -4857,6 +4857,28 @@ ASSUME Stop"#,
 /// instead tests a filter whose predicate can only read a field after a tag guard
 fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["runtime_class_set"]);
+    if rng.chance(1, 12) {
+        features.insert("raw_set_entries");
+        let receiver = rng.pick(&[
+            r"{x,x,x,x,x,x}",
+            r"{1 : i \in 1..x}",
+            r"(LET S == {x,x,x,x,x,x,x,x,x,x,x} IN S)",
+        ]);
+        let operation = rng.pick(&[r"\cup {2,3,4,5,6}", r"\cap {1,8}", r"\ {2}"]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    r"VARIABLES x, t
+Init == x \in {{8,12}} /\ t = {{}}
+Next == (x = 8 /\ t' = ({receiver} {operation}) /\ FALSE /\ x' = x) \/ UNCHANGED <<x,t>>
+"
+                ),
+            ),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
     if rng.chance(1, 20) {
         features.insert("empty_interval_record");
         return TextSpec {
@@ -6310,6 +6332,7 @@ mod tests {
                 | Template::Symmetry
                 | Template::LazyFunction
                 | Template::Subseq
+                | Template::RuntimeClassSet
                 | Template::SetQuantifier => 2048,
                 _ => 200,
             };
@@ -6480,7 +6503,7 @@ mod tests {
         for f in ["non_ascii", "escapes"] {
             assert!(h.contains(f), "hostile-text never reaches {f}");
         }
-        assert!(features(Template::RuntimeClassSet).contains("empty_interval_record"));
+
         let m = features(Template::Multiplicity);
         for f in [
             "argument_paths",
@@ -6936,6 +6959,8 @@ mod tests {
             (
                 Template::RuntimeClassSet,
                 &[
+                    "raw_set_entries",
+                    "empty_interval_record",
                     "arena_comparison",
                     "function_membership",
                     "narrow_let",

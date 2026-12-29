@@ -1,6 +1,8 @@
 //! Evaluating one expression to a value
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, Temporal};
+use std::rc::Rc;
+
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Temporal};
 use warpspec_tlc_value::RuntimeClass;
 
 use crate::error::{Fault, R};
@@ -14,7 +16,6 @@ use crate::eval::filter::FilterSite;
 use crate::eval::function::{FunctionBuild, concrete_function};
 use crate::eval::lazy::Callable;
 use crate::eval::members::Members;
-use crate::eval::memo::clear_frame_cyclic_lambdas;
 use crate::value::{self, Lazy, LazySet, Value};
 
 /// TLC's `EC.TLC_ENCOUNTERED_FORMULA_IN_PREDICATE` error message for evaluating a temporal
@@ -92,8 +93,60 @@ impl<'p> Machine<'p> {
         reason
     }
 
+    /// Only calls of recursive function helpers can reuse an active parameter domain.
+    pub(super) fn can_enter_recursive(&self, expr: &Expr, env: &Env<'p>) -> bool {
+        match &expr.kind {
+            ExprKind::Call(id, _) => self.prog.hir.ops[*id].rec_dom_owner.is_some(),
+            ExprKind::CallLocal(slot, _) => {
+                matches!(lookup(env, *slot).0, Binding::Let(def, ..) if def.recursive)
+            }
+            _ => false,
+        }
+    }
+
+    /// A single name can reuse its binding frame whenever the previous member's evaluation
+    /// released it. A captured frame keeps its original binding for the closure that owns it.
+    fn each_expr_binding(
+        &self,
+        binds: &'p [Bind],
+        env: &Env<'p>,
+        cx: &Ctx<'_>,
+        f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
+    ) -> R<bool> {
+        let bind = match binds {
+            [bind] if !bind.tuple => bind,
+            _ => {
+                let sets = self.bind_sets(binds, env, cx)?;
+                return self.each_binding(binds, &sets, env, f);
+            }
+        };
+        let set = self.eval(&bind.set, env, cx)?;
+        let budget = self.budget();
+        let members = Members::normalized(&set, budget)
+            .inspect_err(|fault| self.raised_on(self.source_of(&set), &[], fault))?;
+        let mut member_env: Env<'p> = None;
+        for i in 0..members.len() {
+            budget.tick()?;
+            let binding = Binding::Val(members.get(i, budget)?);
+            if let Some(frame) = member_env.as_mut().and_then(Rc::get_mut) {
+                frame.slots[0] = binding;
+            } else {
+                member_env = push(env, vec![binding]);
+            }
+            if !f(&member_env)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn eval_node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if let Some(entry) = self.recursive_entry(e, env, cx)? {
+        if !cx.primed && matches!(cx.next, St::None) && self.starts_closure_scope(e) {
+            return self.scoped_predicate(env, cx, || self.eval_node(e, env, cx));
+        }
+        if self.can_enter_recursive(e, env)
+            && let Some(entry) = self.recursive_entry(e, env, cx)?
+        {
             return self.eval(entry.body, &entry.env, entry.state.context(cx));
         }
         match &e.kind {
@@ -224,18 +277,17 @@ impl<'p> Machine<'p> {
                         env: Some(env),
                     } => {
                         let _lazy = self.enter_lazy();
-                        let res = self.eval(expr, &env, cx);
-                        clear_frame_cyclic_lambdas(&env);
-                        res
+                        let result = self.eval(expr, &env, cx);
+                        drop(env);
+                        result
                     }
                     Branch::Leaf => unreachable!("control flow always takes a branch"),
                 }
             }
             ExprKind::Quant(forall, binds, body) => {
-                let sets = self.bind_sets(binds, env, cx)?;
                 // \A is true unless a member fails it, \E false unless one satisfies it
                 let mut result = *forall;
-                self.each_binding(binds, &sets, env, &mut |env| {
+                self.each_expr_binding(binds, env, cx, &mut |env| {
                     if self.bool(body, env, cx)? != *forall {
                         result = !*forall;
                         return Ok(false);
@@ -280,10 +332,9 @@ impl<'p> Machine<'p> {
                 site.eval(self, set, None)
             }
             ExprKind::SetMap(body, binds) => {
-                let sets = self.bind_sets(binds, env, cx)?;
                 let budget = self.budget();
                 let mut out = Vec::new();
-                self.each_binding(binds, &sets, env, &mut |env| {
+                self.each_expr_binding(binds, env, cx, &mut |env| {
                     budget.tick()?;
                     budget.push(&mut out, self.eval(body, env, cx)?)?;
                     // TLC's SetOfAll pushes every image into `new ValueVec()` before dedup

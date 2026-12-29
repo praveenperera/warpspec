@@ -96,9 +96,12 @@ impl<'p> FilterSite<'_, 'p> {
         // ValueVec, which -maxSetSize bounds, and keeps a filter of any other set as
         // a lazy SetPredValue
         let reducible = value::is_reducible(&set);
-        // TLC keeps a filter over any non-reducible set as a lazy `SetPredValue`; when the
-        // base is infinite/unlisted, hold it as an opaque lazy filter closure without listing
-        if !reducible && matches!(&set, Value::Lazy(l) if value::is_unlisted(l)) {
+        // TLC keeps these predicates unevaluated until a later operation needs
+        // their members. In particular, a discarded successor does not run them.
+        if !reducible
+            && (matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
+                || expr_has_effects(self.body))
+        {
             return self.keep_lazy(m, set);
         }
         // the interpreter lists a filter TLC keeps lazy, and a base it cannot list
@@ -297,7 +300,10 @@ impl<'p> FilterSite<'_, 'p> {
         };
         let good_set = base_members.subset(good, budget)?;
         let good_items = good_set.members_for_enum(budget)?;
-        if good_items.len() < 63 && (1u64 << good_items.len()) <= value::LIST_LIMIT {
+        if good_items.len() < 63
+            && (1u64 << good_items.len()) <= value::LIST_LIMIT
+            && budget.check_set_size(1u64 << good_items.len()).is_ok()
+        {
             let n = 1usize << good_items.len();
             let mut out = budget.vec(n)?;
             for i in 0..n {
@@ -310,7 +316,9 @@ impl<'p> FilterSite<'_, 'p> {
                 Origin::Filter(set.clone(), Listed::default()),
             )));
         }
-        Ok(Some(Value::Lazy(LazySet::new(Lazy::Subset(good_set)))))
+        // TLC still holds a SetPredValue. Listing it grows a ValueVec even though
+        // an equivalent SubsetValue can answer size without listing any subsets.
+        self.keep_lazy(m, set.clone()).map(Some)
     }
 
     /// The members of `base` that pass every one of `preds`, or `None` where one fails or is

@@ -286,7 +286,7 @@ struct Catalog {
 // models checked beside those in `model/gen`; `source` finds each one's spec and config.
 // `wide_fork` is omitted because without fork-count collapsing its 2^30 copies exceed the
 // simulator's fuel budget; `trace_sim` tests the fork-overflow ABI via a verified LIR module
-const FIXTURES: [&str; 26] = [
+const FIXTURES: &[&str] = &[
     "abi_faults",
     "cdot_sites",
     "generated_site",
@@ -303,6 +303,7 @@ const FIXTURES: [&str; 26] = [
     "ordered_cut",
     "ordered_trace",
     "packed_queue",
+    "temporary_masks",
     "pruned_cup",
     "pruned_family",
     "pruning_fault",
@@ -333,7 +334,7 @@ fn catalog() -> &'static Catalog {
             .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
             .collect();
         assert!(checked.len() >= 30, "{checked:?}");
-        checked.extend(FIXTURES.map(str::to_owned));
+        checked.extend(FIXTURES.iter().copied().map(str::to_owned));
         checked.sort();
         checked.dedup();
         for name in checked {
@@ -409,6 +410,7 @@ fn catalog() -> &'static Catalog {
             "ordered_cut",
             "ordered_trace",
             "packed_queue",
+            "temporary_masks",
             "pruned_cup",
             "pruned_family",
             "pruning_fault",

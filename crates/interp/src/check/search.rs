@@ -196,6 +196,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         under_symmetry,
         perms,
     } = started;
+    m.scope_predicate_closures(&props);
     use warpspec_abi::check_order::TemporalGraph;
     let (live, unreduced) = match plan {
         None => (None, None),

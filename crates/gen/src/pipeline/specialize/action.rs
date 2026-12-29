@@ -846,7 +846,7 @@ impl<'a> Spec<'a> {
             return self.act(arg.expr, &arg.env, k, st);
         }
         // the formula requires a Boolean even when the first use accepted any value
-        let Some(value) = at
+        let Some(result) = at
             .and_then(|f| f.id())
             .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Value))
         else {
@@ -855,7 +855,7 @@ impl<'a> Spec<'a> {
             }
             return LazyArgument::uncertain();
         };
-        let ok = self.boolean(value, "an action", Some(arg.expr.id()))?;
+        let ok = self.boolean(result.value, "an action", Some(arg.expr.id()))?;
         self.guarded(ok, k, st)
     }
 

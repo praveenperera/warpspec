@@ -236,7 +236,9 @@ impl<'p> Machine<'p> {
         mode: FunctionTarget,
     ) -> R<Callable<'p>> {
         let _g = self.enter()?;
-        if let Some(entry) = self.recursive_entry(e, env, cx)? {
+        if self.can_enter_recursive(e, env)
+            && let Some(entry) = self.recursive_entry(e, env, cx)?
+        {
             return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
         }
         if let Branch::Into { expr, env: inner } = self.branch(e, env, cx)? {
@@ -303,7 +305,7 @@ impl<'p> Machine<'p> {
                         if let Callable::Lambda { walk, .. } = &mut res {
                             walk.share();
                         }
-                        memo.put_callable(cx, &res, None, &self.lazy.cyclic_frames);
+                        memo.put_callable(cx, &res, Some(frame), &self.lazy.cyclic_frames);
                         Ok(res)
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {

@@ -1,5 +1,6 @@
 //! Trace values across evaluation boundaries, including cycles through LET memos
 
+use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{SnapCtx, SnapSt};
@@ -12,11 +13,16 @@ use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::value::{Budget, Items, Lazy, LazyFilterId, LazyFunId, Origin, Value};
 use std::ops::Index;
 use std::rc::Rc;
+use warpspec_sema::hir::{Expr, ExprId};
+
+use crate::eval::context::{Ctx, St};
 
 #[derive(Clone)]
 pub(crate) struct Closures<T> {
     slots: BudgetedVec<Option<T>>,
     next: usize,
+    predicates: Vec<ExprId>,
+    scoped: bool,
 }
 
 impl<T> Default for Closures<T> {
@@ -24,6 +30,8 @@ impl<T> Default for Closures<T> {
         Self {
             slots: BudgetedVec::new(),
             next: 0,
+            predicates: Vec::new(),
+            scoped: false,
         }
     }
 }
@@ -52,6 +60,21 @@ impl<T> Closures<T> {
             }
         }
         self.next = 0;
+    }
+
+    /// Keeps the earlier slots, which can be referenced by a suspended action walk.
+    fn sweep_tail(&mut self, start: usize, live: &[bool]) {
+        let end = live[start..]
+            .iter()
+            .rposition(|keep| *keep)
+            .map_or(start, |last| start + last + 1);
+        drop(self.slots.drain(end..));
+        for (slot, keep) in self.slots[start..].iter_mut().zip(&live[start..end]) {
+            if !keep {
+                *slot = None;
+            }
+        }
+        self.next = end;
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -241,7 +264,12 @@ impl Reachable<'_> {
         if let Some(kept) = memo.0.borrow().as_ref() {
             self.values(kept.seen.iter().flatten())?;
             match &kept.value {
-                Cached::Val(v, _) => self.value(v)?,
+                Cached::Val(v, source) => {
+                    self.value(v)?;
+                    if let ValueSource::Closure(handle) = source {
+                        self.mark(*handle);
+                    }
+                }
                 Cached::Lambda { sets, env, .. } => {
                     self.values(sets)?;
                     if let CachedEnv::Env(e) = env {
@@ -260,6 +288,9 @@ impl Reachable<'_> {
                 break;
             }
             self.budget.tick()?;
+            if let Some(activation) = &frame.activation {
+                self.values(&activation.sets)?;
+            }
             for slot in &frame.slots {
                 match slot {
                     Binding::Val(v) => self.value(v)?,
@@ -349,7 +380,23 @@ impl<'p> Machine<'p> {
         for prop in &props.temporal {
             live.env(&prop.env)?;
         }
+        self.evaluator_roots(&mut live)?;
+        self.follow_closures(&mut live)?;
+        self.lazy.funs.borrow_mut().sweep(&live.functions);
+        self.lazy.filters.borrow_mut().sweep(&live.filters);
+        self.collect_memo_cycles();
+        Ok(())
+    }
+
+    fn evaluator_roots(&self, live: &mut Reachable<'_>) -> R<()> {
+        live.values(self.prog.consts.iter())?;
+        if let Some(actions) = self.actions.get() {
+            for action in actions {
+                live.env(action.predicate().1)?;
+            }
+        }
         live.values(self.registers.values.borrow().values())?;
+        live.values(self.registers.post_named.borrow().values())?;
         if let Some(regs) = self.registers.after_init.borrow().as_ref() {
             live.values(regs.values())?;
         }
@@ -388,10 +435,99 @@ impl<'p> Machine<'p> {
                 }
             }
         }
-        self.follow_closures(&mut live)?;
-        self.lazy.funs.borrow_mut().sweep(&live.functions);
-        self.lazy.filters.borrow_mut().sweep(&live.filters);
         Ok(())
+    }
+
+    /// A predicate may run inside a suspended action enumeration. At its return only
+    /// the new slots are candidates for collection. Old slots are roots because the
+    /// enumeration, the graph and other callers can still hold their handles.
+    pub(crate) fn scope_predicate_closures(&self, props: &ResolvedProps<'p>) {
+        self.lazy.funs.borrow_mut().predicates = props
+            .invariants
+            .iter()
+            .chain(&props.init_props)
+            .chain(&props.action_props)
+            .map(|prop| prop.expr.id())
+            .collect();
+    }
+
+    pub(super) fn starts_closure_scope(&self, expr: &Expr) -> bool {
+        self.lazy
+            .funs
+            .try_borrow_mut()
+            .is_ok_and(|arena| !arena.scoped && arena.predicates.contains(&expr.id()))
+            && !self.in_diagnostic()
+            && self.lazy.filters.try_borrow_mut().is_ok()
+    }
+
+    pub(super) fn scoped_predicate(
+        &self,
+        env: &Env<'p>,
+        cx: &Ctx<'_>,
+        eval: impl FnOnce() -> R<Value>,
+    ) -> R<Value> {
+        let fun_start = {
+            let mut arena = self.lazy.funs.borrow_mut();
+            arena.scoped = true;
+            arena.next = arena.len();
+            arena.len()
+        };
+        let filter_start = {
+            let mut arena = self.lazy.filters.borrow_mut();
+            arena.next = arena.len();
+            arena.len()
+        };
+        let result = eval();
+        self.lazy.funs.borrow_mut().scoped = false;
+        if result.is_err() {
+            self.collect_memo_cycles();
+            return result;
+        }
+        if self.lazy.funs.borrow().len() == fun_start
+            && self.lazy.filters.borrow().len() == filter_start
+        {
+            self.collect_memo_cycles();
+            return result;
+        }
+
+        let mut live = self.closure_walk(false)?;
+        live.env(env)?;
+        for state in [cx.cur, cx.next] {
+            match state {
+                St::None => {}
+                St::Full(values) => live.values(values)?,
+                St::Partial(values) => live.values(values.iter().flatten())?,
+            }
+        }
+        live.values(result.as_ref().ok())?;
+        self.evaluator_roots(&mut live)?;
+        for (i, entry) in self.lazy.funs.borrow().slots[..fun_start]
+            .iter()
+            .enumerate()
+        {
+            if entry.is_some() {
+                live.mark(Handle::Function(LazyFunId(i as u32)));
+            }
+        }
+        for (i, entry) in self.lazy.filters.borrow().slots[..filter_start]
+            .iter()
+            .enumerate()
+        {
+            if entry.is_some() {
+                live.mark(Handle::Filter(LazyFilterId(i as u32)));
+            }
+        }
+        self.follow_closures(&mut live)?;
+        self.lazy
+            .funs
+            .borrow_mut()
+            .sweep_tail(fun_start, &live.functions);
+        self.lazy
+            .filters
+            .borrow_mut()
+            .sweep_tail(filter_start, &live.filters);
+        self.collect_memo_cycles();
+        result
     }
 
     fn follow_closures(&self, live: &mut Reachable<'_>) -> R<()> {
@@ -497,6 +633,59 @@ mod tests {
         m.reclaim_closures(&[state.to_vec()], &props).unwrap();
         assert_eq!(live_slots(&m.lazy.funs.borrow()), 2);
         assert_eq!(live_slots(&m.lazy.filters.borrow()), 2);
+    }
+
+    #[test]
+    fn predicate_closures_release_their_captured_frames() {
+        use crate::eval::filter::LazyFilterEntry;
+        use crate::eval::function::LazyFunEntry;
+        use warpspec_sema::hir::{Bind, Expr, ExprKind, Literal};
+
+        let prog = sim_closures();
+        let body = Expr::new(ExprKind::Lit(Literal::Int(0)));
+        let bind = Bind {
+            set: Expr::new(ExprKind::Lit(Literal::Int(0))),
+            n: 1,
+            tuple: false,
+            shares_set: false,
+        };
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        let observed = std::cell::RefCell::new(None);
+        let result = m.scoped_predicate(&None, &Ctx::CONSTANT, || {
+            let captured = crate::eval::push(&None, vec![Binding::Val(Value::Int(42))]);
+            let weak = Rc::downgrade(captured.as_ref().unwrap());
+            m.alloc_lazy_fun(crate::value::PendingFunction::new(LazyFunEntry {
+                binds: std::slice::from_ref(&bind),
+                sets: vec![Value::Int(1)],
+                body: &body,
+                env: captured.clone(),
+                ctx: SnapCtx::from_ctx(&Ctx::CONSTANT),
+                excepts: Vec::new(),
+            }))?;
+            m.alloc_lazy_filter(LazyFilterEntry {
+                bind: &bind,
+                set: Value::Int(1),
+                body: &body,
+                env: captured,
+                ctx: SnapCtx::from_ctx(&Ctx::CONSTANT),
+            })?;
+            assert_eq!(weak.strong_count(), 2);
+            assert_eq!(live_slots(&m.lazy.funs.borrow()), 1);
+            assert_eq!(live_slots(&m.lazy.filters.borrow()), 1);
+            // Keep the observation outside the scope without rooting its frame.
+            *observed.borrow_mut() = Some(weak);
+            Ok(Value::TRUE)
+        });
+        assert!(matches!(result, Ok(Value::Bool(true))));
+        assert_eq!(live_slots(&m.lazy.funs.borrow()), 0);
+        assert_eq!(live_slots(&m.lazy.filters.borrow()), 0);
+        assert!(observed.into_inner().unwrap().upgrade().is_none());
     }
 
     #[test]

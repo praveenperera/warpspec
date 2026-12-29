@@ -550,8 +550,6 @@ pub enum Verdict {
     /// TLC stops with an error warpspec does not reproduce, so it refuses (exit 1) rather
     /// than answer
     Refused,
-    /// `--spill` refuses a model that prints as it searches ([`assert_spill_refuses_prints`])
-    SpillRefusesPrints,
 }
 
 /// Check a startup-dependent verdict across every backend and storage mode
@@ -569,24 +567,6 @@ pub fn assert_startup_verdict(
 /// backend and storage mode, `what` naming the case
 pub fn assert_verdict(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: Verdict) {
     assert_verdicts(what, tla, cfg, others, want, want);
-}
-
-/// Asserts as [`assert_verdict`] does for a model that prints with Print or PrintT as it
-/// searches, which `--spill` refuses, wanting `want` from the exact and compact runs
-pub fn assert_verdict_printing(
-    what: &str,
-    tla: &str,
-    cfg: &str,
-    others: &[(&str, &str)],
-    want: Verdict,
-) {
-    assert_each(what, tla, cfg, others, |_, at| {
-        if at.ends_with(" spill") {
-            Verdict::SpillRefusesPrints
-        } else {
-            want
-        }
-    });
 }
 
 /// Asserts as [`assert_verdict`] does, wanting `exact` from the exact search, which checks
@@ -663,7 +643,6 @@ fn assert_each(
                     assert_eq!(trace, states, "{at}: {v}");
                 }
                 Verdict::Refused => assert_eq!(code, Some(1), "{at}: {v}"),
-                Verdict::SpillRefusesPrints => assert_spill_refuses_prints(&at, code, &v),
             }
         }
     }

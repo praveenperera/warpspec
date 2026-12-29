@@ -331,9 +331,7 @@ impl<'p> Machine<'p> {
                 .map_err(|_| Fault::unsupported("Bitwise: integer outside 32-bit range"))
         };
         match (op, vals.as_slice()) {
-            (JavaNative::IoEnv, []) => Err(Fault::unsupported(
-                "IOUtils!IOEnv as a whole record, whose names and values TLC interns in a Java hash map's order (IOEnv.name reads one variable)",
-            )),
+            (JavaNative::IoEnv, []) => self.env_record(),
             (JavaNative::IoEnvField, [Value::Str(name)]) => self.env_var(name),
             (JavaNative::IoEnvHas, [Value::Str(name)]) => self.env_has(name).map(Value::Bool),
             // TLC tests another value against the record's string names, which tier 0 does
@@ -927,6 +925,24 @@ impl<'p> Machine<'p> {
             })?;
         }
         Ok(result)
+    }
+
+    /// The whole environment record, using the same order as IOUtils initialization.
+    fn env_record(&self) -> R<Value> {
+        let env = self.authority.environment().ok_or_else(|| {
+            Fault::unsupported("IOUtils!IOEnv in an evaluation that may not read the host")
+        })?;
+        let entries = env
+            .all()
+            .and_then(|vars| warpspec_sema::order::io_environment_of(vars, &[]))
+            .map_err(|why| Fault::unsupported(format!("IOUtils!IOEnv: {why}")))?;
+        let budget = self.budget();
+        let mut fields = budget.vec(entries.len())?;
+        let interner = &self.prog.interner;
+        for (name, value) in entries {
+            fields.push((interner.atom(&name), Value::Str(interner.atom(&value))));
+        }
+        Value::rec(fields, budget)
     }
 
     /// The value of the environment variable `name` as the run reads the host; IOUtils interned
@@ -1714,9 +1730,8 @@ impl<'p> Machine<'p> {
                 _ => Err(not_bytes()),
             })
             .collect::<R<Vec<u8>>>()?;
-        cbor::decode(
+        cbor::from_cbor(
             &bytes,
-            "FromCBOR",
             &self.prog.interner,
             &|m| self.has_model(m),
             self.budget(),

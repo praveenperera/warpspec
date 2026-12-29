@@ -707,6 +707,12 @@ impl<'a> Spec<'a> {
             return self.kept_stream(base, &keep, st, id);
         }
         if let ExprKind::SetFilter(b, p) = &e.kind {
+            if st.mode == super::Mode::Init
+                && !self.facts.effects.at(e.id()).any()
+                && let Some(rows) = self.product_filter(b, p, env, st)?
+            {
+                return Ok(Stream::Static(rows));
+            }
             if !self.narrows_lazily(st, e, &b.set, class, env)? {
                 return self.whole_stream(e, env, st);
             }
@@ -720,6 +726,35 @@ impl<'a> Spec<'a> {
             return self.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id);
         }
         self.whole_stream(e, env, st)
+    }
+
+    /// A conditional can select different kinds of set on each iteration. Distinct
+    /// enumeration is sufficient in both arms, even when their classes disagree.
+    fn distinct_component(&self, st: &St, e: &'a Expr, env: &Env<'a>, fuel: u8) -> bool {
+        let Some(next) = fuel.checked_sub(1) else {
+            return false;
+        };
+        if self.enumerates_distinct(st, e, env) {
+            return true;
+        }
+        if let ExprKind::If(_, yes, no) = &e.kind {
+            return [yes, no]
+                .into_iter()
+                .all(|arm| self.distinct_component(st, arm, env, next));
+        }
+        if let ExprKind::Call(op, args) = &e.kind {
+            let def = &self.input.program.ops[*op];
+            if !def.recursive
+                && !def.rec_fn
+                && def.rec_dom_owner.is_none()
+                && def.params.len() == args.len()
+                && def.params.iter().all(|&n| n == 0)
+            {
+                let inner = None.arguments(args, env);
+                return self.distinct_component(st, &def.body, &inner, next);
+            }
+        }
+        false
     }
 
     /// A static `UNION inner` whose outer set lists canonically, whose component sets each
@@ -741,9 +776,10 @@ impl<'a> Spec<'a> {
         };
         let distinct_parts = if let ExprKind::SetMap(body, binds) = &src.kind {
             let inner_env = member_frames(binds, &src_env);
-            self.enumerates_distinct(st, body, &inner_env)
+            self.distinct_component(st, body, &inner_env, 32)
         } else if let ExprKind::SetEnum(xs) = &src.kind {
-            xs.iter().all(|x| self.enumerates_distinct(st, x, &src_env))
+            xs.iter()
+                .all(|x| self.distinct_component(st, x, &src_env, 32))
         } else {
             false
         };
@@ -2810,20 +2846,98 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// A lazy product enumerated directly by Init never grows a TLC ValueVec. Stream
+    /// the rows into the predicate, retaining only the assignments. A failed probe
+    /// must leave the original walk in charge of effects and error order.
+    pub(super) fn product_filter(
+        &mut self,
+        bind: &'a Bind,
+        pred: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<Vec<CanonValue>>> {
+        let Some((source, at)) = self.unwrap_set_tracked(st, &bind.set, env) else {
+            return Ok(None);
+        };
+        if !matches!(source.kind, ExprKind::Product(_) | ExprKind::RecordSet(_))
+            || !self.enumerates_distinct(st, source, &at)
+        {
+            return Ok(None);
+        }
+        self.binds_tuples(st, std::slice::from_ref(bind), env)?;
+        let id = Some(source.id());
+        let result = self.try_fold(|s| {
+            let mut parts = Vec::new();
+            if let ExprKind::RecordSet(fields) = &source.kind {
+                let mut raw = Vec::new();
+                for (name, field) in fields {
+                    let rank = s.ranked_name(s.input.program.names.text(*name))?;
+                    raw.push((rank, (s.string(*name)?, field)));
+                }
+                parts.extend(ranked_fields(raw)?.iter().map(|(_, pair)| pair.clone()));
+            } else if let ExprKind::Product(xs) = &source.kind {
+                for (i, x) in xs.iter().enumerate() {
+                    let Ok(index) = i32::try_from(i + 1) else {
+                        return Ok(None);
+                    };
+                    parts.push((s.tree.int(index), x));
+                }
+            }
+            let mut keys = Vec::new();
+            let mut choices = Vec::new();
+            for (key, x) in parts {
+                if !s.form(st, x, &at).lists_canonically() {
+                    return Ok(None);
+                }
+                let block = s.block(|s| s.value(x, &at, st))?;
+                let End::Yield(CoreVal::Static(v)) = block.end else {
+                    return Ok(None);
+                };
+                if !block.stmts.is_empty() {
+                    return Ok(None);
+                }
+                keys.push(key);
+                choices.push(v);
+            }
+            let factors = choices
+                .iter()
+                .rev()
+                .map(|v| s.set_members(v, id))
+                .collect::<R<Vec<_>>>()?;
+            // product_rows advances its first coordinate fastest, TLC its last.
+            let rows = ops::product_rows(factors, super::value::INIT_LISTED, "an initial product");
+            let tree = s.tree;
+            let mut members = s
+                .op(rows, id)?
+                .map(|row| tree.function(keys.iter().cloned().zip(row.into_iter().rev()).collect()))
+                .peekable();
+            let Some(Ok(first)) = members.peek() else {
+                return Ok(None);
+            };
+            let sort = sorts::of_value(first);
+            s.filter_initial(sort, members, bind, pred, env, st)
+                .map(Some)
+        });
+        match result {
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
+            other => other,
+        }
+    }
+
     /// Specialize the predicate once and run its pure operations over the initial members.
     /// No context, code or fault site for an individual member escapes this trial
     fn filter_initial(
         &mut self,
-        members: &[CanonValue],
+        sort: Sort,
+        members: impl Iterator<Item = Result<CanonValue, OpError>>,
         bind: &'a Bind,
         pred: &'a Expr,
         env: &Env<'a>,
         st: &St,
     ) -> R<Vec<CanonValue>> {
         let id = Some(pred.id());
-        let sort = sorts::join_all(members.iter().map(sorts::of_value));
         let first = self.b.fresh_temp(sort.clone());
-        let member = CoreVal::Dynamic(first, sort);
+        let member = CoreVal::Dynamic(first, sort.clone());
         let test = self.block(|s| {
             let inner = s.bind_members(std::slice::from_ref(bind), vec![member], env, id)?;
             s.truth(pred, &inner, st, "a set filter's predicate")
@@ -2835,6 +2949,10 @@ impl<'a> Spec<'a> {
         let mut values = std::collections::HashMap::with_capacity(test.stmts.len() + 1);
         for member in members {
             self.control.tick()?;
+            let member = self.op(member, id)?;
+            if sorts::join(&sort, &sorts::of_value(&member)) != sort {
+                return unsupported("a product filter over heterogeneous members");
+            }
             values.clear();
             values.insert(first, CoreVal::Static(member.clone()));
             for stmt in &test.stmts {
@@ -2902,7 +3020,7 @@ impl<'a> Spec<'a> {
                 CoreVal::Dynamic(t, _) => values.get(t).and_then(static_bool),
             };
             match keep {
-                Some(true) => kept.push(member.clone()),
+                Some(true) => kept.push(member),
                 Some(false) => {}
                 None => return unsupported("a large initial filter with no Boolean result"),
             }
@@ -2926,33 +3044,72 @@ impl<'a> Spec<'a> {
         let set = self.enumerable(set, id)?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
         let listed = self.listed_contexts(st, one, sets, env, id)?;
-        self.lists(listed, id)?;
+        let limit = self.vector_limit();
+        let count =
+            self.form(st, &b.set, env).reduces() == Some(true) && listed.is_none_or(|n| n > limit);
+        if !count {
+            self.lists(listed, id)?;
+        }
         let CoreVal::Static(set) = set else {
-            return self.collect_set(
+            let first_site = self.b.sites().len();
+            let output = self.collect_set(
                 Collect::Filter,
                 (std::slice::from_ref(b), vec![set]),
                 p,
                 env,
                 st,
                 id,
-            );
+            )?;
+            if count {
+                // A check after the loop is equivalent only when later tests
+                // cannot raise an earlier error or perform an effect.
+                if self.b.sites().len() != first_site || self.facts.effects.at(p.id()).any() {
+                    self.lists(listed, id)?;
+                } else {
+                    self.check_materialized(&output, id)?;
+                }
+            }
+            return Ok(output);
         };
         let members = self.set_members(&set, id)?;
         if members.len() > MAX_UNROLL && st.mode == super::Mode::Init {
             // the probe discards its fault sites, so no failure can refer back to one
-            let kept =
-                match self.probe(|s| s.filter_initial(members, b, p, env, st).map(Trial::Folded)) {
-                    Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
-                    result => result?,
-                };
+            let kept = match self.probe(|s| {
+                let sort = sorts::join_all(members.iter().map(sorts::of_value));
+                s.filter_initial(sort, members.iter().cloned().map(Ok), b, p, env, st)
+                    .map(Trial::Folded)
+            }) {
+                Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
+                result => result?,
+            };
+            if count {
+                self.check_listed(kept.len() as u64, id)?;
+            }
             return self.op(self.tree.set(kept), id).map(CoreVal::Static);
         }
         let ctxs = self.contexts(std::slice::from_ref(&set))?;
         let mut kept: Vec<CanonValue> = Vec::new();
         let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
+        let mut size = CoreVal::Static(self.tree.int(0));
         for ctx in ctxs {
             let benv = self.bind_context(std::slice::from_ref(b), &ctx, env, id)?;
             let v = self.truth(p, &benv, st, "a set filter's predicate")?;
+            if count {
+                // Check each append before evaluating the next predicate.
+                let one = CoreVal::Static(self.tree.int(1));
+                let zero = CoreVal::Static(self.tree.int(0));
+                let added = self.select(v.clone(), one, zero)?;
+                size = self.arith(CoreBinOp::Add, size, added, id)?;
+                if let Ok(max) = i32::try_from(limit) {
+                    let fits = self.compare(
+                        CoreBinOp::Le,
+                        size.clone(),
+                        CoreVal::Static(self.tree.int(max)),
+                        id,
+                    )?;
+                    self.check_set_size(fits, id)?;
+                }
+            }
             let x = ctx.into_iter().next().expect("one bound");
             match static_bool(&v) {
                 Some(true) => kept.push(x),
