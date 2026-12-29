@@ -3,11 +3,12 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId};
-use warpspec_value::canon::Node;
+use warpspec_value::canon::{Node, OpError, ops};
+use warpspec_value::entries::{self, Allocation};
 
 use super::env::Env;
 use super::sets::SetVal;
-use super::value::{Demand, comparable};
+use super::value::{Demand, all_static, comparable};
 use super::{R, Spec, St, sorts, static_bool, static_int};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
 use crate::pipeline::types::{DeclineReason, TrapReason};
@@ -71,6 +72,60 @@ fn empty_set(v: &CoreVal) -> bool {
     matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CopyError<E> {
+    Membership(E),
+    Growth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Receiver,
+    Other,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Copies {
+    Other,
+    Built,
+}
+
+/// The receiver still has its original order. Only the other side of a
+/// nonempty union is enumerated in normalized order.
+fn copy_entries<T, E>(
+    op: SetOp,
+    receiver: &[T],
+    other_members: &[T],
+    bound: u64,
+    mut member: impl FnMut(&T, Target) -> Result<bool, E>,
+    mut emit: impl FnMut(&T),
+) -> Result<Copies, CopyError<E>> {
+    let mut vector = Allocation::Growing.start();
+    let mut append = |item: &T| {
+        vector = vector.append(bound).ok_or(CopyError::Growth)?;
+        emit(item);
+        Ok(())
+    };
+    let (inputs, target, keep_members) = match op {
+        SetOp::Union if receiver.is_empty() => return Ok(Copies::Other),
+        SetOp::Union => {
+            entries::map(receiver, Ok, &mut append)?;
+            (other_members, Target::Receiver, false)
+        }
+        SetOp::Intersect => (receiver, Target::Other, true),
+        SetOp::Difference => (receiver, Target::Other, false),
+    };
+    entries::filter(
+        inputs,
+        |x| {
+            let present = member(x, target).map_err(CopyError::Membership)?;
+            Ok(present == keep_members)
+        },
+        append,
+    )?;
+    Ok(Copies::Built)
+}
+
 impl<'a> Spec<'a> {
     pub(super) fn check_listed(&mut self, n: u64, id: Option<ExprId>) -> R<()> {
         if n <= self.vector_limit() {
@@ -79,16 +134,15 @@ impl<'a> Spec<'a> {
         self.check_set_size(self.bool(false), id)
     }
 
-    pub(super) fn check_set_size(&mut self, fits: CoreVal, id: Option<ExprId>) -> R<()> {
-        self.check(
-            fits,
-            FaultCause::EvalError,
-            format!(
-                "Attempted to construct a set with too many elements (>{}).",
-                self.input.config.max_set_size
-            ),
-            id,
+    fn set_size_error(&self) -> String {
+        format!(
+            "Attempted to construct a set with too many elements (>{}).",
+            self.input.config.max_set_size
         )
+    }
+
+    pub(super) fn check_set_size(&mut self, fits: CoreVal, id: Option<ExprId>) -> R<()> {
+        self.check(fits, FaultCause::EvalError, self.set_size_error(), id)
     }
 
     pub(super) fn conditional_value(
@@ -248,6 +302,49 @@ impl<'a> Spec<'a> {
             return Ok(Evaluated::bounded(value, bound));
         }
 
+        if needs_count
+            && let (RawEntries::Listed(items), RawEntries::Listed(_)) = (&a.raw, &b.raw)
+            && let (CoreVal::Static(left), CoreVal::Static(right)) = (&a.value, &b.value)
+            && let Node::Set(members) = right.node()
+            && let Some(receiver) = all_static(items)
+        {
+            let mut out = Vec::with_capacity(receiver.len());
+            match copy_entries(
+                op,
+                &receiver,
+                members,
+                self.input.config.max_set_size,
+                |x, target| {
+                    ops::mem::<_, OpError>(
+                        self.tree,
+                        x,
+                        match target {
+                            Target::Receiver => left,
+                            Target::Other => right,
+                        },
+                    )
+                },
+                |x| out.push(x.clone()),
+            ) {
+                Ok(Copies::Other) => return Ok(b),
+                Ok(Copies::Built) => {
+                    let raw = if out.is_empty() {
+                        RawEntries::Distinct
+                    } else {
+                        RawEntries::Exact(self.int(out.len())?)
+                    };
+                    let value = self.op(self.tree.set(out), id)?;
+                    return Ok(Evaluated {
+                        value: CoreVal::Static(value),
+                        raw,
+                    });
+                }
+                Err(CopyError::Membership(e)) => return self.op(Err(e), id),
+                Err(CopyError::Growth) => {
+                    return self.fail(FaultCause::EvalError, self.set_size_error(), id);
+                }
+            }
+        }
         if op == SetOp::Union {
             self.check_receiver(&a, id)?;
             if empty_set(&b.value) {
@@ -456,5 +553,76 @@ impl<'a> Spec<'a> {
     pub(super) fn check_materialized(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<()> {
         let count = self.set_count(set, id)?;
         self.check_count(count, id)
+    }
+}
+
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn copies(
+        op: SetOp,
+        receiver: &[u8],
+        other: &[u8],
+    ) -> (Result<Copies, CopyError<()>>, Vec<u8>) {
+        let mut out = Vec::new();
+        let result = copy_entries(
+            op,
+            receiver,
+            other,
+            10,
+            |x, target| {
+                Ok(match target {
+                    Target::Receiver => receiver.contains(x),
+                    Target::Other => other.contains(x),
+                })
+            },
+            |&x| out.push(x),
+        );
+        (result, out)
+    }
+
+    #[test]
+    fn copies_in_receiver_order_and_enumerates_only_new_union_members() {
+        let raw = &[2, 0, 2, 0, 2];
+        let other = &[1, 2];
+        assert_eq!(
+            copies(SetOp::Union, raw, other),
+            (Ok(Copies::Built), vec![2, 0, 2, 0, 2, 1])
+        );
+        assert_eq!(
+            copies(SetOp::Intersect, raw, other),
+            (Ok(Copies::Built), vec![2, 2, 2])
+        );
+        assert_eq!(
+            copies(SetOp::Difference, raw, other),
+            (Ok(Copies::Built), vec![0, 0])
+        );
+        assert_eq!(
+            copies(SetOp::Union, &[], other),
+            (Ok(Copies::Other), vec![])
+        );
+    }
+
+    #[test]
+    fn prior_normalization_changes_which_append_fails() {
+        for (op, other) in [
+            (SetOp::Union, &[1][..]),
+            (SetOp::Intersect, &[1]),
+            (SetOp::Difference, &[2]),
+        ] {
+            assert_eq!(
+                copies(op, &[1; 11], other),
+                (Err(CopyError::Growth), vec![1; 10])
+            );
+            assert_eq!(copies(op, &[1], other), (Ok(Copies::Built), vec![1]));
+        }
+        assert_eq!(
+            copies(SetOp::Union, &[1; 10], &[1, 2]),
+            (Err(CopyError::Growth), vec![1; 10])
+        );
     }
 }
