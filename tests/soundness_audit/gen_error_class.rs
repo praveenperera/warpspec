@@ -507,13 +507,17 @@ fn eager_func_cons_body_errors_exit_75_like_tlc_with_integer_checks() {
 fn lazy_domains_keep_module_errors_when_comparison_forces_the_body() {
     let dir = tempfile::tempdir().expect("temp dir");
     // the replay uses a FcnLambdaValue without a source
-    for (name, tla) in [
+    for (name, decline, tla) in [
         (
             "LazySubsetBody",
+            None,
             "---- MODULE LazySubsetBody ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => [i \\in SUBSET {1} |-> IF i = {1} THEN 1 \\div (x - x) ELSE 0] = [i \\in SUBSET {1} |-> 0])\n====\n",
         ),
         (
             "DomExceptLazy",
+            Some(evaluation_order::Decline::Generation(
+                "startup kept a lazy function or filter",
+            )),
             "---- MODULE DomExceptLazy ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nF == [s \\in SUBSET {1} |-> 0]\nG == [F EXCEPT ![{}] = 1]\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => [y \\in DOMAIN G |-> IF y = {1} THEN 1 \\div (x - x) ELSE 0] = [y \\in DOMAIN G |-> 0])\n====\n",
         ),
     ] {
@@ -525,11 +529,8 @@ fn lazy_domains_keep_module_errors_when_comparison_forces_the_body() {
                 Vec::new()
             };
             let (code, v) = check(&p, &f, backend, &extra);
-            if forced(backend) {
-                assert_eq!(code, Some(1), "{name} on {backend}: {v}");
-                assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported");
-                assert!(v["trace"].is_null() && v["stats"].is_null());
+            if let Some(why) = decline.filter(|_| forced(backend)) {
+                assert_declined(name, code, &v, why);
             } else {
                 let trace = ["0", "1"].map(|x| serde_json::json!({"x":x}));
                 let want =
@@ -896,7 +897,7 @@ fn lazy_after_except_preserves_the_error_in_the_second_update() {
                 code,
                 &v,
                 evaluation_order::Decline::Generation(
-                    r"a function entry that fails, which TLC may never build: The second argument of \div is 0.",
+                    "EXCEPT on a possibly unconverted lazy function",
                 ),
             );
         } else {

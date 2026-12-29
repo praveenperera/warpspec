@@ -340,7 +340,7 @@ fn membership_tlc_decides_by_its_order_stops_the_run() {
         name,
         &tla,
         &cfg,
-        Stop::Identity("an EXCEPT whose key's kind TLC answers by the function's form"),
+        Stop::Identity("an EXCEPT whose key's kind depends on the function's form"),
         audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"v":"(0 :> 1 @@ 1 :> 1)"})]),
     );
 }
@@ -600,9 +600,7 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             "v = 1",
             r"[[F EXCEPT ![0] = [i \in 1..0 |-> 2]] EXCEPT ![0][M] = 3] = [F EXCEPT ![0] = [i \in 1..0 |-> 2]] /\ v = 1",
             "1",
-            Stop::Identity(
-                "TLC holds this value in a form that matters: [<<>> EXCEPT ![M] = ...] fails on a tuple or record but not on a function",
-            ),
+            Stop::Identity("an EXCEPT whose key's kind depends on the function's form"),
             (1, 1, 1),
         ),
         (
@@ -1176,18 +1174,21 @@ fn except_follows_tlc_domain_kind() {
     );
 }
 
-/// A tuple in one arm of an `IF` and a listed empty function in the other: compiled backends
-/// stop unsettled (`runner` / `unsettled`) on `TrapReason::SetOrder` with no partial answer,
-/// while `auto` and `interp` match TLC (exit 76 evaluation error on `Inv` at `v = 1`)
+/// Equal empty graphs still disagree on whether a model key is legal.
 #[test]
-fn except_if_empty_stops_unsettled_and_falls_back_to_tlc() {
+fn except_if_empty_declines_mixed_keys_and_falls_back_to_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
     let case = Step::new(
         "ExceptIfEmpty",
         r"DOMAIN [(IF v = 1 THEN <<>> ELSE [i \in {} |-> i]) EXCEPT ![m] = 3] = {}",
-        Tlc::StopsUnsure,
+        Tlc::Errs,
     );
-    steps_follow_tlc(dir.path(), &[case]);
+    declined_step(
+        dir.path(),
+        case,
+        MIXED,
+        &[json!({"v":"0"}), json!({"v":"1"})],
+    );
 
     let tla = "---- MODULE ExceptIfEmptyFallback ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS m, n, t\nVARIABLES v\nInit == v = 0\nNext == v' = 1\nInv == IF v = 0 THEN TRUE ELSE DOMAIN [(IF v = 1 THEN <<>> ELSE [i \\in {} |-> i]) EXCEPT ![m] = 3] = {}\n====\n";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS\n m = m\n n = n\n t = A_t\n";
@@ -1211,24 +1212,25 @@ fn except_if_empty_stops_unsettled_and_falls_back_to_tlc() {
 #[test]
 fn set_and_function_representations_follow_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
-    for case in [
-        // EXCEPT distinguishes lazy FcnLambdaValue from stored FcnRcdValue
-        Step {
-            defs: r"F == [i \in SUBSET {1} |-> v]",
-            ..Step::new("LazyExceptPower", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
-        },
+    let case = Step {
+        defs: r"F == [i \in SUBSET {1} |-> v]",
+        ..Step::new("LazyExceptPower", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
+    };
+    let trace = [json!({"v":"0"}), json!({"v":"1"})];
+    let want = audit::Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+    let (tla, cfg) = case.spec();
+    check_every_mode(dir.path(), case.name, &tla, &cfg, |at, code, v| {
+        audit::assert_answer(at, code, v, &want)
+    });
+    declined_step(
+        dir.path(),
         Step {
             defs: r"F == [i \in SUBSET {1}, j \in {1} |-> v]",
             ..Step::new("LazyExceptMulti", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
         },
-    ] {
-        declined_step(
-            dir.path(),
-            case,
-            MIXED,
-            &[json!({"v": "0"}), json!({"v": "1"})],
-        );
-    }
+        UNBUILT,
+        &trace,
+    );
     declined_step(
         dir.path(),
         Step {
@@ -1420,16 +1422,15 @@ fn product_and_sequence_keys_use_their_runtime_kind() {
 #[test]
 fn except_observes_the_selected_domain() {
     let dir = tempfile::tempdir().expect("temp dir");
-    declined_step(
-        dir.path(),
-        Step::new(
-            "ExceptIf",
-            r"[[i \in IF v = 1 THEN 1..2 ELSE {1, 2} |-> i] EXCEPT ![m] = 3][1] = 1",
-            STEP,
-        ),
-        Stop::SetOrder,
-        &[],
+    let case = Step::new(
+        "ExceptIf",
+        r"[[i \in IF v = 1 THEN 1..2 ELSE {1, 2} |-> i] EXCEPT ![m] = 3][1] = 1",
+        STEP,
     );
+    let (tla, cfg) = case.spec();
+    check_every_mode(dir.path(), case.name, &tla, &cfg, |at, code, v| {
+        audit::assert_answer(at, code, v, &audit::Answer::passed((2, 3, 2)))
+    });
     declined_step(
         dir.path(),
         Step {
@@ -1526,7 +1527,9 @@ fn lazy_except_uses_the_application_key() {
     let (tla, cfg) = case.spec();
     let trace = [json!({"v":"0"}), json!({"v":"1"})];
     let want = audit::Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
-    declined(dir.path(), case.name, &tla, &cfg, MIXED, want);
+    check_every_mode(dir.path(), case.name, &tla, &cfg, |at, code, v| {
+        audit::assert_answer(at, code, v, &want)
+    });
     let (spec, conf) = write_spec(dir.path(), case.name, &tla, &cfg);
     let (code, v) = crate::support::check(&spec, &conf, "auto", &[]);
     audit::assert_answer(case.name, code, &v, &want);
@@ -1540,7 +1543,7 @@ fn lazy_except_uses_the_application_key() {
                 Tlc::Errs,
             )
         },
-        MIXED,
+        UNBUILT,
         &[json!({"v":"0"}), json!({"v":"1"})],
     );
 }

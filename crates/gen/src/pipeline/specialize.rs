@@ -883,11 +883,11 @@ impl<'a> Spec<'a> {
 
     /// All form queries read the same witness bindings, including queries in membership
     fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
-        let stored = &self.facts.forms;
+        let scope = analysis::FormScope::new(&self.facts.forms, &self.facts.recursion, self.target);
         match st.mode {
-            Mode::WitnessPrime => analysis::FormScope::Primed(stored, st),
-            Mode::Witness => analysis::FormScope::Witness(stored, st),
-            _ => analysis::FormScope::Stored(stored),
+            Mode::WitnessPrime => scope.primed(st),
+            Mode::Witness => scope.witness(st),
+            _ => scope,
         }
     }
 

@@ -26,7 +26,7 @@ use super::apply::Constructor as Lambda;
 use super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, Source, lookup,
 };
-use super::sets::{SetVal, member_frames, ranked_fields};
+use super::sets::{member_frames, ranked_fields};
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
 use super::{
@@ -34,7 +34,8 @@ use super::{
     model_member, sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::analysis::{
-    Application, ExceptUpdate, FuncKind, LazyForm, OperatorCall, SetClass, ShapeId, application,
+    Application, ExceptUpdate, FuncKind, GraphKeys, LazyForm, OperatorCall, SetClass, ShapeId,
+    application,
 };
 use crate::pipeline::core_ir::{
     Action, ArenaOp, Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, EffectPhase,
@@ -66,6 +67,11 @@ pub(super) enum Demand {
     /// A Boolean invariant, where a non-boolean result declines or traps because the packed
     /// invariant error bit cannot claim `NotBoolean` during replay
     Invariant,
+}
+
+enum UpdateBase {
+    InDomain(CoreVal),
+    Graph(CoreVal),
 }
 
 impl Demand {
@@ -1163,6 +1169,21 @@ impl<'a> Spec<'a> {
         }
     }
 
+    fn construction(
+        &self,
+        recursive: bool,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+    ) -> Constructor {
+        Constructor::of(
+            recursive,
+            binds
+                .iter()
+                .map(|b| self.form(st, &b.set, env).reduces() == Some(true)),
+        )
+    }
+
     /// Whether the values of `a` and `b` are equal
     fn equal(
         &mut self,
@@ -1179,7 +1200,9 @@ impl<'a> Spec<'a> {
         // TLC evaluates both operands before equality forces a lazy function.
         // forcing happens outside the eager constructor's source wrapper
         let (x, y) = if let Some(c) = self.constructor(a, env)
-            && (c.recursive || self.target == FunctionTarget::KeepLazy)
+            && !self
+                .construction(c.recursive, c.binds, &c.env, st)
+                .builds(self.target)
         {
             let sets = self.bind_sets(c.binds, &c.env, st, id)?;
             let y = self.value(b, env, st)?;
@@ -1196,13 +1219,36 @@ impl<'a> Spec<'a> {
             if sorts::of(&x) == Sort::Model
                 && model_member(&x, self.types.typed()) == Some(false)
                 && let Some(c) = self.constructor(b, env)
-                && (c.recursive || self.target == FunctionTarget::KeepLazy)
+                && !self
+                    .construction(c.recursive, c.binds, &c.env, st)
+                    .builds(self.target)
             {
                 self.bind_sets(c.binds, &c.env, st, id)?;
                 return Ok(self.bool(false));
             }
             (x, self.value(b, env, st)?)
         };
+        if sorts::of(&y).is_function() && self.func_kind(st, a, env) == FuncKind::Record {
+            match self.func_kind(st, b, env).converts_empty_to_record() {
+                Some(true) => {}
+                converts => match self.empty_function(&y) {
+                    Some(false) => {}
+                    Some(true) if converts == Some(false) => {
+                        return self.fail(
+                            FaultCause::EvalError,
+                            "Cannot compare a record with an interval function".into(),
+                            id,
+                        );
+                    }
+                    _ => {
+                        return mixed(
+                            id,
+                            "record comparison with a possibly empty interval function".into(),
+                        );
+                    }
+                },
+            }
+        }
         self.compared(&sorts::of(&x), &sorts::of(&y), id, |s| {
             s.may_be_unlisted(st, a, env, &x) || s.may_be_unlisted(st, b, env, &y)
         })?;
@@ -1480,6 +1526,21 @@ impl<'a> Spec<'a> {
 
     // functions
 
+    fn empty_function(&mut self, f: &CoreVal) -> Option<bool> {
+        let shape = self.shape(f);
+        let keys = self.shapes.builtin(BuiltinId::Domain, &[shape]);
+        match self.shapes.known(keys)?.node() {
+            Node::Set(xs) => Some(xs.is_empty()),
+            Node::Bool(_)
+            | Node::Int(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
+        }
+    }
+
     /// `DOMAIN f`
     pub(super) fn domain(&mut self, f: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let s = match &f {
@@ -1687,6 +1748,25 @@ impl<'a> Spec<'a> {
             return unsupported("an application of a value whose sort is no function");
         }
         let k = self.key(args, env, st, id)?;
+        if matches!(fs, Sort::Function { .. } | Sort::Dynamic)
+            && !self
+                .with_target(Entry::Value.function_target(), |s| {
+                    Ok(s.func_kind(st, f, env))
+                })?
+                .is_built()
+        {
+            // An unconverted multi-bound lambda can consume only a prefix.
+            // When selection hid the constructor, even its arity is unknown.
+            let wide = match &k {
+                CoreVal::Static(v) => matches!(v.node(), Node::Seq(xs) if xs.len() > 2),
+                CoreVal::Dynamic(_, Sort::Tuple(xs)) => xs.len() > 2,
+                CoreVal::Dynamic(_, Sort::Seq(_) | Sort::Dynamic) => true,
+                CoreVal::Dynamic(..) => false,
+            };
+            if wide {
+                return unsupported("a tuple key that may exceed the arity of a lazy function");
+            }
+        }
         self.apply(fv, k, id)
     }
 
@@ -1871,60 +1951,6 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// An empty graph carries neither the key check nor the arity of an
-    /// unconverted function. Keep the bounds for selection before an update.
-    fn except_domain(
-        &mut self,
-        f: &'a Expr,
-        graph: &CoreVal,
-        env: &Env<'a>,
-        st: &St,
-    ) -> R<Option<SetVal<'a>>> {
-        if let CoreVal::Static(g) = graph
-            && !matches!(g.node(), Node::Seq(xs) if xs.is_empty())
-        {
-            return Ok(None);
-        }
-        let Some(c) = self.constructor(f, env) else {
-            if matches!(graph, CoreVal::Static(_))
-                && matches!(
-                    self.func_kind(st, f, env),
-                    FuncKind::Lazy | FuncKind::NonInterval
-                )
-            {
-                return Err(Halt::from(DeclineReason::IdentitySensitive {
-                    op: None,
-                    expr: Some(f.id()),
-                    why: "EXCEPT on an empty function without its original bounds".into(),
-                }));
-            }
-            return Ok(None);
-        };
-        let [b] = c.binds else {
-            // func_cons admits a lazy multi-bound graph only if it cannot be empty
-            return Ok(None);
-        };
-        let class = self.form(st, &b.set, &c.env);
-        if Constructor::of(c.recursive, [class.reduces() == Some(true)]) == Constructor::Reducible
-            || class == SetClass::Lazy(LazyForm::Subset)
-        {
-            return Ok(None);
-        }
-        if class == SetClass::Unknown {
-            return unsupported("EXCEPT with an unknown function domain representation");
-        }
-        let action_constructor = matches!(&f.kind, ExprKind::Local(slot)
-            if matches!(lookup(env, *slot), Some((Bound::Let(def), Some(frame)))
-                if frame.evaluates_per_use() && matches!(def.body.kind, ExprKind::FuncCons(..))));
-        if !c.anew && !action_constructor {
-            return unsupported("EXCEPT on a shared function over a possibly empty lazy domain");
-        }
-        if self.facts.effects.at(b.set.id()).any() {
-            return unsupported("repeating an effectful lazy domain for EXCEPT");
-        }
-        self.set_val(&b.set, &c.env, st).map(Some)
-    }
-
     /// `[f EXCEPT ...]`: each update in order, on the function the ones before it left
     fn except(
         &mut self,
@@ -1935,11 +1961,26 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
+        let domain = if self.func_kind(st, f, env).is_built() {
+            None
+        } else {
+            let Some(c) = self.constructor(f, env) else {
+                return unsupported("EXCEPT on a possibly unconverted lazy function");
+            };
+            let [b] = c.binds else {
+                return unsupported("EXCEPT on a multi-bound lazy function");
+            };
+            if self.facts.effects.at(b.set.id()).any() {
+                self.require_effects()?;
+                return unsupported("repeating an effectful lazy domain for EXCEPT");
+            }
+            if b.tuple || !c.fresh_at(f, env) {
+                return unsupported("EXCEPT without a fresh, repeatable lazy function domain");
+            }
+            Some(self.set_val(&b.set, &c.env, st)?)
+        };
         let mut fv = self.value(f, env, st)?;
-        let domain = self.except_domain(f, &fv, env, st)?;
-        let lazy_interval = self.target == FunctionTarget::KeepLazy
-            && self.func_kind(st, f, env) == FuncKind::Interval
-            && self.constructor(f, env).is_some_and(|c| c.anew);
+        let mut prior_keys = Vec::new();
         for update in ExceptUpdate::walk(f, ups) {
             // TLC evaluates every key of the path before it selects along it
             let mut keys = Vec::with_capacity(update.path.len());
@@ -1952,24 +1993,25 @@ impl<'a> Spec<'a> {
             if let Some(domain) = &domain
                 && let Some(key) = keys.first()
             {
+                if ups.len() > 1 {
+                    let sort = sorts::of(key);
+                    if prior_keys
+                        .iter()
+                        .any(|other| !comparable(&sort, other, self.types))
+                    {
+                        return unsupported("lazy EXCEPT clauses with incomparable keys");
+                    }
+                    prior_keys.push(sort);
+                }
                 let inside = self.member(key.clone(), domain, FuncKind::Unknown, st, id)?;
                 fv = self.cond(
                     inside,
-                    |s| s.except_at(fv.clone(), update, &keys, env, st, id),
+                    |s| s.except_at(UpdateBase::InDomain(fv.clone()), update, &keys, env, st, id),
                     |_| Ok(fv.clone()),
                 )?;
-                continue;
+            } else {
+                fv = self.except_at(UpdateBase::Graph(fv), update, &keys, env, st, id)?;
             }
-            // FcnLambdaValue.select asks the interval for membership before it evaluates
-            // the body. An untyped model value misses, even where a built function raises
-            if lazy_interval
-                && let Some(key) = keys.first()
-                && sorts::of(key) == Sort::Model
-                && model_member(key, self.types.typed()) == Some(false)
-            {
-                continue;
-            }
-            fv = self.except_at(fv, update, &keys, env, st, id)?;
         }
         Ok(fv)
     }
@@ -1978,7 +2020,7 @@ impl<'a> Spec<'a> {
     /// domain TLC evaluates no new value and keeps the function as it is
     fn except_at(
         &mut self,
-        f: CoreVal,
+        base: UpdateBase,
         clause: ExceptUpdate<'a>,
         keys: &[CoreVal],
         env: &Env<'a>,
@@ -1989,16 +2031,19 @@ impl<'a> Spec<'a> {
         let Some((k, rest)) = keys.split_first() else {
             return unsupported("an EXCEPT with an empty path");
         };
-        let f_kind = self.func_kind_at(st, clause, env, clause.path.len() - keys.len());
-        if keys.len() != clause.path.len()
-            && matches!(f_kind, FuncKind::Lazy | FuncKind::NonInterval)
-            && matches!(&f, CoreVal::Static(g) if matches!(g.node(), Node::Seq(xs) if xs.is_empty()))
-        {
-            return unsupported("EXCEPT on a nested empty function without its original bounds");
-        }
+        let (f, graph) = match base {
+            UpdateBase::InDomain(f) => (f, None),
+            UpdateBase::Graph(f) => {
+                let depth = clause.path.len() - keys.len();
+                let Some(kind) = self.func_kind_at(st, clause, env, depth).graph_keys() else {
+                    return unsupported("EXCEPT on a possibly unconverted lazy function");
+                };
+                (f, Some(kind))
+            }
+        };
         // RecordValue.select checks the key before looking for the field.
         // A function with the same string domain compares by value instead
-        let f = if f_kind == FuncKind::Record && sorts::of(k) != Sort::Str {
+        let f = if graph == Some(GraphKeys::Record) && sorts::of(k) != Sort::Str {
             let label = "Attempted to access record by a non-string argument";
             if !matches!(k, CoreVal::Dynamic(_, Sort::Symbol | Sort::Dynamic)) {
                 return self.fail(FaultCause::EvalError, label.into(), id);
@@ -2010,7 +2055,7 @@ impl<'a> Spec<'a> {
         } else {
             f
         };
-        let key = match varies(k) && f_kind != FuncKind::Record {
+        let key = match varies(k) && graph != Some(GraphKeys::Record) {
             true => self.key_as(&sorts::of(&f), k.clone(), id),
             false => None,
         };
@@ -2024,11 +2069,15 @@ impl<'a> Spec<'a> {
                 );
                 s.value(x, &xenv, st)?
             } else {
-                s.except_at(at, clause, rest, env, st, id)?
+                s.except_at(UpdateBase::Graph(at), clause, rest, env, st, id)?
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };
-        if matches!(f_kind, FuncKind::Interval)
+        let Some(f_kind) = graph else {
+            let at = self.apply(f.clone(), k.clone(), id)?;
+            return update(self, at);
+        };
+        if matches!(f_kind, GraphKeys::Interval)
             && !matches!(sorts::of(k), Sort::Int | Sort::Dynamic | Sort::Bottom)
         {
             return self.fail(
@@ -2037,12 +2086,38 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
+        if f_kind == GraphKeys::Mixed {
+            let compatible = match sorts::of(&f) {
+                Sort::Seq(_) | Sort::Tuple(_) => {
+                    let empty = matches!(&f, CoreVal::Static(g) if matches!(g.node(), Node::Seq(xs) if xs.is_empty()));
+                    sorts::of(k) == Sort::Int && !empty
+                }
+                Sort::Record(_) | Sort::Variants(_) => sorts::of(k) == Sort::Str,
+                Sort::Function { dom, .. } => {
+                    self.keyed_alike(k, &dom) && self.empty_function(&f) == Some(false)
+                }
+                Sort::Bottom
+                | Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Model
+                | Sort::Symbol
+                | Sort::Set(_)
+                | Sort::Dynamic => false,
+            };
+            if !compatible {
+                return mixed(
+                    id,
+                    "an EXCEPT whose key's kind depends on the function's form".into(),
+                );
+            }
+        }
         if let (CoreVal::Static(g), CoreVal::Static(key)) = (&f, k) {
             match f_kind {
-                FuncKind::Tuple if !matches!(key.node(), Node::Int(_)) => {
+                GraphKeys::Tuple if !matches!(key.node(), Node::Int(_)) => {
                     return mixed(id, "an EXCEPT at a non-integer key of a tuple".into());
                 }
-                FuncKind::Listed => {
+                GraphKeys::Listed => {
                     if matches!(g.node(), Node::Seq(xs) if xs.is_empty()) {
                         return Ok(f);
                     }
@@ -2052,34 +2127,7 @@ impl<'a> Spec<'a> {
                         return Ok(f);
                     }
                 }
-                FuncKind::Lazy => {
-                    let dom_sort = sorts::domain(&sorts::of(&f));
-                    if !comparable(&sorts::of(k), &dom_sort, self.types) {
-                        return mixed(
-                            id,
-                            "an EXCEPT at a key whose kind TLC tests against a lazy domain".into(),
-                        );
-                    }
-                }
-                FuncKind::NonInterval | FuncKind::Unknown
-                    if matches!(
-                        g.node(),
-                        Node::Fun(kv) if kv.iter().all(|(k, _)| matches!(k.node(), Node::Int(_)))
-                    ) && !matches!(key.node(), Node::Int(_)) =>
-                {
-                    return mixed(
-                        id,
-                        "an EXCEPT whose key's kind depends on whether the function's domain is \
-                         an interval"
-                            .into(),
-                    );
-                }
-                FuncKind::Tuple
-                | FuncKind::Interval
-                | FuncKind::Record
-                | FuncKind::NonInterval
-                | FuncKind::NotFunction
-                | FuncKind::Unknown => {}
+                GraphKeys::Mixed | GraphKeys::Tuple | GraphKeys::Interval | GraphKeys::Record => {}
             }
             let old = ops::except_value::<_, OpError>(self.tree, g, key);
             return match self.op(old, id)? {
@@ -2112,14 +2160,14 @@ impl<'a> Spec<'a> {
     fn has_key(
         &mut self,
         f: &CoreVal,
-        f_kind: FuncKind,
+        f_kind: GraphKeys,
         k: &CoreVal,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let fs = sorts::of(f);
         let ks = sorts::of(k);
         match f_kind {
-            FuncKind::Tuple | FuncKind::Interval => {
+            GraphKeys::Tuple | GraphKeys::Interval => {
                 if ks != Sort::Int {
                     return mixed(
                         id,
@@ -2127,11 +2175,11 @@ impl<'a> Spec<'a> {
                     );
                 }
             }
-            FuncKind::Record if ks != Sort::Str => {
+            GraphKeys::Record if ks != Sort::Str => {
                 let dom = self.domain(f.clone(), id)?;
                 return self.on_arena(ArenaOp::In, [k.clone(), dom], id);
             }
-            FuncKind::Listed => {
+            GraphKeys::Listed => {
                 if ks == Sort::Model
                     && model_member(k, self.types.typed()) == Some(false)
                     && matches!(
@@ -2152,19 +2200,7 @@ impl<'a> Spec<'a> {
                     return Ok(self.bool(false));
                 }
             }
-            FuncKind::Lazy => {
-                let dom_sort = sorts::domain(&fs);
-                if !comparable(&ks, &dom_sort, self.types) {
-                    return mixed(
-                        id,
-                        "an EXCEPT at a key whose kind TLC tests against a lazy domain".into(),
-                    );
-                }
-            }
-            FuncKind::Record
-            | FuncKind::NonInterval
-            | FuncKind::NotFunction
-            | FuncKind::Unknown => {}
+            GraphKeys::Mixed | GraphKeys::Record => {}
         }
         // a tuple or record fails on a key of another kind where a function with the same
         // graph compares it, and the sort does not say which form TLC holds
@@ -2191,7 +2227,7 @@ impl<'a> Spec<'a> {
                 return Ok(CoreVal::Dynamic(acc, Sort::Bool));
             }
             Sort::Function { .. } | Sort::Dynamic
-                if f_kind == FuncKind::Listed && self.has_arena() =>
+                if f_kind == GraphKeys::Listed && self.has_arena() =>
             {
                 let dom = self.domain(f.clone(), id)?;
                 return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
@@ -2199,7 +2235,7 @@ impl<'a> Spec<'a> {
             Sort::Dynamic
                 if matches!(
                     f_kind,
-                    FuncKind::Tuple | FuncKind::Interval | FuncKind::Record | FuncKind::NotFunction
+                    GraphKeys::Tuple | GraphKeys::Interval | GraphKeys::Record
                 ) && self.has_arena() =>
             {
                 let dom = self.domain(f.clone(), id)?;
@@ -2634,11 +2670,11 @@ impl<'a> Spec<'a> {
         if binds.len() > 1 && binds.iter().any(|b| b.tuple) {
             return unsupported("a function constructor mixing a tuple bound with others");
         }
-        let constructor = Constructor::of(
+        let constructor = self.construction(
             self.facts.recursion.recursive_function(e.id()),
-            binds
-                .iter()
-                .map(|b| self.form(st, &b.set, env).reduces() == Some(true)),
+            binds,
+            env,
+            st,
         );
         let raising = if constructor.builds(self.target) {
             self.raising.source_demoted()
@@ -2683,7 +2719,7 @@ impl<'a> Spec<'a> {
         // The canonical empty graph is a sequence. A multi-argument lambda
         // never is, even after conversion, and EXCEPT still checks its arity.
         if binds.len() > 1
-            && constructor != Constructor::Reducible
+            && !constructor.builds(self.target)
             && binds.iter().zip(&sets).any(|(b, set)| match set {
                 CoreVal::Static(s) => matches!(s.node(), Node::Set(xs) if xs.is_empty()),
                 CoreVal::Dynamic(..) => {

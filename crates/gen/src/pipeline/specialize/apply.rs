@@ -18,11 +18,12 @@ use super::env::{Bound, Callable, Env, lookup};
 use super::sets::SetVal;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
 use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
-use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreUnOp, CoreVal, Sort};
+use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
 enum TupleUse {
     SingleFormal,
+    MultipleFormals,
     Binding,
 }
 
@@ -40,6 +41,13 @@ pub(super) struct Constructor<'a> {
 }
 
 impl<'a> Constructor<'a> {
+    pub(super) fn fresh_at(&self, expr: &Expr, env: &Env<'a>) -> bool {
+        self.anew
+            || matches!(&expr.kind, ExprKind::Local(slot)
+            if matches!(lookup(env, *slot), Some((Bound::Let(def), Some(frame)))
+                if frame.evaluates_per_use() && matches!(def.body.kind, ExprKind::FuncCons(..))))
+    }
+
     /// A lowered LET function calls its own private helper with the checked key.
     /// Enter its result directly so its CASE guard cannot force the domain again
     fn checked_result(&self) -> Option<&'a Expr> {
@@ -157,7 +165,7 @@ impl<'a> Spec<'a> {
             let (body, outer) = self.call_frame(&Callable::Global(*op), args, env).ok()?;
             let c = self.constructor_at(body, &outer, plan, next)?;
             // TLC evaluates a constant once, at startup
-            let anew = c.anew && !def.constant && !def.startup_reads_state;
+            let anew = c.anew && (!args.is_empty() || (!def.constant && !def.startup_reads_state));
             return Some(Constructor { anew, ..c });
         }
         None
@@ -293,6 +301,15 @@ impl<'a> Spec<'a> {
             CoreVal::Dynamic(..) => return unsupported("a key of parts that is no tuple"),
         };
         let want = self.int(width)?;
+        if matches!(usage, TupleUse::MultipleFormals) {
+            let fits = self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?;
+            self.trap_unless(
+                fits,
+                crate::pipeline::types::TrapReason::Unsupported,
+                "a lazy function applied to a tuple with extra arguments",
+                id,
+            )?;
+        }
         let valid = self.eq(len, want, id)?;
         match usage {
             TupleUse::SingleFormal => self.trap_unless(
@@ -301,7 +318,9 @@ impl<'a> Spec<'a> {
                 "a tuple member of the wrong width makes a lazy function return Java null",
                 id,
             ),
-            TupleUse::Binding => self.check(valid, FaultCause::EvalError, wrong.into(), id),
+            TupleUse::Binding | TupleUse::MultipleFormals => {
+                self.check(valid, FaultCause::EvalError, wrong.into(), id)
+            }
         }
     }
 
@@ -314,7 +333,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if i == 0 {
-            self.check_tuple_width(key, n, TupleUse::Binding, id)?;
+            self.check_tuple_width(key, n, TupleUse::MultipleFormals, id)?;
         }
         let at = self.int(i + 1)?;
         self.apply(key.clone(), at, id)
