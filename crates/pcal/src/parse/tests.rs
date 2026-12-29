@@ -279,7 +279,7 @@ fn recursive_call_and_return_get_labels_like_java() {
             }),
             Stmt::Return(Return {
                 meta: at(5, 3, 6),
-                from: "P".to_string(),
+                from: Some("P".to_string()),
             }),
         ],
         ..Procedure::default()
@@ -337,7 +337,7 @@ fn label_errors_name_the_statement() {
     // a return outside a procedure
     let mut body = vec![Stmt::Return(Return {
         meta: at(6, 3, 6),
-        from: "null".to_string(),
+        from: None,
     })];
     parser.add_labels_to_stmt_seq(&mut body).unwrap();
     let Err(PErr::Pcal(err)) = parser.make_labeled_stmt_seq(body) else {

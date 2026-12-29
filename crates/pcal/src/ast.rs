@@ -324,13 +324,13 @@ pub struct Call {
 #[derive(Clone, Debug, Default)]
 pub struct Return {
     pub meta: Meta,
-    pub from: String,
+    pub from: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct CallReturn {
     pub meta: Meta,
-    pub from: String,
+    pub from: Option<String>,
     pub to: String,
     pub args: Vec<TLAExpr>,
 }
@@ -986,7 +986,7 @@ impl JPrint for Stmt {
                 let lc = p.line_col(&s.meta);
                 p.s(&lc);
                 p.s("[type |-> \"return\", from |-> \"");
-                p.s(&s.from);
+                p.s(s.from.as_deref().unwrap_or("null"));
                 p.s("\"]");
             }
             Stmt::CallReturn(s) => {
@@ -994,7 +994,7 @@ impl JPrint for Stmt {
                 p.s("[type     |-> \"callReturn\",");
                 p.new_line();
                 p.s(" from     |-> \"");
-                p.s(&s.from);
+                p.s(s.from.as_deref().unwrap_or("null"));
                 p.s("\",");
                 p.new_line();
                 p.s(" to       |-> \"");

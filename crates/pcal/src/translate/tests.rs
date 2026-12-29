@@ -142,6 +142,16 @@ impl Sx {
         }
     }
 
+    /// An optional string; pcal.trans's `nil` and empty strings become `None`
+    fn opt_string(&self) -> Option<String> {
+        match self {
+            Sx::Str(s) if s.is_empty() => None,
+            Sx::Str(s) => Some(s.clone()),
+            Sx::Nil => None,
+            other => panic!("expected an optional string, got {other:?}"),
+        }
+    }
+
     fn strings(&self, tag: &str) -> Vec<String> {
         self.list(tag).iter().map(Sx::string).collect()
     }
@@ -390,11 +400,11 @@ fn stmt(sx: &Sx) -> Stmt {
         }),
         "Return" => Stmt::Return(Return {
             meta: m,
-            from: items[1].string(),
+            from: items[1].opt_string(),
         }),
         "CallReturn" => Stmt::CallReturn(CallReturn {
             meta: m,
-            from: items[1].string(),
+            from: items[1].opt_string(),
             to: items[2].string(),
             args: exprs(&items[3]),
         }),
@@ -571,10 +581,6 @@ fn check_fixture(path: &Path) -> Vec<String> {
             ));
             continue;
         };
-        // a `return` in a macro has a null procedure until `explode`, which pcal.trans prints
-        // as "null" and the port, which has no null, as ""; on success `explode` always sets
-        // it, so this never reaches a checksum
-        let want = &want.replace("from |-> \"null\"", "from |-> \"\"");
         if got != want {
             let line = got
                 .lines()

@@ -1316,20 +1316,12 @@ impl<'a> Parser<'a> {
         Ok(result)
     }
 
-    /// The procedure a `return` returns from: Java's `currentProcedure`, which is null (and
-    /// concatenates as "null") outside a procedure
-    fn current_procedure_name(&self) -> String {
-        self.current_procedure
-            .clone()
-            .unwrap_or_else(|| "null".to_string())
-    }
-
     /// `ParseAlgorithm.GetReturn`
     fn get_return(&mut self) -> PResult<Return> {
         self.must_gobble_this("return")?;
         let mut result = Return {
             meta: meta_at(self.last_tok_line, self.last_tok_col),
-            from: self.current_procedure_name(),
+            from: self.current_procedure.clone(),
         };
         result.meta.origin = Some(Region::on_line(
             self.last_tok_line - 1,
@@ -1353,7 +1345,7 @@ impl<'a> Parser<'a> {
                     origin: Some(origin),
                     ..meta_at(the_call.meta.line, the_call.meta.col)
                 },
-                from: self.current_procedure_name(),
+                from: self.current_procedure.clone(),
                 to: the_call.to,
                 args: the_call.args,
             }));
