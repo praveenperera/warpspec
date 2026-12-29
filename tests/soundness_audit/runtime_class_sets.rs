@@ -12,10 +12,14 @@ use serde_json::json;
 
 use std::process::Command;
 
+use crate::evaluation_order::{
+    Answer, Decline, assert_answer, assert_declined, assert_verdict_declined, forces_compiled,
+};
+use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{AUTO_COLD, cache_dir, counts, gen_cmd, json, run, stdout};
 use crate::support::{
-    BACKENDS, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdict_past,
-    assert_verdict_printing, assert_verdicts, check, modes, write_spec,
+    BACKENDS, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdicts, check, modes,
+    write_spec,
 };
 
 /// Module `M` with constant `Prune`, the variables `vars` and the definitions `defs`
@@ -248,11 +252,10 @@ fn a_union_with_a_filter_over_a_state_variable_keeps_tlcs_trace() {
     }
 }
 
-/// Where TLC's answer depends on which form it holds the set in, the compiled check refuses
-/// with exit 1, and the default check's tier 0 gives TLC 2026.11.28's counts where it walks
-/// the value TLC holds
+/// A filter over a merged set can run immediately. A predicate on an unbuilt
+/// set may need to wait until the search reads a member
 #[test]
-fn a_filter_whose_form_decides_the_answer_is_refused() {
+fn a_filter_preserves_the_evaluation_order_of_its_base() {
     let lazy_base = |pred: &str| {
         module(
             "Naturals, TLC",
@@ -278,10 +281,9 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
             ),
         )
     };
-    // (name, module, cfg, tier 0's verdict, the interpreter's)
-    let cases: Vec<(&str, String, String, Verdict, Verdict)> = vec![
-        // TLC enumerates the new set built where it merged the union and unbuilt where it
-        // did not, which the compiled check cannot tell apart
+    let trace =
+        [("0", "{}"), ("1", "{0}"), ("2", "{1}")].map(|(now, seen)| json!({"now":now,"seen":seen}));
+    let cases = [
         (
             "MemberLater",
             stepping_z(
@@ -289,20 +291,8 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
                 "z' \\in seen'",
             ),
             cfg(true, ""),
-            Verdict::Ok(10, 21),
-            Verdict::Ok(10, 21),
-        ),
-        // the same in the next step, under a VIEW that leaves the variable unfingerprinted
-        (
-            "ViewEnumerates",
-            stepping_z(
-                "{x \\in seen : x > now} \\cup {now, now + 5}",
-                "z' \\in seen \\cup {9}",
-            )
-            .replace("TypeOK ==", "V == <<now, z>>\nTypeOK =="),
-            cfg(true, "VIEW V\n"),
-            Verdict::Ok(9, 17),
-            Verdict::Ok(9, 17),
+            Answer::passed((10, 21, 4)),
+            None,
         ),
         // TLC prints each member a built set's filter tests as it builds it, and a lazy
         // one's only as it lists it
@@ -310,60 +300,83 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
             "Prints",
             stepping("{x \\in seen : PrintT(x) /\\ x > now} \\cup {now}", ""),
             cfg(true, ""),
-            Verdict::Ok(4, 4),
-            Verdict::Ok(4, 4),
+            Answer::passed((4, 4, 4)).printing(&["0", "1"]),
+            Some(Decline::Effects),
         ),
-        // TLC fails on `1` as it builds the filter (exit 255, 3 distinct/3 generated), which
-        // tier 0 and the interpreter reproduce while compiled backends refuse
         (
             "Fails",
             stepping("{x \\in seen : 6 \\div (x - 1) > 0} \\cup {now}", ""),
             cfg(true, ""),
-            Verdict::ErrorTrace(255, "seen", &["{}", "{0}", "{1}"]),
-            Verdict::ErrorTrace(255, "seen", &["{}", "{0}", "{1}"]),
-        ),
-        // the filter over an unbuilt union stays lazy, so TLC 2026.11.28 never tests its
-        // predicate before `n > 5` disables the step: 1 distinct, 1 generated, no print and
-        // no error; tier 0 and the interpreter match TLC on the lazy-error case while refusing
-        // the PrintT case, and compiled backends refuse both
-        (
-            "PrintsUnbuilt",
-            lazy_base("PrintT(x)"),
-            "INIT Init\nNEXT Next\nCONSTANT Prune = TRUE\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n"
-                .to_string(),
-            Verdict::Refused,
-            Verdict::Refused,
+            Answer::error(255, "next_evaluation", (3, 3, 3), &trace),
+            None,
         ),
         (
             "FailsUnbuilt",
             lazy_base("6 \\div (x[1] - 1) > 0"),
-            "INIT Init\nNEXT Next\nCONSTANT Prune = TRUE\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n"
-                .to_string(),
-            Verdict::Ok(1, 1),
-            Verdict::Ok(1, 1),
+            cfg(true, ""),
+            Answer::passed((1, 1, 1)),
+            Some(Decline::MemberOrder),
         ),
-        // TLC 2026.11.28 prints only `99`, 1 distinct and 1 generated: the filter's own
-        // `PrintT`, a second use of an operator the step already ran, still refuses
+    ];
+    for (name, tla, cfg, answer, decline) in cases {
+        for backend in EVERY_BACKEND {
+            for (mode, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], backend) {
+                let at = format!("{name} {mode}");
+                if let Some(why) = decline
+                    && forces_compiled(backend)
+                {
+                    assert_declined(&at, code, &v, why);
+                } else {
+                    assert_answer(&at, code, &v, &answer);
+                }
+            }
+        }
+    }
+    for (name, tla, prints) in [
+        ("PrintsUnbuilt", lazy_base("PrintT(x)"), &[][..]),
         (
             "PrintedBefore",
             printed_first("{x \\in seen : PrintT(x)} \\cup {<<9, 9>>}"),
-            "INIT Init\nNEXT Next\nCONSTANT Prune = TRUE\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n"
-                .to_string(),
-            Verdict::Refused,
-            Verdict::Refused,
+            &["99"][..],
         ),
         (
             "PrintedBeforeSubset",
             printed_first("SUBSET {x \\in seen : PrintT(x)}"),
-            "INIT Init\nNEXT Next\nCONSTANT Prune = TRUE\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n"
-                .to_string(),
-            Verdict::Refused,
-            Verdict::Refused,
+            &["99"][..],
         ),
-    ];
-    for (name, tla, cfg, tier0, interp) in cases {
-        assert_verdict_past(name, &tla, &cfg, &[], Verdict::Refused, tier0);
-        assert_interp(name, &tla, &cfg, interp);
+    ] {
+        assert_verdict_declined(
+            name,
+            &tla,
+            &cfg(true, ""),
+            Decline::Effects,
+            Answer::passed((1, 1, 1)).printing(prints),
+        );
+    }
+}
+
+#[test]
+fn a_view_keeps_the_unfingerprinted_set_for_the_next_step() {
+    let tla = stepping_z(
+        "{x \\in seen : x > now} \\cup {now, now + 5}",
+        "z' \\in seen \\cup {9}",
+    )
+    .replace("TypeOK ==", "V == <<now, z>>\nTypeOK ==");
+    let cfg = cfg(true, "VIEW V\n");
+    for backend in EVERY_BACKEND {
+        for (mode, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], backend) {
+            let at = format!("ViewEnumerates {mode}");
+            if forces_compiled(backend) && !mode.ends_with(" exact") {
+                assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    Decline::Generation("--compact under the cfg's VIEW is not supported"),
+                );
+            } else {
+                assert_answer(&at, code, &v, &Answer::passed((9, 17, 4)));
+            }
+        }
     }
 }
 
@@ -444,8 +457,8 @@ fn a_union_with_a_filter_over_a_state_variable_lowers_for_the_gpu() {
 
 /// A named constant that folds an `IF` keeps the order TLC stores the arm it picks in: TLC
 /// 2026.11.28 intersects the literal `{<<2, 1>>, <<1, 1>>}` with a lazy filter in that order,
-/// printing `<<2, 1>>` before `<<1, 1>>`, with 2 distinct and 2 generated. `--spill` refuses
-/// the model, as Next prints
+/// printing `<<2, 1>>` before `<<1, 1>>`, with 2 distinct and 2 generated. Forced compilation
+/// declines before the first print
 #[test]
 fn a_folded_condition_keeps_the_order_of_the_arm_it_picks() {
     let tla = module(
@@ -458,18 +471,13 @@ fn a_folded_condition_keeps_the_order_of_the_arm_it_picks() {
          TypeOK == n \\in 0..2 /\\ \\A q \\in t : q[1] \\in 0..3 /\\ q[2] \\in 0..3",
     );
     let cfg = cfg(false, "");
-    assert_verdict_printing("FoldedArm", &tla, &cfg, &[], Verdict::Ok(2, 2));
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let (tla, cfg) = write_spec(dir.path(), "M", &tla, &cfg);
-    for backend in BACKENDS {
-        let (code, v) = check(&tla, &cfg, backend, &[]);
-        assert_eq!(code, Some(0), "{backend}: {v}");
-        assert_eq!(
-            v["prints"],
-            json!(["<<2, 1>>", "<<1, 1>>"]),
-            "{backend}: {v}"
-        );
-    }
+    assert_verdict_declined(
+        "FoldedArm",
+        &tla,
+        &cfg,
+        Decline::Effects,
+        Answer::passed((2, 2, 2)).printing(&["<<2, 1>>", "<<1, 1>>"]),
+    );
 }
 
 /// TLC 2026.11.28 under `-maxSetSize 10` stops with exit 75 building the 11 members of

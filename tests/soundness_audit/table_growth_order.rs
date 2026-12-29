@@ -12,6 +12,8 @@
 
 use std::process::Command;
 
+use crate::evaluation_order::{Decline, assert_declined};
+use crate::gen_error_class::{EVERY_BACKEND, forced};
 use crate::harness::{SelectCpu, cache_dir, counts, json, repo, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -170,7 +172,7 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
         "<<\"expand\", 2>>",
         "<<\"check\", 4>>",
     ];
-    for backend in BACKENDS {
+    for backend in EVERY_BACKEND {
         for cont in [false, true] {
             let mut args = vec![
                 "check",
@@ -188,6 +190,15 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
             }
             let out = run(&args);
             let v = json(&out);
+            if forced(backend) {
+                let why = if cont {
+                    Decline::Generation("continued checks with properties or runtime effects")
+                } else {
+                    Decline::Effects
+                };
+                assert_declined(backend, out.status.code(), &v, why);
+                continue;
+            }
             assert_eq!(out.status.code(), Some(0), "{backend} continue={cont}: {v}");
             assert_eq!(counts(&v), (5, 5, 3), "{backend} continue={cont}: {v}");
             let got: Vec<&str> = v["prints"]
@@ -199,8 +210,9 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
             assert_eq!(got, tlc_prints, "{backend} continue={cont}: {v}");
         }
 
-        // explicit --compact evaluates invariants after expanding the level, which would reorder
-        // PrintT, so the runner refuses it cleanly
+        if backend == "interp" {
+            continue;
+        }
         let out = run(&[
             "check",
             arg(&tla),
@@ -217,12 +229,6 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend} compact: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("--compact and --spill")),
-            "{backend} compact: {v}"
-        );
+        assert_declined(backend, out.status.code(), &v, Decline::Effects);
     }
 }

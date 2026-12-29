@@ -261,17 +261,28 @@ pub fn assert_tlc(module: &str, backend: &str, want: &Tlc) -> Value {
 /// Asserts the fixture `module`, checked with the extra flags `extra`, reports what `want`
 /// says on every [`Run`]
 pub fn assert_every_run(module: &str, extra: &[&str], want: &Expect) {
-    let spill = tempfile::tempdir().expect("a spill directory");
-    for run in Run::ALL {
-        let mut args = run.args(&spill.path().join("spill"));
-        args.extend(extra.iter().map(|s| s.to_string()));
-        let (code, v) = check_fixture_with(module, &args);
+    for_each_fixture_run(module, extra, |run, code, v| {
         assert_report(
             &format!("{module} {extra:?} on {run:?}"),
             code,
             v,
             &want.of(run),
         );
+    });
+}
+
+/// Checks a fixture in each storage mode, distinguishing warm automatic selection from forced compilation
+pub(crate) fn for_each_fixture_run(
+    module: &str,
+    extra: &[&str],
+    mut inspect: impl FnMut(Run, Option<i32>, Value),
+) {
+    let spill = tempfile::tempdir().expect("a spill directory");
+    for run in Run::ALL {
+        let mut args = run.args(&spill.path().join("spill"));
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let (code, v) = check_fixture_with(module, &args);
+        inspect(run, code, v);
     }
 }
 
@@ -539,8 +550,6 @@ pub enum Verdict {
     /// TLC stops with an error warpspec does not reproduce, so it refuses (exit 1) rather
     /// than answer
     Refused,
-    /// `--spill` refuses a model that prints as it searches ([`assert_spill_refuses_prints`])
-    SpillRefusesPrints,
 }
 
 /// Check a startup-dependent verdict across every backend and storage mode
@@ -558,24 +567,6 @@ pub fn assert_startup_verdict(
 /// backend and storage mode, `what` naming the case
 pub fn assert_verdict(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: Verdict) {
     assert_verdicts(what, tla, cfg, others, want, want);
-}
-
-/// Asserts as [`assert_verdict`] does for a model that prints with Print or PrintT as it
-/// searches, which `--spill` refuses, wanting `want` from the exact and compact runs
-pub fn assert_verdict_printing(
-    what: &str,
-    tla: &str,
-    cfg: &str,
-    others: &[(&str, &str)],
-    want: Verdict,
-) {
-    assert_each(what, tla, cfg, others, |_, at| {
-        if at.ends_with(" spill") {
-            Verdict::SpillRefusesPrints
-        } else {
-            want
-        }
-    });
 }
 
 /// Asserts as [`assert_verdict`] does, wanting `exact` from the exact search, which checks
@@ -652,7 +643,6 @@ fn assert_each(
                     assert_eq!(trace, states, "{at}: {v}");
                 }
                 Verdict::Refused => assert_eq!(code, Some(1), "{at}: {v}"),
-                Verdict::SpillRefusesPrints => assert_spill_refuses_prints(&at, code, &v),
             }
         }
     }

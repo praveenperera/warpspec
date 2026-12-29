@@ -7,32 +7,41 @@
 
 use serde_json::json;
 
-use crate::support::{Expect, Tlc, assert_every_run};
+use crate::support::{Run, Tlc, assert_report, for_each_fixture_run};
 
 #[test]
 fn an_interval_tlc_cannot_size_stops_the_comparison_on_every_run() {
     let first = [json!({"x": 0})];
-    // tier 0 raises TLC's error where the generator, which folds the comparison while it
-    // compiles, refuses the spec
-    let stops = Expect {
-        tier0: Tlc::Successor(75, "next_evaluation", &first),
-        compiled: Tlc::Refused,
-        compact: Tlc::Refused,
-    };
-    for module in ["OversizeEq", "OversizeNeq"] {
-        assert_every_run(module, &["--tlc-ints"], &stops);
+    let error = Tlc::Successor(75, "next_evaluation", &first);
+    for (module, want) in [
+        ("OversizeEq", error),
+        ("OversizeNeq", error),
+        // the small left interval is unequal without sizing the right one
+        ("OversizeRight", Tlc::Deadlock(&first)),
+        // the interpreter cannot keep the oversized interval inside a tuple
+        ("OversizeTuple", Tlc::Refused),
+    ] {
+        for_each_fixture_run(module, &["--tlc-ints"], |run, code, v| {
+            let at = format!("{module} on {run:?}");
+            match run {
+                Run::Interp | Run::AutoCold | Run::AutoWarm => {
+                    assert_report(&at, code, v, &want);
+                }
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
+                    assert_eq!(v["error"].get("reason"), None, "{at}: {v}");
+                    assert_eq!(
+                        v["error"]["message"], "an interval of 2147483648 is too large",
+                        "{at}: {v}"
+                    );
+                    assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                    for field in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+                        assert!(v[field].is_null(), "{at}: {v}");
+                    }
+                }
+            }
+        });
     }
-    // the left interval's size is TLC's to take, so a small one is unequal without error
-    let unequal = Expect {
-        tier0: Tlc::Deadlock(&first),
-        compiled: Tlc::Refused,
-        compact: Tlc::Refused,
-    };
-    assert_every_run("OversizeRight", &["--tlc-ints"], &unequal);
-    // an interval inside a tuple is sized as TLC compares the tuples, which both tiers refuse
-    assert_every_run(
-        "OversizeTuple",
-        &["--tlc-ints"],
-        &Expect::everywhere(Tlc::Refused),
-    );
 }

@@ -499,7 +499,7 @@ Inv == {inv}
 ",
             startup.join("\n")
         );
-        for backend in BACKENDS {
+        for backend in crate::gen_error_class::EVERY_BACKEND {
             let dir = tempdir().unwrap();
             let (p, c) = write_spec(dir.path(), "Retry", &tla, cfg);
             let csv = dir.path().join("out.csv");
@@ -516,16 +516,14 @@ Inv == {inv}
             let (code, v) = check_in(dir.path(), "Retry", backend, &[]);
             let at = format!("{tla} on {backend}: {v}");
             assert_eq!(std::fs::read(csv).unwrap(), b"1\n", "{at}");
+            if crate::gen_error_class::forced(backend) && inv == show {
+                crate::gen_error_class::Decline::ToString.assert(&at, code, &v);
+                continue;
+            }
             assert_eq!(code, Some(0), "{at}");
             assert_eq!(counts(&v), (66, 132, 1), "{at}");
-            if v["cpu_backend"] != "interp" {
-                let retried = v["notes"].as_array().unwrap().iter().any(|note| {
-                    note.as_str()
-                        .unwrap()
-                        .contains("variant records the model failed")
-                });
-                assert_eq!(retried, inv == show, "{at}");
-            }
+            assert!(v["trace"].is_null(), "{at}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{at}");
         }
     }
 }
@@ -568,10 +566,9 @@ fn a_process_definition_runs_only_where_tlc_runs_it() {
     }
 }
 
-/// Java TLC generates 41 distinct states and prints each line once. The compiled search
-/// runs out of integer bits at 32 and must replay the first run's observations
+/// Startup and the postcondition each publish once as the search reaches 41 states
 #[test]
-fn startup_and_finalizers_publish_once_across_widening() {
+fn startup_and_finalizers_publish_once() {
     let tla = r#"---- MODULE Once ----
 EXTENDS Naturals, TLC, CSV, Json, IOUtils
 VARIABLE x
@@ -602,7 +599,7 @@ Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "ev
             assert_eq!(counts(&v), (41, 41, 41), "{v}");
             assert_eq!(
                 v["prints"],
-                serde_json::json!([r#""begin""#, r#""ready"  TRUE"#]),
+                serde_json::json!([r#""begin""#, r#""ready"  TRUE"#, r#""done""#]),
                 "{v}"
             );
             assert_eq!(
@@ -610,9 +607,8 @@ Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "ev
                 serde_json::json!([r#""done""#]),
                 "{v}"
             );
-            if backend != "interp" {
-                assert_eq!(v["auto_widen"]["steps"][0]["to"]["int_bits"], 10, "{v}");
-            }
+            assert!(v["trace"].is_null(), "{v}");
+            assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true", "{v}");
             for (file, expected) in [
                 ("events.csv", "1\n2\n"),
                 ("io.txt", "a"),
@@ -967,10 +963,14 @@ Post == TLCGet("distinct") = 2 /\ TLCGet("unknown") = 0
 ====
 "#;
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        for (revoke, append) in [(false, false), (true, false), (false, true)] {
+        for (failed_post, append) in [(false, false), (true, false), (false, true)] {
             let dir = tempdir().unwrap();
             let d = dir.path();
-            let post = if revoke { "POSTCONDITION Post" } else { "" };
+            let post = if failed_post {
+                "POSTCONDITION Post"
+            } else {
+                ""
+            };
             write_spec(
                 d,
                 "TraceFile",
@@ -985,28 +985,27 @@ Post == TLCGet("distinct") = 2 /\ TLCGet("unknown") = 0
             // TLC appends in both of its passes over the counterexample, which the interpreter
             // finalizer reproduces across every backend
             let twice = append;
-            if revoke {
-                assert_eq!(code, Some(1), "{backend}: {v}");
-                assert_eq!(v["result"], "stopped");
-                assert!(v["trace"].is_null());
-                assert!(!d.join("frame0").exists() && !d.join("frame1").exists());
-            } else {
-                assert_eq!(code, Some(12), "{backend}: {v}");
-                assert_eq!(v["trace"].as_array().unwrap().len(), 2);
-                for x in 0..2 {
-                    assert_eq!(
-                        v["trace"][x]["vars"],
-                        serde_json::json!({"x":x,"ok":0}),
-                        "{v}"
-                    );
-                    let once = x.to_string();
-                    let written = if twice { once.repeat(2) } else { once };
-                    assert_eq!(
-                        std::fs::read(d.join(format!("frame{x}"))).unwrap(),
-                        written.as_bytes(),
-                        "{backend}: {v}"
-                    );
-                }
+            if failed_post {
+                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "failed", "{v}");
+            }
+            assert_eq!(counts(&v), (2, 2, 2), "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+            assert_eq!(code, Some(12), "{backend}: {v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 2);
+            for x in 0..2 {
+                assert_eq!(
+                    v["trace"][x]["vars"],
+                    serde_json::json!({"x":x,"ok":0}),
+                    "{v}"
+                );
+                let once = x.to_string();
+                let written = if twice { once.repeat(2) } else { once };
+                assert_eq!(
+                    std::fs::read(d.join(format!("frame{x}"))).unwrap(),
+                    written.as_bytes(),
+                    "{backend}: {v}"
+                );
             }
         }
     }
@@ -1193,7 +1192,13 @@ fn pending_writes_preserve_file_access_and_create_parent_directories() {
             if stopped {
                 assert_eq!(code, Some(1), "{backend} {extra:?}: {v}");
                 assert_eq!(v["result"], "stopped");
-                assert_eq!(v["error"]["kind"], "generation");
+                let kind = if backend == "interp" {
+                    "runner"
+                } else {
+                    "generation"
+                };
+                assert_eq!(v["error"]["kind"], kind, "{v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
                 assert!(v["stats"].is_null() && v["violation"].is_null());
                 if restricted {
                     assert_eq!(fs::read_to_string(file).unwrap(), "[9]");
@@ -1435,9 +1440,8 @@ Post == TLCGet("level") >= 0 /\ JsonSerialize("frame0/sub", <<2>>)"#;
             );
             if conflict {
                 stopped(code, &v);
-                // the interpreter checks where its held writes land before it hands them on, so
-                // it refuses the clash itself
-                assert_eq!(v["error"]["kind"], "generation", "{v}");
+                assert_eq!(v["error"]["kind"], "runner", "{v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
                 assert!(!d.join("frame0").exists() && !d.join("frame1").exists());
             } else {
                 assert_eq!(code, Some(12), "{v}");

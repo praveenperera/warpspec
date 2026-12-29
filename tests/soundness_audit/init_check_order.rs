@@ -7,9 +7,18 @@
 
 use serde_json::Value;
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::evaluation_order::{Decline, assert_declined};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
+use crate::support::{BACKENDS, arg, write_spec};
+
+const INIT_BATCH: Decline = Decline::Runner("incomplete Init batch");
+const INIT_WALK: Decline = Decline::Generation(
+    "compiled walks require safety checks and a complete initial vector without VIEW",
+);
+const EFFECT_WALK: Decline = Decline::Generation(
+    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
+);
 
 /// Every search mode TLC's verdict must hold in, with `SPILL` for the spill directory
 const MODES: [&[&str]; 6] = [
@@ -89,10 +98,22 @@ fn a_pruned_initial_state_is_checked_in_inits_order() {
         "A == x # 1\nB == x # 0",
     );
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANTS A B\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for mode in MODES {
+            if b == "interp" && mode.contains(&"--compact") {
+                continue;
+            }
             let at = format!("{b} {mode:?}");
             let (code, v) = check("PrunedFirst", &tla, cfg, b, mode);
+            if forced(b) && (mode.contains(&"--dfid") || mode.contains(&"--simulate")) {
+                let why = if mode.contains(&"--dfid") {
+                    INIT_BATCH
+                } else {
+                    INIT_WALK
+                };
+                assert_declined(&at, code, &v, why);
+                continue;
+            }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
             if !mode.contains(&"--no-trace") {
@@ -127,7 +148,7 @@ fn dfid_prints_all_of_init_before_the_constraint() {
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitPrintDfid", tla, cfg, b, mode);
             if forced(b) {
-                Decline::JavaText.assert(&at, code, &v);
+                assert_declined(&at, code, &v, Decline::Effects);
                 continue;
             }
             let answer = Answer::initial(12, &["x = 0"]).prints(prints);
@@ -188,12 +209,20 @@ fn an_initial_violation_stops_before_later_prints() {
         "Inv == x # 0",
     );
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT Inv\n";
-    for b in BACKENDS {
-        for mode in &MODES[..6] {
+    for b in EVERY_BACKEND {
+        for mode in MODES {
+            if b == "interp" && mode.contains(&"--compact") {
+                continue;
+            }
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitEarlyPrint", &tla, cfg, b, mode);
-            if mode.contains(&"--spill") {
-                assert_spill_refuses_prints(&at, code, &v);
+            if forced(b) || mode.contains(&"--compact") {
+                let why = if mode.contains(&"--simulate") {
+                    EFFECT_WALK
+                } else {
+                    Decline::Effects
+                };
+                assert_declined(&at, code, &v, why);
                 continue;
             }
             assert_eq!(code, Some(12), "{at}: {v}");
@@ -210,6 +239,17 @@ fn an_initial_violation_stops_before_later_prints() {
         }
         let at = format!("{b} --continue");
         let (code, v) = check("InitEarlyPrint", &tla, cfg, b, &["--continue"]);
+        if forced(b) {
+            assert_declined(
+                &at,
+                code,
+                &v,
+                Decline::Generation(
+                    "continued checks with properties or runtime effects require the interpreter",
+                ),
+            );
+            continue;
+        }
         assert_eq!(code, Some(75), "{at}: {v}");
         assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
         assert_eq!(counts(&v), (2, 3, 1), "{at}: {v}");
@@ -233,7 +273,7 @@ fn simulation_checks_an_initial_state_before_its_constraint() {
         let at = format!("{b} --simulate");
         let (code, v) = check("InitSimOrder", tla, cfg, b, MODES[5]);
         if forced(b) {
-            assert_unsupported(b, code, &v);
+            assert_walk_declined(b, code, &v, EFFECT_WALK);
             continue;
         }
         assert_eq!(v["simulation"]["states_generated"], 3, "{at}: {v}");
@@ -307,6 +347,15 @@ Next == PrintT(TLCGet(1)) /\ UNCHANGED x
     }
 }
 
+fn assert_walk_declined(b: &str, code: Option<i32>, v: &Value, why: Decline) {
+    assert_declined(b, code, v, why);
+    assert_eq!(
+        v["error"]["kind"],
+        crate::harness::refusal_kind(v),
+        "{b}: {v}"
+    );
+}
+
 fn assert_unsupported(b: &str, code: Option<i32>, v: &Value) {
     assert_eq!(code, Some(1), "{b}: {v}");
     assert_eq!(v["result"], "stopped", "{b}: {v}");
@@ -333,10 +382,22 @@ fn a_kept_initial_violation_stops_before_a_later_error() {
         "A == x # 1\nB == x # 0",
     );
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANTS A B\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for mode in MODES {
+            if b == "interp" && mode.contains(&"--compact") {
+                continue;
+            }
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitOrderAllKept", &tla, cfg, b, mode);
+            if forced(b) && (mode.contains(&"--dfid") || mode.contains(&"--simulate")) {
+                let why = if mode.contains(&"--dfid") {
+                    INIT_BATCH
+                } else {
+                    INIT_WALK
+                };
+                assert_declined(&at, code, &v, why);
+                continue;
+            }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
             if !mode.contains(&"--no-trace") {
@@ -418,14 +479,14 @@ Keep == IF x = 1 THEN Assert(FALSE, \"late constraint\") ELSE TRUE\n\
             for mode in [&[][..], &["--dfid", "5"][..]] {
                 let (code, v) = check(name, tla, cfg, b, mode);
                 if forced(b) && mode.contains(&"--dfid") {
-                    assert_unsupported(b, code, &v);
+                    assert_walk_declined(b, code, &v, INIT_BATCH);
                 } else {
                     assert_eq!(code, Some(75), "{name} {b} {mode:?}: {v}");
                 }
             }
             let (code, v) = check(name, tla, cfg, b, MODES[5]);
             if forced(b) {
-                assert_unsupported(b, code, &v);
+                assert_walk_declined(b, code, &v, INIT_WALK);
                 continue;
             }
             assert_eq!(code, Some(12), "{name} {b} sim: {v}");

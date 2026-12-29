@@ -156,11 +156,12 @@ fn path(steps: &Value) -> Vec<Value> {
 
 #[test]
 fn sets_need_distinct_occurrences_at_init_and_on_a_step() {
-    for (decl, set, config, bad, good, witness) in [
+    for (decl, set, config, compilation, bad, good, witness) in [
         (
             "CONSTANT a",
             r#"{"a", a, "b"}"#,
             "CONSTANT a = a",
+            Compilation::Complete,
             json!(["a", "b", "b"]),
             json!(["b", "a", "a"]),
             json!(["a", "a", "b"]),
@@ -169,6 +170,7 @@ fn sets_need_distinct_occurrences_at_init_and_on_a_step() {
             "",
             r"{<<<<5,2>>>>, [i \in {5} |-> 2], [i \in {3} |-> 4]}",
             "",
+            Compilation::Unsupported,
             json!([[[5, 2]], [[3, 4]], [[3, 4]]]),
             json!([[[3, 4]], [[5, 2]], [[5, 2]]]),
             json!([[[5,2]],{"3":4},{"5":2}]),
@@ -193,7 +195,7 @@ fn sets_need_distinct_occurrences_at_init_and_on_a_step() {
                     &body,
                     config,
                     log,
-                    Compilation::Unsupported,
+                    compilation,
                     if second { 21 } else { 20 },
                     |v| {
                         assert_eq!(
@@ -221,20 +223,13 @@ fn sets_need_distinct_occurrences_at_init_and_on_a_step() {
                     },
                 );
             }
-            check(
-                &body,
-                config,
-                json!([obs(&good)]),
-                Compilation::Unsupported,
-                0,
-                |v| {
-                    assert_eq!(v["verdict"], "conforms");
-                    assert_eq!(v["matched"], 1);
-                    assert_eq!(v["explored"], 0);
-                    assert_eq!(v["frontier"], 1);
-                    assert_eq!(path(&v["behavior"]), std::slice::from_ref(&witness));
-                },
-            );
+            check(&body, config, json!([obs(&good)]), compilation, 0, |v| {
+                assert_eq!(v["verdict"], "conforms");
+                assert_eq!(v["matched"], 1);
+                assert_eq!(v["explored"], 0);
+                assert_eq!(v["frontier"], 1);
+                assert_eq!(path(&v["behavior"]), std::slice::from_ref(&witness));
+            });
         }
     }
 }
@@ -246,7 +241,7 @@ fn surplus_nested_entries_may_repeat_a_member_in_another_order() {
         model,
         "",
         json!([{"x":[[1,2],[2,1]]},{"x":{"#set":[[2,1],[1,2]]}}]),
-        Compilation::Unsupported,
+        Compilation::Complete,
         0,
         |v| {
             assert_eq!(v["verdict"], "conforms");
@@ -319,13 +314,13 @@ fn finite_functions_and_constant_views_preserve_full_states() {
 }
 
 #[test]
-fn automatic_selection_restarts_after_an_unencodable_check() {
+fn dynamic_singletons_match_both_states() {
     let body = "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == {x} /= {}";
     check(
         body,
         "INVARIANT Inv",
         json!([{}, {}]),
-        Compilation::Incomplete,
+        Compilation::Complete,
         0,
         |v| {
             assert_eq!(v["verdict"], "conforms");
@@ -385,7 +380,7 @@ fn errors_in_properties_stop_matching() {
             &body,
             "PROPERTY Prop",
             log,
-            Compilation::Unsupported,
+            Compilation::Incomplete,
             1,
             |_| unreachable!(),
         );

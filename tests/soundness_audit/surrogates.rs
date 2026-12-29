@@ -36,12 +36,21 @@ fn every_backend_refuses_a_lone_surrogate() {
         }
     }
     for module in ["TailSurrogate", "SubSeqSurrEq"] {
-        for backend in ["auto", "interp", "jit"] {
+        for backend in [crate::harness::AUTO_COLD, "auto", "interp"] {
             let v = assert_tlc(module, backend, &Tlc::Refused);
             if backend == "interp" {
                 let m = v["error"]["message"].as_str().unwrap_or_default();
                 assert!(m.contains("lone UTF-16 surrogate"), "{module}: {m}");
             }
+        }
+        for backend in ["jit", "rustc"] {
+            let (code, v) = crate::support::check_fixture(module, backend);
+            crate::evaluation_order::assert_declined(
+                module,
+                code,
+                &v,
+                crate::evaluation_order::Decline::SetOrder,
+            );
         }
     }
 }

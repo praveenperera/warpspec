@@ -477,98 +477,106 @@ pub(super) fn refused(code: Option<i32>, v: &Value, at: &str) {
     assert_eq!(v["prints"], json!([]), "{at}: {v}");
 }
 
-/// Where TLC's answer comes from a part it wraps as an action, or from assumptions that fold
-/// to FALSE, every engine refuses rather than pass: the PROPERTY and TLC's exit
-const REFUSED: &[(&str, &str, &str, i32)] = &[
+/// Expected outcome when a temporal assumption or guard folds before the search
+#[derive(Clone, Copy)]
+enum Fold {
+    Refused(i32),
+    Tautology,
+    InvalidAction,
+    Stutter,
+    Pass,
+}
+
+const FOLDS: &[(&str, &str, &str, Fold)] = &[
     (
         "a call whose body folds to TRUE but whose level bound is temporal",
         "",
         "[](T \\/ <>Bad)",
-        255,
+        Fold::Refused(255),
     ),
     (
         "an eventually TRUE beside an assumption that folds to FALSE",
         " /\\ ~(TRUE \\/ <>(x = 0))",
         "<>TRUE",
-        77,
+        Fold::Tautology,
     ),
     (
         "an eventually beside an assumption that folds to FALSE",
         " /\\ ~(TRUE \\/ <>(x = 0))",
         "<>(x = 1)",
-        77,
+        Fold::Tautology,
     ),
     (
         "a conjunction whose parts fold to TRUE but whose level bound is temporal",
         "",
         "(TRUE /\\ (IF TRUE THEN TRUE ELSE <>(x = 1))) \\/ <>(x = 1)",
-        255,
+        Fold::Refused(255),
     ),
     (
         "a temporal formula passed to an operator as an argument",
         "",
         "P(<>TRUE)",
-        255,
+        Fold::Refused(255),
     ),
     (
         "an assumption that is a quantifier over no values",
         " /\\ (\\E i \\in {} : WF_x(Next))",
         "<>(x = 1)",
-        77,
+        Fold::Tautology,
     ),
     (
         "an assumption holding an action outside an always eventually",
         " /\\ (([][Next]_x) => WF_x(Next))",
         "<>(x = 1)",
-        255,
+        Fold::InvalidAction,
     ),
     (
         "an IF guard that runs TLCSet, which TLC runs as it builds the tableau",
         "",
         "IF TLCSet(1, 2) THEN <>(x = 1) ELSE <>(x = 2)",
-        255,
+        Fold::Refused(255),
     ),
     (
         "an IF guard that stops TLC's search, which TLC runs as it builds the tableau",
         "",
         "IF TLCSet(\"exit\", TRUE) THEN <>TRUE ELSE <>(x = 2)",
-        0,
+        Fold::Refused(0),
     ),
     (
         "an IF guard that prints, which TLC prints as it builds the tableau",
         "",
         "IF PrintT(\"g\") THEN <>(x = 1) ELSE <>(x = 2)",
-        13,
+        Fold::Refused(13),
     ),
     (
         "an IF guard that reads TLCGet in a domain past an empty one",
         "",
         "IF (\\A i \\in {}, j \\in {TLCGet(1)} : TRUE) THEN <>TRUE ELSE <>(1 \\div 0 = 0)",
-        255,
+        Fold::Refused(255),
     ),
     (
         "an IF guard whose ENABLED reads only the state it tries",
         "",
         "IF ENABLED (x' = 0 /\\ x' = 1) THEN <>(1 \\div 0 = 0) ELSE <>(x = 1)",
-        13,
+        Fold::Stutter,
     ),
     (
         "a state IF guard whose ENABLED reads only the state it tries",
         "",
         "[]((IF ENABLED (x' = 0 /\\ x' = 0) THEN TRUE ELSE x = 0) \\/ <>Bad)",
-        0,
+        Fold::Pass,
     ),
     (
         "an IF guard whose ENABLED reads the current state",
         "",
         "IF ENABLED Next THEN <>(x = 1) ELSE <>(x = 2)",
-        13,
+        Fold::Stutter,
     ),
 ];
 
 #[test]
-fn a_part_tlc_wraps_as_an_action_or_a_false_assumption_is_refused() {
-    for &(name, assume, prop, tlc) in REFUSED {
+fn folding_temporal_guards_preserves_errors_and_stuttering() {
+    for &(name, assume, prop, outcome) in FOLDS {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Naturals, Sequences, TLC\nVARIABLES x\nInit == x = 0\nNext == {CYCLE}\nSpec == Init /\\ [][Next]_x{assume}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN (IF TRUE THEN TRUE ELSE x = 0) ELSE <>(x = 1)\nP(a) == a \\/ <>(x = 2)\nProp == {prop}\n====\n"
         );
@@ -581,8 +589,43 @@ fn a_part_tlc_wraps_as_an_action_or_a_false_assumption_is_refused() {
                 "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
             );
             let (code, v) = check(&p, &cfg, backend, &["--no-cache".to_string()]);
-            let at = format!("{name} on {backend}, where TLC exits {tlc}");
-            refused(code, &v, &at);
+            let at = format!("{name} on {backend}");
+            assert_eq!(v["prints"], json!([]), "{at}: {v}");
+            match outcome {
+                Fold::Refused(tlc) => refused(code, &v, &format!("{at}, where TLC exits {tlc}")),
+                Fold::Tautology | Fold::InvalidAction => {
+                    let (exit, kind) = if matches!(outcome, Fold::Tautology) {
+                        (77, "tautology")
+                    } else {
+                        (255, "temporal_evaluation")
+                    };
+                    assert_eq!(code, Some(exit), "{at}: {v}");
+                    assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+                    for field in [
+                        "stats",
+                        "stopped_bfs",
+                        "compiled_bfs",
+                        "trace",
+                        "violation",
+                        "lasso_trace",
+                    ] {
+                        assert!(v[field].is_null(), "{at}: {v}");
+                    }
+                }
+                Fold::Stutter | Fold::Pass => {
+                    assert_eq!(crate::harness::counts(&v), (3, 4, 3), "{at}: {v}");
+                    if matches!(outcome, Fold::Stutter) {
+                        assert_eq!(code, Some(13), "{at}: {v}");
+                        let lasso = &v["lasso_trace"];
+                        assert!(xs(&lasso["stem"]).is_empty(), "{at}: {v}");
+                        assert_eq!(xs(&lasso["cycle"]), [0], "{at}: {v}");
+                        assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}: {v}");
+                    } else {
+                        assert_eq!(code, Some(0), "{at}: {v}");
+                        assert!(v["lasso_trace"].is_null(), "{at}: {v}");
+                    }
+                }
+            }
         }
     }
 }

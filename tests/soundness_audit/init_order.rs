@@ -14,9 +14,17 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{Decline as CompiledDecline, assert_declined};
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
-use crate::harness::{AUTO_COLD, SelectCpu, cache_dir, counts, json, repo, run, stdout};
+use crate::harness::{
+    AUTO_COLD, SelectCpu, cache_dir, continued_stop, counts, json, repo, run, stdout,
+};
 use crate::support::{BACKENDS, arg, left_to_interpreter, stop_totals, write_spec};
+
+const CONTINUED_EFFECTS: CompiledDecline =
+    CompiledDecline::Generation("continued checks with properties or runtime effects");
+const SIMULATION_EFFECTS: CompiledDecline =
+    CompiledDecline::Generation("this walk requires the interpreter for TLC runtime operations");
 
 /// The exit code and report of checking `tla` on one worker on `backend` with `extra` flags
 fn check(
@@ -75,10 +83,6 @@ Next == UNCHANGED x
     )
 }
 
-fn init_prints(xs: &[u32]) -> Vec<String> {
-    xs.iter().map(|x| format!("<<\"init\", {x}>>")).collect()
-}
-
 /// TLC (2026.11.28, `-workers 1`) prints `<<"init", 0>>` and `<<"init", 1>>`, then stops on the
 /// division by zero in Bad at x = 1 with exit 75: Init never generates x = 2, so it never
 /// prints it. TLC prints the two lines again as it reevaluates Init to locate the error,
@@ -96,13 +100,15 @@ fn an_initial_invariant_error_stops_init_prints() {
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitPrint", &tla, cfg, b, &[]);
         if forced(b) {
-            Decline::JavaText.assert(b, code, &v);
+            Decline::Effects.assert(b, code, &v);
             continue;
         }
         Answer::new(75, (2, 2, 1))
             .prints(&[r#"<<"init", 0>>"#, r#"<<"init", 1>>"#])
-            .trace(&["x = 1"])
             .assert(b, code, &v);
+        assert!(v["trace"].is_null(), "{b}: {v}");
+        assert_eq!(v["stopped_bfs"]["queue"], 2, "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
         assert_eq!(v["error"]["invariant"], "Bad", "{b}: {v}");
     }
 }
@@ -118,7 +124,7 @@ fn an_initial_violation_stops_init_prints() {
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitStopPrint", &tla, cfg, b, &[]);
         if forced(b) {
-            Decline::JavaText.assert(b, code, &v);
+            Decline::Effects.assert(b, code, &v);
             continue;
         }
         Answer::initial(12, &["x = 2"])
@@ -128,13 +134,9 @@ fn an_initial_violation_stops_init_prints() {
     }
 }
 
-/// A model that prints only in Init runs the compact set and the spill tier on one worker, as
-/// nothing it prints follows a successor's checks, and they do Init's prints in TLC's order:
-/// TLC (2026.12.01, `-workers 1`) prints `"init"` once, with 2 generated, 1 distinct and depth
-/// 1 for InitOnly, and for InitStopPrint prints x = 0, 1 and 2 and stops on Inv at x = 2
-/// (exit 12). A model whose invariant prints is still refused there
+/// A search that requires compiled storage declines before Init can print
 #[test]
-fn init_only_prints_run_compact_and_spill_in_init_order() {
+fn compact_and_spill_decline_before_init_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill).to_string();
@@ -153,37 +155,29 @@ Next == UNCHANGED x
     let stop_cfg = "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let inv = printing("InitInvPrint", 1, "Inv == PrintT(<<\"inv\", x>>)\n");
     let inv_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let (code, v) = check(dir.path(), "InitOnly", only, cfg, b, &[]);
+        if forced(b) {
+            Decline::Effects.assert(b, code, &v);
+        } else {
+            Answer::new(0, (1, 2, 1))
+                .prints(&["\"init\""])
+                .assert(b, code, &v);
+        }
+        if b == "interp" {
+            continue;
+        }
         for mode in modes {
-            let _ = std::fs::remove_dir_all(&spill);
-            let (code, v) = check(
-                dir.path(),
-                "InitOnly",
-                only,
-                "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-                b,
-                mode,
-            );
-            assert_eq!(code, Some(0), "{b} {mode:?}: {v}");
-            assert_eq!(counts(&v), (1, 2, 1), "{b} {mode:?}: {v}");
-            assert_eq!(prints(&v), ["\"init\""], "{b} {mode:?}: {v}");
-
-            let _ = std::fs::remove_dir_all(&spill);
-            let (code, v) = check(dir.path(), "InitStopPrint", &stop, stop_cfg, b, mode);
-            assert_eq!(code, Some(12), "{b} {mode:?}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{b} {mode:?}: {v}");
-            assert_eq!(xs(&v), vec![2], "{b} {mode:?}: {v}");
-            assert_eq!(prints(&v), init_prints(&[0, 1, 2]), "{b} {mode:?}: {v}");
-
-            let _ = std::fs::remove_dir_all(&spill);
-            let (code, v) = check(dir.path(), "InitInvPrint", &inv, inv_cfg, b, mode);
-            assert_eq!(code, Some(1), "{b} {mode:?}: {v}");
-            let why = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                why.contains("prints with Print or PrintT as it searches"),
-                "{b} {mode:?}: {v}"
-            );
-            assert!(prints(&v).is_empty(), "{b} {mode:?}: {v}");
+            for (name, tla, cfg) in [
+                ("InitOnly", only, cfg),
+                ("InitStopPrint", stop.as_str(), stop_cfg),
+                ("InitInvPrint", inv.as_str(), inv_cfg),
+            ] {
+                let _ = std::fs::remove_dir_all(&spill);
+                let (code, v) = check(dir.path(), name, tla, cfg, b, mode);
+                Decline::Effects.assert(&format!("{name} {mode:?} {b}"), code, &v);
+            }
         }
     }
 }
@@ -205,7 +199,7 @@ fn init_prints_interleave_with_initial_invariant_prints() {
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitInvPrint", &tla, cfg, b, &[]);
         if forced(b) {
-            Decline::JavaText.assert(b, code, &v);
+            Decline::Effects.assert(b, code, &v);
             continue;
         }
         let answer = Answer::new(0, (2, 4, 1)).prints(&want);
@@ -364,8 +358,11 @@ Prop == Bad /\\ []<>(x # 1)
     for (name, cfg, (generated, distinct)) in cases {
         let tla = tla(name);
         let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
-        for b in BACKENDS {
+        for b in EVERY_BACKEND {
             for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+                if b == "interp" && !extra.is_empty() {
+                    continue;
+                }
                 let (code, v) = check(dir.path(), name, &tla, cfg, b, extra);
                 assert_eq!(code, Some(75), "{name} {b} {extra:?}: {v}");
                 assert_eq!(
@@ -382,7 +379,7 @@ Prop == Bad /\\ []<>(x # 1)
                 );
                 assert!(v["violation"].is_null(), "{name} {b} {extra:?}: {v}");
                 assert_eq!(
-                    v["runner"]["stopped_bfs"],
+                    *continued_stop(&v),
                     serde_json::json!({
                         "depth": 1, "generated": generated, "distinct": distinct,
                         "queue": distinct, "init": null,
@@ -402,7 +399,7 @@ Prop == Bad /\\ []<>(x # 1)
             assert_eq!(out.status.code(), Some(75), "{name} {b} tlc:\n{text}");
             assert!(
                 text.contains(
-                    "Error: Evaluating the property's predicate Prop: initial predicate failed on an initial state."
+                    "Error: The second argument of \\div is 0.\nError: The error occurred when TLC was evaluating the nested"
                 ) && !text.contains("invariant"),
                 "{name} {b} tlc:\n{text}"
             );
@@ -693,7 +690,7 @@ Inv == x # 0
 ";
     let cfg_dup = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let (spec_d, conf_d) = write_spec(dir.path(), "PrunedDuplicate", pruned_dup, cfg_dup);
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(
             dir.path(),
             "PrunedDuplicate",
@@ -702,12 +699,16 @@ Inv == x # 0
             b,
             &["--continue"],
         );
-        assert_eq!(code, Some(12), "{b}: {v}");
-        assert_eq!(counts(&v), (1, 4, 1), "{b}: {v}");
-        assert_eq!(v["violations"][0]["name"], "Inv", "{b}: {v}");
-        assert_eq!(v["violations"][0]["states"], 2, "{b}: {v}");
-        assert_eq!(xs(&v), vec![0], "{b}: {v}");
-        assert_eq!(prints(&v), vec!["\"second\""], "{b}: {v}");
+        if forced(b) {
+            assert_declined(b, code, &v, CONTINUED_EFFECTS);
+        } else {
+            assert_eq!(code, Some(12), "{b}: {v}");
+            assert_eq!(counts(&v), (1, 4, 1), "{b}: {v}");
+            assert_eq!(v["violations"][0]["name"], "Inv", "{b}: {v}");
+            assert_eq!(v["violations"][0]["states"], 2, "{b}: {v}");
+            assert_eq!(xs(&v), vec![0], "{b}: {v}");
+            assert_eq!(prints(&v), vec!["\"second\""], "{b}: {v}");
+        }
 
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
@@ -726,6 +727,18 @@ Inv == x # 0
             .output()
             .expect("run warpspec tlc");
         let text = stdout(&out);
+        if forced(b) {
+            assert_eq!(out.status.code(), Some(1), "{b}: {text}");
+            assert!(
+                text.contains("continued checks with properties or runtime effects"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("states generated") && !text.contains("\"second\""),
+                "{text}"
+            );
+            continue;
+        }
         assert_eq!(out.status.code(), Some(0), "{b} tlc:\n{text}");
         assert!(
             text.contains("4 states generated, 1 distinct states found, 0 states left on queue."),
@@ -826,7 +839,7 @@ Inv == PrintT(<<\"inv\", x>>)
         ] {
             let (code, v) = check(dir.path(), name, tla, cfg, b, &sim);
             if left_to_interpreter(name, (b, &sim), true, code, &v) {
-                assert!(prints(&v).is_empty());
+                assert_declined(b, code, &v, SIMULATION_EFFECTS);
                 continue;
             }
             assert_eq!(code, Some(0), "{name} {b}: {v}");
@@ -858,10 +871,16 @@ B == x # 3
 ====
 ";
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANTS A B\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         // TLC repeats Next through x = 2 to print the trace, then through
         // the pruned violation at x = 3 while collecting the call stack
         let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &[]);
+        if forced(b) {
+            Decline::Effects.assert(b, code, &v);
+            let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
+            Decline::Effects.assert(b, code, &v);
+            continue;
+        }
         assert_eq!(code, Some(76), "auto {b}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "auto {b}: {v}");
         assert_eq!(v["error"]["invariant"], "A", "auto {b}: {v}");
@@ -923,7 +942,7 @@ Safe == x # 2
             assert_eq!(v["stats"]["init_generated"], 2, "{b}: {v}");
             continue;
         }
-        Decline::RegisterOrder.assert(b, code, &v);
+        Decline::Effects.assert(b, code, &v);
     }
 }
 
@@ -1141,7 +1160,7 @@ Inv == IF x = 0 THEN
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "SimDuplicate", tla, cfg, b, &SIM_ONE);
         if left_to_interpreter("SimDuplicate", (b, &SIM_ONE), true, code, &v) {
-            assert!(prints(&v).is_empty());
+            assert_declined(b, code, &v, SIMULATION_EFFECTS);
             continue;
         }
         assert_eq!(code, Some(12), "{b}: {v}");
@@ -1213,14 +1232,14 @@ Q == <>(IF x = 0 THEN (1 \\div x) = 1 ELSE TRUE)
 ";
     let both_cfg = "INIT Init\nNEXT Next\nPROPERTIES P Q\nCHECK_DEADLOCK FALSE\n";
     let stopped = |n: u64| serde_json::json!({"depth": 1, "generated": n, "distinct": n, "queue": n, "init": null});
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "SameStateLive", same, same_cfg, b, &[]);
         assert_eq!(code, Some(255), "same {b}: {v}");
         assert_eq!(v["error"]["kind"], "temporal_evaluation", "same {b}: {v}");
         assert_eq!(v["violation"]["kind"], "initial", "same {b}: {v}");
         assert_eq!(v["violation"]["property"], "Static", "same {b}: {v}");
         assert_eq!(xs(&v), vec![0], "same {b}: {v}");
-        assert_eq!(v["runner"]["stopped_bfs"], stopped(1), "same {b}: {v}");
+        assert_eq!(*continued_stop(&v), stopped(1), "same {b}: {v}");
 
         let (code, v) = check(dir.path(), "TemporalAndInitError", both, both_cfg, b, &[]);
         assert_eq!(code, Some(75), "both {b}: {v}");
@@ -1229,14 +1248,14 @@ Q == <>(IF x = 0 THEN (1 \\div x) = 1 ELSE TRUE)
             v["error"]["property"], "P: initial predicate",
             "both {b}: {v}"
         );
-        assert_eq!(v["runner"]["stopped_bfs"], stopped(2), "both {b}: {v}");
+        assert_eq!(*continued_stop(&v), stopped(2), "both {b}: {v}");
 
         let (spec, conf) = write_spec(dir.path(), "SameStateLive", same, same_cfg);
         let (code, text) = tlc(&spec, &conf, b, &[]);
         assert_eq!(code, Some(255), "same tlc {b}:\n{text}");
         assert!(
             text.contains(
-                "Error: Evaluating the temporal property's state predicate Temporal: state predicate 1 failed on an initial state.\nError: Property Static is violated by the initial state:\nx = 0\n"
+                "Error: The second argument of \\div is 0.\nError: Property Static is violated by the initial state:\nx = 0\n"
             ),
             "same tlc {b}:\n{text}"
         );
@@ -1252,10 +1271,10 @@ Q == <>(IF x = 0 THEN (1 \\div x) = 1 ELSE TRUE)
             text.contains("2 states generated, 2 distinct states found, 2 states left on queue."),
             "both tlc {b}:\n{text}"
         );
-        // TLC prints one error block, at P's failure as it computes Init again
-        assert_eq!(text.matches("Error:").count(), 1, "both tlc {b}:\n{text}");
+        // TLC reports the replay error followed by its evaluation context
+        assert_eq!(text.matches("Error:").count(), 2, "both tlc {b}:\n{text}");
         assert!(
-            text.contains("Error: Evaluating the property's predicate P: initial predicate failed on an initial state."),
+            text.contains("Error: The second argument of \\div is 0.\nError: The error occurred when TLC was evaluating the nested"),
             "both tlc {b}:\n{text}"
         );
     }
@@ -1323,9 +1342,13 @@ Inv == PrintT(<<\"inv\", x>>) /\\ x \\in 0..10
         .flat_map(|x| [format!("<<\"init\", {x}>>"), format!("<<\"inv\", {x}>>")])
         .collect();
     want.push("<<\"init\", 4>>".to_string());
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let extra = ["--continue", "--slots", "4"];
         let (code, v) = check(dir.path(), "ContinueFull", tla, cfg, b, &extra);
+        if forced(b) {
+            assert_declined(b, code, &v, CONTINUED_EFFECTS);
+            continue;
+        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "capacity", "{b}: {v}");
         assert_eq!(prints(&v), want, "{b}: {v}");
@@ -1429,9 +1452,18 @@ Next == UNCHANGED x
 ";
     let plain_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     let want: Vec<String> = (0..=4).map(|x| format!("<<\"init\", {x}>>")).collect();
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for extra in [&["--slots", "4"][..], &["--continue", "--slots", "4"][..]] {
             let (code, v) = check(dir.path(), "PlainInitFullInv", inv_tla, inv_cfg, b, extra);
+            if forced(b) {
+                let why = if extra.contains(&"--continue") {
+                    CONTINUED_EFFECTS
+                } else {
+                    CompiledDecline::Effects
+                };
+                assert_declined(b, code, &v, why);
+                continue;
+            }
             assert_eq!(code, Some(1), "inv {b} {extra:?}: {v}");
             assert_eq!(v["error"]["kind"], "capacity", "inv {b} {extra:?}: {v}");
             assert_eq!(prints(&v), want, "inv {b} {extra:?}: {v}");
@@ -1444,6 +1476,10 @@ Next == UNCHANGED x
             b,
             &["--slots", "4"],
         );
+        if forced(b) {
+            Decline::Effects.assert(b, code, &v);
+            continue;
+        }
         assert_eq!(code, Some(1), "plain {b}: {v}");
         assert_eq!(v["error"]["kind"], "capacity", "plain {b}: {v}");
         assert_eq!(prints(&v), want, "plain {b}: {v}");
@@ -1649,21 +1685,21 @@ Q == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
     let stopped =
         serde_json::json!({"depth": 1, "generated": 2, "distinct": 2, "queue": 2, "init": null});
     let (spec, conf) = write_spec(dir.path(), "ReplayTwice", tla, cfg);
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "ReplayTwice", tla, cfg, b, &[]);
         assert_eq!(code, Some(75), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "property_evaluation", "{b}: {v}");
         assert_eq!(v["error"]["property"], "Q: state predicate 1", "{b}: {v}");
         assert!(v["error"]["invariant"].is_null(), "{b}: {v}");
         assert!(v["violation"].is_null(), "{b}: {v}");
-        assert_eq!(v["runner"]["stopped_bfs"], stopped, "{b}: {v}");
+        assert_eq!(*continued_stop(&v), stopped, "{b}: {v}");
 
         let (code, text) = tlc(&spec, &conf, b, &[]);
         assert_eq!(code, Some(75), "tlc {b}:\n{text}");
-        assert_eq!(text.matches("Error:").count(), 1, "tlc {b}:\n{text}");
+        assert_eq!(text.matches("Error:").count(), 2, "tlc {b}:\n{text}");
         assert!(
             text.contains(
-                "Error: Evaluating the property's predicate Q: state predicate 1 failed on an initial state."
+                "Error: The second argument of \\div is 0.\nError: The error occurred when TLC was evaluating the nested"
             ),
             "tlc {b}:\n{text}"
         );
@@ -1828,8 +1864,11 @@ P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
     let spill = dir.path().join("spill");
     let stopped =
         serde_json::json!({"depth": 1, "generated": 2, "distinct": 1, "queue": 1, "init": null});
-    for backend in ["rustc", "jit"] {
+    for backend in EVERY_BACKEND {
         for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+            if backend == "interp" && !extra.is_empty() {
+                continue;
+            }
             let (code, v) = check(dir.path(), "ViewReplay", tla, cfg, backend, extra);
             assert_eq!(code, Some(255), "{backend} {extra:?}: {v}");
             assert_eq!(
@@ -1841,10 +1880,7 @@ P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
                 "{backend} {extra:?}: {v}"
             );
             assert_eq!(xs(&v), vec![1], "{backend} {extra:?}: {v}");
-            assert_eq!(
-                v["runner"]["stopped_bfs"], stopped,
-                "{backend} {extra:?}: {v}"
-            );
+            assert_eq!(*continued_stop(&v), stopped, "{backend} {extra:?}: {v}");
         }
     }
 
@@ -1852,7 +1888,7 @@ P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
     let (code, text) = tlc(&spec, &conf, "rustc", &[]);
     assert_eq!(code, Some(255), "tlc:\n{text}");
     assert!(
-        text.contains("Error: Evaluating the temporal property's state predicate P: state predicate 0 failed on an initial state.\nError: Invariant Inv is violated by the initial state:\nx = 1\n"),
+        text.contains("Error: The second argument of \\div is 0.\nError: Invariant Inv is violated by the initial state:\nx = 1\n"),
         "tlc:\n{text}"
     );
     assert!(
@@ -1998,7 +2034,8 @@ Inv == x # 1
                 "err {backend} {extra:?}: {v}"
             );
             assert_eq!(
-                v["runner"]["stopped_bfs"], err_stopped,
+                *continued_stop(&v),
+                err_stopped,
                 "err {backend} {extra:?}: {v}"
             );
         }
@@ -2047,7 +2084,7 @@ Start == x # 0 \/ 2 \div x = x",
         trace: &[],
     },
     // Bad raises on x = 0; the replay checks the pruned x = 1, whose invariant raises, which
-    // the JSON traces as it does any initial state an evaluation error stops at
+    // the JSON traces because the replay identifies the pruned state
     Case {
         name: "InitReplayPruned",
         body: r"Init == x \in 0..4
@@ -2090,7 +2127,7 @@ Inv == x # 1",
         totals: (2, 2, 2, 1),
         trace: &[1],
     },
-    // the pruned x = 0 counts as generated before x = 2 raises
+    // the pruned x = 0 counts as generated before x = 2 raises without a trace
     Case {
         name: "InitCountPruned",
         body: r"Init == x \in 0..4
@@ -2101,7 +2138,7 @@ Inv == x # 2 \/ x \div (x - 2) = 1",
         live: false,
         exit: 75,
         totals: (3, 2, 2, 1),
-        trace: &[2],
+        trace: &[],
     },
     Case {
         name: "InitCountPrunedLive",
@@ -2114,7 +2151,7 @@ Live == <> (x > 100)",
         live: true,
         exit: 75,
         totals: (3, 2, 2, 1),
-        trace: &[2],
+        trace: &[],
     },
     // the second x = 0 counts as generated before x = 1 raises
     Case {
@@ -2126,7 +2163,7 @@ Inv == x # 1 \/ x \div (x - 1) = 1",
         live: false,
         exit: 75,
         totals: (3, 2, 2, 1),
-        trace: &[1],
+        trace: &[],
     },
     // the pruned x = 1 fails before the kept x = 2
     Case {
@@ -2181,7 +2218,7 @@ fn trace(v: &Value) -> Vec<Value> {
 
 /// TLC's totals, where `check --json` reports where the search stopped
 fn stopped(v: &Value) -> (u64, u64, u64, u64) {
-    let s = crate::support::stop_totals(v);
+    let s = crate::harness::closing(v);
     let n = |k: &str| {
         s[k].as_u64()
             .unwrap_or_else(|| panic!("stopped_bfs.{k}: {v}"))
@@ -2202,7 +2239,7 @@ fn init_and_replays_follow_tlcs_order() {
         &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
     ];
     let liveness: &[&[&str]] = &[&[], &["--spill", spill, "--spill-ram", "0"]];
-    for b in BACKENDS {
+    for b in EVERY_BACKEND {
         for c in &CASES {
             let tla = format!(
                 "---- MODULE {} ----\nEXTENDS Integers\nVARIABLE x\n{}\n====\n",
@@ -2211,6 +2248,9 @@ fn init_and_replays_follow_tlcs_order() {
             let cfg = format!("INIT Init\nNEXT Next\n{}", c.cfg);
             let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
             for extra in if c.live { liveness } else { safety } {
+                if b == "interp" && !extra.is_empty() {
+                    continue;
+                }
                 let mut args = vec![
                     "check",
                     arg(&p),
@@ -2228,6 +2268,9 @@ fn init_and_replays_follow_tlcs_order() {
                 let at = format!("{} {b} {extra:?}: {v}", c.name);
                 assert_eq!(out.status.code(), Some(c.exit), "{at}");
                 assert_eq!(stopped(&v), c.totals, "{at}");
+                if c.trace.is_empty() {
+                    assert!(v["trace"].is_null(), "{at}");
+                }
                 let want: Vec<Value> = c.trace.iter().map(|x| json!(x)).collect();
                 assert_eq!(trace(&v), want, "{at}");
             }

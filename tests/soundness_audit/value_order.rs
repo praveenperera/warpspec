@@ -321,7 +321,18 @@ Inv == TRUE
     ]);
     for (run, code, v) in check_every_run(tla, cfg, &[], &[]) {
         let at = format!("{run:?}");
-        answer_or_declined(&at, run, code, &v, Decline::Effects, &printing);
+        match run {
+            Run::Interp | Run::AutoCold | Run::AutoWarm => assert_answer(&at, code, &v, &printing),
+            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                crate::evaluation_order::assert_declined_after(
+                    &at,
+                    code,
+                    &v,
+                    Decline::Effects,
+                    &["[z1 |-> 1, a1 |-> 1]"],
+                );
+            }
+        }
     }
     for init in [
         r"PrintT(f) /\ x = 0",

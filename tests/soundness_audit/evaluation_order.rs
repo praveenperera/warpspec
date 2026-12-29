@@ -15,8 +15,6 @@ pub enum Decline {
     Generation(&'static str),
     /// The compiled runner reached an unsupported operation
     Runner(&'static str),
-    /// Text TLC builds from the Java class of the value it shows
-    PrintedText,
     /// An infinite set would need a compiled representation
     InfiniteSet,
     /// Difference casts only the matching counts of the right operand
@@ -49,9 +47,6 @@ impl Decline {
         let one = |s: &str| [s.to_owned(), String::new()];
         match self {
             Decline::Generation(message) | Decline::Runner(message) => one(message),
-            Decline::PrintedText => one(
-                "identity-sensitive: shows a set, sequence, record or function, whose text TLC builds from its Java class",
-            ),
             Decline::InfiniteSet => one("unsupported feature: an infinite set as a value"),
             Decline::UncertainBagCount => one("bag difference with uncertain count casts"),
             Decline::MemberOrder => {

@@ -4419,6 +4419,12 @@ mod tests {
             },
             RuleKind::SingleOwner { job: "print-order" },
             RuleKind::SingleOwner { job: "host-access" },
+            RuleKind::SingleOwner {
+                job: "active-level",
+            },
+            RuleKind::SingleOwner {
+                job: "global-distinct",
+            },
         ]);
         // the CLI searched compiled CPU models itself, over their successors, and read the
         // standalone runner's answer as whitespace-separated numbers

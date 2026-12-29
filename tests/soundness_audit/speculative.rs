@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{json, stdout, warpspec};
 use crate::support::{arg, write_spec};
 
@@ -121,7 +121,7 @@ fn effects_happen_once(spec_tla: &str, name: &str, code: i32, prints: &[&str]) {
                 let _ = std::fs::remove_file(&rows);
                 let _ = std::fs::remove_file(&out_json);
                 let out = check(dir.path(), &spec, route, backend, json_out);
-                let declines = code == 0 && forced(backend);
+                let declines = code != 10 && forced(backend);
                 assert_eq!(
                     out.status.code(),
                     Some(if declines { 1 } else { code }),
@@ -138,15 +138,26 @@ fn effects_happen_once(spec_tla: &str, name: &str, code: i32, prints: &[&str]) {
                     let v = json(&out);
                     assert_eq!(v["prints"], serde_json::json!(prints), "{at}: {v}");
                     if declines {
-                        let why = Decline::RegisterOrder;
-                        why.assert_after(&at, out.status.code(), &v, prints);
+                        let why = crate::evaluation_order::Decline::Generation(
+                            r#"the named TLC register "level""#,
+                        );
+                        crate::evaluation_order::assert_declined_after(
+                            &at,
+                            out.status.code(),
+                            &v,
+                            why,
+                            prints,
+                        );
                     } else if code == 0 {
                         let answer = Answer::new(0, (1, 2, 1)).prints(prints);
                         answer.assert(&at, out.status.code(), &v);
                         assert_eq!(v["result"], "ok", "{at}: {v}");
                         assert_eq!(v["backend"], "cpu", "{at}: {v}");
                     }
-                    if code == 0 && !declines && !matches!(route, Route::NoGpu) {
+                    if code == 0 && backend == "interp" {
+                        assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+                        assert!(v["gpu_ineligible"].is_null(), "{at}: {v}");
+                    } else if code == 0 && !declines && !matches!(route, Route::NoGpu) {
                         assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{at}: {v}");
                     }
                 } else {

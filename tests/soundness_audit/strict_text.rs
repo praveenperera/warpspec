@@ -3,8 +3,9 @@
 //! `ToString(Nat \ {x})`. Tier 0 once wrote such a set as an expression, as an error message
 //! does, so the interpreter, a cold check and a fallback from a compiled refusal passed a spec
 //! TLC stops on. Past TLC's enumBound, or for `SUBSET S` with 7 or more members in `S`, TLC
-//! writes the expression in its own form, which the generator refuses rather than list
+//! writes the expression in its own form, which the compiler can preserve
 
+use crate::gen_error_class::{Answer, Decline, assert_every_run_declined};
 use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
 
 #[test]
@@ -19,20 +20,25 @@ fn to_string_of_a_set_tlc_cannot_list_is_tlcs_error_on_every_run() {
         "ToStringSeqDiff",
         "ToStringFunSetNonSet",
     ] {
-        assert_every_run(module, &[], &Expect::everywhere(Tlc::Evaluation));
+        assert_every_run_declined(
+            module,
+            &[],
+            Decline::ToString,
+            Tlc::Evaluation,
+            &Answer::new(75, (1, 1, 1)).trace(&["x = 0"]),
+        );
         assert_promoted(module, &Tlc::Evaluation);
     }
 }
 
 #[test]
-fn to_string_of_a_large_described_set_is_written_as_tlc_writes_it_or_refused() {
+fn to_string_of_a_large_described_set_is_written_as_tlc_writes_it() {
     // the invariant compares each string with TLC's, so a listed set would fail it
-    let tier0_answers = Expect {
-        tier0: Tlc::Passed((1, 2, 1)),
-        compiled: Tlc::Refused,
-        compact: Tlc::Refused,
-    };
-    assert_every_run("ToStringAsWritten", &[], &tier0_answers);
+    assert_every_run(
+        "ToStringAsWritten",
+        &[],
+        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
+    );
     let v = assert_promoted("ToStringAsWritten", &Tlc::Passed((1, 2, 1)));
-    assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
+    assert_eq!(v["tier0"]["outcome"], "promoted", "{v}");
 }

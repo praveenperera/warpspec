@@ -12,6 +12,7 @@
 //!    either missing from `err_at` or ordered after `Assert` in `stops_at`, allowing dead-branch
 //!    dropping, later runtime guards, or unreachable `Assert`s to hide the encoding overflow.
 
+use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::AUTO_COLD;
 use crate::support::{check, write_spec};
 
@@ -25,6 +26,7 @@ const COMPILED: &[&str] = &[
     "CutOrd_NextRuntimeGuardConj_NoCon",
     "MixedBool_CutInv",
     "MixedBool_Guard",
+    "MixedBool_InitCon",
     "MixedCondition_Assert",
     "MixedCondition_Choose",
     "MixedCondition_DomainCase",
@@ -744,7 +746,7 @@ crate::support::case_tests! {
         MixedVerdict::Error {
             code: 75,
             kind: "init_evaluation",
-            trace: 0,
+            trace: 1,
         },
         false,
     ),
@@ -862,6 +864,15 @@ fn check_mixed_value(
                     assert_eq!(v["error"]["kind"], kind, "{at}");
                     let steps = v["trace"].as_array().map_or(0, Vec::len);
                     assert_eq!(steps, trace, "{at}");
+                    if tag == "InitCon" {
+                        assert_eq!(crate::harness::continued_counts(&v), (0, 1, 1), "{at}");
+                        assert_eq!(
+                            v["trace"][0]["vars"],
+                            serde_json::json!({"s": vec![1; len]}),
+                            "{at}"
+                        );
+                        assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+                    }
                 }
             }
         }
@@ -1361,26 +1372,72 @@ Prune == x # 0
     } else {
         b"3\n"
     };
-    for (init, next, rest, expected) in [
-        ("WriteInit", "Next", "", Write("late.json", b"[0]")),
-        ("BadInit", "Next", "", Refused),
-        ("Init", "Next", "CONSTRAINT Bad", Refused),
-        ("Init", "Next", "VIEW Bad", Refused),
-        ("Init", "Next", "CONSTRAINT Prune\nINVARIANT Bad", Refused),
-        ("Init", "Next", "INVARIANT Inv", Write("late.json", b"[3]")),
-        ("Init", "Next", "INVARIANT After", Refused),
-        ("Init", "Next", "INVARIANT Before", Evaluation),
-        ("Init", "Next", "INVARIANT Csv", Write("late.csv", row)),
-        ("Init", "Next", "INVARIANT Row", Write("late.csv", row)),
-        ("Init", "Next", "INVARIANT Cbor", Write("late.cbor", &[3])),
-        ("Init", "Exit", "", Exit),
-        ("Init", "Guarded", "", Assert),
-        ("Init", "Skip", "INVARIANT Unreached", Complete),
+    let serialize = Some(Decline::JavaMethod("Json!JsonSerialize"));
+    let write = Some(Decline::Runner("unsupported construct in compiled model"));
+    let exit_register = Some(Decline::Generation(r#"the named TLC register "exit""#));
+    for (init, next, rest, expected, decline) in [
+        (
+            "WriteInit",
+            "Next",
+            "",
+            Write("late.json", b"[0]"),
+            serialize,
+        ),
+        ("BadInit", "Next", "", Refused, serialize),
+        ("Init", "Next", "CONSTRAINT Bad", Refused, serialize),
+        ("Init", "Next", "VIEW Bad", Refused, serialize),
+        (
+            "Init",
+            "Next",
+            "CONSTRAINT Prune\nINVARIANT Bad",
+            Refused,
+            serialize,
+        ),
+        (
+            "Init",
+            "Next",
+            "INVARIANT Inv",
+            Write("late.json", b"[3]"),
+            write,
+        ),
+        ("Init", "Next", "INVARIANT After", Refused, write),
+        ("Init", "Next", "INVARIANT Before", Evaluation, None),
+        (
+            "Init",
+            "Next",
+            "INVARIANT Csv",
+            Write("late.csv", row),
+            write,
+        ),
+        (
+            "Init",
+            "Next",
+            "INVARIANT Row",
+            Write("late.csv", row),
+            write,
+        ),
+        (
+            "Init",
+            "Next",
+            "INVARIANT Cbor",
+            Write("late.cbor", &[3]),
+            write,
+        ),
+        ("Init", "Exit", "", Exit, exit_register),
+        ("Init", "Guarded", "", Assert, exit_register),
+        (
+            "Init",
+            "Skip",
+            "INVARIANT Unreached",
+            Complete,
+            exit_register,
+        ),
     ] {
         let cfg = format!("INIT {init}\nNEXT {next}\n{rest}\n");
         let (spec, conf) = write_spec(dir.path(), "Effects", tla, &cfg);
         for (backend, extra) in [
             (AUTO_COLD, &[][..]),
+            ("interp", &[]),
             ("jit", &[]),
             ("rustc", &[]),
             ("jit", compact.as_slice()),
@@ -1401,10 +1458,22 @@ Prune == x # 0
             .unwrap();
             let v = json(&out);
             let at = format!("{cfg} on {backend} {extra:?}: {v}");
-            let expected = if backend == AUTO_COLD {
-                expected
-            } else {
+            assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+            let expected = if rest == "VIEW Bad" && extra.contains(&"--compact") {
+                assert_declined(
+                    &at,
+                    out.status.code(),
+                    &v,
+                    Decline::Generation("--compact under the cfg's VIEW is not supported"),
+                );
                 Refused
+            } else if forces_compiled(backend)
+                && let Some(why) = decline
+            {
+                assert_declined(&at, out.status.code(), &v, why);
+                Refused
+            } else {
+                expected
             };
             match expected {
                 Complete | Write(..) | Exit => {
@@ -1421,7 +1490,7 @@ Prune == x # 0
                 Refused => {
                     assert_eq!(out.status.code(), Some(1), "{at}");
                     assert_eq!(v["result"], "stopped", "{at}");
-                    for field in ["violation", "stats", "runner"] {
+                    for field in ["violation", "stats", "runner", "simulation", "lasso_trace"] {
                         assert!(v[field].is_null(), "{at}");
                     }
                     assert!(v["trace"].is_null(), "{at}");
@@ -1435,18 +1504,14 @@ Prune == x # 0
                     };
                     assert_eq!(out.status.code(), Some(exit), "{at}");
                     assert_eq!(v["error"]["kind"], kind, "{at}");
-                    assert_eq!(
-                        v["trace"][total - 1]["tla"]["x"],
-                        (total - 1).to_string(),
-                        "{at}"
-                    );
+                    let trace = v["trace"].as_array().unwrap();
+                    assert_eq!(trace.len(), total, "{at}");
+                    for (x, state) in trace.iter().enumerate() {
+                        assert_eq!(state["tla"]["x"], x.to_string(), "{at}");
+                    }
                     let total = total as u64;
-                    assert_eq!(
-                        crate::support::stopped_counts(&v),
-                        (total, total, total),
-                        "{at}"
-                    );
-                    assert_eq!(crate::support::stop_totals(&v)["queue"], 0, "{at}");
+                    assert_eq!(counts(&v), (total, total, total), "{at}");
+                    assert_eq!(crate::harness::closing(&v)["queue"], 0, "{at}");
                 }
             }
             for file in ["late.json", "late.csv", "late.cbor"] {
@@ -1485,16 +1550,16 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
 "#;
     let dir = tempfile::tempdir().unwrap();
     let csv = dir.path().join("rows.csv");
-    for (invs, extra, earlier) in [
-        ("Quit Late", &[][..], Some(&[][..])),
-        ("Early Quit Late", &[], Some(&["Early"][..])),
-        ("Early Quit Late", &["--no-trace"], Some(&["Early"][..])),
-        ("Early Quit Late", &["--trace-limit", "1"], None),
-        ("NoQuit Late", &[], None),
+    for (invs, extra) in [
+        ("Quit Late", &[][..]),
+        ("Early Quit Late", &[]),
+        ("Early Quit Late", &["--no-trace"]),
+        ("Early Quit Late", &["--trace-limit", "1"]),
+        ("NoQuit Late", &[]),
     ] {
         let cfg = format!("INIT Init\nNEXT Next\nINVARIANT {invs}\nPOSTCONDITION Post\n");
         let (p, c) = write_spec(dir.path(), "ExitTest", tla, &cfg);
-        for backend in [AUTO_COLD, "jit", "rustc"] {
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
             let out = warpspec(&[
                 "check",
                 arg(&p),
@@ -1515,7 +1580,26 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
             let at = format!("{invs} {extra:?} on {backend}: {v}");
             assert_eq!(std::fs::read(&csv).unwrap(), b"1\n", "{at}");
             std::fs::remove_file(&csv).unwrap();
-            if backend == AUTO_COLD && invs != "NoQuit Late" {
+            if forces_compiled(backend) {
+                assert_declined(
+                    &at,
+                    out.status.code(),
+                    &v,
+                    Decline::Generation("continued checks with properties or runtime effects"),
+                );
+                for field in [
+                    "compiled_bfs",
+                    "invariants_before_stop",
+                    "violations",
+                    "postcondition",
+                    "runner",
+                    "auto_widen",
+                ] {
+                    assert!(v[field].is_null(), "{field}: {at}");
+                }
+                continue;
+            }
+            if invs != "NoQuit Late" {
                 let early = invs == "Early Quit Late";
                 // check ranks the invariant first, while tlc -continue exits after Post
                 assert_eq!(out.status.code(), Some(if early { 12 } else { 0 }), "{at}");
@@ -1526,6 +1610,7 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
                     serde_json::json!([r#"<<"AFTER", 3>>"#]),
                     "{at}"
                 );
+                assert_eq!(v["prints"], v["postcondition"]["printed"], "{at}");
                 if early {
                     assert_eq!(v["violation"]["property"], "Early", "{at}");
                     assert_eq!(v["violations"].as_array().unwrap().len(), 1, "{at}");
@@ -1557,41 +1642,20 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
                 }
                 continue;
             }
-            if invs == "NoQuit Late" {
-                assert_eq!(out.status.code(), Some(12), "{at}");
-                assert_eq!(v["violation"]["property"], "Late", "{at}");
-                assert_eq!(counts(&v), (6, 7, 6), "{at}");
-                assert_eq!(v["trace"][4]["vars"]["x"], 4, "{at}");
-                continue;
+
+            assert_eq!(out.status.code(), Some(12), "{at}");
+            assert_eq!(v["violation"]["property"], "Late", "{at}");
+            assert_eq!(counts(&v), (6, 7, 6), "{at}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 5, "{at}");
+            for x in 0..5 {
+                assert_eq!(v["trace"][x]["vars"]["x"], x, "{at}");
             }
-            assert_eq!(out.status.code(), Some(1), "{at}");
-            assert_eq!(v["result"], "stopped", "{at}");
-            for field in [
-                "runner",
-                "violation",
-                "violations",
-                "trace",
-                "stats",
-                "auto_widen",
-                "postcondition",
-            ] {
-                assert!(v[field].is_null(), "{field}: {at}");
-            }
-            assert!(!v.to_string().contains("Late"), "{at}");
-            assert!(!v.to_string().contains("AFTER"), "{at}");
-            if let Some(names) = earlier {
-                assert_eq!(
-                    v["invariants_before_stop"],
-                    serde_json::json!(names),
-                    "{at}"
-                );
-                for k in ["depth", "generated", "distinct"] {
-                    assert_eq!(v["compiled_bfs"][k], 3, "{at}");
-                }
-            } else {
-                assert!(v["compiled_bfs"].is_null(), "{at}");
-                assert!(v["invariants_before_stop"].is_null(), "{at}");
-            }
+            assert_eq!(v["prints"], v["postcondition"]["printed"], "{at}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!([r#"<<"AFTER", 6>>"#]),
+                "{at}"
+            );
         }
     }
 }
@@ -1785,63 +1849,62 @@ Start == x # 0 \/ TLCSet("exit", TRUE)
 ====
 "#;
     let dir = tempfile::tempdir().unwrap();
-    let opts = [
-        "--threads",
-        "1",
-        "--continue",
-        "--int-bits",
-        "12",
-        "--auto-ram",
-        "4096",
-    ]
-    .map(String::from);
-    for (next, inv) in [
-        ("Next", "Late"),
-        ("Next", "Quit Late"),
-        ("NextGroup", "Late"),
-        ("Next", "Early Start Late"),
+    let opts = ["--threads", "1", "--continue", "--int-bits", "12"].map(String::from);
+    let spilled = [opts.as_slice(), &["--auto-ram", "4096"].map(String::from)].concat();
+    for (next, inv, exit, totals, last) in [
+        ("Next", "Late", 12, (600, 601, 600), Some(550)),
+        ("Next", "Quit Late", 0, (511, 511, 511), None),
+        ("NextGroup", "Late", 14, (512, 512, 512), Some(510)),
+        ("Next", "Early Start Late", 12, (1, 1, 1), Some(0)),
     ] {
         let cfg = format!("INIT Init\nNEXT {next}\nINVARIANT {inv}\n");
         let (p, c) = write_spec(dir.path(), "Spill", tla, &cfg);
-        let (code, v) = check(&p, &c, "jit", &opts);
-        if next == "Next" && inv == "Late" {
-            assert_eq!(code, Some(12), "{v}");
-            assert_eq!(v["runner"]["index"]["kind"], "spill", "{v}");
-            assert_eq!(counts(&v), (600, 601, 600), "{v}");
-            assert_eq!(v["trace"][550]["vars"]["x"], 550, "{v}");
-            continue;
-        }
-        assert_eq!(code, Some(1), "{v}");
-        assert_eq!(v["result"], "stopped", "{v}");
-        for k in ["trace", "runner", "violations", "stats"] {
-            assert!(v[k].is_null(), "{v}");
-        }
-        if inv == "Early Start Late" {
-            assert_eq!(
-                v["invariants_before_stop"],
-                serde_json::json!(["Early"]),
-                "{v}"
-            );
-            for k in ["generated", "distinct", "depth"] {
-                assert_eq!(v["compiled_bfs"][k], 1, "{v}");
+        for backend in crate::gen_error_class::EVERY_BACKEND {
+            let compiled = forces_compiled(backend);
+            let extra = if compiled { &spilled[..] } else { &opts[..] };
+            let (code, v) = check(&p, &c, backend, extra);
+            let at = format!("{next} {inv} {backend}");
+            if compiled && (next != "Next" || inv != "Late") {
+                assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    Decline::Generation("continued checks with properties or runtime effects"),
+                );
+                for field in [
+                    "runner",
+                    "violations",
+                    "compiled_bfs",
+                    "invariants_before_stop",
+                ] {
+                    assert!(v[field].is_null(), "{field}: {at}: {v}");
+                }
+                continue;
             }
-        } else if next == "NextGroup" {
-            // the host cannot recover the prefix after spill, so only its last in-memory
-            // checkpoint is available, before either of the two actions failed
-            assert_eq!(v["error"]["kind"], "generation", "{v}");
-            assert!(v["invariants_before_stop"].is_null(), "{v}");
-            let partial = &v["compiled_bfs"];
-            let depth = partial["depth"].as_u64().unwrap();
-            assert!((1..=510).contains(&depth), "{v}");
-            assert_eq!(partial["generated"], depth, "{v}");
-            assert_eq!(partial["distinct"], depth, "{v}");
-            assert_eq!(partial["queue"], 1, "{v}");
-        } else {
-            assert_eq!(v["error"]["kind"], "generation", "{v}");
-            assert!(
-                v["compiled_bfs"].is_null() && v["invariants_before_stop"].is_null(),
-                "{v}"
-            );
+            if compiled {
+                assert_eq!(v["runner"]["index"]["kind"], "spill", "{at}: {v}");
+            }
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(counts(&v), totals, "{at}: {v}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
+            if exit == 12 {
+                assert_eq!(
+                    v["violation"]["property"],
+                    inv.split_whitespace().next().unwrap(),
+                    "{at}: {v}"
+                );
+            } else if exit == 14 {
+                assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
+            }
+            if let Some(last) = last {
+                let trace = v["trace"].as_array().expect("trace");
+                assert_eq!(trace.len(), last + 1, "{at}: {v}");
+                for (x, state) in trace.iter().enumerate() {
+                    assert_eq!(state["vars"]["x"], x, "{at}: {state}");
+                }
+            } else {
+                assert!(v["trace"].is_null(), "{at}: {v}");
+            }
         }
     }
 }

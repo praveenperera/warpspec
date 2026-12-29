@@ -7,7 +7,7 @@
 //! draws from an interval without listing it, so one past -maxSetSize, which warpspec
 //! refused, is drawn from
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, forced};
 use crate::support::{BACKENDS, Expect, Tlc, assert_every_run, assert_report, check, write_spec};
 
 #[test]
@@ -54,7 +54,14 @@ fn each_call_reads_its_argument_anew() {
             let (code, v) = check(&spec, &conf, backend, &[]);
             let at = format!("{name} on {backend}");
             if forced(backend) {
-                Decline::RegisterOrder.assert(&at, code, &v);
+                crate::evaluation_order::assert_declined(
+                    &at,
+                    code,
+                    &v,
+                    crate::evaluation_order::Decline::Generation(
+                        "TLCSet in an invariant, a PROPERTY or the VIEW",
+                    ),
+                );
             } else {
                 Answer::new(0, (2, 3, 2)).assert(&at, code, &v);
             }

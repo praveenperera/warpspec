@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+use crate::evaluation_order::{Decline as SearchDecline, assert_declined, assert_declined_after};
 use crate::gen_error_class::{Answer, Decline, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -217,11 +218,11 @@ fn external_records_keep_their_field_names() {
             let unused = format!(
                 "---- MODULE M ----\nEXTENDS {module}\nVARIABLE x\nInput == {read}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
             );
-            for backend in ["jit", "rustc"] {
+            for backend in crate::gen_error_class::EVERY_BACKEND {
                 for (at, (code, v)) in
                     crate::support::check_modes(&unused, "INIT Init\nNEXT Next\n", &[], backend)
                 {
-                    assert_record_refusal(&format!("unused {read} {at}"), code, &v);
+                    Answer::new(0, (1, 2, 1)).assert(&format!("unused {read} {at}"), code, &v);
                 }
             }
         }
@@ -232,13 +233,9 @@ fn external_records_keep_their_field_names() {
             for (at, (code, v)) in
                 crate::support::check_modes(&tla, "INIT Init\nNEXT Next\n", &[], backend)
             {
-                if matches!(backend, "jit" | "rustc") {
-                    assert_record_refusal(&format!("{read} {at}"), code, &v);
-                } else {
-                    assert_eq!(code, Some(0), "{read} {at}: {v}");
-                    assert_eq!(v["prints"], json!([text]), "{read} {at}: {v}");
-                    assert_eq!(counts(&v), (1, 2, 1), "{read} {at}: {v}");
-                }
+                Answer::new(0, (1, 2, 1))
+                    .prints(&[text])
+                    .assert(&format!("{read} {at}"), code, &v);
             }
         }
     }
@@ -345,18 +342,22 @@ Inv == x # fn
         path.display()
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let printed = r#"<<[0 |-> 1], ("0" :> 1), TRUE, [0 |-> 2]>>"#;
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], backend) {
             if matches!(backend, "jit" | "rustc") {
-                assert_record_refusal(&at, code, &v);
+                assert_declined_after(
+                    &at,
+                    code,
+                    &v,
+                    SearchDecline::Generation("startup definition rec is not canonical"),
+                    &[printed],
+                );
+                assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
                 continue;
             }
             assert_eq!(code, Some(12), "{at}: {v}");
-            assert_eq!(
-                v["prints"],
-                json!([r#"<<[0 |-> 1], ("0" :> 1), TRUE, [0 |-> 2]>>"#]),
-                "{at}: {v}"
-            );
+            assert_eq!(v["prints"], json!([printed]), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
             assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
             assert_eq!(v["trace"][0]["tla"]["x"], "[0 |-> 1]", "{at}: {v}");
@@ -634,12 +635,19 @@ Inv == TRUE
         );
         for b in BACKENDS.into_iter().chain(["interp"]) {
             for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
-                if matches!(b, "jit" | "rustc") {
-                    assert_record_refusal(&at, code, &v);
+                if forced(b) && startup == "ASSUME TLCSet(1, rec)" {
+                    assert_declined(
+                        &at,
+                        code,
+                        &v,
+                        SearchDecline::Runner("noncanonical startup register"),
+                    );
+                    assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
                     continue;
                 }
                 assert_eq!(code, Some(0), "{startup} on {at}: {v}");
                 assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+                assert_eq!(v["prints"], json!([printed]), "{at}: {v}");
                 assert_eq!(v["postcondition"]["printed"], json!([printed]), "{at}: {v}");
                 assert_eq!(
                     v["postcondition"]["checked"][0]["outcome"], "true",
@@ -722,7 +730,7 @@ fn ambiguous_external_fields_stop_before_replay() {
                 "D == RandomElement({<<rec>>})",
                 r#"Post == Len(D) = 1 /\ D[1] = rec /\ TLCGet("distinct") = 2"#,
                 "POSTCONDITION Post",
-                false,
+                true,
             ),
             (
                 "",
@@ -748,10 +756,23 @@ Inv == x = 0
             let cfg = format!("INIT Init\nNEXT Next\n{cfg}\n");
             for b in BACKENDS.into_iter().chain(["interp"]) {
                 for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], b) {
-                    if interp_passes && !matches!(b, "jit" | "rustc") {
+                    if forced(b) {
+                        assert_declined(
+                            &at,
+                            code,
+                            &v,
+                            SearchDecline::Generation("startup definition rec is not canonical"),
+                        );
+                        assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
+                    } else if interp_passes {
                         // the interpreter runs POSTCONDITION directly on values without
                         // text replay when no counterexample trace is rendered, matching TLC
                         assert_eq!(code, Some(0), "{field:?} {check} on {at}: {v}");
+                        assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                        assert_eq!(
+                            v["postcondition"]["checked"][0]["outcome"], "true",
+                            "{at}: {v}"
+                        );
                         assert_eq!(counts(&v), (2, 3, 2), "{field:?} {check} on {at}: {v}");
                     } else {
                         assert_record_refusal(&format!("{field:?} {check} on {at}"), code, &v);
@@ -1428,6 +1449,17 @@ fn compiled_arenas_cannot_drop_environment_ranks() {
 }
 
 #[cfg(unix)]
+fn isolated_environment(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    // keep the compiler available without importing arbitrary names into IOEnv
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", std::env::var_os("HOME").unwrap())
+        .env("WARPSPEC_CODE_CACHE_MAX", "0")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("WARPSPEC_NO_GPU", "1")
+}
+
+#[cfg(unix)]
 fn check_arena_order(call: &str) {
     let dir = tempdir().unwrap();
     let tla = r#"---- MODULE M ----
@@ -1456,17 +1488,31 @@ Inv == (n # 1) \/ ((CHOOSE s \in x : TRUE) = ("ZKEY" \o "_131"))
             "--no-cache",
         ]);
         // force 128 buckets so ZKEY_131 precedes AKEY_30 regardless of the host
-        cmd.env_clear().env("ZKEY_131", "1").env("AKEY_30", "1");
+        isolated_environment(&mut cmd)
+            .env("ZKEY_131", "1")
+            .env("AKEY_30", "1");
         for i in 0..48 {
             cmd.env(format!("WS_TEST_{i}"), "1");
         }
         let out = cmd.output().unwrap();
         let v = json(&out);
-        if matches!(b, "jit" | "rustc") {
-            assert_record_refusal(b, out.status.code(), &v);
+        if forced(b) && call.starts_with("Init") {
+            Decline::JavaMethod("IOUtils!atoi").assert(b, out.status.code(), &v);
         } else {
             assert_eq!(out.status.code(), Some(11), "{b}: {v}");
             assert_eq!(v["result"], "deadlock", "{b}: {v}");
+            assert_eq!(counts(&v), (3, 3, 3), "{b}: {v}");
+            assert_eq!(v["prints"], json!([]), "{b}: {v}");
+            assert_eq!(
+                v["trace"][0]["vars"],
+                json!({"n":0,"x":["AKEY_30"]}),
+                "{b}: {v}"
+            );
+            assert_eq!(
+                v["trace"][2]["vars"],
+                json!({"n":2,"x":[["ZKEY_131","AKEY_30"]]}),
+                "{b}: {v}"
+            );
             assert_eq!(v["trace"].as_array().unwrap().len(), 3, "{b}: {v}");
             assert_eq!(
                 v["trace"][1]["vars"],
@@ -1608,7 +1654,7 @@ fn search_time_string_order_is_not_lexical() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         );
         for b in BACKENDS.into_iter().chain(["interp"]) {
-            let out = crate::harness::warpspec(&[
+            let out = isolated_environment(&mut crate::harness::warpspec(&[
                 "check",
                 arg(&spec),
                 arg(&cfg),
@@ -1617,18 +1663,23 @@ fn search_time_string_order_is_not_lexical() {
                 b,
                 "--no-cache",
                 "--json",
-            ])
-            .env_clear()
+            ]))
             .env("Z1", "val")
             .env("Z_KEY", "Z_VAL")
             .output()
             .unwrap();
             let v = json(&out);
-            if matches!(b, "jit" | "rustc") && out.status.code() == Some(1) {
-                assert_record_refusal(b, out.status.code(), &v);
+            if forced(b) && i != 3 {
+                let method = if i == 1 {
+                    "IOUtils!IOEnv"
+                } else {
+                    "IOUtils!atoi"
+                };
+                Decline::JavaMethod(method).assert(b, out.status.code(), &v);
                 continue;
             }
             assert_eq!(out.status.code(), Some(12), "{i} {b}: {v}");
+            assert_eq!(v["prints"], json!([]), "{b}: {v}");
             assert_eq!(v["violation"]["property"], "Inv");
             assert_eq!(v["trace"].as_array().unwrap().len(), 1);
             assert_eq!(v["trace"][0]["tla"]["x"], value, "{i} {b}: {v}");
