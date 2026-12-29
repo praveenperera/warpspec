@@ -336,9 +336,10 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
     // counterexample kernels fingerprint and check, and the pruned one a walk also visits
     writeln!(
         out,
-        "{k} {u32_} TRACED_KEPT = {}u;\n{k} {u32_} TRACED_PRUNED = {}u;",
+        "{k} {u32_} TRACED_KEPT = {}u;\n{k} {u32_} TRACED_PRUNED = {}u;\n{k} {u32_} TRACED_INTERMEDIATE = {}u;",
         warpspec_abi::TracedBuild::Kept.as_wire(),
-        warpspec_abi::TracedBuild::Pruned.as_wire()
+        warpspec_abi::TracedBuild::Pruned.as_wire(),
+        warpspec_abi::TracedBuild::Intermediate.as_wire()
     )
     .unwrap();
     for &entry in entries {

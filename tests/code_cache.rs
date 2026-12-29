@@ -163,10 +163,10 @@ fn rustc_builds_use_a_managed_target_or_a_temporary_directory() {
     };
     let bypass = run(&["check", "M.tla", "--cpu-backend", "rustc", "--no-cache"]);
     assert_eq!(bypass["cpu_backend"], "rustc");
-    assert_eq!(bypass["error"]["kind"], "runner");
+    assert_eq!(bypass["error"]["kind"], "build", "{bypass}");
     assert!(!root.join("selected").exists());
     let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
-    assert_eq!(failed["error"]["kind"], "runner");
+    assert_eq!(failed["error"]["kind"], "build", "{failed}");
     let status = run(&["cache", "status"]);
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);

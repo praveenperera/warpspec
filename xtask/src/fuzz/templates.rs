@@ -1143,6 +1143,7 @@ pub enum Template {
     LazyFunction,
     /// Stored functions observed before or after state admission
     StoredFunction,
+    MadeStrings,
     InfiniteCompare,
     Subseq,
     /// Sequence folds and nested SVG traces, requiring CommunityModules-deps.jar
@@ -1182,7 +1183,7 @@ const WIDE_KEY: u64 = 1 << 63;
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 25] = [
+    pub const ADVERSARIAL: [Template; 26] = [
         Template::Override,
         Template::ModuleOverrides,
         Template::Symmetry,
@@ -1191,6 +1192,7 @@ impl Template {
         Template::RuntimeSetTuple,
         Template::LazyFunction,
         Template::StoredFunction,
+        Template::MadeStrings,
         Template::InfiniteCompare,
         Template::Subseq,
         Template::Temporal,
@@ -1226,6 +1228,7 @@ impl Template {
             Template::RuntimeSetTuple => "runtime-set-tuple",
             Template::LazyFunction => "lazy-function",
             Template::StoredFunction => "stored-function",
+            Template::MadeStrings => "made-strings",
             Template::InfiniteCompare => "infinite-compare",
             Template::Subseq => "subseq",
             Template::Community => "community",
@@ -1258,6 +1261,7 @@ impl Template {
             | Template::RuntimeSetTuple
             | Template::LazyFunction
             | Template::StoredFunction
+            | Template::MadeStrings
             | Template::InfiniteCompare
             | Template::Subseq
             | Template::Community
@@ -1410,6 +1414,7 @@ impl Template {
             Template::RuntimeSetTuple => runtime_set_tuple_spec(&mut rng),
             Template::LazyFunction => lazy_function_spec(&mut rng),
             Template::StoredFunction => stored_function(&mut rng, seed & 15),
+            Template::MadeStrings => made_strings(&mut rng),
             Template::InfiniteCompare => infinite_compare_spec(&mut rng),
             Template::Subseq => subseq_spec(&mut rng),
             Template::Community => community_spec(&mut rng),
@@ -1503,6 +1508,30 @@ fn small_case(
         cfg: cfg(&[], &[], extra, deadlock),
         features: BTreeSet::from([feature]),
     }
+}
+
+fn made_strings(rng: &mut Rng) -> TextSpec {
+    let suffix = format!("\"{}\"", rng.range(1, 9999));
+    let (operand, feature) = if rng.below(2) == 0 {
+        (suffix.as_str(), "folded_names")
+    } else {
+        ("x", "dynamic_names")
+    };
+    small_case(
+        ", Sequences",
+        format!(
+            r#"VARIABLES n, s
+Init == n \in {{1, 2}} /\ x = {suffix} /\ s = {{}}
+Off == n = 1 /\ n' = 3 /\ x' = "a" \o {operand} /\ s' = {{}}
+On == n = 2 /\ n' = 4 /\ x' = "z" \o {operand} /\ s' = {{"z" \o {operand}, "a" \o {operand}}}
+Take == n = 4 /\ n' = 5 /\ x' = (CHOOSE e \in s : TRUE) /\ UNCHANGED s
+Next == Off \/ On \/ Take
+Inv == n # 5 \/ x = "a" \o {suffix}"#
+        ),
+        "INVARIANT Inv\n",
+        false,
+        feature,
+    )
 }
 
 fn bitwise(rng: &mut Rng) -> TextSpec {
@@ -6490,6 +6519,10 @@ mod tests {
             assert!(m.contains(f), "multiplicity never reaches {f}");
         }
         let cases = [
+            (
+                Template::MadeStrings,
+                &["folded_names", "dynamic_names"][..],
+            ),
             (
                 Template::Bitwise,
                 &["signed_bits", "infix_error", "shift_error", "not_error"][..],

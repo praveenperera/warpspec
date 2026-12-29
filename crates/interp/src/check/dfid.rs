@@ -211,6 +211,7 @@ impl<E: Evidence> Search<'_, '_, E> {
                         CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)?;
                     let failure = Failure::Next(Broken {
                         from: id,
+                        in_compose: f.in_compose,
                         action: f.action,
                         message,
                         cause,
@@ -228,6 +229,7 @@ impl<E: Evidence> Search<'_, '_, E> {
                     let message = CheckError::Incomplete(m.incomplete_successor(&values, &act));
                     let failure = Failure::Next(Broken {
                         from: id,
+                        in_compose: false,
                         action: Some(act.name.clone()),
                         message,
                         cause: NextCause::Incomplete,

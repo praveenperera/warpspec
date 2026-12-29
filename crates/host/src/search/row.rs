@@ -55,6 +55,7 @@ pub(crate) fn occurrence<St>(
 
 /// The occurrences of the row being expanded: counted and listed
 pub(crate) struct RowLog {
+    pub(super) intermediates: u64,
     pub(super) emitted: u64,
     /// Those the constraints kept
     pub(super) kept: u64,
@@ -63,7 +64,7 @@ pub(crate) struct RowLog {
 
 impl RowLog {
     fn new() -> Self {
-        Self { emitted: 0, kept: 0, emissions: Vec::new() }
+        Self { intermediates: 0, emitted: 0, kept: 0, emissions: Vec::new() }
     }
 
     /// Counts an occurrence, `kept` where the constraints kept its state
@@ -452,6 +453,12 @@ pub(super) fn ordered_row<P: Spec>(
             stop = Some(RowStop::Damaged("missing TLC action evidence"));
             return true;
         };
+        if b.outcome == BuildOutcome::Intermediate {
+            if rows.max_set_size.is_none() {
+                log.intermediates += u64::from(b.copies);
+            }
+            return false;
+        }
         if let Some(limit) = rows.max_set_size
             && matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. })
         {
@@ -488,6 +495,7 @@ pub(super) fn ordered_row<P: Spec>(
             return false;
         }
         match b.outcome {
+            BuildOutcome::Intermediate => unreachable!("counted above"),
             BuildOutcome::Kept => {
                 for copy in 0..b.copies {
                     let Some(number) = replay.number(action) else {
@@ -800,8 +808,8 @@ pub(super) fn ordered_row<P: Spec>(
     if let Err(why) = check_ordered_walk(walked, built) {
         stop = Some(RowStop::Damaged(why));
     }
-    // pruned successors count as generated, so only a row with no emission deadlocks
-    if stop.is_none() && log.emitted == 0 && rows.deadlock {
+    // pruned successors count as generated, so only a row with no generations deadlocks
+    if stop.is_none() && log.emitted == 0 && log.intermediates == 0 && rows.deadlock {
         stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
     }
     Row { log, visit, inserted: (seen.states.len() - before) as u64, kept, found, stop }

@@ -571,6 +571,37 @@ mod tests {
     }
 
     #[test]
+    fn a_compiled_set_records_an_unknown_name_comparison() {
+        use warpspec_value::canon::{Decline, MadeStrings};
+        let arena = CompiledArena::new(Seed {
+            order: vec!["a".into(), "z".into(), "1".into()],
+            ..Seed::default()
+        });
+        let name = |s| arena.get().intern_str(s).unwrap().raw();
+        let (a, z, one) = (name("a"), name("z"), name("1"));
+        assert_eq!(arena.get().made_strings(), MadeStrings::None);
+        let (a1, ok) = arena.concat(a, one);
+        assert!(ok);
+        assert_eq!(arena.get().made_strings(), MadeStrings::Some);
+        let make_set = |x, y| {
+            let v = arena.vec_new();
+            arena.vec_push(v, x);
+            arena.vec_push(v, y);
+            assert!(arena.set_of_vec(v).1);
+        };
+        make_set(a1, a1);
+        make_set(a1, z);
+        assert_eq!(arena.unanswered(), None);
+        let (z1, ok) = arena.concat(z, one);
+        assert!(ok);
+        make_set(a1, z1);
+        assert!(matches!(
+            arena.unanswered(),
+            Some(Unanswered::Declined(Decline::NameOrder(_)))
+        ));
+    }
+
+    #[test]
     fn seeded_names_and_functions_keep_their_canonical_order() {
         use crate::NameOrder;
         use gm::SeedOp;

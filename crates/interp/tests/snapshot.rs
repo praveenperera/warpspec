@@ -956,6 +956,7 @@ fn exact_runtime_witness_bypasses_the_limit() {
                     roots: vec![candidate(0)],
                     rows: (0..2)
                         .map(|parent| Expansion {
+                            intermediates: 0,
                             parent,
                             visit: Visit::Dequeue,
                             emissions: vec![Emission {

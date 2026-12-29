@@ -506,7 +506,7 @@ impl W<'_> {
             // `successors` returns the copies counted, saturating so builds that together
             // count past a u32 never wrap to a deadlock's 0
             Stmt::If {
-                cond: bin(BinOp::Ne, self.get(l.c), u32_(warpspec_abi::DISABLED)),
+                cond: bin(BinOp::Ne, self.get(l.r), u32_(warpspec_abi::DISABLED)),
                 then: Block {
                     stmts: vec![self.assign(
                         l.n,
@@ -529,7 +529,7 @@ impl W<'_> {
         ];
         if walk == TraceWalk::Ordered {
             out.push(Stmt::If {
-                cond: bin(BinOp::Ne, self.get(l.c), u32_(warpspec_abi::DISABLED)),
+                cond: bin(BinOp::Ne, self.get(l.r), u32_(warpspec_abi::DISABLED)),
                 then: Block {
                     stmts: self.ordered(l),
                 },
@@ -694,7 +694,14 @@ impl W<'_> {
         vec![
             Stmt::Let {
                 local: l.o,
-                init: outcome(TracedBuild::Kept),
+                init: e(
+                    ExprKind::Select(
+                        Box::new(is(self, warpspec_abi::DISABLED)),
+                        Box::new(outcome(TracedBuild::Intermediate)),
+                        Box::new(outcome(TracedBuild::Kept)),
+                    ),
+                    Ty::Int(Int::U32),
+                ),
             },
             Stmt::Let {
                 local: l.code,

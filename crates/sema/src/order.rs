@@ -585,8 +585,8 @@ impl Interner {
         f()
     }
 
-    /// Mark the end of the known prefix before IOUtils interns the environment
-    pub fn unknown_environment(&self, reason: String) {
+    /// Mark the end of the known prefix before names of uncertain order arrive
+    pub fn unknown_order(&self, reason: String) {
         self.unknown
             .borrow_mut()
             .get_or_insert_with(|| UnknownOrder {
@@ -801,7 +801,7 @@ mod tests {
     fn rehearsal_restores_name_ranks_and_uncertain_comparisons() {
         let names = Interner::with_order(["prefix".into()]);
         names.rehearse(|| {
-            names.unknown_environment("temporary".into());
+            names.unknown_order("temporary".into());
             assert!(names.atom("z") < names.atom("a"));
             assert_eq!(names.check_order(), Err("temporary".into()));
         });
@@ -809,7 +809,7 @@ mod tests {
         assert_eq!(names.atom("a").rank(), 1);
         assert_eq!(names.atom("z").rank(), 2);
 
-        names.unknown_environment("existing".into());
+        names.unknown_order("existing".into());
         let first = names.atom("first");
         let second = names.atom("second");
         names.rehearse(|| {
@@ -826,7 +826,7 @@ mod tests {
     #[test]
     fn unknown_environment_keeps_the_prefix_and_refuses_only_uncertain_order() {
         let names = Interner::with_order(["prefix".into()]);
-        names.unknown_environment("unknown order".into());
+        names.unknown_order("unknown order".into());
         let z = names.atom("z");
         let a = names.atom("a");
         assert_eq!(names.known_prefix(), 1);

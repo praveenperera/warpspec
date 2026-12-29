@@ -360,7 +360,7 @@ fn names_whose_rank_is_not_the_interners_are_declined() {
     assert!(matches!(declined(&i, &made, &a), Decline::NameOrder(_)));
     // names interned past an environment whose order TLC's runtime decides
     let env = Interner::with_order(["a".to_string()]);
-    env.unknown_environment("the environment's order".into());
+    env.unknown_order("the environment's order".into());
     let late = Value::Str(env.atom("late"));
     assert!(matches!(
         declined(&env, &tree(), &late),

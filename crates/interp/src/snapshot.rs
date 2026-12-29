@@ -717,6 +717,7 @@ unsafe impl StartupSource for StartupSnapshot {
             .map(|p| p.project(&startup.tree, self.store.names()))
             .collect::<Result<_, _>>()?;
         Ok(CompilerView {
+            jvm: &self.program.jvm,
             identity: &self.identity,
             program: &self.program.hir,
             plan: &self.program.plan,

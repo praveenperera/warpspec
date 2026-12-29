@@ -68,6 +68,14 @@ impl Read for InternArena {
         InternArena::model_name(self, *m)
     }
 
+    fn made_string(&self, s: &StrId) -> bool {
+        self.made_name(*s)
+    }
+
+    fn note_name_order(&self, _: &StrId) {
+        self.uncertain_order();
+    }
+
     fn str_rank(&self, s: &StrId) -> u32 {
         InternArena::str_rank(self, *s)
     }

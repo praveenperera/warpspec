@@ -115,6 +115,9 @@ impl Failure {
 /// Computing the successors of kept state `from` failed
 pub(super) struct Broken {
     pub(super) from: u32,
+    /// Where generation failed, independent of the diagnostic class. Integer
+    /// overflow retains its own diagnostic inside a composition.
+    pub(super) in_compose: bool,
     /// The action TLC names it in
     pub(super) action: Option<Rc<str>>,
     pub(super) message: CheckError,

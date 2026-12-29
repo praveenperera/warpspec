@@ -309,6 +309,8 @@ impl<'s> CompilerInput<'s> {
 
 /// What a compiler reads of a run's startup. A view alone is not a compiler input
 pub struct CompilerView<'s> {
+    /// JVM properties in effect for this check.
+    pub jvm: &'s crate::JvmProperties,
     /// Identity shared by projections of this exact snapshot
     pub identity: &'s StartupIdentity,
     /// The resolved spec
@@ -781,6 +783,8 @@ pub struct StartupIdentity {
 
 /// A compiled model supplies the decoder for its own states
 pub trait PackedModel {
+    /// Names outside startup, including the installed runner arena.
+    fn made_strings(&self) -> warpspec_value::canon::MadeStrings;
     /// Frozen startup that lowering consumed
     fn startup(&self) -> &StartupIdentity;
     /// Purpose and target of the projection

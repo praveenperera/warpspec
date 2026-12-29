@@ -538,6 +538,7 @@ fn replay_step<P: Spec>(
                 return true;
             };
             match b.outcome {
+                BuildOutcome::Intermediate => false,
                 BuildOutcome::Kept => {
                     for copy in 0..b.copies {
                         let Some(number) = counter.number(action) else {

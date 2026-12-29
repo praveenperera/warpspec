@@ -3356,6 +3356,20 @@ mod tests {
         }
 
         #[test]
+        fn intermediates_count_without_advancing_the_action_cursor() {
+            let _runtime = crate::rt::test_support::runtime_alone();
+            let mid = (0, 2, BuildOutcome::Intermediate, 9);
+            let exit = settle_with(vec![mid], Count::Exact, Search::Bfs, true);
+            let SearchExit::Bfs(BfsExit::Finished { totals, roots: 1 }) = exit else { panic!("{exit:?}") };
+            assert_eq!((totals.generated, totals.distinct), (3, 1));
+            let exit = settle(vec![mid, (0, 1, KEPT, 9)]);
+            let row = &expansion(&exit).path.last;
+            assert_eq!(row.intermediates, 2);
+            assert_eq!(row.emissions.len(), 1);
+            assert_eq!(row.emissions[0].occurrence.emission, 0);
+        }
+
+        #[test]
         fn replay_coordinates_count_each_tlc_action_and_every_copy() {
             let _runtime = crate::rt::test_support::runtime_alone();
             // A twice (the second build with 2 copies), B once: TLC actions 0, 0, 0, 1

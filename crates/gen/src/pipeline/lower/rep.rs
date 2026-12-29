@@ -2090,7 +2090,7 @@ fn seq_ops_action(
             bind_iter_plan(plan, infos);
             seq_ops_action(body, vars, seq_rooms, joined, infos);
         }
-        Action::Generate(Generated::Incomplete { .. }) => {}
+        Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => {}
         Action::Generate(Generated::Complete { judge, .. }) => {
             seq_ops_judge(judge, vars, seq_rooms, joined, infos);
         }
@@ -4006,6 +4006,7 @@ fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
             visit_plan(plan, f);
             visit_action(body, f);
         }
+        Action::Generate(Generated::Intermediate) => {}
         Action::Generate(Generated::Incomplete { assigned, .. }) => assigned
             .iter()
             .flatten()
