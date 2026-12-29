@@ -252,7 +252,8 @@ fn walk<'a>(
         names
     };
 
-    let mut notes: Vec<String> = first_action_note(&steps[0]).into_iter().collect();
+    let first = &steps[0];
+    let mut notes: Vec<String> = first_action_note(first).into_iter().collect();
 
     // only the full prepared state can answer observations, even under VIEW or SYMMETRY
     let prepare = |t: Succ<'_>, known: &Known, source: Option<(&[Value], u64)>, level| {
@@ -265,8 +266,9 @@ fn walk<'a>(
             {
                 InModel::NotBoolean(_, why) => Err(Fault::eval(why.to_string())),
                 InModel::Pruned => {
-                    // a pruned state cannot witness a violation, but TLC still runs its checks
-                    if opts.invariants {
+                    if opts.invariants
+                        && (source.is_some() || matches_obs(|i| t.get(i), first, m.budget())?)
+                    {
                         check_predicates(m, &props, source, t.st(), level)?;
                     }
                     Ok(None)
@@ -284,7 +286,6 @@ fn walk<'a>(
 
     // Stream Init states kept by CONSTRAINT, deduplicated through budgeted containers,
     // matching observation 0 and enforcing --max-frontier while enumerating.
-    let first = &steps[0];
     let mut init_seen_states: BudgetedVec<Vec<Value>> = BudgetedVec::new();
     let mut init_seen_table: BudgetedTable<usize> = BudgetedTable::new();
     let mut init_missed: BudgetedVec<Vec<Value>> = BudgetedVec::new();
@@ -317,7 +318,7 @@ fn walk<'a>(
             init_seen_table.insert_unique(h, idx, |&i| hash_state(&init_seen_states[i]));
             init_count += 1;
 
-            if matches_obs(&vals, first, m.budget())? {
+            if matches_obs(|i| &vals[i], first, m.budget())? {
                 if !init_missed.is_empty() {
                     init_missed.clear();
                 }
@@ -486,7 +487,7 @@ fn walk<'a>(
             for fe in frontier.iter() {
                 let action_ok = obs.action.is_none();
                 if action_ok
-                    && matches_obs(&fe.state, obs, m.budget())
+                    && matches_obs(|i| &fe.state[i], obs, m.budget())
                         .map_err(|e| ConformStop::Stop(crate::check::stop(e)))?
                 {
                     if !candidates.is_empty() {
@@ -595,7 +596,7 @@ fn walk<'a>(
                         .action
                         .as_ref()
                         .is_none_or(|a| a.slots.iter().any(|&k| u64::from(k) == act.split()));
-                    let matched = if action_matches && matches_obs(&st, obs, m.budget())? {
+                    let matched = if action_matches && matches_obs(|i| &st[i], obs, m.budget())? {
                         candidates.clear();
                         let i = destination(&st, next, &mut next_map, &mut next_frontier, gate)?;
                         if next_frontier.len() as u64 > opts.max_frontier {
@@ -1336,9 +1337,9 @@ fn compute_diffs(prog: &Program, st: &[Value], obs: &Obs, budget: Budget<'_>) ->
     Ok(diffs)
 }
 
-fn matches_obs(st: &[Value], obs: &Obs, budget: Budget<'_>) -> R<bool> {
+fn matches_obs<'a>(get: impl Fn(usize) -> &'a Value, obs: &Obs, budget: Budget<'_>) -> R<bool> {
     for v in &obs.vars {
-        if !v.value.matches(&actual(&st[v.var], budget)?) {
+        if !v.value.matches(&actual(get(v.var), budget)?) {
             return Ok(false);
         }
     }
