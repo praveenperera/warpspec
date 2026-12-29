@@ -1,6 +1,7 @@
 //! Whether two register values are equal, or which one TLC orders first. The comparison of a
 //! form of many parts is one function the module's others call
 
+use warpspec_intern::gm::FAILED;
 use warpspec_lir::build::{BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedArg};
 use warpspec_lir::build::{StagedLocal, StagedVal};
 use warpspec_lir::ir::Ty;
@@ -189,6 +190,14 @@ fn ordered(rep: &Rep, l: &Lowering<'_>) -> bool {
     }
 }
 
+/// The fast, affirmative case of equality on canonical arena handles. Different handles
+/// still need TLC's checked comparison, which may fail instead of answering false.
+pub(super) fn same_handle(x: &StagedVal, y: &StagedVal) -> BuildResult<StagedVal> {
+    x.clone()
+        .eq(y.clone())?
+        .and(x.clone().ne(StagedVal::u32(FAILED))?)
+}
+
 /// Whether the register values `x` and `y` (pure expressions) of form `rep` are equal. A
 /// set or sequence compares its lengths, then its elements below the length in a loop that
 /// stops at the first pair that differs
@@ -199,6 +208,16 @@ pub fn eq(
     y: &StagedVal,
     u: &Universes,
 ) -> BuildResult<StagedVal> {
+    // Flat values use one LIR comparison. The operands share a register form, so
+    // atom ranks and set bits refer to the same universe on both sides.
+    let small_flat = match rep {
+        Rep::Tuple(rs) => rs.len() <= 4 && rs.iter().all(one_value),
+        Rep::Record(fs) => fs.len() <= 4 && fs.iter().all(|(_, r)| one_value(r)),
+        _ => false,
+    };
+    if one_value(rep) || small_flat {
+        return x.clone().eq(y.clone());
+    }
     let x = b.share("left", x.clone())?;
     let y = b.share("right", y.clone())?;
     match u.compared.call(b, same, rep, (&x, &y))? {
