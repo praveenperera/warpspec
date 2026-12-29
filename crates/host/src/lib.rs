@@ -38,6 +38,7 @@ mod lamport;
 mod liveness;
 use warpspec_store::memory;
 pub mod progress;
+pub mod ranked;
 pub mod rt;
 mod search;
 mod simulate;
