@@ -31,7 +31,10 @@ use warpspec_abi::wire::{StopDisposition, StopTag};
 use crate::bench::host::{self, IdleGate, LoadSample, RepoRoot, Tag};
 use crate::util;
 
+mod engine;
 mod paired;
+pub use engine::{CpuEngine, EngineClass, EngineTotals, FallbackKind, InterpRole};
+use engine::{RawEngine, RawTier0};
 pub use paired::Confirmation;
 
 /// The release every candidate is held to
@@ -119,15 +122,6 @@ impl Serialize for Digest {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(self)
     }
-}
-
-/// The CPU engine a report names in `cpu_backend`
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CpuEngine {
-    Jit,
-    Rustc,
-    Interp,
 }
 
 /// How a check ended, among the results that answer the spec
@@ -298,7 +292,7 @@ pub struct CliRun {
 
 impl CliRun {
     fn warm_cache_missed(&self, side: Side) -> bool {
-        if self.engine == CpuEngine::Interp {
+        if self.engine.is_interp() {
             return false;
         }
         if self.version == "0.4.0" && self.inputs_hit == Some(false) {
@@ -317,6 +311,17 @@ impl CliRun {
 pub struct Stop {
     pub tag: StopTag,
     pub message: String,
+}
+
+impl Stop {
+    /// Whether warpspec refused the check, rather than failing or meeting a limit
+    fn is_refusal(&self) -> bool {
+        matches!(
+            self.tag,
+            StopTag::Declined
+                | StopTag::Reason(StopDisposition::Unsupported | StopDisposition::Unsettled)
+        )
+    }
 }
 
 impl From<Stop> for RawError {
@@ -361,7 +366,7 @@ struct RawReport {
     result: RawResult,
     exit_code: i32,
     #[serde(deserialize_with = "present")]
-    cpu_backend: Option<CpuEngine>,
+    cpu_backend: Option<RawEngine>,
     #[serde(deserialize_with = "present")]
     threads: Option<NonZeroU32>,
     parallel_batches: Option<u64>,
@@ -386,6 +391,8 @@ struct RawReport {
     /// Set when the interpreter's early probe gave the answer
     #[serde(default)]
     speculative: Option<String>,
+    #[serde(default)]
+    tier0: Option<RawTier0>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -506,10 +513,9 @@ impl CheckReport {
                 .trace
                 .map(|states| TraceDigest::of(states.iter().map(|s| (s.action.as_str(), &s.tla)))),
         };
-        let engine = match (raw.speculative, raw.cpu_backend) {
-            (Some(_), _) => CpuEngine::Interp,
-            (None, Some(engine)) => engine,
-            (None, None) => return Ok(Self::Settled(answer)),
+        let speculative = raw.speculative.is_some();
+        let Some(engine) = CpuEngine::of_report(raw.cpu_backend, speculative, raw.tier0)? else {
+            return Ok(Self::Settled(answer));
         };
         let search = seconds(raw.timings.run_s, "run_s")?;
         let compile = seconds(raw.timings.total_s, "total_s")?
@@ -602,7 +608,7 @@ impl Backend {
     fn accepts(self, engine: CpuEngine) -> bool {
         match self {
             Self::Jit => engine == CpuEngine::Jit,
-            Self::Interp => engine == CpuEngine::Interp,
+            Self::Interp => engine.is_interp(),
             Self::Auto => true,
         }
     }
@@ -1306,7 +1312,7 @@ pub enum EngineOutcome {
 impl fmt::Display for EngineOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Ran(engine) => write!(f, "{engine:?}"),
+            Self::Ran(engine) => write!(f, "{engine}"),
             Self::Settled => f.write_str("no engine"),
             Self::Stopped(s) => write!(f, "a stop ({s})"),
             Self::TimedOut => f.write_str("a timeout"),
@@ -1416,7 +1422,7 @@ impl Check<'_> {
             // the interpreter can keep a search on one worker to preserve evaluation order
             CheckReport::Ran(run)
                 if run.threads != self.threads
-                    && !(run.engine == CpuEngine::Interp && run.threads.get() == 1) =>
+                    && !(run.engine.is_interp() && run.threads.get() == 1) =>
             {
                 Err(Observed::Faulted(format!(
                     "it reports {} threads, not the {} asked for",
@@ -1783,10 +1789,7 @@ impl fmt::Display for GateFailure {
                 "wrong answer: expected {expected}; the baseline gave {baseline}; the candidate gave {candidate}"
             ),
             Self::EngineLost { was, now } => {
-                write!(
-                    f,
-                    "the baseline ran on {was:?}, but the candidate gave {now}"
-                )
+                write!(f, "the baseline ran on {was}, but the candidate gave {now}")
             }
             Self::Scaling {
                 few,
@@ -2046,11 +2049,7 @@ fn excused(exception: Option<&str>, now: &EngineOutcome) -> bool {
     exception.is_some()
         && match now {
             EngineOutcome::Ran(_) | EngineOutcome::Settled => true,
-            EngineOutcome::Stopped(stop) => matches!(
-                stop.tag,
-                StopTag::Declined
-                    | StopTag::Reason(StopDisposition::Unsupported | StopDisposition::Unsettled)
-            ),
+            EngineOutcome::Stopped(stop) => stop.is_refusal(),
             EngineOutcome::TimedOut | EngineOutcome::Faulted(_) => false,
         }
 }
@@ -3231,6 +3230,14 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
         }
     }
 
+    let totals = |side: fn(&Pair<Observed>) -> &Observed| -> EngineTotals {
+        found
+            .iter()
+            .map(|(_, round)| side(round).engine())
+            .collect()
+    };
+    println!("ENGINE_TOTALS baseline: {}", totals(|r| &r.baseline));
+    println!("ENGINE_TOTALS candidate: {}", totals(|r| &r.candidate));
     let kept = timings.len();
     failed += timing_failures(timings, args.min_baseline_s, args.max_slowdown);
     println!(
@@ -3575,7 +3582,7 @@ totals = { distinct = 226981, generated = 896762, depth = 181 }
             panic!("expected a JIT run")
         };
         let mut interp = run.clone();
-        interp.engine = CpuEngine::Interp;
+        interp.engine = CpuEngine::Interp(InterpRole::Chosen);
         let compare = |baseline, candidate| {
             settle_runs(
                 &plain.expect,

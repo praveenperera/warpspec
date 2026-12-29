@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+import engines
 from arena import examples, registry, report, timing
 
 OUT = Path("../output").resolve()
@@ -51,8 +52,11 @@ def telemetry(chosen, mode):
                 "model",
                 "status",
                 "result",
+                "engine",
                 "backend",
                 "tier0",
+                "fallback_kind",
+                "fallback_trap",
                 "reason",
                 "cache",
                 "generate_s",
@@ -87,13 +91,17 @@ def telemetry(chosen, mode):
             cache = data.get("cache")
             hit = "disabled" if mode == "cold" else "unreported" if not cache else "hit" if cache["hit"] else "miss"
             times = data.get("timings") or {}
+            engine = engines.classify(killed, data)
             rows.writerow(
                 [
                     name,
                     status,
                     killed or data.get("result", "missing"),
+                    engine,
                     data.get("cpu_backend"),
                     tier.get("outcome"),
+                    tier.get("fallback_kind"),
+                    tier.get("fallback_trap"),
                     tier.get("reason"),
                     hit,
                     times.get("generate_s"),
@@ -105,7 +113,7 @@ def telemetry(chosen, mode):
                     rss,
                 ]
             )
-            print(mode, name, status, killed, data.get("cpu_backend"), tier.get("outcome"), hit)
+            print(mode, name, status, killed, engine, hit)
 
 
 def main():

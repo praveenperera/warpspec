@@ -331,7 +331,7 @@ pub(super) fn dispatch_walks<'a>(
     match walks(&ready, target, &input, &package, cache, output) {
         Attempt::Claim(w) => {
             if let Some(why) = super::before_decode(&ready, &package, !forced) {
-                output.start(Path::Fallback(why));
+                output.start(Path::Fallback(super::Retry::Unsettled(why).into()));
                 return ready.walk().map(report::Completion::finished);
             }
             ready
@@ -625,7 +625,10 @@ pub(super) fn dispatch(
             |ready, claim, output| {
                 let claim = match claim {
                     Ok(claim) => claim,
-                    Err(why) => return super::interpret(ready, plan, Some(why), output),
+                    Err(why) => {
+                        let why = super::Retry::Unsettled(why).into();
+                        return super::interpret(ready, plan, Some(why), output);
+                    }
                 };
                 let (run, verified) = ready.accept_claim(claim)?;
                 Ok(report::Completion::finished(run.finish(verified)?))

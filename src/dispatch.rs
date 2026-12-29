@@ -603,22 +603,22 @@ pub(crate) enum Path {
     Device(crate::device::Backend, String),
     Compiled(Engine),
     Interpreter,
-    Fallback(String),
+    Fallback(report::Fallback),
 }
 
 fn interpret(
     ready: ReadyRun<'_, LiveEffects>,
     plan: &Plan,
-    why: Option<String>,
+    fallback: Option<report::Fallback>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
     if let Some(reason) = plan.needs_compiled() {
-        return Err(Stop::Unsupported(match why {
-            Some(why) => report::uncompiled(reason, &why),
+        return Err(Stop::Unsupported(match fallback {
+            Some(fallback) => report::uncompiled(reason, &fallback.why),
             None => reason.into(),
         }));
     }
-    output.start(why.map_or(Path::Interpreter, Path::Fallback));
+    output.start(fallback.map_or(Path::Interpreter, Path::Fallback));
     let mut counts = progress::Interpreter::start(
         output.tlc.as_ref().map(|t| t.framed()),
         output.dfid.is_some(),
@@ -642,10 +642,30 @@ enum Retry {
         message: String,
         reason: Option<warpspec_abi::TrapReason>,
     },
+    /// An automatic limit on compilation
     Limit(String),
 }
 
+impl From<Retry> for report::Fallback {
+    fn from(reason: Retry) -> Self {
+        use report::FallbackKind;
+        let (kind, why) = match reason {
+            Retry::Declined(why) => (FallbackKind::Declined, why),
+            Retry::Unsupported(why) => (FallbackKind::Unsupported, why),
+            Retry::Unsettled(why) => (FallbackKind::Unsettled, why),
+            Retry::Encoding { message, reason } => (FallbackKind::Encoding(reason), message),
+            Retry::Limit(why) => (FallbackKind::Limit, why),
+        };
+        Self { kind, why }
+    }
+}
+
 impl Retry {
+    /// The explicit `WARPSPEC_COMPILE_MAX_MS` ceiling cut compilation short
+    fn compile_deadline() -> Self {
+        Self::Limit(COMPILE_DEADLINE_REASON.into())
+    }
+
     /// Final outcome when a forced compiled backend cannot fall back to the interpreter
     fn into_forced(self) -> Result<report::Completion, Stop> {
         match self {
@@ -657,6 +677,19 @@ impl Retry {
             }
             Self::Limit(why) => Err(Stop::Limit(why)),
         }
+    }
+}
+
+/// What a check reports once the interpreter that took it over for `fallback` stopped with
+/// `stop`. Only a spec whose compiled code never ran can end as one neither engine supports
+fn took_over(fallback: report::Fallback, stop: Stop) -> Result<report::Completion, Stop> {
+    use report::FallbackKind;
+    match fallback.kind {
+        FallbackKind::Declined => neither(fallback.why, stop),
+        FallbackKind::Unsupported
+        | FallbackKind::Unsettled
+        | FallbackKind::Encoding(_)
+        | FallbackKind::Limit => Err(stop),
     }
 }
 
@@ -710,20 +743,12 @@ impl Policy {
                 | Retry::Limit(_) => reason.into_forced(),
             };
         }
-        let (why, uncompiled) = match reason {
-            Retry::Declined(why) => (why, true),
-            Retry::Unsupported(why)
-            | Retry::Unsettled(why)
-            | Retry::Encoding { message: why, .. }
-            | Retry::Limit(why) => (why, false),
-        };
-        if let Some(settled) = tier0.fallback(&why, output) {
+        let fallback = report::Fallback::from(reason);
+        if let Some(settled) = tier0.fallback(&fallback, output) {
             return settled;
         }
-        match interpret(ready, plan, Some(why.clone()), output) {
-            Err(stop) if uncompiled => neither(why, stop),
-            done => done,
-        }
+        interpret(ready, plan, Some(fallback.clone()), output)
+            .or_else(|stop| took_over(fallback, stop))
     }
 }
 
@@ -794,7 +819,7 @@ fn deadline_from_gpu(
 ) -> Result<report::Completion, Stop> {
     match engines
         .tier0
-        .wait_after_deadline(COMPILE_DEADLINE_REASON, output)
+        .wait_after_deadline(&Retry::compile_deadline().into(), output)
     {
         tier0::DeadlineOutcome::Settled(settled) => {
             output.compile_deadline(report::CompileDeadline::Fallback);
@@ -803,7 +828,7 @@ fn deadline_from_gpu(
         tier0::DeadlineOutcome::FallbackToInterp => {
             output.compile_deadline(report::CompileDeadline::Fallback);
             output.decline = Some(eligibility::compile_deadline(backend));
-            interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output)
+            interpret(ready, plan, Some(Retry::compile_deadline().into()), output)
         }
         tier0::DeadlineOutcome::RetryCompiled => {
             output.compile_deadline(report::CompileDeadline::Retry);
@@ -1028,7 +1053,7 @@ fn execute(
                 } else {
                     flag
                 };
-                format!("{flag} follows each step of the search")
+                Retry::Declined(format!("{flag} follows each step of the search")).into()
             });
             return interpret(ready, plan, why, output);
         }
@@ -1119,14 +1144,14 @@ fn execute(
             return settled;
         }
         if matches!(compiled, Err(ControlledError::Halted(Halt::Deadline))) {
-            match tier0.wait_after_deadline(COMPILE_DEADLINE_REASON, output) {
+            match tier0.wait_after_deadline(&Retry::compile_deadline().into(), output) {
                 tier0::DeadlineOutcome::Settled(settled) => {
                     output.compile_deadline(report::CompileDeadline::Fallback);
                     return *settled;
                 }
                 tier0::DeadlineOutcome::FallbackToInterp => {
                     output.compile_deadline(report::CompileDeadline::Fallback);
-                    return interpret(ready, plan, Some(COMPILE_DEADLINE_REASON.into()), output);
+                    return interpret(ready, plan, Some(Retry::compile_deadline().into()), output);
                 }
                 tier0::DeadlineOutcome::RetryCompiled => {
                     output.compile_deadline(report::CompileDeadline::Retry);

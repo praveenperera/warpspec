@@ -176,15 +176,19 @@ def paired():
         path = root / mode / "engines.tsv"
         shutil.copy2(path, OUT / f"{mode}.tsv")
         with path.open() as file:
-            engines = list(csv.DictReader(file, delimiter="\t"))
-        if len(engines) != 132 or {r["model"] for r in engines} != set(groups["shared"] + groups["extra"]):
+            checks = list(csv.DictReader(file, delimiter="\t"))
+        if len(checks) != 132 or {r["model"] for r in checks} != set(groups["shared"] + groups["extra"]):
             raise ValueError("Missing engine telemetry rows")
         for group, models in groups.items():
-            batch = [r for r in engines if r["model"] in models]
+            batch = [r for r in checks if r["model"] in models]
             counts = {
                 k: dict(Counter(r[k] or "unreported" for r in batch)) for k in ("backend", "tier0", "cache", "result")
             }
+            answered = Counter(r["engine"] for r in batch)
+            if answered.total() != len(models):
+                raise ValueError("Engine classes do not add up to the models")
             lines.append(f"- {mode} · {group} · {counts}")
+            table(["How it was answered", "Models"], [*answered.most_common(), ("total", len(models))])
     shutil.copy2(root / "host.log", OUT)
 
 

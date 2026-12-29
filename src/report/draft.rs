@@ -232,8 +232,8 @@ fn envelope<'a>(
                 Path::Compiled(Engine::Jit) => "jit",
                 Path::Compiled(Engine::Rustc) => "rustc",
                 Path::Interpreter => "interp",
-                Path::Fallback(why) => {
-                    note(&mut out, why.as_str());
+                Path::Fallback(fallback) => {
+                    note(&mut out, fallback.why.as_str());
                     "interp"
                 }
             };
@@ -259,7 +259,7 @@ fn envelope<'a>(
 mod tests {
     use super::*;
     use crate::cache::{CodeUse, key::Key};
-    use crate::report::{Invocation, stop::StopNotice};
+    use crate::report::{Fallback, FallbackKind, Invocation, stop::StopNotice};
     use std::time::Instant;
     use warpspec_abi::wire::{StopDisposition, StopTag};
 
@@ -303,7 +303,10 @@ mod tests {
         assert_eq!(stopped["cpu_backend"], "jit");
         assert!(stopped["cache"].is_null(), "{stopped}");
 
-        output.start(Path::Fallback("the JIT runner stopped".into()));
+        output.start(Path::Fallback(Fallback {
+            kind: FallbackKind::Unsupported,
+            why: "the JIT runner stopped".into(),
+        }));
         let answered = answered(&output);
         assert_eq!(answered["cpu_backend"], "interp");
         assert!(answered["cache"].is_null(), "{answered}");
@@ -353,14 +356,64 @@ mod tests {
         );
 
         output.compile_deadline(CompileDeadline::Fallback);
-        output.start(Path::Fallback(
-            "compilation exceeded the automatic time ceiling".into(),
-        ));
+        output.start(Path::Fallback(Fallback {
+            kind: FallbackKind::Limit,
+            why: "compilation exceeded the automatic time ceiling".into(),
+        }));
         let fallback = super::answered(&output, &AnswerKind::Passed, 0, []);
         assert_eq!(fallback["tier0"]["outcome"], "fallback", "{fallback}");
         assert_eq!(
             fallback["tier0"]["compile_deadline"], "fallback",
             "{fallback}"
         );
+        assert_eq!(fallback["tier0"]["fallback_kind"], "limit", "{fallback}");
+        assert!(report["tier0"]["fallback_kind"].is_null(), "{report}");
+    }
+
+    /// The class of a takeover is part of the interpreter's answer, so a check that stops after
+    /// one names none, whichever class it was
+    #[test]
+    fn only_an_answered_takeover_names_its_class() {
+        use warpspec_abi::TrapReason;
+        for (kind, wire, trap) in [
+            (FallbackKind::Declined, "declined", None),
+            (FallbackKind::Unsupported, "unsupported", None),
+            (FallbackKind::Unsettled, "unsettled", None),
+            (FallbackKind::Encoding(None), "encoding", None),
+            (
+                FallbackKind::Encoding(Some(TrapReason::Capacity)),
+                "encoding",
+                Some("capacity"),
+            ),
+            (FallbackKind::Limit, "limit", None),
+        ] {
+            let mut output = Output {
+                json: true,
+                ..Default::default()
+            };
+            output.start(Path::Fallback(Fallback {
+                kind,
+                why: "why".into(),
+            }));
+            let tier0 = &super::answered(&output, &AnswerKind::Passed, 0, [])["tier0"];
+            assert_eq!(tier0["outcome"], "fallback", "{tier0}");
+            assert_eq!(tier0["reason"], "why", "{tier0}");
+            assert_eq!(tier0["fallback_kind"], wire, "{tier0}");
+            assert_eq!(tier0.get("fallback_trap"), trap.map(Value::from).as_ref());
+
+            for cause in [StopCause::NoEngine, StopCause::Other] {
+                let stop = StopNotice {
+                    tag: StopTag::Reason(StopDisposition::Unsupported),
+                    message: "stopped",
+                    hint: None,
+                    cause,
+                };
+                let transcript = StopTranscript::new(&[], StopExtras::None, stop);
+                let stopped = close_stop(&output, &transcript);
+                assert_eq!(stopped["result"], "stopped");
+                assert!(stopped["tier0"]["fallback_kind"].is_null(), "{stopped}");
+                assert!(stopped["tier0"]["fallback_trap"].is_null(), "{stopped}");
+            }
+        }
     }
 }
