@@ -422,16 +422,21 @@ impl<'a> Spec<'a> {
         if let Some(c) = self.selected_constructor(f, env, st)?
             && c.binds.len() == 1
         {
-            if !c.fresh_at(f, env) {
-                let value = self.raising(self.raising.entry(), |s| s.value(f, env, st))?;
-                return self.domain(value, id);
-            }
-            if c.recursive
-                || self.target == FunctionTarget::KeepLazy
+            // A receiver never needs to build an entry for DOMAIN. If the
+            // name already holds a graph, its entries already succeeded.
+            if self.target == FunctionTarget::KeepLazy
+                || c.recursive
                 || matches!(f.kind, ExprKind::App(..))
+                || c.binds
+                    .iter()
+                    .any(|b| self.form(st, &b.set, &c.env).reduces() == Some(false))
             {
                 let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
                 return Ok(sets.remove(0));
+            }
+            if !c.fresh_at(f, env) && !self.func_kind(st, f, env).is_built() {
+                let value = self.raising(self.raising.entry(), |s| s.value(f, env, st))?;
+                return self.domain(value, id);
             }
         }
         if let ExprKind::If(test, yes, no) = &f.kind {
@@ -1093,7 +1098,7 @@ impl<'a> Spec<'a> {
         self.op(r, id).map(CoreVal::Static)
     }
 
-    fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn is_empty_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match v {
             CoreVal::Static(c) => Ok(self.bool(matches!(c.node(), Node::Set(xs) if xs.is_empty()))),
             CoreVal::Dynamic(_, Sort::Set(_)) => {

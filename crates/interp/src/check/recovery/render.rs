@@ -181,7 +181,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 text.push_str(&format!("State {}: <{action}>\n", i + 1));
             }
-            let (shown, vars, tla) = show_state(self.prog, s.iter().copied())?;
+            let (shown, vars, tla) = show_state(self.prog, self.m.budget(), s.iter().copied())?;
             text.push_str(&shown);
             text.push_str("\n\n");
             let mut step = json!({

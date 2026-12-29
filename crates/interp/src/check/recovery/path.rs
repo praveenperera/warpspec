@@ -93,6 +93,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             key
         };
+        let same_state = |a: &List<Value>, b: &List<Value>| -> R<bool> {
+            if a.len() != b.len() {
+                return Ok(false);
+            }
+            for (left, right) in a.iter().zip(b.iter()) {
+                if left != right
+                    && left.graph_copy(m.budget()).map_err(recovered_fault)?
+                        != right.graph_copy(m.budget()).map_err(recovered_fault)?
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
         if plan.performs(RecoveryPhase::PrefixRecovery) || counterexample.is_some() {
             m.set_rng_state(self.init_rng);
             let want = stored(first);
@@ -116,7 +130,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         return Ok(true);
                     }
                     let effective = norm_t.as_ref().unwrap_or(&t);
-                    if effective != want_state {
+                    if !same_state(effective, want_state)? {
                         *problem = Some("an earlier initial state that fingerprints alike");
                         return Ok(false);
                     }
@@ -246,7 +260,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         if key != *want {
                             return Ok(true);
                         }
-                        norm_t.as_ref().unwrap_or(&t) == to
+                        same_state(norm_t.as_ref().unwrap_or(&t), to)?
                     };
                     let named = label
                         .as_ref()

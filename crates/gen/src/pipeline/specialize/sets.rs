@@ -139,6 +139,14 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         }
     }
 
+    fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
+        if let Some((Bound::Val(v), _)) = lookup(self, slot)
+            && functionless(&sorts::of(&v))
+        {
+            return Origin::Functionless;
+        }
+        self.origin(slot)
+    }
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         let mut at = self;
         for _ in 0..slot.depth {
@@ -158,6 +166,19 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
             Source::MemberOf(scoped) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
             Source::Unknown => Origin::Unknown,
         }
+    }
+}
+
+fn functionless(s: &Sort) -> bool {
+    match s {
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model => true,
+        Sort::Set(e) => functionless(e),
+        Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. }
+        | Sort::Dynamic => false,
     }
 }
 

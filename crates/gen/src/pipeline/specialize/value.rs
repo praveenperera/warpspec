@@ -1961,7 +1961,12 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        let domain = if self.func_kind(st, f, env).is_built() {
+        let kind = self.func_kind(st, f, env);
+        let domain = if kind.is_built()
+            || kind == FuncKind::LazyListed
+            || (matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
+                && self.constructor(f, env).is_none())
+        {
             None
         } else {
             let Some(c) = self.constructor(f, env) else {
@@ -2035,14 +2040,46 @@ impl<'a> Spec<'a> {
             UpdateBase::InDomain(f) => (f, None),
             UpdateBase::Graph(f) => {
                 let depth = clause.path.len() - keys.len();
-                let Some(kind) = self.func_kind_at(st, clause, env, depth).graph_keys() else {
+                let kind = self.func_kind_at(st, clause, env, depth);
+                let Some(kind) = kind.graph_keys().or_else(|| self.agreed_keys(kind, &f, k)) else {
                     return unsupported("EXCEPT on a possibly unconverted lazy function");
                 };
                 (f, Some(kind))
             }
         };
+        let f = if graph == Some(GraphKeys::Mixed)
+            && matches!(sorts::of(&f), Sort::Function { .. })
+            && self.empty_function(&f).is_none()
+        {
+            let dom = self.domain(f.clone(), id)?;
+            let empty = self.is_empty_set(&dom, id)?;
+            self.cond(
+                empty,
+                |_| {
+                    mixed(
+                        id,
+                        "an EXCEPT whose key's kind depends on the empty function's form".into(),
+                    )
+                },
+                |_| Ok(f.clone()),
+            )?
+        } else {
+            f
+        };
+        // a tuple, record or interval function has no such key, so this one lists its domain
+        let graph = match (graph, sorts::of(&f)) {
+            (Some(GraphKeys::Mixed), Sort::Function { dom, .. })
+                if matches!(
+                    *dom,
+                    Sort::Set(_) | Sort::Model | Sort::Bool | Sort::Tuple(_)
+                ) && self.empty_function(&f) != Some(true) =>
+            {
+                Some(GraphKeys::Listed)
+            }
+            _ => graph,
+        };
         // RecordValue.select checks the key before looking for the field.
-        // A function with the same string domain compares by value instead
+        // A function with the same string domain compares by value instead.
         let f = if graph == Some(GraphKeys::Record) && sorts::of(k) != Sort::Str {
             let label = "Attempted to access record by a non-string argument";
             if !matches!(k, CoreVal::Dynamic(_, Sort::Symbol | Sort::Dynamic)) {
@@ -2094,7 +2131,7 @@ impl<'a> Spec<'a> {
                 }
                 Sort::Record(_) | Sort::Variants(_) => sorts::of(k) == Sort::Str,
                 Sort::Function { dom, .. } => {
-                    self.keyed_alike(k, &dom) && self.empty_function(&f) == Some(false)
+                    self.keyed_alike(k, &dom) && self.empty_function(&f) != Some(true)
                 }
                 Sort::Bottom
                 | Sort::Bool
@@ -2269,6 +2306,22 @@ impl<'a> Spec<'a> {
         }
         let dom = self.domain(f.clone(), id)?;
         self.contains(k.clone(), dom, id)
+    }
+
+    /// The key test of a function TLC may hold as a lambda or a graph, where no test of `k`
+    /// against its domain can raise, so both answer alike
+    fn agreed_keys(&self, kind: FuncKind, f: &CoreVal, k: &CoreVal) -> Option<GraphKeys> {
+        if kind == FuncKind::LazyListed {
+            return Some(GraphKeys::Listed);
+        }
+        let ks = sorts::of(k);
+        let Sort::Function { dom, .. } = sorts::of(f) else {
+            return None;
+        };
+        (matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
+            && matches!(ks, Sort::Set(_) | Sort::Model | Sort::Bool)
+            && self.keyed_alike(k, &dom))
+        .then_some(GraphKeys::Mixed)
     }
 
     /// Whether TLC finds the key `k` among those of sort `dom` by value alone

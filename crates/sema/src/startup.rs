@@ -226,9 +226,17 @@ pub enum ExpansionPolicy {
     Continue,
 }
 
+/// Whether state admission fingerprints a key. A VIEW can still hide parts of the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StateAdmission {
+    Fingerprint,
+    RandomWalk,
+}
+
 /// The checker options the run was loaded with, as TLC's command line gives them
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckerOptions {
+    pub admission: StateAdmission,
     /// Whether a false invariant prevents expansion of a kept state
     pub expansion: ExpansionPolicy,
     /// Arithmetic and literal semantics for the entire check

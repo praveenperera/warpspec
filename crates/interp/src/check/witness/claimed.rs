@@ -267,8 +267,14 @@ impl Evidence for Claimed {
         })
     }
 
-    fn candidate(&mut self, state: State<'_>, split: Option<u64>, admission: Admission) -> R<()> {
-        self.0.candidate(state, split, admission)
+    fn candidate(
+        &mut self,
+        b: crate::value::Budget<'_>,
+        state: State<'_>,
+        split: Option<u64>,
+        admission: Admission,
+    ) -> R<()> {
+        self.0.candidate(b, state, split, admission)
     }
 
     fn generated(&mut self, split: Option<u64>) -> R<()> {
@@ -279,8 +285,14 @@ impl Evidence for Claimed {
         self.0.generation(split)
     }
 
-    fn failed_view(&mut self, state: State<'_>, split: Option<u64>, error: &Fault) -> R<()> {
-        self.0.failed_view(state, split, error)
+    fn failed_view(
+        &mut self,
+        b: crate::value::Budget<'_>,
+        state: State<'_>,
+        split: Option<u64>,
+        error: &Fault,
+    ) -> R<()> {
+        self.0.failed_view(b, state, split, error)
     }
 
     fn failed_constraint(
@@ -305,7 +317,8 @@ impl Evidence for Claimed {
                 && raised.claimed() == Some(fault.raised),
             mismatch,
         )?;
-        self.0.candidate(state, None, Admission::BeforeInsertion)?;
+        self.0
+            .candidate(m.budget(), state, None, Admission::BeforeInsertion)?;
         self.0.admission_fault = Some(AdmissionFault::Constraint);
         Ok(())
     }
@@ -315,8 +328,8 @@ impl Evidence for Claimed {
         Ok(ContinueStep(()))
     }
 
-    fn standing(&self, at: u64, t: &List<Value>) -> R<RowStanding> {
-        self.0.standing(at, t)
+    fn standing(&self, b: crate::value::Budget<'_>, at: u64, t: &List<Value>) -> R<RowStanding> {
+        self.0.standing(b, at, t)
     }
 
     fn raised_step<'p>(
@@ -388,7 +401,7 @@ impl Evidence for Claimed {
         else {
             return Err(WitnessMismatch::ExpectedInitialIncomplete.into_fault());
         };
-        check(w.partial_matches(vars, state)?, || {
+        check(w.partial_matches(s.m.budget(), vars, state)?, || {
             WitnessMismatch::InitialIncompleteStateMismatch
         })?;
         // the wire counts the incomplete emission, the diagnostic excludes it
@@ -642,7 +655,8 @@ impl WireReplay {
             (Failure::Next(b), _, Some(X::SuccessorUnassigned { state, .. })) => {
                 b.cause == NextCause::Incomplete
                     && b.successor.as_ref().is_some_and(|(values, _)| {
-                        self.partial_matches(values, state).unwrap_or(false)
+                        self.partial_matches(s.m.budget(), values, state)
+                            .unwrap_or(false)
                     })
             }
             (Failure::Next(b), _, Some(X::Check(S::View { fault }))) => {

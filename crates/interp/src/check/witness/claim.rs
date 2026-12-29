@@ -226,7 +226,6 @@ pub(super) enum AdmissionFault {
 
 /// Parent links were indexed on admission
 pub(crate) struct WireReplay {
-    integers: crate::IntegerPolicy,
     pub(in crate::check) claim: Box<claim::ExitClaim>,
     pub(in crate::check) expected: Stats,
     pub(in crate::check) states: StateWords,
@@ -353,7 +352,6 @@ impl WireReplay {
     pub(crate) fn bind(
         MatchedClaim(claim): MatchedClaim,
         states: StateWords,
-        integers: crate::IntegerPolicy,
         lookups: Lookups,
     ) -> R<BoundEvidence> {
         let (roots, widest_level) = claim.history_widths();
@@ -378,7 +376,6 @@ impl WireReplay {
             }
         };
         let mut w = Self {
-            integers,
             continued: matches!(claim.outcome(), claim::SearchExit::Continue(_))
                 .then(ContinueCursor::default),
             claim: Box::new(claim),
@@ -753,13 +750,18 @@ impl WireReplay {
     /// What the search made of successor `at` of the failing row, for a diagnostic pass over
     /// that row. The witness holds only its own path, so most repeats are known only to the
     /// claim
-    pub(in crate::check) fn standing(&self, at: u64, t: &List<Value>) -> R<RowStanding> {
+    pub(in crate::check) fn standing(
+        &self,
+        b: Budget<'_>,
+        at: u64,
+        t: &List<Value>,
+    ) -> R<RowStanding> {
         use claim::{ExpansionFault, Standing, SuccessorCheck};
         let row = self.last_row()?;
         let at = usize::try_from(at)
             .map_err(|_| WitnessMismatch::StandingIndexOverflow { at }.into_fault())?;
         let same = |state: &[u64]| {
-            if self.same_words(t.iter(), state)? {
+            if self.same_words(b, t.iter(), state)? {
                 return Ok(());
             }
             Err(recovery(
@@ -800,6 +802,7 @@ impl WireReplay {
 
     pub(in crate::check) fn candidate(
         &mut self,
+        b: Budget<'_>,
         state: State<'_>,
         split: Option<u64>,
         admission: claim::Admission,
@@ -858,7 +861,7 @@ impl WireReplay {
                     .into_fault());
                 }
                 check(
-                    self.same_words(state.values(), &item.candidate.state)?,
+                    self.same_words(b, state.values(), &item.candidate.state)?,
                     || WitnessMismatch::CandidateStateMismatch {
                         emission: self.emitted,
                     },
@@ -888,7 +891,7 @@ impl WireReplay {
                 actual: admission,
             }
         })?;
-        check(self.same_words(state.values(), &expected.state)?, || {
+        check(self.same_words(b, state.values(), &expected.state)?, || {
             WitnessMismatch::CandidateStateMismatch {
                 emission: self.emitted,
             }
@@ -899,6 +902,7 @@ impl WireReplay {
 
     pub(in crate::check) fn failed_view(
         &mut self,
+        b: Budget<'_>,
         state: State<'_>,
         split: Option<u64>,
         error: &Fault,
@@ -934,7 +938,7 @@ impl WireReplay {
                 actual_raised,
             },
         )?;
-        self.candidate(state, split, claim::Admission::BeforeInsertion)?;
+        self.candidate(b, state, split, claim::Admission::BeforeInsertion)?;
         self.admission_fault = Some(AdmissionFault::View(fault.raised));
         Ok(())
     }
@@ -964,22 +968,19 @@ impl WireReplay {
 
     pub(super) fn same_words<'a>(
         &self,
+        b: Budget<'_>,
         values: impl Iterator<Item = &'a Value>,
         words: &[u64],
     ) -> R<bool> {
-        replay_matches(
-            Budget::outside_eval(self.integers),
-            values,
-            &self.decode(words)?,
-        )
+        replay_matches(b, values, &self.decode(words)?)
     }
 
     pub(in crate::check) fn partial_matches(
         &self,
+        b: Budget<'_>,
         values: &[Option<Value>],
         state: &claim::PartialState,
     ) -> R<bool> {
-        self.states
-            .partial_matches(Budget::outside_eval(self.integers), values, state)
+        self.states.partial_matches(b, values, state)
     }
 }

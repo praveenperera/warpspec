@@ -873,14 +873,26 @@ pub(super) trait Evidence: Sized {
     fn take(&self) -> R<Take>;
 
     /// Checks the next state, built by the action `split` or by Init, and what became of it
-    fn candidate(&mut self, state: State<'_>, split: Option<u64>, admission: Admission) -> R<()>;
+    fn candidate(
+        &mut self,
+        b: crate::value::Budget<'_>,
+        state: State<'_>,
+        split: Option<u64>,
+        admission: Admission,
+    ) -> R<()>;
 
     /// Checks that an error generating a successor, or a constraint's error on one, was met in
     /// the action `split`
     fn generated(&mut self, split: Option<u64>) -> R<()>;
 
     /// Checks the VIEW's `error` on the next state, as [`Evidence::candidate`]
-    fn failed_view(&mut self, state: State<'_>, split: Option<u64>, error: &Fault) -> R<()>;
+    fn failed_view(
+        &mut self,
+        b: crate::value::Budget<'_>,
+        state: State<'_>,
+        split: Option<u64>,
+        error: &Fault,
+    ) -> R<()>;
 
     /// Check a constraint error on the initial candidate before admission
     fn failed_constraint(
@@ -895,7 +907,7 @@ pub(super) trait Evidence: Sized {
     fn violation(&mut self, index: usize, name: &str) -> R<ContinueStep>;
 
     /// What the search made of successor `at` of the failing step, which is `t`
-    fn standing(&self, at: u64, t: &List<Value>) -> R<RowStanding>;
+    fn standing(&self, b: crate::value::Budget<'_>, at: u64, t: &List<Value>) -> R<RowStanding>;
 
     /// The error the claimed search met in TLC's liveness step on `from`, just expanded again
     fn raised_step<'p>(
@@ -962,7 +974,13 @@ impl Evidence for Live {
     }
 
     #[inline]
-    fn candidate(&mut self, _: State<'_>, _: Option<u64>, _: Admission) -> R<()> {
+    fn candidate(
+        &mut self,
+        _: crate::value::Budget<'_>,
+        _: State<'_>,
+        _: Option<u64>,
+        _: Admission,
+    ) -> R<()> {
         Ok(())
     }
 
@@ -972,7 +990,13 @@ impl Evidence for Live {
     }
 
     #[inline]
-    fn failed_view(&mut self, _: State<'_>, _: Option<u64>, _: &Fault) -> R<()> {
+    fn failed_view(
+        &mut self,
+        _: crate::value::Budget<'_>,
+        _: State<'_>,
+        _: Option<u64>,
+        _: &Fault,
+    ) -> R<()> {
         Ok(())
     }
 
@@ -986,7 +1010,7 @@ impl Evidence for Live {
     }
 
     #[inline]
-    fn standing(&self, _: u64, _: &List<Value>) -> R<RowStanding> {
+    fn standing(&self, _: crate::value::Budget<'_>, _: u64, _: &List<Value>) -> R<RowStanding> {
         Ok(RowStanding::New)
     }
 

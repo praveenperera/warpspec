@@ -351,7 +351,8 @@ pub(crate) fn render_walk<'a>(
         let l = (i > 0).then(|| label(all[i - 1], s)).transpose()?;
         let action = l.map_or("Initial predicate", |l| &*l.name);
         text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
-        let (shown, vars, tla) = show_state(m.prog, states[s as usize].iter().map(Some))?;
+        let (shown, vars, tla) =
+            show_state(m.prog, m.budget(), states[s as usize].iter().map(Some))?;
         text.push_str(&shown);
         text.push_str("\n\n");
         let mut step = json!({"state": i + 1, "vars": vars, "tla": tla, "action": action});
@@ -442,7 +443,7 @@ fn render_views<'p>(
     for (i, (st, l)) in shown.iter().enumerate() {
         let action = l.as_ref().map_or("Initial predicate", |l| &*l.name);
         text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
-        let (shown_text, vars, tla) = show_state(m.prog, st.iter().map(Some))?;
+        let (shown_text, vars, tla) = show_state(m.prog, m.budget(), st.iter().map(Some))?;
         text.push_str(&shown_text);
         text.push_str("\n\n");
         let mut step = json!({"state": i + 1, "vars": vars, "tla": tla, "action": action});

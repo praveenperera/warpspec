@@ -1,5 +1,6 @@
 //! Evaluating a function's target or a domain with TLC's KeepLazy, and TLC's lazy values
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
@@ -17,6 +18,48 @@ use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
 use crate::value::{self, Conversion, Dom, FunctionView, Items, Lazy, LazySet, Value};
 
+/// Forwarding a lazy argument shares the original partial state, even
+/// through another parameter or an alias selected by an expression.
+#[derive(Clone, Default)]
+pub(super) enum ArgumentWalk {
+    #[default]
+    Independent,
+    Shared(Rc<Cell<Walk>>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Walk {
+    Ready,
+    Walked,
+}
+
+impl ArgumentWalk {
+    fn share(&mut self) {
+        if matches!(self, Self::Independent) {
+            *self = Self::Shared(Rc::new(Cell::new(Walk::Ready)));
+        }
+    }
+
+    pub(super) fn check(&self) -> R<()> {
+        if let Self::Shared(state) = self
+            && state.get() == Walk::Walked
+        {
+            return Err(Fault::unsupported(
+                "a second application of a function argument walked as an action",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin(&self) -> R<()> {
+        self.check()?;
+        if let Self::Shared(state) = self {
+            state.set(Walk::Walked);
+        }
+        Ok(())
+    }
+}
+
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
 #[derive(Clone)]
@@ -28,6 +71,7 @@ pub(super) enum Callable<'p> {
         body: &'p Expr,
         env: Env<'p>,
         state: EntryState,
+        walk: ArgumentWalk,
     },
 }
 
@@ -62,6 +106,7 @@ impl<'p> Machine<'p> {
                 body,
                 env,
                 state,
+                ..
             }) => {
                 // TLC formats the cached function for the non-Boolean error.
                 // If expansion fails it shows the expression, not the entry error
@@ -221,6 +266,7 @@ impl<'p> Machine<'p> {
                     body,
                     env: env.clone(),
                     state: EntryState::Use,
+                    walk: ArgumentWalk::Independent,
                 })
             }
             ExprKind::App(f, args) => {
@@ -250,10 +296,13 @@ impl<'p> Machine<'p> {
                 match b {
                     Binding::Thunk(x, tenv) => self.eval_lazy_mode(x, tenv, cx, mode),
                     Binding::Arg(x, tenv, memo) => {
-                        if let Some(c) = memo.get_callable(cx, self.budget(), None) {
+                        if let Some(c) = memo.argument(cx, self.budget())? {
                             return Ok(c);
                         }
-                        let res = self.eval_lazy_mode(x, tenv, cx, mode)?;
+                        let mut res = self.eval_lazy_mode(x, tenv, cx, mode)?;
+                        if let Callable::Lambda { walk, .. } = &mut res {
+                            walk.share();
+                        }
                         memo.put_callable(cx, &res, None, &self.lazy.cyclic_frames);
                         Ok(res)
                     }
@@ -578,6 +627,7 @@ impl<'p> Machine<'p> {
                 body,
                 env,
                 state,
+                ..
             } => self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
                 binds,
                 sets,
@@ -713,6 +763,24 @@ impl<'p> value::LazyEval for Machine<'p> {
     fn fun_tuple(&self, id: value::LazyFunId, _: value::Budget<'_>) -> R<Option<Items<Value>>> {
         self.inside_value(|| self.to_tuple(&Value::LazyFun(id)))
             .inspect_err(|f| self.leaves_function(id, f))
+    }
+
+    fn fun_graph(&self, id: value::LazyFunId) -> Option<Value> {
+        self.lazy.funs.borrow()[id.0 as usize].graph().cloned()
+    }
+
+    fn fun_graph_copy(&self, id: value::LazyFunId) -> R<Value> {
+        let _guard = self.enter()?;
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        if let Some(graph) = pending.graph() {
+            return Ok(graph.clone());
+        }
+        if crate::load::diagnostic_has_effects(pending.entry().body, self.prog.hir.ops.defs()) {
+            return Err(Fault::unsupported(
+                "effects while reading a stored function for replay",
+            ));
+        }
+        self.build_graph(pending)
     }
 
     fn fun_print_copy(&self, id: value::LazyFunId) -> R<Value> {

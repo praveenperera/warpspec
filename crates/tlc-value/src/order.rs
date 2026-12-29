@@ -750,7 +750,13 @@ fn deep(v: &Value, n: Normalizer<'_>, b: Budget<'_>) -> R<()> {
             | Lazy::Interval(..)
             | Lazy::Seq(_) => {}
         },
-        Value::LazyFun(id) => visit(&b.lazy_eval()?.fun_domain(*id)?)?,
+        Value::LazyFun(id) => {
+            let lazy = b.lazy_eval()?;
+            match lazy.fun_graph(*id) {
+                Some(graph) => visit(&graph)?,
+                None => visit(&lazy.fun_domain(*id)?)?,
+            }
+        }
         Value::Bool(_) | Value::Int(_) | Value::Model(_) | Value::Str(_) => {}
     }
     v.normalize_with(n, b)

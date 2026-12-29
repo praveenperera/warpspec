@@ -9,7 +9,7 @@ use crate::diagnostic::ValueSource;
 use crate::eval::Machine;
 use crate::eval::context::{Control, Ctx, St};
 use crate::eval::env::{Binding, Env, Frame, LetFrom};
-use crate::eval::lazy::Callable;
+use crate::eval::lazy::{ArgumentWalk, Callable};
 use crate::eval::recursion::EntryState;
 use crate::value::{self, Value};
 
@@ -40,6 +40,7 @@ pub(super) enum Cached<'p> {
         sets: Vec<Value>,
         body: &'p Expr,
         env: CachedEnv<'p>,
+        walk: ArgumentWalk,
         state: EntryState,
     },
 }
@@ -54,6 +55,7 @@ impl<'p> Cached<'p> {
                 body,
                 env,
                 state,
+                walk,
             } => {
                 let cached_env = match (env, owner) {
                     (Some(f), Some(o)) if Rc::ptr_eq(f, o) => CachedEnv::SelfFrame,
@@ -64,6 +66,7 @@ impl<'p> Cached<'p> {
                     sets: sets.clone(),
                     body,
                     env: cached_env,
+                    walk: walk.clone(),
                     state: *state,
                 }
             }
@@ -79,6 +82,7 @@ impl<'p> Cached<'p> {
                 body,
                 env,
                 state,
+                walk,
             } => {
                 let env = match env {
                     CachedEnv::SelfFrame => owner.cloned(),
@@ -90,6 +94,7 @@ impl<'p> Cached<'p> {
                     body,
                     env,
                     state,
+                    walk,
                 }
             }
         }
@@ -239,6 +244,20 @@ impl<'p> Memo<'p> {
         Memo(RefCell::new(None), retention)
     }
 
+    /// A walked argument captures the partial state. Reusing it as a value
+    /// after assignment would evaluate its body on the wrong state.
+    pub(super) fn argument(
+        &self,
+        cx: &Ctx,
+        budget: value::Budget<'_>,
+    ) -> crate::error::R<Option<Callable<'p>>> {
+        let cached = self.get_callable(cx, budget, None);
+        if let Some(Callable::Lambda { walk, .. }) = &cached {
+            walk.check()?;
+        }
+        Ok(cached)
+    }
+
     pub(super) fn may_keep(&self) -> bool {
         !matches!(self.1, Retention::PerUse)
     }
@@ -377,6 +396,7 @@ mod tests {
                     body: &body,
                     env: env.clone(),
                     state: EntryState::Use,
+                    walk: Default::default(),
                 };
                 memo.put_callable(&Ctx::CONSTANT, &lam, Some(frame), &cyclic);
                 assert!(cyclic.borrow().is_empty());
@@ -405,6 +425,7 @@ mod tests {
                     body: &body,
                     env: inner.clone(),
                     state: EntryState::Use,
+                    walk: Default::default(),
                 };
                 memo.put_callable(&Ctx::CONSTANT, &lam, Some(outer_frame), &cyclic);
                 assert_eq!(cyclic.borrow().len(), 1);

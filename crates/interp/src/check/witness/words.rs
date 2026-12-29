@@ -111,6 +111,15 @@ pub(crate) fn replay_matches<'a>(
         // the replayed value is a successor TLC has not fingerprinted, whose constraints still read
         // it as its step built it. The comparison lists only its receiver, the decoded value, and
         // the copy's scope undoes each function order it settles on either side
+        let graph;
+        let actual = if actual.has_opaque_lazy() {
+            graph = actual.graph_copy(budget).map_err(|f| {
+                Fault::unsupported(format!("a stored function whose conversion fails: {f}"))
+            })?;
+            &graph
+        } else {
+            actual
+        };
         let same = if actual.needs_fingerprint_norm() {
             expected
                 .with_print_copy(budget, |want, b| value::eq(want, actual, b))

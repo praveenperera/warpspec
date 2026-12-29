@@ -3,6 +3,9 @@
 //! a key it never reaches (here a division by zero at `i = 1`) is no error. The generator
 //! once built the whole function in those two forms and stopped (exit 75) where TLC passes
 
+#[path = "lazy_apply/stored.rs"]
+mod stored;
+
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -59,8 +62,7 @@ fn check_steps<'a>(dir: &Path, cases: impl IntoIterator<Item = Step<'a>>) {
             | "FailedNestedExcept"
             | "ApplyLazyRecordFcnKey"
             | "NestedExceptDiscarded"
-            | "NestedExceptAtOneKey"
-            | "NestedExceptAtInnerExcept" => UNBUILT,
+            | "NestedExceptAtOneKey" => UNBUILT,
             "ApplyLazyMultiComparability" => Decline::RuntimeSort,
             _ => {
                 steps_follow_tlc(dir, &[case]);
@@ -369,7 +371,9 @@ fn function_domains_survive_the_switch_to_compiled_search() {
             format!(
                 r"LET outer == [k \in {{1,2}} |-> IF k = 2 THEN [s \in {empty} |-> 0] ELSE [s \in {{1}} |-> 0]] IN [outer EXCEPT ![IF x = 5000 THEN 2 ELSE 1][1] = 5] # <<99>>"
             ),
-            Some(UNBUILT),
+            Some(Decline::Generation(
+                "a value conversion that needs the runner's arena",
+            )),
         ),
         (
             "AutoDomainMultiBound5k",
@@ -2459,7 +2463,7 @@ fn a_use_before_the_fingerprint_of_a_store_keeps_the_original_domain() {
             "ExceptBeforeConstraintFingerprint" => Refusals {
                 compiled: Decline::Generation("startup kept a lazy function or filter"),
                 ..Refusals::same(Decline::Runner(
-                    "printing a state containing a lazy function or filter",
+                    "printing a stored function changes the initial check on replay",
                 ))
             },
             _ => unreachable!(),
@@ -3191,16 +3195,10 @@ fn mixed_domains_are_sorted_outside_an_application() {
         "Len(<<TopF>>) = 1",
         "{TopF} # {}",
         r#"([a \in {}, b \in {1, "a"} |-> 0]) = <<>>"#,
-    ];
-    let shared = [
         r#"LET f == [y \in {1,"a"} |-> 0] IN [f EXCEPT ![1] = 2] # [f EXCEPT ![1] = 3]"#,
         r#"LET f == [y \in {1,"a"} |-> 0] IN Cardinality(DOMAIN [f EXCEPT ![1] = 2]) = 2"#,
     ];
-    for (inv, why) in mixed
-        .map(|inv| (inv, Decline::Incomparable))
-        .into_iter()
-        .chain(shared.map(|inv| (inv, SHARED_UPDATE)))
-    {
+    for inv in mixed {
         let tla = format!(
             r#"---- MODULE M ----
 EXTENDS Naturals, TLC, Sequences, FiniteSets
@@ -3217,7 +3215,7 @@ Inv == {inv}
             for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
                 let at = format!("{inv} on {at}");
                 if forces_compiled(b) {
-                    assert_declined(&at, code, &v, why);
+                    assert_declined(&at, code, &v, Decline::Incomparable);
                     continue;
                 }
                 let trace = [json!({"x": "0"})];

@@ -187,6 +187,20 @@ pub trait LazyEval {
         }
         b.items(items).map(Some)
     }
+    /// The graph a lazy function was already converted to
+    fn fun_graph(&self, _id: LazyFunId) -> Option<Value> {
+        None
+    }
+    /// Evaluate entries without attaching a graph to the function.
+    fn fun_graph_copy(&self, id: LazyFunId) -> R<Value> {
+        if let Some(graph) = self.fun_graph(id) {
+            return Ok(graph);
+        }
+        let Value::LazyFun(copy) = self.fun_print_copy(id)? else {
+            return Err(Fault::unsupported("a lambda copied as another value"));
+        };
+        self.fun_materialize(copy)
+    }
     /// Copy a function for printing without converting the original
     fn fun_print_copy(&self, _id: LazyFunId) -> R<Value> {
         Err(Fault::unsupported(
@@ -2261,8 +2275,18 @@ impl Value {
                 Lazy::Any => false,
                 Lazy::Perms(base) => base.has_opaque_lazy(),
                 Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
-                Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
+                Lazy::Unreduced(xs, _, origin) => {
                     xs.iter().any(Value::has_opaque_lazy)
+                        || match origin {
+                            Origin::Filter(s, _) => s.has_opaque_lazy(),
+                            Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                                a.has_opaque_lazy() || b.has_opaque_lazy()
+                            }
+                            Origin::Enum => false,
+                        }
+                }
+                Lazy::Held(xs, base) => {
+                    xs.iter().any(Value::has_opaque_lazy) || base.has_opaque_lazy()
                 }
                 Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => s.has_opaque_lazy(),
                 Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {

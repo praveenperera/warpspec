@@ -286,7 +286,7 @@ impl<'p> Machine<'p> {
         if !v.has_model() {
             return Ok(());
         }
-        if !crate::par::value_holds_opaque(v) {
+        if !v.has_opaque_lazy() {
             crate::value::clear_inline_sources(v);
             return Ok(());
         }

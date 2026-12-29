@@ -897,7 +897,7 @@ fn lazy_after_except_preserves_the_error_in_the_second_update() {
                 code,
                 &v,
                 evaluation_order::Decline::Generation(
-                    "EXCEPT on a possibly unconverted lazy function",
+                    "a function entry that fails, which TLC may never build",
                 ),
             );
         } else {
