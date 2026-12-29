@@ -878,65 +878,326 @@ Inv ==
     });
 }
 
+fn check_corpus_models_at(root: &Path) -> bool {
+    let required = [
+        "corpus/examples/specifications/btree/MCbtree.cfg",
+        "corpus/examples/specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.cfg",
+        "corpus/examples/specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg",
+    ];
+    if !required.iter().all(|rel| root.join(rel).is_file()) {
+        eprintln!("skipped: no corpus/examples checkout");
+        return false;
+    }
+
+    let cpu = parity::CPU;
+
+    Case::repo("corpus/examples/specifications/btree", "MCbtree", "MCbtree").with_input(
+        cpu,
+        |input| {
+            let btree = compile(input, Default::default()).expect("MCbtree compiles");
+            let btree_schema = &btree.plan().schema;
+            assert_eq!(
+                btree_schema.state_words, 6,
+                "MCbtree regressed from 6 state words: {:#?}",
+                btree_schema.vars
+            );
+            assert!(
+                !btree_schema.uses_intern,
+                "MCbtree should not require heap interning: {:#?}",
+                btree_schema.vars
+            );
+        },
+    );
+
+    Case::repo(
+        "corpus/examples/specifications/SpecifyingSystems/CachingMemory",
+        "MCInternalMemory",
+        "MCInternalMemory",
+    )
+    .with_input(cpu, |input| {
+        let imem = compile(input, Default::default()).expect("MCInternalMemory compiles");
+        assert!(
+            !imem.plan().schema.uses_intern,
+            "MCInternalMemory should stay packed: {:#?}",
+            imem.plan().schema.vars
+        );
+        assert!(
+            imem.plan().schema.state_words <= 4,
+            "MCInternalMemory state words regressed: {}",
+            imem.plan().schema.state_words
+        );
+    });
+
+    Case::repo(
+        "corpus/examples/specifications/SpecifyingSystems/CachingMemory",
+        "MCWriteThroughCache",
+        "MCWriteThroughCache",
+    )
+    .with_input(cpu, |input| {
+        let wtc = compile(input, Default::default()).expect("MCWriteThroughCache compiles");
+        assert!(
+            !wtc.plan().schema.uses_intern,
+            "MCWriteThroughCache should stay packed: {:#?}",
+            wtc.plan().schema.vars
+        );
+        assert!(
+            wtc.plan().schema.state_words <= 8,
+            "MCWriteThroughCache state words regressed: {}",
+            wtc.plan().schema.state_words
+        );
+    });
+    true
+}
+
 #[test]
 fn corpus_models_keep_compact_state_words() {
     on_checker_stack(|| {
+        let _ = check_corpus_models_at(&repo_root());
+    });
+}
+
+#[test]
+fn corpus_guard_skips_cleanly_without_corpus_checkout() {
+    let empty = tempfile::tempdir().expect("empty tempdir");
+    assert!(!check_corpus_models_at(empty.path()));
+}
+
+#[test]
+fn synthetic_btree_and_caching_memory_keep_compact_state_words() {
+    on_checker_stack(|| {
         let cpu = parity::CPU;
 
-        Case::repo("corpus/examples/specifications/btree", "MCbtree", "MCbtree").with_input(
-            cpu,
-            |input| {
-                let btree = compile(input, Default::default()).expect("MCbtree compiles");
-                let btree_schema = &btree.plan().schema;
-                assert_eq!(
-                    btree_schema.state_words, 6,
-                    "MCbtree regressed from 6 state words: {:#?}",
-                    btree_schema.vars
-                );
-                assert!(
-                    !btree_schema.uses_intern,
-                    "MCbtree should not require heap interning: {:#?}",
-                    btree_schema.vars
-                );
-            },
-        );
-
-        Case::repo(
-            "corpus/examples/specifications/SpecifyingSystems/CachingMemory",
-            "MCInternalMemory",
-            "MCInternalMemory",
-        )
-        .with_input(cpu, |input| {
-            let imem = compile(input, Default::default()).expect("MCInternalMemory compiles");
+        // Tracked btree-shaped model: NIL | <<k>> | <<k, v>> mixed-length tuple argument register
+        let btree_cfg = "INIT Init
+NEXT Next
+CONSTANT NIL = NIL
+CONSTANT Keys = {k1, k2}
+CONSTANT Vals = {v1, v2}
+CHECK_DEADLOCK FALSE
+";
+        let btree_body = r#"EXTENDS Naturals, Sequences
+CONSTANTS NIL, Keys, Vals
+VARIABLES pc, args, ret
+Init == pc = "idle" /\ args = NIL /\ ret = NIL
+Next ==
+    \/ /\ pc = "idle" /\ \E k \in Keys : pc' = "get" /\ args' = <<k>> /\ UNCHANGED ret
+    \/ /\ pc = "idle" /\ \E k \in Keys, v \in Vals : pc' = "put" /\ args' = <<k, v>> /\ UNCHANGED ret
+    \/ /\ pc = "get" /\ pc' = "idle" /\ ret' = args[1] /\ args' = NIL
+    \/ /\ pc = "put" /\ pc' = "idle" /\ ret' = args[2] /\ args' = NIL
+"#;
+        Case::new("SynthBtree", btree_body, btree_cfg).with_input(cpu, |input| {
+            let compiled = compile(input, Default::default()).expect("SynthBtree compiles");
+            let schema = &compiled.plan().schema;
             assert!(
-                !imem.plan().schema.uses_intern,
-                "MCInternalMemory should stay packed: {:#?}",
-                imem.plan().schema.vars
+                !schema.uses_intern,
+                "SynthBtree should stay packed without interning: {:#?}",
+                schema.vars
             );
             assert!(
-                imem.plan().schema.state_words <= 4,
-                "MCInternalMemory state words regressed: {}",
-                imem.plan().schema.state_words
+                schema.state_words <= 2,
+                "SynthBtree state_words regressed: {} ({:#?})",
+                schema.state_words,
+                schema.vars
             );
         });
 
-        Case::repo(
-            "corpus/examples/specifications/SpecifyingSystems/CachingMemory",
-            "MCWriteThroughCache",
-            "MCWriteThroughCache",
-        )
-        .with_input(cpu, |input| {
-            let wtc = compile(input, Default::default()).expect("MCWriteThroughCache compiles");
+        // Tracked caching-memory-shaped model:
+        // - memInt holds <<p, NoVal | RdRec | WrRec>> (uniform tuple with mixed FiniteDomain column)
+        // - buf holds [Proc -> Seq(NoVal | RdRec | WrRec)] (function to Seq of FiniteDomain)
+        let cache_cfg = "INIT Init
+NEXT Next
+CONSTANT NoVal = NoVal
+CONSTANT Proc = {p1, p2}
+CONSTANT Adr = {a1, a2}
+CONSTANT Val = {v1, v2}
+CHECK_DEADLOCK FALSE
+";
+        let cache_body = r#"EXTENDS Naturals, Sequences
+CONSTANTS NoVal, Proc, Adr, Val
+VARIABLES ctl, buf, mem, memInt
+RdReq(a) == [op |-> "Rd", adr |-> a]
+WrReq(a, v) == [op |-> "Wr", adr |-> a, val |-> v]
+Init ==
+    /\ ctl = [p \in Proc |-> "rdy"]
+    /\ buf = [p \in Proc |-> <<>>]
+    /\ mem = [a \in Adr |-> NoVal]
+    /\ \E p \in Proc : memInt = <<p, NoVal>>
+Next ==
+    \/ \E p \in Proc :
+        /\ Len(buf[p]) < 2
+        /\ buf' = [buf EXCEPT ![p] = Append(@, NoVal)]
+        /\ memInt' = <<p, NoVal>>
+        /\ UNCHANGED <<ctl, mem>>
+    \/ \E p \in Proc, a \in Adr :
+        /\ Len(buf[p]) < 2
+        /\ buf' = [buf EXCEPT ![p] = Append(@, RdReq(a))]
+        /\ ctl' = [ctl EXCEPT ![p] = "busy"]
+        /\ memInt' = <<p, RdReq(a)>>
+        /\ UNCHANGED mem
+    \/ \E p \in Proc, a \in Adr, v \in Val :
+        /\ Len(buf[p]) < 2
+        /\ buf' = [buf EXCEPT ![p] = Append(@, WrReq(a, v))]
+        /\ ctl' = [ctl EXCEPT ![p] = "busy"]
+        /\ memInt' = <<p, WrReq(a, v)>>
+        /\ UNCHANGED mem
+    \/ \E p \in Proc :
+        /\ Len(buf[p]) > 0
+        /\ IF Head(buf[p]) /= NoVal /\ Head(buf[p]).op = "Wr"
+           THEN mem' = [mem EXCEPT ![Head(buf[p]).adr] = Head(buf[p]).val]
+           ELSE UNCHANGED mem
+        /\ buf' = [buf EXCEPT ![p] = Tail(@)]
+        /\ ctl' = [ctl EXCEPT ![p] = "rdy"]
+        /\ UNCHANGED memInt
+"#;
+        Case::new("SynthCache", cache_body, cache_cfg).with_input(cpu, |input| {
+            let compiled = compile(input, Default::default()).expect("SynthCache compiles");
+            let schema = &compiled.plan().schema;
             assert!(
-                !wtc.plan().schema.uses_intern,
-                "MCWriteThroughCache should stay packed: {:#?}",
-                wtc.plan().schema.vars
+                !schema.uses_intern,
+                "SynthCache should stay packed without interning: {:#?}",
+                schema.vars
             );
             assert!(
-                wtc.plan().schema.state_words <= 8,
-                "MCWriteThroughCache state words regressed: {}",
-                wtc.plan().schema.state_words
+                schema.state_words <= 4,
+                "SynthCache state_words regressed: {} ({:#?})",
+                schema.state_words,
+                schema.vars
             );
         });
+    });
+}
+
+#[test]
+fn missing_and_mixed_except_on_mixed_length_tuples_match_tlc() {
+    on_checker_stack(|| {
+        let cfg = "INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+";
+        let cases = [
+            (
+                "MissingExcept",
+                r#"EXTENDS Naturals
+VARIABLES x, y
+Init == x \in {<<1>>, <<1, 2>>} /\ y = <<>>
+Next == y' = [x EXCEPT ![3] = @] /\ UNCHANGED x
+"#,
+                (4u64, 6u64, 2u64),
+            ),
+            (
+                "MixedPresentAbsentExcept",
+                r#"EXTENDS Naturals
+VARIABLES x, y
+Init == x \in {<<1>>, <<1, 2>>} /\ y = <<>>
+Next == y' = [x EXCEPT ![2] = @ + 1] /\ UNCHANGED x
+"#,
+                (4u64, 6u64, 2u64),
+            ),
+        ];
+
+        for (name, body, expected_counts) in cases {
+            let dir = write_case(name, body, cfg);
+            let tlc = run_tlc(dir.path(), name, &format!("{name}.cfg"));
+            let case = Case::new(name, body, cfg);
+            let ran = case.run();
+            assert_eq!(ran.reference.end, End::Pass, "{name} reference failed");
+            let expected = ran.reference.counts.expect("reference counts");
+            assert_eq!(expected, expected_counts, "{name} counts mismatch");
+            if let Some(tlc) = tlc {
+                assert_eq!(tlc.exit, 0, "{name} TLC exit");
+                assert_eq!((tlc.distinct, tlc.generated, tlc.depth), expected);
+            }
+            let _compiled = case.compiles(End::Pass, expected);
+            for (backend, extra) in [
+                ("auto", &[][..]),
+                ("jit", &[]),
+                ("rustc", &[]),
+                ("jit", &["--compact", "1024"]),
+                ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
+            ] {
+                let (code, report) = run_cli(dir.path(), name, backend, extra);
+                assert_cli_matches_counts(
+                    code,
+                    &report,
+                    (0, expected.0, expected.1, expected.2),
+                    &format!("{name} {backend} {extra:?}"),
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn action_order_with_wide_tuple_gap_keeps_identical_packed_enum() {
+    on_checker_stack(|| {
+        let cfg = "INIT Init
+NEXT Next
+CONSTANT NIL = NIL
+CONSTANT K = K
+CHECK_DEADLOCK FALSE
+";
+        let actions = ["x' = <<K, 1>>", "x' = <<K, 100>>", "x' = <<K>>"];
+        let perms = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let mut baseline_layout = None;
+
+        for (idx, order) in perms.iter().enumerate() {
+            let name = format!("WideGapOrder{idx}");
+            let body = format!(
+                "EXTENDS Naturals\nCONSTANTS NIL, K\nVARIABLES x\nInit == x = NIL\nNext ==\n    \\/ {}\n    \\/ {}\n    \\/ {}\n",
+                actions[order[0]], actions[order[1]], actions[order[2]]
+            );
+            let case = Case::new(&name, &body, cfg);
+            let ran = case.run();
+            assert_eq!(ran.reference.end, End::Pass);
+            assert_eq!(ran.reference.counts, Some((4, 13, 2)));
+            let compiled = case.compiles(End::Pass, (4, 13, 2));
+            let schema = &compiled.package.plan().schema;
+            assert!(
+                !schema.uses_intern,
+                "{name} order {order:?} fell back to interning: {:#?}",
+                schema.vars
+            );
+            assert_eq!(schema.state_words, 1, "{name} state_words");
+            let VarRepr::Enum { ref values, .. } = schema.vars[0].repr else {
+                panic!(
+                    "{name} order {order:?} expected 4-value Enum, got {:?}",
+                    schema.vars[0].repr
+                );
+            };
+            assert_eq!(values.len(), 4, "{name} order {order:?} enum cardinality");
+            assert_eq!(
+                schema.vars[0].bit_width.bits(),
+                2,
+                "{name} order {order:?} bit width"
+            );
+            let layout = (
+                schema.state_words,
+                schema.vars[0].bit_width.bits(),
+                values.len(),
+                format!("{:?}", schema.vars[0].repr),
+            );
+            if let Some(ref prev) = baseline_layout {
+                assert_eq!(&layout, prev, "{name} layout depended on action order");
+            } else {
+                baseline_layout = Some(layout);
+            }
+
+            if idx == 0 || idx == 5 {
+                let dir = write_case(&name, &body, cfg);
+                if let Some(tlc) = run_tlc(dir.path(), &name, &format!("{name}.cfg")) {
+                    assert_eq!(tlc.exit, 0);
+                    assert_eq!((tlc.distinct, tlc.generated, tlc.depth), (4, 13, 2));
+                }
+                let (code, report) = run_cli(dir.path(), &name, "jit", &[]);
+                assert_cli_matches_counts(code, &report, (0, 4, 13, 2), &format!("{name} jit"));
+            }
+        }
     });
 }

@@ -1,6 +1,8 @@
 //! What the pure operators give on shapes: every value the operator has on operands of these
 //! shapes, where it has one, is in the shape it gives
 
+use std::collections::HashSet;
+
 use super::{MAX_SET_BITS, Row, Shape, ShapeId, Shapes, Span, joined, text};
 use crate::pipeline::analysis::BitCall;
 use crate::pipeline::types::BitOp;
@@ -94,6 +96,7 @@ impl Shapes<'_> {
                             .map(|(n, _)| self.tree.str(self.tree.names().get(n)?).ok())
                             .collect(),
                         _ => {
+                            let mut seen = HashSet::new();
                             let mut names = Vec::new();
                             for (n, _) in rows.iter().flat_map(|r| r.0.iter()) {
                                 let Some(id) = self.tree.names().get(n) else {
@@ -102,7 +105,7 @@ impl Shapes<'_> {
                                 let Ok(k) = self.tree.str(id) else {
                                     return self.set(Shapes::DYNAMIC, None);
                                 };
-                                if !names.contains(&k) {
+                                if seen.insert(k.clone()) {
                                     names.push(k);
                                 }
                             }
@@ -116,27 +119,24 @@ impl Shapes<'_> {
                         }
                     },
                     Shape::Atoms(vs) => {
+                        let mut dedup = HashSet::new();
                         let mut seen = Vec::new();
+                        let mut max_seq_len: usize = 0;
+                        let mut min_seq_len: Option<usize> = None;
+                        let mut all_seq = !vs.is_empty();
                         let mut card: Option<u32> = Some(0);
                         let mut saw_fcn = false;
                         for v in vs.iter() {
                             match v.node() {
                                 Node::Seq(xs) => {
                                     saw_fcn = true;
-                                    card = card
-                                        .zip(u32::try_from(xs.len()).ok())
-                                        .map(|(a, b)| a.max(b));
-                                    for i in 1..=xs.len() {
-                                        let Some(i) = i32::try_from(i).ok() else {
-                                            return self.set(Shapes::DYNAMIC, None);
-                                        };
-                                        let k = self.tree.int(i);
-                                        if !seen.contains(&k) {
-                                            seen.push(k);
-                                        }
-                                    }
+                                    let len = xs.len();
+                                    max_seq_len = max_seq_len.max(len);
+                                    min_seq_len = Some(min_seq_len.map_or(len, |cur| cur.min(len)));
+                                    card = card.zip(u32::try_from(len).ok()).map(|(a, b)| a.max(b));
                                 }
                                 Node::Rec(fs) => {
+                                    all_seq = false;
                                     saw_fcn = true;
                                     card = card
                                         .zip(u32::try_from(fs.len()).ok())
@@ -148,31 +148,53 @@ impl Shapes<'_> {
                                         let Ok(k) = self.tree.str(id) else {
                                             return self.set(Shapes::DYNAMIC, None);
                                         };
-                                        if !seen.contains(&k) {
+                                        if dedup.insert(k.clone()) {
                                             seen.push(k);
                                         }
                                     }
                                 }
                                 Node::Fun(kv) => {
+                                    all_seq = false;
                                     saw_fcn = true;
                                     card = card
                                         .zip(u32::try_from(kv.len()).ok())
                                         .map(|(a, b)| a.max(b));
                                     for (k, _) in kv {
-                                        if !seen.contains(k) {
+                                        if dedup.insert(k.clone()) {
                                             seen.push(k.clone());
                                         }
                                     }
                                 }
                                 Node::Str(_) => return self.set(Shapes::DYNAMIC, None),
-                                _ => {}
+                                _ => {
+                                    all_seq = false;
+                                }
                             }
                         }
-                        if saw_fcn {
-                            let elem = self.join_values(&seen);
+                        if all_seq
+                            && saw_fcn
+                            && min_seq_len == Some(max_seq_len)
+                            && max_seq_len <= MAX_SET_BITS
+                        {
+                            (1i32..)
+                                .take(max_seq_len)
+                                .map(|i| Some(self.tree.int(i)))
+                                .collect()
+                        } else if saw_fcn {
+                            let seq_elem = if max_seq_len > 0 {
+                                let Ok(hi) = i64::try_from(max_seq_len) else {
+                                    return self.set(Shapes::DYNAMIC, None);
+                                };
+                                self.int(Span::new(1, hi))
+                            } else {
+                                Shapes::BOTTOM
+                            };
+                            let other_elem = self.join_values(&seen);
+                            let elem = self.join(seq_elem, other_elem);
                             return self.set(elem, card);
+                        } else {
+                            None
                         }
-                        None
                     }
                     _ => None,
                 };
@@ -217,18 +239,33 @@ impl Shapes<'_> {
                         }
                     }
                     Shape::Atoms(vs) => {
+                        let mut lo: Option<i64> = None;
                         let mut hi: Option<i64> = None;
+                        let mut all_seq = b == B::Len && !vs.is_empty();
                         for v in vs.iter() {
                             let n = match (b, v.node()) {
                                 (B::Len, Node::Seq(xs)) | (B::Cardinality, Node::Set(xs)) => {
                                     i64::try_from(xs.len()).ok()
                                 }
-                                (B::Len, Node::Str(s)) => i64::try_from(s.as_str().len()).ok(),
-                                _ => None,
+                                (B::Len, Node::Str(s)) => {
+                                    all_seq = false;
+                                    i64::try_from(s.as_str().len()).ok()
+                                }
+                                _ => {
+                                    all_seq = false;
+                                    None
+                                }
                             };
                             if let Some(n) = n {
+                                lo = Some(lo.map_or(n, |cur| cur.min(n)));
                                 hi = Some(hi.map_or(n, |cur| cur.max(n)));
                             }
+                        }
+                        if all_seq
+                            && let (Some(l), Some(h)) = (lo, hi)
+                            && l == h
+                        {
+                            return self.int(Span::new(l, h));
                         }
                         hi
                     }
@@ -454,24 +491,42 @@ impl Shapes<'_> {
                 Shape::Records(rows.collect())
             }
             Shape::Atoms(vs) => {
-                if let (Some(ks), Some(ns)) = (self.list(key, 64), self.list(new, 64))
-                    && vs.len().saturating_mul(ks.len()).saturating_mul(ns.len()) <= 64
-                {
-                    let mut out = Vec::new();
+                if let Some(ks) = self.list(key, 64) {
+                    let mut kept = Vec::new();
+                    let mut hit = Vec::new();
                     for v in vs.iter() {
                         if matches!(v.node(), Node::Seq(_) | Node::Rec(_) | Node::Fun(_)) {
+                            let mut kept_v = false;
                             for k in &ks {
-                                for n in &ns {
-                                    if let Ok(updated) =
-                                        ops::except::<_, OpError>(self.tree, v, k, n)
-                                    {
-                                        out.push(updated);
+                                match ops::except_value::<_, OpError>(self.tree, v, k) {
+                                    Ok(None) | Err(OpError::Decline(_)) => {
+                                        if !kept_v {
+                                            kept.push(v.clone());
+                                            kept_v = true;
+                                        }
                                     }
+                                    Ok(Some(_)) => hit.push((v, k)),
+                                    Err(OpError::Tlc(_) | OpError::Stop(_)) => {}
                                 }
                             }
                         }
                     }
-                    return self.join_values(&out);
+                    if hit.is_empty() || new == Shapes::BOTTOM {
+                        return self.join_values(&kept);
+                    }
+                    if let Some(ns) = self.list(new, 64)
+                        && hit.len().saturating_mul(ns.len()) <= 64
+                    {
+                        let mut out = kept;
+                        for (v, k) in hit {
+                            for n in &ns {
+                                if let Ok(updated) = ops::except::<_, OpError>(self.tree, v, k, n) {
+                                    out.push(updated);
+                                }
+                            }
+                        }
+                        return self.join_values(&out);
+                    }
                 }
                 if self.is_seq_like(f) {
                     let (elem, len) = self.run(f);

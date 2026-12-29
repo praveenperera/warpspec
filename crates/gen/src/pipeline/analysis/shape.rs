@@ -436,6 +436,14 @@ impl<'t> Shapes<'t> {
                 let all = canonical_values(all);
                 if all.len() <= MAX_SET_BITS {
                     Shape::Atoms(all.into())
+                } else if let (Some(xs), Some(ys)) = (self.uniform_tuple(a), self.uniform_tuple(b))
+                    && xs.len() == ys.len()
+                {
+                    Shape::Tuple(
+                        (xs.iter().zip(ys.iter()))
+                            .map(|(x, y)| self.join_with(*x, *y, mode))
+                            .collect(),
+                    )
                 } else if self.is_seq_like(a) && self.is_seq_like(b) {
                     let ((x, n), (y, m)) = (self.run(a), self.run(b));
                     Shape::Seq {
@@ -454,15 +462,19 @@ impl<'t> Shapes<'t> {
                 elem: self.join_with(x, y, mode),
                 card: n.zip(m).map(|(n, m)| n.max(m)),
             },
-            (Shape::Tuple(xs), Shape::Tuple(ys)) if xs.len() == ys.len() => Shape::Tuple(
-                (xs.iter().zip(ys.iter()))
-                    .map(|(x, y)| self.join_with(*x, *y, mode))
-                    .collect(),
-            ),
             (
                 Shape::Tuple(_) | Shape::Seq { .. } | Shape::Atoms(_),
                 Shape::Tuple(_) | Shape::Seq { .. } | Shape::Atoms(_),
             ) if let Some(vs) = self.mixed_lists(a, b) => Shape::Atoms(vs.into()),
+            _ if let (Some(xs), Some(ys)) = (self.uniform_tuple(a), self.uniform_tuple(b))
+                && xs.len() == ys.len() =>
+            {
+                Shape::Tuple(
+                    (xs.iter().zip(ys.iter()))
+                        .map(|(x, y)| self.join_with(*x, *y, mode))
+                        .collect(),
+                )
+            }
             _ if self.is_seq_like(a) && self.is_seq_like(b) => {
                 let ((x, n), (y, m)) = (self.run(a), self.run(b));
                 Shape::Seq {
@@ -514,6 +526,35 @@ impl<'t> Shapes<'t> {
                 !vs.is_empty() && vs.iter().all(|v| matches!(v.node(), Node::Seq(_)))
             }
             _ => false,
+        }
+    }
+
+    /// Column shapes when every value of `id` is a non-empty sequence of the same length
+    fn uniform_tuple(&mut self, id: ShapeId) -> Option<Rc<[ShapeId]>> {
+        match self.get(id).clone() {
+            Shape::Tuple(xs) if !xs.is_empty() => Some(xs),
+            Shape::Atoms(vs) if !vs.is_empty() => {
+                let len = match vs[0].node() {
+                    Node::Seq(xs) if !xs.is_empty() => xs.len(),
+                    _ => return None,
+                };
+                if !vs
+                    .iter()
+                    .all(|v| matches!(v.node(), Node::Seq(xs) if xs.len() == len))
+                {
+                    return None;
+                }
+                let mut cols: Vec<Vec<CanonValue>> = vec![Vec::with_capacity(vs.len()); len];
+                for v in vs.iter() {
+                    if let Node::Seq(xs) = v.node() {
+                        for (col, x) in cols.iter_mut().zip(xs.iter()) {
+                            col.push(x.clone());
+                        }
+                    }
+                }
+                Some(cols.iter().map(|c| self.join_values(c)).collect())
+            }
+            _ => None,
         }
     }
 
@@ -969,11 +1010,15 @@ impl<'t> Shapes<'t> {
                     len: grown(c, d),
                 }
             }
-            (Shape::Tuple(xs), Shape::Tuple(ys)) if xs.len() == ys.len() => Shape::Tuple(
-                (xs.iter().zip(ys.iter()))
-                    .map(|(x, y)| self.widen(*x, *y, steps))
-                    .collect(),
-            ),
+            _ if let (Some(xs), Some(ys)) = (self.uniform_tuple(o), self.uniform_tuple(n))
+                && xs.len() == ys.len() =>
+            {
+                Shape::Tuple(
+                    (xs.iter().zip(ys.iter()))
+                        .map(|(x, y)| self.widen(*x, *y, steps))
+                        .collect(),
+                )
+            }
             (Shape::Records(xs), Shape::Records(ys)) => {
                 let rows = ys.iter().enumerate().map(|(i, y)| match xs.get(i) {
                     Some(x) if x.same_names(y) => Row((x.0.iter().zip(y.0.iter()))
@@ -1294,6 +1339,10 @@ impl<'t> Shapes<'t> {
             Shape::Bottom => nothing,
             Shape::Value(_) | Shape::Dynamic => dynamic,
             Shape::Atoms(vs) => {
+                if let Some(cols) = self.uniform_tuple(id) {
+                    let tuple_shape = self.add(Shape::Tuple(cols));
+                    return self.project_with(tuple_shape, exact, maps);
+                }
                 let sort = sorts::listed(&vs, self.symbols);
                 match self.sorted(vs.to_vec()) {
                     Some(vs)
@@ -1331,29 +1380,6 @@ impl<'t> Shapes<'t> {
                         if !sorts::has_dynamic(&sort)
                             && vs.iter().all(|v| matches!(v.node(), Node::Seq(_))) =>
                     {
-                        if let Sort::Tuple(_) = sort
-                            && let Some(first_len) = vs.first().and_then(|v| match v.node() {
-                                Node::Seq(xs) => Some(xs.len()),
-                                _ => None,
-                            })
-                            && first_len > 0
-                            && vs
-                                .iter()
-                                .all(|v| matches!(v.node(), Node::Seq(xs) if xs.len() == first_len))
-                        {
-                            let mut cols: Vec<Vec<CanonValue>> = vec![Vec::new(); first_len];
-                            for v in &vs {
-                                if let Node::Seq(xs) = v.node() {
-                                    for (col, x) in cols.iter_mut().zip(xs.iter()) {
-                                        col.push(x.clone());
-                                    }
-                                }
-                            }
-                            let col_shapes: Rc<[ShapeId]> =
-                                cols.iter().map(|c| self.join_values(c)).collect();
-                            let tuple_shape = self.add(Shape::Tuple(col_shapes));
-                            return self.project_with(tuple_shape, exact, maps);
-                        }
                         let (elem, len) = self.run(id);
                         let exact_elem = exact.and_then(|e| match self.get(e).clone() {
                             Shape::Seq { elem, .. } => Some(elem),
@@ -1446,8 +1472,12 @@ impl<'t> Shapes<'t> {
                     Shape::Set { elem, .. } => Some(*elem),
                     _ => None,
                 });
+                let list_elem = match self.uniform_tuple(elem) {
+                    Some(cols) => self.add(Shape::Tuple(cols)),
+                    None => elem,
+                };
                 let listed = self
-                    .list(elem, MAX_SET_BITS)
+                    .list(list_elem, MAX_SET_BITS)
                     .and_then(|vs| self.sorted(vs))
                     .filter(|vs| !vs.is_empty());
                 let universe = listed.as_ref().and_then(|vs| u32::try_from(vs.len()).ok());
@@ -1507,9 +1537,9 @@ impl<'t> Shapes<'t> {
                 )
             }
             Shape::Tuple(xs) => {
-                let exact_parts: Option<Vec<ShapeId>> = exact.and_then(|e| match self.get(e) {
-                    Shape::Tuple(ys) if ys.len() == xs.len() => Some(ys.to_vec()),
-                    _ => None,
+                let exact_parts: Option<Vec<ShapeId>> = exact.and_then(|e| {
+                    let ys = self.uniform_tuple(e)?;
+                    (ys.len() == xs.len()).then(|| ys.to_vec())
                 });
                 let parts: Vec<(Sort, Bounds)> = xs
                     .iter()
@@ -1983,5 +2013,135 @@ mod tests {
         assert_eq!(len_shape, s.int(Span::new(0, 2)));
         let dom_shape = s.builtin(BuiltinId::Domain, &[args]);
         assert!(matches!(s.get(dom_shape), Shape::Set { .. }));
+    }
+
+    #[test]
+    fn same_length_wide_tuples_and_short_tuple_join_order_independently() {
+        let tree = test_tree();
+        let mut s = Shapes::new(&tree);
+
+        let nil = model(&tree, "NIL");
+        let k1 = model(&tree, "k1");
+        let v_nil = s.value(nil);
+        let v_short = s.value(tree.seq(vec![k1.clone()]).unwrap());
+        let v_lo = s.value(tree.seq(vec![k1.clone(), tree.int(1)]).unwrap());
+        let v_hi = s.value(tree.seq(vec![k1.clone(), tree.int(100)]).unwrap());
+
+        let items = [v_nil, v_short, v_lo, v_hi];
+        let mut expected = None;
+        for i0 in 0..4 {
+            for i1 in 0..4 {
+                if i1 == i0 {
+                    continue;
+                }
+                for i2 in 0..4 {
+                    if i2 == i0 || i2 == i1 {
+                        continue;
+                    }
+                    let i3 = 6 - i0 - i1 - i2;
+                    let a = items[i0];
+                    let b = items[i1];
+                    let c = items[i2];
+                    let d = items[i3];
+                    let ab = s.join(a, b);
+                    let abc = s.join(ab, c);
+                    let left = s.join(abc, d);
+                    let cd = s.join(c, d);
+                    let balanced = s.join(ab, cd);
+                    assert_eq!(left, balanced);
+                    if let Some(prev) = expected {
+                        assert_eq!(left, prev);
+                    } else {
+                        expected = Some(left);
+                    }
+                }
+            }
+        }
+        let joined = expected.expect("24 permutations");
+        assert!(
+            matches!(s.get(joined), Shape::Atoms(vs) if vs.len() == 4),
+            "expected 4-element Atoms regardless of join order, got {:?}",
+            s.get(joined)
+        );
+        let (sort, bounds) = s.project_with(joined, None, Maps::Stored);
+        assert_eq!(sort, Sort::Dynamic);
+        assert!(matches!(bounds, Bounds::FiniteDomain(vs) if vs.len() == 4));
+
+        // overflowing uniform-length tuples degrade to Tuple rather than Seq(Dynamic)
+        let wide_int = s.int(Span::new(1, 100));
+        let k_val = s.value(k1);
+        let wide_tuple = s.add(Shape::Tuple(Rc::from([k_val, wide_int])));
+        let small_pair = s.join(v_lo, v_hi);
+        let overflow = s.join(small_pair, wide_tuple);
+        assert_eq!(overflow, s.join(wide_tuple, small_pair));
+        assert!(
+            matches!(s.get(overflow), Shape::Tuple(cols) if cols.len() == 2),
+            "expected Tuple on >64 uniform-length tuple join, got {:?}",
+            s.get(overflow)
+        );
+    }
+
+    #[test]
+    fn updated_on_atoms_preserves_absent_key_receivers() {
+        let tree = test_tree();
+        let mut s = Shapes::new(&tree);
+
+        let t1 = tree.seq(vec![tree.int(1)]).unwrap();
+        let t2 = tree.seq(vec![tree.int(1), tree.int(2)]).unwrap();
+        let t2_updated = tree.seq(vec![tree.int(1), tree.int(3)]).unwrap();
+        let x = s.atoms(vec![t1.clone(), t2.clone()]);
+
+        // every receiver lacks key 3 so `@` is BOTTOM; both receivers survive unchanged
+        let k3 = s.value(tree.int(3));
+        assert_eq!(s.apply(x, k3), Shapes::BOTTOM);
+        let skipped = s.updated(x, k3, Shapes::BOTTOM);
+        assert_eq!(skipped, x);
+
+        // mixed present/absent at key 2: <<1>> stays <<1>>, <<1, 2>> updates to <<1, 3>>
+        let k2 = s.value(tree.int(2));
+        let v3 = s.value(tree.int(3));
+        let mixed = s.updated(x, k2, v3);
+        assert_eq!(mixed, s.atoms(vec![t1.clone(), t2_updated]));
+
+        // mixed present/absent with BOTTOM replacement keeps only the absent receiver
+        let partial_bottom = s.updated(x, k2, Shapes::BOTTOM);
+        assert_eq!(partial_bottom, s.value(t1));
+    }
+
+    #[test]
+    fn domain_of_large_tuple_atoms_uses_interval_without_quadratic_scan() {
+        let tree = test_tree();
+        let mut s = Shapes::new(&tree);
+
+        let empty = tree.seq(vec![]).unwrap();
+        let big = tree.seq(vec![tree.int(0); 16_000]).unwrap();
+        let pair = s.atoms(vec![empty, big]);
+
+        let start = std::time::Instant::now();
+        let dom = s.builtin(BuiltinId::Domain, &[pair]);
+        let elapsed = start.elapsed();
+
+        let expected_elem = s.int(Span::new(1, 16_000));
+        assert_eq!(
+            s.get(dom),
+            &Shape::Set {
+                elem: expected_elem,
+                card: Some(16_000),
+            }
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "DOMAIN on 16,000-element tuple atoms should be O(1), took {elapsed:?}"
+        );
+
+        // small uniform-length tuple atoms keep exact constant domain {1, 2} like Shape::Tuple
+        let u1 = tree.seq(vec![tree.int(1), tree.int(1)]).unwrap();
+        let u2 = tree.seq(vec![tree.int(1), tree.int(2)]).unwrap();
+        let uniform = s.atoms(vec![u1, u2]);
+        let udom = s.builtin(BuiltinId::Domain, &[uniform]);
+        assert_eq!(
+            s.known(udom).cloned(),
+            Some(tree.set(vec![tree.int(1), tree.int(2)]).unwrap())
+        );
     }
 }
