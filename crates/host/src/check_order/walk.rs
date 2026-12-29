@@ -93,6 +93,7 @@ fn undrawable<St>(candidates: &[Candidate<St>]) -> bool {
 enum End {
     Done { depth: u64 },
     Failed(WalkEnd),
+    InvariantError(warpspec_abi::wire::claim::Check),
     Declined(&'static str),
     Unsettled(&'static str),
 }
@@ -213,21 +214,18 @@ fn behavior<P: Spec>(
                                 warpspec_abi::TrapReason::description,
                             ),
                         ),
-                        // the replay of a walk supplies no class
-                        RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Unclassified { .. })) => {
-                            End::Declined("missing walk fault evidence")
-                        }
                         RowStop::Fault(failure) => {
                             // TLC counts the successor a constraint raised on
                             let raised = u64::from(matches!(failure, ExpansionFault::Constraint { .. }));
                             generated = generated
                                 .checked_add(successors.len() as u64 + raised)
                                 .ok_or_else(|| eyre!("simulation count overflow"))?;
-                            End::Failed(WalkEnd::Failure {
-                                path,
-                                successors,
-                                failure,
-                            })
+                            match failure {
+                                ExpansionFault::Check(SuccessorCheck::Unclassified { which, .. }) => {
+                                    End::InvariantError(which)
+                                }
+                                failure => End::Failed(WalkEnd::Failure { path, successors, failure }),
+                            }
                         }
                         RowStop::Refusal(why) => End::Declined(why),
                         RowStop::Unsettled(why) => End::Unsettled(why),
@@ -785,11 +783,39 @@ fn batch_grain(batch_len: usize, workers: usize) -> usize {
     (batch_len / workers.max(1)).clamp(1, GRAIN)
 }
 
+fn replay<P: Spec>(
+    id: u64,
+    w: &WalkRequest,
+    mode: CheckMode,
+    deadlock: bool,
+    stats: &mut WalkStats,
+    fault: &mut Option<crate::WalkFault>,
+) -> Result<Option<SearchExit>> {
+    let (count, end) = behavior::<P>(id, w, mode, deadlock)?;
+    stats.generated = stats.generated.checked_add(count).ok_or_else(|| eyre!("simulation count overflow"))?;
+    Ok(Some(match end {
+        End::Done { depth } => {
+            stats.completed_walks += 1;
+            stats.max_depth_reached = stats.max_depth_reached.max(depth);
+            stats.total_depth = stats.total_depth.checked_add(depth).ok_or_else(|| eyre!("simulation depth overflow"))?;
+            return Ok(None);
+        }
+        End::Failed(end) => SearchExit::Simulate(SimulationExit { stats: *stats, end }),
+        End::InvariantError(which) => {
+            *fault = Some(crate::WalkFault { which, behavior: id, generated: stats.generated });
+            claim_unsettled("walk invariant requires evaluation on the original model", Progress::Unavailable)
+        }
+        End::Declined(why) => claim_refusal(why, Progress::Unavailable),
+        End::Unsettled(why) => claim_unsettled(why, Progress::Unavailable),
+    }))
+}
+
 /// Consume workers' results in behavior order, including only the first failing prefix
 pub(crate) fn search<P: Spec>(
     w: &WalkRequest,
     mode: CheckMode,
     deadlock: bool,
+    fault: &mut Option<crate::WalkFault>,
 ) -> Result<SearchExit> {
     let initial = P::meta().init_generated;
     let mut stats = WalkStats {
@@ -834,25 +860,8 @@ pub(crate) fn search<P: Spec>(
                     }
                 }
                 LeanEnd::Replay => {
-                    let (count, end) = behavior::<P>(id, w, mode, deadlock)?;
-                    stats.generated = stats
-                        .generated
-                        .checked_add(count)
-                        .ok_or_else(|| eyre!("simulation count overflow"))?;
-                    match end {
-                        End::Done { depth } => {
-                            stats.completed_walks += 1;
-                            stats.max_depth_reached = stats.max_depth_reached.max(depth);
-                            stats.total_depth = stats
-                                .total_depth
-                                .checked_add(depth)
-                                .ok_or_else(|| eyre!("simulation depth overflow"))?;
-                        }
-                        End::Failed(end) => return Ok(SearchExit::Simulate(SimulationExit { stats, end })),
-                        End::Declined(why) => return Ok(claim_refusal(why, Progress::Unavailable)),
-                        End::Unsettled(why) => {
-                            return Ok(claim_unsettled(why, Progress::Unavailable));
-                        }
+                    if let Some(exit) = replay::<P>(id, w, mode, deadlock, &mut stats, fault)? {
+                        return Ok(exit);
                     }
                 }
             }
@@ -991,25 +1000,8 @@ pub(crate) fn search<P: Spec>(
                                     .ok_or_else(|| eyre!("simulation depth overflow"))?;
                             }
                             LeanEnd::Replay => {
-                                let (count, end) = behavior::<P>(id, w, mode, deadlock)?;
-                                stats.generated = stats
-                                    .generated
-                                    .checked_add(count)
-                                    .ok_or_else(|| eyre!("simulation count overflow"))?;
-                                match end {
-                                    End::Done { depth } => {
-                                        stats.completed_walks += 1;
-                                        stats.max_depth_reached = stats.max_depth_reached.max(depth);
-                                        stats.total_depth = stats
-                                            .total_depth
-                                            .checked_add(depth)
-                                            .ok_or_else(|| eyre!("simulation depth overflow"))?;
-                                    }
-                                    End::Failed(end) => return Ok(SearchExit::Simulate(SimulationExit { stats, end })),
-                                    End::Declined(why) => return Ok(claim_refusal(why, Progress::Unavailable)),
-                        End::Unsettled(why) => {
-                            return Ok(claim_unsettled(why, Progress::Unavailable));
-                        }
+                                if let Some(exit) = replay::<P>(id, w, mode, deadlock, &mut stats, fault)? {
+                                    return Ok(exit);
                                 }
                             }
                         }
@@ -1251,9 +1243,9 @@ mod tests {
     fn parallel_simulation_matches_single_worker_across_batch_boundaries() {
         // 257 = 4 * MIN_WALKS + 1: forces a 1-walk second batch where 3 of 4 workers sit idle
         for requested in [256u64, 257, 300, 1000] {
-            let one = search::<SimModel<0>>(&walk_req(requested, 20, 1), CheckMode::Simulate, true).unwrap();
+            let one = search::<SimModel<0>>(&walk_req(requested, 20, 1), CheckMode::Simulate, true, &mut None).unwrap();
             for workers in [4u32, 8] {
-                let par = search::<SimModel<0>>(&walk_req(requested, 20, workers), CheckMode::Simulate, true).unwrap();
+                let par = search::<SimModel<0>>(&walk_req(requested, 20, workers), CheckMode::Simulate, true, &mut None).unwrap();
                 assert_eq!(par, one, "requested={requested} workers={workers}");
             }
         }
@@ -1263,13 +1255,13 @@ mod tests {
     fn parallel_simulation_late_failure_matches_single_worker_order() {
         // With seed 1, reaching x == 14 first happens on walk 2512, deep inside a multi-worker
         // batch on both 4 and 8 workers
-        let one = search::<SimModel<14>>(&walk_req(5000, 40, 1), CheckMode::Simulate, true).unwrap();
+        let one = search::<SimModel<14>>(&walk_req(5000, 40, 1), CheckMode::Simulate, true, &mut None).unwrap();
         let SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::Failure { .. } }) = &one else {
             panic!("expected a late violation, got {one:?}");
         };
         assert_eq!(stats.completed_walks, 2512);
         for workers in [4u32, 8] {
-            let par = search::<SimModel<14>>(&walk_req(5000, 40, workers), CheckMode::Simulate, true).unwrap();
+            let par = search::<SimModel<14>>(&walk_req(5000, 40, workers), CheckMode::Simulate, true, &mut None).unwrap();
             assert_eq!(par, one, "late failure workers={workers}");
         }
     }
@@ -1288,21 +1280,21 @@ mod tests {
         assert_eq!(batch_grain(1024, 16), GRAIN);
 
         for requested in [4u64, 5, 16, 32] {
-            let one = search::<SimModel<0>>(&walk_req(requested, 30, 1), CheckMode::Simulate, true).unwrap();
+            let one = search::<SimModel<0>>(&walk_req(requested, 30, 1), CheckMode::Simulate, true, &mut None).unwrap();
             for workers in [4u32, 8] {
-                let par = search::<SimModel<0>>(&walk_req(requested, 30, workers), CheckMode::Simulate, true).unwrap();
+                let par = search::<SimModel<0>>(&walk_req(requested, 30, workers), CheckMode::Simulate, true, &mut None).unwrap();
                 assert_eq!(par, one, "pass requested={requested} workers={workers}");
             }
         }
 
         // Failure inside a short batch (16 walks, 4 workers) must replay identically to 1 worker
-        let one_fail = search::<SimModel<4>>(&walk_req(16, 30, 1), CheckMode::Simulate, true).unwrap();
+        let one_fail = search::<SimModel<4>>(&walk_req(16, 30, 1), CheckMode::Simulate, true, &mut None).unwrap();
         assert!(
             matches!(one_fail, SearchExit::Simulate(SimulationExit { end: WalkEnd::Failure { .. }, .. })),
             "expected a failure within 16 walks, got {one_fail:?}"
         );
         for workers in [4u32, 8] {
-            let par_fail = search::<SimModel<4>>(&walk_req(16, 30, workers), CheckMode::Simulate, true).unwrap();
+            let par_fail = search::<SimModel<4>>(&walk_req(16, 30, workers), CheckMode::Simulate, true, &mut None).unwrap();
             assert_eq!(par_fail, one_fail, "fail workers={workers}");
         }
     }

@@ -182,6 +182,38 @@ last 1 through 4 bits of one word and the first 0 through 4 bits of the next.
 The lower bound and value are arbitrary signed 64-bit integers whose
 difference fits the field. Each masked write must preserve both other fields.
 
+## Register representation joins
+
+Run `cargo kani -p warpspec-gen` with Kani 0.68.0 and CBMC 6.11.0.
+The harnesses in `pipeline::lower::rep::join::proofs` call the decision
+and rank functions used by `meet_rep` and mask conversion.
+
+- `mask_joins` checks both orders of two independently ordered lists of
+  zero to four distinct atoms drawn from four possible atoms. A selected
+  mask must cover both domains. Otherwise the member list must have room
+  for either full domain.
+- `rank_conversion` moves arbitrary valid subset masks between those
+  domains. Decoding must give exactly the intersection with the target
+  domain, with no rank collisions. The conversion fits precisely when
+  that intersection is the entire source value.
+- `member_joins` checks masks against lists and lists against lists with
+  capacities through four. It encodes and decodes both subsets in both
+  operand orders, including exact fits and empty lists.
+- `scalar_joins` checks Boolean, integer, string, model, symbol and handle
+  decisions with and without an arena. String and model ranks round-trip
+  through the combined symbol domain, assuming it fits in a 32-bit index.
+  Identity conversions preserve the original register. A handle denotes
+  the interned value, assuming a lossless arena.
+- `boolean_padding` distinguishes an empty list's unused slot from a live
+  Boolean, including refusal of incompatible forms.
+- `nested_sequences` checks sequences of up to two sets, with member
+  capacities two and four, in both operand orders.
+
+The proofs model sorted member storage, sequence payloads and bit moves.
+They exclude arena allocation, emitted instructions and the recursive
+construction of arbitrary register trees. Cover checks require reachable
+successes, refusals, empty inputs, overlaps and reordered ranks.
+
 ## Memory checks
 
 The optional [Miri workflow](../.github/workflows/miri.yml) uses a separate

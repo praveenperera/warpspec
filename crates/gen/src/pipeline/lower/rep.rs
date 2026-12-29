@@ -5,6 +5,8 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub(super) mod join;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -4088,66 +4090,81 @@ pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
     }
 }
 
-/// Widest common register form of `ra` and `rb` so neither operand narrows. `allow_handle` is
-/// true only when both operands are dynamic, so a static mixed-type constant does not promote
-/// to `Rep::Handle` without an arena
-pub(super) fn meet_rep(
-    u: &Universes,
-    tree: &Tree,
-    ra: Rep,
-    rb: Rep,
-    allow_handle: bool,
-) -> LR<Rep> {
-    if ra == rb {
-        return Ok(ra);
+impl Rep {
+    fn form(&self, u: &Universes) -> join::Form {
+        use join::Form;
+        match self {
+            Rep::Handle => Form::Handle,
+            Rep::Bool => Form::Scalar(Kind::Bool),
+            Rep::Int => Form::Scalar(Kind::Int),
+            Rep::Atom(k) => Form::Scalar(*k),
+            Rep::Set(k) => Form::Bits(*k),
+            Rep::Mask(id) => Form::Mask(u.universe(*id).len()),
+            Rep::Members(_, cap) => Form::Members(*cap),
+            Rep::Seq(_, spec) => Form::Sequence(spec.cap),
+            Rep::Tuple(_) => Form::Tuple,
+            Rep::Record(_) | Rep::Variants(_) => Form::Record,
+            Rep::Fun(..) => Form::Function,
+        }
     }
-    let meet = |a, b| meet_rep(u, tree, a, b, allow_handle);
-    let members = |id| -> LR<Rep> {
-        let domain = u.universe(id);
-        Ok(Rep::Members(
-            Box::new(domain.rep().clone()),
-            index(domain.len())?,
-        ))
+}
+
+/// A common register form that can hold either operand without narrowing.
+pub(super) fn meet_rep(u: &Universes, tree: &Tree, ra: Rep, rb: Rep) -> LR<Rep> {
+    use join::Join;
+    let meet = |a, b| meet_rep(u, tree, a, b);
+    let incompatible = || unsupported("no common register form for comparison".into());
+    let elem = |r| match r {
+        Rep::Mask(id) => Ok(u.universe(id).rep().clone()),
+        Rep::Members(e, _) | Rep::Seq(e, _) => Ok(*e),
+        Rep::Handle
+        | Rep::Bool
+        | Rep::Int
+        | Rep::Atom(_)
+        | Rep::Set(_)
+        | Rep::Tuple(_)
+        | Rep::Record(_)
+        | Rep::Variants(_)
+        | Rep::Fun(..) => super::stop::bug("missing element form for comparison"),
     };
-    Ok(match (ra, rb) {
-        (Rep::Atom(Kind::Symbol), Rep::Atom(_)) | (Rep::Atom(_), Rep::Atom(Kind::Symbol)) => {
-            Rep::Atom(Kind::Symbol)
-        }
-        (Rep::Handle, _) => Rep::Handle,
-        (_, Rep::Handle) if allow_handle => Rep::Handle,
-        // `Sort::Bottom` elements of empty sets and sequences pad as `Rep::Bool`, so a
-        // non-Bool sibling supplies the real element form
-        (Rep::Bool, other) if !matches!(other, Rep::Handle) => other,
+    let decision = match (&ra, &rb) {
+        (Rep::Mask(a), Rep::Mask(b)) if a == b => return Ok(ra),
         (Rep::Mask(a), Rep::Mask(b)) => {
-            if u.universe(a).covers(u.universe(b)) {
-                Rep::Mask(a)
-            } else if u.universe(b).covers(u.universe(a)) {
-                Rep::Mask(b)
-            } else {
-                meet(members(a)?, members(b)?)?
-            }
+            join::masks(u.universe(*a).values(), u.universe(*b).values())
         }
-        (Rep::Mask(id), list @ Rep::Members(..)) => meet(members(id)?, list)?,
-        (list @ Rep::Members(..), Rep::Mask(id)) => meet(list, members(id)?)?,
+        _ => join::decide(ra.form(u), rb.form(u), u.has_arena()),
+    };
+    match decision {
+        Join::Left => return Ok(ra),
+        Join::Right => return Ok(rb),
+        Join::Incompatible => return Err(incompatible().into()),
+        _ if ra == rb => return Ok(ra),
+        Join::Members(cap) => {
+            return Ok(Rep::Members(
+                Box::new(meet(elem(ra)?, elem(rb)?)?),
+                index(cap)?,
+            ));
+        }
+        Join::Sequence(cap) => {
+            return Ok(Rep::Seq(
+                Box::new(meet(elem(ra)?, elem(rb)?)?),
+                SeqSpec::unpacked(cap),
+            ));
+        }
+        Join::Structural => {}
+    }
+    Ok(match (ra, rb) {
+        (Rep::Fun(k, x), Rep::Fun(l, y)) if k == l => Rep::Fun(k, Box::new(meet(*x, *y)?)),
         (Rep::Tuple(ts), Rep::Seq(e, spec)) | (Rep::Seq(e, spec), Rep::Tuple(ts)) => {
-            let cap = spec.cap.max(u32::try_from(ts.len()).unwrap_or(u32::MAX));
-            let elem = ts.into_iter().try_fold(*e, meet)?;
+            let cap = spec.cap.max(index(ts.len())?);
+            let mut items = ts.into_iter();
+            let first = if spec.cap == 0 {
+                items.next().ok_or_else(incompatible)?
+            } else {
+                *e
+            };
+            let elem = items.try_fold(first, meet)?;
             Rep::Seq(Box::new(elem), SeqSpec::unpacked(cap))
-        }
-        (Rep::Seq(ae, aspec), Rep::Seq(be, bspec)) => {
-            if aspec.cap == 0 && bspec.pack.is_some() && (*ae == *be || *ae == Rep::Bool) {
-                return Ok(Rep::Seq(be, bspec));
-            }
-            if bspec.cap == 0 && aspec.pack.is_some() && (*ae == *be || *be == Rep::Bool) {
-                return Ok(Rep::Seq(ae, aspec));
-            }
-            Rep::Seq(
-                Box::new(meet(*ae, *be)?),
-                SeqSpec::unpacked(aspec.cap.max(bspec.cap)),
-            )
-        }
-        (Rep::Members(ae, ac), Rep::Members(be, bc)) => {
-            Rep::Members(Box::new(meet(*ae, *be)?), ac.max(bc))
         }
         (Rep::Tuple(xs), Rep::Tuple(ys)) if xs.len() == ys.len() => Rep::Tuple(
             xs.into_iter()
@@ -4191,7 +4208,7 @@ pub(super) fn meet_rep(
             }
             Rep::Variants(cases.into_values().collect())
         }
-        (ra, _) => ra,
+        _ => return Err(incompatible().into()),
     })
 }
 
@@ -4511,7 +4528,8 @@ impl Rep {
                     return Err(unsupported(format!("a set temporary of {cap} members")));
                 }
                 let count = copies.saturating_mul(u64::from(cap.max(1)));
-                Rep::Members(Box::new(Self::part(e, u, count, width)?), cap.max(1))
+                let capacity = if **e == Sort::Bottom { 0 } else { cap.max(1) };
+                Rep::Members(Box::new(Self::part(e, u, count, width)?), capacity)
             }
             Sort::Tuple(xs) if !xs.is_empty() => Rep::Tuple(
                 xs.iter()
