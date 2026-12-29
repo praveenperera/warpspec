@@ -1,4 +1,6 @@
-//! Orbit keys for small groups acting directly on packed fields
+//! Orbit keys for bounded symmetry groups acting directly on packed fields
+
+use std::collections::HashMap;
 
 use super::{
     CANON, Field, Group, Leaf, Lowering, ModuleBuilder, Tree, V, read_leaf, same_scalar_encoding,
@@ -6,6 +8,60 @@ use super::{
 };
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal};
 use warpspec_lir::ir::Pass;
+use warpspec_value::canon::CanonValue;
+
+/// Maximum state width in 64-bit words for unrolled packed canonicalization
+const MAX_WORDS: u64 = 16;
+
+/// Maximum non-identity group members for branchless single-word packed canonicalization
+/// (covers up to S5 = 120 permutations when the total work budget permits)
+const MAX_MEMBERS_SINGLE_WORD: usize = 120;
+
+/// Maximum non-identity group members for multi-word packed canonicalization
+/// (covers S4 = 24, S3xS3 = 36, and S4xS2 = 48 permutations)
+const MAX_MEMBERS_MULTI_WORD: usize = 48;
+
+/// Maximum movement operations recorded for a single permutation member
+const MAX_MEMBER_MOVES: usize = 128;
+
+/// Maximum grouped `(from_leaf, to_leaf, shift)` bit moves for one `Field::BitSet`
+const MAX_BITSET_MOVES: usize = 64;
+
+/// Maximum total estimated LIR work units across all unrolled permutations so `canon` stays
+/// well within the module node budget and codegen weight limits
+const MAX_TOTAL_UNITS: usize = 2_048;
+
+/// Maximum unrolled sequence-renaming loops across all permutations
+const MAX_SEQ_LOOPS: usize = 32;
+
+/// Bit mask for a packed leaf of `width` bits (`1..=64`)
+fn leaf_mask(width: u32) -> u64 {
+    if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+/// Whether every pair of `values` has a defined TLC comparison order
+fn totally_ordered(values: &[CanonValue], tree: &Tree) -> bool {
+    // `Tree::cmp` succeeds iff the two values' sorts join, so one representative per
+    // distinct sort decides pairwise comparability in O(n + k^2)
+    let mut reps: Vec<&CanonValue> = Vec::new();
+    for v in values {
+        if !reps.iter().any(|r| r.sort() == v.sort()) {
+            reps.push(v);
+        }
+    }
+    for (i, a) in reps.iter().enumerate() {
+        for b in &reps[i..] {
+            if tree.cmp(a, b).is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 /// The packed codes of an enumeration's images, indexed by the original code
 #[derive(Clone, Copy)]
@@ -19,8 +75,15 @@ impl Rename {
         let shift = code.wrapping_mul(u64v(self.width.into()))?;
         u64v(self.bits)
             .shift_right(shift)?
-            .bit_and(u64v((1 << self.width) - 1))
+            .bit_and(u64v(leaf_mask(self.width)))
     }
+}
+
+/// How one permutation acts on an enumeration's codes
+#[derive(Clone, Copy)]
+enum EnumRename {
+    Identity,
+    Table(Rename),
 }
 
 /// The fragments of a packed payload of at most one word, split only on word boundaries
@@ -63,7 +126,25 @@ impl Payload {
     }
 }
 
+/// A group of bits copied from one source leaf into a destination leaf at a fixed bit shift
+/// (left when `shift > 0`, right when `shift < 0`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BitMove {
+    from: Leaf,
+    shift: i32,
+    mask: u64,
+}
+
+/// All bit moves that assemble one destination leaf of a packed bit set
+struct BitDest {
+    dest: Leaf,
+    moves: Vec<BitMove>,
+}
+
 enum Movement {
+    Bits {
+        dests: Vec<BitDest>,
+    },
     Scalar {
         from: Leaf,
         to: Leaf,
@@ -73,15 +154,98 @@ enum Movement {
         len: Leaf,
         from: Payload,
         to: Payload,
-        rename: Rename,
+        rename: Option<Rename>,
     },
 }
 
+/// Caches extracted source leaves across all unrolled permutations in `canon`
+struct SourceReads {
+    src: V,
+    cached: HashMap<Leaf, V>,
+}
+
+impl SourceReads {
+    fn new(src: V) -> Self {
+        Self {
+            src,
+            cached: HashMap::new(),
+        }
+    }
+
+    fn read(&mut self, b: &mut BlockBuilder<'_, '_>, leaf: Leaf) -> BuildResult<V> {
+        if let Some(val) = self.cached.get(&leaf) {
+            return Ok(val.clone());
+        }
+        let val = b.share("leaf", read_leaf(self.src.clone(), leaf)?)?;
+        self.cached.insert(leaf, val.clone());
+        Ok(val)
+    }
+}
+
 impl Movement {
-    fn emit(&self, b: &mut BlockBuilder<'_, '_>, src: &V, dst: &StagedLocal) -> BuildResult<()> {
+    fn work(&self) -> usize {
         match self {
+            Self::Bits { dests } => dests
+                .iter()
+                .map(|d| d.moves.len().saturating_add(1))
+                .fold(0usize, usize::saturating_add),
+            Self::Scalar { rename: None, .. } => 1,
+            Self::Scalar {
+                rename: Some(_), ..
+            } => 2,
+            Self::Sequence {
+                from, to, rename, ..
+            } => from
+                .0
+                .len()
+                .saturating_add(to.0.len())
+                .saturating_add(if rename.is_some() { 8 } else { 1 }),
+        }
+    }
+
+    fn has_seq_loop(&self) -> bool {
+        matches!(
+            self,
+            Self::Sequence {
+                rename: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn emit(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        reads: &mut SourceReads,
+        dst: &StagedLocal,
+    ) -> BuildResult<()> {
+        match self {
+            Self::Bits { dests } => {
+                for dest in dests {
+                    let mut acc: Option<V> = None;
+                    for m in &dest.moves {
+                        let raw = reads.read(b, m.from)?;
+                        let masked = if m.mask == leaf_mask(m.from.width()) {
+                            raw
+                        } else {
+                            raw.bit_and(u64v(m.mask))?
+                        };
+                        let part = match m.shift.unsigned_abs() {
+                            0 => masked,
+                            n if m.shift > 0 => masked.shift_left(V::u32(n))?,
+                            n => masked.shift_right(V::u32(n))?,
+                        };
+                        acc = Some(match acc {
+                            None => part,
+                            Some(prev) => prev.bit_or(part)?,
+                        });
+                    }
+                    write_leaf(b, dst.place(), dest.dest, acc.unwrap_or_else(|| u64v(0)))?;
+                }
+                Ok(())
+            }
             Self::Scalar { from, to, rename } => {
-                let code = read_leaf(src.clone(), *from)?;
+                let code = reads.read(b, *from)?;
                 let image = match rename {
                     Some(table) => table.apply(code)?,
                     None => code,
@@ -97,30 +261,46 @@ impl Movement {
                 let mut bits = u64v(0);
                 let mut offset = 0;
                 for &part in &from.0 {
-                    bits =
-                        bits.bit_or(read_leaf(src.clone(), part)?.shift_left(V::u32(offset))?)?;
+                    let chunk = reads.read(b, part)?;
+                    let shifted = if offset == 0 {
+                        chunk
+                    } else {
+                        chunk.shift_left(V::u32(offset))?
+                    };
+                    bits = if offset == 0 {
+                        shifted
+                    } else {
+                        bits.bit_or(shifted)?
+                    };
                     offset += part.width();
                 }
-                let bits = b.share("payload", bits)?;
-                let result = b.let_val("renamed", u64v(0))?;
-                // inactive slots must stay zero even if the permutation moves code zero
-                b.for_range_val("pos", u64v(0), read_leaf(src.clone(), *len)?, |b, i| {
-                    let at = i.wrapping_mul(u64v(rename.width.into()))?;
-                    let code = bits
-                        .clone()
-                        .shift_right(at.clone())?
-                        .bit_and(u64v((1 << rename.width) - 1))?;
-                    let element = rename.apply(code)?.shift_left(at)?;
-                    b.assign_local(&result, result.get().bit_or(element)?)
-                })?;
+                let result = match rename {
+                    Some(rename) => {
+                        let bits = b.share("payload", bits)?;
+                        let len_val = reads.read(b, *len)?;
+                        let renamed = b.let_val("renamed", u64v(0))?;
+                        // inactive slots must stay zero even if the permutation moves code zero
+                        b.for_range_val("pos", u64v(0), len_val, |b, i| {
+                            let at = i.wrapping_mul(u64v(rename.width.into()))?;
+                            let code = bits
+                                .clone()
+                                .shift_right(at.clone())?
+                                .bit_and(u64v(leaf_mask(rename.width)))?;
+                            let element = rename.apply(code)?.shift_left(at)?;
+                            b.assign_local(&renamed, renamed.get().bit_or(element)?)
+                        })?;
+                        renamed.get()
+                    }
+                    None => b.share("payload", bits)?,
+                };
                 let mut offset = 0;
                 for &part in &to.0 {
-                    write_leaf(
-                        b,
-                        dst.place(),
-                        part,
-                        result.get().shift_right(V::u32(offset))?,
-                    )?;
+                    let chunk = if offset == 0 {
+                        result.clone()
+                    } else {
+                        result.clone().shift_right(V::u32(offset))?
+                    };
+                    write_leaf(b, dst.place(), part, chunk)?;
                     offset += part.width();
                 }
                 Ok(())
@@ -129,15 +309,77 @@ impl Movement {
     }
 }
 
-struct Permutation<'a> {
+/// Caches group permutation tables and comparability checks across all members and fields
+struct TableCache<'a> {
     group: &'a Group,
     tree: &'a Tree,
+    slices: HashMap<&'a [CanonValue], Option<Vec<u32>>>,
+    ordered: HashMap<&'a [CanonValue], bool>,
+    enums: HashMap<Vec<CanonValue>, Option<Vec<u32>>>,
+}
+
+impl<'a> TableCache<'a> {
+    fn new(group: &'a Group, tree: &'a Tree) -> Self {
+        Self {
+            group,
+            tree,
+            slices: HashMap::new(),
+            ordered: HashMap::new(),
+            enums: HashMap::new(),
+        }
+    }
+
+    fn slice_ordered(&mut self, values: &'a [CanonValue]) -> bool {
+        let tree = self.tree;
+        *self
+            .ordered
+            .entry(values)
+            .or_insert_with(|| totally_ordered(values, tree))
+    }
+
+    fn slice_row(&mut self, values: &'a [CanonValue], member: usize) -> Option<&[u32]> {
+        if values.is_empty() {
+            return Some(&[]);
+        }
+        let group = self.group;
+        let tree = self.tree;
+        let table = self
+            .slices
+            .entry(values)
+            .or_insert_with(|| group.table(values, tree).ok())
+            .as_deref()?;
+        table.chunks_exact(values.len()).nth(member)
+    }
+
+    fn enum_row(&mut self, values: Vec<CanonValue>, member: usize) -> Option<&[u32]> {
+        let len = values.len();
+        if len == 0 {
+            return Some(&[]);
+        }
+        let group = self.group;
+        let tree = self.tree;
+        let table = self
+            .enums
+            .entry(values)
+            .or_insert_with_key(|vs| {
+                if !totally_ordered(vs, tree) {
+                    return None;
+                }
+                group.table(vs, tree).ok()
+            })
+            .as_deref()?;
+        table.chunks_exact(len).nth(member)
+    }
+}
+
+struct Permutation<'a, 'c> {
+    cache: &'c mut TableCache<'a>,
     member: usize,
     moves: Vec<Movement>,
 }
 
-impl Permutation<'_> {
-    fn rename(&self, field: &Field) -> Option<Rename> {
+impl<'a> Permutation<'a, '_> {
+    fn rename(&mut self, field: &Field) -> Option<EnumRename> {
         let Field::Enum {
             leaf: Some(leaf),
             values,
@@ -145,28 +387,101 @@ impl Permutation<'_> {
         else {
             return None;
         };
-        let width = leaf.width();
-        if width > 4 {
-            return None;
-        }
         let values: Vec<_> = values.all().cloned().collect();
-        if !values
-            .iter()
-            .all(|x| values.iter().all(|y| self.tree.cmp(x, y).is_ok()))
-        {
+        let row = self.cache.enum_row(values, self.member)?;
+        if row.iter().enumerate().all(|(i, &code)| code as usize == i) {
+            return Some(EnumRename::Identity);
+        }
+        let width = leaf.width();
+        if width > 4 || row.len() > (64 / width as usize) {
             return None;
         }
-        let table = self.group.table(&values, self.tree).ok()?;
-        let row = table.chunks_exact(values.len()).nth(self.member)?;
+        let limit = 1u64 << width;
+        if row.iter().any(|&code| u64::from(code) >= limit) {
+            return None;
+        }
         let bits = row
             .iter()
             .rev()
             .fold(0u64, |bits, &code| (bits << width) | u64::from(code));
-        Some(Rename { bits, width })
+        Some(EnumRename::Table(Rename { bits, width }))
     }
 
-    fn add(&mut self, from: &Field, to: &Field) -> Option<()> {
-        if self.moves.len() >= 128 {
+    fn add_bitset(
+        &mut self,
+        leaves: &[Leaf],
+        dests: &[Leaf],
+        universe: &'a [CanonValue],
+    ) -> Option<()> {
+        if universe.is_empty() {
+            return Some(());
+        }
+        if !self.cache.slice_ordered(universe) {
+            return None;
+        }
+        let row = self.cache.slice_row(universe, self.member)?;
+        if row.len() != universe.len() {
+            return None;
+        }
+        let mut by_dest: Vec<Vec<BitMove>> = vec![Vec::new(); dests.len()];
+        let mut written = vec![0u64; dests.len()];
+        let mut bit_ops = 0usize;
+        for (i, &j_u32) in row.iter().enumerate() {
+            let j = j_u32 as usize;
+            if j >= universe.len() {
+                return None;
+            }
+            let (from_w, from_bit) = (i / 64, i % 64);
+            let (to_w, to_bit) = (j / 64, j % 64);
+            let from = *leaves.get(from_w)?;
+            let to = *dests.get(to_w)?;
+            if from_bit >= from.width() as usize || to_bit >= to.width() as usize {
+                return None;
+            }
+            let dst_bit = 1u64 << to_bit;
+            if written[to_w] & dst_bit != 0 {
+                return None;
+            }
+            written[to_w] |= dst_bit;
+            let shift = to_bit as i32 - from_bit as i32;
+            let src_bit = 1u64 << from_bit;
+            let list = &mut by_dest[to_w];
+            if let Some(m) = list.iter_mut().find(|m| m.from == from && m.shift == shift) {
+                m.mask |= src_bit;
+            } else {
+                bit_ops += 1;
+                if bit_ops > MAX_BITSET_MOVES {
+                    return None;
+                }
+                list.push(BitMove {
+                    from,
+                    shift,
+                    mask: src_bit,
+                });
+            }
+        }
+        let mut active = Vec::new();
+        for (dw, (dest, moves)) in dests.iter().zip(by_dest).enumerate() {
+            let start = dw * 64;
+            if start >= universe.len() {
+                // trailing leaf beyond universe holds no bits (always zero in valid states)
+                continue;
+            }
+            let end = (start + 64).min(universe.len());
+            let unchanged =
+                leaves.get(dw) == Some(dest) && (start..end).all(|k| row[k] as usize == k);
+            if !unchanged {
+                active.push(BitDest { dest: *dest, moves });
+            }
+        }
+        if !active.is_empty() {
+            self.moves.push(Movement::Bits { dests: active });
+        }
+        Some(())
+    }
+
+    fn add(&mut self, from: &'a Field, to: &'a Field) -> Option<()> {
+        if self.moves.len() >= MAX_MEMBER_MOVES {
             return None;
         }
         match (from, to) {
@@ -176,22 +491,31 @@ impl Permutation<'_> {
                     keys: other,
                     range: dest,
                 },
-            ) if keys == other => {
+            ) if keys == other && range.len() == keys.len() && dest.len() == keys.len() => {
                 if keys.is_empty() {
                     return Some(());
                 }
-                let table = self.group.table(keys, self.tree).ok()?;
-                let row = table.chunks_exact(keys.len()).nth(self.member)?;
-                for (field, &j) in range.iter().zip(row) {
-                    self.add(field, dest.get(j as usize)?)?;
+                let row: Vec<u32> = self.cache.slice_row(keys, self.member)?.to_vec();
+                if row.len() != keys.len() {
+                    return None;
+                }
+                let mut seen = vec![false; keys.len()];
+                for (field, j) in range.iter().zip(row) {
+                    let j = j as usize;
+                    if j >= dest.len() || std::mem::replace(&mut seen[j], true) {
+                        return None;
+                    }
+                    self.add(field, &dest[j])?;
                 }
             }
-            (Field::Record(xs), Field::Record(ys)) => {
+            (Field::Record(xs), Field::Record(ys))
+                if xs.len() == ys.len() && xs.iter().zip(ys).all(|((a, _), (b, _))| a == b) =>
+            {
                 for ((_, x), (_, y)) in xs.iter().zip(ys) {
                     self.add(x, y)?;
                 }
             }
-            (Field::Tuple(xs), Field::Tuple(ys)) => {
+            (Field::Tuple(xs), Field::Tuple(ys)) if xs.len() == ys.len() => {
                 for (x, y) in xs.iter().zip(ys) {
                     self.add(x, y)?;
                 }
@@ -206,20 +530,39 @@ impl Permutation<'_> {
                     elems: ys,
                 },
             ) => {
-                if !same_scalar_encoding(xs.first()?, ys.first()?) {
+                if xs.len() != ys.len() || !same_scalar_encoding(xs.first()?, ys.first()?) {
                     return None;
                 }
-                self.moves.push(Movement::Scalar {
-                    from: *len,
-                    to: *out,
-                    rename: None,
-                });
-                self.moves.push(Movement::Sequence {
-                    len: *len,
-                    from: Payload::of(xs)?,
-                    to: Payload::of(ys)?,
-                    rename: self.rename(&xs[0])?,
-                });
+                let from_payload = Payload::of(xs)?;
+                let to_payload = Payload::of(ys)?;
+                let rename = match self.rename(&xs[0])? {
+                    EnumRename::Identity => None,
+                    EnumRename::Table(table) => Some(table),
+                };
+                if *len != *out {
+                    self.moves.push(Movement::Scalar {
+                        from: *len,
+                        to: *out,
+                        rename: None,
+                    });
+                }
+                if rename.is_some() || from_payload.0 != to_payload.0 {
+                    self.moves.push(Movement::Sequence {
+                        len: *len,
+                        from: from_payload,
+                        to: to_payload,
+                        rename,
+                    });
+                }
+            }
+            (
+                Field::BitSet { leaves, universe },
+                Field::BitSet {
+                    leaves: dests,
+                    universe: other,
+                },
+            ) if universe == other => {
+                self.add_bitset(leaves, dests, universe)?;
             }
             _ if same_scalar_encoding(from, to) => {
                 let Some(src) = super::single_scalar_leaf(from)? else {
@@ -227,7 +570,10 @@ impl Permutation<'_> {
                 };
                 let dest = super::single_scalar_leaf(to)??;
                 let rename = match from {
-                    Field::Enum { .. } => Some(self.rename(from)?),
+                    Field::Enum { .. } => match self.rename(from)? {
+                        EnumRename::Identity => None,
+                        EnumRename::Table(table) => Some(table),
+                    },
                     _ => None,
                 };
                 if src != dest || rename.is_some() {
@@ -245,7 +591,8 @@ impl Permutation<'_> {
 }
 
 /// Without a VIEW only equality of orbit keys is observable. Use the least packed
-/// word vector when every moved leaf has a total order and a closed code permutation
+/// word vector when every moved leaf has a total order, a closed code or bit permutation,
+/// and fits within the unrolled code-size budget
 pub(super) fn emit(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
@@ -253,39 +600,109 @@ pub(super) fn emit(
     moving: &[usize],
     words: u64,
 ) -> Option<BuildResult<()>> {
-    if l.view.is_some() || moving.is_empty() || group.len() > 8 || words > 16 {
+    let max_members = if words == 1 {
+        MAX_MEMBERS_SINGLE_WORD
+    } else {
+        MAX_MEMBERS_MULTI_WORD
+    };
+    if l.view.is_some() || moving.is_empty() || group.len() > max_members || words > MAX_WORDS {
         return None;
     }
-    let mut plans = Vec::new();
+    let mut cache = TableCache::new(group, l.tree);
+    let mut plans = Vec::with_capacity(group.len());
+    let mut total_units = 0usize;
+    let mut total_seq_loops = 0usize;
     for member in 0..group.len() {
         let mut plan = Permutation {
-            group,
-            tree: l.tree,
+            cache: &mut cache,
             member,
             moves: Vec::new(),
         };
         for &i in moving {
             plan.add(&l.fields[i], &l.fields[i])?;
         }
+        if plan.moves.is_empty() {
+            continue;
+        }
+        let member_units = plan
+            .moves
+            .iter()
+            .map(Movement::work)
+            .fold(words as usize + 1, usize::saturating_add);
+        total_units = total_units.saturating_add(member_units);
+        let member_loops = plan.moves.iter().filter(|m| m.has_seq_loop()).count();
+        total_seq_loops = total_seq_loops.saturating_add(member_loops);
+        if total_units > MAX_TOTAL_UNITS || total_seq_loops > MAX_SEQ_LOOPS {
+            return None;
+        }
         plans.push(plan.moves);
     }
     Some(out.func(CANON, words_ty(words), false, |f| {
         let s = f.param("s", words_ty(words), Pass::Ref)?;
         let mut b = f.body();
+        if plans.is_empty() {
+            return b.ret(s.get());
+        }
         let best = b.let_val("least", s.get())?;
-        for moves in plans {
-            let candidate = b.let_val("candidate", s.get())?;
+        let candidate = b.let_val("candidate", s.get())?;
+        let mut reads = SourceReads::new(s.get());
+        for (idx, moves) in plans.into_iter().enumerate() {
+            if idx > 0 {
+                b.assign_local(&candidate, s.get())?;
+            }
             for op in moves {
-                op.emit(&mut b, &s.get(), &candidate)?;
+                op.emit(&mut b, &mut reads, &candidate)?;
             }
-            let mut less = V::bool(false);
-            for i in (0..words).rev() {
-                let x = candidate.get().index(u64v(i))?;
-                let y = best.get().index(u64v(i))?;
-                less = x.clone().lt(y.clone())?.or(x.eq(y)?.and(less)?)?;
+            if words == 1 {
+                let cand = b.share("cand", candidate.get().index(u64v(0))?)?;
+                let cur = b.share("cur", best.get().index(u64v(0))?)?;
+                let min = V::select(cand.clone().lt(cur.clone())?, cand, cur)?;
+                b.assign(best.place().index(u64v(0))?, min)?;
+            } else {
+                let last = words - 1;
+                let mut less = candidate
+                    .get()
+                    .index(u64v(last))?
+                    .lt(best.get().index(u64v(last))?)?;
+                for i in (0..last).rev() {
+                    let x = b.share("cx", candidate.get().index(u64v(i))?)?;
+                    let y = b.share("cy", best.get().index(u64v(i))?)?;
+                    less = x.clone().lt(y.clone())?.or(x.eq(y)?.and(less)?)?;
+                }
+                b.if_then(less, |b| b.assign_local(&best, candidate.get()))?;
             }
-            b.if_then(less, |b| b.assign_local(&best, candidate.get()))?;
         }
         b.ret(best.get())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use warpspec_value::canon::{NameTable, Tree};
+
+    use super::{leaf_mask, totally_ordered};
+
+    #[test]
+    fn leaf_mask_handles_full_and_partial_widths() {
+        assert_eq!(leaf_mask(1), 1);
+        assert_eq!(leaf_mask(3), 0b111);
+        assert_eq!(leaf_mask(63), (1u64 << 63) - 1);
+        assert_eq!(leaf_mask(64), u64::MAX);
+    }
+
+    #[test]
+    fn totally_ordered_rejects_incomparable_sorts() {
+        let names = NameTable::new(["A_1", "A_2", "B_1", "u", "a"]);
+        let tree = Tree::new(names);
+        let a1 = tree.model(tree.names().get("A_1").unwrap()).unwrap();
+        let a2 = tree.model(tree.names().get("A_2").unwrap()).unwrap();
+        let b1 = tree.model(tree.names().get("B_1").unwrap()).unwrap();
+        let u = tree.model(tree.names().get("u").unwrap()).unwrap();
+        let one = tree.int(1);
+        let s = tree.str(tree.names().get("a").unwrap()).unwrap();
+
+        assert!(totally_ordered(&[a1.clone(), a2.clone(), u.clone()], &tree));
+        assert!(!totally_ordered(&[a1, u.clone(), b1], &tree));
+        assert!(!totally_ordered(&[one, u, s], &tree));
+    }
 }
