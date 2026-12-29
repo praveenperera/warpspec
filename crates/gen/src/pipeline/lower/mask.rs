@@ -17,7 +17,7 @@ use warpspec_lir::build::{
 use warpspec_lir::ir::{ConstVal, Int, Ty};
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::rep::{Kind, Rep, Universes, graph, index};
+use super::rep::{Kind, PackLayout, Rep, Universes, graph, index};
 use super::walk::u64v;
 use crate::pipeline::core_ir::Sort;
 
@@ -100,10 +100,17 @@ impl Rep {
                 out.push(Leaf::Bits);
                 (0..u.keys(*k).len()).for_each(|_| r.leaves(u, out));
             }
-            Rep::Members(e, cap) | Rep::Seq(e, cap) => {
+            Rep::Members(e, cap) => {
                 out.push(Leaf::Bits);
                 (0..*cap).for_each(|_| e.leaves(u, out));
             }
+            Rep::Seq(e, spec) => match spec.pack {
+                Some(id) => out.extend(vec![Leaf::Bits; u.seq_pack(id).leaf_count()]),
+                None => {
+                    out.push(Leaf::Bits);
+                    (0..spec.cap).for_each(|_| e.leaves(u, out));
+                }
+            },
         }
     }
 
@@ -115,7 +122,11 @@ impl Rep {
             Rep::Record(fs) => fs.iter().map(|(_, x)| x.width(u)).sum(),
             Rep::Variants(rows) => 1 + rows.iter().map(|x| x.width(u)).sum::<usize>(),
             Rep::Fun(k, r) => 1 + u.keys(*k).len() * r.width(u),
-            Rep::Members(e, cap) | Rep::Seq(e, cap) => 1 + *cap as usize * e.width(u),
+            Rep::Members(e, cap) => 1 + *cap as usize * e.width(u),
+            Rep::Seq(e, spec) => match spec.pack {
+                Some(id) => u.seq_pack(id).leaf_count(),
+                None => 1 + spec.cap as usize * e.width(u),
+            },
         }
     }
 
@@ -164,7 +175,7 @@ impl Rep {
                 }
                 return Ok(true);
             }
-            (Rep::Members(e, cap), Node::Set(xs)) | (Rep::Seq(e, cap), Node::Seq(xs)) => {
+            (Rep::Members(e, cap), Node::Set(xs)) => {
                 if xs.len() > *cap as usize {
                     return Ok(false);
                 }
@@ -175,6 +186,22 @@ impl Rep {
                     }
                 }
                 zeros(out, (*cap as usize - xs.len()) * e.width(u));
+                return Ok(true);
+            }
+            (Rep::Seq(e, spec), Node::Seq(xs)) => {
+                if let Some(id) = spec.pack {
+                    return Ok(u.seq_pack(id).encode_const(xs, u, out));
+                }
+                if xs.len() > spec.cap as usize {
+                    return Ok(false);
+                }
+                out.push(xs.len() as i128);
+                for x in xs {
+                    if !e.codes(x, u, out)? {
+                        return Ok(false);
+                    }
+                }
+                zeros(out, (spec.cap as usize - xs.len()) * e.width(u));
                 return Ok(true);
             }
             (Rep::Variants(rows), Node::Rec(_)) => {
@@ -283,9 +310,37 @@ impl Rep {
                     run(r, n, first, part)
                 }
             }
-            Rep::Members(e, cap) | Rep::Seq(e, cap) => {
+            Rep::Members(e, cap) => {
                 let first = part(Leaf::Bits)?;
                 let n = *cap as usize;
+                if n == 0 {
+                    Ok(StagedVal::tuple(vec![
+                        first,
+                        StagedVal::fill(e.zero(u)?, 1),
+                    ]))
+                } else {
+                    run(e, n, first, part)
+                }
+            }
+            Rep::Seq(e, spec) => {
+                if let Some(id) = spec.pack {
+                    let pack = u.seq_pack(id);
+                    return match pack.layout {
+                        PackLayout::Inline { .. } => part(Leaf::Bits),
+                        PackLayout::Word => {
+                            Ok(StagedVal::tuple(vec![part(Leaf::Bits)?, part(Leaf::Bits)?]))
+                        }
+                        PackLayout::Words(w) => {
+                            let mut fields = Vec::with_capacity(1 + w as usize);
+                            for _ in 0..=w {
+                                fields.push(part(Leaf::Bits)?);
+                            }
+                            Ok(StagedVal::tuple(fields))
+                        }
+                    };
+                }
+                let first = part(Leaf::Bits)?;
+                let n = spec.cap as usize;
                 if n == 0 {
                     Ok(StagedVal::tuple(vec![
                         first,

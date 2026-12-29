@@ -302,6 +302,7 @@ const FIXTURES: [&str; 26] = [
     "normalized_fn",
     "ordered_cut",
     "ordered_trace",
+    "packed_queue",
     "pruned_cup",
     "pruned_family",
     "pruning_fault",
@@ -407,6 +408,7 @@ fn catalog() -> &'static Catalog {
             "module_fault",
             "ordered_cut",
             "ordered_trace",
+            "packed_queue",
             "pruned_cup",
             "pruned_family",
             "pruning_fault",
@@ -483,8 +485,7 @@ const EXPECTED_VERDICT_DECLINED: [&str; 11] = [
     "varying_domain",
 ];
 
-const EXPECTED_PROBE_DECLINED: [&str; 5] = [
-    "lm_n4c3",
+const EXPECTED_PROBE_DECLINED: [&str; 4] = [
     "membership_guards",
     "normalized_fn",
     "variant_msgs",

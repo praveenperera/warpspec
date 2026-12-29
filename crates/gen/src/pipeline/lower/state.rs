@@ -24,7 +24,9 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::compare::eq;
 use super::mask::{self, Bits};
-use super::rep::{Keys, Kind, MAX_UNIVERSE, Rep, Universes, graph, index};
+use super::rep::{
+    Keys, Kind, MAX_UNIVERSE, PackedElem, Rep, SeqPack, Universes, bit_mask, graph, index,
+};
 use super::stop::{LR, bug, carry};
 use super::walk::u64v;
 use warpspec_sema::hir::VarId;
@@ -602,9 +604,14 @@ impl Field {
                 }
                 Ok(true)
             }
-            (Field::Sparse { elems, .. }, Rep::Members(e, cap))
-            | (Field::Seq { elems, .. }, Rep::Seq(e, cap)) => {
+            (Field::Sparse { elems, .. }, Rep::Members(e, cap)) => {
                 if elems.len() > *cap as usize {
+                    return Ok(false);
+                }
+                all_fit(elems.iter().map(|f| (f, &**e)), u)
+            }
+            (Field::Seq { elems, .. }, Rep::Seq(e, spec)) => {
+                if elems.len() > spec.cap as usize {
                     return Ok(false);
                 }
                 all_fit(elems.iter().map(|f| (f, &**e)), u)
@@ -733,6 +740,41 @@ impl Field {
             | Field::Sparse { count: n, elems } => {
                 usize::from(n.is_some()) + elems.iter().map(Field::leaves).sum::<usize>()
             }
+        }
+    }
+
+    /// Effective leaf count when reading or storing in register form `rep`
+    pub fn effective_leaves(&self, rep: &Rep, u: &Universes) -> usize {
+        match (self, rep) {
+            (Field::Seq { len, elems }, Rep::Seq(e, spec)) => {
+                if let Some(id) = spec.pack
+                    && let Some(runs) = packed_seq_runs(elems, e, u.seq_pack(id), u)
+                {
+                    return usize::from(len.is_some()) + runs.len();
+                }
+                self.leaves()
+            }
+            (Field::Tuple(fs), Rep::Tuple(rs)) if fs.len() == rs.len() => fs
+                .iter()
+                .zip(rs)
+                .map(|(f, r)| f.effective_leaves(r, u))
+                .sum(),
+            (Field::Record(fs), Rep::Record(rs)) => rs
+                .iter()
+                .filter_map(|(n, r)| fs.iter().find(|(m, _)| m == n).map(|(_, f)| (f, r)))
+                .map(|(f, r)| f.effective_leaves(r, u))
+                .sum(),
+            (Field::Fun { range, .. }, Rep::Fun(_, r)) => {
+                range.iter().map(|f| f.effective_leaves(r, u)).sum()
+            }
+            (Field::Map { present, range, .. }, Rep::Fun(_, r)) => {
+                usize::from(present.is_some())
+                    + range
+                        .iter()
+                        .map(|f| f.effective_leaves(r, u))
+                        .sum::<usize>()
+            }
+            _ => self.leaves(),
         }
     }
 
@@ -894,8 +936,7 @@ impl Field {
                     .collect::<BuildResult<Vec<_>>>()?;
                 expand_words(b, &words, universe, rep, u)?
             }
-            (Field::Sparse { count: len, elems }, Rep::Members(e, cap))
-            | (Field::Seq { len, elems }, Rep::Seq(e, cap)) => {
+            (Field::Sparse { count: len, elems }, Rep::Members(e, cap)) => {
                 let n = b.share("len", raw(len)?)?;
                 let mut parts = Vec::with_capacity(*cap as usize);
                 for j in 0..*cap as usize {
@@ -913,6 +954,64 @@ impl Field {
                     parts.push(e.zero(u)?);
                 }
                 StagedVal::tuple(vec![n, StagedVal::array(e.ty(u), parts)?])
+            }
+            (Field::Seq { len, elems }, Rep::Seq(e, spec)) => {
+                let n = b.share("len", raw(len)?)?;
+                if let Some(id) = spec.pack {
+                    let pack = u.seq_pack(id);
+                    let mut words = vec![u64v(0); pack.data_words()];
+                    if let Some(runs) = packed_seq_runs(elems, e, pack, u) {
+                        for run in runs {
+                            let mut slice = read(state.clone(), run.state_leaf)?;
+                            if run.pack_off > 0 {
+                                slice = slice.shift_left(u64v(u64::from(run.pack_off)))?;
+                            }
+                            words[run.pack_word] = words[run.pack_word].clone().bit_or(slice)?;
+                        }
+                    } else {
+                        let mut started = vec![false; pack.data_words()];
+                        for (j, f) in elems.iter().enumerate().take(pack.cap as usize) {
+                            let val = f.read(b, state, e, u)?;
+                            let val = b.share("elem", val)?;
+                            let code = pack.elem.encode(&val)?;
+                            let live =
+                                StagedVal::select(u64v(j as u64).lt(n.clone())?, code, u64v(0))?;
+                            let w = j / pack.per_word as usize;
+                            let off =
+                                (j % pack.per_word as usize) as u64 * u64::from(pack.elem_bits);
+                            let shifted = if off > 0 {
+                                live.shift_left(u64v(off))?
+                            } else {
+                                live
+                            };
+                            let next = if started[w] {
+                                words[w].clone().bit_or(shifted)?
+                            } else {
+                                started[w] = true;
+                                shifted
+                            };
+                            words[w] = b.share("word", next)?;
+                        }
+                    }
+                    b.share("seq", pack.assemble_words(n, words)?)?
+                } else {
+                    let mut parts = Vec::with_capacity(spec.cap as usize);
+                    for j in 0..spec.cap as usize {
+                        parts.push(match elems.get(j) {
+                            // a slot past the length reads as the zero its register form pads with
+                            Some(f) => StagedVal::select(
+                                StagedVal::u64(j as u64).lt(n.clone())?,
+                                f.read(b, state, e, u)?,
+                                e.zero(u)?,
+                            )?,
+                            None => e.zero(u)?,
+                        });
+                    }
+                    if parts.is_empty() {
+                        parts.push(e.zero(u)?);
+                    }
+                    StagedVal::tuple(vec![n, StagedVal::array(e.ty(u), parts)?])
+                }
             }
             _ => return unmatched(),
         })
@@ -1022,8 +1121,7 @@ impl Field {
                 }
                 count.eq(v.clone().field(0)?)?
             }
-            (Field::Sparse { elems, .. }, Rep::Members(e, _))
-            | (Field::Seq { elems, .. }, Rep::Seq(e, _)) => {
+            (Field::Sparse { elems, .. }, Rep::Members(e, _)) => {
                 let n = b.share("len", v.clone().field(0)?)?;
                 let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
                 for (j, f) in elems.iter().enumerate() {
@@ -1033,6 +1131,32 @@ impl Field {
                     all = b.share("fits", all)?;
                 }
                 all
+            }
+            (Field::Seq { elems, .. }, Rep::Seq(e, spec)) => {
+                if let Some(id) = spec.pack {
+                    let pack = u.seq_pack(id);
+                    let n = b.share("len", pack.len(v)?)?;
+                    let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
+                    if packed_seq_runs(elems, e, pack, u).is_none() {
+                        for (j, f) in elems.iter().enumerate().take(pack.cap as usize) {
+                            let at = pack.get_const(b, v, j)?;
+                            let past = StagedVal::u64(j as u64).ge(n.clone())?;
+                            all = all.and(past.or(f.fits(b, &at, e, u)?)?)?;
+                            all = b.share("fits", all)?;
+                        }
+                    }
+                    all
+                } else {
+                    let n = b.share("len", v.clone().field(0)?)?;
+                    let mut all = n.clone().le(StagedVal::u64(elems.len() as u64))?;
+                    for (j, f) in elems.iter().enumerate() {
+                        let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
+                        let past = StagedVal::u64(j as u64).ge(n.clone())?;
+                        all = all.and(past.or(f.fits(b, &at, e, u)?)?)?;
+                        all = b.share("fits", all)?;
+                    }
+                    all
+                }
             }
             _ => return unmatched(),
         })
@@ -1149,8 +1273,7 @@ impl Field {
                 }
                 Ok(())
             }
-            (Field::Sparse { count: len, elems }, Rep::Members(e, _))
-            | (Field::Seq { len, elems }, Rep::Seq(e, _)) => {
+            (Field::Sparse { count: len, elems }, Rep::Members(e, _)) => {
                 let n = b.share("len", v.clone().field(0)?)?;
                 if let Some(l) = len {
                     write(b, place.clone(), *l, n.clone())?;
@@ -1166,6 +1289,61 @@ impl Field {
                     })?;
                 }
                 Ok(())
+            }
+            (Field::Seq { len, elems }, Rep::Seq(e, spec)) => {
+                if let Some(id) = spec.pack {
+                    let pack = u.seq_pack(id);
+                    let n = b.share("len", pack.len(&v)?)?;
+                    if let Some(l) = len {
+                        write(b, place.clone(), *l, n.clone())?;
+                    }
+                    if let Some(runs) = packed_seq_runs(elems, e, pack, u) {
+                        for run in runs {
+                            let mut word = pack.data_word(&v, run.pack_word)?;
+                            if run.pack_off > 0 {
+                                word = word.shift_right(u64v(u64::from(run.pack_off)))?;
+                            }
+                            if run.width < 64 {
+                                word = word.bit_and(u64v(bit_mask(run.width)))?;
+                            }
+                            write(b, place.clone(), run.state_leaf, word)?;
+                        }
+                        return Ok(());
+                    }
+                    for (j, f) in elems.iter().enumerate() {
+                        if j >= pack.cap as usize {
+                            f.clear(b, place)?;
+                            continue;
+                        }
+                        carry(|k| {
+                            b.if_else(
+                                StagedVal::u64(j as u64).lt(n.clone())?,
+                                |b| {
+                                    let at = pack.get_const(b, &v, j)?;
+                                    k.hold(f.store(b, place, at, e, u))
+                                },
+                                |b| f.clear(b, place),
+                            )
+                        })?;
+                    }
+                    Ok(())
+                } else {
+                    let n = b.share("len", v.clone().field(0)?)?;
+                    if let Some(l) = len {
+                        write(b, place.clone(), *l, n.clone())?;
+                    }
+                    for (j, f) in elems.iter().enumerate() {
+                        let at = v.clone().field(1)?.index(StagedVal::u64(j as u64))?;
+                        carry(|k| {
+                            b.if_else(
+                                StagedVal::u64(j as u64).lt(n.clone())?,
+                                |b| k.hold(f.store(b, place, at, e, u)),
+                                |b| f.clear(b, place),
+                            )
+                        })?;
+                    }
+                    Ok(())
+                }
             }
             _ => unmatched(),
         }
@@ -1409,6 +1587,158 @@ pub fn scalar_rep(k: Kind) -> Rep {
         Kind::Int => Rep::Int,
         Kind::Str | Kind::Model | Kind::Symbol => Rep::Atom(k),
     }
+}
+
+/// One contiguous slice of bits shared by a state `Field::Seq` and one `SeqPack` data word
+struct SeqRun {
+    state_leaf: Leaf,
+    pack_word: usize,
+    pack_off: u32,
+    width: u32,
+}
+
+/// Collects contiguous bit-identical leaf runs of `field` matching `pe` at `(pack_word, pack_off)`
+fn collect_packed_leaves(
+    field: &Field,
+    rep: &Rep,
+    pe: &PackedElem,
+    u: &Universes,
+    pack_word: usize,
+    pack_off: u32,
+    runs: &mut Vec<SeqRun>,
+) -> bool {
+    let push_leaf = |l: Leaf, expected_bits: u32, runs: &mut Vec<SeqRun>| -> bool {
+        if l.width() != expected_bits || pack_off.checked_add(expected_bits).is_none_or(|e| e > 64)
+        {
+            return false;
+        }
+        if let Some(last) = runs.last_mut()
+            && last.state_leaf.word() == l.word()
+            && last.state_leaf.off() + last.width == l.off()
+            && last.pack_word == pack_word
+            && last.pack_off + last.width == pack_off
+            && last.width + expected_bits <= 64
+        {
+            let Ok(merged) = Leaf::new(
+                l.state_words(),
+                l.word(),
+                last.state_leaf.off(),
+                last.width + expected_bits,
+            ) else {
+                return false;
+            };
+            last.width += expected_bits;
+            last.state_leaf = merged;
+        } else {
+            runs.push(SeqRun {
+                state_leaf: l,
+                pack_word,
+                pack_off,
+                width: expected_bits,
+            });
+        }
+        true
+    };
+    match (field, rep, pe) {
+        (Field::Bool(l), Rep::Bool, PackedElem::Bool) => push_leaf(*l, 1, runs),
+        (
+            Field::Int { leaf, min, max },
+            Rep::Int,
+            PackedElem::Int {
+                min: pmin,
+                max: pmax,
+                bits,
+            },
+        ) => {
+            if min != pmin || max != pmax {
+                return false;
+            }
+            match (*bits, leaf) {
+                (0, None) => true,
+                (b, Some(l)) if b > 0 => push_leaf(*l, b, runs),
+                _ => false,
+            }
+        }
+        (Field::Enum { leaf, values }, Rep::Atom(k), PackedElem::Atom { kind, bits, count }) => {
+            if k != kind || values.len() != *count as usize {
+                return false;
+            }
+            let Some(Coding::Consecutive { first: 0, last }) = Coding::of(values, rep, u) else {
+                return false;
+            };
+            if last + 1 != i64::from(*count) {
+                return false;
+            }
+            match (*bits, leaf) {
+                (0, None) => true,
+                (b, Some(l)) if b > 0 => push_leaf(*l, b, runs),
+                _ => false,
+            }
+        }
+        (
+            Field::Enum { leaf, values },
+            Rep::Atom(k),
+            PackedElem::Enum {
+                kind, bits, ranks, ..
+            },
+        ) => {
+            if k != kind || values.len() != ranks.len() {
+                return false;
+            }
+            let all = u.values(*kind);
+            if !values
+                .all()
+                .zip(ranks)
+                .all(|(val, &r)| all.get(r as usize) == Some(val))
+            {
+                return false;
+            }
+            match (*bits, leaf) {
+                (0, None) => true,
+                (b, Some(l)) if b > 0 => push_leaf(*l, b, runs),
+                _ => false,
+            }
+        }
+        (Field::Tuple(fs), Rep::Tuple(rs), PackedElem::Tuple(parts))
+            if fs.len() == rs.len() && rs.len() == parts.len() =>
+        {
+            fs.iter().zip(rs).zip(parts).all(|((f, r), (off, sub))| {
+                collect_packed_leaves(f, r, sub, u, pack_word, pack_off + *off, runs)
+            })
+        }
+        (Field::Record(fs), Rep::Record(rs), PackedElem::Record(parts))
+            if fs.len() == rs.len() && rs.len() == parts.len() =>
+        {
+            rs.iter().zip(parts).all(|((name, r), (off, sub))| {
+                let Some((_, f)) = fs.iter().find(|(m, _)| m == name) else {
+                    return false;
+                };
+                collect_packed_leaves(f, r, sub, u, pack_word, pack_off + *off, runs)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Groups contiguous bit-identical `Field::Seq` leaves into word-slice runs for `pack`, or `None`
+fn packed_seq_runs(
+    elems: &[Field],
+    elem_rep: &Rep,
+    pack: &SeqPack,
+    u: &Universes,
+) -> Option<Vec<SeqRun>> {
+    if elems.len() > pack.cap as usize {
+        return None;
+    }
+    let mut runs: Vec<SeqRun> = Vec::new();
+    for (j, f) in elems.iter().enumerate() {
+        let pw = j / pack.per_word as usize;
+        let po = (j % pack.per_word as usize) as u32 * pack.elem_bits;
+        if !collect_packed_leaves(f, elem_rep, &pack.elem, u, pw, po, &mut runs) {
+            return None;
+        }
+    }
+    Some(runs)
 }
 
 /// Whether every part holds its register form, as [`Field::fits_rep`] answers
