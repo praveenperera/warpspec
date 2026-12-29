@@ -501,6 +501,8 @@ impl Mode {
 #[derive(Clone)]
 pub(crate) struct St<'a> {
     mode: Mode,
+    /// Unprimed reads of the right operand come from this complete intermediate.
+    source: Option<Rc<[CoreVal]>>,
     primed: Vec<Option<Assignment<'a>>>,
 }
 
@@ -625,6 +627,7 @@ impl<'a> St<'a> {
             }
         };
         Ok(St {
+            source: None,
             mode,
             primed: self.primed.clone(),
         })
@@ -1175,6 +1178,7 @@ impl<'a> Spec<'a> {
         self.regs = Some(self.input.startup.registers.iter().cloned().collect());
         self.phase = EffectPhase::Init;
         let st = St {
+            source: None,
             mode: Mode::Init,
             primed: vec![None; self.vars()],
         };
@@ -1203,6 +1207,7 @@ impl<'a> Spec<'a> {
                 why: "a TLC action index past the ABI's range".into(),
             })?;
             let st = St {
+                source: None,
                 mode: Mode::Next,
                 primed: vec![None; self.vars()],
             };
@@ -1384,6 +1389,7 @@ impl<'a> Spec<'a> {
         f: impl FnOnce(&mut Self, &St<'a>) -> R<CoreVal>,
     ) -> Result<Block, ControlledError> {
         let st = St {
+            source: None,
             mode,
             primed: vec![None; self.vars()],
         };
@@ -1396,6 +1402,7 @@ impl<'a> Spec<'a> {
         };
         self.phase = EffectPhase::State;
         let st = St {
+            source: None,
             mode: Mode::View,
             primed: vec![None; self.vars()],
         };
@@ -1780,6 +1787,7 @@ Inv == x = 1
             s.regs = Some(input.startup.registers.iter().cloned().collect());
             let before = s.regs.clone();
             let st = St {
+                source: None,
                 mode: Mode::Init,
                 primed: vec![None],
             };

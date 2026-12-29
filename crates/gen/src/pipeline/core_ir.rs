@@ -43,6 +43,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 
+use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
 use warpspec_value::ResourceStop;
@@ -284,6 +285,8 @@ impl std::ops::DerefMut for LoopPlan {
 pub enum Action {
     /// The path generates nothing
     Disabled,
+    /// Count one intermediate state in the outer successor walk
+    CountIntermediate,
     /// The path stops at a fault before generating
     Raise(FaultSiteId),
     /// Ordered statements, then the rest of the path
@@ -550,7 +553,7 @@ fn walk_init(
                 walk_init(body, p.clone(), control, emit)
             });
         }
-        Action::Found => return Err(dynamic_init().into()),
+        Action::Found | Action::CountIntermediate => return Err(dynamic_init().into()),
         Action::Generate(Generated::Complete { state, judge }) => {
             let values = state
                 .iter()
@@ -798,7 +801,7 @@ impl CoreProgram {
     pub fn traps(&self) -> Vec<Trap> {
         (self.sites.iter())
             .filter_map(|s| match s.cause {
-                SiteCause::Fault(_) => None,
+                SiteCause::Fault(_) | SiteCause::ComposedModuleError => None,
                 SiteCause::Trap { reason, .. } => Some(Trap {
                     reason,
                     label: s.label.clone(),
@@ -943,6 +946,16 @@ impl CoreBuilder {
             expr,
         });
         id
+    }
+
+    /// Mark module errors in the composition's walk. Constraints have their own check stage.
+    pub fn composed_errors(&mut self, first: usize) {
+        let module_error = FaultKind::new(FaultCause::ModuleError, FaultStage::Next);
+        for site in &mut self.sites[first..] {
+            if site.cause == SiteCause::Fault(module_error) {
+                site.cause = SiteCause::ComposedModuleError;
+            }
+        }
     }
 
     /// The fault sites recorded so far
@@ -1196,7 +1209,7 @@ pub fn each_block_stmt<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
 /// Calls `f` on every statement of an action, its judges included, in walk order
 pub fn each_action_stmt<'a>(a: &'a Action, f: &mut dyn FnMut(&'a Stmt)) {
     match a {
-        Action::Disabled | Action::Raise(_) | Action::Found => {}
+        Action::Disabled | Action::CountIntermediate | Action::Raise(_) | Action::Found => {}
         Action::Do(stmts, rest) => {
             each_stmt(stmts, f);
             each_action_stmt(rest, f);
@@ -1240,7 +1253,7 @@ pub fn prunes(a: &Action) -> bool {
         }
     }
     match a {
-        Action::Disabled | Action::Raise(_) | Action::Found => false,
+        Action::Disabled | Action::CountIntermediate | Action::Raise(_) | Action::Found => false,
         Action::Do(_, rest) => prunes(rest),
         Action::Choose(xs) => xs.iter().any(prunes),
         Action::If { then, els, .. } => prunes(then) || prunes(els),
@@ -1329,7 +1342,9 @@ impl Raises<'_> {
     fn action(&self, a: &Action) -> bool {
         match a {
             Action::Raise(site) => (self.0)(*site),
-            Action::Disabled | Action::Found | Action::Generate(_) => false,
+            Action::Disabled | Action::CountIntermediate | Action::Found | Action::Generate(_) => {
+                false
+            }
             Action::Do(xs, rest) => self.stmts(xs) || self.action(rest),
             Action::Choose(xs) => xs.iter().any(|x| self.action(x)),
             Action::If { then, els, .. } => self.action(then) || self.action(els),

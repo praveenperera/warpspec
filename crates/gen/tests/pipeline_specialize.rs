@@ -121,6 +121,7 @@ fn shape(core: &CoreProgram) -> Shape {
             Action::Do(_, rest) => alternatives(rest),
             Action::Choose(xs) => xs.iter().map(alternatives).sum(),
             Action::Disabled
+            | Action::CountIntermediate
             | Action::Raise(_)
             | Action::Generate(_)
             | Action::If { .. }
@@ -2473,10 +2474,11 @@ fn stop_site(m: &Module, s: &[u64], slot: u32) -> Option<(u64, Option<FaultKind>
             .expect("build")
             .bits()
             .expect("an outcome") as u32;
-        match built & warpspec_abi::OUTCOME_MASK {
-            warpspec_abi::BUILT | warpspec_abi::CONSTRAINED => {}
-            warpspec_abi::DISABLED => return None,
-            _ => {
+        use warpspec_abi::BuildOutcome;
+        match warpspec_abi::decode_build(built).outcome {
+            BuildOutcome::Built | BuildOutcome::Constrained | BuildOutcome::Intermediate => {}
+            BuildOutcome::Disabled => return None,
+            BuildOutcome::Overflow => {
                 let site = words(&a[1])[0];
                 let mut a = args(want);
                 let code = it

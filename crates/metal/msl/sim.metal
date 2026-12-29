@@ -113,6 +113,9 @@ struct SimSink {
     template <size_t N>
     bool trace_build(uint k, uint j, uint o, uint c, ulong at_site, thread const array<ulong, N>& from,
                      thread const State& t) {
+        if (o == TRACED_INTERMEDIATE) {
+            return false;
+        }
         // a drawn copy alone cannot name the emissions of its build before it
         if ((o != TRACED_KEPT && o != TRACED_PRUNED) || j != 1u) {
             lost = true;
@@ -201,6 +204,9 @@ struct SimSink {
     template <size_t N>
     bool trace_build(uint k, uint j, uint o, uint c, ulong at_site, thread const array<ulong, N>& from,
                      thread const State& t) {
+        if (o == TRACED_INTERMEDIATE) {
+            return false;
+        }
         // the walk stops at a build that raised, so what other actions hold is unknown
         if (o != TRACED_KEPT && o != TRACED_PRUNED) {
             lost = true;

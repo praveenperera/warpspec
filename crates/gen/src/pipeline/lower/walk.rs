@@ -471,11 +471,44 @@ pub(super) fn u64v(v: u64) -> StagedVal {
     StagedVal::u64(v)
 }
 
+/// A failure in inline code or in a shared region. The internal region code
+/// carries the composition marker separately from the model's fault code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Failure {
+    kind: FaultKind,
+    composed: bool,
+}
+
+impl Failure {
+    pub(super) fn of(site: &FaultSite) -> Self {
+        Self {
+            kind: site.fault(),
+            composed: matches!(
+                site.cause,
+                crate::pipeline::types::SiteCause::ComposedModuleError
+            ),
+        }
+    }
+
+    fn region_code(self) -> u32 {
+        self.kind.to_code() | (u32::from(self.composed) << 31)
+    }
+}
+
+impl From<FaultKind> for Failure {
+    fn from(kind: FaultKind) -> Self {
+        Self {
+            kind,
+            composed: false,
+        }
+    }
+}
+
 /// How the function of a shared statement ends without a value
 #[derive(Clone, Debug)]
 pub(super) struct Ending {
     /// The faults it ends with
-    pub raised: Rc<RefCell<Vec<FaultKind>>>,
+    pub raised: Rc<RefCell<Vec<Failure>>>,
     /// What it answers beside the fault's code
     pub none: StagedLocal,
 }
@@ -1242,6 +1275,18 @@ impl<'m> Ctx<'m> {
     pub fn action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
         match a {
             Action::Disabled => Ok(()),
+            Action::CountIntermediate => match self.role {
+                Role::Search => self.count_generated(b),
+                Role::Build | Role::BuildValue => self.emit_charged(b, warpspec_abi::INTERMEDIATE),
+                Role::Measure => Ok(()),
+                Role::Fault
+                | Role::LiveAtom(_)
+                | Role::InitialView
+                | Role::Check(_)
+                | Role::Atom(_)
+                | Role::Fingerprint
+                | Role::Region(_) => bug("an intermediate outside a successor walk"),
+            },
             Action::Raise(site) => self.fail(b, Some(*site)),
             Action::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
@@ -1575,7 +1620,12 @@ impl<'m> Ctx<'m> {
                             it.place().index(u64v(0))?,
                             c.at.get().wrapping_add(u64v(1))?,
                         )?;
-                        k.hold(self.ret_build(b, u64v(one(outcome).into())))
+                        let packed = if outcome == warpspec_abi::INTERMEDIATE {
+                            outcome
+                        } else {
+                            one(outcome)
+                        };
+                        k.hold(self.ret_build(b, u64v(packed.into())))
                     })
                 })?;
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
@@ -1769,23 +1819,27 @@ impl<'m> Ctx<'m> {
 
     /// Stops the walk at `site`, or at the encoding site for a value the state cannot hold
     fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> LR<()> {
-        let kind = match site {
+        let failure = match site {
             Some(s) => match self.l.sites.get(s.0 as usize) {
-                Some(fs) => fs.fault(),
+                Some(fs) => Failure::of(fs),
                 None => return bug("a check at an unknown site"),
             },
-            None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
+            None => Failure::from(FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next)),
         };
-        self.fail_kind(b, kind)
+        self.fail_kind(b, failure)
     }
 
     /// Stops the walk with `kind`
-    fn fail_kind(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind) -> LR<()> {
+    fn fail_kind(&self, b: &mut BlockBuilder<'_, '_>, failure: impl Into<Failure>) -> LR<()> {
+        let failure = failure.into();
+        let kind = failure.kind;
         // the overflow site `build` leaves names no generator site table, which this model
         // has none of: a non-TLC stop names no site, and a TLC error is told apart only
         // by whether it was raised before the successor was generated (0) or on it
         let at = if kind.is_non_tlc_stop() {
             warpspec_abi::NO_SITE
+        } else if failure.composed {
+            warpspec_abi::COMPOSED_SITE
         } else if self.generated || kind.stage() != FaultStage::Next {
             warpspec_abi::GENERATED_SITE
         } else {
@@ -1818,7 +1872,7 @@ impl<'m> Ctx<'m> {
                 Ok(b.ret(StagedVal::u32(kind.to_code()))?)
             }
             Role::Region(ending) => {
-                self.leave_region(b, ending, StagedVal::u32(kind.to_code()), &[kind])
+                self.leave_region(b, ending, StagedVal::u32(failure.region_code()), &[failure])
             }
             Role::Fingerprint => Ok(b.ret(StagedVal::u64(0))?),
             Role::Atom(code) => Ok(b.ret(StagedVal::u32(*code))?),
@@ -1832,7 +1886,7 @@ impl<'m> Ctx<'m> {
         b: &mut BlockBuilder<'_, '_>,
         ending: &Ending,
         code: StagedVal,
-        kinds: &[FaultKind],
+        kinds: &[Failure],
     ) -> LR<()> {
         let mut raised = ending.raised.borrow_mut();
         for kind in kinds {
@@ -1848,7 +1902,7 @@ impl<'m> Ctx<'m> {
         &self,
         b: &mut BlockBuilder<'_, '_>,
         code: &StagedVal,
-        kinds: &[FaultKind],
+        kinds: &[Failure],
     ) -> LR<()> {
         if let Role::Region(ending) = &self.role {
             return self.leave_region(b, ending, code.clone(), kinds);
@@ -1859,7 +1913,7 @@ impl<'m> Ctx<'m> {
         // these answer alike whatever the fault is
         if !matches!(self.role, Role::Search | Role::Atom(_)) {
             for kind in others {
-                let hit = code.clone().eq(StagedVal::u32(kind.to_code()))?;
+                let hit = code.clone().eq(StagedVal::u32(kind.region_code()))?;
                 carry(|held| b.if_then(hit, |b| held.hold(self.fail_kind(b, *kind))))?;
             }
         }

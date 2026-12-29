@@ -194,6 +194,13 @@ impl JvmProperties {
         }
     }
 
+    /// The evaluation error TLC raises when a disabled composition is reached
+    pub fn cdot_error(&self) -> Option<String> {
+        self.cdot_disabled().map(|why| format!(
+            "The current version of TLC does not support action composition ({why}). An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
+        ))
+    }
+
     /// The explicit index when it adds custom classes or disables the default index
     pub fn custom_override_index(&self) -> Option<&str> {
         let value = self.given.get(OVERRIDES_PROPERTY)?;

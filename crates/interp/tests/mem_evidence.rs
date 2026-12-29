@@ -163,6 +163,7 @@ fn row(parent: u64, visit: Visit, emissions: &[(u32, u64, Admission)]) -> Expans
         })
         .collect();
     Expansion {
+        intermediates: 0,
         parent,
         visit,
         emissions,

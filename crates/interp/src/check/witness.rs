@@ -93,6 +93,10 @@ pub(crate) enum WitnessMismatch {
         row: usize,
         total_rows: usize,
     },
+    RowIntermediateCount {
+        expected: u64,
+        actual: u64,
+    },
     RowEmissionCount {
         row: usize,
         expected: usize,
@@ -156,6 +160,7 @@ pub(crate) enum WitnessMismatch {
     },
     UnexpectedGenerationFailure,
     MissingGenerationSplit,
+    GenerationCompositionMismatch,
     GenerationOccurrenceMismatch {
         expected_action: u32,
         expected_emission: u64,
@@ -433,6 +438,10 @@ impl fmt::Display for WitnessMismatch {
             Self::MissingHistoryRow { row, total_rows } => {
                 write!(f, "history row {row} out of bounds for {total_rows} rows")
             }
+            Self::RowIntermediateCount { expected, actual } => write!(
+                f,
+                "intermediate count mismatch (expected {expected}, got {actual})"
+            ),
             Self::RowEmissionCount {
                 row,
                 expected,
@@ -518,6 +527,9 @@ impl fmt::Display for WitnessMismatch {
                 write!(f, "generation failure disagreed with claim terminal")
             }
             Self::MissingGenerationSplit => write!(f, "generation failure missing action split"),
+            Self::GenerationCompositionMismatch => {
+                write!(f, "composed error occurred outside action composition")
+            }
             Self::GenerationOccurrenceMismatch {
                 expected_action,
                 expected_emission,
@@ -867,6 +879,11 @@ pub(super) trait Evidence: Sized {
     /// Goes on to the next expanded state, kept state `parent`
     fn begin_row(&mut self, parent: u32) -> R<()>;
 
+    /// Checks the composition count independently of the cursor over successor emissions
+    fn intermediates(&self, _: u64) -> R<()> {
+        Ok(())
+    }
+
     fn row_plan(&self) -> RowPlan;
 
     /// What to do with the next successor
@@ -877,7 +894,7 @@ pub(super) trait Evidence: Sized {
 
     /// Checks that an error generating a successor, or a constraint's error on one, was met in
     /// the action `split`
-    fn generated(&mut self, split: Option<u64>) -> R<()>;
+    fn generated(&mut self, split: Option<u64>, composed: bool) -> R<()>;
 
     /// Checks the VIEW's `error` on the next state, as [`Evidence::candidate`]
     fn failed_view(&mut self, state: State<'_>, split: Option<u64>, error: &Fault) -> R<()>;
@@ -967,7 +984,7 @@ impl Evidence for Live {
     }
 
     #[inline]
-    fn generated(&mut self, _: Option<u64>) -> R<()> {
+    fn generated(&mut self, _: Option<u64>, _: bool) -> R<()> {
         Ok(())
     }
 

@@ -305,6 +305,8 @@ pub struct CompilerView<'s> {
     pub identity: &'s StartupIdentity,
     /// The resolved spec
     pub program: &'s ResolvedProgram,
+    /// Java system properties for this run
+    pub jvm: &'s crate::jvm::JvmProperties,
     /// The cfg resolved against that spec
     pub plan: &'s CheckPlan,
     /// Every string startup left interned, in TLC's order

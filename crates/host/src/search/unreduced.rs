@@ -187,7 +187,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
                     }
                     false
                 }
-                BuildOutcome::Pruned { .. } => {
+                BuildOutcome::Intermediate | BuildOutcome::Pruned { .. } => {
                     gen_all = gen_all.saturating_add(u64::from(b.copies));
                     false
                 }

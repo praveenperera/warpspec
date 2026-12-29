@@ -70,6 +70,7 @@ fn ordered_record() {
         _ if b.fork_overflow => Outcome::Fork,
         Kind::Constrained => Outcome::Pruned { code },
         Kind::Built => Outcome::Kept,
+        Kind::Intermediate => Outcome::Intermediate,
         Kind::Disabled => unreachable!(),
     };
     let mut r = OrderedRecords::zeroed(1, 1, 2);
@@ -91,6 +92,7 @@ fn ordered_record() {
         Candidate::Kept { .. } => {
             assert!(kind == Kind::Built && count == 1);
         }
+        Candidate::Intermediate => assert!(kind == Kind::Intermediate),
         _ => unreachable!(),
     }
     kani::cover!(kind == Kind::Overflow && count == 0);

@@ -263,6 +263,9 @@ impl<St: Copy> Expansion<St> {
     }
 
     fn push(&mut self, id: u32, copies: u32, outcome: BuildOutcome, state: &St) -> Result<()> {
+        if outcome == BuildOutcome::Intermediate {
+            return Ok(());
+        }
         let action = self.action(id, copies)?;
         // repeated kept copies have the same fingerprint, so only the first can be new
         let failed = match outcome {
@@ -271,6 +274,7 @@ impl<St: Copy> Expansion<St> {
                 action.members.push(Member::Kept(*state));
                 return Ok(());
             }
+            BuildOutcome::Intermediate => unreachable!("excluded before crediting the action"),
             BuildOutcome::Pruned { code: 0 } => return Ok(()),
             BuildOutcome::Pruned { code } => match PrunedCheck::from_code(code) {
                 Some(PrunedCheck::Invariant { code, .. }) => {
@@ -350,7 +354,7 @@ fn expansion<P: Spec>(s: &P::St, level: u64, sink: &Collect<P::St>) -> Result<Ex
                     }
                     prefix = rest;
                 }
-                BuildOutcome::Pruned { code: 0 } => {}
+                BuildOutcome::Intermediate | BuildOutcome::Pruned { code: 0 } => {}
                 BuildOutcome::Pruned { code } => interrupted = Some(Interruption::Pruned(code)),
                 BuildOutcome::Failed { .. } | BuildOutcome::Fork => interrupted = Some(Interruption::Build),
             }
@@ -506,7 +510,20 @@ impl<P: Spec> Search<P> {
         if self.sink.interruption.is_some() {
             return self.resolve_expansion(&s, id, k, None);
         }
-        if deadlock_on_expansion(n, self.deadlock, false) {
+        let mut intermediates = 0u64;
+        if self.sink.gen_all > self.sink.out.len() as u64 && P::meta().runtime.is_none() {
+            // The search sink counts intermediates. Only the ordered walk identifies
+            // them separately from passing pruned successors in a DFID action vector.
+            P::ordered_builds(&s, &mut |b| {
+                if b.outcome == BuildOutcome::Intermediate {
+                    intermediates = intermediates.saturating_add(u64::from(b.copies));
+                }
+                false
+            });
+        }
+        let generated = self.sink.gen_all.checked_sub(intermediates).ok_or(Failure::Unsettled(INCOMPLETE))?;
+        let count = if intermediates == 0 { n } else { u32::try_from(generated).unwrap_or(u32::MAX) };
+        if deadlock_on_expansion(count, self.deadlock, false) {
             return Err(Failure::Deadlock(self.path(None)));
         }
         // no build stopped, so every action is complete and each discovery is final
@@ -521,7 +538,7 @@ impl<P: Spec> Search<P> {
             }
             self.walk.successor(child, t);
         }
-        self.tot.gen_all += self.sink.gen_all;
+        self.tot.gen_all += generated;
         self.tot.gen_in += self.sink.out.len() as u64;
         self.walk.expanded(id);
         Ok(())

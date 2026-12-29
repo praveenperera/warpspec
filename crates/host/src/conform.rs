@@ -617,7 +617,7 @@ impl Engine<'_> {
                     .ok_or_else(|| MatchStop::Incomplete("successor count overflow".into()))?;
                 match outcome {
                     BuildOutcome::Kept => edges.push((slot, state.into())),
-                    BuildOutcome::Pruned { code: 0 } => {}
+                    BuildOutcome::Intermediate | BuildOutcome::Pruned { code: 0 } => {}
                     BuildOutcome::Pruned { code } => self.checks.pruned(meta, code, self.checks.action)?,
                     BuildOutcome::Failed { site: warpspec_abi::INCOMPLETE_SITE, .. } | BuildOutcome::Fork => {
                         bail!(MatchStop::Incomplete(format!("could not evaluate every successor of {}", slot_name(meta, slot))));

@@ -17,6 +17,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -66,7 +67,9 @@ fn choose(mut alts: Vec<Action>) -> Action {
 /// paths. Count alternatives even when they yield the same assignment.
 fn intermediate_bound(action: &Action) -> Option<usize> {
     match action {
-        Action::Disabled | Action::Found | Action::Generate(_) => Some(1),
+        Action::Disabled | Action::CountIntermediate | Action::Found | Action::Generate(_) => {
+            Some(1)
+        }
         Action::Raise(_) => Some(0),
         Action::Do(_, next) => intermediate_bound(next),
         Action::If { then, els, .. } => {
@@ -127,6 +130,16 @@ impl<'a> Cont<'a> {
                 | Self::Found
                 | Self::Passed(_) => return None,
             }
+        }
+    }
+
+    fn read<'b>(&self, st: &'b St<'a>) -> Cow<'b, St<'a>> {
+        match self.source() {
+            Some(mid) => Cow::Owned(St {
+                source: mid.source.clone(),
+                ..st.clone()
+            }),
+            None => Cow::Borrowed(st),
         }
     }
 
@@ -329,7 +342,11 @@ impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
 /// Whether at most one path through `a` ends in a witness
 pub(super) fn one_path(a: &Action) -> bool {
     match a {
-        Action::Disabled | Action::Raise(_) | Action::Found | Action::Generate(_) => true,
+        Action::Disabled
+        | Action::CountIntermediate
+        | Action::Raise(_)
+        | Action::Found
+        | Action::Generate(_) => true,
         Action::Do(_, rest) => one_path(rest),
         Action::If { then, els, .. } => one_path(then) && one_path(els),
         Action::Choose(_) | Action::ForEach { .. } => false,
@@ -357,6 +374,7 @@ impl<'a> Spec<'a> {
             None => found,
         };
         let st = St {
+            source: None,
             mode: Mode::Witness,
             primed: vec![None; self.vars() + self.input.program.fresh.len()],
         };
@@ -389,26 +407,19 @@ impl<'a> Spec<'a> {
         match &*k {
             Cont::Done => self.candidate(st),
             Cont::Collect => Ok(Action::Disabled),
-            Cont::Count => {
-                // Worker.incrementStatesGenerated counts every entry, even duplicates.
-                // Prune the already checked source so the intermediate value never
-                // reaches a check. This still occupies an emission during replay.
-                let state = (0..self.vars())
-                    .map(|i| {
-                        let v = VarId::from_index(i);
-                        self.bind(CoreExpr::ReadVar(v), self.var_sort(v))
-                    })
-                    .collect();
-                Ok(Action::Generate(Generated::Complete {
-                    state,
-                    judge: Judge::Prune,
-                }))
-            }
+            Cont::Count => Ok(Action::CountIntermediate),
             Cont::Compose(right, env, output, rest) => {
                 if st.primed.iter().any(Option::is_none) {
                     return unsupported("a partially assigned intermediate state");
                 }
                 let mid = St {
+                    source: Some(
+                        st.primed
+                            .iter()
+                            .flatten()
+                            .map(|a| a.value.clone())
+                            .collect(),
+                    ),
                     mode: Mode::Candidate,
                     ..st
                 };
@@ -527,9 +538,8 @@ impl<'a> Spec<'a> {
                 return unsupported("a value without an action entry");
             }
         }
-        let source = k.source();
-        let read = source.unwrap_or(&st);
-        if source.is_none()
+        let read = k.read(&st);
+        if k.source().is_none()
             && let Some(holds) = self.guard_test(e, env, &k, &st)?
         {
             return self.guarded(holds, k, st);
@@ -555,7 +565,7 @@ impl<'a> Spec<'a> {
                 self.act(body, &env, k, st)
             }
             ExprKind::If(c, a, b) => {
-                let c = self.truth(c, env, read, "an IF condition")?;
+                let c = self.truth(c, env, &read, "an IF condition")?;
                 match static_bool(&c) {
                     Some(true) => self.act(a, env, k, st),
                     Some(false) => self.act(b, env, k, st),
@@ -574,7 +584,7 @@ impl<'a> Spec<'a> {
             ExprKind::Implies(a, b) => {
                 // TLC walks the consequent only where the antecedent holds, and goes on with
                 // the path where it does not
-                let c = self.truth(a, env, read, "an implication")?;
+                let c = self.truth(a, env, &read, "an implication")?;
                 match static_bool(&c) {
                     Some(true) => self.act(b, env, k, st),
                     Some(false) => self.next_conj(k, st),
@@ -606,13 +616,7 @@ impl<'a> Spec<'a> {
             },
             ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
-                    let rhs_state = if matches!(rhs.kind, ExprKind::Primed(_) | ExprKind::Prime(_))
-                    {
-                        &st
-                    } else {
-                        read
-                    };
-                    let x = self.value(rhs, env, rhs_state)?;
+                    let x = self.value(rhs, env, &read)?;
                     let binding = self.binding(Given::Value, rhs, env, &st);
                     self.assign(v, x, &binding, k, st)
                 }
@@ -620,7 +624,7 @@ impl<'a> Spec<'a> {
             },
             ExprKind::In(lhs, set) => match self.target(lhs, env, &st)? {
                 Some(v) if st.primed[v.index()].is_none() => {
-                    let s = self.stream(set, env, read)?;
+                    let s = self.stream(set, env, &read)?;
                     let binding = self.binding(Given::Part, set, env, &st);
                     self.assign_in(v, s, &binding, k, st)
                 }
@@ -630,7 +634,7 @@ impl<'a> Spec<'a> {
                 // `x' \subseteq S` assigns `x'` each subset of S, as `x' \in SUBSET S`
                 match self.target(&args[0], env, &st)? {
                     Some(v) if st.primed[v.index()].is_none() => {
-                        let s = self.subsets(&args[1], env, read, id)?;
+                        let s = self.subsets(&args[1], env, &read, id)?;
                         let binding = self.binding(Given::Part, &args[1], env, &st);
                         self.assign_in(v, s, &binding, k, st)
                     }
@@ -652,7 +656,12 @@ impl<'a> Spec<'a> {
             ExprKind::AngleAct(a, v) => {
                 self.act(a, env, Rc::new(Cont::Changed(v, env.clone(), k)), st)
             }
-            ExprKind::Compose(a, b) => self.compose(a, b, env, k, st),
+            ExprKind::Compose(a, b) => {
+                if let Some(message) = self.input.jvm.cdot_error() {
+                    return self.fail(FaultCause::EvalError, message, id);
+                }
+                self.compose(a, b, env, k, st)
+            }
             ExprKind::Temporal(..) | ExprKind::Enabled(_) => {
                 unsupported("a temporal or ENABLED form in an action")
             }
@@ -766,6 +775,7 @@ impl<'a> Spec<'a> {
             }
             Ok(action_raises(&collect) && !one_path(&collect))
         })?;
+        let first = self.b.sites().len();
         if preflight {
             paths.push(left(self, Cont::Collect)?);
         }
@@ -776,6 +786,7 @@ impl<'a> Spec<'a> {
             self,
             Cont::Compose(b, env.clone(), st.clone(), k.clone()),
         )?);
+        self.b.composed_errors(first);
         Ok(choose(paths))
     }
 
@@ -798,7 +809,7 @@ impl<'a> Spec<'a> {
                 ),
             };
         };
-        let c = self.truth(p, env, k.source().unwrap_or(&st), "a CASE guard")?;
+        let c = self.truth(p, env, &k.read(&st), "a CASE guard")?;
         match static_bool(&c) {
             Some(true) => self.act(x, env, k, st),
             Some(false) => self.act_case(rest, other, env, k, st, e),
@@ -844,9 +855,10 @@ impl<'a> Spec<'a> {
             return self.act(arg.expr, &arg.env, k, st);
         }
         // the formula requires a Boolean even when the first use accepted any value
-        let Some(value) = at.and_then(|f| f.id()).and_then(|frame| {
-            self.cached_local(frame, slot.idx, k.source().unwrap_or(&st), Demand::Value)
-        }) else {
+        let Some(value) = at
+            .and_then(|f| f.id())
+            .and_then(|frame| self.cached_local(frame, slot.idx, &k.read(&st), Demand::Value))
+        else {
             if self.repeatable_guard(arg.expr, &arg.env, &st)? {
                 return self.guard_value(arg.expr, &arg.env, k, st);
             }
@@ -858,24 +870,7 @@ impl<'a> Spec<'a> {
 
     /// An action that is a value: its Boolean guards the rest of the path
     fn guard_value(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
-        if let Some(mid) = k.source()
-            && let ExprKind::Eq(lhs, rhs) = &e.kind
-            && matches!(lhs.kind, ExprKind::Primed(_))
-        {
-            let x = self.value(lhs, env, &st)?;
-            let y = self.value(
-                rhs,
-                env,
-                if matches!(rhs.kind, ExprKind::Primed(_) | ExprKind::Prime(_)) {
-                    &st
-                } else {
-                    mid
-                },
-            )?;
-            let holds = self.eq(x, y, Some(e.id()))?;
-            return self.guarded(holds, k, st);
-        }
-        let v = self.truth(e, env, k.source().unwrap_or(&st), "an action")?;
+        let v = self.truth(e, env, &k.read(&st), "an action")?;
         self.guarded(v, k, st)
     }
 
@@ -888,7 +883,7 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         st: St<'a>,
     ) -> A {
-        let at = st.clone();
+        let at = k.read(&st).into_owned();
         self.called(c, args, env, &at, |s, body, env| s.act(body, env, k, st))
     }
 
@@ -1039,7 +1034,7 @@ impl<'a> Spec<'a> {
     ) -> A {
         let id = Some(e.id());
         let domains = if st.mode.action() {
-            self.bind_domains(binds, env, k.source().unwrap_or(&st), id)?
+            self.bind_domains(binds, env, &k.read(&st), id)?
         } else {
             // Init runs over listed members alone
             let sets = self.bind_sets(binds, env, &st, id)?;
@@ -1091,7 +1086,7 @@ impl<'a> Spec<'a> {
     ) -> A {
         let id = Some(e.id());
         let domains = if st.mode.action() {
-            self.bind_domains(binds, env, k.source().unwrap_or(&st), id)?
+            self.bind_domains(binds, env, &k.read(&st), id)?
         } else {
             // Init runs over listed members alone
             (self.bind_sets(binds, env, &st, id)?.into_iter())
@@ -1423,6 +1418,7 @@ impl<'a> Spec<'a> {
             return Ok(Judge::Keep);
         };
         let st = St {
+            source: None,
             mode: *mode,
             primed: state
                 .iter()

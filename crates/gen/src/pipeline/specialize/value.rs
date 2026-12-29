@@ -458,6 +458,7 @@ impl<'a> Spec<'a> {
         let v = res?;
         let primed = reads.into_deps(st, self.changing);
         let key = NamedKey {
+            source: st.source.clone(),
             frame,
             idx: slot.idx,
             mode: st.mode,
@@ -530,6 +531,7 @@ impl<'a> Spec<'a> {
 
     fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
+            Mode::Next if let Some(source) = &st.source => Ok(source[v.index()].clone()),
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
                 self.assigned(v, st, e)
@@ -812,7 +814,8 @@ impl<'a> Spec<'a> {
         let known = match search {
             Action::Found => Some(true),
             Action::Disabled => Some(false),
-            Action::Raise(_)
+            Action::CountIntermediate
+            | Action::Raise(_)
             | Action::Do(..)
             | Action::Choose(_)
             | Action::If { .. }

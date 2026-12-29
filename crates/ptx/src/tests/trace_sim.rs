@@ -1063,6 +1063,7 @@ fn wide_fork_module(outcome: BuildOutcome, inv_code: u32, pruned_code: u32) -> V
                 b.ret(V::u32(0))
             }
             BuildOutcome::Disabled => b.ret(V::u32(0)),
+            BuildOutcome::Intermediate => unreachable!("a wide fork needs a multiplicity"),
         }
     })
     .unwrap();
@@ -1427,13 +1428,11 @@ fn trace_kernels_trap_mixed_kind_lazy_unions() {
     }
 }
 
-/// cdot_sites from each initial state: `Comp` (`\cdot`) traps with `TrapReason::Unsupported`
-/// (`NO_SITE`) so the host hands off to the interpreter, and `Part` leaves `y` unassigned,
-/// naming `INCOMPLETE_SITE`. Also verify `COMPOSED_SITE` and `INCOMPLETE_SITE` round-trip
-/// through the PTX trace kernels directly
+/// The PTX trace counts the intermediate, checks only the kept successor, and preserves
+/// the composed error and incomplete successor sites.
 #[test]
 fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
-    use warpspec_abi::{COMPOSED_SITE, FaultKind, INCOMPLETE_SITE, TrapReason};
+    use warpspec_abi::{COMPOSED_SITE, FaultKind, INCOMPLETE_SITE};
     let m = model("cdot_sites");
     let it = interp(&m);
     let p = ptx(&m);
@@ -1447,15 +1446,33 @@ fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
             interp_traced(&m, &it, s).as_ref(),
             "x = {x}, y = {y}"
         );
-        let (want_over, want_site, want_kind) = match x {
-            0 => (0, NO_SITE, FaultKind::Trap(TrapReason::Unsupported)),
-            _ => (1, INCOMPLETE_SITE, FaultKind::EncodingLimit),
+        let famw = m.shape().unwrap().famw;
+        let ordered = ptx_ordered(&p, m.meta.words, famw, s);
+        assert_eq!(ordered, interp_ordered(&it, s));
+        if (x, y) == (0, 1) {
+            assert_eq!(
+                (got.generated, got.kept.len(), got.over, got.site),
+                (2, 1, u32::MAX, NO_SITE)
+            );
+            assert!(got.pruned.is_empty());
+            let (count, records) = ordered.unwrap();
+            assert_eq!(count, 2);
+            let records = records.unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                (records[0].outcome, records[0].code, records[0].inv),
+                (TracedBuild::Intermediate.as_wire(), 0, 0)
+            );
+            assert_eq!(records[1].outcome, TracedBuild::Kept.as_wire());
+            seen.push((x, y));
+            continue;
+        }
+        let (want_site, want_kind) = if x == 0 {
+            (COMPOSED_SITE, FaultKind::ModuleError)
+        } else {
+            (INCOMPLETE_SITE, FaultKind::EncodingLimit)
         };
-        assert_eq!(
-            (got.over, got.site),
-            (want_over, want_site),
-            "x = {x}, y = {y}: {got:?}"
-        );
+        assert_eq!(got.site, want_site, "x = {x}, y = {y}: {got:?}");
         assert_eq!(
             FaultKind::from_code(fault_code(&p, &it, s, got.over)),
             Some(want_kind),
@@ -1761,6 +1778,7 @@ fn interp_step(
     let mut failing = false;
     for (slot, n, outcome, _, t) in builds.0 {
         let (kept, code) = match outcome {
+            Outcome::Intermediate => continue,
             Outcome::Kept => (true, judge(&t)),
             Outcome::Pruned { code } => (false, code),
             Outcome::Failed { .. } | Outcome::Fork => {
@@ -2424,6 +2442,7 @@ fn compare_ordered<P: Purpose>(name: &str, m: &Verified<P>, seen: &mut Seen) {
                 TracedBuild::Pruned if r.code == 0 => seen.passing_pruned += 1,
                 TracedBuild::Pruned => seen.failing_pruned += 1,
                 TracedBuild::Failed | TracedBuild::Fork => seen.failed += 1,
+                TracedBuild::Intermediate => {}
             }
             seen.cursors += usize::from(r.cursor.iter().any(|&w| w != 0));
         }

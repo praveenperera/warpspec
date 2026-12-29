@@ -53,10 +53,24 @@ fn raw_build() {
     let disabled = raw % 4 == 2;
     let overflow = raw % 4 == 3;
     let fork = !disabled && count == 0;
-    assert!(decoded.outcome == outcome(raw % 4));
+    assert!(
+        decoded.outcome
+            == if raw == packed::INTERMEDIATE {
+                BuildOutcome::Intermediate
+            } else {
+                outcome(raw % 4)
+            }
+    );
     assert!(decoded.outcome == packed::build_outcome(raw));
     assert!(packed::build_raw_count(raw) == count);
-    assert!(decoded.copies == if disabled { 0 } else { count.max(1) });
+    assert!(
+        decoded.copies
+            == if disabled && raw != packed::INTERMEDIATE {
+                0
+            } else {
+                count.max(1)
+            }
+    );
     assert!(decoded.fork_overflow == fork);
     assert!(packed::build_is_fork_overflow(raw) == fork);
     assert!(decoded.stops_search() == (overflow || fork));
@@ -100,14 +114,15 @@ fn step_event() {
 
 #[kani::proof]
 fn event_round_trip() {
-    let event = match kani::any::<u32>() % 4 {
+    let event = match kani::any::<u32>() % 5 {
         0 => Event::Kept,
         1 => Event::Pruned { code: kani::any() },
         2 => Event::Failed {
             fault: kani::any(),
             site: kani::any(),
         },
-        _ => Event::Fork,
+        3 => Event::Fork,
+        _ => Event::Intermediate,
     };
     let (tag, code, site) = event.operands();
     assert!(Event::of_event(tag, code, site) == Some(event));
@@ -123,6 +138,7 @@ fn raw_event() {
         (1, _, NO_SITE) => Some(Event::Pruned { code }),
         (2, _, _) => Some(Event::Failed { fault: code, site }),
         (3, 0, FORK_SITE) => Some(Event::Fork),
+        (4, 0, NO_SITE) => Some(Event::Intermediate),
         _ => None,
     };
     let event = Event::of_event(tag, code, site);

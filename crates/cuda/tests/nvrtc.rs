@@ -19,6 +19,7 @@ WS_CONST bool CHECK_DEADLOCK = true;
 WS_CONST ws_u32 PRUNED_PROPERTY = 0u;
 WS_CONST ws_u32 PRUNED_TRUNCATED = 0u;
 WS_CONST ws_u32 TRACED_KEPT = 0u;
+WS_CONST ws_u32 TRACED_INTERMEDIATE = 4u;
 
 template <typename S> WS_FN ws_u32 successors(const State& s, S& sink) {
     ws_u32 n = 0;

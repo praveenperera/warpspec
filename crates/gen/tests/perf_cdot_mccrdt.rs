@@ -36,6 +36,17 @@ fn cli() -> &'static Path {
 }
 
 fn check(body: &str, cfg: &str, exit: i32, counts: (u64, u64, u64), trace: &[i64]) {
+    check_with(body, cfg, exit, counts, trace, &[]);
+}
+
+fn check_with(
+    body: &str,
+    cfg: &str,
+    exit: i32,
+    counts: (u64, u64, u64),
+    trace: &[i64],
+    options: &[&str],
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -43,9 +54,14 @@ fn check(body: &str, cfg: &str, exit: i32, counts: (u64, u64, u64), trace: &[i64
         format!("---- MODULE Composition ----\nEXTENDS Integers, TLC\n{body}\n====\n"),
     )
     .unwrap();
+    let deadlock = if cfg.contains("CHECK_DEADLOCK") {
+        ""
+    } else {
+        "CHECK_DEADLOCK FALSE\n"
+    };
     fs::write(
         root.join("Composition.cfg"),
-        format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{cfg}\n"),
+        format!("INIT Init\nNEXT Next\n{deadlock}{cfg}\n"),
     )
     .unwrap();
     for backend in ["interp", "jit", "rustc", "auto"] {
@@ -70,6 +86,7 @@ fn check(body: &str, cfg: &str, exit: i32, counts: (u64, u64, u64), trace: &[i64
                     "--json",
                 ])
                 .args(storage)
+                .args(options)
                 .env("WARPSPEC_NO_GPU", "1")
                 .output()
                 .unwrap();
@@ -88,6 +105,11 @@ fn check(body: &str, cfg: &str, exit: i32, counts: (u64, u64, u64), trace: &[i64
             assert_eq!(stats["generated"], counts.0, "{at}");
             assert_eq!(stats["distinct"], counts.1, "{at}");
             assert_eq!(stats["depth"], counts.2, "{at}");
+            if options.contains(&"--continue") {
+                assert_eq!(v["violations"].as_array().unwrap().len(), 1, "{at}");
+                assert_eq!(v["violations"][0]["name"], "Inv", "{at}");
+                assert_eq!(v["violations"][0]["states"], 1, "{at}");
+            }
             if exit == 0 {
                 assert_eq!(v["result"], "ok", "{at}");
             } else {
@@ -121,6 +143,29 @@ Even == x % 2 = 0
 Inv == x < 4";
     check(body, "INVARIANT Even", 0, (5, 3, 3), &[]);
     check(body, "INVARIANT Even Inv", 12, (5, 3, 3), &[0, 2, 4]);
+    check_with(
+        &body.replace("Inv == x < 4", "Inv == x # 2"),
+        "INVARIANT Even Inv",
+        12,
+        (5, 3, 3),
+        &[0, 2],
+        &["--continue"],
+    );
+}
+
+#[test]
+fn only_an_intermediate_prevents_deadlock() {
+    check(
+        r"VARIABLE x
+Init == x = 0
+A == x' = 1
+B == x < 0 /\ UNCHANGED x
+Next == A \cdot B",
+        "CHECK_DEADLOCK TRUE",
+        0,
+        (2, 1, 1),
+        &[],
+    );
 }
 
 #[test]
@@ -195,7 +240,6 @@ fn declines_effects_and_non_generating_contexts() {
         (r"ENABLED (A \cdot B) /\ UNCHANGED x", ""),
         (r"A \cdot B", "ACTION_CONSTRAINT Step"),
         (r"A \cdot B", "PROPERTY Safe"),
-        (r"A \cdot B", "INVARIANT Valid"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -210,7 +254,6 @@ A == x' = 1
 B == x' = 0
 Step == x' = x
 Safe == [][Step]_x
-Valid == x = 0
 Next == {next}
 ====
 "
@@ -235,7 +278,6 @@ Next == {next}
                     "1",
                     "--json",
                 ])
-                .args((cfg == "INVARIANT Valid").then_some("--continue"))
                 .output()
                 .unwrap();
             let report: Value = serde_json::from_slice(&out.stdout).unwrap();

@@ -201,7 +201,7 @@ impl<E: Evidence> Search<'_, '_, E> {
                 Ok(0) => {}
                 Ok(_) => return Err(Fault::unsupported("DFID action composition counts")),
                 Err(f) => {
-                    self.evidence.generated(f.split)?;
+                    self.evidence.generated(f.split, f.in_compose)?;
                     // a generation fault's claim already counts the earlier vectors twice
                     let counts = match self.evidence.row_plan() {
                         RowPlan::Claimed(_) => ReplayCounts::Included,
@@ -224,7 +224,7 @@ impl<E: Evidence> Search<'_, '_, E> {
             self.stats.credit(batch.len() as u64)?;
             for (values, act) in batch {
                 let Some(t) = Succ::complete(&values) else {
-                    self.evidence.generated(Some(act.split()))?;
+                    self.evidence.generated(Some(act.split()), false)?;
                     let message = CheckError::Incomplete(m.incomplete_successor(&values, &act));
                     let failure = Failure::Next(Broken {
                         from: id,

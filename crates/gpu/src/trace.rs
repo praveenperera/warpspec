@@ -77,7 +77,10 @@ impl TraceCounts {
             Candidate::Pruned { code, .. } if cut_short(flags, code) => {
                 Some((b.slot, TRUNCATED_SITE))
             }
-            Candidate::Kept { .. } | Candidate::Pruned { .. } | Candidate::Incomplete(_) => None,
+            Candidate::Intermediate
+            | Candidate::Kept { .. }
+            | Candidate::Pruned { .. }
+            | Candidate::Incomplete(_) => None,
         });
         // one fork can hide a kept copy or a failed prune, never both, and a cut row leaves
         // out whatever follows its failure
@@ -96,7 +99,10 @@ fn ends_the_search(b: &Build) -> bool {
         Candidate::Overflow { .. }
         | Candidate::Fault { .. }
         | Candidate::BeforeInsertion { .. } => true,
-        Candidate::Kept { .. } | Candidate::Pruned { .. } | Candidate::Incomplete(_) => false,
+        Candidate::Intermediate
+        | Candidate::Kept { .. }
+        | Candidate::Pruned { .. }
+        | Candidate::Incomplete(_) => false,
     }
 }
 
@@ -373,6 +379,8 @@ impl OrderedRecords {
             let outcome = Outcome::of_event(self.outcome[at], self.code[at], self.site[at])
                 .ok_or(OrderedRecordError::Outcome { at })?;
             let result = match outcome {
+                Outcome::Intermediate if copy != 0 => return Err(OrderedRecordError::Copy { at }),
+                Outcome::Intermediate => Candidate::Intermediate,
                 Outcome::Kept => Candidate::Kept {
                     state,
                     key: self.key[at].into(),

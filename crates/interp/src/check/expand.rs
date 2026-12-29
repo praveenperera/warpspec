@@ -208,17 +208,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             result
         };
         let res = generation_result(res)?;
-        match &res {
-            Ok(extra) => count += *extra,
-            Err(f) => {
-                count += f.extra_generated;
-                // TLC's Worker.addElement increments statesGenerated before checking whether
-                // every variable is assigned, so an incomplete successor counts once in
-                // generated without entering the distinct set or the queue
-                if f.partial.is_some() {
-                    count += 1;
-                }
-            }
+        let intermediates = match &res {
+            Ok(extra) => *extra,
+            Err(f) => f.extra_generated,
+        };
+        self.evidence.intermediates(intermediates)?;
+        count += intermediates;
+        // TLC's Worker.addElement increments statesGenerated before checking whether
+        // every variable is assigned, so an incomplete successor counts once in
+        // generated without entering the distinct set or the queue
+        if matches!(&res, Err(f) if f.partial.is_some()) {
+            count += 1;
         }
         if matches!(plan, RowPlan::Counted) {
             self.record_outdegree(parent_start);
@@ -236,7 +236,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         plan.settle(self, ReplayDepth::Bfs { parent: depth })?;
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {
-            self.evidence.generated(f.split)?;
+            self.evidence.generated(f.split, f.in_compose)?;
             let (message, cause) =
                 CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)?;
             let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
@@ -571,12 +571,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(by, why)) => {
-                self.evidence.generated(Some(act.split()))?;
+                self.evidence.generated(Some(act.split()), false)?;
                 return broken(why, NextCause::ConstraintNotBoolean(by));
             }
             Err((by, fault)) => {
                 let (message, cause) = CheckError::constraint(fault, by)?;
-                self.evidence.generated(Some(act.split()))?;
+                self.evidence.generated(Some(act.split()), false)?;
                 return broken(message, cause);
             }
         };

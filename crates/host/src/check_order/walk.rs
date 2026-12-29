@@ -32,6 +32,7 @@ fn builds<P: Spec>(cur: &P::St) -> Result<Vec<Candidate<P::St>>> {
     let mut replay = EmissionCounter::default();
     let mut candidates = Vec::new();
     let mut damaged = false;
+    let mut counted = 0u64;
     let result = P::ordered_builds(cur, &mut |b| {
         let Some(&action) = P::meta().tlc_action_ids.get(b.slot as usize) else {
             damaged = true;
@@ -40,6 +41,10 @@ fn builds<P: Spec>(cur: &P::St) -> Result<Vec<Candidate<P::St>>> {
         if b.copies == 0 || action == warpspec_abi::NO_SLOT {
             damaged = true;
             return true;
+        }
+        counted = counted.saturating_add(u64::from(b.copies));
+        if b.outcome == BuildOutcome::Intermediate {
+            return false;
         }
         for copy in 0..b.copies {
             let Some(occurrence) = replay.next(action, b.slot, b.cursor, copy) else {
@@ -59,7 +64,7 @@ fn builds<P: Spec>(cur: &P::St) -> Result<Vec<Candidate<P::St>>> {
         false
     });
     if damaged
-        || !matches!(result, OrderedWalk::Walked(n) if n != u32::MAX && n as usize == candidates.len())
+        || !matches!(result, OrderedWalk::Walked(n) if n != u32::MAX && u64::from(n) == counted)
     {
         bail!("invalid simulation build evidence");
     }
@@ -71,7 +76,7 @@ fn builds<P: Spec>(cur: &P::St) -> Result<Vec<Candidate<P::St>>> {
 fn undrawable<St>(candidates: &[Candidate<St>]) -> bool {
     candidates.iter().enumerate().any(|(i, c)| {
         let fault = match c.outcome {
-            BuildOutcome::Kept | BuildOutcome::Pruned { .. } => return false,
+            BuildOutcome::Kept | BuildOutcome::Intermediate | BuildOutcome::Pruned { .. } => return false,
             BuildOutcome::Fork => return true,
             BuildOutcome::Failed { fault, .. } => FaultKind::from_code(fault),
         };
@@ -183,6 +188,7 @@ fn behavior<P: Spec>(
                             RowStop::Fault(ExpansionFault::Check(invariant_check(which, Fate::Kept, predicate)))
                         })
                     }
+                    BuildOutcome::Intermediate => continue,
                     BuildOutcome::Pruned { code } => {
                         successors.push(c.step);
                         (code != 0).then(|| pruned_failure::<P>(mode, code))
@@ -414,7 +420,9 @@ fn behavior_lean<P: Spec>(
             let mut sink = SingleActionSink { kept: &mut scratch.kept, generated: 0, suspect: false };
             P::successors(&cur, true, &mut sink);
             let (step_gen, suspect) = (sink.generated, sink.suspect);
-            if suspect {
+            // The search sink counts both pruned states and intermediates. The ordered
+            // simulation replay can distinguish candidates from counts with no state.
+            if suspect || step_gen != scratch.kept.len() as u64 {
                 return LeanEnd::Replay;
             }
             if has_invariants {
@@ -483,7 +491,13 @@ fn behavior_lean<P: Spec>(
                     return true;
                 }
                 prev_action = action;
+                let Some(next_total) = total_copies.checked_add(copies) else {
+                    need_replay = true;
+                    return true;
+                };
+                total_copies = next_total;
                 let outcome = match outcome {
+                    BuildOutcome::Intermediate => return false,
                     BuildOutcome::Kept => {
                         if action == first_action {
                             first_kept += copies as usize;
@@ -506,11 +520,6 @@ fn behavior_lean<P: Spec>(
                         return true;
                     }
                 };
-                let Some(next_total) = total_copies.checked_add(copies) else {
-                    need_replay = true;
-                    return true;
-                };
-                total_copies = next_total;
                 let start = scratch.candidates.len();
                 let entry = LeanCandidate { state: *state, outcome };
                 if copies == 1 {
@@ -637,7 +646,13 @@ fn behavior_lean<P: Spec>(
                 need_replay = true;
                 return true;
             }
+            let Some(next_total) = total_copies.checked_add(copies) else {
+                need_replay = true;
+                return true;
+            };
+            total_copies = next_total;
             let outcome = match outcome {
+                BuildOutcome::Intermediate => return false,
                 BuildOutcome::Kept => {
                     if action == first_action {
                         first_has_kept = true;
@@ -650,11 +665,6 @@ fn behavior_lean<P: Spec>(
                     return true;
                 }
             };
-            let Some(next_total) = total_copies.checked_add(copies) else {
-                need_replay = true;
-                return true;
-            };
-            total_copies = next_total;
             let start = scratch.candidates.len();
             let entry = LeanCandidate { state: *state, outcome };
             if copies == 1 {

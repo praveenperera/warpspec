@@ -1135,6 +1135,8 @@ impl Verifier<'_> {
     fn action(&mut self, a: &Action, r: Region) -> V {
         match a {
             Action::Disabled => Ok(()),
+            Action::CountIntermediate if r == Region::NextBody => Ok(()),
+            Action::CountIntermediate => Err(CoreVerifyError::Witness),
             Action::Found if r == Region::Witness => Ok(()),
             Action::Generate(_) if r == Region::Witness => Err(CoreVerifyError::Witness),
             Action::Found => Err(CoreVerifyError::Witness),

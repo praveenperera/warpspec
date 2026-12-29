@@ -378,6 +378,7 @@ impl PrimedReads {
 /// Complete evaluation context that governs a cached local's value and error behavior
 #[derive(Clone, Debug)]
 pub(super) struct NamedKey {
+    pub source: Option<Rc<[CoreVal]>>,
     pub frame: FrameId,
     pub idx: u32,
     pub mode: Mode,
@@ -412,6 +413,7 @@ impl Named {
     /// Whether this dominating cached evaluation satisfies a later lookup under `ctx`
     pub(super) fn matches(&self, ctx: &LookupCtx<'_>) -> bool {
         let NamedKey {
+            source,
             frame,
             idx,
             mode,
@@ -432,7 +434,8 @@ impl Named {
             changing,
             st,
         } = *ctx;
-        *frame == want_frame
+        *source == st.source
+            && *frame == want_frame
             && *idx == want_idx
             && *mode == want_mode
             && *stage == want_stage
@@ -491,18 +494,22 @@ mod tests {
         let dyn_val = CoreVal::Dynamic(TempId(0), Sort::Dynamic);
 
         let st_assigned_and_missing = St {
+            source: None,
             mode: Mode::Next,
             primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
         let st_primed_mode = St {
+            source: None,
             mode: Mode::Primed,
             primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
         let st_slot0_changed = St {
+            source: None,
             mode: Mode::Next,
             primed: vec![Some(Binding::Stored.bind(two.clone())), None],
         };
         let st_slot1_assigned = St {
+            source: None,
             mode: Mode::Next,
             primed: vec![
                 Some(Binding::Stored.bind(one.clone())),
@@ -512,6 +519,7 @@ mod tests {
 
         let entry = Named {
             key: NamedKey {
+                source: None,
                 frame: f0,
                 idx: 0,
                 mode: Mode::Next,
@@ -593,6 +601,7 @@ mod tests {
         let tree = Tree::new(NameTable::new([]));
         let one = CoreVal::Static(tree.int(1));
         let st = St {
+            source: None,
             mode: Mode::Next,
             primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
@@ -653,14 +662,17 @@ mod tests {
         let dynamic_val = CoreVal::Dynamic(TempId(0), Sort::Dynamic);
 
         let st_initial = St {
+            source: None,
             mode: Mode::Next,
             primed: vec![None, None],
         };
         let st_v0_set = St {
+            source: None,
             mode: Mode::Next,
             primed: vec![Some(Binding::Stored.bind(one.clone())), None],
         };
         let st_both_set = St {
+            source: None,
             mode: Mode::Next,
             primed: vec![
                 Some(Binding::Stored.bind(one.clone())),
@@ -692,6 +704,7 @@ mod tests {
         // Demand::Value, and inner Entry/Unordered raising
         let unprimed_bool = Named {
             key: NamedKey {
+                source: None,
                 frame: f0,
                 idx: 0,
                 mode: Mode::Next,
@@ -735,6 +748,7 @@ mod tests {
         // Entry entry never leaks outward to Own or Unordered
         let entry_cached = Named {
             key: NamedKey {
+                source: None,
                 frame: f0,
                 idx: 0,
                 mode: Mode::Next,
@@ -771,6 +785,7 @@ mod tests {
         // non-boolean Demand::Value entry is NOT reused for Demand::Truth or Demand::Invariant
         let non_bool = Named {
             key: NamedKey {
+                source: None,
                 frame: f0,
                 idx: 0,
                 mode: Mode::Next,
@@ -808,6 +823,7 @@ mod tests {
         // and invalidates when slot 0 differs
         let primed_slot0 = Named {
             key: NamedKey {
+                source: None,
                 frame: f0,
                 idx: 0,
                 mode: Mode::Next,
@@ -848,6 +864,7 @@ mod tests {
         // primed entry that observed an unassigned slot also invalidates when changing flips
         let primed_unassigned = Named {
             key: NamedKey {
+                source: None,
                 frame: f0,
                 idx: 0,
                 mode: Mode::Next,

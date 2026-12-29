@@ -59,7 +59,7 @@ pub use warpspec_abi::trace_recovery::BuildOutcome;
 
 /// One enabled build the ordered walk reports: the physical slot that made it, the copies
 /// TLC counts of it, the slot's cursor before it and the successor it built, partial for a
-/// failed build or a fork
+/// failed build or a fork. An intermediate has no successor and its state is ignored.
 #[derive(Clone, Copy, Debug)]
 pub struct OrderedBuild<'a, St> {
     pub slot: u32,

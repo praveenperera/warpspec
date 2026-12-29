@@ -673,6 +673,8 @@ pub struct FaultSite {
 pub enum SiteCause {
     /// TLC raises this error here
     Fault(FaultKind),
+    /// TLC reports a module error raised inside action composition as its general error
+    ComposedModuleError,
     /// The compiled model does not know TLC's answer past here, so the run stops without one
     Trap {
         reason: TrapReason,
@@ -687,6 +689,9 @@ impl FaultSite {
     pub fn fault(&self) -> FaultKind {
         match self.cause {
             SiteCause::Fault(fault) => fault,
+            SiteCause::ComposedModuleError => {
+                FaultKind::new(FaultCause::ModuleError, FaultStage::Next)
+            }
             SiteCause::Trap { reason, stage } => FaultKind::new(FaultCause::Trap(reason), stage),
         }
     }
@@ -1788,6 +1793,7 @@ pub fn feed_compiler_input(
     let CompilerView {
         identity,
         program: _,
+        jvm,
         plan: _,
         names,
         made_models,
@@ -1804,6 +1810,13 @@ pub fn feed_compiler_input(
     } = &**input;
 
     bytes(sink, identity.name.as_bytes());
+    match jvm.cdot_disabled() {
+        Some(why) => {
+            tag(sink, 1);
+            bytes(sink, why.as_bytes());
+        }
+        None => tag(sink, 0),
+    }
     let CanonStartup {
         tree,
         cfg,

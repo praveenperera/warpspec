@@ -2154,13 +2154,13 @@ pub mod abi {
         outcome: TypedVal<u32>,
         count: TypedVal<u32>,
     ) -> BuildResult<TypedVal<u32>> {
-        let masked_outcome = b.let_typed(
-            "abi_out",
-            outcome.bit_and(TypedVal::lit(warpspec_abi::OUTCOME_MASK)),
-        )?;
+        let outcome = b.let_typed("abi_out", outcome)?;
+        let masked_outcome = outcome
+            .get()
+            .bit_and(TypedVal::lit(warpspec_abi::OUTCOME_MASK));
         let cnt = b.let_typed("abi_cnt", count)?;
         let is_disabled = masked_outcome
-            .get()
+            .clone()
             .eq(TypedVal::lit(warpspec_abi::DISABLED));
         let in_range = cnt
             .get()
@@ -2169,11 +2169,16 @@ pub mod abi {
         let raw_count = in_range.select(cnt.get(), TypedVal::lit(0u32));
         let packed = raw_count
             .wrapping_shl(TypedVal::lit(warpspec_abi::COUNT_SHIFT))
-            .bit_or(masked_outcome.get());
-        Ok(is_disabled.select(TypedVal::lit(warpspec_abi::DISABLED), packed))
+            .bit_or(masked_outcome);
+        let intermediate = TypedVal::lit(warpspec_abi::INTERMEDIATE);
+        Ok(outcome.get().eq(intermediate.clone()).select(
+            intermediate,
+            is_disabled.select(TypedVal::lit(warpspec_abi::DISABLED), packed),
+        ))
     }
 
-    /// Extracts the 2-bit outcome code (`raw & OUTCOME_MASK`).
+    /// Extracts the low tag for comparisons with BUILT, CONSTRAINED, or OVERFLOW.
+    /// The shared trace walk also recognizes the count-only encoding within the disabled tag.
     pub fn build_outcome(raw: TypedVal<u32>) -> TypedVal<u32> {
         raw.bit_and(TypedVal::lit(warpspec_abi::OUTCOME_MASK))
     }

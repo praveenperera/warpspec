@@ -2074,7 +2074,7 @@ fn seq_ops_action(
     infos: &mut HashMap<TempId, ValInfo>,
 ) {
     match a {
-        Action::Disabled | Action::Raise(_) | Action::Found => {}
+        Action::Disabled | Action::CountIntermediate | Action::Raise(_) | Action::Found => {}
         Action::Do(stmts, rest) => {
             seq_ops_stmts(stmts, vars, seq_rooms, joined, infos);
             seq_ops_action(rest, vars, seq_rooms, joined, infos);
@@ -3991,7 +3991,7 @@ fn visit_plan(plan: &IterPlan, f: &mut impl FnMut(Seen<'_>)) {
 
 fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
     match a {
-        Action::Disabled | Action::Raise(_) | Action::Found => {}
+        Action::Disabled | Action::CountIntermediate | Action::Raise(_) | Action::Found => {}
         Action::Do(stmts, rest) => {
             visit_stmts(stmts, f);
             visit_action(rest, f);

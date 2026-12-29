@@ -481,7 +481,18 @@ impl W<'_> {
         let mut out = vec![
             Stmt::Let {
                 local: l.c,
-                init: bin(BinOp::BitAnd, self.get(l.r), u32_(mask)),
+                init: e(
+                    ExprKind::Select(
+                        Box::new(bin(
+                            BinOp::Eq,
+                            self.get(l.r),
+                            u32_(warpspec_abi::INTERMEDIATE),
+                        )),
+                        Box::new(u32_(warpspec_abi::INTERMEDIATE)),
+                        Box::new(bin(BinOp::BitAnd, self.get(l.r), u32_(mask))),
+                    ),
+                    Ty::Int(Int::U32),
+                ),
             },
             Stmt::Let {
                 local: l.j,
@@ -715,7 +726,20 @@ impl W<'_> {
                             stmts: vec![Stmt::If {
                                 cond: is(self, warpspec_abi::CONSTRAINED),
                                 then: Block { stmts: pruned },
-                                els: None,
+                                els: Some(Block {
+                                    stmts: vec![Stmt::If {
+                                        cond: is(self, warpspec_abi::INTERMEDIATE),
+                                        then: Block {
+                                            stmts: vec![
+                                                self.assign(
+                                                    l.o,
+                                                    outcome(TracedBuild::Intermediate),
+                                                ),
+                                            ],
+                                        },
+                                        els: None,
+                                    }],
+                                }),
                             }],
                         }),
                     }],

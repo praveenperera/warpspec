@@ -528,6 +528,9 @@ fn replay_step<P: Spec>(
                 bad = Some("missing original build evidence");
                 return true;
             }
+            if b.outcome == BuildOutcome::Intermediate {
+                return false;
+            }
             let Some(action) = meta
                 .tlc_action_ids
                 .get(b.slot as usize)
@@ -538,6 +541,7 @@ fn replay_step<P: Spec>(
                 return true;
             };
             match b.outcome {
+                BuildOutcome::Intermediate => unreachable!("counted before visiting successors"),
                 BuildOutcome::Kept => {
                     for copy in 0..b.copies {
                         let Some(number) = counter.number(action) else {

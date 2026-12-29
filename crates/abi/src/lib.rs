@@ -51,12 +51,12 @@ pub use packed::{
     BUILT, BuildOutcome, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, DecodedBuild,
     DecodedInvCode, DecodedPrunedCode, ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING,
     ERR_FRONTIER_FULL, ERR_INIT, ERR_INVARIANT, ERR_SET_FULL, ERR_STATES_FULL, ERR_TABLE_FULL,
-    FORK_SITE, GENERATED_SITE, INCOMPLETE_SITE, INV_CODE_MASK, INV_EVAL_ERROR, INV_OVERFLOW,
-    INV_TRAP_MASK, INV_TRAP_SHIFT, InvFailure, InvFailureKind, KIND_FUN, KIND_REC, KIND_SEQ,
-    KIND_SET, MULT_CAP_I64, MULT_MAX, MULT_MAX_I64, NEED_DISABLED, NO_SITE, NO_SLOT, OUTCOME_MASK,
-    OVERFLOW, PRUNED_PROPERTY, PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED, PrunedCodes,
-    SATURATED, SPEC_ERRORS, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, SiteRef,
-    StepEvent, TRUNCATED_SITE, build_is_fork_overflow, build_outcome, build_overflow_site,
+    FORK_SITE, GENERATED_SITE, INCOMPLETE_SITE, INTERMEDIATE, INV_CODE_MASK, INV_EVAL_ERROR,
+    INV_OVERFLOW, INV_TRAP_MASK, INV_TRAP_SHIFT, InvFailure, InvFailureKind, KIND_FUN, KIND_REC,
+    KIND_SEQ, KIND_SET, MULT_CAP_I64, MULT_MAX, MULT_MAX_I64, NEED_DISABLED, NO_SITE, NO_SLOT,
+    OUTCOME_MASK, OVERFLOW, PRUNED_PROPERTY, PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED,
+    PrunedCodes, SATURATED, SPEC_ERRORS, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
+    SiteRef, StepEvent, TRUNCATED_SITE, build_is_fork_overflow, build_outcome, build_overflow_site,
     build_raw_count, build_stops_search, classify_site, decode_build, decode_inv_code,
     decode_pruned_code, pack_build, saturating_copies_add,
 };
@@ -150,6 +150,11 @@ mod tests {
             assert!(!dec.fork_overflow);
             assert!(!dec.stops_search());
         }
+
+        let intermediate = decode_build(pack_build(BuildOutcome::Intermediate, 1));
+        assert_eq!(intermediate.outcome, BuildOutcome::Intermediate);
+        assert_eq!(intermediate.copies, 1);
+        assert!(!intermediate.stops_search());
 
         // Saturating counter addition never wraps to deadlock's 0
         assert_eq!(saturating_copies_add(u32::MAX - 2, 5), u32::MAX);

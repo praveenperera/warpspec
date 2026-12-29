@@ -43,6 +43,8 @@ pub enum BeforeInsertion {
 /// A concrete candidate before lookup, or after lookup with its discovery identity
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Candidate<K = u128> {
+    /// A count-only event before the successors of an action composition
+    Intermediate,
     /// The raw state is distinct from the key, including under VIEW and symmetry
     Kept { state: Vec<u64>, key: K, code: u32 },
     /// No lookup, including when all checks pass
@@ -157,6 +159,7 @@ pub struct OrderedPath {
     roots: Vec<Initial>,
     /// Dequeues indexed by discovery number, then by parent-local occurrence
     rows: Vec<Vec<Edge>>,
+    intermediates: Vec<u64>,
     /// Index into roots
     initial: usize,
     /// (Parent discovery, emission index) pairs into rows
@@ -182,6 +185,11 @@ impl OrderedPath {
     /// parent-local occurrence
     pub fn rows(&self) -> &[Vec<Edge>] {
         &self.rows
+    }
+
+    /// Intermediate counts, in the same dequeue order as the rows
+    pub fn intermediates(&self) -> &[u64] {
+        &self.intermediates
     }
 
     /// The index into `roots` of the initial state the path starts at
@@ -1416,6 +1424,8 @@ pub struct OrderedGraph {
     pub roots: Vec<Initial>,
     /// Every state's emissions, indexed by discovery number, then by parent-local occurrence
     pub rows: Vec<Vec<Edge>>,
+    /// Intermediate counts, in the same dequeue order as the rows
+    pub intermediates: Vec<u64>,
     /// The search's closing counts, None where no state was expanded
     pub counts: Option<WorkerStop>,
 }
@@ -1432,6 +1442,7 @@ pub fn reconstruct_graph<X: Expand>(
         Err(Error::Unreached(_)) => Ok(Some(OrderedGraph {
             roots: recording.roots,
             rows: recording.rows,
+            intermediates: recording.intermediates,
             counts: recording.counts,
         })),
         Err(e) => Err(e),
@@ -1442,6 +1453,7 @@ pub fn reconstruct_graph<X: Expand>(
 struct Recording {
     roots: Vec<Initial>,
     rows: Vec<Vec<Edge>>,
+    intermediates: Vec<u64>,
     bfs: Option<BreadthFirst>,
     counts: Option<WorkerStop>,
     stop: Option<(Origin, OrderedEnd, WorkerStop)>,
@@ -1450,6 +1462,7 @@ struct Recording {
 impl Candidate {
     fn admit<E>(self, q: &mut Queue, at: Origin) -> Result<Candidate<Admission>, Error<E>> {
         let width = match &self {
+            Self::Intermediate => return Err(Error::Evidence("intermediate used as a successor")),
             Self::Kept { state, .. }
             | Self::Pruned { state, .. }
             | Self::BeforeInsertion { state, .. } => state.len(),
@@ -1475,6 +1488,7 @@ impl Candidate {
             return Err(Error::Evidence("incomplete state has no unassigned words"));
         }
         Ok(match self {
+            Self::Intermediate => unreachable!("checked before admission"),
             Self::Kept { state, key, code } => {
                 let key = q.insert(key, &state, at)?;
                 Candidate::Kept { state, key, code }
@@ -1517,6 +1531,7 @@ impl Candidate {
 impl Candidate<Admission> {
     fn failure(&self) -> Option<VisitEnd> {
         match self {
+            Self::Intermediate => None,
             Self::Kept {
                 key: Admission::Seen(_),
                 ..
@@ -1534,6 +1549,7 @@ impl Candidate<Admission> {
 
     fn init_end(&self) -> InitEnd {
         match self {
+            Self::Intermediate => unreachable!("an intermediate cannot be admitted"),
             Self::Incomplete(_) => InitEnd::Incomplete,
             Self::Fault { .. } | Self::Overflow { .. } => InitEnd::Generation,
             Self::Kept { .. } | Self::Pruned { .. } | Self::BeforeInsertion { .. } => {
@@ -1609,14 +1625,31 @@ impl<X: Expand> Visit<X> for Recording {
             let mut action_start = 0;
             let mut last = None;
             let mut complete = 0;
+            let mut intermediates = 0;
             let mut copies = HashMap::new();
-            for (j, b) in row.into_iter().enumerate() {
+            for b in row {
+                let j = edges.len();
                 let action = *x
                     .action_ids()
                     .get(b.slot as usize)
                     .ok_or(Error::Evidence("unknown physical slot"))?;
                 if action == warpspec_abi::NO_SLOT || last.is_some_and(|a| a > action) {
                     return Err(Error::Evidence("actions out of order"));
+                }
+                if last != Some(action) {
+                    action_start = j;
+                    last = Some(action);
+                }
+                if b.result == Candidate::Intermediate {
+                    if b.copy != 0
+                        || copies
+                            .insert((b.slot, b.cursor), (1, usize::MAX, None))
+                            .is_some()
+                    {
+                        return Err(Error::Evidence("invalid intermediate count"));
+                    }
+                    intermediates += 1;
+                    continue;
                 }
                 let key = match &b.result {
                     Candidate::Kept { key, .. } => Some(*key),
@@ -1629,10 +1662,6 @@ impl<X: Expand> Visit<X> for Recording {
                     return Err(Error::Evidence("invalid build copy"));
                 }
                 *next += 1;
-                if last != Some(action) {
-                    action_start = j;
-                    last = Some(action);
-                }
                 let origin = Origin::Step {
                     parent,
                     slot: b.slot,
@@ -1640,7 +1669,9 @@ impl<X: Expand> Visit<X> for Recording {
                 };
                 let result = b.result.admit(q, origin)?;
                 if b.copy != 0 {
-                    let prior: &Edge = &edges[*first];
+                    let prior: &Edge = edges
+                        .get(*first)
+                        .ok_or(Error::Evidence("invalid build copy"))?;
                     if !matches!((&prior.result, &result),
                         (Candidate::Kept { state: a, code: ca, .. }, Candidate::Kept { state: b, code: cb, key: Admission::Seen(_), .. })
                         | (Candidate::Pruned { state: a, code: ca }, Candidate::Pruned { state: b, code: cb }) if a == b && ca == cb)
@@ -1667,8 +1698,9 @@ impl<X: Expand> Visit<X> for Recording {
                 }
             }
             self.rows.push(edges);
+            self.intermediates.push(intermediates);
             let delta = ExpansionDelta::from_visit(
-                complete,
+                complete + intermediates,
                 0,
                 (q.history.origins.len() - before) as u64,
                 end,
@@ -1707,6 +1739,7 @@ impl<X: Expand> Visit<X> for Recording {
         Ok(Some(OrderedPath {
             roots: std::mem::take(&mut self.roots),
             rows: std::mem::take(&mut self.rows),
+            intermediates: std::mem::take(&mut self.intermediates),
             initial,
             steps: chain.into_iter().map(|(p, _, j)| (p, j)).collect(),
             end,

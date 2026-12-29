@@ -456,6 +456,7 @@ fn at(action: u32, n: u64, s: u64, admission: Admission) -> Emission {
 
 fn row(parent: u64, emissions: Vec<Emission>) -> Expansion {
     Expansion {
+        intermediates: 0,
         parent,
         visit: Visit::Dequeue,
         emissions,

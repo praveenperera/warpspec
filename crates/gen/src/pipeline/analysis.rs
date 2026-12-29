@@ -486,11 +486,13 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         let search = prepared.admit()?;
         let effects = EffectFacts::of(input, &graph);
         let mut composition = Vec::new();
-        each_reached(input, &graph, &mut |_, expr| {
-            if let ExprKind::Compose(a, b) = &expr.kind {
-                composition.extend([a.as_ref(), b.as_ref()]);
-            }
-        });
+        if input.jvm.cdot_disabled().is_none() {
+            each_reached(input, &graph, &mut |_, expr| {
+                if let ExprKind::Compose(a, b) = &expr.kind {
+                    composition.extend([a.as_ref(), b.as_ref()]);
+                }
+            });
+        }
         if !composition.is_empty() {
             // A pure operand can be replayed to visit its paths in order. Include
             // effects in actual arguments and captured definitions in this proof.
@@ -503,15 +505,6 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             if !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty() {
                 return Err(DeclineReason::UnsupportedFeature {
                     why: "action composition with checks on the outer step".into(),
-                });
-            }
-            // A pruned source used for the worker count must already satisfy
-            // every invariant. A continued run can expand a violating state.
-            if input.config.expansion == warpspec_sema::startup::ExpansionPolicy::Continue
-                && !search.invariants.is_empty()
-            {
-                return Err(DeclineReason::UnsupportedFeature {
-                    why: "action composition after an invariant violation".into(),
                 });
             }
         }

@@ -56,6 +56,7 @@ pub(crate) fn occurrence<St>(
 /// The occurrences of the row being expanded: counted and listed
 pub(crate) struct RowLog {
     pub(super) emitted: u64,
+    pub(super) intermediates: u64,
     /// Those the constraints kept
     pub(super) kept: u64,
     pub(super) emissions: Vec<Emission>,
@@ -63,7 +64,11 @@ pub(crate) struct RowLog {
 
 impl RowLog {
     fn new() -> Self {
-        Self { emitted: 0, kept: 0, emissions: Vec::new() }
+        Self { emitted: 0, intermediates: 0, kept: 0, emissions: Vec::new() }
+    }
+
+    pub(super) fn generated(&self) -> u64 {
+        self.emitted.saturating_add(self.intermediates)
     }
 
     /// Counts an occurrence, `kept` where the constraints kept its state
@@ -472,6 +477,13 @@ pub(super) fn ordered_row<P: Spec>(
             stop = Some(RowStop::Damaged("missing original build evidence"));
             return true;
         }
+        if b.outcome == BuildOutcome::Intermediate {
+            // TLC's DFID StateVec does not credit the worker's intermediate count.
+            if mode != CheckMode::Dfid {
+                log.intermediates += u64::from(b.copies);
+            }
+            return false;
+        }
         let Some(action) = meta
             .tlc_action_ids
             .get(b.slot as usize)
@@ -517,6 +529,7 @@ pub(super) fn ordered_row<P: Spec>(
             return false;
         }
         match b.outcome {
+            BuildOutcome::Intermediate => unreachable!("counted before visiting successors"),
             BuildOutcome::Kept => {
                 for copy in 0..b.copies {
                     let Some(number) = replay.number(action) else {
@@ -829,8 +842,8 @@ pub(super) fn ordered_row<P: Spec>(
     if let Err(why) = check_ordered_walk(walked, built) {
         stop = Some(RowStop::Damaged(why));
     }
-    // pruned successors count as generated, so only a row with no emission deadlocks
-    if stop.is_none() && log.emitted == 0 && rows.deadlock {
+    // Intermediate and pruned states count toward the deadlock test.
+    if stop.is_none() && log.generated() == 0 && rows.deadlock {
         stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
     }
     Row { log, visit, inserted: (seen.states.len() - before) as u64, kept, found, stop }

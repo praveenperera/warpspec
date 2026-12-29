@@ -1579,11 +1579,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        if let Some(why) = self.m.prog.jvm.cdot_disabled() {
-            return Err(Fault::unsupported(format!(
-                "The current version of TLC does not support action composition ({why}). \
-                 An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
-            )));
+        if let Some(message) = self.m.prog.jvm.cdot_error() {
+            return Err(Fault::eval(message));
         }
         // TLC's `s0.copyWith(s1)`: every variable already assigned in `s1` (`self.next`) gets
         // its value from `s0` (`self.s`), and every other variable stays unassigned

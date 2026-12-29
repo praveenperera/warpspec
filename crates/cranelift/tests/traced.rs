@@ -359,6 +359,7 @@ fn compare_ordered(
                 Outcome::Pruned { .. } => seen.failing_pruned += 1,
                 Outcome::Failed { .. } => seen.failed += 1,
                 Outcome::Fork => seen.fork += 1,
+                Outcome::Intermediate => {}
             }
         }
     }

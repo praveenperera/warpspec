@@ -2951,9 +2951,16 @@ pub mod claim {
         pub parent: u64,
         /// Search position
         pub visit: Visit,
+        /// Intermediate states counted without emitting a successor
+        #[serde(default, skip_serializing_if = "is_zero")]
+        pub intermediates: u64,
         /// Successors in generation order
         pub emissions: Vec<Emission>,
     }
+    fn is_zero(n: &u64) -> bool {
+        *n == 0
+    }
+
     /// How this expansion is charged
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(
@@ -3742,6 +3749,7 @@ pub mod claim {
                 from,
                 row,
                 emissions,
+                intermediates,
                 unchecked,
                 end,
             } = visit;
@@ -3774,7 +3782,10 @@ pub mod claim {
                     require(*target == c.state)?;
                 }
             }
-            let deadlocked = self.request.deadlock && emissions.is_empty();
+            let generated = size(emissions)
+                .checked_add(intermediates)
+                .ok_or(ClaimError::Counts)?;
+            let deadlocked = self.request.deadlock && generated == 0;
             require(!deadlocked || end.is_some())?;
             let placement = match end {
                 None => VisitEnd::Settled,
@@ -3829,13 +3840,8 @@ pub mod claim {
                         Some(ExpansionFault::Check(_) | ExpansionFault::SuccessorUnassigned { .. })
                     ),
             )?;
-            ExpansionDelta::from_visit(
-                size(emissions),
-                unchecked,
-                self.graph.found - before,
-                placement,
-            )
-            .ok_or(ClaimError::Counts)
+            ExpansionDelta::from_visit(generated, unchecked, self.graph.found - before, placement)
+                .ok_or(ClaimError::Counts)
         }
 
         fn history(
@@ -3895,6 +3901,7 @@ pub mod claim {
                         let Search::Dfid { bound, .. } = self.request.search else {
                             return Err(ClaimError::WrongMode);
                         };
+                        require(row.intermediates == 0)?;
                         marks.enter(row.parent, depth, current, bound, init.inserted)?;
                         unchecked
                     }
@@ -3906,6 +3913,7 @@ pub mod claim {
                         from: source(row.parent, init.inserted),
                         row: i as u64,
                         emissions: &row.emissions,
+                        intermediates: row.intermediates,
                         unchecked,
                         end: stop,
                     },
@@ -4059,7 +4067,10 @@ pub mod claim {
                     require(*target == c.state)?;
                 }
             }
-            let deadlocked = self.request.deadlock && emissions.is_empty();
+            let generated = size(emissions)
+                .checked_add(stop.last.intermediates)
+                .ok_or(ClaimError::Counts)?;
+            let deadlocked = self.request.deadlock && generated == 0;
             require(!deadlocked || end.is_some())?;
             let mut order = Order::default();
             let placement = match end {
@@ -4112,7 +4123,7 @@ pub mod claim {
                     }
                 }
             };
-            let delta = ExpansionDelta::from_visit(size(emissions), 0, inserted, placement)
+            let delta = ExpansionDelta::from_visit(generated, 0, inserted, placement)
                 .ok_or(ClaimError::Counts)?;
             let counts = bfs.expand(delta).ok_or(ClaimError::Counts)?;
             self.index.widest = self.index.widest.max(bfs.width());
@@ -4673,6 +4684,7 @@ pub mod claim {
         from: ExpandedState,
         row: u64,
         emissions: &'a [Emission],
+        intermediates: u64,
         unchecked: u64,
         end: Option<&'a ExpansionFault>,
     }

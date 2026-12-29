@@ -812,7 +812,8 @@ where
                 }
             }
             Candidate::Pruned { code: 0, .. } => {}
-            Candidate::Pruned { .. }
+            Candidate::Intermediate
+            | Candidate::Pruned { .. }
             | Candidate::BeforeInsertion { .. }
             | Candidate::Fault { .. }
             | Candidate::Overflow { .. }
@@ -890,7 +891,7 @@ where
     )
     .map_err(Evidence::Lasso)?;
     let roots = passed_roots(&graph.roots)?;
-    let rows = passed_rows(&graph.rows)?;
+    let rows = passed_rows(&graph.rows, &graph.intermediates)?;
     let claim = ExitClaim::new(
         request.claim().clone(),
         SearchExit::Bfs(BfsExit::Lasso(LassoExit {
@@ -991,12 +992,14 @@ fn passed_roots(roots: &[Initial]) -> Result<Vec<ClaimCandidate>, DeviceStop> {
 }
 
 /// Complete rows, every one of whose builds passed
-fn passed_rows(rows: &[Vec<Edge>]) -> Result<Vec<Expansion>, DeviceStop> {
+fn passed_rows(rows: &[Vec<Edge>], intermediates: &[u64]) -> Result<Vec<Expansion>, DeviceStop> {
     rows.iter()
+        .zip(intermediates.iter().copied())
         .enumerate()
-        .map(|(parent, row)| {
+        .map(|(parent, (row, intermediates))| {
             Ok(Expansion {
                 parent: parent as u64,
+                intermediates,
                 visit: Visit::Dequeue,
                 emissions: row
                     .iter()
@@ -1090,7 +1093,8 @@ fn passed(c: &Candidate<Admission>) -> Result<ClaimCandidate, DeviceStop> {
             },
         ),
         Candidate::Pruned { state, code: 0 } => (state, ClaimAdmission::Pruned),
-        Candidate::Kept { .. }
+        Candidate::Intermediate
+        | Candidate::Kept { .. }
         | Candidate::Pruned { .. }
         | Candidate::BeforeInsertion { .. }
         | Candidate::Fault { .. }
@@ -1215,6 +1219,7 @@ fn init_failure(
         .map(|r| passed(&r.result))
         .collect::<Result<Vec<_>, _>>()?;
     let failure = match &last.result {
+        Candidate::Intermediate => return Err(Evidence::Ordered("intermediate in Init").into()),
         Candidate::Kept {
             state,
             key: Admission::New,
@@ -1326,7 +1331,11 @@ fn expansion_failure(
         .rows()
         .split_last()
         .ok_or(Evidence::Ordered("a successor failure with no expansion"))?;
-    let mut rows = passed_rows(before)?;
+    let (&intermediates, previous_counts) = path
+        .intermediates()
+        .split_last()
+        .ok_or(Evidence::Ordered("missing expansion counts"))?;
+    let mut rows = passed_rows(before, previous_counts)?;
     let parent = before.len() as u64;
     let failure = match path.end {
         OrderedEnd::Deadlock => {
@@ -1335,6 +1344,7 @@ fn expansion_failure(
             }
             rows.push(Expansion {
                 parent,
+                intermediates,
                 visit: Visit::Dequeue,
                 emissions: Vec::new(),
             });
@@ -1357,6 +1367,7 @@ fn expansion_failure(
             let failure = successor(request, failing, &mut emissions)?;
             rows.push(Expansion {
                 parent,
+                intermediates,
                 visit: Visit::Dequeue,
                 emissions,
             });
@@ -1379,6 +1390,9 @@ fn successor(
     emissions: &mut Vec<Emission>,
 ) -> Result<Failure<ExpansionFault>, DeviceStop> {
     Ok(match &e.result {
+        Candidate::Intermediate => {
+            return Err(Evidence::Ordered("intermediate used as a successor").into());
+        }
         Candidate::Kept {
             state,
             key: Admission::New,

@@ -10,7 +10,6 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use warpspec_abi::FaultKind;
 use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedVal};
 use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::hir::VarId;
@@ -18,7 +17,7 @@ use warpspec_sema::hir::VarId;
 use super::parts::{Part, Parts};
 use super::rep::{Kind, Rep, Universes};
 use super::stop::{LR, Stop, bug, carry};
-use super::walk::{Ctx, Ending, Held, HeldValue, Lowering, Role};
+use super::walk::{Ctx, Ending, Failure, Held, HeldValue, Lowering, Role};
 use super::words_ty;
 use crate::pipeline::core_ir::{
     Action, Block, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
@@ -45,7 +44,7 @@ struct Region {
     result: Rep,
     states: States,
     /// The faults lowering its body emitted, absent where lowering declined the body alone
-    faults: OnceCell<Option<Vec<FaultKind>>>,
+    faults: OnceCell<Option<Vec<Failure>>>,
 }
 
 /// The states of an edge a statement reads
@@ -266,9 +265,9 @@ fn binds(s: &Stmt) -> Option<(TempId, Sort)> {
 
 /// The first site that stops the run as each one does
 fn same_faults(sites: &[FaultSite]) -> Vec<FaultSiteId> {
-    let mut firsts: Vec<(FaultKind, FaultSiteId)> = Vec::new();
+    let mut firsts: Vec<(Failure, FaultSiteId)> = Vec::new();
     let first = |site: &FaultSite| {
-        let kind = site.fault();
+        let kind = Failure::of(site);
         match firsts.iter().find(|(k, _)| *k == kind) {
             Some((_, id)) => *id,
             None => {
@@ -363,6 +362,7 @@ impl Finder<'_> {
     fn action(&mut self, a: &Action, copies: u32) {
         match a {
             Action::Disabled
+            | Action::CountIntermediate
             | Action::Raise(_)
             | Action::Found
             | Action::Generate(Generated::Incomplete { .. }) => {}
@@ -590,7 +590,7 @@ impl Names<'_> {
 
     fn action(&mut self, a: &mut Action) {
         match a {
-            Action::Disabled | Action::Found | Action::Generate(_) => {}
+            Action::Disabled | Action::CountIntermediate | Action::Found | Action::Generate(_) => {}
             Action::Raise(site) => self.site(site),
             Action::Do(stmts, rest) => {
                 self.stmts(stmts);
@@ -685,7 +685,7 @@ impl Size<'_> {
 
     fn action(&self, a: &Action) -> Option<usize> {
         Some(match a {
-            Action::Disabled | Action::Raise(_) | Action::Found => 3,
+            Action::Disabled | Action::CountIntermediate | Action::Raise(_) | Action::Found => 3,
             Action::Do(stmts, rest) => self.stmts(stmts)? + self.action(rest)?,
             Action::Choose(xs) => xs
                 .iter()

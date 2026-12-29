@@ -59,6 +59,7 @@ pub(crate) fn executable_slots(
                         action = then;
                     }
                     Action::Disabled
+                    | Action::CountIntermediate
                     | Action::Raise(_)
                     | Action::Choose(_)
                     | Action::If { .. }
@@ -130,7 +131,11 @@ fn factored(a: &Action) -> bool {
         Action::Do(_, rest) => factored(rest),
         Action::Choose(xs) => xs.iter().any(factored),
         Action::If { then, els, .. } => factored(then) || factored(els),
-        Action::Disabled | Action::Raise(_) | Action::Found | Action::Generate(_) => false,
+        Action::Disabled
+        | Action::CountIntermediate
+        | Action::Raise(_)
+        | Action::Found
+        | Action::Generate(_) => false,
     }
 }
 
@@ -365,7 +370,7 @@ impl Batch {
 /// Maximum ordinary emissions, or a run-time count if a domain is dynamic
 fn emissions(action: &Action) -> Option<u64> {
     match action {
-        Action::Disabled | Action::Raise(_) | Action::Found => Some(0),
+        Action::Disabled | Action::CountIntermediate | Action::Raise(_) | Action::Found => Some(0),
         Action::Generate(_) => Some(1),
         Action::Do(_, rest) => emissions(rest),
         Action::If { then, els, .. } => Some(emissions(then)?.max(emissions(els)?)),

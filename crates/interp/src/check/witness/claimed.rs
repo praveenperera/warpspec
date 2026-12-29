@@ -249,6 +249,13 @@ impl Evidence for Claimed {
         self.0.begin_row(parent)
     }
 
+    fn intermediates(&self, actual: u64) -> R<()> {
+        let expected = self.0.active_row()?.intermediates;
+        check(expected == actual, || {
+            WitnessMismatch::RowIntermediateCount { expected, actual }
+        })
+    }
+
     fn row_plan(&self) -> RowPlan {
         match self.0.continued {
             Some(_) => RowPlan::Counted,
@@ -271,12 +278,12 @@ impl Evidence for Claimed {
         self.0.candidate(state, split, admission)
     }
 
-    fn generated(&mut self, split: Option<u64>) -> R<()> {
+    fn generated(&mut self, split: Option<u64>, composed: bool) -> R<()> {
         // the VIEW's error already agreed with the claim, on the state it was computed for
         if matches!(self.0.admission_fault, Some(AdmissionFault::View(_))) {
             return Ok(());
         }
-        self.0.generation(split)
+        self.0.generation(split, composed)
     }
 
     fn failed_view(&mut self, state: State<'_>, split: Option<u64>, error: &Fault) -> R<()> {
@@ -658,7 +665,7 @@ impl WireReplay {
                         // was met and not what it is
                         SiteRef::EvalError | SiteRef::Table(_) => b.cause != NextCause::Composed,
                         SiteRef::Composed => {
-                            !matches!(b.cause, NextCause::Module | NextCause::Overflow)
+                            matches!(b.cause, NextCause::Composed | NextCause::Overflow)
                         }
                         SiteRef::Generated
                         | SiteRef::Incomplete

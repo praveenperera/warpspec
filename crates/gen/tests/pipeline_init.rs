@@ -852,7 +852,11 @@ fn collect_set_sources_in_action(action: &Action, out: &mut Vec<SetSource>) {
             collect_set_sources_in_action(els, out);
         }
         Action::ForEach { body, .. } => collect_set_sources_in_action(body, out),
-        Action::Disabled | Action::Raise(_) | Action::Generate { .. } | Action::Found => {}
+        Action::Disabled
+        | Action::CountIntermediate
+        | Action::Raise(_)
+        | Action::Generate { .. }
+        | Action::Found => {}
     }
 }
 

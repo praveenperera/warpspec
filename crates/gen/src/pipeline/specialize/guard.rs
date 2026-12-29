@@ -24,6 +24,7 @@ fn copies(action: &Action) -> Option<i32> {
         Action::Do(..)
         | Action::If { .. }
         | Action::ForEach { .. }
+        | Action::CountIntermediate
         | Action::Raise(_)
         | Action::Generate(_) => None,
     }
@@ -151,6 +152,7 @@ impl<'a> Spec<'a> {
             // a universal action visits the tail in reverse order. A fault can
             // then precede a false test that would have hidden it as a value
             let current = St {
+                source: None,
                 mode: Mode::Next,
                 primed: vec![None; st.primed.len()],
             };
@@ -257,7 +259,7 @@ struct Seen {
 /// How many places of `a` go on with the rest of the path
 fn ends(a: &Action) -> usize {
     match a {
-        Action::Disabled | Action::Raise(_) | Action::Generate(_) => 0,
+        Action::Disabled | Action::CountIntermediate | Action::Raise(_) | Action::Generate(_) => 0,
         Action::Found => 1,
         Action::Do(_, rest) => ends(rest),
         Action::If { then, els, .. } => ends(then).saturating_add(ends(els)),

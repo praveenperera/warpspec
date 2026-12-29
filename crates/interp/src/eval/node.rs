@@ -448,11 +448,8 @@ impl<'p> Machine<'p> {
                 self.unchanged_value(v, env, cx).map(|b| Value::Bool(!b))
             }
             ExprKind::Compose(a, b) => {
-                if let Some(why) = self.prog.jvm.cdot_disabled() {
-                    return Err(Fault::unsupported(format!(
-                        "The current version of TLC does not support action composition ({why}). \
-                         An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
-                    )));
+                if let Some(message) = self.prog.jvm.cdot_error() {
+                    return Err(Fault::eval(message));
                 }
                 if cx.primed {
                     return Err(Fault::unsupported("\\cdot inside a prime"));

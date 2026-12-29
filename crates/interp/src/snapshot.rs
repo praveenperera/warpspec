@@ -712,6 +712,7 @@ unsafe impl StartupSource for StartupSnapshot {
         Ok(CompilerView {
             identity: &self.identity,
             program: &self.program.hir,
+            jvm: &self.program.jvm,
             plan: &self.program.plan,
             names: self.store.names(),
             made_models: &self.store.made_models,

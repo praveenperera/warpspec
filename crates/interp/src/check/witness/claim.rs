@@ -600,6 +600,20 @@ impl WireReplay {
         self.stopped_source()?.last_row()
     }
 
+    pub(super) fn active_row(&self) -> R<&claim::Expansion> {
+        let Some(c) = &self.continued else {
+            return self.last_row();
+        };
+        let row = c
+            .rows
+            .checked_sub(1)
+            .ok_or_else(|| WitnessMismatch::MissingExpansionRow { row: 0 }.into_fault())?;
+        self.history()?
+            .rows
+            .get(row)
+            .ok_or_else(|| WitnessMismatch::MissingExpansionRow { row }.into_fault())
+    }
+
     pub(in crate::check) fn events(&self) -> R<&[claim::Event]> {
         use claim::{ContinueExit, SearchExit::Continue};
         match self.claim.outcome() {
@@ -828,18 +842,7 @@ impl WireReplay {
                 | Terminal::Pass(Some(_)),
                 Some(slot),
             ) => {
-                let row = match &self.continued {
-                    Some(c) => {
-                        let rows = &self.history()?.rows;
-                        let row_idx = c.rows.checked_sub(1).ok_or_else(|| {
-                            WitnessMismatch::MissingExpansionRow { row: 0 }.into_fault()
-                        })?;
-                        rows.get(row_idx).ok_or_else(|| {
-                            WitnessMismatch::MissingExpansionRow { row: row_idx }.into_fault()
-                        })?
-                    }
-                    None => self.last_row()?,
-                };
+                let row = self.active_row()?;
                 let item = row.emissions.get(self.emitted).ok_or_else(|| {
                     WitnessMismatch::MissingRowEmission {
                         emission: self.emitted,
@@ -939,13 +942,19 @@ impl WireReplay {
         Ok(())
     }
 
-    pub(in crate::check) fn generation(&mut self, split: Option<u64>) -> R<()> {
+    pub(in crate::check) fn generation(&mut self, split: Option<u64>, composed: bool) -> R<()> {
         let Terminal::Expansion { failure, .. } = self.terminal()? else {
             return Err(WitnessMismatch::UnexpectedGenerationFailure.into_fault());
         };
         let occurrence = match failure {
-            claim::ExpansionFault::Next { occurrence, .. }
-            | claim::ExpansionFault::SuccessorUnassigned { occurrence, .. }
+            claim::ExpansionFault::Next { occurrence, fault } => {
+                check(
+                    fault.site != warpspec_abi::COMPOSED_SITE || composed,
+                    || WitnessMismatch::GenerationCompositionMismatch,
+                )?;
+                occurrence.clone()
+            }
+            claim::ExpansionFault::SuccessorUnassigned { occurrence, .. }
             | claim::ExpansionFault::Constraint { occurrence, .. } => occurrence.clone(),
             _ => return Err(WitnessMismatch::UnexpectedGenerationFailure.into_fault()),
         };

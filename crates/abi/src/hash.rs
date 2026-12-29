@@ -147,6 +147,7 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
     WIDTHS,
 )
 .write_u32(OUTCOME_MASK)
+.write_u32(crate::INTERMEDIATE)
 .write_u32(COUNT_SHIFT)
 .write_u32(BUILT)
 .write_u32(CONSTRAINED)
