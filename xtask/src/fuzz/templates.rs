@@ -5426,6 +5426,25 @@ Live == <>(x = 2)
         rng.next_u64();
         return folded_beside_action(rng);
     }
+    if rng.clone().below(24) == 11 {
+        rng.next_u64();
+        let formula = rng.pick(&[
+            "LET P(v) == <>(x = v) IN []Apply(P, 1)",
+            "LET P(v) == x = v IN <>Apply(P, 1)",
+            "LET P(v) == <>(x = v) IN <>Apply(P, 1)",
+            "LET RECURSIVE P(_) P(v) == IF v = 0 THEN x = 1 ELSE P(v-1) IN <>Apply(P, 1)",
+        ]);
+        return TextSpec {
+            module: wrap(
+                "",
+                &format!(
+                    "VARIABLE x\nInit == x = 0\nNext == x' = 1\nApply(Op(_), v) == Op(v)\nProp == {formula}\n"
+                ),
+            ),
+            cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n".into(),
+            features: BTreeSet::from(["temporal", "higher_order_let"]),
+        };
+    }
     let mut features = BTreeSet::from(["temporal"]);
     if rng.chance(1, 6) {
         if rng.chance(1, 12) {
@@ -6714,6 +6733,7 @@ mod tests {
                     "wf_raising_enabled",
                     "sf_raising_enabled",
                     "folded_beside_action",
+                    "higher_order_let",
                     "action_before_folded",
                     "folded_before_action",
                     "folded_alone",
