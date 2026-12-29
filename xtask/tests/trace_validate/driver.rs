@@ -259,6 +259,51 @@ Live == <>[][x'=x]_x"
 
 #[test]
 #[ignore = "requires pinned TLC"]
+fn postconditions_distinguish_random_inputs_from_search_history() {
+    let probe = |post: &str| {
+        Counter::with_spec(
+            "Probe",
+            &format!(
+                r#"---- MODULE Probe ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Inv == x < 2
+Post == {post}
+====
+"#
+            ),
+            "INIT Init NEXT Next INVARIANT Inv POSTCONDITION Post",
+        )
+    };
+    let report = inv(&["0", "1"]);
+    let random = probe(r#"TLCGet("distinct") = 2 /\ (RandomElement(1..2) = 1 \/ TRUE)"#);
+    let row = random.check(&report);
+    assert_eq!(row.verdict, RowVerdict::Unavailable, "{}", row.detail);
+    assert!(
+        row.detail.contains("random choices or external inputs"),
+        "{}",
+        row.detail
+    );
+    assert!(!random.dir.path().join("oracle-cache").exists());
+
+    let history = probe(r#"TLCGet("distinct") = 2"#);
+    assert_fail(
+        &history.check(&report),
+        "TLC completed the search without a violation",
+    );
+    let row = timeout(&history, &report);
+    assert_eq!(row.verdict, RowVerdict::Unavailable, "{}", row.detail);
+    assert!(
+        row.detail.contains("original search history"),
+        "{}",
+        row.detail
+    );
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
 fn only_repeatable_searches_can_refute_a_trace_without_a_witness() {
     let probe = |declarations: &str, predicate: &str| {
         Counter::with_spec(
@@ -505,6 +550,109 @@ Inv == TLCGet("level") < 2
         CFG,
     );
     assert_pass(&c.check(&inv(&["0", "[a |-> {0,1,2,3}, z |-> 0]"])));
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn stuttering_is_not_a_finite_step_unless_the_model_defines_it() {
+    let flip = model(
+        "Init == x = 0\nNext == x' = 1 - x\nLive == <>(x = 2)",
+        "INIT Init NEXT Next PROPERTY Live",
+    );
+    let fake = path("Stuttering", &["0", "0"]);
+    assert_fail(
+        &flip.check(&lasso("Live", &fake[..1], &fake[1..], "Stuttering")),
+        "step 1 -> 2 (Stuttering) is not a step of the model (Transition)",
+    );
+    let named = model(
+        "Init == x = 0\nStuttering == x' = 1 - x\nLive == <>(x = 2)",
+        "INIT Init NEXT Stuttering PROPERTY Live",
+    );
+    let cycle = path("Stuttering", &["0", "1"]);
+    let row = named.check(&lasso("Live", &[], &cycle, "Stuttering"));
+    assert_pass(&row);
+    assert!(
+        row.detail.contains("2/2 action names checked"),
+        "{}",
+        row.detail
+    );
+    assert_pass(&named.check(&lasso("Live", &cycle[..1], &cycle[1..], "Stuttering")));
+}
+
+fn prefix(c: &Counter, property: &str, xs: &[&str]) -> Result<String, Failure> {
+    let d = c.dir.path();
+    validate_prefix_report(
+        &oracle(d),
+        &d.join("Probe.tla"),
+        &d.join("Probe.cfg"),
+        &json!({
+            "result":"violation",
+            "violation":{"kind":"safety_temporal","property":property},
+            "trace":steps(&path("Next", xs)),
+        }),
+        &d.join("work"),
+    )
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn finite_prefix_can_end_before_or_on_the_accepting_sink() {
+    let c = model(
+        "Init == x = 99\nNext == IF x = 99 THEN x' = 0 ELSE x' = 1 - x\nProp == []((x = 0) => [](x = 0))",
+        "INIT Init NEXT Next PROPERTY Prop",
+    );
+    let xs = ["99", "0", "1", "0", "1"];
+    for n in [3, 4] {
+        assert_eq!(
+            prefix(&c, "Prop", &xs[..n]).unwrap(),
+            format!("TLC confirms that the prefix of {n} states violates Prop")
+        );
+    }
+    assert_eq!(
+        prefix(&c, "Prop", &xs),
+        Err(Failure::Refuted(
+            "state 4 already violates a temporal property (EarlierFailure)".into()
+        ))
+    );
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn finite_prefix_checks_other_properties_for_an_earlier_sink() {
+    let c = model(
+        r"Init == x = 0
+Next == x < 5 /\ x' = x + 1
+Early == []((x = 0) => [](x < 1))
+Late == []((x = 0) => [](x < 4))",
+        "INIT Init NEXT Next PROPERTY Early Late CHECK_DEADLOCK FALSE",
+    );
+    assert_eq!(
+        prefix(&c, "Late", &["0", "1", "2", "3", "4"]),
+        Err(Failure::Refuted(
+            "state 3 already violates a temporal property (EarlierFailure)".into()
+        ))
+    );
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn finite_prefix_checks_the_concrete_final_state_before_view_reduction() {
+    let c = model(
+        "Init == x = 0\nNext == x' = x + 1\nKey == IF x = 2 THEN 0 ELSE x
+Prop == []((x = 0) => [](x < 2))
+Other == []((x = 0) => [](x # 2))",
+        "INIT Init NEXT Next VIEW Key PROPERTY Prop Other",
+    );
+    assert_eq!(
+        prefix(&c, "Prop", &["0", "1", "2"]).unwrap(),
+        "TLC confirms that the prefix of 3 states violates Prop"
+    );
+    assert_eq!(
+        prefix(&c, "Prop", &["0", "1", "2", "3"]),
+        Err(Failure::Refuted(
+            "the prefix changes the state for a repeated VIEW (Repeated)".into()
+        ))
+    );
 }
 
 #[test]
@@ -765,9 +913,51 @@ Inv == x < 3";
     }
     let c = model(spec, CFG);
     assert_pass(&c.check(&report(&["0", "1", "2"], Some("Inv"))));
+    let end = ["0", "1", "2", "3"];
+    assert_fail(&c.check(&report(&end, None)), "state 4 has Invariant Inv");
+    assert_fail(
+        &c.check(&report(&["0"], Some("Missing"))),
+        "Missing is not an invariant",
+    );
     assert_fail(
         &c.check(&report(&["0", "1", "2", "3", "4"], None)),
         "state 4 violates Inv",
+    );
+    let ordered = model(
+        &format!("{spec}\nLater == x < 4"),
+        "INIT Init NEXT Next INVARIANT Inv Later",
+    );
+    let mut later = report(&end, Some("Later"));
+    assert_fail(&ordered.check(&later), "state 4 has Invariant Inv");
+    later["invariants_before_stop"] = json!([]);
+    assert_fail(&ordered.check(&later), "state 4 has Invariant Inv");
+
+    let initial = model(
+        &format!("{spec}\nFirst == x # 0"),
+        "INIT Init NEXT Next INVARIANT First Inv",
+    );
+    let mut at_init = report(&["0"], Some("Inv"));
+    assert_fail(&initial.check(&at_init), "state 1 has Invariant First");
+    at_init["invariants_before_stop"] = json!([]);
+    assert_pass(&initial.check(&at_init));
+
+    let error = model(
+        &format!("{spec}\nBad == 1 \\div (2 - x) >= 0"),
+        "INIT Init NEXT Next INVARIANT Bad Inv",
+    );
+    assert_fail(
+        &error.check(&report(&end[..3], Some("Inv"))),
+        "state 3 has Evaluation Bad",
+    );
+
+    let pruned = model(
+        &format!("{spec}\nBound == x < 2"),
+        "INIT Init NEXT Next INVARIANT Inv CONSTRAINT Bound",
+    );
+    assert_pass(&pruned.check(&report(&end[..3], Some("Inv"))));
+    assert_fail(
+        &pruned.check(&report(&end[..3], None)),
+        "state 3 violates CONSTRAINT",
     );
 }
 

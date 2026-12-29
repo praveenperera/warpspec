@@ -1312,17 +1312,18 @@ Reaches == <>(x = 3)
             &d.join("work"),
         )
     };
-    assert_eq!(
-        check("StaysLow", 3).unwrap(),
-        "TLC confirms that the prefix of 3 states violates StaysLow"
-    );
+    for len in [3, 4] {
+        assert_eq!(
+            check("StaysLow", len).unwrap(),
+            format!("TLC confirms that the prefix of {len} states violates StaysLow")
+        );
+    }
     for (property, len, why) in [
         (
             "StaysLow",
             2,
             "the prefix of 2 states does not violate StaysLow",
         ),
-        ("StaysLow", 4, "state 3 already violates StaysLow"),
         ("Reaches", 3, "TLC needs a cycle after it"),
         ("Init", 1, "Init is not a PROPERTY of the config"),
     ] {
@@ -1405,9 +1406,9 @@ Prop == [][](x = 0)
         check(hidden, cfg, &["0"]).unwrap(),
         "TLC confirms that the prefix of 1 state violates Prop"
     );
-    refuted(
-        check(hidden, cfg, &["0", "1"]),
-        "the prefix changes the state for a repeated VIEW",
+    assert_eq!(
+        check(hidden, cfg, &["0", "1"]).unwrap(),
+        "TLC confirms that the prefix of 2 states violates Prop"
     );
 
     // the model's constraints still bound the replay

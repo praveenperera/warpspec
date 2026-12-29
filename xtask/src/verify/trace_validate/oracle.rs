@@ -81,7 +81,10 @@ impl Oracle {
             |e: color_eyre::Report| Failure::Unavailable(Reason::Driver(format!("{e:#}")));
         let driver = Driver::new(self, model, work).map_err(unavailable)?;
         let walk = || driver.walk(&claim).map_err(unavailable);
-        if claim.failure.kind == Kind::PathOnly {
+        if matches!(
+            claim.failure.kind,
+            Kind::InvariantOverflow | Kind::SuccessorOverflow
+        ) {
             let (traits, result) = walk()?;
             return checked_path(traits, result).map(|_| claim.confirmed());
         }
@@ -145,7 +148,8 @@ enum Kind {
     Prefix,
     Deadlock,
     Arithmetic,
-    PathOnly,
+    InvariantOverflow,
+    SuccessorOverflow,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,7 +220,7 @@ pub(super) struct Claim {
     pub(super) failure: ReportedFailure,
     steps: Vec<Want>,
     back: Option<usize>,
-    closing: Option<String>,
+    closing: Option<Closing>,
     pub(super) continued: bool,
 }
 
@@ -230,7 +234,12 @@ impl TryFrom<&Counterexample> for Claim {
                     Witness::Invariant(n) => (Kind::Invariant, Some(n.clone())),
                     Witness::InvariantError(n) => (Kind::Evaluation, Some(n.clone())),
                     Witness::Deadlock => (Kind::Deadlock, None),
-                    Witness::Overflow { invariant, .. } => (Kind::PathOnly, invariant.clone()),
+                    Witness::Overflow {
+                        invariant: Some(n), ..
+                    } => (Kind::InvariantOverflow, Some(n.clone())),
+                    Witness::Overflow {
+                        invariant: None, ..
+                    } => (Kind::SuccessorOverflow, None),
                 };
                 Self {
                     failure: ReportedFailure { kind, name },
@@ -255,8 +264,8 @@ impl TryFrom<&Counterexample> for Claim {
                     .collect::<Result<_, _>>()?,
                 back: Some(lasso.loop_back()),
                 closing: Some(match &lasso.closing {
-                    Closing::Stutter => "Stuttering".into(),
-                    Closing::Named(n) => compact(n),
+                    Closing::Stutter => Closing::Stutter,
+                    Closing::Action(n) => Closing::Action(compact(n)),
                 }),
                 continued: false,
             },
@@ -299,7 +308,7 @@ struct Observed {
 pub(super) struct Trace {
     steps: Vec<Observed>,
     back: Option<usize>,
-    closing: Option<Vec<String>>,
+    closing: Option<Closing<Vec<String>>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -330,9 +339,27 @@ fn canonical<T: Eq>(states: &[T], back: Option<usize>) -> Option<Word<'_, T>> {
 
 impl Trace {
     fn matches(&self, claim: &Claim) -> bool {
+        if self.steps.is_empty() {
+            return false;
+        }
+        let (closing_labels, closing_label) = match (&self.closing, &claim.closing) {
+            (Some(Closing::Action(labels)), Some(Closing::Action(label))) => (labels, label),
+            (Some(Closing::Stutter), Some(Closing::Stutter)) | (None, None) => {
+                return self.back == claim.back
+                    && self.steps.len() == claim.steps.len()
+                    && self.steps.iter().zip(&claim.steps).all(|(step, want)| {
+                        step.state == want.state
+                            && want.label.as_ref().is_none_or(|l| step.labels.contains(l))
+                    });
+            }
+            (Some(Closing::Stutter), Some(Closing::Action(_)))
+            | (Some(Closing::Action(_)), Some(Closing::Stutter))
+            | (Some(_), None)
+            | (None, Some(_)) => return false,
+        };
         let got: Vec<_> = self.steps.iter().map(|s| &s.state).collect();
         let want: Vec<_> = claim.steps.iter().map(|s| &s.state).collect();
-        if self.steps.is_empty() || canonical(&got, self.back) != canonical(&want, claim.back) {
+        if canonical(&got, self.back) != canonical(&want, claim.back) {
             return false;
         }
         let matches_label = |index: usize, label: &str| {
@@ -342,9 +369,7 @@ impl Trace {
             let Some(back) = self.back else { return false };
             let offset = (index - self.steps.len()) % (self.steps.len() + 1 - back);
             if offset == 0 {
-                self.closing
-                    .as_ref()
-                    .is_some_and(|labels| labels.iter().any(|s| s == label))
+                closing_labels.iter().any(|s| s == label)
             } else {
                 self.steps[back - 1 + offset]
                     .labels
@@ -357,10 +382,7 @@ impl Trace {
             .iter()
             .enumerate()
             .all(|(i, s)| s.label.as_ref().is_none_or(|l| matches_label(i, l)))
-            && claim
-                .closing
-                .as_ref()
-                .is_none_or(|l| matches_label(claim.steps.len(), l))
+            && matches_label(claim.steps.len(), closing_label)
     }
 }
 
@@ -489,15 +511,15 @@ impl Claim {
             | Kind::Action
             | Kind::Deadlock
             | Kind::Arithmetic
-            | Kind::PathOnly => false,
+            | Kind::InvariantOverflow
+            | Kind::SuccessorOverflow => false,
         }
     }
 
     fn confirmed(&self) -> String {
         let n = self.steps.len();
         let name = self.failure.name.as_deref().unwrap_or_default();
-        let labels =
-            n - 1 + usize::from(self.closing.as_deref().is_some_and(|s| s != "Stuttering"));
+        let labels = n - 1 + usize::from(matches!(self.closing, Some(Closing::Action(_))));
         match self.failure.kind {
             Kind::Action => format!("TLC confirms the last step of {n} states violates {name}"),
             Kind::Prefix => format!(
@@ -510,7 +532,8 @@ impl Claim {
             | Kind::Deadlock
             | Kind::Temporal
             | Kind::Arithmetic
-            | Kind::PathOnly => {
+            | Kind::InvariantOverflow
+            | Kind::SuccessorOverflow => {
                 format!("TLC replays all {n} states; {labels}/{labels} action names checked")
             }
         }
@@ -652,6 +675,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stutter_cannot_supply_a_finite_action() {
+        let state = Values::from([("x".into(), Printed::parse("0").unwrap())]);
+        let trace = Trace {
+            steps: vec![Observed {
+                state: state.clone(),
+                labels: vec![],
+            }],
+            back: Some(1),
+            closing: Some(Closing::Stutter),
+        };
+        let mut claim = Claim {
+            failure: ReportedFailure {
+                kind: Kind::Temporal,
+                name: Some("Live".into()),
+            },
+            steps: vec![Want {
+                state: state.clone(),
+                label: None,
+            }],
+            back: Some(1),
+            closing: Some(Closing::Stutter),
+            continued: false,
+        };
+        assert!(trace.matches(&claim));
+        claim.closing = Some(Closing::Action("Stuttering".into()));
+        assert!(!trace.matches(&claim));
+        claim.closing = Some(Closing::Stutter);
+        claim.steps.push(Want {
+            state,
+            label: Some("Stuttering".into()),
+        });
+        claim.back = Some(2);
+        assert!(!trace.matches(&claim));
+    }
+
+    #[test]
     fn exact_history_match_needs_no_walk_but_an_unattributed_lasso_does() {
         let traits = ModelTraits {
             dependency: Dependency::History,
@@ -667,7 +726,7 @@ mod tests {
                 label: None,
             }],
             back: Some(1),
-            closing: Some("Stuttering".into()),
+            closing: Some(Closing::Stutter),
             continued: false,
         };
         let search = |name: Option<&str>, traits| Search::Failed {
@@ -681,7 +740,7 @@ mod tests {
                     labels: vec![],
                 }],
                 back: Some(1),
-                closing: Some(vec!["Stuttering".into()]),
+                closing: Some(Closing::Stutter),
             }),
             traits,
         };

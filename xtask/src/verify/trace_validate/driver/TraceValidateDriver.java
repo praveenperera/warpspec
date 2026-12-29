@@ -93,14 +93,23 @@ public final class TraceValidateDriver {
         System.exit(0);
     }
 
-    enum Kind { Invariant, Evaluation, Initial, Action, Temporal, Prefix, Deadlock, Arithmetic, PathOnly }
+    enum Kind { Invariant, Evaluation, Initial, Action, Temporal, Prefix, Deadlock, Arithmetic,
+                InvariantOverflow, SuccessorOverflow }
     record Failure(Kind kind, String name) {
         boolean missingInvariant(ITool tool) {
-            return kind == Kind.Evaluation && (tool == null || !Arrays.asList(tool.getInvNames()).contains(name));
+            return (kind == Kind.Evaluation || kind == Kind.InvariantOverflow)
+                    && (tool == null || !Arrays.asList(tool.getInvNames()).contains(name));
         }
     }
     record Step(Map<String, String> state, List<String> labels) {}
-    record Trace(List<Step> steps, Integer back, List<String> closing) {}
+    enum ClosingKind { Stutter, Action }
+    record Closing<T>(ClosingKind kind, T action) {
+        Closing {
+            if (kind == null || (kind == ClosingKind.Action) != (action != null))
+                throw new IllegalArgumentException("invalid closing step");
+        }
+    }
+    record Trace(List<Step> steps, Integer back, Closing<List<String>> closing) {}
     enum Dependency { Pure, History, External }
     record Traits(Dependency dependency, boolean reduced_search) {}
     sealed interface InitialCandidate {}
@@ -154,7 +163,7 @@ public final class TraceValidateDriver {
         private Failure failure;
         private final Set<Failure> continued = new LinkedHashSet<>();
         private Integer back;
-        private List<String> closing;
+        private Closing<List<String>> closing;
         private String backLocation;
         private boolean success;
         private boolean initializing;
@@ -172,7 +181,7 @@ public final class TraceValidateDriver {
                 }
                 case EC.TLC_STATE_PRINT3 -> {
                     back = (int) args[1] - 1;
-                    closing = List.of("Stuttering");
+                    closing = new Closing<>(ClosingKind.Stutter, null);
                 }
                 case EC.TLC_BACK_TO_STATE -> {
                     back = Integer.valueOf((String) args[0]);
@@ -242,8 +251,9 @@ public final class TraceValidateDriver {
                 failure = new Failure(failure.kind, tool.getImpliedTemporals()[0].getNameOfDefault());
             }
             if (backLocation != null && tool != null) {
-                closing = Arrays.stream(tool.getActions()).filter(a -> a.getLocation().equals(backLocation))
+                var names = Arrays.stream(tool.getActions()).filter(a -> a.getLocation().equals(backLocation))
                         .flatMap(a -> labels(a).stream()).distinct().toList();
+                closing = new Closing<>(ClosingKind.Action, names);
             }
             if (!EC.isKnownCode(ec) || ec == EC.GENERAL || ec == EC.UNKNOWN) {
                 failure = null;
@@ -300,7 +310,7 @@ public final class TraceValidateDriver {
             for (int i = 0; i < init.size(); i++) pending.add(init.elementAt(i).pred);
             if (tool.getNextStateSpec() != null) pending.add(tool.getNextStateSpec().pred);
             for (var group : List.of(tool.getInvariants(), tool.getImpliedInits(), tool.getImpliedActions(),
-                    tool.getTemporals(), tool.getImpliedTemporals())) {
+                    tool.getTemporals(), tool.getImpliedTemporals(), tool.getPostConditionSpecs())) {
                 for (var action : group) pending.add(action.pred);
             }
             Collections.addAll(pending, tool.getModelConstraints());
@@ -309,13 +319,18 @@ public final class TraceValidateDriver {
             if (tool.getViewSpec() != null) pending.add(tool.getViewSpec());
             var config = tool.getModelConfig();
             for (String name : List.of(config.getSpec(), config.getInit(), config.getNext(),
-                    config.getView(), config.getSymmetry())) {
+                    config.getView(), config.getSymmetry(), config.getAlias(), config.getPeriodic(), config.getRLReward())) {
                 if (!name.isEmpty() && root(name)) return Dependency.External;
             }
             for (var names : List.of(config.getProperties(), config.getInvariants(),
-                    config.getConstraints(), config.getActionConstraints())) {
+                    config.getConstraints(), config.getActionConstraints(), config.getPostConditions(), config.getPossible())) {
                 for (int i = 0; i < names.size(); i++)
                     if (root(names.elementAt(i).toString())) return Dependency.External;
+            }
+            if (externalOverrides(config.getOverrides())) return Dependency.External;
+            for (var replacements : config.getModOverrides().values()) {
+                if (!(replacements instanceof Map<?, ?> overrides) || externalOverrides(overrides))
+                    return Dependency.External;
             }
             while (!pending.isEmpty()) {
                 var node = pending.pop();
@@ -349,6 +364,12 @@ public final class TraceValidateDriver {
             String key = literal.getRep().toString();
             return !key.startsWith("s:") && !Set.of("level", "distinct", "generated", "diameter",
                     "initial", "queue", "all", "all:named", "action", "behavior").contains(key);
+        }
+
+        private boolean externalOverrides(Map<?, ?> overrides) {
+            for (var replacement : overrides.values())
+                if (!(replacement instanceof String name) || root(name)) return true;
+            return false;
         }
 
         private boolean root(String name) {
@@ -518,7 +539,7 @@ public final class TraceValidateDriver {
             return true;
         }
     }
-    record Request(Failure failure, List<Want> steps, Integer back, String closing, boolean continued) {}
+    record Request(Failure failure, List<Want> steps, Integer back, Closing<String> closing, boolean continued) {}
     enum Fault { Initial, Transition, Repeated, Label, Constraint, EarlierFailure, DifferentFailure,
                  NoFailure, NotDeadlocked, Deadlock, Loop, UnfairLoop, Property }
     enum Status { Confirms, Contradicts, Unknown }
@@ -640,17 +661,20 @@ public final class TraceValidateDriver {
                     switch (want.failure.kind) {
                         case Temporal -> { }
                         case Prefix -> {
-                            if (tool.getViewSpec() != null && !step.state.equals(want.steps.get(prior).state))
+                            if (!last && tool.getViewSpec() != null && !step.state.equals(want.steps.get(prior).state))
                                 throw new Contradiction(Fault.Repeated, "the prefix changes the state for a repeated VIEW");
                         }
                         case Action -> {
                             if (!last) throw repeated(i, prior);
                         }
-                        case Invariant, Evaluation, Initial, Deadlock, Arithmetic, PathOnly -> throw repeated(i, prior);
+                        case Invariant, Evaluation, Initial, Deadlock, Arithmetic, InvariantOverflow,
+                                SuccessorOverflow -> throw repeated(i, prior);
                     }
                 }
-                if (last && want.failure.kind == Kind.PathOnly && (retained || want.failure.name != null)) return;
-                Failure failed = checkState(prev, cur, prior == null);
+                String stopBefore = last && want.failure.kind == Kind.InvariantOverflow ? want.failure.name : null;
+                Failure failed = prior == null ? checkInvariants(cur, prev == null, stopBefore) : null;
+                if (failed == null && stopBefore != null) return;
+                if (failed == null) failed = checkImplied(prev, cur);
                 if (failed != null) {
                     if (!last) throw new Contradiction(Fault.EarlierFailure,
                             "state " + (i + 1) + " violates " + failed.name + " before the end of the trace");
@@ -671,7 +695,8 @@ public final class TraceValidateDriver {
                 }
                 case Temporal -> lasso(prev);
                 case Prefix -> prefix();
-                case Arithmetic, PathOnly -> throw new IllegalStateException("unexpected walk endpoint");
+                case SuccessorOverflow -> { }
+                case Arithmetic, InvariantOverflow -> throw new IllegalStateException("unexpected walk endpoint");
                 case Evaluation -> throw new Contradiction(Fault.NoFailure,
                         "TLC evaluates " + want.failure.name + " in state " + n + " without error");
                 case Action, Initial, Invariant -> throw new Contradiction(Fault.NoFailure,
@@ -684,19 +709,25 @@ public final class TraceValidateDriver {
             return new Contradiction(Fault.Repeated, "state " + (index + 1) + " repeats state " + (prior + 1));
         }
 
-        private Failure checkState(TLCState prev, TLCState cur, boolean unseen) {
-            for (int j = 0; unseen && j < tool.getInvariants().length; j++) {
+        private Failure checkInvariants(TLCState cur, boolean initial, String stopBefore) {
+            for (int j = 0; j < tool.getInvariants().length; j++) {
                 String name = tool.getInvNames()[j];
+                if (name.equals(stopBefore)) return null;
                 try {
                     if (tool.isValid(tool.getInvariants()[j], cur)) continue;
                     var failure = new Failure(Kind.Invariant, name);
-                    if (!want.continued || failure.equals(want.failure)) return failure;
-                    if (prev != null) break;
+                    if (!want.continued || failure.equals(want.failure) || (!initial && stopBefore != null))
+                        return failure;
+                    if (!initial) break;
                 } catch (EvalException | TLCRuntimeException | FingerprintException e) {
                     requireEvaluationError(e);
                     return new Failure(Kind.Evaluation, name);
                 }
             }
+            return null;
+        }
+
+        private Failure checkImplied(TLCState prev, TLCState cur) {
             var implied = prev == null ? tool.getImpliedInits() : tool.getImpliedActions();
             var names = prev == null ? tool.getImpliedInitNames() : tool.getImpliedActNames();
             for (int j = 0; j < implied.length; j++) {
@@ -728,21 +759,25 @@ public final class TraceValidateDriver {
             if (tool.getModelConfig().getCheckDeadlock() && !hasSuccessor(last))
                 throw new Contradiction(Fault.Deadlock, "lasso state " + path.size() + " has no successor");
             var target = want.steps.get(back).state;
-            if (want.closing.equals("Stuttering")) {
-                if (!target.equals(want.steps.get(path.size() - 1).state))
-                    throw new Contradiction(Fault.Loop, "the closing step does not stutter");
-            } else {
-                var next = successor(last, new Want(target, want.closing),
-                        "the closing step " + path.size() + " -> " + want.back);
-                try {
-                    if (!tool.isInActions(last, next))
-                        throw new Contradiction(Fault.Constraint, "the closing step violates the ACTION_CONSTRAINT");
-                } catch (EvalException | TLCRuntimeException | FingerprintException e) {
-                    requireEvaluationError(e);
-                    throw new Contradiction(Fault.Constraint, "closing step ACTION_CONSTRAINT evaluation failed");
+            switch (want.closing.kind) {
+                case Stutter -> {
+                    if (!target.equals(want.steps.get(path.size() - 1).state))
+                        throw new Contradiction(Fault.Loop, "the closing step does not stutter");
                 }
-                var failed = checkState(last, next, false);
-                if (failed != null) throw new Contradiction(Fault.DifferentFailure, "the closing step violates " + failed.name);
+                case Action -> {
+                    var next = successor(last, new Want(target, want.closing.action),
+                            "the closing step " + path.size() + " -> " + want.back);
+                    try {
+                        if (!tool.isInActions(last, next))
+                            throw new Contradiction(Fault.Constraint, "the closing step violates the ACTION_CONSTRAINT");
+                    } catch (EvalException | TLCRuntimeException | FingerprintException e) {
+                        requireEvaluationError(e);
+                        throw new Contradiction(Fault.Constraint, "closing step ACTION_CONSTRAINT evaluation failed");
+                    }
+                    var failed = checkImplied(last, next);
+                    if (failed != null)
+                        throw new Contradiction(Fault.DifferentFailure, "the closing step violates " + failed.name);
+                }
             }
             for (var fairness : tool.getTemporals()) {
                 if (!live(fairness).evalOnLasso(tool, path, back, 0)) throw new Contradiction(Fault.UnfairLoop, "the lasso is not a fair behavior");
@@ -762,9 +797,10 @@ public final class TraceValidateDriver {
                 var next = new HashSet<TBGraphNode>();
                 for (var node : nodes) {
                     if (!node.isConsistent(path.get(i), tool)) continue;
+                    if (node.isAccepting()) return i + 1;
                     for (int j = 0; j < node.nextSize(); j++) {
                         var child = node.nextAt(j);
-                        if (child.isAccepting() && child.isConsistent(path.get(i), tool)) return i + 1;
+                        if (i + 1 == path.size() && child.isAccepting()) return i + 1;
                         next.add(child);
                     }
                 }
@@ -785,9 +821,11 @@ public final class TraceValidateDriver {
 
         private void prefix() throws Exception {
             var properties = tool.getImpliedTemporals();
+            int end = finiteFailure();
+            if (end != 0 && end < path.size()) throw new Contradiction(Fault.EarlierFailure,
+                    "state " + end + " already violates a temporal property");
             for (var property : properties) {
                 if (!property.getNameOfDefault().equals(want.failure.name)) continue;
-                int end = finiteFailure();
                 if (end != 0 && properties.length > 1) {
                     var expression = live(property);
                     if (expression.containAction())
@@ -798,8 +836,6 @@ public final class TraceValidateDriver {
                     if (firstAcceptance(new TBGraph(formula)) != end) end = 0;
                 }
                 if (end == path.size()) return;
-                if (end != 0) throw new Contradiction(Fault.EarlierFailure,
-                        "state " + end + " already violates " + want.failure.name);
                 throw new Contradiction(Fault.Property, "the prefix of " + path.size()
                         + " states does not violate " + want.failure.name + "; TLC needs a cycle after it");
             }
