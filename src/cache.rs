@@ -596,12 +596,31 @@ fn hit(
     Ok(None)
 }
 
-/// Backfills `.wsmeta` for the current on-disk `.wscode` under the shared publication lock so a
-/// concurrent reader that saw an older `.wscode` never overwrites metadata with a stale checksum
-fn sync_jit_meta(root: &Path, key: &Key, m: &VerifiedModule, package: &CompiledPackage) -> bool {
+/// Backfills `.wsmeta` for the current on-disk `.wscode` under the shared publication lock when
+/// metadata is missing or does not match `loaded_wscode_bytes`. Skips `publish.lock` and a second
+/// `.wscode` read/decode on the common warm-hit path where `.wsmeta` already matches the loaded
+/// image
+fn sync_jit_meta(
+    root: &Path,
+    key: &Key,
+    m: &VerifiedModule,
+    package: &CompiledPackage,
+    loaded_wscode_bytes: &[u8],
+) -> bool {
     let Ok(_lock) = lock(root, false) else {
         return false;
     };
+    let loaded_sha: [u8; 32] = Sha256::digest(loaded_wscode_bytes).into();
+    if let Ok(meta_bytes) = read_meta_bytes(root, key)
+        && let Some(cached) = decode_meta(key, &meta_bytes)
+        && cached.wscode_sha256 == loaded_sha
+    {
+        let dir = CacheDir::under(root, "v1/meta");
+        if let Ok(file) = dir.open_regular(format!("{key}.wsmeta")) {
+            warpspec_cachefile::touch_if_stale(&file);
+        }
+        return false;
+    }
     let Ok(_publish) = lock_publish(root) else {
         return false;
     };
@@ -659,8 +678,8 @@ fn lookup(
     package: &CompiledPackage,
     include_traced: bool,
 ) -> Result<Lookup> {
-    if let Some((artifact, _bytes)) = hit(root, key, m, include_traced)? {
-        let wrote_meta = sync_jit_meta(root, key, m, package);
+    if let Some((artifact, bytes)) = hit(root, key, m, include_traced)? {
+        let wrote_meta = sync_jit_meta(root, key, m, package, &bytes);
         return Ok(Lookup::Hit {
             artifact,
             wrote_meta,
@@ -1448,9 +1467,15 @@ impl Keyed<'_> {
         if !store.limits.keeps_images() {
             return None;
         }
-        let (artifact, _wscode_bytes) =
+        let (artifact, wscode_bytes) =
             hit(&store.root, &self.code_key, self.module, require_traced).ok()??;
-        let wrote_meta = sync_jit_meta(&store.root, &self.code_key, self.module, self.package);
+        let wrote_meta = sync_jit_meta(
+            &store.root,
+            &self.code_key,
+            self.module,
+            self.package,
+            &wscode_bytes,
+        );
         if wrote_meta {
             store.limits.trim(&store.root);
         }
@@ -2547,39 +2572,45 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                 let traced =
                     warpspec_cranelift::TracedImage::compile(module, module.meta.runtime).unwrap();
 
-                // compute the exact upgraded image size so we can verify budgets that fit the
-                // upgraded image alone (without its paired metadata) preserve the original pair
+                // compute the exact upgraded image + metadata pair size (metadata encodes the new
+                // SHA-256 as JSON integers, so its byte length can differ from bare_meta_bytes)
                 let upgraded_probe = bare.model.with_traced(traced.clone()).unwrap();
-                let upgraded_probe_len = Artifact {
+                let upgraded_probe_bytes = Artifact {
                     model: upgraded_probe,
                     live: bare.live,
                 }
                 .encode(key.bytes())
-                .unwrap()
-                .len();
-                let image_only_budget =
-                    make_store(Some(CacheLimit::Bytes(upgraded_probe_len as u64)));
-                assert!(!image_only_budget.persist_traced(&key, traced.clone(), Some(&package)));
-                assert_eq!(std::fs::read(&code_path).unwrap(), bare_bytes);
-                assert_eq!(std::fs::read(&meta_path).unwrap(), bare_meta_bytes);
-                assert!(matches!(
-                    image_only_budget
-                        .input_key(&input, plan)
-                        .unwrap()
-                        .warm_jit(&input, CompileOptions::default()),
-                    WarmLookup::Hit(_)
-                ));
+                .unwrap();
+                let upgraded_probe_len = upgraded_probe_bytes.len();
+                let upgraded_meta_probe_len = build_jit_meta(&key, &package, &upgraded_probe_bytes)
+                    .expect("upgraded metadata")
+                    .len();
+                let exact_pair_bytes = (upgraded_probe_len + upgraded_meta_probe_len) as u64;
+
+                // both an image-only budget and a budget 1 byte short of the combined upgraded
+                // pair must refuse the upgrade without touching the usable original pair
+                for limit in [upgraded_probe_len as u64, exact_pair_bytes - 1] {
+                    let tight = make_store(Some(CacheLimit::Bytes(limit)));
+                    assert!(!tight.persist_traced(&key, traced.clone(), Some(&package)));
+                    assert_eq!(std::fs::read(&code_path).unwrap(), bare_bytes);
+                    assert_eq!(std::fs::read(&meta_path).unwrap(), bare_meta_bytes);
+                    assert!(matches!(
+                        tight
+                            .input_key(&input, plan)
+                            .unwrap()
+                            .warm_jit(&input, CompileOptions::default()),
+                        WarmLookup::Hit(_)
+                    ));
+                }
 
                 // corrupting .wscode makes persist_traced fail cleanly without panicking
                 std::fs::write(&code_path, b"truncated").unwrap();
                 assert!(!store.persist_traced(&key, traced.clone(), Some(&package)));
                 std::fs::write(&code_path, &bare_bytes).unwrap();
 
-                // a budget equal to the exact combined upgraded pair (image + metadata) succeeds
-                // and keeps both files after trim
-                let exact_pair_store = make_store(Some(CacheLimit::Bytes(
-                    (upgraded_probe_len + bare_meta_bytes.len()) as u64,
-                )));
+                // a budget equal to the exact combined upgraded pair (image + upgraded metadata)
+                // succeeds and keeps both files after trim
+                let exact_pair_store = make_store(Some(CacheLimit::Bytes(exact_pair_bytes)));
                 assert!(exact_pair_store.persist_traced(&key, traced.clone(), Some(&package)));
                 let upgraded_bytes = std::fs::read(&code_path).unwrap();
                 let upgraded_meta_bytes = std::fs::read(&meta_path).unwrap();
