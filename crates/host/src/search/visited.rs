@@ -52,6 +52,7 @@ pub(crate) enum Admitted {
 }
 
 /// A discovery can supply failure evidence even when it cannot enter the queue
+#[must_use = "finish the admission before continuing the search"]
 pub(super) enum Pending {
     Stored(Admitted),
     PastSlots,
@@ -63,6 +64,10 @@ impl Pending {
             Self::Stored(admitted) => *admitted,
             Self::PastSlots => Admitted::New,
         }
+    }
+
+    pub(super) fn into_failed_admission(self) -> Admitted {
+        self.admission()
     }
 
     /// A passing state needs a slot before the search can take another step

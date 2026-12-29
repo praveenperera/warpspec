@@ -110,3 +110,148 @@ fn the_initial_state_beyond_the_limit_can_fail() {
         assert_report(backend, code, v, &Tlc::Violated("Inv", &[json!({"x":3})]));
     }
 }
+
+fn check_reduced(
+    name: &str,
+    body: &str,
+    reduction: &str,
+    storage: &[&str],
+    slots: u64,
+    trace: &[Value],
+    counts: Option<(u64, u64, u64)>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        name,
+        &format!("---- MODULE {name} ----\n{body}\n====\n"),
+        &format!("INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{reduction}\n"),
+    );
+    for backend in EVERY_BACKEND {
+        let at = format!("{name} {backend} {storage:?}");
+        let run = |limit: u64| {
+            let mut flags: Vec<_> = storage.iter().copied().map(String::from).collect();
+            flags.extend(["--slots".into(), limit.to_string()]);
+            check(&tla, &cfg, backend, &flags)
+        };
+        if backend == "interp" && !storage.is_empty() {
+            let (code, v) = run(slots);
+            assert_compact_refused(&at, code, v);
+            continue;
+        }
+        let required = if backend == "interp" {
+            slots + 1
+        } else {
+            slots
+        };
+        let (code, v) = run(required);
+        let v = assert_report(&at, code, v, &Tlc::Violated("Inv", trace));
+        if let Some(counts) = counts {
+            assert_eq!(stopped_counts(&v), counts, "{at}: {v}");
+        }
+        let (code, v) = run(required - 1);
+        assert_full(&at, code, &v);
+    }
+}
+
+fn assert_compact_refused(at: &str, code: Option<i32>, v: Value) {
+    let v = assert_report(at, code, v, &Tlc::Refused);
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], "runner", "{at}: {v}");
+    assert!(
+        v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null(),
+        "{at}: {v}"
+    );
+}
+
+#[test]
+fn view_replay_checks_the_first_state_past_the_slot_limit() {
+    let model =
+        |steps: &str| format!("EXTENDS Naturals\nVARIABLE x\n{steps}\nView == x\nInv == x # 3");
+    check_reduced(
+        "ViewInit",
+        &model("Init == x \\in 1..3\nNext == UNCHANGED x"),
+        "VIEW View",
+        &[],
+        2,
+        &[json!({"x": 3})],
+        None,
+    );
+    check_reduced(
+        "ViewLevel",
+        &model("Init == x = 0\nNext == x = 0 /\\ x' \\in 1..3"),
+        "VIEW View",
+        &[],
+        3,
+        &[json!({"x": 0}), json!({"x": 3})],
+        Some((4, 4, 2)),
+    );
+    let trace: Vec<_> = (0..=5).map(|x| json!({"x": x})).collect();
+    check_reduced(
+        "ViewSlotsFull",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 9 /\\ x' = x + 1\nView == x\nInv == x < 5",
+        "VIEW View",
+        &[],
+        5,
+        &trace,
+        Some((6, 6, 6)),
+    );
+}
+
+#[test]
+fn symmetry_replay_checks_the_first_state_past_the_slot_limit() {
+    let model = |steps: &str| {
+        format!(
+            "EXTENDS Naturals, TLC\nCONSTANTS a, b\nVARIABLES x, y\n{steps}\nSym == Permutations({{a, b}})\nInv == y # 3"
+        )
+    };
+    let cfg = "CONSTANTS a = a b = b\nSYMMETRY Sym";
+    let state = |y| json!({"x": "a", "y": y});
+    for (storage, slots) in [(&[][..], 3), (&["--compact", "16"], 2)] {
+        check_reduced(
+            "SymInit",
+            &model("Init == x = a /\\ y \\in 1..3\nNext == UNCHANGED <<x, y>>"),
+            cfg,
+            storage,
+            2,
+            &[state(3)],
+            None,
+        );
+        check_reduced(
+            "SymLevel",
+            &model("Init == x = a /\\ y = 0\nNext == y = 0 /\\ x' = a /\\ y' \\in 1..3"),
+            cfg,
+            storage,
+            slots,
+            &[state(0), state(3)],
+            Some((4, 4, 2)),
+        );
+    }
+}
+
+#[test]
+fn continued_replay_does_not_apply_a_level_limit_to_the_whole_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "ContinueCompactSlots",
+        "---- MODULE ContinueCompactSlots ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x # 3\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let trace: Vec<_> = (0..=3).map(|x| json!({"x": x})).collect();
+    for backend in EVERY_BACKEND {
+        let flags = ["--continue", "--compact", "16", "--slots", "2"].map(String::from);
+        let (code, v) = check(&tla, &cfg, backend, &flags);
+        if backend == "interp" {
+            assert_compact_refused(backend, code, v);
+            continue;
+        }
+        let v = assert_report(backend, code, v, &Tlc::Violated("Inv", &trace));
+        assert_eq!(stopped_counts(&v), (4, 4, 4), "{backend}: {v}");
+        let events = v["violations"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{backend}: {v}");
+        assert_eq!(events[0]["name"], "Inv", "{backend}: {v}");
+        assert_eq!(events[0]["states"], 1, "{backend}: {v}");
+        assert_eq!(events[0]["trace"], v["trace"], "{backend}: {v}");
+    }
+}

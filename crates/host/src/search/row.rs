@@ -755,9 +755,8 @@ pub(super) fn ordered_row<P: Spec>(
                             return true;
                         };
                         let kept_ord = log.kept;
-                        // copy zero already failed, so the search will never enqueue it
                         let admitted = match seen.admit_for_check(table, mode, *b.state) {
-                            Ok(pending) => pending.admission(),
+                            Ok(pending) => pending.into_failed_admission(),
                             Err(error) => {
                                 stop = Some(RowStop::Storage(error));
                                 return true;
