@@ -162,6 +162,51 @@ P == {predicate}"
 }
 
 #[test]
+fn initial_property_effects_stay_out_of_simulated_behaviors() {
+    let run = |predicate: &str| {
+        let report = Model::new(
+            &format!(
+                r"VARIABLE x
+Init == x = 0 /\ TLCSet(1, 0) /\ PrintT(x)
+Next == UNCHANGED x
+Inv == TLCGet(1) = 0
+P == IF x = 0 THEN TLCSet(1, 1) /\ PrintT(42) /\ {predicate} ELSE FALSE"
+            ),
+            "INVARIANT Inv\nPROPERTY P",
+        )
+        .walk();
+        assert_eq!(report.prints.values(), [["0"]]);
+        report
+    };
+    let passed = run("TLCGet(1) = 1");
+    assert_eq!(passed.verdict, Verdict::Passed);
+    assert_eq!(
+        (passed.stats.states_generated, passed.stats.traces_completed),
+        (26, 5)
+    );
+    let violated = run("x # 0");
+    assert_eq!(
+        violated.verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::Initial,
+            property: "P".into()
+        }
+    );
+    let error = run(r"1 \div x = 1");
+    assert!(matches!(error.verdict, Verdict::InitPropertyError { .. }));
+    for report in [violated, error] {
+        assert_eq!(
+            (report.stats.states_generated, report.stats.traces_completed),
+            (1, 0)
+        );
+        assert_eq!(
+            report.trace.unwrap().json["trace"][0]["vars"],
+            json!({"x": 0})
+        );
+    }
+}
+
+#[test]
 fn sim_props_reports_the_retained_violation_tlc_misses() {
     let model = Model::new(
         r"VARIABLE x

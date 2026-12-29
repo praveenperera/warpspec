@@ -364,6 +364,34 @@ pub(crate) fn raised_name(fault: Option<Fault>) -> Option<RaisedKind> {
     crate::generated::Raised::of(fault).map(crate::generated::Raised::kind)
 }
 
+pub(crate) enum PredicateFault {
+    Raised(Option<RaisedKind>),
+    Trap(Option<warpspec_abi::TrapReason>),
+}
+
+impl From<Option<Fault>> for PredicateFault {
+    fn from(fault: Option<Fault>) -> Self {
+        match fault {
+            Some(Fault::Overflow) => Self::Trap(None),
+            Some(Fault::Trap(reason)) => Self::Trap(Some(reason)),
+            other => Self::Raised(raised_name(other)),
+        }
+    }
+}
+
+impl PredicateFault {
+    pub(crate) fn initial<P: Spec>(s: &P::St, code: u32) -> Self {
+        AtomRaised { on: AtomOn::State(*s), code }.fault::<P>().into()
+    }
+
+    pub(crate) fn raised<P: Spec>(self, base: usize, code: u32) -> Result<Option<RaisedKind>> {
+        match self {
+            Self::Raised(raised) => Ok(raised),
+            Self::Trap(reason) => Err(atom_trap_stop::<P>(base, code, reason)),
+        }
+    }
+}
+
 /// The name of the liveness atom `code` (1-based) past the first `base` atoms.
 pub(crate) fn atom_name<P: Spec>(base: usize, code: u32) -> &'static str {
     P::meta()
@@ -1061,14 +1089,19 @@ pub fn simulator_init_property<P: Spec>(mode: CheckMode) -> Result<Option<(P::St
         return Ok(None);
     }
     let mut bits = vec![0u64; crate::fair::words(live.state_atoms)];
-    for s in P::init() {
-        match eval_init_props::<P>(s, &mut bits) {
-            InitPropCheck::Holds => {}
-            InitPropCheck::Violated(k) => return Ok(Some((*s, k))),
-            InitPropCheck::Error(code) => atom_error::<P>(0, code, true)?,
+    crate::rt::rehearse(|| {
+        for s in P::init() {
+            match eval_init_props::<P>(s, &mut bits) {
+                InitPropCheck::Holds => {}
+                InitPropCheck::Violated(k) => return Ok(Some((*s, k))),
+                InitPropCheck::Error(code) => {
+                    PredicateFault::initial::<P>(s, code).raised::<P>(0, code)?;
+                    atom_error::<P>(0, code, true)?;
+                }
+            }
         }
-    }
-    Ok(None)
+        Ok(None)
+    })
 }
 
 /// Checks Init's states in TLC's order with effects rehearsed (no lasting side effects).

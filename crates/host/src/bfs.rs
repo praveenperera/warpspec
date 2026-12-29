@@ -622,17 +622,17 @@ mod tests {
         OverflowAction, SpecMeta,
     };
 
-    /// `[][A]_v` hits `Fault::Overflow` on the step `0 -> 1`
-    struct ActionPropOverflow;
+    struct PropOverflow<const INITIAL: bool>;
+    type ActionPropOverflow = PropOverflow<false>;
 
-    impl Spec for ActionPropOverflow {
+    impl<const INITIAL: bool> Spec for PropOverflow<INITIAL> {
         const W: usize = 1;
         const LIVE: bool = true;
         type St = [u64; 1];
         type Fp = u64;
 
         fn meta() -> &'static SpecMeta {
-            static META: SpecMeta = SpecMeta {
+            const META: SpecMeta = SpecMeta {
                 name: "action_prop_overflow",
                 code: ModelCode::Generated(b"action_prop_overflow"),
                 check_deadlock: false,
@@ -666,7 +666,15 @@ mod tests {
                 runtime: None,
                 labels_each_copy: true,
             };
-            &META
+            static INIT: SpecMeta = SpecMeta {
+                name: "init_prop_overflow",
+                code: ModelCode::Generated(b"init_prop_overflow"),
+                live: LiveMeta {
+                    state_atoms: 1, step_atoms: 0, init: &[("Prop", 0)], action: &[], ..META.live
+                },
+                ..META
+            };
+            if INITIAL { &INIT } else { &META }
         }
 
         fn init() -> &'static [Self::St] {
@@ -725,15 +733,16 @@ mod tests {
         }
 
         fn live_init(_: &Self::St, _: &mut [u64]) -> Option<u32> {
-            None
+            INITIAL.then_some(1)
         }
 
         fn step_fault(s: &Self::St, t: &Self::St) -> u32 {
             if s[0] == 0 && t[0] == 1 { warpspec_abi::FAULT_OVERFLOW } else { 0 }
         }
 
-        fn atom_fault(s: &Self::St, t: &Self::St, _: u32) -> u32 {
-            Self::step_fault(s, t)
+        fn atom_fault(s: &Self::St, t: &Self::St, k: u32) -> u32 {
+            assert_eq!(k, 0);
+            if INITIAL { warpspec_abi::FAULT_OVERFLOW } else { Self::step_fault(s, t) }
         }
 
         fn decode_var(s: &Self::St, _: usize) -> Result<crate::trace::Val> {
@@ -785,6 +794,17 @@ mod tests {
         fn decode_overflow_var(_: &Self::St, _: PrunedChecks, _: usize) -> Result<crate::trace::Val> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn simulation_stops_on_initial_property_encoding_overflow() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let args = args("init_prop_overflow");
+        let sim = crate::simulate::SimArgs { num_traces: 1, depth: 1, seed: Some(1), replay: None, refuse_draws: false };
+        let err = crate::generated::Simulate { args: &args, threads: 1, sim: &sim }.run::<PropOverflow<true>>().unwrap_err();
+        let stop = err.downcast_ref::<HostStop>().unwrap_or_else(|| panic!("expected HostStop, got {err:#}"));
+        assert_eq!(stop.reason, StopReason::LivenessAtomOverflow);
+        assert_eq!(stop.atom.as_deref(), Some("Prop"));
     }
 
     #[test]

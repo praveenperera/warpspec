@@ -516,17 +516,23 @@ fn walk<'a>(
     }
 
     if mode.retained_init_properties() && !props.init_props.is_empty() {
-        for state in init_states.iter() {
-            let mut checks = SimInit {
-                m,
-                props: &props,
-                state,
-            };
-            let (k, breach) = match checks.initial_properties() {
-                Ok(()) => continue,
-                Err(SimFail::Property(k, breach)) => (k, breach),
-                Err(SimFail::Fault(f)) => return Err(stop_without_verdict(f)),
-                Err(SimFail::Constraint(..) | SimFail::Invariant(..)) => {
+        let failure = rehearse_initial_properties(m, || {
+            init_states.iter().find_map(|state| {
+                SimInit {
+                    m,
+                    props: &props,
+                    state,
+                }
+                .initial_properties()
+                .err()
+                .map(|failure| (state, failure))
+            })
+        });
+        if let Some((state, failure)) = failure {
+            let (k, breach) = match failure {
+                SimFail::Property(k, breach) => (k, breach),
+                SimFail::Fault(f) => return Err(stop_without_verdict(f)),
+                SimFail::Constraint(..) | SimFail::Invariant(..) => {
                     unreachable!("initial properties cannot fail a constraint or invariant")
                 }
             };
@@ -1088,6 +1094,27 @@ fn walk<'a>(
         trace: None,
         walked: Walked::Nothing,
     })
+}
+
+fn rehearse_initial_properties<T>(m: &Machine<'_>, check: impl FnOnce() -> T) -> T {
+    let prints = m.output.prints.len();
+    let registers = m.registers.values.clone();
+    let writes = m.registers.writes.get();
+    let cache = m.tlc_cache.values.clone();
+    let rng = m.rng_state();
+    let draws = m.random.draws.get();
+    let enumerable = m.random.enumerable.get();
+
+    let result = check();
+
+    m.output.prints.truncate(prints);
+    m.registers.values.swap(&registers);
+    m.registers.writes.set(writes);
+    m.tlc_cache.values.swap(&cache);
+    m.set_rng_state(rng);
+    m.random.draws.set(draws);
+    m.random.enumerable.set(enumerable);
+    result
 }
 
 fn start_behaviors(m: &Machine<'_>) {
