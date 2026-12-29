@@ -570,6 +570,12 @@ struct TlcResult {
 }
 
 fn run_tlc(jar: &Path, spec: &Path, cfg: &Path) -> Option<TlcResult> {
+    let community = jar.parent()?.join("CommunityModules-deps.jar");
+    let cp = if community.is_file() {
+        format!("{}:{}", jar.to_str()?, community.to_str()?)
+    } else {
+        jar.to_str()?.to_owned()
+    };
     let out = Command::new("timeout")
         .args([
             "-k",
@@ -578,7 +584,7 @@ fn run_tlc(jar: &Path, spec: &Path, cfg: &Path) -> Option<TlcResult> {
             "java",
             "-XX:+UseParallelGC",
             "-cp",
-            jar.to_str()?,
+            &cp,
             "tlc2.TLC",
             "-cleanup",
             "-noGenerateSpecTE",
@@ -821,6 +827,300 @@ Inv == (small \o <<>>) = small /\ Len(big) <= 10"#,
                 );
             } else {
                 auto_summary = Some((exit, status, distinct, generated));
+            }
+        }
+    }
+}
+
+#[test]
+fn tuple_view_compiles_and_matches_tlc() {
+    let body = r#"EXTENDS Naturals, Sequences
+VARIABLES x, y, clock
+Init == x = 0 /\ y = 0 /\ clock = 0
+Next == x' \in 0..3 /\ y' = (x + y) % 5 /\ clock' = (clock + 1) % 10
+V == <<x, y>>"#;
+    let cfg = "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+
+    let case = Case::new("TupleViewInts", body, cfg);
+    let ran = case.run();
+    let counts = ran.reference.counts.expect("tuple view counts");
+    assert_eq!(ran.reference.end, End::Pass);
+    assert_eq!((counts.0, counts.1), (20, 81));
+    let model = case.compiles(End::Pass, counts);
+    rustc_agrees(&[&model]);
+
+    let Some(bin) = warpspec_bin() else {
+        eprintln!("skipped CLI tuple VIEW check: warpspec binary not built");
+        return;
+    };
+    let jar = tla2tools_jar();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec_path = dir.path().join("TupleViewInts.tla");
+    let cfg_path = dir.path().join("TupleViewInts.cfg");
+    std::fs::write(
+        &spec_path,
+        format!("---- MODULE TupleViewInts ----\n{body}\n====\n"),
+    )
+    .expect("write spec");
+    std::fs::write(&cfg_path, cfg).expect("write cfg");
+
+    let tlc = jar
+        .as_deref()
+        .and_then(|j| run_tlc(j, &spec_path, &cfg_path));
+    if let Some(ref want) = tlc {
+        assert_eq!(want.exit, 0);
+        assert_eq!((want.distinct, want.generated), (20, 81));
+    }
+
+    let cache = dir.path().join("cache");
+    let spill_dir = dir.path().join("spill");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+    std::fs::create_dir_all(&spill_dir).expect("spill dir");
+    let spill_str = spill_dir.to_str().expect("spill str").to_owned();
+
+    let modes: [(&str, Vec<&str>); 5] = [
+        (
+            "jit",
+            vec!["--cpu", "--cpu-backend", "jit", "--threads", "1"],
+        ),
+        ("auto", vec!["--cpu", "--threads", "1"]),
+        (
+            "rustc",
+            vec!["--cpu", "--cpu-backend", "rustc", "--threads", "1"],
+        ),
+        (
+            "compact",
+            vec![
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--compact",
+                "4096",
+                "--threads",
+                "1",
+            ],
+        ),
+        (
+            "spill",
+            vec![
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--compact",
+                "4096",
+                "--spill",
+                &spill_str,
+                "--spill-ram",
+                "1M",
+                "--threads",
+                "1",
+            ],
+        ),
+    ];
+
+    for (label, extra) in modes {
+        let out = Command::new(&bin)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CACHE_DIR", &cache)
+            .arg("check")
+            .arg(&spec_path)
+            .arg(&cfg_path)
+            .args(&extra)
+            .arg("--json")
+            .output()
+            .expect("run warpspec");
+        let exit = out.status.code().unwrap_or(-1);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "TupleViewInts [{label}] invalid json ({e}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        if matches!(label, "compact" | "spill") {
+            assert_eq!(
+                exit, 1,
+                "TupleViewInts [{label}] must refuse --compact/--spill under VIEW: {json}"
+            );
+            assert_eq!(json["result"], "stopped", "TupleViewInts [{label}]: {json}");
+            assert_eq!(
+                json["error"]["reason"], "unsupported",
+                "TupleViewInts [{label}]: {json}"
+            );
+            assert!(
+                json["stats"].is_null(),
+                "TupleViewInts [{label}] stopped report must carry no stats: {json}"
+            );
+            continue;
+        }
+        assert_eq!(exit, 0, "TupleViewInts [{label}] failed: {json}");
+        assert_eq!(json["result"], "ok", "TupleViewInts [{label}]: {json}");
+        assert_eq!(
+            (
+                json["stats"]["distinct"].as_u64(),
+                json["stats"]["generated"].as_u64()
+            ),
+            (Some(20), Some(81)),
+            "TupleViewInts [{label}] counts: {json}"
+        );
+        if matches!(label, "auto" | "jit") {
+            assert_eq!(
+                json["cpu_backend"], "jit",
+                "TupleViewInts [{label}] should compile on JIT, not fall back: {json}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_converging_folds_widen_and_match_tlc() {
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            "FoldSetSum",
+            r#"EXTENDS Naturals, Sequences, FiniteSetsExt
+VARIABLES q, x
+Init == q = <<>> /\ x = 0
+Next == /\ x' \in 0..2
+        /\ IF Len(q) < 3 THEN q' = Append(q, x) ELSE q' = Tail(q)
+Inv == /\ Append(q, FoldSet(LAMBDA a, b : a + b, x, 1..5))[Len(q) + 1] = x + 15
+       /\ Append(q, SumSet(1..5))[Len(q) + 1] = 15"#,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "FoldLeftSum",
+            r#"EXTENDS Naturals, Sequences, SequencesExt
+VARIABLES q, x
+Init == q = <<>> /\ x = 0
+Next == /\ x' \in 0..2
+        /\ IF Len(q) < 3 THEN q' = Append(q, x) ELSE q' = Tail(q)
+Inv == LET total == FoldLeft(LAMBDA a, b : a + b, 0, q) IN
+       /\ Append(q, total)[Len(q) + 1] = total
+       /\ total <= 6"#,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "FoldLeftPrefixSums",
+            r#"EXTENDS Naturals, Sequences, SequencesExt
+VARIABLES q, x
+Init == q = <<>> /\ x = 0
+Next == /\ x' \in 0..2
+        /\ IF Len(q) < 3 THEN q' = Append(q, x) ELSE q' = Tail(q)
+Prefix(s) == FoldLeft(LAMBDA acc, b : Append(acc, IF acc = <<>> THEN b ELSE acc[Len(acc)] + b), <<>>, s)
+Inv == LET p == Prefix(q) IN
+       /\ Len(p) = Len(q)
+       /\ (Len(q) > 0 => p[Len(p)] = FoldLeft(LAMBDA a, b : a + b, 0, q))"#,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "FoldRecordCounter",
+            r#"EXTENDS Naturals, Sequences, FiniteSetsExt
+VARIABLES q, x
+Init == q = <<>> /\ x = 0
+Next == /\ x' \in 0..2
+        /\ IF Len(q) < 3 THEN q' = Append(q, x) ELSE q' = Tail(q)
+Accum == FoldSet(
+           LAMBDA e, r : [r EXCEPT !.sum = r.sum + e, !.cnt = r.cnt + 1],
+           [sum |-> x, cnt |-> 0],
+           1..5
+         )
+Inv == /\ Append(q, Accum.sum)[Len(q) + 1] = x + 15
+       /\ Append(q, Accum.cnt)[Len(q) + 1] = 5"#,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+    ];
+
+    let mut compiled = Vec::new();
+    let mut expected_counts = Vec::new();
+    for (name, body, cfg) in cases {
+        let case = Case::new(name, body, cfg);
+        let ran = case.run();
+        let counts = ran.reference.counts.expect("fold counts");
+        assert_eq!(ran.reference.end, End::Pass, "{name}");
+        compiled.push(case.compiles(End::Pass, counts));
+        expected_counts.push((counts.0, counts.1));
+    }
+    let refs: Vec<&_> = compiled.iter().collect();
+    rustc_agrees(&refs);
+
+    let Some(bin) = warpspec_bin() else {
+        eprintln!("skipped CLI fold checks: warpspec binary not built");
+        return;
+    };
+    let jar = tla2tools_jar();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = dir.path().join("cache");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+
+    for ((name, body, cfg), (want_distinct, want_generated)) in
+        cases.into_iter().zip(expected_counts)
+    {
+        let spec_path = dir.path().join(format!("{name}.tla"));
+        let cfg_path = dir.path().join(format!("{name}.cfg"));
+        std::fs::write(
+            &spec_path,
+            format!("---- MODULE {name} ----\n{body}\n====\n"),
+        )
+        .expect("write spec");
+        std::fs::write(&cfg_path, cfg).expect("write cfg");
+
+        if let Some(tlc) = jar
+            .as_deref()
+            .and_then(|j| run_tlc(j, &spec_path, &cfg_path))
+        {
+            assert_eq!(tlc.exit, 0, "{name} TLC exit");
+            assert_eq!(
+                (tlc.distinct, tlc.generated),
+                (want_distinct, want_generated),
+                "{name} TLC counts"
+            );
+        }
+
+        for (label, extra) in [
+            (
+                "jit",
+                vec!["--cpu", "--cpu-backend", "jit", "--threads", "1"],
+            ),
+            (
+                "rustc",
+                vec!["--cpu", "--cpu-backend", "rustc", "--threads", "1"],
+            ),
+            ("auto", vec!["--cpu", "--threads", "1"]),
+        ] {
+            let out = Command::new(&bin)
+                .env("CUDA_VISIBLE_DEVICES", "")
+                .env("WARPSPEC_NO_GPU", "1")
+                .env("WARPSPEC_CACHE_DIR", &cache)
+                .arg("check")
+                .arg(&spec_path)
+                .arg(&cfg_path)
+                .args(&extra)
+                .arg("--json")
+                .output()
+                .expect("run warpspec");
+            let exit = out.status.code().unwrap_or(-1);
+            let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+                panic!(
+                    "{name} [{label}] invalid json ({e}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+            assert_eq!(exit, 0, "{name} [{label}] failed: {json}");
+            assert_eq!(json["result"], "ok", "{name} [{label}]: {json}");
+            assert_eq!(
+                (
+                    json["stats"]["distinct"].as_u64(),
+                    json["stats"]["generated"].as_u64()
+                ),
+                (Some(want_distinct), Some(want_generated)),
+                "{name} [{label}] counts: {json}"
+            );
+            if matches!(label, "jit" | "auto") {
+                assert_eq!(
+                    json["cpu_backend"], "jit",
+                    "{name} [{label}] should run on JIT, not fall back: {json}"
+                );
             }
         }
     }

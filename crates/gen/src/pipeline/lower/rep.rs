@@ -2002,7 +2002,17 @@ fn collect_seq_ops(p: &CoreProgram, layout: &LayoutPlan, seq_rooms: &mut SeqRoom
         seq_ops_block(&inv.body, &vars, seq_rooms, joined, &mut infos);
     }
     if let Some(v) = &p.view {
-        seq_ops_block(v, &vars, seq_rooms, joined, &mut infos);
+        let out = seq_ops_block(v, &vars, seq_rooms, joined, &mut infos);
+        if let Some(view) = &layout.view {
+            for var in &view.vars {
+                if matches!(var.sort, Sort::Seq(_))
+                    && let Some(n) = out.seq_len()
+                {
+                    seq_rooms.reserve(&var.sort, n);
+                }
+                seq_rooms.widen_from_info(&var.sort, &out);
+            }
+        }
     }
     if let Some(live) = &p.live {
         for body in live.blocks() {
@@ -2568,8 +2578,10 @@ fn seq_ops_stmts(
                     let seed_info = val_info(seed, infos);
                     if matches!(sort, Sort::Seq(_)) {
                         // inside a fold, the accumulator grows across iterations so its length is
-                        // unknown; iterate once more if the body widens element bounds
+                        // unknown; iterate until element bounds reach a fixpoint, or widen to
+                        // Unknown and walk the body once more so body temporaries are widened too
                         let mut acc_elem = seed_info.seq_elem();
+                        let mut converged = false;
                         for _ in 0..2 {
                             infos.insert(
                                 *acc,
@@ -2581,9 +2593,21 @@ fn seq_ops_stmts(
                             let body_info = seq_ops_block(body, vars, seq_rooms, joined, infos);
                             let next_elem = acc_elem.join(&body_info.seq_elem());
                             if next_elem == acc_elem {
+                                converged = true;
                                 break;
                             }
                             acc_elem = next_elem;
+                        }
+                        if !converged {
+                            acc_elem = ValInfo::Unknown;
+                            infos.insert(
+                                *acc,
+                                ValInfo::Seq {
+                                    max_len: None,
+                                    elem: Box::new(ValInfo::Unknown),
+                                },
+                            );
+                            seq_ops_block(body, vars, seq_rooms, joined, infos);
                         }
                         let cap_limit = joined
                             .max(seq_rooms.layout_cap(sort))
@@ -2597,14 +2621,21 @@ fn seq_ops_stmts(
                         infos.insert(*acc, out);
                     } else {
                         let mut acc_info = seed_info;
+                        let mut converged = false;
                         for _ in 0..2 {
                             infos.insert(*acc, acc_info.clone());
                             let body_info = seq_ops_block(body, vars, seq_rooms, joined, infos);
                             let next = acc_info.join(&body_info);
                             if next == acc_info {
+                                converged = true;
                                 break;
                             }
                             acc_info = next;
+                        }
+                        if !converged {
+                            acc_info = ValInfo::Unknown;
+                            infos.insert(*acc, ValInfo::Unknown);
+                            seq_ops_block(body, vars, seq_rooms, joined, infos);
                         }
                         seq_rooms.widen_from_info(sort, &acc_info);
                         infos.insert(*acc, acc_info);

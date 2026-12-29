@@ -1678,7 +1678,7 @@ impl<'m> Ctx<'m> {
             let Some(view) = &view.shape else {
                 return cx.fail(b, None);
             };
-            let x = cx.operand(v, &view.rep)?;
+            let x = cx.operand_in(b, v, &view.rep)?;
             let h = match view.alternatives {
                 Some(values) => {
                     let out = b.let_val("content_hash", u64v(0))?;
@@ -1701,7 +1701,8 @@ impl<'m> Ctx<'m> {
             let Some(view) = &view.shape else {
                 return cx.fail(b, None);
             };
-            let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
+            let val = cx.operand_in(b, v, &view.rep)?;
+            let x = b.let_val("view_value", val)?;
             view.field
                 .store(b, &key.place(), x.get(), &view.rep, cx.u())
         };
@@ -1717,7 +1718,8 @@ impl<'m> Ctx<'m> {
             let Some(view) = &view.shape else {
                 return cx.fail(b, None);
             };
-            let x = b.let_val("view_value", cx.operand(v, &view.rep)?)?;
+            let val = cx.operand_in(b, v, &view.rep)?;
+            let x = b.let_val("view_value", val)?;
             let mut ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
             if let Some(values) = view.alternatives {
                 ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
@@ -3488,7 +3490,7 @@ impl<'m> Ctx<'m> {
                         let value = if *id == edit.update {
                             self.operand_in(b, &edit.value, entry.rep)?
                         } else {
-                            self.operand(operand, entry.rep)?
+                            self.operand_in(b, operand, entry.rep)?
                         };
                         let s = self.state()?.get();
                         let other = match (edit.next, &self.t) {
@@ -3818,7 +3820,7 @@ impl<'m> Ctx<'m> {
         if let CoreVal::Dynamic(id, _) = f
             && self.l.parts.column(*id).is_some()
         {
-            return self.operand(f, rep);
+            return self.operand_in(b, f, rep);
         }
         if let Some(part) = self.l.parts.part(f)
             && let Some((_, range)) = self.l.vars().fixed(part.var(), k)
