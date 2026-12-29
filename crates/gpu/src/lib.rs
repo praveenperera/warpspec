@@ -28,7 +28,7 @@ mod mock;
 
 use std::collections::HashMap;
 
-use warpspec_lir::gpu::{IntegerLimit, check_search_limits};
+use warpspec_lir::gpu::{IntegerLimit, check_search_limits, check_state_width};
 pub use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
 use warpspec_lir::meta::{InitError, ModelMeta, Stop};
 
@@ -88,6 +88,7 @@ impl From<ChecksRefusal> for SearchError {
 /// Every search, simulation and liveness pass reports what its checks find, so each calls it
 /// before it runs a kernel
 pub fn checks_pruned(meta: &ModelMeta) -> Result<(), SearchError> {
+    check_state_width(meta.words as u64).map_err(|b| SearchError::Capacity(b.to_string()))?;
     check_model_checks(meta)?;
     Ok(())
 }
@@ -197,8 +198,23 @@ pub fn distinct_init(meta: &ModelMeta) -> (Vec<&[u64]>, Vec<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChecksRefusal, check_model_checks, mock::base_meta};
+    use super::{ChecksRefusal, SearchError, check_model_checks, checks_pruned, mock::base_meta};
     use warpspec_lir::meta::Liveness;
+
+    #[test]
+    fn a_wide_cpu_state_refuses_device_search() {
+        let limit = warpspec_lir::gpu::MAX_STATE_WORDS as usize;
+        let mut meta = base_meta(vec![0; limit], vec![]);
+        meta.words = limit;
+        meta.init_generated = 1;
+        assert!(checks_pruned(&meta).is_ok());
+
+        meta.words += 1;
+        assert!(matches!(
+            checks_pruned(&meta),
+            Err(SearchError::Capacity(_))
+        ));
+    }
 
     #[test]
     fn unavailable_liveness_cannot_pass_as_safety_only() {

@@ -17,7 +17,7 @@ fn launch_grid() {
 fn buffer_extent() {
     let n: u64 = kani::any();
     let width = usize::from(kani::any::<u16>());
-    kani::assume(width <= warpspec_abi::MAX_WORDS);
+    kani::assume(width as u64 <= warpspec_lir::gpu::MAX_STATE_WORDS);
     let words = u128::from(n) * width as u128;
     let size = buffer_words(n, width);
     assert!(size.map(|len| len as u128) == (words * 8 <= usize::MAX as u128).then_some(words));

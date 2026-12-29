@@ -36,7 +36,7 @@ use std::fmt;
 
 pub use kernels::abi;
 use warpspec_abi::walk::StepRule;
-use warpspec_lir::gpu::Blocker;
+use warpspec_lir::gpu::{Blocker, check_state_width};
 use warpspec_lir::{GpuModule, Probe, Purpose, VerdictReady};
 
 /// The backend's name in blockers and notes
@@ -137,6 +137,7 @@ pub fn emit_skipping_pruned_checks(
 }
 
 fn search_kernels<P: Purpose>(m: &GpuModule<P>, target: Target) -> Result<String, Blocker> {
+    check_state_width(m.meta.words)?;
     let ptx = kernels::module(m, target).map_err(|why| Blocker::construct(BACKEND, why))?;
     Ok(ptx.print())
 }
@@ -151,6 +152,7 @@ pub fn emit_simulation(
     rule: StepRule,
     target: Target,
 ) -> Result<String, Blocker> {
+    check_state_width(m.meta.words)?;
     rule.device_check(&m.meta.tlc_action_ids)
         .map_err(warpspec_lir::gpu::step_rule_blocker)?;
     let ptx = sim::module(&warpspec_lir::opt::optimize(m), rule, target)
@@ -163,6 +165,7 @@ pub(crate) fn build_live(
     m: &GpuModule<VerdictReady>,
     target: Target,
 ) -> Result<isa::Module, Blocker> {
+    check_state_width(m.meta.words)?;
     warpspec_lir::meta::check_liveness_module(m).map_err(|e| e.into_blocker(BACKEND))?;
     live::module(m, target).map_err(|why| Blocker::construct(BACKEND, why))
 }

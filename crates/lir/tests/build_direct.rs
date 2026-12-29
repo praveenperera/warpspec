@@ -1704,7 +1704,8 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
         Carrier::new(warpspec_lir::build::words::MAX_WORDS + 1),
         Err(BuildError::InvalidLayout(_))
     ));
-    assert_eq!(Carrier::new(512).unwrap().room(), 64 * 512);
+    let widest = Carrier::new(warpspec_lir::build::words::MAX_WORDS).unwrap();
+    assert_eq!(u64::from(widest.room()), 64 * max);
     assert!(matches!(
         refused(|b, s, _| {
             let c = Carrier::new(12)?;

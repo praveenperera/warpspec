@@ -12563,8 +12563,7 @@ fn killing_warpspec_kills_its_runner() {
     }
 }
 
-/// A check of a model whose state, at `--int-bits 32`, is wider than the 512 words the model
-/// ABI's drivers take, so only the rustc runner runs it
+/// A check of a model wider than the compiled state ABI at `--int-bits 32`
 const WIDTH: [&str; 7] = [
     "check",
     "tests/specs/Width.tla",
@@ -13300,7 +13299,7 @@ fn checks_run_without_cargo_on_path() {
     assert_eq!(v["violation"]["property"], "StaysLow", "{v}");
     assert!(v["lasso_trace"]["cycle"].is_array(), "{v}");
 
-    // both compiled CPU backends share the 512-word packed LIR state ABI, so a wider model
+    // both compiled CPU backends share the 2048-word packed LIR state ABI, so a wider model
     // stops cleanly during generation on them, and the default backend interprets it
     let out = check(&WIDTH);
     let v = json(&out);
@@ -13312,7 +13311,7 @@ fn checks_run_without_cargo_on_path() {
     assert_eq!(v["error"]["kind"], "generation", "{v}");
     let msg = v["error"]["message"].as_str().expect("a message");
     assert!(
-        msg.contains("512"),
+        msg.contains("2048"),
         "says why the compiled layout refused it: {v}"
     );
     // --skip-liveness leaves a model the JIT runs
@@ -13682,12 +13681,12 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
 }
 
 /// Writes `name`.tla to `dir` with a cfg of its invariant and one, `name`Ok.cfg, of none: two
-/// counters up to 2 beside functions of `lens` integers that all change with the counters'
-/// sum. Each integer packs in 32 bits, so each two take a word and the counters share one more,
-/// and the last word decides the invariant. TLC 2026.11.28 fails `Inv` at depth 4 on the
-/// counters' sum 3, after 7 distinct and 8 generated states, and with no invariant finishes with
-/// 9 distinct, 13 generated, depth 5
-fn write_wide(dir: &Path, name: &str, lens: &[usize]) -> String {
+/// counters up to 2 beside wide integer functions. The last function changes with the counters'
+/// sum, and decides the invariant through its last word. With `change_all`, the other functions
+/// also change. Otherwise their distinct entries are set in Init and carried through Next.
+/// TLC fails Inv at depth 4 after 7 distinct and 8 generated states, and without Inv it
+/// finishes with 9 distinct, 13 generated and depth 5.
+fn write_wide(dir: &Path, name: &str, lens: &[usize], change_all: bool) -> String {
     let vars: Vec<String> = (1..=lens.len()).map(|v| format!("v{v}")).collect();
     let each = |f: &dyn Fn(&str, usize) -> String| -> String {
         (vars.iter().zip(lens))
@@ -13705,8 +13704,12 @@ fn write_wide(dir: &Path, name: &str, lens: &[usize]) -> String {
          \\/ b < 2 /\\ b' = b + 1 /\\ a' = a\n{}\
          Inv == {last}[{len}] < {}\n====\n",
         vars.join(", "),
-        each(&|v, n| format!("{v} = Fill({n}, 0)")),
-        each(&|v, n| format!("{v}' = Fill({n}, a' + b')")),
+        each(&|v, n| format!("{v} = Fill({n}, {})", u8::from(!change_all && v != last))),
+        each(&|v, n| if change_all || v == last {
+            format!("{v}' = Fill({n}, a' + b')")
+        } else {
+            format!("UNCHANGED {v}")
+        }),
         3 * len * 1_000_003,
     );
     let spec = dir.join(format!("{name}.tla"));
@@ -13721,13 +13724,13 @@ fn write_wide(dir: &Path, name: &str, lens: &[usize]) -> String {
     spec.to_str().expect("a UTF-8 path").to_owned()
 }
 
-/// The functions that fill a state to 512 words, the most a compiled search holds
+/// The functions that fill a state to 512 words
 fn words_512() -> Vec<usize> {
     [vec![64; 15], vec![62]].concat()
 }
 
 /// Models of 70 words, past the 64 the model ABI's drivers and the GPU lowerings once took,
-/// and of 512, the most they take, whose last word decides the violation, check on every CPU
+/// and of 512, the GPU limit, whose last word decides the violation, check on every CPU
 /// backend and on Metal to TLC's verdict, counts and trace: the violation with its trace, and
 /// the pass
 #[test]
@@ -13738,7 +13741,7 @@ fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
         ("Wide512", words_512(), 512),
     ];
     for (name, lens, words) in cases {
-        let spec = write_wide(dir.path(), name, &lens);
+        let spec = write_wide(dir.path(), name, &lens, true);
         for (cfg, result, code, want) in [
             ("", "violation", 12, (7, 8, 4)),
             ("Ok", "ok", 0, (9, 13, 5)),
@@ -13783,15 +13786,82 @@ fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
     }
 }
 
+/// Compare the compiled searches with the interpreter at each new driver width. The
+/// invariant reads the last packed word so a truncated successor cannot pass.
+#[test]
+fn wide_state_drivers_match_the_interpreter() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = spill.to_str().expect("utf-8");
+    let compact = ["--compact", "16", "--slots", "128"];
+    let spill_mode = [
+        "--compact",
+        "16",
+        "--slots",
+        "128",
+        "--spill",
+        spill,
+        "--spill-ram",
+        "64M",
+    ];
+    let modes: &[&[&str]] = &[&[], &compact, &spill_mode, &["--fp128"]];
+    for words in [2048, 513, 767, 768, 769, 1024, 1536] {
+        let entries = 2 * words;
+        let lens: Vec<usize> = (0..entries)
+            .step_by(64)
+            .map(|at| (entries - at).min(64))
+            .collect();
+        let spec = write_wide(dir.path(), &format!("Wide{words}"), &lens, false);
+        let invariant = spec.replace(".tla", ".cfg");
+        let pass = spec.replace(".tla", "Ok.cfg");
+        let (cfg, result, code, totals) = if words == 513 {
+            (&invariant, "violation", 12, (7, 8, 4))
+        } else {
+            (&pass, "ok", 0, (9, 13, 5))
+        };
+        let args = ["check", &spec, cfg, "--cpu", "--threads", "2", "--json"];
+        let interp = run(&[&args[..], &["--cpu-backend", "interp"]].concat());
+        let want = json(&interp);
+        assert_eq!(interp.status.code(), Some(code), "{words} words");
+        assert_eq!(want["result"], result, "{words} words");
+        assert_eq!(counts(&want), totals, "{words} words");
+        let modes = if [513, 2048].contains(&words) {
+            modes
+        } else {
+            &modes[..1]
+        };
+        for mode in modes {
+            let out = run(&[&args[..], &["--cpu-backend", "jit"], mode].concat());
+            let got = json(&out);
+            let at = format!("{words} words, JIT {mode:?}");
+            assert_eq!(out.status.code(), Some(code), "{at}: {}", got["error"]);
+            assert_eq!(got["cpu_backend"], "jit", "{at}");
+            let model = got["model"].as_str().unwrap_or_default();
+            assert!(
+                model.starts_with(&format!("{words} words, ")),
+                "{at}: {model}"
+            );
+            assert_eq!(counts(&got), totals, "{at}");
+            assert_eq!(got["violation"], want["violation"], "{at}");
+            let got_trace = &got["trace"];
+            let want_trace = &want["trace"];
+            assert!(
+                got_trace == want_trace,
+                "{at}: compiled trace differs from the interpreter trace"
+            );
+        }
+    }
+}
+
 /// The compiled searches decline a function over more than 64 keys, and one whose state is
-/// past 512 words, with no part of an answer, and the default check gives TLC's
+/// past 2048 words, with no part of an answer, and the default check gives TLC's
 #[test]
 fn a_function_too_wide_to_compile_is_answered_as_tlc() {
     // TLC: Inv violated with x[1] = 2 and x[last] = 1 after 8 generated, 7 distinct, at depth
     // 4; and with no invariant 13 generated, 9 distinct, depth 5
     for (spec, why, last) in [
         ("WideTrace", "a function over more than 64 values", 139),
-        ("WideMax", "past the 512 a search holds", 1023),
+        ("WideMax", "past the 2048 a search holds", 4097),
     ] {
         let tla = format!("tests/specs/{spec}.tla");
         for (cfg, result, code, want) in [
@@ -13839,7 +13909,7 @@ fn a_function_too_wide_to_compile_is_answered_as_tlc() {
 #[test]
 fn a_512_word_model_runs_in_compact_and_spill_modes() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let spec = write_wide(dir.path(), "Wide512", &words_512());
+    let spec = write_wide(dir.path(), "Wide512", &words_512(), true);
     let cfg = spec.replace(".tla", "Ok.cfg");
     let spill = dir.path().join("spill");
     let spill = spill.to_str().expect("utf-8");
@@ -13884,7 +13954,7 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
     }
 }
 
-/// A model wider than the 512 words the single LIR ABI takes goes to the tier-0
+/// A model wider than the 2048 words the single LIR ABI takes goes to the tier-0
 /// interpreter under `auto`; explicit `--cpu-backend jit` and `--cpu-backend rustc`
 /// both refuse it before compiling anything
 #[test]

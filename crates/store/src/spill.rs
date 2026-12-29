@@ -47,8 +47,8 @@ pub const MIN_PIECE: u64 = 1 << 16;
 /// tiny batches would read a page per query
 const MIN_BATCH: usize = 1 << 16;
 /// Most bytes the floor of a batch, `MIN_BATCH` or a frontier chunk's states, may take: a
-/// wide state's misses fill pages on their own, and 2^16 misses of 512-word states would hold
-/// 256 MiB past the spill budget
+/// wide state's misses fill pages on their own, and 2^16 misses at the CPU width limit would
+/// hold 1 GiB of states alone
 const BATCH_FLOOR_BYTES: u64 = 16 << 20;
 
 /// Grow a reduced expansion span after sixteen consecutive successful batches

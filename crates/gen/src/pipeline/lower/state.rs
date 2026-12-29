@@ -507,15 +507,17 @@ impl Field {
                 v.name
             ));
         }
+        // Allow one leaf per state bit, with the existing allowance for zero-bit leaves in
+        // small states. Growing the ABI must not increase the work allowed for a tiny state.
+        let leaves = (words.min(warpspec_abi::MAX_WORDS as u64) as usize * 64).max(32_768);
         let mut fields = Fields {
             control,
             var: v.var,
             words,
             placement,
             next: 0,
-            // one leaf per bit of the largest state, plus room for container nodes around them
-            remaining_leaves: warpspec_abi::MAX_WORDS * 64,
-            remaining_nodes: warpspec_abi::MAX_WORDS * 64 * 4,
+            remaining_leaves: leaves,
+            remaining_nodes: leaves * 4,
         };
         let f = fields.field(&v.repr)?;
         if fields.next != placement.len() {
@@ -1825,13 +1827,13 @@ mod tests {
     #[test]
     fn wide_function_of_tuples_within_state_words_unrolls() {
         let tree = Tree::new(NameTable::new(std::iter::empty()));
-        let keys: Vec<_> = (0..12_000).map(|i| tree.int(i)).collect();
+        let keys: Vec<_> = (0..20_000).map(|i| tree.int(i)).collect();
         let repr = VarRepr::Function {
             keys,
             range: Box::new(VarRepr::Tuple(vec![VarRepr::Bool, VarRepr::Bool])),
         };
         let layout = var_layout("f", repr);
-        assert_eq!(layout.bit_width.words_u64(), 375);
-        assert!(of(&layout, 375).is_ok());
+        assert_eq!(layout.bit_width.words_u64(), 625);
+        assert!(of(&layout, 625).is_ok());
     }
 }

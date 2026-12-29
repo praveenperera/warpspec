@@ -521,12 +521,31 @@ pub fn check_search_limits(meta: &ModelMeta, limit: IntegerLimit) -> Result<(), 
     check_widths(meta, limit)
 }
 
+/// Metal and CUDA kernels keep private copies of state during expansion and replay.
+/// Keep those kernels within the supported 4 KiB per state until wider device states are validated.
+pub const MAX_STATE_WORDS: u64 = 512;
+
+/// Refuse a width outside the supported GPU state range before generating or launching kernels.
+pub fn check_state_width(words: u64) -> Result<(), Blocker> {
+    if (1..=MAX_STATE_WORDS).contains(&words) {
+        return Ok(());
+    }
+    Err(Blocker::new(
+        Kind::Capacity,
+        format!(
+            "GPU kernels support 1 to {MAX_STATE_WORDS} words per state. The model has {words}."
+        ),
+        "check it on the CPU",
+    ))
+}
+
 pub(crate) fn check_widths(meta: &ModelMeta, limit: IntegerLimit) -> Result<(), Blocker> {
     limit.check(meta.int_bits)?;
-    if meta.words > warpspec_abi::MAX_WORDS || u32::try_from(meta.cursor_words).is_err() {
+    check_state_width(meta.words as u64)?;
+    if u32::try_from(meta.cursor_words).is_err() {
         return Err(Blocker::new(
             Kind::Capacity,
-            "state or cursor exceeds device indexing",
+            "cursor exceeds device indexing",
             "reduce the model's bounds",
         ));
     }
@@ -544,6 +563,14 @@ pub(crate) fn lower<P: Purpose>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_state_width_is_independent_of_the_cpu_abi() {
+        assert!(check_state_width(MAX_STATE_WORDS).is_ok());
+        let error = check_state_width(MAX_STATE_WORDS + 1).unwrap_err();
+        assert_eq!(error.kind, Kind::Capacity);
+        assert!(crate::cpu::check_width(warpspec_abi::MAX_WORDS).is_ok());
+    }
 
     #[test]
     fn json_is_flat_with_the_kind_inline() {

@@ -113,8 +113,7 @@ pub const MIN_ABI_VERSION: u32 = warpspec_abi::MIN_ABI_VERSION;
 pub const ENTRY_SYMBOL: &str = warpspec_abi::ENTRY_SYMBOL;
 /// The state widths, in words, the drivers are compiled for; `with_dynamic!` has an arm for each
 pub const WIDTHS: &[usize] = warpspec_abi::WIDTHS;
-/// The widest state a model may have: 4 KiB, past which a frontier of a million states alone
-/// takes 4 GiB
+/// The widest CPU state, in 64-bit words (16 KiB of state data)
 pub const MAX_WORDS: usize = warpspec_abi::MAX_WORDS;
 
 /// `successors` event: a successor Next generated that the CONSTRAINT keeps; `state` points at it
@@ -1560,6 +1559,38 @@ thread_local! {
     static SPARE: Cell<Option<Events>> = const { Cell::new(None) };
 }
 
+thread_local! {
+    static STATE_SCRATCH: Cell<Vec<u64>> = const { Cell::new(Vec::new()) };
+}
+
+/// Pass a zeroed state to a callback. A wide state's backing storage is reusable per thread.
+/// Take it out of the cell while in use so a reentrant model call can borrow its own buffer.
+#[inline]
+fn with_state_scratch<const W: usize, R>(f: impl FnOnce(&mut [u64; W]) -> R) -> R {
+    if W <= 64 {
+        return f(&mut [0; W]);
+    }
+
+    let mut words = STATE_SCRATCH.take();
+    words.clear();
+    words.resize(W, 0);
+    let result = f(words.as_mut_slice().try_into().expect("scratch holds W words"));
+    STATE_SCRATCH.set(words);
+    result
+}
+
+#[inline]
+fn with_padded_state<const W: usize, R>(words: &[u64], f: impl FnOnce(&[u64; W]) -> R) -> R {
+    if W > 64 && let Ok(state) = words.try_into() {
+        return f(state);
+    }
+
+    with_state_scratch(|state| {
+        state[..words.len()].copy_from_slice(words);
+        f(state)
+    })
+}
+
 impl Events {
     fn take(words: usize) -> Self {
         let mut e = SPARE.take().unwrap_or_default();
@@ -1763,12 +1794,13 @@ impl<K: GenSink<[u64; W]>, const W: usize> Inline<'_, K, W> {
                     }
                 } else {
                     // only a padded driver needs a copy
-                    let mut t = [0u64; W];
-                    for state in words.chunks_exact(self.words) {
-                        t[..self.words].copy_from_slice(state);
-                        self.sink.generated();
-                        self.sink.emit(&t);
-                    }
+                    with_state_scratch(|t: &mut [u64; W]| {
+                        for state in words.chunks_exact(self.words) {
+                            t[..self.words].copy_from_slice(state);
+                            self.sink.generated();
+                            self.sink.emit(t);
+                        }
+                    });
                 }
             }
             SuccessorChunk::Constrained | SuccessorChunk::Overflow => {
@@ -1957,38 +1989,39 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         if let Some(why) = e.bad.take() {
             fault(l, why);
         }
-        let mut t = [0u64; W];
-        if e.kept_only {
-            // the usual batch: no event but the kept successors, so no tags to read
-            let n = u32::try_from(e.states.len() / l.words).unwrap_or_else(|_| fault(l, "a state with more than 2^32 successors"));
-            for w in e.states.chunks_exact(l.words) {
-                sink.generated();
-                t[..l.words].copy_from_slice(w);
-                sink.emit(&t);
-            }
-            e.give_back();
-            return n;
-        }
-        // the events are the count, so a deadlock and the generated total cannot disagree; a
-        // pruned successor's failure is not a successor
-        let n = e.tags.iter().filter(|&&k| k & PRUNED_TAG == 0).count();
-        let n = u32::try_from(n).unwrap_or_else(|_| fault(l, "a state with more than 2^32 successors"));
-        let mut words = e.states.chunks_exact(l.words);
-        for &kind in &e.tags {
-            if kind & PRUNED_TAG != 0 {
-                sink.pruned(kind & !PRUNED_TAG);
-                continue;
-            }
-            sink.generated();
-            match kind {
-                SUCC_KEPT => {
-                    t[..l.words].copy_from_slice(words.next().expect("a kept successor's words"));
-                    sink.emit(&t);
+        let n = with_state_scratch(|t: &mut [u64; W]| {
+            if e.kept_only {
+                // the usual batch: no event but the kept successors, so no tags to read
+                let n = u32::try_from(e.states.len() / l.words).unwrap_or_else(|_| fault(l, "a state with more than 2^32 successors"));
+                for w in e.states.chunks_exact(l.words) {
+                    sink.generated();
+                    t[..l.words].copy_from_slice(w);
+                    sink.emit(t);
                 }
-                SUCC_OVERFLOW => sink.overflow(),
-                _ => {}
+                return n;
             }
-        }
+            // the events are the count, so a deadlock and the generated total cannot disagree; a
+            // pruned successor's failure is not a successor
+            let n = e.tags.iter().filter(|&&k| k & PRUNED_TAG == 0).count();
+            let n = u32::try_from(n).unwrap_or_else(|_| fault(l, "a state with more than 2^32 successors"));
+            let mut words = e.states.chunks_exact(l.words);
+            for &kind in &e.tags {
+                if kind & PRUNED_TAG != 0 {
+                    sink.pruned(kind & !PRUNED_TAG);
+                    continue;
+                }
+                sink.generated();
+                match kind {
+                    SUCC_KEPT => {
+                        t[..l.words].copy_from_slice(words.next().expect("a kept successor's words"));
+                        sink.emit(t);
+                    }
+                    SUCC_OVERFLOW => sink.overflow(),
+                    _ => {}
+                }
+            }
+            n
+        });
         e.give_back();
         n
     }
@@ -2047,15 +2080,14 @@ impl<const W: usize> Spec for DynamicSpec<W> {
                 0 => fault(l, "fingerprint returned 0, which the model ABI reserves"),
                 fp => fp,
             },
-            Fingerprint::Canonical(c) => {
-                let mut out = [0u64; W];
+            Fingerprint::Canonical(c) => with_state_scratch::<W, _>(|out| {
                 // SAFETY: the ABI's canonicalize contract; `out` holds `words` words
                 let status = unsafe { c(l.ctx, s.as_ptr(), out.as_mut_ptr()) };
                 if status != 0 {
                     fault(l, format_args!("canonicalize failed with status {status}"));
                 }
                 hash_words(&out[..l.words])
-            }
+            }),
             Fingerprint::Words => hash_words(&s[..l.words]),
         }
     }
@@ -2071,15 +2103,14 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             },
             // `fp128_support` refuses a run that would get here before it starts
             Fingerprint::Model(_, None) => fault(l, "the model has no fingerprint_hi, which --fp128 needs"),
-            Fingerprint::Canonical(c) => {
-                let mut out = [0u64; W];
+            Fingerprint::Canonical(c) => with_state_scratch::<W, _>(|out| {
                 // SAFETY: as `fingerprint`'s
                 let status = unsafe { c(l.ctx, s.as_ptr(), out.as_mut_ptr()) };
                 if status != 0 {
                     fault(l, format_args!("canonicalize failed with status {status}"));
                 }
                 hash_words_hi(&out[..l.words])
-            }
+            }),
             Fingerprint::Words => hash_words_hi(&s[..l.words]),
         }
     }
@@ -2168,14 +2199,15 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         if let Some(why) = e.bad.take() {
             fault(l, why);
         }
-        let mut t = [0u64; W];
-        for (&slot, words) in e.tags.iter().zip(e.states.chunks_exact(l.words)) {
-            if slot as usize >= l.meta.slot_names.len() {
-                fault(l, format_args!("traced_successors named slot {slot} of {}", l.meta.slot_names.len()));
+        with_state_scratch(|t: &mut [u64; W]| {
+            for (&slot, words) in e.tags.iter().zip(e.states.chunks_exact(l.words)) {
+                if slot as usize >= l.meta.slot_names.len() {
+                    fault(l, format_args!("traced_successors named slot {slot} of {}", l.meta.slot_names.len()));
+                }
+                t[..l.words].copy_from_slice(words);
+                f(slot, t);
             }
-            t[..l.words].copy_from_slice(words);
-            f(slot, &t);
-        }
+        });
         e.give_back();
     }
 
@@ -2214,10 +2246,9 @@ impl<const W: usize> Spec for DynamicSpec<W> {
                 w.end = Some(OrderedWalk::Malformed);
                 return 1;
             };
-            let mut t = [0u64; W];
-            t[..w.words].copy_from_slice(state);
-            let build = OrderedBuild { slot, copies, cursor, outcome, state: &t };
-            match catch_unwind(AssertUnwindSafe(|| (w.visit)(build))) {
+            match catch_unwind(AssertUnwindSafe(|| {
+                with_padded_state(state, |state| (w.visit)(OrderedBuild { slot, copies, cursor, outcome, state }))
+            })) {
                 Ok(stop) => u32::from(stop),
                 Err(p) => {
                     w.panic = Some(p);
@@ -2277,17 +2308,20 @@ impl<const W: usize> Spec for DynamicSpec<W> {
                 w.end = Some(OrderedWalk::Malformed);
                 return 1;
             }
-            let mut t = [0u64; W];
-            if W == 1 && w.words == 1 {
-                // SAFETY: the ABI's emit contract guarantees 1 readable word at `state`
-                t[0] = unsafe { std::ptr::read_unaligned(state) };
-            } else {
-                // SAFETY: the ABI's emit contract: `state` holds `w.words <= W` words
-                unsafe {
-                    std::ptr::copy_nonoverlapping(state, t.as_mut_ptr(), w.words);
+            if W <= 64 {
+                let mut t = [0u64; W];
+                if W == 1 && w.words == 1 {
+                    // SAFETY: the ABI's emit contract guarantees 1 readable word at `state`
+                    t[0] = unsafe { std::ptr::read_unaligned(state) };
+                } else {
+                    // SAFETY: the ABI's emit contract: `state` holds `w.words <= W` words
+                    unsafe { std::ptr::copy_nonoverlapping(state, t.as_mut_ptr(), w.words) };
                 }
+                return u32::from((w.visit)(slot, copies, outcome, &t));
             }
-            u32::from((w.visit)(slot, copies, outcome, &t))
+            // SAFETY: ABI validation requires a positive width and the pointer was checked above.
+            let state = unsafe { std::slice::from_raw_parts(state, w.words) };
+            with_padded_state(state, |state| u32::from((w.visit)(slot, copies, outcome, state)))
         }
         let mut w = LeanWalk { visit, words: l.words, slots: l.meta.slot_names.len(), end: None };
         // SAFETY: the ABI's traced_ordered contract; `w` outlives the call
@@ -2442,7 +2476,7 @@ macro_rules! with_dynamic {
 pub(crate) use with_dynamic;
 
 /// The width a `--fp128` run drives the installed model at: the smallest power of two that
-/// holds it, so the 128-bit drivers are compiled for 10 widths rather than every one of
+/// holds it, so the 128-bit drivers are compiled only for the powers of two in
 /// `WIDTHS`, the words past the model's own zero as at any wider width
 pub fn wide_width() -> usize {
     const { assert!(MAX_WORDS.is_power_of_two(), "the widest model has a --fp128 driver") };
@@ -2464,6 +2498,8 @@ macro_rules! with_wide_dynamic {
             128 => { type $p = $crate::model_abi::DynamicSpec<128>; $crate::model_abi::fp128_support::<128>().map(|()| $body) }
             256 => { type $p = $crate::model_abi::DynamicSpec<256>; $crate::model_abi::fp128_support::<256>().map(|()| $body) }
             512 => { type $p = $crate::model_abi::DynamicSpec<512>; $crate::model_abi::fp128_support::<512>().map(|()| $body) }
+            1024 => { type $p = $crate::model_abi::DynamicSpec<1024>; $crate::model_abi::fp128_support::<1024>().map(|()| $body) }
+            2048 => { type $p = $crate::model_abi::DynamicSpec<2048>; $crate::model_abi::fp128_support::<2048>().map(|()| $body) }
             w => unreachable!("no --fp128 driver for width {w}; a model takes at most MAX_WORDS, a power of two, words"),
         }
     };
@@ -2503,6 +2539,10 @@ macro_rules! with_width {
             256 => { type $p = $crate::model_abi::DynamicSpec<256>; $body }
             384 => { type $p = $crate::model_abi::DynamicSpec<384>; $body }
             512 => { type $p = $crate::model_abi::DynamicSpec<512>; $body }
+            768 => { type $p = $crate::model_abi::DynamicSpec<768>; $body }
+            1024 => { type $p = $crate::model_abi::DynamicSpec<1024>; $body }
+            1536 => { type $p = $crate::model_abi::DynamicSpec<1536>; $body }
+            2048 => { type $p = $crate::model_abi::DynamicSpec<2048>; $body }
             w => unreachable!("no driver for width {w}; WIDTHS and with_width! disagree"),
         }
     };
@@ -3132,6 +3172,10 @@ mod tests {
             assert!(3 * (p[1] - p[0] - 1) <= p[1], "{} to {}", p[0], p[1]);
         }
         assert_eq!(width_for(65), Some(80));
+        for (previous, next) in [(512, 768), (768, 1024), (1024, 1536), (1536, 2048)] {
+            assert_eq!(width_for(previous + 1), Some(next));
+            assert_eq!(width_for(next - 1), Some(next));
+        }
         assert_eq!(width_for(MAX_WORDS + 1), None);
     }
 

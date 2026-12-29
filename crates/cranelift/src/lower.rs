@@ -306,6 +306,9 @@ struct Tr<'a, 'b> {
     gvs: HashMap<String, ir::GlobalValue>,
     grow_sig: Option<ir::SigRef>,
     i128_sig: Option<ir::SigRef>,
+    // The callback borrows each operand only until it returns. Separate operands of one event
+    // need separate slots, but successive events can reuse them.
+    trace_slots: HashMap<(usize, Ty), Mem>,
 }
 
 /// The host passes a context for model entries. Private calls pass the import table
@@ -366,6 +369,7 @@ pub(crate) fn translate<'a>(
         gvs: HashMap::new(),
         grow_sig: None,
         i128_sig: None,
+        trace_slots: HashMap::new(),
     };
     t.entry(f, abi)?;
     t.b.seal_all_blocks();
@@ -1990,12 +1994,27 @@ impl<'a> Tr<'a, '_> {
         let mut sig = Signature::new(self.syms.call_conv());
         sig.params.push(AbiParam::new(types::I64));
         let mut vals = vec![sink];
-        for x in ev.operands() {
-            let v = self.eval(x)?;
-            match &x.ty {
+        let operands = ev
+            .operands()
+            .into_iter()
+            .map(|x| Ok((&x.ty, self.eval(x)?)))
+            .collect::<R<Vec<_>>>()?;
+        for (i, (ty, v)) in operands.into_iter().enumerate() {
+            match ty {
                 Ty::Array(..) => {
-                    let m = self.slot(&x.ty)?;
-                    self.store(m, &x.ty, v)?;
+                    let m = if self.cx.words <= 64 {
+                        self.slot(ty)?
+                    } else {
+                        let key = (i, ty.clone());
+                        if let Some(&slot) = self.trace_slots.get(&key) {
+                            slot
+                        } else {
+                            let slot = self.slot(ty)?;
+                            self.trace_slots.insert(key, slot);
+                            slot
+                        }
+                    };
+                    self.store(m, ty, v)?;
                     vals.push(self.addr(&m));
                     sig.params.push(AbiParam::new(types::I64));
                 }
