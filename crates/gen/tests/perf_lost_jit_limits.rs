@@ -100,6 +100,26 @@ Inv == x \in Nodes /\ y \in 0..1",
 }
 
 #[test]
+fn next_retries_keep_the_prime_set_from_init() {
+    on_checker_stack(|| {
+        let case = Case::new(
+            "PrimeSet",
+            r"EXTENDS Naturals, FiniteSets
+VARIABLES P, x
+RECURSIVE Sum(_)
+Sum(S) == IF S = {} THEN 0 ELSE LET m == CHOOSE m \in S : TRUE IN m + Sum(S \ {m})
+Init == P = {n \in 2..40 : \A d \in 2..20 : d >= n \/ n % d /= 0} /\ x = 0
+Next == /\ P' = P
+        /\ \E i \in 1..30 : \E j \in 1..30 : \E k \in 1..30 :
+             x' = (x + i + j + k + Sum(P)) % 7
+Inv == x \in 0..6",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        check(case, 1, 189_001, 7, 2);
+    });
+}
+
+#[test]
 fn a_bounded_inductive_invariant_is_the_initial_predicate() {
     on_checker_stack(|| {
         let case = Case::new(

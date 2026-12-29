@@ -249,6 +249,42 @@ mod tests {
     use super::{HEAVY, Weight};
 
     #[test]
+    fn weighs_switch_locals_by_scope_and_storage() {
+        use warpspec_lir::build::{ModuleBuilder, StagedVal};
+        use warpspec_lir::ir::{Int, LocalDecl, Pass, Ty};
+
+        let scalar = Ty::Int(Int::U64);
+        let mut builder = ModuleBuilder::new();
+        builder
+            .func("select", scalar.clone(), false, |f| {
+                let index = f.param("index", scalar.clone(), Pass::Value)?;
+                f.body().switch(index.get(), |switch| {
+                    switch.arm(&[0], |arm| {
+                        let table = arm.let_val("table", StagedVal::fill(StagedVal::u64(0), 32))?;
+                        let first = arm.let_val("first", StagedVal::u64(1))?;
+                        arm.assign(table.place().index(index.get())?, first.get())?;
+                        arm.ret(first.get())
+                    })?;
+                    switch.default(|arm| {
+                        let second = arm.let_val("second", StagedVal::u64(2))?;
+                        arm.ret(second.get())
+                    })
+                })
+            })
+            .unwrap();
+        let mut module = builder.finish().unwrap();
+        module.funcs[0].locals.push(LocalDecl {
+            name: "removed".into(),
+            ty: Ty::Array(Box::new(scalar), 32),
+        });
+        let weight = Weight::of(&module);
+        assert_eq!(weight.points, 10);
+        // The argument and return span the full function. Each arm's register local
+        // pays through its own return. The array and removed declaration cost no cells.
+        assert_eq!(weight.cells(), 2 * 10 + 8 + 10);
+    }
+
+    #[test]
     fn sibling_scopes_pay_for_preceding_block_numbers_only() {
         let mut parent = Weight::default();
         parent.add(2, 3);

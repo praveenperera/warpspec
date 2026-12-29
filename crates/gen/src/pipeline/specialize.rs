@@ -107,7 +107,7 @@ struct InitTrials {
     active: bool,
 }
 
-/// Retry the whole program, including Init, with smaller static quantifiers.
+/// Expand Init with its own unroll limit before trying smaller search expansions.
 pub(super) fn unrolled<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
@@ -128,18 +128,32 @@ pub(super) fn unrolled<'i, 's, T>(
     } else {
         InitExpansion::Standard
     };
+    let mut init_unroll = MAX_UNROLL;
+    let mut smaller_init_limits = UNROLLS.into_iter().skip(1);
     for unroll in limits {
         // a program with nothing more to loop over is as large as it was
         if used <= unroll {
             continue;
         }
-        let attempt = initialize(&layout, &mut expansion, control, unroll, &mut used)
-            .and_then(|(s, init)| specialize_search(layout.clone(), s, init))
-            .and_then(|made| {
-                // Even if lowering overflows, a higher limit would emit the same code.
-                used = made.unrolled;
-                finish(made)
-            });
+        let (s, init) = loop {
+            match initialize(&layout, &mut expansion, control, init_unroll) {
+                Ok(initialized) => break initialized,
+                Err(
+                    e @ ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))),
+                ) => {
+                    let Some(smaller) = smaller_init_limits.next() else {
+                        return Err(e);
+                    };
+                    init_unroll = smaller;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let attempt = specialize_search(layout.clone(), s, init, unroll).and_then(|made| {
+            // Even if lowering overflows, a higher limit would emit the same code.
+            used = made.unrolled;
+            finish(made)
+        });
         match attempt {
             Ok(made) => {
                 if fits(&made) {
@@ -217,7 +231,6 @@ fn initialize<'a>(
     expansion: &mut InitExpansion,
     control: Polling<'a>,
     unroll: usize,
-    used: &mut usize,
 ) -> Result<(Spec<'a>, Action), ControlledError> {
     let input = layout.input();
     let plan = layout.plan();
@@ -238,16 +251,6 @@ fn initialize<'a>(
         control.check()?;
         let mut s = Spec::new(facts, plan, *expansion, control);
         s.unroll = unroll;
-        // A product of function sets grows exponentially even for short
-        // domains. Try the ordered stored-only loops before copying its tail.
-        let function_set = |p: &&Expr| matches!(&p.kind, ExprKind::In(_, set) if matches!(set.kind, ExprKind::FuncSet(..)));
-        if *expansion == InitExpansion::Standard
-            && let Ok(root) = s.definition(init, Entry::Init)
-            && let ExprKind::And(parts) = &root.kind
-            && parts.iter().filter(function_set).nth(1).is_some()
-        {
-            s.init_expansion = InitExpansion::ShareStored;
-        }
         match s.init(init) {
             Ok(action) => return Ok((s, action)),
             Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))))
@@ -256,7 +259,6 @@ fn initialize<'a>(
                 *expansion = InitExpansion::ShareStored;
             }
             Err(e @ ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) => {
-                *used = s.unrolled;
                 if *expansion != InitExpansion::UnrollOnly
                     && input.checks.constraints.is_empty()
                     && input.startup.registers.is_empty()
@@ -280,11 +282,14 @@ fn specialize_search<'i, 's>(
     layout: Rc<Layout<'i, 's>>,
     mut s: Spec<'_>,
     init: Action,
+    unroll: usize,
 ) -> Result<Specialized<'i, 's>, ControlledError> {
     let input = layout.input();
     let plan = layout.plan();
     let vars = input.program.vars.len();
     let search = &s.facts.search;
+    s.unroll = unroll;
+    s.unrolled = 0;
     s.freeze(&init)?;
     // with no possible projected key, Init can only prune every row or stop
     let can_expand = input.plan.view.is_none() || plan.view.is_some();
