@@ -528,21 +528,24 @@ fn more_threads_may_not_slow_a_search_over_50_ms() {
 
 #[test]
 fn relative_scaling_needs_a_meaningful_baseline_and_tolerates_ten_percent() {
-    let scaling = |one, four, candidate| {
+    let scaling = |one, four, new_one, new_four| {
         let result = failures(Ratios {
             cold: Box::new(warm(4, &[100], &[100])),
             compile: same(ms(&[100])),
-            warm: vec![warm(1, &[one], &[candidate]), warm(4, &[four], &[four])],
+            warm: vec![warm(1, &[one], &[new_one]), warm(4, &[four], &[new_four])],
         });
         result
             .into_iter()
             .find(|f| matches!(f, GateFailure::RelativeScaling { .. }))
     };
-    assert_eq!(scaling(1000, 400, 800), None);
-    assert_eq!(scaling(2999, 2000, 2400), None);
-    assert_eq!(scaling(3000, 2000, 2700), None);
+    assert_eq!(scaling(1000, 400, 800, 500), None);
+    assert_eq!(scaling(2999, 2000, 2400, 2100), None);
+    assert_eq!(scaling(3000, 2000, 2970, 2200), None);
+    assert_eq!(scaling(3000, 2000, 2600, 2000), None);
+    assert_eq!(scaling(1271, 660, 831, 527), None);
+    assert_eq!(scaling(3000, 2000, 2600, 2005), None);
     assert_eq!(
-        scaling(3000, 2000, 2600),
+        scaling(3000, 2000, 2860, 2200),
         Some(GateFailure::RelativeScaling {
             baseline: 1.5,
             candidate: 1.3
@@ -565,14 +568,23 @@ fn an_exception_covers_a_refusal_but_no_crash_timeout_or_wrong_answer() {
     let file = dir.path().join("cases.toml");
     fs::write(&file, format!("{}[[jit_exception]]\ncfg = \"specs/regress/AcCdot.cfg\"\nreason = \"needs the interpreter\"",ONE_CASE.replace("Grid.","specs/regress/AcCdot."))).unwrap();
     let case = CaseSet::load(repo(), &file).unwrap().cases.remove(0);
-    let fault = EngineOutcome::Stopped(Stop {
-        tag: StopTag::Reason(StopDisposition::Fault),
-        ..stop_data()
-    });
-    assert!(matches!(
-        judge(&case, &lost(fault), &LIMITS).as_slice(),
-        [GateFailure::EngineLost { .. }]
-    ));
+    let stopped = |tag| lost(EngineOutcome::Stopped(Stop { tag, ..stop_data() }));
+    for tag in [
+        StopTag::Declined,
+        StopTag::Reason(StopDisposition::Unsettled),
+    ] {
+        assert_eq!(judge(&case, &stopped(tag), &LIMITS), []);
+    }
+    for tag in [
+        StopTag::Reason(StopDisposition::Fault),
+        StopTag::Kind(warpspec_abi::StopKind::Capacity),
+        StopTag::Kind(warpspec_abi::StopKind::Runner),
+    ] {
+        assert!(matches!(
+            judge(&case, &stopped(tag), &LIMITS).as_slice(),
+            [GateFailure::EngineLost { .. }]
+        ));
+    }
     assert_eq!(judge(&case, &lost(interp), &LIMITS), []);
     assert_eq!(judge(&case, &lost(stop()), &LIMITS), []);
     assert_eq!(

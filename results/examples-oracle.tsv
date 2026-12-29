@@ -83,11 +83,11 @@ specifications/SlushProtocol/SlushLarge.cfg				00:01:40	timeout	1
 specifications/SlushProtocol/SlushMedium.cfg	9886336	65138523	90	00:02:38	success	1
 specifications/SlushProtocol/SlushSmall.cfg	274678	1621541	43	00:00:07	success	1
 specifications/SpanningTree/SpanTree.cfg	1236	10278	5	00:00:01	success	1
-specifications/SpanningTree/SpanTreeRandom.cfg	79550	1357252	6	00:00:24	success	1
+specifications/SpanningTree/SpanTreeRandom.cfg				00:00:24	variable success	1
 specifications/SpanningTree/SpanTreeTest4Nodes.cfg	3984	21784	4	00:00:01	success	1
 specifications/SpanningTree/SpanTreeTest5Nodes.cfg				00:01:40	timeout	1
 specifications/SpecificationRefinement/abstract.cfg	4	5	3	00:00:00	success	1
-specifications/SpecificationRefinement/bad.cfg				00:00:00	safety failure	1
+specifications/SpecificationRefinement/bad.cfg				00:00:00	liveness failure	1
 specifications/SpecificationRefinement/good.cfg	9	9	5	00:00:00	success	1
 specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg	3528	24368	9	00:00:01	success	1
 specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.cfg	195	6181	5	00:06:04	success	1
@@ -169,7 +169,7 @@ specifications/ewd998/EWD998Chan.cfg	1524022	12882257	58	00:10:50	success	1
 specifications/ewd998/EWD998ChanID.cfg	14	15	14	00:00:01	success	1
 specifications/ewd998/EWD998ChanID_export.cfg				00:01:40	timeout	1
 specifications/ewd998/EWD998ChanID_shiviz.cfg				00:01:40	timeout	1
-specifications/ewd998/EWD998ChanTrace.cfg	659	11171	655	00:00:03	success	1
+specifications/ewd998/EWD998ChanTrace.cfg				00:00:03	variable success	1
 specifications/ewd998/EWD998PCal.cfg	321370	2808396	47	00:00:32	success	1
 specifications/ewd998/SmokeEWD998_SC.cfg	0	0	0	00:07:35	success	1
 specifications/glowingRaccoon/clean.cfg	63	99	10	00:00:00	success	1

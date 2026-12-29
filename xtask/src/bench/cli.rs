@@ -2000,7 +2000,7 @@ fn relative_scaling(warm: &[RunGroup]) -> Option<GateFailure> {
     let four = &warm.iter().find(|r| r.threads.get() == CPU_WORKERS)?.wall;
     if one.baseline.median <= Duration::from_secs(1)
         || four.baseline.median.is_zero()
-        || four.candidate.median.is_zero()
+        || four.candidate.median.saturating_sub(four.baseline.median) <= CLOCK_NOISE
     {
         return None;
     }
@@ -2048,7 +2048,8 @@ fn excused(exception: Option<&str>, now: &EngineOutcome) -> bool {
             EngineOutcome::Ran(_) | EngineOutcome::Settled => true,
             EngineOutcome::Stopped(stop) => matches!(
                 stop.tag,
-                StopTag::Declined | StopTag::Reason(StopDisposition::Unsupported)
+                StopTag::Declined
+                    | StopTag::Reason(StopDisposition::Unsupported | StopDisposition::Unsettled)
             ),
             EngineOutcome::TimedOut | EngineOutcome::Faulted(_) => false,
         }

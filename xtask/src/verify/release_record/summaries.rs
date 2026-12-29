@@ -856,6 +856,7 @@ impl CorpusRuns {
 #[derive(Debug)]
 pub(super) enum OracleResult {
     Success(Totals),
+    VariableSuccess,
     SafetyFailure,
     LivenessFailure,
     Error,
@@ -867,7 +868,8 @@ impl OracleResult {
     pub(super) fn success(&self) -> Option<&Totals> {
         match self {
             Self::Success(totals) => Some(totals),
-            Self::SafetyFailure
+            Self::VariableSuccess
+            | Self::SafetyFailure
             | Self::LivenessFailure
             | Self::Error
             | Self::Unsupported
@@ -899,6 +901,7 @@ fn parse_oracles(tsv: &str) -> Result<BTreeMap<&str, OracleResult>> {
                     depth: depth.parse()?,
                 }))
             }
+            ("variable success", "", "", "") => OracleResult::VariableSuccess,
             ("safety failure", "", "", "") => OracleResult::SafetyFailure,
             ("liveness failure", "", "", "") => OracleResult::LivenessFailure,
             ("error", "", "", "") => OracleResult::Error,
@@ -1003,7 +1006,6 @@ mod tests {
                 44,
             ),
             ("allocator/SchedulingAllocator", 1690, 5854, 7),
-            ("ewd998/EWD998ChanTrace", 659, 11171, 655),
             ("ewd998/SmokeEWD998_SC", 0, 0, 0),
             ("MultiCarElevator/ElevatorSafetySmall", 4122, 14296, 36),
             ("btree/kvstore", 2641, 28585, 9),
@@ -1035,6 +1037,10 @@ mod tests {
             OracleResult::LivenessFailure
         ));
         assert!(matches!(
+            rows["specifications/SpecificationRefinement/bad.cfg"],
+            OracleResult::LivenessFailure
+        ));
+        assert!(matches!(
             rows["specifications/ewd998/EWD998.cfg"],
             OracleResult::Timeout
         ));
@@ -1042,6 +1048,9 @@ mod tests {
         assert!(parse_oracles(&ORACLE.replacen(&format!("{first}\n"), "", 1)).is_err());
         assert!(parse_oracles(&format!("{ORACLE}{first}\n")).is_err());
         assert!(parse_oracles(&ORACLE.replacen("\tsuccess\t1", "\ttimeout\t1", 1)).is_err());
+        assert!(
+            parse_oracles(&ORACLE.replacen("\tsuccess\t1", "\tvariable success\t1", 1)).is_err()
+        );
         assert!(parse_oracles(&ORACLE.replacen("\tsuccess\t1", "\tsuccess\t4", 1)).is_err());
     }
 }

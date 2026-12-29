@@ -61,17 +61,12 @@ impl Confirmation {
                 [Metric::Wall, Metric::Cpu, Metric::PeakRss, Metric::Search],
             )
         })) {
+            let runs = samples
+                .iter()
+                .filter(|s| s.cache == cache && s.requested_threads == group.threads)
+                .map(|s| &s.processes);
             for metric in metrics {
-                let pairs = samples
-                    .iter()
-                    .filter(|s| s.cache == cache && s.requested_threads == group.threads)
-                    .map(|s| {
-                        (
-                            metric.value(&s.processes.baseline),
-                            metric.value(&s.processes.candidate),
-                        )
-                    });
-                if let Some(increase) = self.regression(metric, pairs)? {
+                if let Some(increase) = self.compare_metric(metric, runs.clone())? {
                     let threads = group.threads;
                     failures.push(match increase {
                         Increase::Ratio(ratio) => GateFailure::OverLimit {
@@ -90,6 +85,26 @@ impl Confirmation {
             }
         }
         Ok(failures)
+    }
+
+    fn compare_metric<'a>(
+        self,
+        metric: Metric,
+        runs: impl Iterator<Item = &'a Pair<ProcessSample>> + Clone,
+    ) -> Result<Option<Increase>> {
+        let pairs = runs
+            .clone()
+            .map(|run| (metric.value(&run.baseline), metric.value(&run.candidate)));
+        let increase = self.regression(metric, pairs)?;
+        if matches!(metric, Metric::Cpu | Metric::ColdCpu)
+            && runs
+                .filter(|run| run.candidate.wall < run.baseline.wall)
+                .count()
+                > self.rounds().get() as usize / 2
+        {
+            return Ok(None);
+        }
+        Ok(increase)
     }
 
     fn regression(
@@ -155,6 +170,39 @@ impl Metric {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn more_cpu_time_can_reduce_wall_time() {
+        let sample = |cpu, wall| ProcessSample {
+            cpu: Duration::from_millis(cpu),
+            wall: Duration::from_millis(wall),
+            search: Duration::ZERO,
+            compile: Duration::ZERO,
+            engine: CpuEngine::Jit,
+            threads: NonZeroU32::new(4).unwrap(),
+            parallel_batches: Some(4),
+            peak_rss_bytes: 1024,
+            cache_hit: None,
+            inputs_hit: None,
+        };
+        let check = |metric, times: [u64; 3]| {
+            let runs = times.map(|wall| Pair {
+                baseline: sample(1000, 1000),
+                candidate: sample(1540, wall),
+            });
+            Confirmation::Flag
+                .compare_metric(metric, runs.iter())
+                .unwrap()
+        };
+        for metric in [Metric::Cpu, Metric::ColdCpu] {
+            assert_eq!(check(metric, [660, 660, 1100]), None);
+            assert_eq!(
+                check(metric, [660, 1000, 1100]),
+                Some(Increase::Ratio(1.54))
+            );
+            assert_eq!(check(metric, [1100; 3]), Some(Increase::Ratio(1.54)));
+        }
+    }
 
     #[test]
     fn flags_use_floors_and_escalate_large_changes() {

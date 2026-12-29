@@ -131,7 +131,12 @@ Of the 561 models left after those exclusions, **546 matched TLC (97.3%)** and *
 
 The [release oracle](../results/examples-oracle.tsv) covers all 191 exhaustive configurations in [Examples at 286420be1](https://github.com/tlaplus/Examples/tree/286420be198d38e1b61c5d55b6d7a912b6386642). Each configuration has one row. Only `success` has counts. A safety or liveness failure records a violation. An `error` records a TLC error. An `unsupported` run lacks a required capability. A `timeout` supplies no verdict. The runtime column gives TLC's elapsed time or the timeout limit in hours, minutes and seconds.
 
-TLC completed 156 configurations without an error and found 17 safety violations and 2 liveness violations. The other 16 checks reached their 100-second limit. The table has no unsupported configurations or other TLC errors.
+TLC completed 156 configurations without an error. Of these, 154 have fixed counts. Two have the result `variable success`. The release check compares those two against the previous binary and excludes them from the count of answers verified against TLC.
+
+- `SpanTreeRandom` draws a graph with `RandomElement`. The graph can differ between engines.
+- `EWD998ChanTrace` uses the search level and diameter. Changing TLC's fingerprint polynomial can change the generated state count even with the same seed.
+
+TLC reported 16 safety violations (exit 12) and 3 liveness violations (exit 13). This follows the Examples classification of the action property violation in `SpecificationRefinement/bad.cfg` as a liveness failure. The other 16 checks reached their 100-second limit. There were no unsupported configurations or other TLC errors.
 
 For each [module and configuration](../results/examples-models.tsv), use a separate copy of its directory. Run TLC revision `faafd17` with one worker and the bundled CommunityModules and proof libraries. The SHA-256 of the tools JAR is `f1f7f6c7228ba09d9e1dfb6e10276bdf8bcce7de0dd4084b1c1e18ce93c56c0d`. The dependency JAR has SHA-256 `8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d`. To repeat a check, set `ROOT` to the repository root, `SPEC` and `CFG` to the copied inputs, and `LIMIT` to the limit in seconds.
 
@@ -141,7 +146,7 @@ timeout -k 5 "$LIMIT" java -Xmx4G -XX:ActiveProcessorCount=2 -XX:+UseParallelGC 
   -Dtlc2.tool.impl.Tool.cdot=true \
   -DTLA-Library="$ROOT/crates/modules/CommunityModules:$ROOT/crates/modules/tlapm" \
   -cp "$ROOT/tools/tla2tools.jar:$ROOT/tools/CommunityModules-deps.jar" \
-  tlc2.TLC -cleanup -noGenerateSpecTE -lncheck final -workers 1 -seed 0 -config "$CFG" "$SPEC"
+  tlc2.TLC -cleanup -noGenerateSpecTE -lncheck final -workers 1 -seed 0 -fp 0 -config "$CFG" "$SPEC"
 ```
 
 The Git tree IDs are `cb5013918079b3b19e1c077548bb4bcfb05994da` for Examples `specifications`, `79c577a58ea4cd6bf735a9158b62032c13af0f3a` for `crates/modules/CommunityModules` and `8686ed14474033c9c9d462493fdcbf5e72024005` for `crates/modules/tlapm`. Run in the copied module directory. For `EWD998ChanTrace`, set `JSON` to the absolute path of the supplied `EWD998ChanTrace.ndjson` file. For `SmokeEWD998_SC`, apply the same libraries, cleanup options and single worker to the nested simulations. Use a 2 GiB heap, seed 0 and a 20-second limit for each simulation. The outer check reports zero states after it runs all 180 simulations.
@@ -320,7 +325,7 @@ Both suites default to one and four workers. They enforce the following checks w
 - Compare cold and warm runs separately. The median process time fails above 1.25 times the baseline with an increase of at least 100 ms. Median peak RSS fails above 1.50 times the baseline with an increase of at least 20,000,000 bytes. The paired checks below replace these limits when selected.
 - A warm candidate that uses four workers must report `parallel_batches`. Above one second of wall time, zero batches fail if the baseline used at least two effective cores. With any batch count, a run also fails if it uses fewer than two effective cores and less than 90% of the paired baseline's effective cores. Effective cores equal user plus system CPU time divided by wall time for that process. The interpreter can report one worker to preserve evaluation order.
 
-All suites compare four-worker speedup when the baseline takes more than one second with one worker and speeds up by at least 1.5 times. Divide median warm wall time with one worker by the value with four. A candidate speedup below 90% of the baseline speedup fails. Select both counts with `--threads 1,4`.
+All suites compare four-worker speedup when the baseline takes more than one second with one worker and speeds up by at least 1.5 times. Divide median warm wall time with one worker by the value with four. The check fails only if speedup falls below 90% of baseline speedup and the candidate takes more than 5 ms longer with four workers. Select both counts with `--threads 1,4`.
 
 Cold runs use empty caches at the highest requested worker count. A separate run primes each other worker count for compiled checks. Every warm compiled run must report `cache.hit = true`. The v0.4.0 baseline may omit cache data. An explicit miss fails on either side. For v0.4.0, `cache.inputs_hit = false` also fails because the process had to generate inputs again. Interpreter runs need no compiled cache. The benchmark preserves `WARPSPEC_NO_GPU` and `CUDA_VISIBLE_DEVICES`, with defaults of `1` and an empty device list.
 
@@ -328,7 +333,7 @@ The JSON report contains cold and warm measurements and each pair's requested an
 
 ### Paired checks
 
-Use `--confirm-rounds` instead of `--rounds`, `--cold-rounds` and `--max-*-ratio`. Each setting runs the specified number of cold pairs and the same number of warm pairs at each selected warm worker count. The binaries alternate order. The checks use the median of the candidate-to-baseline ratios for matched pairs. They compare wall time, CPU time and peak RSS separately for cold and warm runs, plus cold time before search and warm search time.
+Use `--confirm-rounds` instead of `--rounds`, `--cold-rounds` and `--max-*-ratio`. Each setting runs the specified number of cold pairs and the same number of warm pairs at each selected warm worker count. The binaries alternate order. The checks use the median of the candidate-to-baseline ratios for matched pairs. They compare wall time, CPU time and peak RSS separately for cold and warm runs, plus cold time before search and warm search time. An increase in CPU time is allowed when the candidate finishes faster in more than half the pairs at that worker count and cache state.
 
 | Option | Decision |
 | --- | --- |
@@ -344,7 +349,9 @@ When a baseline measurement is zero, compare the median absolute increase agains
 
 The command flags a lost baseline answer (`ANSWER_LOST`), a timeout or fault after a baseline stop (`FAULTED`), and models that left the JIT (`LOST`). It also reports models the baseline stopped on that the candidate now answers (`NEWLY_ANSWERED`). Use `--fail-on-newly-answered` to make these fail the check.
 
-Use `--corpus` instead of `--manifest` to check every model in the manifests under `corpus/examples/specifications`. The command pairs each module with the exact configurations listed for it. For example, `--filter MCNanoSmall` selects `MCNano.tla` with `MCNanoSmall.cfg`. Only synthetic regression fixtures can have a `[[jit_exception]]`. Each entry needs an existing `.cfg` path under `specs/regress/` and a nonempty `reason`. Its module must also be under `specs/regress/`. Wildcards and parent directory references are invalid. A matching exception can cover a different engine, a result at startup or an explicit unsupported operation. It cannot cover a tool fault, a capacity limit or a timeout. Corpus checks use no exceptions. Each invocation of either binary gets a new temporary working directory. Files the model writes there are removed after the check.
+Use `--corpus` instead of `--manifest` to check every model in the manifests under `corpus/examples/specifications`. The command pairs each module with the exact configurations listed for it. For example, `--filter MCNanoSmall` selects `MCNano.tla` with `MCNanoSmall.cfg`. Corpus checks use no exceptions. Each invocation of either binary gets a new temporary working directory. Files the model writes there are removed after the check.
+
+Only synthetic regression fixtures can have a `[[jit_exception]]`. Each entry needs an existing `.cfg` path under `specs/regress/` and a nonempty `reason`. Its module must also be under `specs/regress/`. Wildcards and parent directory references are invalid. A matching exception can cover a different engine or a result at startup. It can also cover a compiler decline (`Declined`), an unsupported operation (`Unsupported`) or a runner that cannot establish TLC's result (`Unsettled`). It cannot cover a tool fault, a capacity limit, a timeout or an unknown failure.
 
 With `--gate`, an unexcused JIT loss, a changed or lost answer, a fault, an unknown result or a timing regression above the specified limit fails the check. A candidate timeout always fails if the baseline gave an answer or stopped without one. A baseline fault, or a baseline timeout followed by a candidate stop or fault, is `UNKNOWN` and fails the check.
 
@@ -357,7 +364,7 @@ cargo xtask bench jit-coverage --baseline v0.4.0/warpspec \
 
 Each check uses one CPU thread. Use `--jobs 1` to run one model at a time. For matching JIT answers, the table shows search times (`timings.run_s`, excluding compilation) in seconds, largest slowdown first. This example fails if the baseline took at least 0.5 seconds (the default minimum) and the candidate took **more than** 1.5 times as long. Without `--max-slowdown`, the table lists all increases above the minimum baseline time, but timing cannot fail the check. Without `--gate`, the command only reports regressions.
 
-The `CLI benchmark` workflow runs `--quick --threads 1,4 --confirm-rounds 3 --gate` on pull requests that change the CLI, CPU engines, code generation, host, storage, value handling, parser, semantic analysis, benchmark cases, benchmark code or the workflow itself. A manual run checks the full default suite and lists JIT coverage changes.
+The `CLI benchmark` workflow runs `--quick --threads 1,4 --confirm-rounds 3 --gate` on pull requests that change the CLI, CPU engines, code generation, host, storage, value handling, parser, semantic analysis, benchmark cases, benchmark code or the workflow itself. It builds the pull request head and its merge base on the same runner. It passes the base binary's version and SHA-256 to the benchmark. A manual run uses the pinned v0.4.0 release for the full default suite and JIT coverage comparison.
 
 ### Engine microbenchmarks
 

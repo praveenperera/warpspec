@@ -2508,6 +2508,36 @@ mod tests {
     }
 
     #[test]
+    fn repeatable_answers_with_variable_tlc_counts_are_unjudged() {
+        use summaries::{CorpusConfig, OracleResult, Pair, judge_pair};
+        let rows = summaries::oracles().unwrap();
+        let mut v = good();
+        for (cfg, distinct, generated, depth) in [
+            (
+                "specifications/SpanningTree/SpanTreeRandom.cfg",
+                66078,
+                1065839,
+                6,
+            ),
+            ("specifications/ewd998/EWD998ChanTrace.cfg", 659, 11169, 655),
+        ] {
+            assert!(matches!(rows[cfg], OracleResult::VariableSuccess));
+            for side in ["baseline", "candidate"] {
+                corpus_run(&mut v, "jit", cfg, side)["answer"]["totals"]["counts"] =
+                    json!({"distinct":distinct, "generated":generated, "depth":depth});
+            }
+            let pair: Pair =
+                serde_json::from_value(v["summaries"]["corpus"]["jit"]["rows"][cfg].clone())
+                    .unwrap();
+            assert_eq!(
+                judge_pair(CorpusConfig::Jit, &pair, rows[cfg].success()),
+                Ok(false)
+            );
+        }
+        assert_eq!(violations(&v), []);
+    }
+
+    #[test]
     fn unjudged_corpus_answers_may_only_repeat_and_never_count() {
         let cfg = unjudged_model();
         let mut v = good();
