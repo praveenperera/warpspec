@@ -27,7 +27,7 @@ use warpspec_gen::pipeline::{
     EffectGrant,
     control::{ControlledError, Halt},
     lower::LowerError,
-    types::{EncodingLimit, GenerationLimit},
+    types::{GenerationLimit, LimitSource},
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
@@ -35,6 +35,7 @@ use warpspec_interp::{
     ReadyRun, RunConfig, StartupOutcome, Stats, Stop,
 };
 use warpspec_lir::ir::InitReplay;
+use warpspec_value::canon::MadeStrings;
 
 mod build;
 mod effects;
@@ -159,6 +160,7 @@ impl Plan {
             && r.dumps.traces().next().is_none()
             && self.needs_compiled().is_none()
             && !matches!(r.compile.max_temps, Some(GenerationLimit::Requested(_)))
+            && !r.compile.locks_capacity()
             && r.compile.max_code_bytes.is_none()
     }
 }
@@ -586,12 +588,14 @@ pub(crate) struct Engines<'a> {
 /// ceiling while tier 0 is still running
 const COMPILE_DEADLINE_REASON: &str = "compilation exceeded the automatic time ceiling";
 
-fn search_string_blocker(
+/// Binding a claim interns decoded names. An interpreter rerun needs the original prefix.
+fn before_decode(
     ready: &ReadyRun<'_, LiveEffects>,
+    model: &dyn PackedModel,
     can_fallback: bool,
-) -> Option<&'static str> {
-    (ready.trace_needs_search_strings() || can_fallback && ready.finalizers_need_search_strings())
-        .then_some("the trace or finalizers need the search's string order")
+) -> Option<String> {
+    (can_fallback && model.made_strings() == MadeStrings::Some && ready.has_user_finalizers())
+        .then(|| "finalizers need the search's string order".into())
 }
 
 #[derive(Clone)]
@@ -944,6 +948,13 @@ fn prepare_cached_jit(
 }
 
 impl PackedModel for ExecModel {
+    fn made_strings(&self) -> MadeStrings {
+        match self {
+            Self::Compiled(p) => p.made_strings(),
+            Self::Cached(c) => c.made_strings(),
+        }
+    }
+
     fn startup(&self) -> &warpspec_gen::pipeline::types::StartupIdentity {
         match self {
             Self::Compiled(p) => p.startup(),
@@ -1029,9 +1040,6 @@ fn execute(
     let fallback = |ready, why, tier0: &mut tier0::Race, output: &mut report::Output| {
         policy.decline(ready, plan, Retry::Declined(why), tier0, output)
     };
-    if let Some(why) = search_string_blocker(&ready, can_fallback) {
-        return fallback(ready, why.into(), tier0, output);
-    }
     if ready.continue_needs_interpreter() {
         return fallback(
             ready,
@@ -1152,10 +1160,9 @@ fn execute(
                     tier0.give_up();
                     return interpret(ready, plan, None, output);
                 }
-                d @ DeclineReason::Encoding {
-                    limit: EncodingLimit::Integer { .. },
-                    ..
-                } if can_fallback && opts.int_bits.is_none() => {
+                ref d @ DeclineReason::Encoding { ref limit, .. }
+                    if can_fallback && limit.source() == LimitSource::Default =>
+                {
                     return fallback(ready, d.to_string(), tier0, output);
                 }
                 DeclineReason::Encoding { name, limit } => {
@@ -1357,6 +1364,9 @@ fn execute(
         };
         return report::overflow(&package, which, reason, path, stats_at(&claim)?);
     }
+    if let Some(why) = before_decode(&ready, &exec_model, can_fallback) {
+        return policy.decline(ready, plan, Retry::Unsettled(why), tier0, output);
+    }
     let registers = match (registers, ready.prove_unused()) {
         (Registers::Unchanged {}, Some(proof)) => CompiledRegisters::Unused(proof),
         (Registers::Unchanged {}, None) => {
@@ -1405,8 +1415,7 @@ fn execute(
         && !input.startup.had_effects
         && !ready.startup_observed_run_config()
         && input.output.prints.is_empty()
-        && input.plan.alias.is_none()
-        && input.plan.postconditions.is_empty()
+        && !ready.has_user_finalizers()
         && !exec_model.has_runtime()
         && (!exec_model.has_intern_arena() || traced_cached)
         && ready.prove_unused::<warpspec_interp::Registers>().is_some()

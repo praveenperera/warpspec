@@ -89,7 +89,7 @@
 //! }
 //! ```
 
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
@@ -102,7 +102,7 @@ use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
 use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
@@ -113,7 +113,7 @@ use crate::check::{
 use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
-use crate::finalize::{Finalized, Finalizers, Postconditions, SearchStrings, finish_with_strings};
+use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
 
 use crate::load::{LoadMode, Program, load};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
@@ -165,16 +165,13 @@ pub trait Phase: sealed::Phase {}
 
 /// Startup is done and the search has not begun
 pub struct Ready<'run> {
-    strings: OnceCell<SearchStrings>,
     walk: Option<crate::WalkPlan>,
     started: Box<Started<'run>>,
     snapshot: Result<Arc<StartupSnapshot>, CompileDecline>,
 }
 
 /// The search is done; only the finalizers remain
-pub struct Searched {
-    strings: SearchStrings,
-}
+pub struct Searched;
 
 impl sealed::Phase for Ready<'_> {}
 impl Phase for Ready<'_> {}
@@ -496,7 +493,6 @@ fn begin<'run, C: RunGrant, T>(
         start,
         output,
         phase: Ready {
-            strings: OnceCell::new(),
             started,
             snapshot,
             walk,
@@ -568,11 +564,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         if init_generated == 0 || exit.stats.initial != init_generated {
             return Err(self.rejected());
         }
+        let value = self.decoder(input, model.made_strings());
         let evidence = crate::simulate::Evidence::decode(exit, |words| {
             let row = model
                 .decode(&input.input.startup.tree, words)
                 .map_err(|_| self.rejected())?;
-            row.iter().map(self.decoder(input)).collect()
+            row.iter().map(value).collect()
         })?;
         self.finish_walk(Some(evidence))
     }
@@ -584,10 +581,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     fn finish_walk(self, evidence: Option<crate::simulate::Evidence>) -> Result<FinalReport, Stop> {
         let m = &self.m;
-        let strings = match &evidence {
-            Some(_) => self.compiled_strings().clone(),
-            None => SearchStrings::Available,
-        };
         let Some(mut context) = m.search.walk.get() else {
             return Err(self.rejected());
         };
@@ -623,8 +616,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             seconds: found.stats.seconds,
             ..Default::default()
         };
-        strings.admit_trace(&found.verdict)?;
-        let finalized = crate::finalize::finish_walk(m, &found, strings)?;
+        let finalized = crate::finalize::finish_walk(m, &found)?;
         let result = Ok((
             (found.verdict, stats, found.trace, None, None, None),
             finalized,
@@ -718,23 +710,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.prog.plan.alias.is_some()
     }
 
-    fn compiled_strings(&self) -> &SearchStrings {
-        self.phase
-            .strings
-            .get_or_init(|| SearchStrings::compiled(&self.m))
-    }
-
-    /// Whether a trace or finalizer can observe string ranks absent from a compiled claim.
-    pub fn finalizers_need_search_strings(&self) -> bool {
-        matches!(self.compiled_strings(), SearchStrings::Missing { .. })
-    }
-
-    /// Whether a compiled witness would need ranks that its decoder cannot recover.
-    pub fn trace_needs_search_strings(&self) -> bool {
-        matches!(
-            self.compiled_strings(),
-            SearchStrings::Missing { trace: true, .. }
-        )
+    /// User checks that can observe names first made during search.
+    pub fn has_user_finalizers(&self) -> bool {
+        Finalizers::has_user_finalizers(self.prog)
     }
 
     /// Whether startup selected a temporal graph
@@ -894,11 +872,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let prog = self.prog;
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
-        let strings = match evidence {
-            SearchInput::Compiled(_) => self.compiled_strings().clone(),
-            _ => SearchStrings::Available,
-        };
-        let finalizing = Finalizers::for_search(prog, strings.clone()).map(Finalizing::new);
+        let finalizing = Finalizers::of(prog).map(Finalizing::new);
         let run = |started, finalizing, input| {
             run_started(
                 &self.m,
@@ -972,7 +946,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             ),
         };
         let (found, ending) = settle_result(&self.m, &self.limits, r)?;
-        strings.admit_trace(&found.0)?;
         let registers = match unused_registers {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunRegisters {
@@ -1003,7 +976,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             limits: self.limits,
             start: self.start,
             output: self.output,
-            phase: Searched { strings },
+            phase: Searched,
             grant: PhantomData,
         };
         Ok((searched, exit))
@@ -1119,7 +1092,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let matched = crate::check::MatchedClaim::admit(&expected, packed, claim)
             .ok_or_else(|| self.rejected())?;
         let claim = matched.claim();
-        let value = self.decoder(input);
+        let made_strings = packed.map_or(MadeStrings::None, PackedModel::made_strings);
+        let value = self.decoder(input, made_strings);
         let lookups = self.decode_lookups(registers, seen, self.counts_witness(claim), value)?;
         let states = match packed {
             Some(decode) => {
@@ -1158,6 +1132,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let evidence = WireReplay::bind(matched, states, self.prog.integers, lookups)
             .map_err(|f| after_startup(&self.m, stop(f)))?;
         Ok(BoundClaim {
+            made_strings,
             evidence,
             brand: PhantomData,
         })
@@ -1192,20 +1167,46 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         exit: BoundClaim<'run>,
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        if exit.made_strings == MadeStrings::Some {
+            self.prog
+                .interner
+                .check_order()
+                .map_err(Stop::Unsupported)?;
+        }
         self.complete(SearchInput::Compiled(exit.evidence), |_| {})
     }
 
     fn decoder(
         &self,
         input: &BoundInput<'run, '_>,
+        made_strings: MadeStrings,
     ) -> impl Fn(&CanonValue) -> Result<Value, Stop> + Copy {
-        let store = input.input.startup.tree.names().id();
+        let names = input.input.startup.tree.names();
+        let store = names.id();
+        let interner = &self.prog.interner;
+        let prefix = interner.ranked();
+        if made_strings == MadeStrings::Some {
+            interner.unknown_order("the compiled search did not record TLC's string order".into());
+        }
         move |v| {
             if v.store() != store {
                 return Err(self.rejected());
             }
-            Value::from_canon(v, &self.prog.interner, self.m.budget())
-                .map_err(|f| after_startup(&self.m, stop(f)))
+            if let Err(why) = names.made_strings() {
+                return Err(match made_strings {
+                    MadeStrings::None => Stop::Fault(why.to_string()),
+                    MadeStrings::Some => Stop::Unsupported(why.to_string()),
+                });
+            }
+            let value = Value::from_canon(v, interner, self.m.budget())
+                .map_err(|f| after_startup(&self.m, stop(f)))?;
+            if made_strings == MadeStrings::None && interner.ranked() != prefix {
+                return Err(Stop::Fault(
+                    "decoded a new name without search string evidence".into(),
+                ));
+            }
+            interner.check_order().map_err(Stop::Unsupported)?;
+            Ok(value)
         }
     }
 
@@ -1311,6 +1312,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
 /// Wire evidence tied to one run and its sealed check set, not yet a search result
 pub struct BoundClaim<'run> {
+    made_strings: MadeStrings,
     evidence: BoundEvidence,
     brand: PhantomData<RunIdentity<'run>>,
 }
@@ -1342,9 +1344,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
             *self.m.seen_states.borrow_mut() = seen.states;
         }
         let finalized = match ending {
-            Some(ending) => {
-                finish_with_strings(&self.m, &found.0, &found.1, ending, self.phase.strings)
-            }
+            Some(ending) => finish_search(&self.m, &found.0, &found.1, ending),
             None => Ok(Finalized::nothing(Postconditions::None)),
         };
         let r = finalized.map(|f| (found, f));
@@ -1457,6 +1457,7 @@ mod tests {
                     let StartupOutcome::Ready(ready) = out else {
                         panic!("expected search")
                     };
+                    assert!(ready.has_user_finalizers());
                     assert!(ready.prove_unused::<Registers>().is_none());
                     let snapshot = ready.snapshot().unwrap().clone();
                     let input = snapshot

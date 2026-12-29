@@ -545,8 +545,8 @@ impl Default for Interner {
 }
 
 impl Interner {
-    /// Mark the end of the known prefix before IOUtils interns the environment
-    pub fn unknown_environment(&self, reason: String) {
+    /// Mark the end of the known prefix before names of uncertain order arrive
+    pub fn unknown_order(&self, reason: String) {
         self.unknown.get_or_init(|| UnknownOrder {
             prefix: self.ranked(),
             compared: Rc::default(),
@@ -753,7 +753,7 @@ mod tests {
     #[test]
     fn unknown_environment_keeps_the_prefix_and_refuses_only_uncertain_order() {
         let names = Interner::with_order(["prefix".into()]);
-        names.unknown_environment("unknown order".into());
+        names.unknown_order("unknown order".into());
         let z = names.atom("z");
         let a = names.atom("a");
         assert_eq!(names.known_prefix(), 1);

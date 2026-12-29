@@ -139,11 +139,8 @@ fn postconditions_use_the_search_string_order_or_stop_before_printing() {
         for cpu in ["jit", "rustc"] {
             let v = check(dir.path(), &body, cfg, cpu, mode, 1);
             assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-            assert_eq!(
-                v["postcondition"]["checked"][0]["outcome"], "refused",
-                "{v}"
-            );
-            assert_eq!(v["postcondition"]["printed"], json!([]));
+            assert!(v["postcondition"].is_null(), "{v}");
+            assert_eq!(v["prints"], json!([]));
         }
         for cpu in ["auto", AUTO_COLD, "interp"] {
             let v = check(dir.path(), &body, cfg, cpu, mode, 0);
@@ -176,7 +173,10 @@ fn postconditions_use_the_search_string_order_or_stop_before_printing() {
     }
     for cpu in ["jit", "rustc"] {
         let numeric = format!("{STRINGS}\nPost == TLCGet(\"distinct\") = 2 /\\ PrintT(2)");
-        let v = check(dir.path(), &numeric, cfg, cpu, &[], 0);
+        let v = check(dir.path(), &numeric, cfg, cpu, &[], 1);
+        assert_eq!(v["error"]["reason"], "unsupported");
+        let single = numeric.replace(r#""z" \o "1""#, r#""z1""#);
+        let v = check(dir.path(), &single, cfg, cpu, &[], 0);
         assert_eq!(v["cpu_backend"], cpu);
         assert_eq!(counts(&v), (2, 3, 2));
         assert_eq!(v["postcondition"]["printed"], json!(["2"]));
@@ -247,6 +247,7 @@ fn check_search_string_trace(body: &str, cfg: &str, first: Value, last: Value) {
             assert!(v["cpu_backend"].is_null() && v["model"].is_null(), "{v}");
         }
         let out = warpspec(&["check", "M.tla", "--gpu", "--json"])
+            .env("WARPSPEC_NO_GPU", "1")
             .current_dir(dir.path())
             .args(flags)
             .output()
@@ -255,10 +256,8 @@ fn check_search_string_trace(body: &str, cfg: &str, first: Value, last: Value) {
         assert_eq!(out.status.code(), Some(1), "{v}");
         assert_eq!(v["result"], "stopped");
         assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
-        assert_eq!(
-            v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
-            "{v}"
-        );
+        assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+        assert_eq!(v["gpu_ineligible"]["blockers"][0]["kind"], "device", "{v}");
         for field in [
             "model",
             "device",
@@ -427,6 +426,66 @@ fn aliases_cannot_reconstruct_string_ranks_from_a_partial_trace() {
             v["trace"][i]["vars"],
             json!({"x": x, "ordered": ["z1", "a1"]})
         );
+    }
+}
+
+#[test]
+fn automatic_search_can_leave_a_default_layout_but_never_a_requested_limit() {
+    for (body, cfg, flag, kind, totals) in [
+        (
+            r"EXTENDS Naturals, FiniteSets
+VARIABLE s
+Init == s = {}
+Next == s' = {i * 100000 : i \in 1..17}
+Inv == Cardinality(s) <= 17",
+            "INVARIANT Inv",
+            "--set-cap",
+            "set_cap",
+            (2, 3, 2),
+        ),
+        (
+            r"EXTENDS Naturals, Sequences
+VARIABLE s
+Init == s = <<0,0,0,0,0,0,0,0,0,0,0,0>>
+Next == s' = Append(s, 1023)
+TypeOK == s \in Seq(0..1023)
+Cap == Len(s) <= 12",
+            "CONSTRAINT Cap\nINVARIANT TypeOK",
+            "--seq-words",
+            "seq_len",
+            (1, 2, 1),
+        ),
+        (
+            r"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 100 /\ x' = x + 1",
+            "CHECK_DEADLOCK FALSE",
+            "--int-bits",
+            "int",
+            (101, 101, 101),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = dir.path().join("spill");
+        for cpu in [AUTO_COLD, "auto"] {
+            let v = check(dir.path(), body, cfg, cpu, &["--no-auto-widen"], 0);
+            assert_eq!(v["cpu_backend"], "interp");
+            assert_eq!(counts(&v), totals);
+        }
+        for (cpu, flags) in [
+            ("jit", &[][..]),
+            ("rustc", &[]),
+            ("auto", &["--compact", "32"]),
+            ("auto", &["--spill", spill.to_str().unwrap()]),
+            ("auto", &[flag, "1"]),
+            (AUTO_COLD, &[flag, "1"]),
+        ] {
+            let flags = [&["--no-auto-widen"][..], flags].concat();
+            let v = check(dir.path(), body, cfg, cpu, &flags, 1);
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+            assert_eq!(v["error"]["cause"]["kind"], kind, "{v}");
+        }
     }
 }
 

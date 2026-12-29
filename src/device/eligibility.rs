@@ -197,11 +197,11 @@ fn settle_attempt<S, T>(
     backend: Platform,
     forced: bool,
     output: &mut report::Output,
-    on_claim: impl FnOnce(S, T) -> Result<report::Completion, Stop>,
+    on_claim: impl FnOnce(S, T, &mut report::Output) -> Result<report::Completion, Stop>,
     on_fallback: impl FnOnce(S, &mut report::Output) -> Result<report::Completion, Stop>,
 ) -> Result<report::Completion, Stop> {
     let (why, stage) = match attempt {
-        Attempt::Claim(claim) => return on_claim(state, claim),
+        Attempt::Claim(claim) => return on_claim(state, claim, output),
         Attempt::Answered(settled) => return *settled,
         Attempt::Deadline => {
             return Err(Stop::Fault(if forced {
@@ -299,7 +299,7 @@ pub(super) fn dispatch_walks<'a>(
             backend,
             forced,
             output,
-            |_, never| match never {},
+            |_, never, _| match never {},
             |ready, output| on_cpu(ready, Cpu::Auto, output),
         )
     };
@@ -309,8 +309,8 @@ pub(super) fn dispatch_walks<'a>(
     if let Some(why) = walk_runtime(&ready) {
         return unanswered(Attempt::Uncompiled(why), ready, output);
     }
-    if let Some(why) = super::search_string_blocker(&ready, !forced) {
-        return unanswered(Attempt::Uncompiled(unsupported(why)), ready, output);
+    if forced && let Err(why) = probe_device(backend) {
+        return unanswered(Attempt::Declined(why), ready, output);
     }
     let target = target(cuda);
     let snapshot = match ready.snapshot() {
@@ -332,9 +332,15 @@ pub(super) fn dispatch_walks<'a>(
         Err(attempt) => return unanswered(attempt, ready, output),
     };
     match walks(&ready, target, &input, &package, cache, output) {
-        Attempt::Claim(w) => ready
-            .accept_walk(&w.bound, &package, w.init_generated, w.claim)
-            .map(report::Completion::finished),
+        Attempt::Claim(w) => {
+            if let Some(why) = super::before_decode(&ready, &package, !forced) {
+                output.start(Path::Fallback(why));
+                return ready.walk().map(report::Completion::finished);
+            }
+            ready
+                .accept_walk(&w.bound, &package, w.init_generated, w.claim)
+                .map(report::Completion::finished)
+        }
         Attempt::Answered(settled) => *settled,
         Attempt::Deadline => unanswered(Attempt::Deadline, ready, output),
         Attempt::Declined(why) => unanswered(Attempt::Declined(why), ready, output),
@@ -571,8 +577,8 @@ pub(super) fn dispatch(
         Attempt::Declined(cpu_only(flag))
     } else if plan.live_spill_ram.is_some() && ready.has_liveness() {
         Attempt::Declined(live_spill())
-    } else if let Some(why) = super::search_string_blocker(&ready, !forced) {
-        Attempt::Uncompiled(unsupported(why))
+    } else if forced && let Err(why) = probe_device(backend) {
+        Attempt::Declined(why)
     } else if !forced && ready.prove_unused::<warpspec_interp::Registers>().is_none() {
         Attempt::Uncompiled(finalizer_registers())
     } else if !forced
@@ -621,7 +627,11 @@ pub(super) fn dispatch(
             backend,
             forced,
             output,
-            |ready, claim| {
+            |ready, claim, output| {
+                let claim = match claim {
+                    Ok(claim) => claim,
+                    Err(why) => return super::interpret(ready, plan, Some(why), output),
+                };
                 let (run, verified) = ready.accept_claim(claim)?;
                 Ok(report::Completion::finished(run.finish(verified)?))
             },
@@ -738,7 +748,7 @@ fn attempt<'a>(
     plan: &Plan,
     engines: &mut super::Engines<'_>,
     output: &mut report::Output,
-) -> Attempt<BoundClaim<'a>> {
+) -> Attempt<Result<BoundClaim<'a>, String>> {
     let snapshot = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => return Attempt::Uncompiled(unsupported(e)),
@@ -798,6 +808,11 @@ fn attempt<'a>(
         Ok(claim) => claim,
         Err(attempt) => return attempt,
     };
+    if let Some(why) =
+        super::before_decode(ready, &package, !forced && plan.needs_compiled().is_none())
+    {
+        return Attempt::Claim(Err(why));
+    }
     match ready.bind_packed_claim(
         &bound,
         &package,
@@ -805,7 +820,7 @@ fn attempt<'a>(
         CompiledRegisters::Unused(registers),
         CompiledSeenStates::Unused(seen),
     ) {
-        Ok(claim) => Attempt::Claim(claim),
+        Ok(claim) => Attempt::Claim(Ok(claim)),
         Err(stop) => Attempt::Damaged(stop.message().into_owned()),
     }
 }
@@ -989,6 +1004,7 @@ mod tests {
         let blocker = compile_error(DeclineReason::Encoding {
             name: "x".into(),
             limit: EncodingLimit::Integer {
+                source: warpspec_gen::pipeline::types::LimitSource::Requested,
                 bits: 7,
                 available: 6,
             },
@@ -1061,7 +1077,7 @@ mod tests {
                 Platform::Cuda,
                 forced,
                 &mut report::Output::default(),
-                |(), ()| panic!("a damaged walk settled"),
+                |(), (), _| panic!("a damaged walk settled"),
                 |(), _| panic!("a damaged walk fell back to the CPU"),
             );
             assert!(matches!(result, Ok(report::Completion::RunnerFault(_))));
@@ -1204,7 +1220,7 @@ mod tests {
                 Platform::Cuda,
                 forced,
                 &mut output,
-                |_, _| unreachable!(),
+                |_, _, _| unreachable!(),
                 |_, _| unreachable!(),
             );
             assert!(output.decline.is_none());
@@ -1250,7 +1266,7 @@ mod tests {
                             backend,
                             forced,
                             &mut output,
-                            |_, _| unreachable!(),
+                            |_, _, _| unreachable!(),
                             |ready, output| {
                                 execute(
                                     ready,

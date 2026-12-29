@@ -132,7 +132,7 @@ impl<'p> Machine<'p> {
                     interner.atom(&value);
                 }
             }
-            Err(reason) => interner.unknown_environment(reason),
+            Err(reason) => interner.unknown_order(reason),
         }
         Ok(())
     }

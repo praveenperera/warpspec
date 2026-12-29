@@ -773,6 +773,8 @@ pub struct StartupIdentity {
 
 /// A compiled model supplies the decoder for its own states
 pub trait PackedModel {
+    /// Names outside startup, including the installed runner arena.
+    fn made_strings(&self) -> warpspec_value::canon::MadeStrings;
     /// Frozen startup that lowering consumed
     fn startup(&self) -> &StartupIdentity;
     /// Purpose and target of the projection

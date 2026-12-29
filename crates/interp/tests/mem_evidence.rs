@@ -52,6 +52,9 @@ struct Words<'a> {
 }
 
 impl PackedModel for Words<'_> {
+    fn made_strings(&self) -> warpspec_value::canon::MadeStrings {
+        warpspec_value::canon::MadeStrings::None
+    }
     fn startup(&self) -> &StartupIdentity {
         self.startup
     }
@@ -381,6 +384,21 @@ fn assert_records(r: &FinalReport, want: &[u64]) {
 fn packed(exit: ExpansionStop) -> Result<FinalReport, Stop> {
     let exit = SearchExit::Bfs(BfsExit::ExpansionStop(exit));
     confirm(RECORDS, "INVARIANT Inv", None, Some(records), exit)
+}
+
+#[test]
+fn a_decoder_cannot_introduce_names_without_evidence() {
+    let last = [visited(20), (2, 3, Admission::New)];
+    let exit = failed(&last, invariant(Predicate::Violated {}));
+    let decode = |tree: &Tree, _| vec![tree.str(tree.names().name("unreported")).unwrap()];
+    let result = confirm(
+        &format!("VARIABLE x\nInit == x = 0\n{NEXT}\nInv == x # 3"),
+        "INVARIANT Inv",
+        None,
+        Some(decode),
+        SearchExit::Bfs(BfsExit::ExpansionStop(exit)),
+    );
+    assert!(matches!(result, Err(Stop::Fault(_))), "{result:?}");
 }
 
 /// A successor's record keeps the order its step wrote it in until TLC fingerprints it, which

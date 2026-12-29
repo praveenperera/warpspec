@@ -28,7 +28,7 @@ use warpspec_lir::{
     meta::{Liveness, ModelMeta, Pruned},
 };
 use warpspec_trace::{Layout, Val};
-use warpspec_value::canon::{CanonValue, Tree};
+use warpspec_value::canon::{CanonValue, MadeStrings, Tree};
 
 pub(crate) fn root(dir: Option<PathBuf>) -> Result<PathBuf> {
     let dir =
@@ -83,7 +83,7 @@ fn lock_publish(root: &Path) -> Result<LayoutLock> {
 /// Magic header for warm JIT metadata files in `v1/meta/{key}.wsmeta`
 pub(super) const META_MAGIC: &[u8; 8] = b"WSMETA\0\n";
 /// Wire format version for `v1/meta/{key}.wsmeta`
-const META_FORMAT: u32 = 1;
+const META_FORMAT: u32 = 2;
 /// Maximum encoded size of a single `.wsmeta` file; anything larger is neither written nor read
 const MAX_META_BYTES: usize = 64 << 20;
 /// Framing header size: magic (8) + format (4) + wscode_format (4) + host_version (8)
@@ -93,7 +93,7 @@ const META_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8 + 32;
 /// Magic header for pre-startup warm JIT files in `v1/warm/{source_key}.wswarm`
 pub(super) const WARM_MAGIC: &[u8; 8] = b"WSWARM\0\n";
 /// Wire format version for `v1/warm/{source_key}.wswarm`
-const WARM_FORMAT: u32 = 1;
+const WARM_FORMAT: u32 = 2;
 /// Maximum encoded size of a single `.wswarm` file
 const MAX_WARM_BYTES: usize = 4 << 20;
 /// Framing header size: magic (8) + format (4) + wscode_format (4) + host_version (8)
@@ -131,10 +131,19 @@ pub(crate) struct LoadedWarmStartup {
     pub(crate) jit: WarmJit,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "MadeStrings")]
+enum StoredStrings {
+    None,
+    Some,
+}
+
 /// Validated metadata persisted alongside a `.wscode` image so warm JIT runs skip
 /// `pipeline::compile` while keeping exact model metadata, arena seeds, and claim binding
 #[derive(Serialize, Deserialize)]
 struct CachedJitMeta {
+    #[serde(with = "StoredStrings")]
+    made_strings: MadeStrings,
     wscode_sha256: [u8; 32],
     module_digest: String,
     meta: ModelMeta,
@@ -151,6 +160,7 @@ warpspec_intern::arena_reader!(cached_arena_val, Val, '_, str::to_owned);
 
 /// A validated warm-cached JIT model bound to the current run's startup identity
 pub(crate) struct CachedModel {
+    made_strings: MadeStrings,
     startup: StartupIdentity,
     request: CompileRequest,
     artifact_id: ArtifactId,
@@ -202,6 +212,14 @@ impl CachedModel {
 }
 
 impl PackedModel for CachedModel {
+    fn made_strings(&self) -> MadeStrings {
+        self.made_strings.join(
+            self.arena
+                .as_ref()
+                .map_or(MadeStrings::None, |a| a.get().made_strings()),
+        )
+    }
+
     fn startup(&self) -> &StartupIdentity {
         &self.startup
     }
@@ -227,52 +245,8 @@ impl PackedModel for CachedModel {
         self.layout
             .try_decode_with(state, Some(&|id| self.resolve_handle(id)))?
             .into_iter()
-            .map(|(_, v)| canon_val(v, tree))
+            .map(|(_, v)| warpspec_gen::pipeline::types::canon(v, tree))
             .collect()
-    }
-}
-
-/// A value of the compiled layout as a canonical value of the projection's `tree`
-fn canon_val(v: Val, tree: &Tree) -> std::result::Result<CanonValue, String> {
-    let ranked = |s: &str| {
-        tree.names()
-            .get(s)
-            .ok_or_else(|| format!("unranked compiled name {s:?}"))
-    };
-    let err = |e: &dyn std::fmt::Display| e.to_string();
-    match v {
-        Val::Int(i) => Ok(tree.int(i.try_into().map_err(|e| err(&e))?)),
-        Val::Bool(b) => Ok(tree.bool(b)),
-        Val::Str(s) => tree.str(ranked(&s)?).map_err(|e| err(&e)),
-        Val::Model(s) => tree.model(ranked(&s)?).map_err(|e| err(&e)),
-        Val::Set(xs) => {
-            let members = xs
-                .into_iter()
-                .map(|x| canon_val(x, tree))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            tree.set(members).map_err(|e| err(&e))
-        }
-        Val::Seq(xs) => {
-            let elems = xs
-                .into_iter()
-                .map(|x| canon_val(x, tree))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            tree.seq(elems).map_err(|e| err(&e))
-        }
-        Val::Rec(fs) => {
-            let fields = fs
-                .into_iter()
-                .map(|(k, x)| Ok((ranked(&k)?, canon_val(x, tree)?)))
-                .collect::<std::result::Result<Vec<_>, String>>()?;
-            tree.record(fields).map_err(|e| err(&e))
-        }
-        Val::Fun(kvs) => {
-            let graph = kvs
-                .into_iter()
-                .map(|(k, x)| Ok((canon_val(k, tree)?, canon_val(x, tree)?)))
-                .collect::<std::result::Result<Vec<_>, String>>()?;
-            tree.function(graph).map_err(|e| err(&e))
-        }
     }
 }
 
@@ -448,6 +422,7 @@ fn build_jit_meta(key: &Key, package: &CompiledPackage, wscode_bytes: &[u8]) -> 
     let module_digest = warpspec_lir::wire::module_digest(m.module()).ok()?;
     let wscode_sha256: [u8; 32] = Sha256::digest(wscode_bytes).into();
     let cached = CachedJitMeta {
+        made_strings: package.compiled_strings(),
         wscode_sha256,
         module_digest,
         meta: lowered.meta,
@@ -1388,6 +1363,7 @@ fn load_warm_jit_locked(
         warpspec_cachefile::touch_if_stale(&file);
     }
     let model = CachedModel {
+        made_strings: cached.made_strings,
         startup,
         request,
         artifact_id,

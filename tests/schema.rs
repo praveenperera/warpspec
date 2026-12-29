@@ -589,7 +589,13 @@ fn every_kind_of_report_matches_the_schema() {
     assert!(pass["auto_widen"].is_null());
     let overflow = check(
         &v,
-        &["tests/specs/WidenCount.tla", "--cpu", "--no-auto-widen"],
+        &[
+            "tests/specs/WidenCount.tla",
+            "--cpu",
+            "--int-bits",
+            "6",
+            "--no-auto-widen",
+        ],
         1,
         "stopped",
     );
@@ -600,6 +606,8 @@ fn every_kind_of_report_matches_the_schema() {
         &[
             "tests/specs/PrunedTruncatedWide.tla",
             "--cpu",
+            "--seq-words",
+            "1",
             "--no-auto-widen",
         ],
         1,

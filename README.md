@@ -145,7 +145,9 @@ See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, pl
 
 ## Limits
 
-A set can have more than 64 members. A sparse set such as `{1, 1000000}` stores the two members in TLC order. A filter can reduce a larger temporary before storage. For example, `--set-cap 2` lets the compiled search keep a sparse set of two members. When the compiler proves how large a set variable can get, that bound sizes the state, as proven bounds do for `--int-bits` and `--seq-words`. With `--no-auto-widen`, `--set-cap` then limits the sets the search keeps: if a kept sparse set needs more space, the check stops before the search and names the variable, and a constraint can still discard a larger candidate after the checker tests its invariants. When no bound is proven, the state holds exactly `--set-cap` members, so any candidate past it, even one a constraint would discard, stops the check with an encoding overflow.
+A set can have more than 64 members. A sparse set such as `{1, 1000000}` stores the two members in TLC order. A filter can reduce a larger temporary before storage. For example, `--set-cap 2` lets the compiled search keep a sparse set of two members. The compiler uses proven bounds to size the state. If no bound is known, a candidate that exceeds the sparse set capacity stops the compiled search even if a constraint would discard it.
+
+Use `--no-auto-widen` to limit the compiled layout. A proven bound above an explicit `--int-bits`, `--seq-words` or `--set-cap` limit stops the check with `encoding_overflow`. If a default capacity is too small, automatic selection uses the interpreter and preserves startup effects. A forced compiled search or a search with `--compact` or `--spill` stops instead.
 
 Compiled checks need a finite storage layout for each variable. The compiler can infer it from a `TypeOK`-style invariant or from `Init` and `Next`. If it cannot, automatic selection can use the interpreter. Checkpointing, coverage, and TLC runtime operators run on the CPU.
 

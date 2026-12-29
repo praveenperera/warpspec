@@ -150,9 +150,6 @@ fn execute(
     let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {
         retry(ready, Retry::Declined(why), output)
     };
-    if let Some(why) = super::search_string_blocker(&ready, cpu == Cpu::Auto) {
-        return decline(ready, why.into(), output);
-    }
     if ready.writes_behavior_files() {
         return decline(
             ready,
@@ -228,6 +225,16 @@ fn execute(
                 Ok(p) => p,
                 Err(e) => {
                     let reason = super::lower_decline(e)?;
+                    if let DeclineReason::Encoding { name, limit } = &reason
+                        && (cpu != Cpu::Auto
+                            || limit.source()
+                                == warpspec_gen::pipeline::types::LimitSource::Requested)
+                    {
+                        return Ok(report::Completion::Encoding {
+                            name: name.clone(),
+                            limit: limit.clone(),
+                        });
+                    }
                     if matches!(
                         reason,
                         DeclineReason::Budget {
@@ -348,8 +355,7 @@ fn execute(
         && !input.startup.had_effects
         && !ready.startup_observed_run_config()
         && input.output.prints.is_empty()
-        && input.plan.alias.is_none()
-        && input.plan.postconditions.is_empty()
+        && !ready.has_user_finalizers()
         && !exec_model.has_runtime()
         && !ready.needs_tlc_runtime()
         && !ready.writes_behavior_files()
@@ -392,6 +398,9 @@ fn execute(
         ))
     })
     .flatten();
+    if let Some(why) = super::before_decode(&ready, &exec_model, cpu == Cpu::Auto) {
+        return retry(ready, Retry::Unsettled(why), output);
+    }
     let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
     if matches!(finished.report.verdict, warpspec_interp::Verdict::Passed)
         && effects.is_unclaimed()

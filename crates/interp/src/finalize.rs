@@ -12,7 +12,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
-use std::rc::Rc;
 
 use warpspec_abi::finalization::{
     self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
@@ -22,7 +21,7 @@ use warpspec_abi::finalization::{
     WitnessEnd, reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, OpId, VarId};
+use warpspec_sema::hir::{Expr, OpId};
 use warpspec_sema::plan::CfgOp;
 use warpspec_tlc_value::order::fields_in_tlc_order;
 use warpspec_value::TlcException;
@@ -39,7 +38,6 @@ use crate::fingerprint::{view_uses, view_value};
 use crate::list::List;
 use crate::load::view::ViewLabels;
 use crate::load::{Program, ProgramCheck};
-use crate::par::{expr_reaches_pred, ops_reaching_pred};
 use crate::render::{ShownState, show_record, show_state};
 use crate::simulate::Walked;
 use crate::uses::Uses;
@@ -438,301 +436,9 @@ mod fold {
 
 pub use fold::{FinalizerDef, FoldEvidence};
 
-/// A collection can also expose its order through ordinary trace rendering.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OrderUse {
-    Independent,
-    Observe,
-    Collection,
-}
-
-impl OrderUse {
-    fn of(e: &Expr) -> Self {
-        use ExprKind::*;
-        match &e.kind {
-            Builtin(b, _) => Self::builtin(*b),
-            SetEnum(_) | SetFilter(..) | SetMap(..) | FuncCons(..) | FuncSet(..) | RecordSet(_)
-            | Product(_) | Except(..) => Self::Collection,
-            Quant(..) | Choose(..) | In(..) | NotIn(..) | Eq(..) | Neq(..) | App(..)
-            | Enabled(_) => Self::Observe,
-            Lit(_) | Const(_) | EvalError(_) | Unsupported(_) | Local(_) | Label(_) | Var(_)
-            | Primed(_) | Prime(_) | Fresh(_) | Call(..) | CallLocal(..) | Lambda(_) | OpRef(_)
-            | And(_) | Or(_) | Not(_) | Implies(..) | Equiv(..) | If(..) | Case(..) | Let(..)
-            | Record(_) | Field(..) | Tuple(_) | Unchanged(_) | SquareAct(..) | AngleAct(..)
-            | Compose(..) | Temporal(..) => Self::Independent,
-        }
-    }
-
-    fn builtin(b: BuiltinId) -> Self {
-        use BuiltinId::*;
-        match b {
-            Java(j) => Self::native(j),
-            Union | Intersect | SetMinus | Subset | BigUnion | Domain | Seq | ColonGt | AtAt
-            | Permutations => Self::Collection,
-            BagMethod(_) | Subseteq | SelectSeq | IsFiniteSet | Cardinality | Print | PrintT
-            | Assert | SortSeq | RandomElement | ToString | TlcEval | FoldSet | FoldFunction
-            | FoldSeq | FoldFunctionOnSet | FoldLeft | FoldRight | FoldLeftDomain
-            | FoldRightDomain | Quantify | SelectInSeq | SelectInSubSeq | SelectLastInSeq
-            | SelectLastInSubSeq | RemoveFirstMatch | FoldBag | DotDiGraph => Self::Observe,
-            Plus | Minus | Times | Div | Mod | Pow | Lt | Gt | Le | Ge | Range | Neg | Nat
-            | IntSet | Real | Boolean | Strings | Len | Concat | Append | Head | Tail | SubSeq
-            | JavaTime | TlcGet | TlcSet | Any => Self::Independent,
-        }
-    }
-
-    fn native(j: JavaNative) -> Self {
-        use JavaNative::*;
-        match j {
-            IoEnv
-            | IoExec
-            | IoEnvExec
-            | IoExecTemplate
-            | IoEnvExecTemplate
-            | Deserialize
-            | IoDeserialize
-            | CsvRead
-            | JsonDeserialize
-            | NdJsonDeserialize
-            | FromCbor
-            | CborDeserialize
-            | NodeOfRingNetwork
-            | NodesOfDirectedMultiGraph
-            | PointOnLine
-            | TlcGetOrDefault
-            | SetToSeqs
-            | DyadicReduce
-            | ConnectedComponents
-            | BagCup
-            | AntiFunction
-            | AllSubSeqs
-            | Suffixes
-            | TlcCache
-            | Trace
-            | CounterExample
-            | ToTrace
-            | Counts
-            | RandomSubset
-            | RandomSetOfSubsets
-            | RandomSubsetSet
-            | KSubset => Self::Collection,
-            Serialize | CsvWrite | CsvWriteRecord | ToJson | ToJsonArray | ToJsonObject
-            | JsonSerialize | NdJsonSerialize | ToCbor | CborSerialize | SvgElemToString
-            | ChiSquare | TlcModelValue | IsABag | BagIn | CopiesIn | BagCardinality
-            | IsInjective | Contains | IsPrefix | AssertError | TlcDefer | TlcFp
-            | PickSuccessor | IoSerialize | AreConnectedIn | SetToSeq | CausalOrder
-            | LongestCommonPrefix | RemoveFirst | ReplaceFirstSubSeq | ReplaceAllSubSeqs => {
-                Self::Observe
-            }
-            IoEnvField | IoEnvHas | Atoi | CsvRecords | And | Or | Xor | BitNot | BitShiftR => {
-                Self::Independent
-            }
-        }
-    }
-}
-
-/// A collection can refer to a binding outside its subtree. A complete finalizer
-/// also visits the binding's definition and arguments.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StringSource {
-    Children,
-    Binding,
-    Runtime,
-}
-
-impl StringSource {
-    fn of(prog: &Program, e: &Expr) -> Self {
-        use ExprKind::*;
-        match &e.kind {
-            Local(_) | CallLocal(..) => Self::Binding,
-            Var(_) | Primed(_) | Fresh(_) | Unsupported(_) => Self::Runtime,
-            Builtin(BuiltinId::Java(JavaNative::Trace | JavaNative::CounterExample), _) => {
-                Self::Runtime
-            }
-            Builtin(BuiltinId::TlcGet, args) if !matches!(args.as_slice(), [key] if matches!(prog.literal_value(key), Some(Value::Str(_)))) => {
-                Self::Runtime
-            }
-            Builtin(..) if makes_string(prog, e) => Self::Runtime,
-            Lit(_) | Const(_) | EvalError(_) | Label(_) | Prime(_) | Call(..) | Lambda(_)
-            | OpRef(_) | Builtin(..) | And(_) | Or(_) | Not(_) | Implies(..) | Equiv(..)
-            | Eq(..) | Neq(..) | In(..) | NotIn(..) | If(..) | Case(..) | Let(..) | Quant(..)
-            | Choose(..) | SetEnum(_) | SetFilter(..) | SetMap(..) | FuncCons(..) | FuncSet(..)
-            | Record(_) | RecordSet(_) | Except(..) | App(..) | Field(..) | Tuple(_)
-            | Product(_) | Unchanged(_) | SquareAct(..) | AngleAct(..) | Compose(..)
-            | Enabled(_) | Temporal(..) => Self::Children,
-        }
-    }
-}
-
-fn makes_string(prog: &Program, e: &Expr) -> bool {
-    // CSV writers format their arguments but return TRUE. CSVRecords only counts lines.
-    if matches!(
-        e.kind,
-        ExprKind::Builtin(
-            BuiltinId::Java(
-                JavaNative::CsvWrite | JavaNative::CsvWriteRecord | JavaNative::CsvRecords
-            ),
-            _
-        )
-    ) {
-        return false;
-    }
-    matches!(&e.kind, ExprKind::Builtin(b, _)
-        if b.may_make_string(|s| prog.interner.get(s).is_some()))
-}
-
-fn contains_string(value: &Value) -> bool {
-    match value {
-        Value::Int(_) | Value::Bool(_) | Value::Model(_) => false,
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains_string),
-        Value::Fun(xs, _) => xs
-            .iter()
-            .any(|(k, v)| contains_string(k) || contains_string(v)),
-        Value::Str(_) | Value::Rec(..) | Value::Lazy(_) | Value::LazyFun(_) => true,
-    }
-}
-
-/// Tail, SubSeq and concatenation make strings only if a string can reach them.
-/// A scalar used only in literal comparisons and UNCHANGED cannot supply an operand.
-#[derive(Default)]
-struct StringInputs {
-    visited: std::collections::HashSet<OpId>,
-    assigned: std::collections::HashSet<VarId>,
-    read: std::collections::HashSet<VarId>,
-    source: bool,
-}
-
-impl StringInputs {
-    fn visit(&mut self, prog: &Program, e: &Expr) {
-        use ExprKind::*;
-        if self.source {
-            return;
-        }
-        if let Eq(lhs, rhs) | Neq(lhs, rhs) = &e.kind
-            && let Var(v) | Primed(v) = lhs.kind
-            && let Some(value) = prog.literal_value(rhs)
-        {
-            if contains_string(&value) {
-                self.assigned.insert(v);
-            }
-            return;
-        }
-        if let Unchanged(x) = &e.kind
-            && matches!(x.kind, Var(_))
-        {
-            return;
-        }
-        if let Var(v) | Primed(v) = e.kind {
-            self.read.insert(v);
-        }
-        if let Call(op, _) | OpRef(op) = e.kind
-            && self.visited.insert(op)
-        {
-            self.visit(prog, &prog.hir.ops[op].body);
-        }
-        self.source |= matches!(
-            &e.kind,
-            Lit(Literal::Str(_))
-                | Record(_)
-                | RecordSet(_)
-                | Builtin(BuiltinId::Strings | BuiltinId::TlcGet | BuiltinId::Any, _)
-        ) || matches!(e.kind, Const(c) if contains_string(prog.constant(c)));
-        e.each_child(&mut |child| self.visit(prog, child));
-    }
-}
-
-/// Compiled claims do not carry TLC's order of first use for strings made during search.
-#[derive(Clone)]
-pub(crate) enum SearchStrings {
-    Available,
-    Missing { observers: Rc<[OpId]>, trace: bool },
-}
-
-impl SearchStrings {
-    pub(crate) fn compiled(m: &Machine<'_>) -> Self {
-        let prog = m.prog;
-        let ops = prog.hir.ops.defs();
-        let search = || {
-            m.checked_exprs()
-                .chain(prog.prop_parts.iter().map(|p| p.expr()))
-        };
-        let reaches = |pred: &dyn Fn(&Expr) -> bool| {
-            let test = |e: &Expr| pred(e);
-            let hit = ops_reaching_pred(ops, &test);
-            search().any(|e| expr_reaches_pred(e, &hit, &test))
-        };
-        if !reaches(&|e| makes_string(prog, e)) {
-            return Self::Available;
-        }
-        if !reaches(&|e| {
-            makes_string(prog, e)
-                && !matches!(
-                    e.kind,
-                    ExprKind::Builtin(BuiltinId::Concat | BuiltinId::Tail | BuiltinId::SubSeq, _)
-                )
-        }) {
-            let mut inputs = StringInputs::default();
-            for e in search() {
-                inputs.visit(prog, e);
-            }
-            if !inputs.source && inputs.assigned.is_disjoint(&inputs.read) {
-                return Self::Available;
-            }
-        }
-        let trace_input = |e: &Expr| StringSource::of(prog, e) != StringSource::Children;
-        let trace_values = ops_reaching_pred(ops, &trace_input);
-        let raw_trace = reaches(&|e| {
-            OrderUse::of(e) == OrderUse::Collection
-                && expr_reaches_pred(e, &trace_values, &trace_input)
-        });
-        let values =
-            ops_reaching_pred(ops, &|e| StringSource::of(prog, e) == StringSource::Runtime);
-        let orders = ops_reaching_pred(ops, &|e| OrderUse::of(e) != OrderUse::Independent);
-        let affected: Vec<_> = Finalizers::user_ops(prog)
-            .flatten()
-            .filter(|id| orders[id.index()] && values[id.index()])
-            .collect();
-        let trace = raw_trace
-            || prog
-                .plan
-                .alias
-                .as_ref()
-                .and_then(CfgOp::op)
-                .is_some_and(|id| affected.contains(&id));
-        if affected.is_empty() && !trace {
-            Self::Available
-        } else {
-            Self::Missing {
-                observers: affected.into(),
-                trace,
-            }
-        }
-    }
-
-    pub(crate) fn admit_trace(&self, verdict: &Verdict) -> Result<(), Stop> {
-        if matches!(self, Self::Missing { trace: true, .. }) && prints_state(verdict) {
-            return Err(Stop::Unsupported(
-                "the compiled trace lacks TLC's search string order".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn admit(&self, op: OpId) -> R<()> {
-        if let Self::Missing { observers, .. } = self
-            && observers.contains(&op)
-        {
-            return Err(Fault::unsupported(
-                "the compiled search did not record TLC's string order",
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// The cfg's ALIAS and POSTCONDITIONs by name, none looked up before TLC uses it, and the
 /// `_POSSIBLE` checks startup resolved
 pub(crate) struct Finalizers {
-    strings: SearchStrings,
     alias: Option<CfgOp>,
     /// Whether `-view` prints the states by the cfg's VIEW ([`Program::view_trace`])
     view: bool,
@@ -780,19 +486,19 @@ impl Finalizers {
 
     /// The cfg's finalizers, where the check runs them itself ([`Program::finalizes`])
     pub(crate) fn of(prog: &Program) -> Option<Self> {
-        Self::for_search(prog, SearchStrings::Available)
+        prog.finalizes.then(|| Self::configured(prog))
     }
 
-    pub(crate) fn for_search(prog: &Program, strings: SearchStrings) -> Option<Self> {
-        prog.finalizes.then(|| Self::configured(prog, strings))
+    pub(crate) fn has_user_finalizers(prog: &Program) -> bool {
+        let configured = Self::configured(prog);
+        configured.has_alias() || configured.has_checks()
     }
 
-    fn configured(prog: &Program, strings: SearchStrings) -> Self {
+    fn configured(prog: &Program) -> Self {
         let commands = |named| {
             (prog.command_checks.iter()).any(move |c: &ProgramCheck| c.op().is_some() == named)
         };
         Finalizers {
-            strings,
             alias: prog.plan.alias.clone(),
             view: prog.view_trace.is_some(),
             possible: prog.possible_checks.is_some(),
@@ -806,26 +512,23 @@ impl Finalizers {
     /// All configured ALIAS, POSTCONDITION and possible-check bodies when all resolve,
     /// used only to prove a lookup unused across the whole finalization phase
     pub(crate) fn resolved_roots(prog: &Program) -> Option<Vec<&Expr>> {
-        Self::user_ops(prog)
-            .chain(prog.possible_checks.iter().map(|p| Some(p.check)))
-            .map(|op| Some(&prog.hir.ops[op?].body))
-            .collect()
-    }
-
-    /// User expressions that can observe search strings. The generated _POSSIBLE
-    /// check reads integer counts keyed by predicate names known at startup.
-    fn user_ops(prog: &Program) -> impl Iterator<Item = Option<OpId>> {
-        prog.plan
-            .alias
-            .iter()
-            .chain(&prog.plan.postconditions)
-            .map(CfgOp::op)
-            .chain(
-                prog.command_checks
-                    .iter()
-                    .filter_map(ProgramCheck::op)
-                    .map(Some),
-            )
+        let mut roots = Vec::new();
+        for root in prog.plan.alias.iter().chain(&prog.plan.postconditions) {
+            // a name the cfg gives that defines nothing proves nothing
+            roots.push(&prog.hir.ops[root.op()?].body);
+        }
+        roots.extend(
+            prog.possible_checks
+                .iter()
+                .map(|p| &prog.hir.ops[p.check].body),
+        );
+        roots.extend(
+            prog.command_checks
+                .iter()
+                .filter_map(ProgramCheck::op)
+                .map(|op| &prog.hir.ops[op].body),
+        );
+        Some(roots)
     }
 
     /// Whether TLC checks anything once its search ended: a `_POSSIBLE` predicate, a
@@ -868,7 +571,6 @@ impl Finalizers {
                 return Ok(unresolved(f));
             }
         };
-        self.strings.admit(op)?;
         Ok(match alias_on(m, op, request, states, counts)? {
             AliasValue::Value(Value::Rec(fields, _)) => WitnessValue::Row(AliasRow::Shown(fields)),
             // a listed function with no keys converts to a record, unlike a tuple or interval function
@@ -1050,9 +752,7 @@ impl Finalizers {
                 held,
             };
             let context = Context::Postcondition(last.clone());
-            let r = self.strings.admit(op).and_then(|()| {
-                m.in_context(context, || m.call_written_global(op, args, &Ctx::CONSTANT))
-            });
+            let r = m.in_context(context, || m.call_written_global(op, args, &Ctx::CONSTANT));
             let held = match r {
                 Ok(Value::Bool(true)) => {
                     out.push(outcome(PostconditionHeld::True));
@@ -1984,17 +1684,7 @@ pub(crate) fn finish_search(
     stats: &Stats,
     ending: Ending,
 ) -> Result<Finalized, Stop> {
-    finish_with_strings(m, verdict, stats, ending, SearchStrings::Available)
-}
-
-pub(crate) fn finish_with_strings(
-    m: &Machine<'_>,
-    verdict: &Verdict,
-    stats: &Stats,
-    ending: Ending,
-    strings: SearchStrings,
-) -> Result<Finalized, Stop> {
-    let finalized = finish(m, verdict, stats, ending, strings)?;
+    let finalized = finish(m, verdict, stats, ending)?;
     if let Some(view) = &m.prog.view_trace
         && finalized.alias.is_none()
         && prints_state(verdict)
@@ -2102,9 +1792,8 @@ fn finish(
     verdict: &Verdict,
     stats: &Stats,
     ending: Ending,
-    strings: SearchStrings,
 ) -> Result<Finalized, Stop> {
-    let finalizers = Finalizers::for_search(m.prog, strings).ok_or_else(|| {
+    let finalizers = Finalizers::of(m.prog).ok_or_else(|| {
         Stop::Unsupported("a search that finalized with no ALIAS or POSTCONDITION".into())
     })?;
     let counts = search_counts(m, stats);
@@ -2258,9 +1947,8 @@ fn verdict_end(verdict: &Verdict) -> CheckEnd {
 pub(crate) fn finish_walk(
     m: &Machine<'_>,
     walk: &crate::simulate::WalkResult,
-    strings: SearchStrings,
 ) -> Result<Finalized, Stop> {
-    let f = Finalizers::configured(m.prog, strings);
+    let f = Finalizers::configured(m.prog);
     let states = walk.walked.states();
     let counts = SearchCounts {
         generated: walk.stats.states_generated,
