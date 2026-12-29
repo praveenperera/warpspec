@@ -114,6 +114,7 @@ Inv == /\ FoldSet(LAMBDA p,a : a * 10 + p[1], 0, Pairs) = 12
     assert_pairs(model.lir(), 3);
     rustc_agrees(&[model.runs_on_gpus()]);
 }
+
 #[test]
 fn remap_record_rows_into_a_shared_universe() {
     let model = Case::new(
@@ -138,6 +139,7 @@ Inv == /\ Cardinality(Both) = 6
     assert!(model.lir().intern.is_none());
     rustc_agrees(&[model.runs_on_gpus()]);
 }
+
 #[test]
 fn three_words_keep_both_sides_of_word_boundaries() {
     let model = Case::new(

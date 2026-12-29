@@ -3387,8 +3387,6 @@ impl<'m> Ctx<'m> {
         if let SetSource::Combine(op, x, y) = source
             && !matches!(rep, Rep::Members(..))
         {
-            // a member of one side outside the universe is in no other side, so only a result
-            // that would hold it has no form
             let (left, left_in) = self.set_bits(b, x, rep)?;
             if let (Some(inside), SetOp::Union | SetOp::Difference) = (&left_in, op) {
                 self.guard_fail(b, inside.clone(), None)?;

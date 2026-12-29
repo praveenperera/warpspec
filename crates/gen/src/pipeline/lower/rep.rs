@@ -3443,47 +3443,51 @@ impl Universes {
         bounds: Vec<(Sort, ValInfo)>,
         tree: &Tree,
     ) -> Result<(), DeclineReason> {
-        let mut stored: Vec<(Sort, Vec<CanonValue>)> = Vec::new();
+        enum Domain {
+            Known,
+            Inferred,
+        }
+        let mut domains: Vec<(Sort, Vec<CanonValue>, Domain)> = Vec::new();
         layout.for_each_stored_bitset(&mut |elem, universe| {
             let atoms = Kind::of(elem).map(|k| k != Kind::Int && self.values(k).len() > 64);
             if !atoms.unwrap_or(true) || sorts::has_dynamic(elem) {
                 return;
             }
-            match stored.iter_mut().find(|(s, _)| s == elem) {
-                Some((_, held)) => held.extend_from_slice(universe),
-                None => stored.push((elem.clone(), universe.to_vec())),
+            match domains.iter_mut().find(|(s, ..)| s == elem) {
+                Some((_, held, _)) => held.extend_from_slice(universe),
+                None => domains.push((elem.clone(), universe.to_vec(), Domain::Known)),
             }
         });
         // sets of integers are lists unless every integer any of them may hold is known
         let listed_ints = layout.lists_integers();
         if let Some(ints) = integers.filter(|_| !listed_ints && layout.view.is_none()) {
             let ints = ints.iter().map(|i| tree.int(*i));
-            stored.push((Sort::Int, ints.collect()));
+            domains.push((Sort::Int, ints.collect(), Domain::Known));
         }
         for (elem, info) in bounds {
-            if stored.iter().any(|(s, _)| s == &elem)
+            if domains.iter().any(|(s, ..)| s == &elem)
                 || Kind::of(&elem)
                     .is_some_and(|k| k != Kind::Int && self.values(k).len() <= MAX_UNIVERSE)
             {
                 continue;
             }
             if let Some(values) = info.finite(&elem, self, tree) {
-                stored.push((elem, values));
+                domains.push((elem, values, Domain::Inferred));
             }
         }
-        if stored.is_empty() {
+        if domains.is_empty() {
             return Ok(());
         }
         // a member's own sets are held over a universe of its form, so that one comes first
-        stored.sort_by_key(|(s, _)| depth(s));
+        domains.sort_by_key(|(s, ..)| depth(s));
         let mut parts = Vec::new();
-        if stored.iter().any(|(s, _)| Kind::of(s).is_none()) {
+        if domains.iter().any(|(s, ..)| Kind::of(s).is_none()) {
             constants.iter().for_each(|c| nested(c, &mut parts));
         }
         parts.sort_by_cached_key(|v| format!("{v:?}"));
         parts.dedup();
         let parts: Vec<_> = parts.into_iter().map(|v| (sorts::of_value(v), v)).collect();
-        for (sort, mut values) in stored {
+        for (sort, mut values, domain) in domains {
             match Kind::of(&sort) {
                 Some(Kind::Int) => values.extend_from_slice(&self.ints),
                 Some(k) => values = self.values(k).to_vec(),
@@ -3493,7 +3497,11 @@ impl Universes {
                         .map(|(_, v)| (*v).clone()),
                 ),
             }
-            let values = canonical(values, tree)?;
+            // An inferred product can contain incomparable values that never occur together.
+            let values = match (domain, canonical(values, tree)) {
+                (Domain::Inferred, Err(DeclineReason::IdentitySensitive { .. })) => continue,
+                (_, result) => result?,
+            };
             if values.is_empty() || values.len() > MAX_SET_BITS {
                 continue;
             }
