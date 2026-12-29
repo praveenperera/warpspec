@@ -23,6 +23,7 @@ use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
 use super::apply::Constructor as Lambda;
+use super::entries::{Evaluated, RawEntries};
 use super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, Source, lookup,
 };
@@ -157,6 +158,16 @@ impl<'a> Spec<'a> {
         st: &St,
         d: Demand,
     ) -> R<CoreVal> {
+        Ok(self.evaluated(e, env, st, d)?.value)
+    }
+
+    pub(super) fn evaluated(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<Evaluated> {
         self.charge(1)?;
         let id = Some(e.id());
         // a conditional or local call can hide a set that enumerates repeats until after the
@@ -176,19 +187,20 @@ impl<'a> Spec<'a> {
         {
             return unsupported("a lazy set that may repeat members inside an assignment value");
         }
+        let mut raw = RawEntries::Unknown;
         let v = match &e.kind {
             // forms whose arms or body take the demand
-            ExprKind::Label(x) => return self.value_by(x, env, st, d),
+            ExprKind::Label(x) => return self.evaluated(x, env, st, d),
             ExprKind::Let(g, body) => {
                 let env = self.let_env(g, env);
-                return self.value_by(body, &env, st, d);
+                return self.evaluated(body, &env, st, d);
             }
             ExprKind::If(c, a, b) => {
                 let c = self.truth(c, env, st, "an IF condition")?;
-                return self.cond(
+                return self.conditional_value(
                     c,
-                    |s| s.value_by(a, env, st, d),
-                    |s| s.value_by(b, env, st, d),
+                    |s| s.evaluated(a, env, st, d),
+                    |s| s.evaluated(b, env, st, d),
                 );
             }
             ExprKind::Case(arms, other) => {
@@ -205,7 +217,7 @@ impl<'a> Spec<'a> {
                         let entry =
                             self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
                         return self
-                            .entered(&entry, st, |s, body, env| s.value_by(body, env, st, d));
+                            .entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d));
                     }
                     None => self.applied(f, args, env, st, id)?,
                 },
@@ -216,7 +228,7 @@ impl<'a> Spec<'a> {
                     body,
                 } => {
                     let entry = self.kept_entry((op, owner), key, body, env, st, id)?;
-                    return self.entered(&entry, st, |s, body, env| s.value_by(body, env, st, d));
+                    return self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d));
                 }
                 Application::Operator(OperatorCall::Global(op, args)) => {
                     return self.call(&Callable::Global(op), args, env, st, d);
@@ -224,8 +236,13 @@ impl<'a> Spec<'a> {
                 Application::Operator(OperatorCall::Local(slot, args)) => {
                     return self.call_local(slot, args, env, st, d);
                 }
-                Application::Builtin(BuiltinId::Union, [a, b]) => {
-                    self.union_value([a, b], env, st, id)?
+                Application::Builtin(
+                    op @ (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus),
+                    [a, b],
+                ) => {
+                    let result = self.combine_sets(op, [a, b], env, st, id)?;
+                    raw = result.raw;
+                    result.value
                 }
                 // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
                 Application::Builtin(b, args) if b.facts().replay() == Replay::ReadRegister => self
@@ -259,7 +276,7 @@ impl<'a> Spec<'a> {
             ExprKind::Primed(v) => self.read_primed(*v, st, e)?,
             ExprKind::Prime(x) => {
                 let next = st.successor()?;
-                return self.value_by(x, env, &next, d);
+                return self.evaluated(x, env, &next, d);
             }
             ExprKind::And(xs) => self.junction(true, xs, env, st)?,
             ExprKind::Or(xs) => self.junction(false, xs, env, st)?,
@@ -300,10 +317,18 @@ impl<'a> Spec<'a> {
                     vs.push(self.value(x, env, st)?);
                 }
                 self.members_compared(st, xs, &vs, env, id)?;
+                raw = RawEntries::Listed(vs.as_slice().into());
                 self.make_set(vs, id)?
             }
-            ExprKind::SetFilter(b, p) => self.filter_value(b, p, env, st, e)?,
-            ExprKind::SetMap(body, binds) => self.map(body, binds, env, st, e)?,
+            ExprKind::SetFilter(b, p) => {
+                raw = RawEntries::Distinct;
+                self.filter_value(b, p, env, st, e)?
+            }
+            ExprKind::SetMap(body, binds) => {
+                let result = self.map(body, binds, env, st, e)?;
+                raw = result.raw;
+                result.value
+            }
             ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, e)?,
             ExprKind::Tuple(xs) => {
                 let mut vs = Vec::with_capacity(xs.len());
@@ -360,7 +385,7 @@ impl<'a> Spec<'a> {
                 {
                     self.assigned(slot, st, e)?
                 }
-                _ => self.value(&f.sub, env, st)?,
+                _ => return self.evaluated(&f.sub, env, st, d),
             },
             ExprKind::Lambda(_)
             | ExprKind::OpRef(_)
@@ -369,7 +394,10 @@ impl<'a> Spec<'a> {
                 return unsupported("an action-level or temporal form as a value");
             }
         };
-        self.demand(v, d, id)
+        Ok(Evaluated {
+            value: self.demand(v, d, id)?,
+            raw,
+        })
     }
 
     /// `v` as demand `d` asks for it
@@ -407,7 +435,7 @@ impl<'a> Spec<'a> {
         idx: u32,
         st: &St,
         demand: Demand,
-    ) -> Option<CoreVal> {
+    ) -> Option<Evaluated> {
         let ctx = LookupCtx {
             frame,
             idx,
@@ -428,15 +456,15 @@ impl<'a> Spec<'a> {
         if let Some(reads) = self.primed_reads.last_mut() {
             reads.extend_from_deps(&hit.key.primed);
         }
-        Some(hit.value.clone())
+        Some(hit.result.clone())
     }
 
-    fn local(&mut self, slot: LocalSlot, env: &Env<'a>, st: &St, d: Demand) -> R<CoreVal> {
+    fn local(&mut self, slot: LocalSlot, env: &Env<'a>, st: &St, d: Demand) -> R<Evaluated> {
         let Some((b, at)) = lookup(env, slot) else {
             return unsupported("a local name past its frames");
         };
         if let Bound::Val(v) = b {
-            return self.demand(v, d, None);
+            return self.demand(v, d, None).map(Evaluated::from);
         }
         if let Bound::Lazy(arg) = &b
             && matches!(st.mode, Mode::Init | Mode::Next)
@@ -457,10 +485,10 @@ impl<'a> Spec<'a> {
         }
         let eval = |s: &mut Self| match b {
             Bound::Val(_) => unreachable!("handled above"),
-            Bound::Lazy(scoped) => s.value_by(scoped.expr, &scoped.env, st, d),
+            Bound::Lazy(scoped) => s.evaluated(scoped.expr, &scoped.env, st, d),
             Bound::Let(def) if def.params.is_empty() => {
                 s.no_let_effects(def)?;
-                s.unfold(|s| s.value_by(&def.body, &at, st, d))
+                s.unfold(|s| s.evaluated(&def.body, &at, st, d))
             }
             Bound::Let(_) | Bound::Op(_) => unsupported("an operator used as a value"),
         };
@@ -485,7 +513,7 @@ impl<'a> Spec<'a> {
         if let Some(scope) = self.names.last_mut() {
             scope.push(Named {
                 key,
-                value: v.clone(),
+                result: v.clone(),
             });
         }
         Ok(v)
@@ -510,7 +538,7 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         d: Demand,
-    ) -> R<CoreVal> {
+    ) -> R<Evaluated> {
         match lookup(env, slot) {
             Some((Bound::Let(def), _)) if def.params.is_empty() && args.is_empty() => {
                 self.local(slot, env, st, d)
@@ -715,9 +743,9 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         d: Demand,
-    ) -> R<CoreVal> {
+    ) -> R<Evaluated> {
         self.called(c, args, env, st, |s, body, env| {
-            s.value_by(body, env, st, d)
+            s.evaluated(body, env, st, d)
         })
     }
 
@@ -1113,10 +1141,10 @@ impl<'a> Spec<'a> {
         st: &St,
         e: &'a Expr,
         d: Demand,
-    ) -> R<CoreVal> {
+    ) -> R<Evaluated> {
         let Some(((p, x), rest)) = arms.split_first() else {
             return match other {
-                Some(o) => self.value_by(o, env, st, d),
+                Some(o) => self.evaluated(o, env, st, d),
                 None => self.fail(
                     FaultCause::EvalError,
                     "Attempted to evaluate a CASE with no conditions true".into(),
@@ -1125,9 +1153,9 @@ impl<'a> Spec<'a> {
             };
         };
         let c = self.truth(p, env, st, "a CASE guard")?;
-        self.cond(
+        self.conditional_value(
             c,
-            |s| s.value_by(x, env, st, d),
+            |s| s.evaluated(x, env, st, d),
             |s| s.case(rest, other, env, st, e, d),
         )
     }
@@ -2710,7 +2738,7 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         e: &'a Expr,
-    ) -> R<CoreVal> {
+    ) -> R<Evaluated> {
         let id = Some(e.id());
         let sets = self.bind_sets(binds, env, st, id)?;
         // TLC adds a member per context to a growing vector before it normalizes them,
@@ -2719,7 +2747,7 @@ impl<'a> Spec<'a> {
         let exact = binds
             .iter()
             .all(|b| self.form(st, &b.set, env).lists_canonically());
-        let count = exact && listed.is_none_or(|n| n > self.input.config.max_set_size.max(10));
+        let count = exact && listed.is_none_or(|n| n > self.vector_limit());
         let Some(statics) = all_static(&sets) else {
             if count
                 && let [domain] = sets.as_slice()
@@ -2730,14 +2758,19 @@ impl<'a> Spec<'a> {
                     self.collect_set(Collect::Map, (binds, sets.clone()), body, env, st, id)?;
                 if self.b.sites().len() == first {
                     // A total map appends once per input, including duplicates.
-                    self.check_materialized(domain, id)?;
-                } else {
-                    self.lists(listed, id)?;
+                    let n = self.set_count(domain, id)?;
+                    self.check_count(n.clone(), id)?;
+                    return Ok(Evaluated {
+                        value: result,
+                        raw: RawEntries::Exact(n),
+                    });
                 }
-                return Ok(result);
+                self.lists(listed, id)?;
+                return Ok(Evaluated::bounded(result, listed));
             }
             self.lists(listed, id)?;
-            return self.collect_set(Collect::Map, (binds, sets), body, env, st, id);
+            let result = self.collect_set(Collect::Map, (binds, sets), body, env, st, id)?;
+            return Ok(Evaluated::bounded(result, listed));
         };
         let ctxs = self.contexts(&statics)?;
         if !count {
@@ -2754,7 +2787,7 @@ impl<'a> Spec<'a> {
         self.compared(&sort, &sort, id, |s| {
             !s.computed(st, body, &member_frames(binds, env))
         })?;
-        self.make_set(vs, id)
+        Ok(Evaluated::bounded(self.make_set(vs, id)?, listed))
     }
 
     /// `[x \in S |-> e]` built whole: its domains, then the body at each context in order
@@ -3024,29 +3057,38 @@ impl<'a> Spec<'a> {
             || !matches!(k.kind, ExprKind::Local(LocalSlot { depth: 0, idx: 0 }))
             || !matches!(rhs.kind, ExprKind::Lit(Literal::Int(_)))
             || !matches!((&dom.kind, &key.set.kind), (ExprKind::Const(a), ExprKind::Const(b)) if a == b)
-            || !matches!(&rng.kind, ExprKind::Builtin(BuiltinId::Subset, xs)
-                if matches!(xs.as_slice(), [x] if matches!(x.kind, ExprKind::Const(_))))
             || !self.enumerates_distinct(st, &bind.set, env)
         {
             return Ok(None);
         }
-        let id = Some(bind.set.id());
-        let domain = self.value(dom, env, st)?;
-        let range = self.value(rng, env, st)?;
-        let (CoreVal::Static(d), CoreVal::Static(r)) = (domain, range) else {
-            return unsupported("a pointwise choice with dynamic bounds");
+        let ExprKind::Builtin(BuiltinId::Subset, args) = &rng.kind else {
+            return Ok(None);
         };
-        let keys = self.set_members(&d, id)?;
-        let values = self.set_members(&r, id)?;
-        let count = u32::try_from(keys.len())
-            .ok()
-            .and_then(|n| (values.len() as u64).checked_pow(n));
-        if let Some(n) = count {
-            self.check_listed(n, id)?;
-        } else {
-            self.lists(None, id)?;
+        let [base] = args.as_slice() else {
+            return Ok(None);
+        };
+        if !matches!(base.kind, ExprKind::Const(_)) {
+            return Ok(None);
+        };
+        let id = Some(bind.set.id());
+        let CoreVal::Static(domain) = self.value(dom, env, st)? else {
+            return unsupported("a pointwise choice with a dynamic domain");
+        };
+        let keys = self.set_members(&domain, id)?;
+        if keys.is_empty() {
+            return self.op(self.tree.seq(Vec::new()), id).map(Some);
         }
-        for value in values {
+        let CoreVal::Static(base) = self.value(base, env, st)? else {
+            return unsupported("a pointwise choice with a dynamic range");
+        };
+        let width = self.set_members(&base, id)?.len();
+        let count = width
+            .checked_mul(keys.len())
+            .and_then(|bits| u32::try_from(bits).ok())
+            .and_then(|bits| 1u64.checked_shl(bits));
+        self.check_listed(count.unwrap_or(u64::MAX), id)?;
+        let range = self.static_power(&base, id)?;
+        for value in self.set_members(&range, id)? {
             let graph = keys.iter().map(|k| (k.clone(), value.clone())).collect();
             let candidate = self.op(self.tree.function(graph), id)?;
             let at = self.bind_context(

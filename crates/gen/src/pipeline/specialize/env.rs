@@ -12,6 +12,7 @@ use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 use super::super::analysis::ExceptUpdate;
 use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
+use super::entries::Evaluated;
 use super::value::Demand;
 use super::{Mode, Raising, Spec, St};
 
@@ -448,7 +449,7 @@ pub(super) struct LookupCtx<'a> {
 /// under a compatible [`LookupCtx`] has
 pub(super) struct Named {
     pub key: NamedKey,
-    pub value: CoreVal,
+    pub result: Evaluated,
 }
 
 impl Named {
@@ -481,7 +482,7 @@ impl Named {
             && *stage == want_stage
             && *phase == want_phase
             && raising.satisfies(want_raising)
-            && demand.satisfies(&self.value, want_demand)
+            && demand.satisfies(&self.result.value, want_demand)
             && primed.matches(st, changing)
     }
 }
@@ -567,7 +568,7 @@ mod tests {
                     changing: Some(false),
                 },
             },
-            value: dyn_val,
+            result: dyn_val.into(),
         };
         let base_ctx = LookupCtx {
             frame: f0,
@@ -744,7 +745,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
-            value: truth_val.clone(),
+            result: truth_val.clone().into(),
         };
         assert!(unprimed_bool.matches(&make_ctx(
             f0,
@@ -787,7 +788,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
-            value: one.clone(),
+            result: one.clone().into(),
         };
         assert!(entry_cached.matches(&make_ctx(
             f0,
@@ -823,7 +824,7 @@ mod tests {
                 phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
-            value: dynamic_val,
+            result: dynamic_val.into(),
         };
         assert!(non_bool.matches(&make_ctx(
             f0,
@@ -863,7 +864,7 @@ mod tests {
                     changing: None,
                 },
             },
-            value: two.clone(),
+            result: two.clone().into(),
         };
         assert!(primed_slot0.matches(&make_ctx(
             f0,
@@ -903,7 +904,7 @@ mod tests {
                     changing: Some(false),
                 },
             },
-            value: two,
+            result: two.into(),
         };
         assert!(primed_unassigned.matches(&make_ctx(
             f0,

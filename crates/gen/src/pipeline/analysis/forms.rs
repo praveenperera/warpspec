@@ -474,6 +474,10 @@ impl ConstProps {
 /// What is asked of a value and of every part of it, at any depth
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asked {
+    /// No enumeration in the value contains duplicate raw entries.
+    Unique,
+    /// Every empty set in the value implements Reducible.
+    EmptyReduced,
     /// TLC computed every set in it when it built the value
     Computed,
     /// [`Asked::Computed`], and it computed the domain of every function in it and every set
@@ -503,6 +507,8 @@ enum Asked {
 /// What the assignments of the search say of each variable, or of a single witness value
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VarForms<T = Holders> {
+    unique: T,
+    empty_reduced: T,
     computed: T,
     keyed: T,
     built: T,
@@ -517,6 +523,8 @@ pub(crate) struct VarForms<T = Holders> {
 impl<T> VarForms<T> {
     fn from_fn(f: impl Fn(Asked) -> T) -> Self {
         Self {
+            unique: f(Asked::Unique),
+            empty_reduced: f(Asked::EmptyReduced),
             computed: f(Asked::Computed),
             keyed: f(Asked::Keyed),
             built: f(Asked::Built),
@@ -531,6 +539,8 @@ impl<T> VarForms<T> {
 
     fn of(&self, asked: Asked) -> &T {
         match asked {
+            Asked::Unique => &self.unique,
+            Asked::EmptyReduced => &self.empty_reduced,
             Asked::Computed => &self.computed,
             Asked::Keyed => &self.keyed,
             Asked::Built => &self.built,
@@ -561,7 +571,7 @@ pub(crate) struct FormScope<'v> {
     target: FunctionTarget,
     slots: Slots<'v>,
     /// Unprimed variables are read from a state TLC fingerprinted whole, which converts
-    /// every function it stores
+    /// every function and normalizes every enumeration it stores
     fingerprinted: bool,
 }
 
@@ -612,7 +622,7 @@ impl<'v> FormScope<'v> {
         if self.fingerprinted
             && !primed
             && !matches!(self.slots, Slots::Primed(_))
-            && matches!(asked, Asked::Built | Asked::Graph)
+            && matches!(asked, Asked::Built | Asked::Graph | Asked::Unique)
         {
             return true;
         }
@@ -623,6 +633,24 @@ impl<'v> FormScope<'v> {
                 witness.assigned_form(v).is_some_and(|form| *form.of(asked))
             }
         }
+    }
+
+    pub(crate) fn unique_entries<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::Unique).settled(e, frames, DEPTH)
+    }
+
+    pub(crate) fn empty_reduces<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::EmptyReduced).settled(e, frames, DEPTH)
     }
 
     /// The form every value of this assignment has, even through a member or subset binding
@@ -1957,6 +1985,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         if self.asked == Asked::Graph {
             return self.is_graph(e, frames, next);
         }
+        let unique = self.asked == Asked::Unique;
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
         let enum_sets = self.asked == Asked::EnumSets;
         let non_interval = self.asked == Asked::NonInterval;
@@ -1974,8 +2003,11 @@ impl<'a, 'v> Forms<'a, 'v> {
             | ExprKind::NotIn(..)
             | ExprKind::Quant(..) => true,
             ExprKind::Const(c) => match self.input.startup.cfg.form(*c) {
-                ConstantForm::Scalar | ConstantForm::ScalarSet => true,
-                ConstantForm::Unknown => !(built || listed || enum_sets || non_interval),
+                ConstantForm::Scalar => true,
+                ConstantForm::ScalarSet => !unique,
+                ConstantForm::Unknown => {
+                    matches!(self.asked, Asked::Computed | Asked::Keyed | Asked::Tuples)
+                }
             },
             ExprKind::Local(slot) => match if built {
                 frames.graph_origin(*slot)
@@ -1987,6 +2019,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Origin::Functionless => true,
                 Origin::Settled => !(built || tuples || listed || enum_sets || non_interval),
                 Origin::Constant(props) => match self.asked {
+                    Asked::Unique | Asked::EmptyReduced => props.enum_sets,
                     Asked::Computed | Asked::Keyed => true,
                     // a captured scalar cannot contain a lambda
                     Asked::Built | Asked::Graph => props.listed,
@@ -2028,7 +2061,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Case(arms, other) => {
                 arms.iter().all(|(_, x)| of(x)) && other.as_deref().is_none_or(of)
             }
-            ExprKind::SetEnum(xs) => all(xs),
+            ExprKind::SetEnum(xs) => (!unique || xs.len() <= 1) && all(xs),
             ExprKind::Tuple(xs) => !listed && all(xs),
             ExprKind::Record(fs) => self.asked != Asked::Listed && fs.iter().all(|(_, x)| of(x)),
             // TLC lists none of these when it builds one
@@ -2042,7 +2075,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                     self.class(d, frames, next) == SetClass::Enumerated && of(d) && of(r)
                 }
                 Asked::Built => of(d) && of(r),
-                Asked::Computed
+                Asked::Unique
+                | Asked::EmptyReduced
+                | Asked::Computed
                 | Asked::Keyed
                 | Asked::Graph
                 | Asked::Listed
@@ -2063,13 +2098,16 @@ impl<'a, 'v> Forms<'a, 'v> {
                             || self.class(&b.set, frames, next).reduces() == Some(true))
                 }
             }
-            ExprKind::SetMap(body, binds) => self.settled(body, &bound(frames, binds), next),
+            ExprKind::SetMap(body, binds) => {
+                !unique && self.settled(body, &bound(frames, binds), next)
+            }
             ExprKind::FuncCons(binds, body) => {
                 // over a set TLC keeps, the function keeps it as its domain
                 let computed = |b: &'a Bind| {
                     self.class(&b.set, frames, next).reduces() == Some(true) && of(&b.set)
                 };
                 let keys = match self.asked {
+                    Asked::Unique | Asked::EmptyReduced => false,
                     Asked::Computed | Asked::EnumSets => true,
                     // eager construction uses the actual domain members. A later
                     // application can instead give the body an equal argument
@@ -2157,6 +2195,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
                 B::ColonGt | B::AtAt => !tuples && self.asked != Asked::Records && all(args),
+                B::Domain if matches!(self.asked, Asked::EmptyReduced | Asked::Unique) => false,
                 B::Domain => {
                     if enum_sets {
                         self.domain_class(&args[0], frames, next) == SetClass::Enumerated
@@ -2187,6 +2226,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                 B::Permutations if non_interval || listed || enum_sets => args
                     .first()
                     .is_some_and(|x| self.is_empty_enum(x, frames, next)),
+                B::Subset if matches!(self.asked, Asked::EmptyReduced | Asked::Unique) => {
+                    of(&args[0])
+                }
                 B::Subset | B::Seq | B::SelectSeq => {
                     (built || tuples || non_interval) && of(&args[0])
                 }
@@ -2797,15 +2839,16 @@ impl<'a> Forms<'a, '_> {
                     && self.query_as(Asked::Built, |forms| forms.settled_parts(e, frames, next));
         }
         match &e.kind {
-            ExprKind::SetEnum(xs) if self.asked == Asked::Graph => {
+            ExprKind::SetEnum(xs) if matches!(self.asked, Asked::Graph | Asked::Unique) => {
                 xs.iter().all(|x| self.settled(x, frames, next))
             }
-            ExprKind::SetMap(body, binds) if self.asked == Asked::Graph => {
+            ExprKind::SetMap(body, binds) if matches!(self.asked, Asked::Graph | Asked::Unique) => {
                 self.settled(body, &bound(frames, binds), next)
             }
             ExprKind::RecordSet(_) | ExprKind::Product(_) if self.asked == Asked::Graph => true,
             ExprKind::FuncSet(d, r) => {
                 let keys = match self.asked {
+                    Asked::Unique | Asked::EmptyReduced => false,
                     Asked::Computed | Asked::EnumSets => true,
                     Asked::Keyed | Asked::Built => of(d),
                     Asked::Graph => return true,
@@ -2864,6 +2907,8 @@ impl<'a> Scan<'a, '_> {
         loop {
             let mut changed = false;
             for asked in [
+                Asked::Unique,
+                Asked::EmptyReduced,
                 Asked::EnumSets,
                 Asked::NonInterval,
                 Asked::Listed,
@@ -2929,6 +2974,8 @@ impl<'a> Scan<'a, '_> {
             return false;
         }
         let held = match asked {
+            Asked::Unique => &mut all.unique,
+            Asked::EmptyReduced => &mut all.empty_reduced,
             Asked::Computed => &mut all.computed,
             Asked::Keyed => &mut all.keyed,
             Asked::Built => &mut all.built,

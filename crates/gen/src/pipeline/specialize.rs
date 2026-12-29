@@ -34,6 +34,7 @@ mod action;
 mod apply;
 mod bags;
 mod builtin;
+mod entries;
 mod env;
 mod guard;
 mod kinds;
@@ -1854,11 +1855,15 @@ impl<'a> Spec<'a> {
         CoreVal::Static(self.tree.bool(b))
     }
 
+    fn vector_limit(&self) -> u64 {
+        warpspec_value::value_vec_limit(self.input.config.max_set_size)
+    }
+
     /// Counts `n` members listed to build the set at `expr`, or stops where TLC may raise its
     /// `-maxSetSize` error growing it. The count runs over the whole path, so it covers the
     /// repeats a set TLC keeps lazily lists
     fn lists(&mut self, n: Option<u64>, expr: Option<ExprId>) -> R<()> {
-        let limit = self.input.config.max_set_size.max(10);
+        let limit = self.vector_limit();
         let entries = n.and_then(|n| self.entries.checked_add(n));
         match entries {
             Some(n) if n <= limit => {

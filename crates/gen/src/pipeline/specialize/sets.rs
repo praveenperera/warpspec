@@ -620,132 +620,6 @@ impl<'a> Spec<'a> {
         Ok(n)
     }
 
-    pub(super) fn check_listed(&mut self, n: u64, id: Option<ExprId>) -> R<()> {
-        if n <= self.input.config.max_set_size.max(10) {
-            return Ok(());
-        }
-        self.check_set_size(self.bool(false), id)
-    }
-
-    fn check_set_size(&mut self, fits: CoreVal, id: Option<ExprId>) -> R<()> {
-        self.check(
-            fits,
-            FaultCause::EvalError,
-            format!(
-                "Attempted to construct a set with too many elements (>{}).",
-                self.input.config.max_set_size
-            ),
-            id,
-        )
-    }
-
-    /// TLC copies the nonempty reducible receiver even beside an empty right
-    /// operand. An interval has no raw repeats, so the resulting cardinality
-    /// counts exactly the entries appended by IntervalValue.cup.
-    pub(super) fn union_value(
-        &mut self,
-        [left, right]: [&'a Expr; 2],
-        env: &Env<'a>,
-        st: &St,
-        id: Option<ExprId>,
-    ) -> R<CoreVal> {
-        let a = self.value(left, env, st)?;
-        let b = self.value(right, env, st)?;
-        let ca = self.form(st, left, env);
-        let cb = self.form(st, right, env);
-        let reduces = [ca, cb].map(|c| c.reduces() == Some(true));
-        let known = self.computed_val(st, left, env, &a) && self.computed_val(st, right, env, &b);
-        let (sa, sb) = (sorts::of(&a), sorts::of(&b));
-        self.compared(&sa, &sb, id, |_| !known)?;
-        let empty = |v: &CoreVal| matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()));
-        if reduces[0] && empty(&a) {
-            return Ok(b);
-        }
-        let limit = self.input.config.max_set_size.max(10);
-        // A fresh literal is preallocated, but cup copies its raw entries
-        // before membership can normalize duplicates.
-        if reduces[1]
-            && let ExprKind::SetEnum(items) = &left.kind
-        {
-            self.check_listed(items.len() as u64, id)?;
-            if let CoreVal::Static(x) = &a {
-                let unique = self.set_members(x, id)?.len();
-                self.lists(Some((items.len() - unique) as u64), id)?;
-            }
-        }
-        let distinct =
-            ca == SetClass::Interval || matches!(left.kind, ExprKind::SetFilter(..)) && reduces[0];
-        if distinct
-            && reduces[1]
-            && matches!((&sa, &sb), (Sort::Set(_), Sort::Set(_)))
-            && comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
-        {
-            let max = self
-                .most(&a)
-                .zip(self.most(&b))
-                .map(|(n, m)| u64::from(n) + u64::from(m));
-            let result = if empty(&b) {
-                a.clone()
-            } else if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-                CoreVal::Static(self.op(ops::union::<_, OpError>(self.tree, x, y), id)?)
-            } else {
-                self.produce(
-                    SetSource::Combine(SetOp::Union, a.clone(), b),
-                    sorts::join(&sa, &sb),
-                    id,
-                )?
-            };
-            if max.is_none_or(|n| n > limit) {
-                // An empty receiver returns its operand without growing a vector.
-                let nonempty = match &a {
-                    CoreVal::Static(_) => self.bool(true),
-                    CoreVal::Dynamic(..) => {
-                        let n = self.cardinality(a, id)?;
-                        self.compare(CoreBinOp::Gt, n, CoreVal::Static(self.tree.int(0)), id)?
-                    }
-                };
-                self.short(true, nonempty, |s| {
-                    s.check_materialized(&result, id)?;
-                    Ok(s.bool(true))
-                })?;
-            }
-            return Ok(result);
-        }
-        if reduces[1]
-            && empty(&b)
-            && ca.reduces() != Some(false)
-            && matches!(sa, Sort::Set(_) | Sort::Dynamic)
-        {
-            let most = self.most(&a).map(u64::from);
-            self.lists(most, id)?;
-            return Ok(a);
-        }
-        self.order_free(known, id, |s| s.set_op(SetOp::Union, a, b, reduces, id))
-    }
-
-    pub(super) fn check_materialized(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<()> {
-        let limit = self.input.config.max_set_size.max(10);
-        let fits = match set {
-            CoreVal::Static(c) => {
-                let n = self.set_members(c, id)?.len() as u64;
-                self.bool(n <= limit)
-            }
-            CoreVal::Dynamic(..) => {
-                let Ok(limit) = i32::try_from(limit) else {
-                    return self.lists(None, id);
-                };
-                let count = self.cardinality(set.clone(), id)?;
-                self.compare(
-                    CoreBinOp::Le,
-                    count,
-                    CoreVal::Static(self.tree.int(limit)),
-                    id,
-                )?
-            }
-        };
-        self.check_set_size(fits, id)
-    }
-
     /// The members `x' \in e` assigns, in TLC's order
     pub(super) fn stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Stream> {
         self.charge(1)?;
@@ -3170,7 +3044,7 @@ impl<'a> Spec<'a> {
         let set = self.enumerable(set, id)?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
         let listed = self.listed_contexts(st, one, sets, env, id)?;
-        let limit = self.input.config.max_set_size.max(10);
+        let limit = self.vector_limit();
         let count =
             self.form(st, &b.set, env).reduces() == Some(true) && listed.is_none_or(|n| n > limit);
         if !count {

@@ -478,7 +478,6 @@ fn a_folded_condition_keeps_the_order_of_the_arm_it_picks() {
 /// A cold automatic check and one after the JIT has cached the model must agree.
 #[test]
 fn a_union_past_max_set_size_is_never_passed() {
-    let dir = tempfile::tempdir().expect("a temp dir");
     for (name, rhs) in [
         ("Filtered", "{x \\in seen : TRUE} \\cup {11}"),
         ("Plain", "seen \\cup {11}"),
@@ -491,57 +490,223 @@ fn a_union_past_max_set_size_is_never_passed() {
              Next == /\\ t' = {rhs}\n        /\\ FALSE\n        /\\ seen' = seen\n\
              TypeOK == (\\A x \\in seen : x \\in Nat /\\ x <= 20) /\\ \\A x \\in t : x \\in Nat /\\ x <= 20\n====\n"
         );
-        let (spec, _) = write_spec(
-            dir.path(),
+        check_set_size(
             name,
             &tla,
-            "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+            "INIT Init NEXT Next INVARIANT TypeOK CHECK_DEADLOCK FALSE",
+            75,
+            (1, 1, 0),
         );
-        let cache = dir.path().join(format!("cache-{name}"));
-        for backend in ["interp", "auto", "jit", "auto", "rustc"] {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
-                .arg(&spec)
-                .env(
-                    "WARPSPEC_CACHE_DIR",
-                    if backend == "rustc" {
-                        cache_dir()
-                    } else {
-                        cache.clone()
-                    },
-                )
-                .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", backend)
-                .output()
-                .expect("run warpspec tlc");
-            let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
-            let at = format!("{name} on {backend}: {text}");
-            assert_eq!(out.status.code(), Some(75), "{at}");
-            assert_union_exit(&at, &text, 75);
-        }
     }
 }
 
-/// A union of a set of ten records listed at run time with a record too varied to list,
-/// whose sequence field the records' universe cannot hold, is a set of guarded members, which
-/// the bound on a runtime union did not count. TLC 2026.11.28 under `-maxSetSize 10` stops
-/// with exit 75 building its 11 members, where `S` holds a built set, before the later `FALSE`
-/// disables the step; the compiled checks passed and now refuse it. Where `S` holds the
-/// unbuilt `[a : 1..10]`, TLC keeps the union lazy and passes, and so does every run
+#[test]
+fn raw_entries_survive_set_operations_before_a_disabled_step() {
+    const COPIES: &str = "{1,1,1,1,1,1,1,1,1,1,1}";
+    let cfg = "INIT Init NEXT Next CHECK_DEADLOCK FALSE";
+    for (name, expr, exit) in [
+        (
+            "LocalCopies",
+            format!(r"LET S == {COPIES} IN S \cup {{}}"),
+            75,
+        ),
+        ("CalledCopies", r"Op(1) \cup {}".into(), 75),
+        ("LabeledCopies", format!(r"(L:: {COPIES}) \cup {{}}"), 75),
+        ("CapKeep", format!(r"{COPIES} \cap {{1}}"), 75),
+        ("CapDrop", format!(r"{COPIES} \cap {{2}}"), 0),
+        ("DiffKeep", format!(r"{COPIES} \ {{2}}"), 75),
+        ("DiffDrop", format!(r"{COPIES} \ {{1}}"), 0),
+        ("PartialCap", r"{1,1,1,1,1,1,1,1,1,1,2} \cap {1}".into(), 0),
+        ("PartialDiff", r"{1,1,1,1,1,1,1,1,1,1,1,2} \ {2}".into(), 75),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets
+VARIABLE t
+Op(y) == {{y,y,y,y,y,y,y,y,y,y,y}}
+Init == t = {{}}
+Next == t' = ({expr}) /\ FALSE
+===="
+        );
+        check_set_size(name, &tla, cfg, exit, (1, 1, 0));
+    }
+    for (name, init, guard, expr, next, exit) in [
+        (
+            "ConditionalCopies",
+            "{0,1}",
+            "TRUE",
+            format!(r"(IF x = 0 THEN {COPIES} ELSE {{}}) \cup {{}}"),
+            "x",
+            75,
+        ),
+        (
+            "DynamicCopies",
+            "{1,2}",
+            "TRUE",
+            r"{x,x,x,x,x,x} \cup {3,4,5,6,7}".into(),
+            "3 - x",
+            75,
+        ),
+        (
+            "OverlapCopies",
+            "{1,2}",
+            "TRUE",
+            r"{x,x,x,x,x,x} \cup {1,2,3,4,5}".into(),
+            "3 - x",
+            0,
+        ),
+        (
+            "ChainedCopies",
+            "{1,2}",
+            "TRUE",
+            r"({x,x,x,x,x,x} \cup {3,4,5,6}) \cup {7}".into(),
+            "3 - x",
+            75,
+        ),
+        (
+            "MappedCopies",
+            "{8,12}",
+            "x = 8",
+            r"{1 : i \in 1..x} \cup {2,3,4}".into(),
+            "x",
+            75,
+        ),
+        (
+            "MappedCap",
+            "{8,12}",
+            "x = 8",
+            r"({1 : i \in 1..x} \cap {1}) \cup {2,3,4}".into(),
+            "x",
+            75,
+        ),
+        (
+            "MappedDiff",
+            "{8,12}",
+            "x = 8",
+            r"({1 : i \in 1..x} \ {2}) \cup {2,3,4}".into(),
+            "x",
+            75,
+        ),
+        (
+            "MapFits",
+            "{8,12}",
+            "x = 8",
+            r"{1 : i \in 1..x} \cup {1,2,3}".into(),
+            "x",
+            0,
+        ),
+        (
+            "RuntimeClass",
+            "{{}, SUBSET {1}}",
+            "x = {}",
+            r"{{1},{1},{1},{1},{1},{1},{1},{1},{1},{1},{1}} \cup x".into(),
+            "x",
+            75,
+        ),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets
+VARIABLES x, t
+Init == x \in {init} /\ t = {{}}
+Next == ({guard} /\ t' = ({expr}) /\ FALSE /\ x' = x) \/ (x' = {next} /\ t' = t)
+===="
+        );
+        check_set_size(
+            name,
+            &tla,
+            cfg,
+            exit,
+            if exit == 0 { (4, 2, 0) } else { (2, 2, 1) },
+        );
+    }
+}
+
+#[test]
+fn pointwise_choice_counts_functions_before_listing_subsets() {
+    for (name, constants, exit, counts) in [
+        ("EmptyDomain", "Nodes = {} R = 3", 0, (3, 2, 0)),
+        ("LargeRange", "Nodes = {1,2} R = {1,2,3,4}", 75, (1, 1, 0)),
+    ] {
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS Nodes, R
+VARIABLE x
+Choice == CHOOSE f \in [Nodes -> SUBSET R] : \A k \in Nodes : Cardinality(f[k]) = 2
+Init == x = 0
+Next == Choice = <<>> /\ x' = 1
+===="
+        );
+        let cfg = format!("INIT Init NEXT Next CHECK_DEADLOCK FALSE CONSTANT {constants}");
+        check_set_size(name, &tla, &cfg, exit, counts);
+    }
+}
+
+fn check_set_size(
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    exit: i32,
+    (generated, distinct, queue): (u64, u64, u64),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, _) = write_spec(dir.path(), name, tla, cfg);
+    let cache = dir.path().join(format!("cache-{name}"));
+    for backend in ["interp", "auto", "jit", "auto", "rustc"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
+            .arg(&spec)
+            .env(
+                "WARPSPEC_CACHE_DIR",
+                if backend == "rustc" {
+                    cache_dir()
+                } else {
+                    cache.clone()
+                },
+            )
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .output()
+            .expect("run warpspec tlc");
+        let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+        let at = format!("{name} on {backend}: {text}");
+        assert_eq!(out.status.code(), Some(exit), "{at}");
+        if exit == 75 {
+            assert!(
+                text.contains("Attempted to construct a set with too many elements (>10)."),
+                "{at}"
+            );
+        }
+        let totals = format!(
+            "{generated} states generated, {distinct} distinct states found, {queue} states left on queue."
+        );
+        assert!(text.lines().any(|line| line == totals), "{at}");
+    }
+}
+
+#[test]
+fn fingerprinting_normalizes_a_stored_receiver() {
+    check_set_size(
+        "Fingerprinted",
+        r"---- MODULE Fingerprinted ----
+EXTENDS Naturals, FiniteSets
+VARIABLES x,t
+Init == x = {1,1,1,1,1,1,1,1,1,1,1} /\ t = {}
+Next == t' = (x \cup {}) /\ FALSE /\ x' = x
+====",
+        "INIT Init NEXT Next CHECK_DEADLOCK FALSE",
+        0,
+        (1, 1, 0),
+    );
+}
+
+/// TLC grows a vector for the explicit records but keeps the record set lazy.
 #[test]
 fn a_guarded_union_past_max_set_size_is_never_passed() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    for (name, init, exits) in [
-        (
-            "Built",
-            "{[a |-> k] : k \\in 1..10}",
-            [("interp", 75), ("auto", 75), ("jit", 1), ("rustc", 1)],
-        ),
-        (
-            "Unbuilt",
-            "[a : 1..10]",
-            [("interp", 0), ("auto", 0), ("jit", 0), ("rustc", 0)],
-        ),
+    for (name, init, exit) in [
+        ("Built", r"{[a |-> k] : k \in 1..10}", 75),
+        ("Unbuilt", "[a : 1..10]", 0),
     ] {
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Naturals, Sequences\nVARIABLES q, S, t\n\
@@ -550,45 +715,13 @@ fn a_guarded_union_past_max_set_size_is_never_passed() {
              Next == /\\ t' = IF [b |-> q] \\in S \\cup {{[b |-> q]}} THEN 1 ELSE 0\n        \
              /\\ q' = q\n        /\\ S' = S\n        /\\ FALSE\n====\n"
         );
-        let (spec, _) = write_spec(
-            dir.path(),
+        check_set_size(
             name,
             &tla,
-            "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+            "INIT Init NEXT Next INVARIANT TypeOK CHECK_DEADLOCK FALSE",
+            exit,
+            (1, 1, 0),
         );
-        for (backend, exit) in exits {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-                .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
-                .arg(&spec)
-                .env("WARPSPEC_CACHE_DIR", cache_dir())
-                .env("WARPSPEC_NO_GPU", "1")
-                .env("WARPSPEC_CPU_BACKEND", backend)
-                .output()
-                .expect("run warpspec tlc");
-            let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
-            let at = format!("{name} on {backend}: {text}");
-            assert_eq!(out.status.code(), Some(exit), "{at}");
-            assert_union_exit(&at, &text, exit);
-        }
-    }
-}
-
-/// What `warpspec tlc` printed, `text`, for a union past `-maxSetSize 10` that exits `exit`:
-/// TLC's error, the generator's refusal, or a pass
-fn assert_union_exit(at: &str, text: &str, exit: i32) {
-    match exit {
-        75 => assert!(
-            text.contains("Attempted to construct a set with too many elements (>10)."),
-            "{at}"
-        ),
-        1 => assert!(
-            text.contains("may hold 11 members, past -maxSetSize 10"),
-            "{at}"
-        ),
-        _ => assert!(
-            text.contains("1 states generated, 1 distinct states found"),
-            "{at}"
-        ),
     }
 }
 
@@ -607,8 +740,23 @@ fn an_interned_union_past_max_set_size_is_never_passed() {
                B == {[a |-> k, b |-> 0, c |-> 0] : k \\in 10..19}\n\
                Listed == Cardinality(S \\cup B) > 0 /\\ UNCHANGED <<S, n>>\n\
                Next == Grow \\/ Listed\n====\n";
-    let (spec, _) = write_spec(dir.path(), "Interned", tla, "INIT Init\nNEXT Next\n");
-    for (backend, exit) in [("interp", 75), ("auto", 75), ("jit", 1), ("rustc", 1)] {
+    let (spec, cfg) = write_spec(dir.path(), "Interned", tla, "INIT Init\nNEXT Next\n");
+    for backend in ["jit", "rustc"] {
+        let (code, report) = check(
+            &spec,
+            &cfg,
+            backend,
+            &["--tlc-ints", "--max-set-size", "10", "--threads", "1"].map(String::from),
+        );
+        assert_eq!(code, Some(1), "{backend}: {report}");
+        assert_eq!(report["result"], "stopped", "{backend}: {report}");
+        assert_eq!(
+            report["error"]["reason"], "unsettled",
+            "{backend}: {report}"
+        );
+        assert!(report["stats"].is_null(), "{backend}: {report}");
+    }
+    for backend in ["interp", "auto"] {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
             .arg(&spec)
@@ -619,14 +767,14 @@ fn an_interned_union_past_max_set_size_is_never_passed() {
             .expect("run warpspec tlc");
         let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
         let at = format!("Interned on {backend}: {text}");
-        assert_eq!(out.status.code(), Some(exit), "{at}");
-        if exit == 1 {
-            assert!(text.contains("Encoding overflow"), "{at}");
-        } else {
-            assert!(
-                text.contains("Attempted to construct a set with too many elements (>10)."),
-                "{at}"
-            );
-        }
+        assert_eq!(out.status.code(), Some(75), "{at}");
+        assert!(
+            text.contains("Attempted to construct a set with too many elements (>10)."),
+            "{at}"
+        );
+        assert!(
+            text.contains("2 states generated, 2 distinct states found, 1 states left on queue."),
+            "{at}"
+        );
     }
 }
