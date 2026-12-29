@@ -27,7 +27,7 @@ use warpspec_gen::pipeline::{
     EffectGrant,
     control::{ControlledError, Halt},
     lower::LowerError,
-    types::GenerationLimit,
+    types::{EncodingLimit, GenerationLimit},
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
@@ -474,12 +474,14 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     // the interpreter's probe keeps to no budget either
                     race.give_up();
                 }
-                // The startup machine owns checks with no state variables, including Init
-                // errors and finalizers. A CPU compiler choice only selects a state-space engine.
-                if ready.is_stateless()
-                    && !matches!(r.backend, Backend::Gpu { .. })
-                    && plan.needs_compiled().is_none()
-                {
+                let interpreter_allowed = matches!(
+                    r.backend,
+                    Backend::Automatic {
+                        cpu: Cpu::Auto | Cpu::Interp,
+                        ..
+                    } | Backend::Cpu(Cpu::Auto | Cpu::Interp)
+                ) && plan.needs_compiled().is_none();
+                if ready.is_stateless() && interpreter_allowed {
                     race.give_up();
                     return interpret(ready, &plan, None, &mut output);
                 }
@@ -487,8 +489,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 if !matches!(r.mode, Mode::Continue)
                     && output.tlc.is_some()
                     && ready.needs_tlc_runtime()
-                    && (plan.depth.is_none()
-                        || matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp)))
+                    && interpreter_allowed
                 {
                     race.give_up();
                     return interpret(ready, &plan, None, &mut output);
@@ -585,6 +586,7 @@ pub(crate) struct Engines<'a> {
 /// Fallback reason when automatic compilation hits an explicit `WARPSPEC_COMPILE_MAX_MS`
 /// ceiling while tier 0 is still running
 const COMPILE_DEADLINE_REASON: &str = "compilation exceeded the automatic time ceiling";
+const SEARCH_STRING_ORDER: &str = "the finalizers need the search's string order";
 
 #[derive(Clone)]
 pub(crate) enum Path {
@@ -753,24 +755,6 @@ fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
             reason: None,
         }),
     }
-}
-
-/// The answer Init's states alone settle where the compiler declined the spec for `why`, which
-/// stands once every initial state passes
-fn initial_only(
-    ready: ReadyRun<'_, LiveEffects>,
-    why: String,
-    output: &mut report::Output,
-) -> Result<report::Completion, Stop> {
-    let (run, exit) = match ready.initial_only(why.clone()) {
-        Ok(found) => found,
-        Err(Stop::Unsupported(stop)) if stop == why => {
-            return Ok(report::Completion::declined(why));
-        }
-        Err(stop) => return neither(why, stop),
-    };
-    output.start(Path::Interpreter);
-    Ok(report::Completion::finished(run.finish(exit)?))
 }
 
 /// Handles an explicit `WARPSPEC_COMPILE_MAX_MS` deadline during GPU compilation: waits for
@@ -1026,6 +1010,9 @@ fn execute(
     let fallback = |ready, why, tier0: &mut tier0::Race, output: &mut report::Output| {
         policy.decline(ready, plan, Retry::Declined(why), tier0, output)
     };
+    if can_fallback && ready.finalizers_need_search_strings() {
+        return fallback(ready, SEARCH_STRING_ORDER.into(), tier0, output);
+    }
     if ready.continue_needs_interpreter() {
         return fallback(
             ready,
@@ -1136,16 +1123,11 @@ fn execute(
                 ));
             }
             Err(ControlledError::Lower(error)) => match lower_decline(error)? {
-                // no state exists for a runner; let the original Init walk report its exact fault
-                d @ DeclineReason::InitialEvaluation => {
-                    if !can_fallback {
-                        let why = plan
-                            .needs_compiled()
-                            .map_or_else(|| d.to_string(), String::from);
-                        return initial_only(ready, why, output);
-                    }
-                    tier0.give_up();
-                    return interpret(ready, plan, None, output);
+                d @ DeclineReason::Encoding {
+                    limit: EncodingLimit::Integer { .. },
+                    ..
+                } if can_fallback && opts.int_bits.is_none() => {
+                    return fallback(ready, d.to_string(), tier0, output);
                 }
                 DeclineReason::Encoding { name, limit } => {
                     return Ok(report::Completion::Encoding { name, limit });
@@ -1161,19 +1143,6 @@ fn execute(
                 }
                 DeclineReason::ResourceLimit { stop, .. } if !can_fallback => {
                     return Err(Stop::Limit(stop.to_string()));
-                }
-                d @ (DeclineReason::UnsupportedEffect { .. }
-                | DeclineReason::UnsupportedFeature { .. })
-                    if !can_fallback && ready.checks_initial_registers() =>
-                {
-                    return initial_only(ready, d.to_string(), output);
-                }
-                // TLC may fail to list the set in an initial state, which the original Init walk
-                // settles with TLC's exact fault
-                d @ DeclineReason::UnboundedSet {
-                    entries: Some(_), ..
-                } if !can_fallback => {
-                    return initial_only(ready, d.to_string(), output);
                 }
                 d => return fallback(ready, d.to_string(), tier0, output),
             },

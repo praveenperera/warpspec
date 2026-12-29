@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
+use std::rc::Rc;
 
 use warpspec_abi::finalization::{
     self as fin, AliasNext, AliasRow, Check, CheckEnd, CheckKind, CounterexampleKind, Display,
@@ -21,7 +22,7 @@ use warpspec_abi::finalization::{
     WitnessEnd, reporting_diameter,
 };
 use warpspec_abi::trace_recovery::RecoveryFailureKind;
-use warpspec_sema::hir::{Expr, OpId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, OpId};
 use warpspec_sema::plan::CfgOp;
 use warpspec_tlc_value::order::fields_in_tlc_order;
 use warpspec_value::TlcException;
@@ -38,6 +39,7 @@ use crate::fingerprint::{view_uses, view_value};
 use crate::list::List;
 use crate::load::view::ViewLabels;
 use crate::load::{Program, ProgramCheck};
+use crate::par::{expr_reaches_pred, ops_reaching_pred};
 use crate::render::{ShownState, show_record, show_state};
 use crate::simulate::Walked;
 use crate::uses::Uses;
@@ -436,9 +438,91 @@ mod fold {
 
 pub use fold::{FinalizerDef, FoldEvidence};
 
+/// Compiled claims do not carry TLC's order of first use for strings made during search.
+#[derive(Clone)]
+pub(crate) enum SearchStrings {
+    Available,
+    MissingFor(Rc<[OpId]>),
+}
+
+impl SearchStrings {
+    pub(crate) fn compiled(m: &Machine<'_>) -> Self {
+        let prog = m.prog;
+        let mut roots = Finalizers::user_ops(prog).flatten().peekable();
+        if roots.peek().is_none() {
+            return Self::Available;
+        }
+        let ops = prog.hir.ops.defs();
+        let produces = |e: &Expr| {
+            matches!(&e.kind, ExprKind::Builtin(b, _)
+            if b.may_make_string(|s| prog.interner.get(s).is_some()))
+        };
+        let makers = ops_reaching_pred(ops, &produces);
+        if !m
+            .checked_exprs()
+            .chain(prog.prop_parts.iter().map(|p| p.expr()))
+            .any(|e| expr_reaches_pred(e, &makers, &produces))
+        {
+            return Self::Available;
+        }
+        let orders = |e: &Expr| {
+            matches!(
+                &e.kind,
+                ExprKind::SetEnum(_)
+                    | ExprKind::SetMap(..)
+                    | ExprKind::SetFilter(..)
+                    | ExprKind::Choose(..)
+                    | ExprKind::Quant(..)
+                    | ExprKind::FuncCons(..)
+                    | ExprKind::Builtin(
+                        BuiltinId::Java(
+                            JavaNative::SetToSeq
+                                | JavaNative::SetToSeqs
+                                | JavaNative::TlcFp
+                                | JavaNative::IoSerialize
+                        ) | BuiltinId::SortSeq
+                            | BuiltinId::FoldSet
+                            | BuiltinId::FoldFunction
+                            | BuiltinId::FoldFunctionOnSet
+                            | BuiltinId::RandomElement
+                            | BuiltinId::Permutations
+                            | BuiltinId::Domain
+                            | BuiltinId::Union
+                            | BuiltinId::BigUnion,
+                        _
+                    )
+            )
+        };
+        let observers = ops_reaching_pred(ops, &orders);
+        let dynamic = ops_reaching_pred(ops, &|e| {
+            produces(e) || matches!(e.kind, ExprKind::Var(_) | ExprKind::Primed(_))
+        });
+        let affected: Vec<_> = roots
+            .filter(|id| observers[id.index()] && dynamic[id.index()])
+            .collect();
+        if affected.is_empty() {
+            Self::Available
+        } else {
+            Self::MissingFor(affected.into())
+        }
+    }
+
+    fn admit(&self, op: OpId) -> R<()> {
+        if let Self::MissingFor(observers) = self
+            && observers.contains(&op)
+        {
+            return Err(Fault::unsupported(
+                "the compiled search did not record TLC's string order",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The cfg's ALIAS and POSTCONDITIONs by name, none looked up before TLC uses it, and the
 /// `_POSSIBLE` checks startup resolved
 pub(crate) struct Finalizers {
+    strings: SearchStrings,
     alias: Option<CfgOp>,
     /// Whether `-view` prints the states by the cfg's VIEW ([`Program::view_trace`])
     view: bool,
@@ -486,14 +570,19 @@ impl Finalizers {
 
     /// The cfg's finalizers, where the check runs them itself ([`Program::finalizes`])
     pub(crate) fn of(prog: &Program) -> Option<Self> {
-        prog.finalizes.then(|| Self::configured(prog))
+        Self::for_search(prog, SearchStrings::Available)
     }
 
-    fn configured(prog: &Program) -> Self {
+    pub(crate) fn for_search(prog: &Program, strings: SearchStrings) -> Option<Self> {
+        prog.finalizes.then(|| Self::configured(prog, strings))
+    }
+
+    fn configured(prog: &Program, strings: SearchStrings) -> Self {
         let commands = |named| {
             (prog.command_checks.iter()).any(move |c: &ProgramCheck| c.op().is_some() == named)
         };
         Finalizers {
+            strings,
             alias: prog.plan.alias.clone(),
             view: prog.view_trace.is_some(),
             possible: prog.possible_checks.is_some(),
@@ -507,23 +596,26 @@ impl Finalizers {
     /// All configured ALIAS, POSTCONDITION and possible-check bodies when all resolve,
     /// used only to prove a lookup unused across the whole finalization phase
     pub(crate) fn resolved_roots(prog: &Program) -> Option<Vec<&Expr>> {
-        let mut roots = Vec::new();
-        for root in prog.plan.alias.iter().chain(&prog.plan.postconditions) {
-            // a name the cfg gives that defines nothing proves nothing
-            roots.push(&prog.hir.ops[root.op()?].body);
-        }
-        roots.extend(
-            prog.possible_checks
-                .iter()
-                .map(|p| &prog.hir.ops[p.check].body),
-        );
-        roots.extend(
-            prog.command_checks
-                .iter()
-                .filter_map(ProgramCheck::op)
-                .map(|op| &prog.hir.ops[op].body),
-        );
-        Some(roots)
+        Self::user_ops(prog)
+            .chain(prog.possible_checks.iter().map(|p| Some(p.check)))
+            .map(|op| Some(&prog.hir.ops[op?].body))
+            .collect()
+    }
+
+    /// User expressions that can observe search strings. The generated _POSSIBLE
+    /// check reads integer counts keyed by predicate names known at startup.
+    fn user_ops(prog: &Program) -> impl Iterator<Item = Option<OpId>> {
+        prog.plan
+            .alias
+            .iter()
+            .chain(&prog.plan.postconditions)
+            .map(CfgOp::op)
+            .chain(
+                prog.command_checks
+                    .iter()
+                    .filter_map(ProgramCheck::op)
+                    .map(Some),
+            )
     }
 
     /// Whether TLC checks anything once its search ended: a `_POSSIBLE` predicate, a
@@ -566,6 +658,7 @@ impl Finalizers {
                 return Ok(unresolved(f));
             }
         };
+        self.strings.admit(op)?;
         Ok(match alias_on(m, op, request, states, counts)? {
             AliasValue::Value(Value::Rec(fields, _)) => WitnessValue::Row(AliasRow::Shown(fields)),
             // a listed function with no keys converts to a record, unlike a tuple or interval function
@@ -747,7 +840,9 @@ impl Finalizers {
                 held,
             };
             let context = Context::Postcondition(last.clone());
-            let r = m.in_context(context, || m.call_written_global(op, args, &Ctx::CONSTANT));
+            let r = self.strings.admit(op).and_then(|()| {
+                m.in_context(context, || m.call_written_global(op, args, &Ctx::CONSTANT))
+            });
             let held = match r {
                 Ok(Value::Bool(true)) => {
                     out.push(outcome(PostconditionHeld::True));
@@ -1679,7 +1774,17 @@ pub(crate) fn finish_search(
     stats: &Stats,
     ending: Ending,
 ) -> Result<Finalized, Stop> {
-    let finalized = finish(m, verdict, stats, ending)?;
+    finish_with_strings(m, verdict, stats, ending, SearchStrings::Available)
+}
+
+pub(crate) fn finish_with_strings(
+    m: &Machine<'_>,
+    verdict: &Verdict,
+    stats: &Stats,
+    ending: Ending,
+    strings: SearchStrings,
+) -> Result<Finalized, Stop> {
+    let finalized = finish(m, verdict, stats, ending, strings)?;
     if let Some(view) = &m.prog.view_trace
         && finalized.alias.is_none()
         && prints_state(verdict)
@@ -1787,8 +1892,9 @@ fn finish(
     verdict: &Verdict,
     stats: &Stats,
     ending: Ending,
+    strings: SearchStrings,
 ) -> Result<Finalized, Stop> {
-    let finalizers = Finalizers::of(m.prog).ok_or_else(|| {
+    let finalizers = Finalizers::for_search(m.prog, strings).ok_or_else(|| {
         Stop::Unsupported("a search that finalized with no ALIAS or POSTCONDITION".into())
     })?;
     let counts = search_counts(m, stats);
@@ -1942,8 +2048,9 @@ fn verdict_end(verdict: &Verdict) -> CheckEnd {
 pub(crate) fn finish_walk(
     m: &Machine<'_>,
     walk: &crate::simulate::WalkResult,
+    strings: SearchStrings,
 ) -> Result<Finalized, Stop> {
-    let f = Finalizers::configured(m.prog);
+    let f = Finalizers::configured(m.prog, strings);
     let states = walk.walked.states();
     let counts = SearchCounts {
         generated: walk.stats.states_generated,

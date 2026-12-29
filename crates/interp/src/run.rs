@@ -113,7 +113,7 @@ use crate::check::{
 use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
-use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
+use crate::finalize::{Finalized, Finalizers, Postconditions, SearchStrings, finish_with_strings};
 
 use crate::load::{LoadMode, Program, load};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
@@ -172,7 +172,7 @@ pub struct Ready<'run> {
 
 /// The search is done; only the finalizers remain
 pub struct Searched {
-    _private: (),
+    strings: SearchStrings,
 }
 
 impl sealed::Phase for Ready<'_> {}
@@ -582,6 +582,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     fn finish_walk(self, evidence: Option<crate::simulate::Evidence>) -> Result<FinalReport, Stop> {
         let m = &self.m;
+        let strings = match &evidence {
+            Some(_) => SearchStrings::compiled(m),
+            None => SearchStrings::Available,
+        };
         let Some(mut context) = m.search.walk.get() else {
             return Err(self.rejected());
         };
@@ -617,7 +621,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             seconds: found.stats.seconds,
             ..Default::default()
         };
-        let finalized = crate::finalize::finish_walk(m, &found)?;
+        let finalized = crate::finalize::finish_walk(m, &found, strings)?;
         let result = Ok((
             (found.verdict, stats, found.trace, None, None, None),
             finalized,
@@ -709,6 +713,14 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// Whether the cfg startup read names an ALIAS
     pub fn has_alias(&self) -> bool {
         self.prog.plan.alias.is_some()
+    }
+
+    /// Whether a finalizer can observe string ranks absent from a compiled claim.
+    pub fn finalizers_need_search_strings(&self) -> bool {
+        matches!(
+            SearchStrings::compiled(&self.m),
+            SearchStrings::MissingFor(_)
+        )
     }
 
     /// Whether startup selected a temporal graph
@@ -868,7 +880,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let prog = self.prog;
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
-        let finalizing = Finalizers::of(prog).map(Finalizing::new);
+        let strings = match evidence {
+            SearchInput::Compiled(_) => SearchStrings::compiled(&self.m),
+            _ => SearchStrings::Available,
+        };
+        let finalizing = Finalizers::for_search(prog, strings.clone()).map(Finalizing::new);
         let run = |started, finalizing, input| {
             run_started(
                 &self.m,
@@ -972,7 +988,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             limits: self.limits,
             start: self.start,
             output: self.output,
-            phase: Searched { _private: () },
+            phase: Searched { strings },
             grant: PhantomData,
         };
         Ok((searched, exit))
@@ -1311,7 +1327,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Searched, C> {
             *self.m.seen_states.borrow_mut() = seen.states;
         }
         let finalized = match ending {
-            Some(ending) => finish_search(&self.m, &found.0, &found.1, ending),
+            Some(ending) => {
+                finish_with_strings(&self.m, &found.0, &found.1, ending, self.phase.strings)
+            }
             None => Ok(Finalized::nothing(Postconditions::None)),
         };
         let r = finalized.map(|f| (found, f));
