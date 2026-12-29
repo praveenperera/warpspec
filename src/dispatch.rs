@@ -585,7 +585,14 @@ pub(crate) struct Engines<'a> {
 /// Fallback reason when automatic compilation hits an explicit `WARPSPEC_COMPILE_MAX_MS`
 /// ceiling while tier 0 is still running
 const COMPILE_DEADLINE_REASON: &str = "compilation exceeded the automatic time ceiling";
-const SEARCH_STRING_ORDER: &str = "the trace or finalizers need the search's string order";
+
+fn search_string_blocker(
+    ready: &ReadyRun<'_, LiveEffects>,
+    can_fallback: bool,
+) -> Option<&'static str> {
+    (ready.trace_needs_search_strings() || can_fallback && ready.finalizers_need_search_strings())
+        .then_some("the trace or finalizers need the search's string order")
+}
 
 #[derive(Clone)]
 pub(crate) enum Path {
@@ -1022,9 +1029,8 @@ fn execute(
     let fallback = |ready, why, tier0: &mut tier0::Race, output: &mut report::Output| {
         policy.decline(ready, plan, Retry::Declined(why), tier0, output)
     };
-    if ready.trace_needs_search_strings() || can_fallback && ready.finalizers_need_search_strings()
-    {
-        return fallback(ready, SEARCH_STRING_ORDER.into(), tier0, output);
+    if let Some(why) = search_string_blocker(&ready, can_fallback) {
+        return fallback(ready, why.into(), tier0, output);
     }
     if ready.continue_needs_interpreter() {
         return fallback(

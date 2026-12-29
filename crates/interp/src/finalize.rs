@@ -483,31 +483,82 @@ impl OrderUse {
     fn native(j: JavaNative) -> Self {
         use JavaNative::*;
         match j {
-            ConnectedComponents
+            IoEnv
+            | IoExec
+            | IoEnvExec
+            | IoExecTemplate
+            | IoEnvExecTemplate
+            | Deserialize
+            | IoDeserialize
+            | CsvRead
+            | JsonDeserialize
+            | NdJsonDeserialize
+            | FromCbor
+            | CborDeserialize
+            | NodeOfRingNetwork
+            | NodesOfDirectedMultiGraph
+            | PointOnLine
+            | TlcGetOrDefault
+            | SetToSeqs
+            | DyadicReduce
+            | ConnectedComponents
             | BagCup
             | AntiFunction
             | AllSubSeqs
             | Suffixes
+            | TlcCache
+            | Trace
+            | CounterExample
+            | ToTrace
+            | Counts
             | RandomSubset
             | RandomSetOfSubsets
             | RandomSubsetSet
-            | KSubset
-            | NodesOfDirectedMultiGraph => Self::Collection,
-            IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate | Serialize | CsvWrite
-            | CsvWriteRecord | ToJson | ToJsonArray | ToJsonObject | JsonSerialize
-            | NdJsonSerialize | ToCbor | CborSerialize | SvgElemToString | NodeOfRingNetwork
-            | PointOnLine | ChiSquare | TlcModelValue | SetToSeq | SetToSeqs | DyadicReduce
-            | CausalOrder | LongestCommonPrefix | IsABag | BagIn | CopiesIn | BagCardinality
-            | IsInjective | Contains | RemoveFirst | IsPrefix | AssertError | TlcDefer
-            | TlcCache | TlcFp | PickSuccessor | Trace | CounterExample | ToTrace | Counts
-            | IoSerialize | AreConnectedIn | ReplaceFirstSubSeq | ReplaceAllSubSeqs => {
+            | KSubset => Self::Collection,
+            Serialize | CsvWrite | CsvWriteRecord | ToJson | ToJsonArray | ToJsonObject
+            | JsonSerialize | NdJsonSerialize | ToCbor | CborSerialize | SvgElemToString
+            | ChiSquare | TlcModelValue | IsABag | BagIn | CopiesIn | BagCardinality
+            | IsInjective | Contains | IsPrefix | AssertError | TlcDefer | TlcFp
+            | PickSuccessor | IoSerialize | AreConnectedIn | SetToSeq | CausalOrder
+            | LongestCommonPrefix | RemoveFirst | ReplaceFirstSubSeq | ReplaceAllSubSeqs => {
                 Self::Observe
             }
-            IoEnvField | IoEnvHas | IoEnv | Deserialize | Atoi | CsvRead | CsvRecords
-            | JsonDeserialize | NdJsonDeserialize | FromCbor | CborDeserialize
-            | TlcGetOrDefault | IoDeserialize | And | Or | Xor | BitNot | BitShiftR => {
+            IoEnvField | IoEnvHas | Atoi | CsvRecords | And | Or | Xor | BitNot | BitShiftR => {
                 Self::Independent
             }
+        }
+    }
+}
+
+/// A collection can refer to a binding outside its subtree. A complete finalizer
+/// also visits the binding's definition and arguments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringSource {
+    Children,
+    Binding,
+    Runtime,
+}
+
+impl StringSource {
+    fn of(prog: &Program, e: &Expr) -> Self {
+        use ExprKind::*;
+        match &e.kind {
+            Local(_) | CallLocal(..) => Self::Binding,
+            Var(_) | Primed(_) | Fresh(_) | Unsupported(_) => Self::Runtime,
+            Builtin(BuiltinId::Java(JavaNative::Trace | JavaNative::CounterExample), _) => {
+                Self::Runtime
+            }
+            Builtin(BuiltinId::TlcGet, args) if !matches!(args.as_slice(), [key] if matches!(prog.literal_value(key), Some(Value::Str(_)))) => {
+                Self::Runtime
+            }
+            Builtin(..) if makes_string(prog, e) => Self::Runtime,
+            Lit(_) | Const(_) | EvalError(_) | Label(_) | Prime(_) | Call(..) | Lambda(_)
+            | OpRef(_) | Builtin(..) | And(_) | Or(_) | Not(_) | Implies(..) | Equiv(..)
+            | Eq(..) | Neq(..) | In(..) | NotIn(..) | If(..) | Case(..) | Let(..) | Quant(..)
+            | Choose(..) | SetEnum(_) | SetFilter(..) | SetMap(..) | FuncCons(..) | FuncSet(..)
+            | Record(_) | RecordSet(_) | Except(..) | App(..) | Field(..) | Tuple(_)
+            | Product(_) | Unchanged(_) | SquareAct(..) | AngleAct(..) | Compose(..)
+            | Enabled(_) | Temporal(..) => Self::Children,
         }
     }
 }
@@ -627,25 +678,14 @@ impl SearchStrings {
                 return Self::Available;
             }
         }
-        let dynamic = |e: &Expr| {
-            makes_string(prog, e)
-                || matches!(
-                    e.kind,
-                    ExprKind::Var(_)
-                        | ExprKind::Primed(_)
-                        | ExprKind::Builtin(
-                            BuiltinId::Java(JavaNative::Trace | JavaNative::CounterExample),
-                            _
-                        )
-                )
-        };
-        let values = ops_reaching_pred(ops, &dynamic);
+        let trace_input = |e: &Expr| StringSource::of(prog, e) != StringSource::Children;
+        let trace_values = ops_reaching_pred(ops, &trace_input);
         let raw_trace = reaches(&|e| {
             OrderUse::of(e) == OrderUse::Collection
-                && expr_reaches_pred(e, &values, &|x| {
-                    dynamic(x) || matches!(x.kind, ExprKind::Local(_))
-                })
+                && expr_reaches_pred(e, &trace_values, &trace_input)
         });
+        let values =
+            ops_reaching_pred(ops, &|e| StringSource::of(prog, e) == StringSource::Runtime);
         let orders = ops_reaching_pred(ops, &|e| OrderUse::of(e) != OrderUse::Independent);
         let affected: Vec<_> = Finalizers::user_ops(prog)
             .flatten()

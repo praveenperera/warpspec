@@ -150,10 +150,8 @@ fn execute(
     let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {
         retry(ready, Retry::Declined(why), output)
     };
-    if ready.trace_needs_search_strings()
-        || cpu == Cpu::Auto && ready.finalizers_need_search_strings()
-    {
-        return decline(ready, super::SEARCH_STRING_ORDER.into(), output);
+    if let Some(why) = super::search_string_blocker(&ready, cpu == Cpu::Auto) {
+        return decline(ready, why.into(), output);
     }
     if ready.writes_behavior_files() {
         return decline(

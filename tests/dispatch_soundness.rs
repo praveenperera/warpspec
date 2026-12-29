@@ -185,7 +185,6 @@ fn postconditions_use_the_search_string_order_or_stop_before_printing() {
 
 #[test]
 fn both_alias_and_plain_trace_keep_strings_from_other_branches_in_order() {
-    let dir = tempfile::tempdir().unwrap();
     let body = r#"EXTENDS Naturals, Sequences, SequencesExt, TLC
 VARIABLES n, x, s
 Init == n \in {1, 2} /\ x = "q" /\ s = {}
@@ -207,20 +206,135 @@ Row == [x |-> x, str |-> ToString(s)]"#;
         ),
     ] {
         let cfg = format!("INVARIANT Inv\nCHECK_DEADLOCK FALSE\n{alias}");
-        for cpu in ["jit", "rustc"] {
-            let v = check(dir.path(), body, &cfg, cpu, &[], 1);
-            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-        }
+        check_search_string_trace(body, &cfg, first, last);
+    }
+}
+
+fn check_search_string_trace(body: &str, cfg: &str, first: Value, last: Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let verify = |v: &Value| {
+        assert_eq!(v["cpu_backend"], "interp", "{v}");
+        assert_eq!(v["violation"]["property"], "Inv");
+        assert_eq!(v["trace"].as_array().unwrap().len(), 2);
+        assert_eq!(v["trace"][0]["vars"], first);
+        assert_eq!(v["trace"][1]["vars"], last);
+    };
+    for flags in [
+        &[][..],
+        &[
+            "--simulate",
+            "--num-traces",
+            "10",
+            "--depth",
+            "5",
+            "--seed",
+            "1",
+        ],
+    ] {
         for cpu in ["auto", "interp"] {
-            let v = check(dir.path(), body, &cfg, cpu, &[], 12);
-            assert_eq!(v["cpu_backend"], "interp");
-            assert_eq!(v["violation"]["property"], "Inv");
-            assert_eq!(counts(&v), (4, 4, 2));
-            assert_eq!(v["trace"].as_array().unwrap().len(), 2);
-            assert_eq!(v["trace"][0]["vars"], first);
-            assert_eq!(v["trace"][1]["vars"], last);
+            let v = check(dir.path(), body, cfg, cpu, flags, 12);
+            verify(&v);
+            if flags.is_empty() {
+                assert_eq!(counts(&v), (4, 4, 2));
+            } else {
+                assert_eq!(v["simulation"]["init"], 2);
+                assert_eq!(v["simulation"]["failing_trace"], 2);
+            }
+        }
+        for cpu in ["jit", "rustc"] {
+            let v = check(dir.path(), body, cfg, cpu, flags, 1);
+            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+            assert!(v["cpu_backend"].is_null() && v["model"].is_null(), "{v}");
+        }
+        let out = warpspec(&["check", "M.tla", "--gpu", "--json"])
+            .current_dir(dir.path())
+            .args(flags)
+            .output()
+            .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["result"], "stopped");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+        assert_eq!(
+            v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+            "{v}"
+        );
+        for field in [
+            "model",
+            "device",
+            "stats",
+            "trace",
+            "simulation",
+            "violation",
+        ] {
+            assert!(v[field].is_null(), "{field}: {v}");
         }
     }
+    let v = check(dir.path(), body, cfg, "auto", &["--compact", "32"], 1);
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    assert!(v["cpu_backend"].is_null());
+    let out = warpspec(&[
+        "check",
+        "M.tla",
+        "--cpu",
+        "--cpu-backend",
+        AUTO_COLD,
+        "--threads",
+        "1",
+        "--json",
+    ])
+    .env("WARPSPEC_TIER0_MAX_STATES", "1")
+    .env("WARPSPEC_NO_GPU", "1")
+    .current_dir(dir.path())
+    .output()
+    .unwrap();
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    verify(&v);
+    assert_eq!(counts(&v), (4, 4, 2));
+}
+
+#[test]
+fn collections_from_local_and_higher_order_calls_keep_search_order() {
+    for on in [
+        r#"On == n = 2 /\ n' = 4 /\ x' = "z" \o "1" /\ s' = LET f(a) == a \o "1" IN {f("z"), f("a")}"#,
+        r#"Mk(a) == a \o "1"
+Pair(Op(_)) == {Op("z"), Op("a")}
+On == n = 2 /\ n' = 4 /\ x' = Mk("z") /\ s' = Pair(Mk)"#,
+    ] {
+        let body = format!(
+            r#"EXTENDS Naturals, Sequences
+VARIABLES n, x, s
+Init == n \in {{1, 2}} /\ x = "q" /\ s = {{}}
+Off == n = 1 /\ n' = 3 /\ x' = "a" \o "1" /\ s' = {{}}
+{on}
+Next == Off \/ On
+Inv == n # 4"#
+        );
+        check_search_string_trace(
+            &body,
+            "INVARIANT Inv\nCHECK_DEADLOCK FALSE",
+            json!({"n":2, "x":"q", "s":[]}),
+            json!({"n":4, "x":"z1", "s":["a1","z1"]}),
+        );
+    }
+}
+
+#[test]
+fn a_set_decoded_in_an_alias_uses_the_search_string_order() {
+    check_search_string_trace(
+        r#"EXTENDS Naturals, Sequences, CBOR
+VARIABLES n, x
+Init == n \in {1, 2} /\ x = "q"
+Off == n = 1 /\ n' = 3 /\ x' = "a" \o "1"
+On == n = 2 /\ n' = 4 /\ x' = "z" \o "1"
+Next == Off \/ On
+Inv == n # 4
+Row == [x |-> x, s |-> FromCBOR(<<217, 1, 2, 130, 98, 122, 49, 98, 97, 49>>)]"#,
+        "INVARIANT Inv\nCHECK_DEADLOCK FALSE\nALIAS Row",
+        json!({"x":"q", "s":["a1","z1"]}),
+        json!({"x":"z1", "s":["a1","z1"]}),
+    );
 }
 
 #[test]

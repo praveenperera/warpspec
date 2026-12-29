@@ -309,12 +309,8 @@ pub(super) fn dispatch_walks<'a>(
     if let Some(why) = walk_runtime(&ready) {
         return unanswered(Attempt::Uncompiled(why), ready, output);
     }
-    if !forced && ready.finalizers_need_search_strings() {
-        return unanswered(
-            Attempt::Uncompiled(unsupported(super::SEARCH_STRING_ORDER)),
-            ready,
-            output,
-        );
+    if let Some(why) = super::search_string_blocker(&ready, !forced) {
+        return unanswered(Attempt::Uncompiled(unsupported(why)), ready, output);
     }
     let target = target(cuda);
     let snapshot = match ready.snapshot() {
@@ -575,8 +571,8 @@ pub(super) fn dispatch(
         Attempt::Declined(cpu_only(flag))
     } else if plan.live_spill_ram.is_some() && ready.has_liveness() {
         Attempt::Declined(live_spill())
-    } else if !forced && ready.finalizers_need_search_strings() {
-        Attempt::Uncompiled(unsupported(super::SEARCH_STRING_ORDER))
+    } else if let Some(why) = super::search_string_blocker(&ready, !forced) {
+        Attempt::Uncompiled(unsupported(why))
     } else if !forced && ready.prove_unused::<warpspec_interp::Registers>().is_none() {
         Attempt::Uncompiled(finalizer_registers())
     } else if !forced
