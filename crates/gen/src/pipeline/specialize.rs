@@ -1030,6 +1030,10 @@ impl<'a> Spec<'a> {
 
     /// The frames startup froze, whose values need no evaluation
     fn environment(&mut self, frames: &[Capture<'a>]) -> Env<'a> {
+        self.captured(frames, env::Evaluation::MayShare)
+    }
+
+    fn captured(&mut self, frames: &[Capture<'a>], origin: env::Evaluation) -> Env<'a> {
         frames.iter().fold(None, |env, frame| match frame {
             Capture::Values(values) => self.push_env_from(
                 &env,
@@ -1039,7 +1043,7 @@ impl<'a> Spec<'a> {
                     .collect(),
                 env::Source::Startup,
             ),
-            Capture::Definitions(group) => self.let_env(group, &env),
+            Capture::Definitions(group) => origin.bind(&mut self.frames, group, &env),
         })
     }
 
@@ -1078,7 +1082,7 @@ impl<'a> Spec<'a> {
                 mode: Mode::Next,
                 primed: vec![None; self.vars()],
             };
-            let env = self.environment(&action.frames);
+            let env = self.captured(&action.frames, env::Evaluation::ActionLet);
             let body = if !can_expand {
                 Action::Disabled
             } else if can_raise {

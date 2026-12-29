@@ -166,6 +166,33 @@ pub trait LazyEval {
     }
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
     fn fun_select(&self, id: LazyFunId, k: &Value) -> R<Option<Value>>;
+    /// Try TupleValue conversion without publishing a function graph
+    fn fun_tuple(&self, id: LazyFunId, b: Budget<'_>) -> R<Option<Items<Value>>> {
+        let domain = self.fun_domain(id)?;
+        if !crate::tlc_enumerable(&domain) {
+            return Err(Fault::eval(
+                r"To convert a function of form [x \in S |-> f(x)] to a tuple, the set S must be enumerable.",
+            ));
+        }
+        let mut items = Vec::new();
+        for (i, key) in domain.normalized_members(b)?.iter().enumerate() {
+            if !matches!(key, Value::Int(n) if *n > 0 && usize::try_from(*n).ok() == i.checked_add(1))
+            {
+                return Ok(None);
+            }
+            let Some(item) = self.fun_select(id, key)? else {
+                return Ok(None);
+            };
+            b.push(&mut items, item)?;
+        }
+        b.items(items).map(Some)
+    }
+    /// Copy a function for printing without converting the original
+    fn fun_print_copy(&self, _id: LazyFunId) -> R<Value> {
+        Err(Fault::unsupported(
+            "copying a lazy function without its evaluator",
+        ))
+    }
     /// Materializes a lazy function to a concrete function value (TLC's `FcnLambdaValue.toFcnRcd`),
     /// raising `Fault::Eval` when a domain is non-enumerable or overflows 32 bits
     fn fun_materialize(&self, id: LazyFunId) -> R<Value>;
@@ -2702,6 +2729,18 @@ fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Opt
     }
 }
 
+// only TupleValue tries toTuple first. A FcnRcdValue on 1..n also uses Seq storage
+// but its comparison requires the other function's graph
+fn comparison_operand(receiver: &Value, id: LazyFunId, b: Budget<'_>) -> R<Value> {
+    let eval = b.lazy_eval()?;
+    if matches!(receiver, Value::Seq(_, Dom::Tuple))
+        && let Some(items) = eval.fun_tuple(id, b)?
+    {
+        return Ok(Value::tuple(items));
+    }
+    eval.fun_materialize(id)
+}
+
 /// TLC's `compareTo`: the order it sorts sets in, an error where it cannot compare
 pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     if a.is_fcn() && b.is_fcn() {
@@ -2844,7 +2883,7 @@ fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             cmp_other(&Value::Set(x), &Value::Set(y), budget)
         }
         (_, Value::LazyFun(id)) if a.is_fcn() => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = comparison_operand(a, *id, budget)?;
             cmp(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
@@ -3016,7 +3055,7 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             Ok(true)
         }
         (_, Value::LazyFun(id)) if a.is_fcn() => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = comparison_operand(a, *id, budget)?;
             eq(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {

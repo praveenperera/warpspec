@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use warpspec_sema::binding::{Meaning, Source};
-use warpspec_sema::evaluation::DefinitionSlot;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, OpDef, OpId};
+use warpspec_sema::evaluation::{Constructor, DefinitionSlot};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, OpDef, OpId};
+use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::plan::{
     CfgOp, ConfigError, ConfigFault, ConstantSubstitution, DefinitionSite, Destination, ModuleWalk,
     StartupError, StartupPlan, StartupStep, SubstituteFailure,
@@ -19,6 +20,7 @@ use warpspec_syntax::lower::Ast;
 
 use super::super::effects::{
     is_draw_bi, op_effects, op_makes_strings, op_repeat_shows, op_unevaluated, ops_reaching,
+    ops_reaching_expr,
 };
 use super::super::possible::{POSSIBLE_MODULE, PossibleChecks, ProgramCheck};
 use super::super::program::{InitSource, PropPart, SpecConstant, SpecEntry};
@@ -27,6 +29,57 @@ use super::checks::Checked;
 use super::index::Substitution;
 use crate::constraints::WrittenConstraints;
 use crate::eval::CachePlan;
+
+/// A bound that needs no early evaluation, including a named enumeration or interval
+fn listed_bound<'a>(mut set: &'a Expr, ops: &'a [OpDef]) -> bool {
+    for _ in 0..=ops.len() {
+        let ExprKind::Call(id, args) = &set.kind else {
+            return Constructor::listed_bound(set);
+        };
+        let op = &ops[id.index()];
+        if !args.is_empty() || op.recursive || op.rec_fn {
+            return false;
+        }
+        set = &op.body;
+    }
+    false
+}
+
+/// Definitions that can create or observe a shared lambda before search
+fn shared_functions(ops: &[OpDef]) -> Vec<bool> {
+    // for Make(S) == [x \in S |-> ...], classify the actual S at each call.
+    // This also covers the source constructor behind the Java set-to-bag check
+    let mut parameters = HashMap::new();
+    let mut constructors = HashSet::new();
+    for (index, op) in ops.iter().enumerate() {
+        let body = match &op.body.kind {
+            ExprKind::Builtin(BuiltinId::BagMethod(BagCheck::Set), args) => {
+                args.last().expect("Bags source body")
+            }
+            _ => &op.body,
+        };
+        if let ExprKind::FuncCons(binds, _) = &body.kind
+            && let [bind] = binds.as_slice()
+            && let ExprKind::Local(slot) = bind.set.kind
+            && slot.depth == 0
+            && op.params.get(slot.idx as usize) == Some(&0)
+        {
+            constructors.insert(body.id());
+            parameters.insert(OpId::from_index(index), slot.idx as usize);
+        }
+    }
+    // the walk still visits constructor bodies and every actual, including nested lambdas
+    ops_reaching_expr(ops, |e| match &e.kind {
+        ExprKind::FuncCons(binds, _) => {
+            !constructors.contains(&e.id()) && binds.iter().any(|b| !listed_bound(&b.set, ops))
+        }
+        ExprKind::Call(id, args) => parameters
+            .get(id)
+            .is_some_and(|&index| args.get(index).is_none_or(|set| !listed_bound(set, ops))),
+        ExprKind::OpRef(id) => parameters.contains_key(id),
+        _ => false,
+    })
+}
 
 /// What TLC's startup computes in a definition's place ([`Loader::startup_target`])
 #[derive(Clone, Copy, Debug)]
@@ -297,6 +350,9 @@ impl Loader<'_> {
         let shows = |id: OpId| effects[id.index()] || makes_strings[id.index()];
         // a definition that draws is computed in its place too, as the search refuses a draw
         let draws = ops_reaching(ops, is_draw_bi);
+        // a constant can retain a lambda or observe it before another definition converts
+        // it. Settle both in declaration order, before a worker can copy a pending fold
+        let functions = shared_functions(ops);
         // a LET INSTANCE includes unused operator bodies. Run the definition at its
         // scheduled site and refuse only if evaluation actually reaches one
         let unevaluated = op_unevaluated(ops);
@@ -442,7 +498,7 @@ impl Loader<'_> {
                             destination,
                             slot: DefinitionSlot::of(OpId::from_index(id), e),
                         },
-                        shows(e) || draws[e.index()] || needs_evaluation,
+                        shows(e) || draws[e.index()] || needs_evaluation || functions[e.index()],
                     );
                 }
                 at += 1;

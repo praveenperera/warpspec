@@ -100,47 +100,25 @@ enum Chars {
 
 impl Machine<'_> {
     fn print_operand(&self, x: &Value) -> R<String> {
-        let graph;
-        let x = if let Value::LazyFun(id) = x {
-            graph = self.print_graph(*id)?;
-            &graph
-        } else {
-            x
-        };
         let opaque = x.has_opaque_lazy();
-        let unprintable = || {
-            Fault::unsupported(
-                "printing a lazy function or filter whose TLA+ text is not preserved",
-            )
-        };
-        if opaque && warpspec_tlc_value::set_enum_items(x).is_none() {
-            return Err(unprintable());
+        if opaque {
+            let mut filter = false;
+            value::visit_lazy_values(x, &mut |l| filter |= matches!(**l, Lazy::Filter(_)));
+            if filter {
+                return Err(Fault::unsupported(
+                    "printing a lazy filter whose TLA+ text is not preserved",
+                ));
+            }
         }
-        x.with_print_copy(self.budget(), |x, b| {
-            // set literals are shared by deepCopy. Sorting can convert a function;
-            // rendering must not force an opaque member that sorting did not reach
-            if opaque && let Some(items) = warpspec_tlc_value::set_enum_items(x) {
-                let arena = self.lazy.funs.borrow();
-                for item in items.iter() {
-                    let value = match item {
-                        Value::LazyFun(id) => {
-                            arena[id.0 as usize].graph().ok_or_else(unprintable)?
-                        }
-                        other => other,
-                    };
-                    if value.has_opaque_lazy() {
-                        return Err(unprintable());
-                    }
-                }
+        // tuple and record members are copied, but a set shares its members.
+        // materializing a function while printing affects only the handle the copy holds
+        x.with_print_copy(self.budget(), |x, b| match x.to_tla_string(b) {
+            Err(Fault::Unsupported(_))
+                if !opaque && !self.expired() && self.limits.memory.stopped().is_none() =>
+            {
+                Ok(x.to_string())
             }
-            match x.to_tla_string(b) {
-                Err(Fault::Unsupported(_))
-                    if !opaque && !self.expired() && self.limits.memory.stopped().is_none() =>
-                {
-                    Ok(x.to_string())
-                }
-                result => result,
-            }
+            result => result,
         })
         .map_err(Fault::wrapped)
     }

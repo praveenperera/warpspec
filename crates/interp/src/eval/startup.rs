@@ -40,6 +40,14 @@ impl<'p> Machine<'p> {
                     .push((l.clone(), op.name.clone()));
             }
         }
+        // the saved domain also owns the lambda. A bare copy of the bounds would
+        // forget a conversion between a comparison and a later DOMAIN or EXCEPT
+        if !sets.iter().all(value::is_reducible)
+            && let ExprKind::FuncCons(binds, body) = &op.body.kind
+        {
+            let function = self.build_func_cons(binds, &sets, body, &None, &Ctx::CONSTANT)?;
+            *cache.memo.borrow_mut() = Fold::Folded(function);
+        }
         *cache.rec_dom.borrow_mut() = Fold::Folded(sets);
         Ok(())
     }
@@ -79,6 +87,9 @@ impl<'p> Machine<'p> {
     /// The value TLC holds in place of the definition `id`, computed now if startup left it for
     /// its first use, or `None` where TLC evaluates the body at each use
     pub(crate) fn folded(&self, id: OpId) -> R<Option<Value>> {
+        if self.prog.hir.ops[id].startup.keeps_domain() {
+            return Ok(self.prog.cache(id).memo.borrow().value().cloned());
+        }
         if !self.prog.hir.ops[id].startup.keeps_value() {
             return Ok(None);
         }

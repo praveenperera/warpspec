@@ -1218,11 +1218,6 @@ fn set_and_function_representations_follow_tlc() {
             ..Step::new("LazyExceptPower", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
         },
         Step {
-            defs: r"F == [i \in SUBSET {1} |-> 0]",
-            f: Some(("F", "f")),
-            ..Step::new("LazyExceptPowerStored", r"[f EXCEPT ![m] = 2] = f", STEP)
-        },
-        Step {
             defs: r"F == [i \in SUBSET {1}, j \in {1} |-> v]",
             ..Step::new("LazyExceptMulti", r"[F EXCEPT ![m] = 2] = F", Tlc::Errs)
         },
@@ -1234,6 +1229,16 @@ fn set_and_function_representations_follow_tlc() {
             &[json!({"v": "0"}), json!({"v": "1"})],
         );
     }
+    declined_step(
+        dir.path(),
+        Step {
+            defs: r"F == [i \in SUBSET {1} |-> 0]",
+            f: Some(("F", "f")),
+            ..Step::new("LazyExceptPowerStored", r"[f EXCEPT ![m] = 2] = f", STEP)
+        },
+        Stop::Generation("startup kept a lazy function or filter"),
+        &[],
+    );
     steps_follow_tlc(
         dir.path(),
         &[

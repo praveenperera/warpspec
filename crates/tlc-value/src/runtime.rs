@@ -206,8 +206,9 @@ impl Value {
 
     /// TLC tuple conversion, including an empty RecordValue and a function on 1..n
     pub fn tuple_items(&self, b: Budget<'_>) -> R<Option<crate::Items<Self>>> {
-        match self.tuple_candidate(b)? {
-            Self::Seq(xs, _) => Ok(Some(xs)),
+        match self {
+            Self::LazyFun(id) => b.lazy_eval()?.fun_tuple(*id, b),
+            Self::Seq(xs, _) => Ok(Some(xs.clone())),
             Self::Rec(fs, RecordForm::Record) if fs.is_empty() => Ok(Some(crate::Items::empty())),
             _ => Ok(None),
         }
@@ -402,6 +403,7 @@ impl Value {
     fn print_copy(&self, b: Budget<'_>) -> R<Self> {
         b.tick()?;
         Ok(match self {
+            Self::LazyFun(id) => b.lazy_eval()?.fun_print_copy(*id)?,
             Self::Seq(xs, dom) => Self::Seq(
                 xs.updated(b.try_collect(xs.iter().map(|v| v.print_copy(b)))?, b)?,
                 *dom,

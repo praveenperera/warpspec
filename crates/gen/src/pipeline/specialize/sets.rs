@@ -1825,7 +1825,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn member(
+    pub(super) fn member(
         &mut self,
         x: CoreVal,
         s: &SetVal<'a>,

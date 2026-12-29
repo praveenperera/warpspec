@@ -34,7 +34,7 @@ use super::{
     model_member, sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::analysis::{
-    Application, ExceptUpdate, FuncKind, OperatorCall, ShapeId, application,
+    Application, ExceptUpdate, FuncKind, LazyForm, OperatorCall, SetClass, ShapeId, application,
 };
 use crate::pipeline::core_ir::{
     Action, ArenaOp, Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, EffectPhase,
@@ -1882,6 +1882,28 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         let mut fv = self.value(f, env, st)?;
+        // an empty graph has lost the product's key check. FcnLambdaValue still asks
+        // that domain for membership before deciding to skip an update
+        let empty_domain = if matches!(&fv, CoreVal::Static(g) if matches!(g.node(), Node::Seq(xs) if xs.is_empty()))
+            && let Some(c) = self.constructor(f, env)
+            && let [bind] = c.binds
+            && self.form(st, &bind.set, &c.env) == SetClass::Lazy(LazyForm::Product)
+        {
+            // a preceding comparison can have converted a value LET's lambda.
+            // An action LET instead constructs a fresh function for each use
+            let action_constructor = matches!(&f.kind, ExprKind::Local(slot)
+                if matches!(lookup(env, *slot), Some((Bound::Let(def), Some(frame)))
+                    if frame.evaluates_per_use() && matches!(def.body.kind, ExprKind::FuncCons(..))));
+            if !c.anew && !action_constructor {
+                return unsupported("EXCEPT on a shared function over an empty lazy product");
+            }
+            if self.facts.effects.at(bind.set.id()).any() {
+                return unsupported("repeating an effectful lazy domain for EXCEPT");
+            }
+            Some(self.set_val(&bind.set, &c.env, st)?)
+        } else {
+            None
+        };
         let lazy_interval = self.target == FunctionTarget::KeepLazy
             && self.func_kind(st, f, env) == FuncKind::Interval
             && self.constructor(f, env).is_some_and(|c| c.anew);
@@ -1893,6 +1915,12 @@ impl<'a> Spec<'a> {
                     PathEl::Field(n) => CoreVal::Static(self.string(*n)?),
                     PathEl::Idx(ix) => self.key(ix, env, st, id)?,
                 });
+            }
+            if let Some(domain) = &empty_domain
+                && let Some(key) = keys.first()
+            {
+                self.member(key.clone(), domain, FuncKind::Unknown, st, id)?;
+                continue;
             }
             // FcnLambdaValue.select asks the interval for membership before it evaluates
             // the body. An untyped model value misses, even where a built function raises

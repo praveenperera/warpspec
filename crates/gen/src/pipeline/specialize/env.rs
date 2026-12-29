@@ -46,13 +46,25 @@ pub struct Frame<'a> {
     /// Deterministic identity allocated by [`super::Spec`], or unset for synthetic frames built
     /// purely for read-only analysis until promoted by [`track_env`]
     id: OnceCell<FrameId>,
+    evaluation: Evaluation,
     pub slots: Vec<Bound<'a>>,
     /// Where the values of the frame come from
     pub(super) from: Source<'a>,
     pub next: Env<'a>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Evaluation {
+    ActionLet,
+    MayShare,
+}
+
 impl Frame<'_> {
+    /// An action LET evaluates its definition anew, unlike a value LET
+    pub(super) fn evaluates_per_use(&self) -> bool {
+        self.evaluation == Evaluation::ActionLet
+    }
+
     /// The frame's deterministic specialization identifier, or none if untracked
     pub(super) fn id(&self) -> Option<FrameId> {
         self.id.get().copied()
@@ -189,17 +201,47 @@ pub(super) fn push_from<'a>(
     slots: Vec<Bound<'a>>,
     from: Source<'a>,
 ) -> Env<'a> {
+    frame(ids, env, slots, from, Evaluation::MayShare)
+}
+
+fn frame<'a>(
+    ids: &mut FrameAlloc,
+    env: &Env<'a>,
+    slots: Vec<Bound<'a>>,
+    from: Source<'a>,
+    evaluation: Evaluation,
+) -> Env<'a> {
     Some(Rc::new(Frame {
         id: OnceCell::from(ids.next()),
+        evaluation,
         slots,
         from,
         next: env.clone(),
     }))
 }
 
+impl<'a> Spec<'a> {
+    /// Bind a LET walked for actions, not evaluated as a value
+    pub(super) fn action_let_env(&mut self, group: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
+        Evaluation::ActionLet.bind(&mut self.frames, group, env)
+    }
+}
+
+impl Evaluation {
+    pub(super) fn bind<'a>(self, ids: &mut FrameAlloc, g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
+        frame(
+            ids,
+            env,
+            g.defs.iter().map(Bound::Let).collect(),
+            Source::Unknown,
+            self,
+        )
+    }
+}
+
 /// `env` with the tracked frame of LET group `g`
 pub(super) fn let_frame<'a>(ids: &mut FrameAlloc, g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
-    push(ids, env, g.defs.iter().map(Bound::Let).collect())
+    Evaluation::MayShare.bind(ids, g, env)
 }
 
 /// `env` with an untracked frame for read-only shape analysis (`ShapeFrames`), never cached
@@ -216,6 +258,7 @@ pub(super) fn push_untracked_from<'a>(
 ) -> Env<'a> {
     Some(Rc::new(Frame {
         id: OnceCell::new(),
+        evaluation: Evaluation::MayShare,
         slots,
         from,
         next: env.clone(),

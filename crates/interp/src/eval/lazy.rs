@@ -335,11 +335,7 @@ impl<'p> Machine<'p> {
         };
         let lists = |x: &'p Expr| self.lists_members(x, &at.env, &at.cx);
         match &at.e.kind {
-            // a cfg writes each set member by member
-            ExprKind::Const(_)
-            | ExprKind::SetEnum(_)
-            | ExprKind::SetMap(..)
-            | ExprKind::Builtin(BuiltinId::Boolean | BuiltinId::Range, _) => true,
+            _ if Constructor::listed_bound(at.e) => true,
             ExprKind::SetFilter(b, _) => lists(&b.set),
             ExprKind::Builtin(BuiltinId::Union, sides) => sides.iter().all(lists),
             ExprKind::Builtin(BuiltinId::Intersect, sides) => sides.iter().any(lists),
@@ -715,6 +711,16 @@ impl<'p> value::LazyEval for Machine<'p> {
         self.inside_value(|| self.lazy_fun_select(id, k))
     }
 
+    fn fun_tuple(&self, id: value::LazyFunId, _: value::Budget<'_>) -> R<Option<Items<Value>>> {
+        self.inside_value(|| self.to_tuple(&Value::LazyFun(id)))
+            .inspect_err(|f| self.leaves_function(id, f))
+    }
+
+    fn fun_print_copy(&self, id: value::LazyFunId) -> R<Value> {
+        let copy = self.lazy.funs.borrow()[id.0 as usize].clone();
+        self.alloc_lazy_fun(copy)
+    }
+
     fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
         self.materialize_fun(id)
             .inspect_err(|f| self.leaves_function(id, f))
@@ -722,16 +728,6 @@ impl<'p> value::LazyEval for Machine<'p> {
 }
 
 impl<'p> Machine<'p> {
-    /// Print deep-copies a lambda before converting it, leaving the original unforced
-    pub(crate) fn print_graph(&self, id: value::LazyFunId) -> R<Value> {
-        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-        if let Some(graph) = pending.graph() {
-            return Ok(graph.clone());
-        }
-        let _g = self.enter()?;
-        self.lazily(self.build_graph(pending), "printing a lazy function")
-    }
-
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
