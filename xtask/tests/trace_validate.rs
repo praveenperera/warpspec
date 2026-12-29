@@ -815,10 +815,9 @@ fn refutes_action_names_that_are_no_step_of_the_spec() {
 
 #[test]
 fn checks_box_properties_through_aliases_and_local_definitions() {
-    // TLC names a clause by the operator it sits in
     for (prop, name) in [
         ("EarlyAlias", "Early (of PROPERTY EarlyAlias)"),
-        ("SmallEarly", "SmallEarly"),
+        ("SmallEarly", "Small (of PROPERTY SmallEarly)"),
     ] {
         let c = Counter::new(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n"));
         assert_pass(&c.check(&invariant(prop, &counts(&[0, 1, 2]))));
@@ -1096,6 +1095,26 @@ fn rejects_continued_reports_warpspec_does_not_write() {
         c.check(&json!({"result": "ok", "violations": []})).verdict,
         RowVerdict::Skip
     );
+}
+
+#[test]
+fn finds_the_next_action_beside_parameterized_initial_predicates() {
+    let state = |a: u32, b: u32| json!({"a": a.to_string(), "b": b.to_string()});
+    let report = lasso(
+        "Back",
+        &[("Initial predicate", state(0, 0)), ("Next", state(1, 0))],
+        &[
+            ("Next", state(0, 1)),
+            ("Next", state(1, 1)),
+            ("Next", state(0, 2)),
+        ],
+        "Next",
+    );
+    assert_pass(&check_fixture(
+        "ParamStateLive.tla",
+        "ParamStateLiveBack.cfg",
+        &report,
+    ));
 }
 
 #[test]

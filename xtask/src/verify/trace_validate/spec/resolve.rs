@@ -5,100 +5,49 @@
 //! already in force, even when the replacement was written in the root
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use warpspec_syntax::Checked;
 use warpspec_syntax::ast::{
-    Def, DefKind, ExceptComponent, Expr, ExprKind, Instance, LetItem, OpOrExpr, QuantBound, Unit,
+    Decl, Def, DefKind, ExceptComponent, Expr, ExprKind, Instance, LetItem, OpOrExpr, QuantBound,
+    Unit,
 };
 use warpspec_syntax::cfg::Value;
 use warpspec_syntax::lower::canonical_name;
-use warpspec_syntax::resolved::{DeclKey, DefRef, InstanceRef, Level, ModuleRef, Spec, SymbolKind};
+use warpspec_syntax::resolved::{
+    DeclKey, Declared, DefRef, InstanceRef, Level, ModuleRef, Spec, SymbolKind,
+};
 
-use super::{Binding, CallBindings, MAX_DEPTH, call_path, find_module, unparen};
+use super::{Binding, CallBindings, MAX_DEPTH, call_name, direct_call, find_module, unparen};
 
+/// A substituted expression has a level even when it is not an alias
+/// for the corresponding declaration in the wrapper.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Substitutions {
-    Identity(BTreeMap<DeclKey, DeclKey>),
-    Rebound,
-}
-
-impl Substitutions {
-    fn extend(
-        &mut self,
-        root: ModuleRef<'_>,
-        home: ModuleRef<'_>,
-        instance: InstanceRef<'_>,
-        written: &Instance,
-    ) {
-        let Self::Identity(chain) = self else { return };
-        for subst in instance.substitutions() {
-            let name = subst.target();
-            let actual = if subst.is_implicit() {
-                Some(name)
-            } else {
-                written
-                    .substs
-                    .iter()
-                    .find(|s| &*s.target.name == name)
-                    .and_then(|s| {
-                        let OpOrExpr::Expr(expr) = &s.value else {
-                            return None;
-                        };
-                        let ExprKind::Name(id) = &unparen(expr).kind else {
-                            return None;
-                        };
-                        Some(&*id.simple()?.name)
-                    })
-            };
-            let identity = actual.and_then(|actual| {
-                if instance.params().iter().any(|p| p.name == actual) {
-                    return None;
-                }
-                let target = instance.module().symbol(name)?;
-                let binding = home.symbol(actual)?;
-                if target.kind() != binding.kind() || target.arity() != binding.arity() {
-                    return None;
-                }
-                let key = binding.key();
-                let effective = chain.get(&key).copied().unwrap_or(key);
-                let expected = root.symbol(name)?.key();
-                (effective == expected).then_some((target.key(), expected))
-            });
-            let Some((target, key)) = identity else {
-                *self = Self::Rebound;
-                return;
-            };
-            chain.insert(target, key);
-        }
-    }
+pub(super) struct Actual {
+    level: Level,
+    root: Option<DeclKey>,
 }
 
 /// How a definition can be reached from the wrapper
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Access {
     Root,
     Instance {
         prefix: String,
-        substitutions: Substitutions,
+        actuals: Rc<BTreeMap<DeclKey, Actual>>,
     },
 }
 
 impl Access {
-    fn substitutions(&self) -> Substitutions {
+    fn actual(&self, key: DeclKey) -> Option<&Actual> {
         match self {
-            Self::Root => Substitutions::Identity(BTreeMap::new()),
-            Self::Instance { substitutions, .. } => substitutions.clone(),
+            Self::Root => None,
+            Self::Instance { actuals, .. } => actuals.get(&key),
         }
     }
 
     fn rebound(&self) -> bool {
-        matches!(
-            self,
-            Self::Instance {
-                substitutions: Substitutions::Rebound,
-                ..
-            }
-        )
+        matches!(self, Self::Instance { actuals, .. } if actuals.values().any(|a| a.root.is_none()))
     }
 
     pub(super) fn prefix(&self) -> Option<&str> {
@@ -158,6 +107,11 @@ impl<'a> Resolver<'a> {
             return Ok(local.call.clone());
         }
         let missing = || format!("cannot resolve {name} in {}", ctx.module.name());
+        if let Some(symbol) = ctx.module.symbol(name)
+            && let Some(actual) = ctx.access.actual(symbol.key())
+        {
+            return Ok(Call::Atom(actual.level));
+        }
         match self.calls.get(ctx.module, name) {
             Some(Binding::Value(value)) => return Ok(Call::Value(value)),
             Some(Binding::Definition(by)) => {
@@ -177,9 +131,6 @@ impl<'a> Resolver<'a> {
         let symbol = ctx.module.symbol(name).ok_or_else(missing)?;
         match symbol.kind() {
             SymbolKind::Variable => Ok(Call::Atom(Level::State)),
-            SymbolKind::Constant if ctx.access.rebound() => Err(format!(
-                "cannot resolve {name} through an instance with substitutions"
-            )),
             SymbolKind::Constant => Ok(Call::Atom(Level::Constant)),
             SymbolKind::Definition => Ok(Call::Definition(
                 symbol.definition().ok_or_else(missing)?,
@@ -197,9 +148,7 @@ impl<'a> Resolver<'a> {
     ) -> Result<Call<'a>, String> {
         let name = match arg {
             OpOrExpr::Expr(expr) => match &unparen(expr).kind {
-                ExprKind::Name(id) if id.last().args.is_none() => {
-                    call_path(id).map(|p| p.join("!"))
-                }
+                ExprKind::Name(id) if id.last().args.is_none() => direct_call(id),
                 _ => None,
             },
             OpOrExpr::Op(op) => Some(canonical_name(&op.name).unwrap_or(&op.name).to_string()),
@@ -277,39 +226,6 @@ impl<'a> Resolver<'a> {
         }
         Ok(selected)
     }
-
-    pub(super) fn enter(
-        &self,
-        mut def: DefRef<'a>,
-        mut access: Access,
-    ) -> Result<Context<'a>, String> {
-        while def.source().is_some() {
-            let home = def
-                .defined_in()
-                .ok_or_else(|| format!("no module for {}", def.name()))?;
-            let (instance, written, source) = self.instance(def, home)?;
-            let mut substitutions = access.substitutions();
-            substitutions.extend(self.spec.root(), home, instance, written);
-            let mut prefix = access.prefix().unwrap_or_default().to_string();
-            if let Some(name) = instance.name() {
-                prefix.push_str(name);
-                prefix.push('!');
-            }
-            access = Access::Instance {
-                prefix,
-                substitutions,
-            };
-            def = source;
-        }
-        let module = def
-            .defined_in()
-            .ok_or_else(|| format!("no module for {}", def.name()))?;
-        Ok(Context {
-            module,
-            access,
-            locals: BTreeMap::new(),
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -345,7 +261,7 @@ impl Bound {
 /// except under a fixed-level operator. Never reuse a result across a WITH
 pub(super) struct Levels<'a> {
     pub resolver: Resolver<'a>,
-    definitions: BTreeMap<(DeclKey, Substitutions), Bound>,
+    definitions: BTreeMap<(DeclKey, Access), Bound>,
     active: Vec<DeclKey>,
 }
 
@@ -358,6 +274,119 @@ impl<'a> Levels<'a> {
         }
     }
 
+    fn root_alias(
+        &self,
+        caller: &Context<'a>,
+        module: ModuleRef<'a>,
+        target: &Declared,
+        alias: &str,
+    ) -> Option<DeclKey> {
+        if caller.locals.contains_key(alias) {
+            return None;
+        }
+        let binding = caller.module.symbol(alias)?;
+        if module.symbol(&target.name)?.kind() != binding.kind() || target.arity != binding.arity()
+        {
+            return None;
+        }
+        let key = binding.key();
+        let effective = match caller.access.actual(key) {
+            Some(actual) => actual.root?,
+            None => key,
+        };
+        let expected = self.resolver.spec.root().symbol(&target.name)?.key();
+        (effective == expected).then_some(expected)
+    }
+
+    /// A WITH expression is evaluated in the enclosing context, never in
+    /// the context of another substitution from the same INSTANCE.
+    fn instantiate(
+        &mut self,
+        caller: &Context<'a>,
+        module: ModuleRef<'a>,
+        written: &Instance,
+        name: Option<&str>,
+    ) -> Result<Access, String> {
+        let mut actuals = match &caller.access {
+            Access::Root => BTreeMap::new(),
+            Access::Instance { actuals, .. } => (**actuals).clone(),
+        };
+        for target in module.constants().into_iter().chain(module.variables()) {
+            let actual = written
+                .substs
+                .iter()
+                .find(|s| canonical_name(&s.target.name).unwrap_or(&s.target.name) == target.name);
+            let (level, alias) = match actual.map(|s| &s.value) {
+                None => (
+                    self.called(caller, &target.name)?.level,
+                    Some(target.name.as_str()),
+                ),
+                Some(OpOrExpr::Expr(expr)) if target.arity == 0 => {
+                    let alias = match &unparen(expr).kind {
+                        ExprKind::Name(id) => id.simple().map(|id| &*id.name),
+                        _ => None,
+                    };
+                    (self.expr(caller, expr)?, alias)
+                }
+                Some(arg) => {
+                    let op = self.resolver.operator(caller, arg, target.arity)?;
+                    (self.call_bound(op)?.level, None)
+                }
+            };
+            let root = alias.and_then(|alias| self.root_alias(caller, module, &target, alias));
+            actuals.insert(target.key, Actual { level, root });
+        }
+        let mut prefix = caller.access.prefix().unwrap_or_default().to_string();
+        if let Some(name) = name {
+            prefix.push_str(name);
+            prefix.push('!');
+        }
+        Ok(Access::Instance {
+            prefix,
+            actuals: Rc::new(actuals),
+        })
+    }
+
+    pub(super) fn enter(
+        &mut self,
+        mut def: DefRef<'a>,
+        mut access: Access,
+    ) -> Result<Context<'a>, String> {
+        while def.source().is_some() {
+            let home = def
+                .defined_in()
+                .ok_or_else(|| format!("no module for {}", def.name()))?;
+            let original = def.written();
+            if def.is_local()
+                && def.name() == original.name()
+                && def.defined_in() == original.defined_in()
+                && def.body_layers() == original.body_layers()
+            {
+                def = original;
+                break;
+            }
+            let (instance, written, source) = self.resolver.instance(def, home)?;
+            let mut caller = Context {
+                module: home,
+                access,
+                locals: BTreeMap::new(),
+            };
+            for param in instance.params() {
+                caller.bind_local(&param.name, param.arity, Call::Atom(Level::Constant));
+            }
+            access = self.instantiate(&caller, instance.module(), written, instance.name())?;
+            def = source;
+        }
+        let module = def
+            .defined_in()
+            .ok_or_else(|| format!("no module for {}", def.name()))?;
+        Ok(Context {
+            module,
+            access,
+            locals: BTreeMap::new(),
+        })
+    }
+
     pub(super) fn state_predicate(
         &mut self,
         def: DefRef<'a>,
@@ -368,29 +397,39 @@ impl<'a> Levels<'a> {
     }
 
     fn definition(&mut self, def: DefRef<'a>, access: Access) -> Result<Bound, String> {
-        let key = (def.key(), access.substitutions());
+        let key = (def.key(), access.clone());
         if let Some(level) = self.definitions.get(&key) {
             return Ok(*level);
+        }
+        if def.is_recursive() && self.active.contains(&def.key()) {
+            return Ok(Bound::fixed(Level::Constant));
         }
         if self.active.len() >= MAX_DEPTH || self.active.contains(&def.key()) {
             return Err(format!("cannot unfold {} for its level", def.name()));
         }
-        let ctx = self.resolver.enter(def, access)?;
         let written = def.written();
         let (_, body) = self
             .resolver
             .written(written)
             .ok_or_else(|| format!("no body for {}", def.name()))?;
         self.active.push(def.key());
-        let result = self.body(&ctx, body);
+        let result = self
+            .enter(def, access)
+            .and_then(|ctx| self.body(&ctx, body));
         self.active.pop();
         let bound = result?;
-        self.definitions.insert(key, bound);
+        if !def.is_recursive() || self.active.is_empty() {
+            self.definitions.insert(key, bound);
+        }
         Ok(bound)
     }
 
     fn called(&mut self, ctx: &Context<'a>, name: &str) -> Result<Bound, String> {
-        match self.resolver.call(ctx, name)? {
+        self.call_bound(self.resolver.call(ctx, name)?)
+    }
+
+    fn call_bound(&mut self, call: Call<'a>) -> Result<Bound, String> {
+        match call {
             Call::Value(_) => Ok(Bound::fixed(Level::Constant)),
             Call::Atom(level) => Ok(Bound::fixed(level)),
             Call::Definition(def, access) => self.definition(def, access),
@@ -415,6 +454,37 @@ impl<'a> Levels<'a> {
         }
     }
 
+    fn bind_instance(
+        &mut self,
+        ctx: &mut Context<'a>,
+        name: &str,
+        params: &[Decl],
+        instance: &Instance,
+    ) -> Result<Bound, String> {
+        let target = &*instance.module.name;
+        let module = ctx
+            .module
+            .inner_modules()
+            .find(|m| m.name() == target)
+            .or_else(|| self.resolver.spec.module(target))
+            .ok_or_else(|| format!("cannot resolve instance of {target}"))?;
+        let mut caller = ctx.clone();
+        for param in params {
+            caller.bind_local(&param.name.name, param.arity, Call::Atom(Level::Constant));
+        }
+        let access = self.instantiate(&caller, module, instance, Some(name))?;
+        let mut level = Bound::fixed(Level::Constant);
+        for op in module.definitions().filter(|op| !op.is_local()) {
+            level = level.join(self.definition(op, access.clone())?);
+            ctx.bind_local(
+                &format!("{name}!{}", op.name()),
+                params.len() + op.arity(),
+                Call::Definition(op, access.clone()),
+            );
+        }
+        Ok(level)
+    }
+
     pub(super) fn bind_let(
         &mut self,
         ctx: &mut Context<'a>,
@@ -422,14 +492,30 @@ impl<'a> Levels<'a> {
     ) -> Result<Bound, String> {
         let mut level = Bound::fixed(Level::Constant);
         for item in items {
-            if let LetItem::Def(def) = item {
-                let bound = self.body(ctx, def)?;
-                let arity = match &def.kind {
-                    DefKind::Op { params, .. } => params.len(),
-                    _ => 0,
-                };
-                ctx.bind_local(&def.name.name, arity, Call::Atom(bound.level));
-                level = level.join(bound);
+            match item {
+                LetItem::Recursive(decls) => {
+                    for decl in decls {
+                        ctx.bind_local(&decl.name.name, decl.arity, Call::Atom(Level::Constant));
+                    }
+                }
+                LetItem::Def(def) => {
+                    if let DefKind::Instance { params, instance } = &def.kind {
+                        level = level.join(self.bind_instance(
+                            ctx,
+                            &def.name.name,
+                            params,
+                            instance,
+                        )?);
+                    } else {
+                        let bound = self.body(ctx, def)?;
+                        let arity = match &def.kind {
+                            DefKind::Op { params, .. } => params.len(),
+                            _ => 0,
+                        };
+                        ctx.bind_local(&def.name.name, arity, Call::Atom(bound.level));
+                        level = level.join(bound);
+                    }
+                }
             }
         }
         Ok(level)
@@ -484,15 +570,20 @@ impl<'a> Levels<'a> {
                 }
             }
             Name(id) => {
-                let name = call_path(id)
-                    .ok_or("cannot resolve a subexpression selector")?
-                    .join("!");
+                let name = call_name(id).ok_or("cannot resolve a subexpression selector")?;
                 // getLevelBound treats an OpArgNode as constant. Only
                 // SpecProcessor's getOpContext binds it to an applied formal
-                if id.last().args.is_none() && ctx.arity(&name).is_some_and(|n| n > 0) {
+                if id.path.iter().all(|part| part.args.is_none())
+                    && ctx.arity(&name).is_some_and(|n| n > 0)
+                {
                     return Ok(Bound::operator_argument());
                 }
-                for arg in id.last().args.iter().flat_map(|a| &a.items) {
+                for arg in id
+                    .path
+                    .iter()
+                    .filter_map(|part| part.args.as_ref())
+                    .flat_map(|a| &a.items)
+                {
                     level = level.join(match arg {
                         OpOrExpr::Expr(arg) => self.bound(ctx, arg)?,
                         OpOrExpr::Op(_) | OpOrExpr::Lambda(_) => Bound::operator_argument(),

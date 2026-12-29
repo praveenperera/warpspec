@@ -62,7 +62,7 @@ pub enum ClauseKind {
 pub struct Clause {
     /// The config PROPERTY it comes from
     pub property: String,
-    /// The name TLC reports it by: the last operator TLC entered to reach it
+    /// The name TLC reports: a nullary box operand or the enclosing operator
     pub name: String,
     pub kind: ClauseKind,
     pub formula: Formula,
@@ -184,18 +184,24 @@ fn unparen(expr: &Expr) -> &Expr {
     }
 }
 
-// only the last part of a qualified call can take arguments in the wrapper
-fn call_path(id: &GeneralId) -> Option<Vec<&str>> {
-    id.path
+fn call_name(id: &GeneralId) -> Option<String> {
+    let parts = id
+        .path
         .iter()
-        .enumerate()
-        .map(|(k, elem)| {
-            let PathKind::Name(ident) = &elem.kind else {
-                return None;
-            };
-            (elem.args.is_none() || k + 1 == id.path.len()).then_some(&*ident.name)
+        .map(|elem| match &elem.kind {
+            PathKind::Name(ident) => Some(&*ident.name),
+            _ => None,
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    Some(parts.join("!"))
+}
+
+// Only the last part of a qualified call can take arguments in the wrapper.
+fn direct_call(id: &GeneralId) -> Option<String> {
+    if id.path.iter().rev().skip(1).any(|part| part.args.is_some()) {
+        return None;
+    }
+    call_name(id)
 }
 
 /// The byte offset of the char at SANY's 1-based `col` on `line`, and the offset just past it
@@ -379,10 +385,10 @@ impl<'a> Splitter<'_, 'a> {
         }
         // keep constant aliases open: TLC consumes TRUE and rejects a false
         // value binding rather than scheduling an initial-state check
-        if arity == 0
-            && matches!(self.checks, Checks::Property { .. })
-            && self.levels.state_predicate(def, access.clone())?
-        {
+        if arity == 0 && self.levels.state_predicate(def, access.clone())? {
+            if matches!(self.checks, Checks::Next(_)) {
+                return Ok(());
+            }
             if access.prefix().is_some() {
                 return Err(format!("cannot write {name} through an instance"));
             }
@@ -396,7 +402,7 @@ impl<'a> Splitter<'_, 'a> {
             self.push(name, ClauseKind::Init, text);
             return Ok(());
         }
-        let context = self.levels.resolver.enter(def, access)?;
+        let context = self.levels.enter(def, access)?;
         let (source, written) = self
             .levels
             .resolver
@@ -482,7 +488,15 @@ impl<'a> Splitter<'_, 'a> {
                 if matches!(self.checks, Checks::Property { .. })
                     && self.levels.expr(ctx, inner)? <= Level::State
                 {
-                    self.push(name, ClauseKind::Invariant, scope.formula(inner.range)?);
+                    let operand = match &unparen(inner).kind {
+                        ExprKind::Name(id) if id.last().args.is_none() => direct_call(id),
+                        _ => None,
+                    };
+                    self.push(
+                        operand.as_deref().unwrap_or(name),
+                        ClauseKind::Invariant,
+                        scope.formula(inner.range)?,
+                    );
                 }
                 Ok(())
             }
@@ -519,16 +533,18 @@ impl<'a> Splitter<'_, 'a> {
                 self.walk(body, &inner, name, depth)
             }
             ExprKind::Name(id) => {
-                let parts =
-                    call_path(id).ok_or_else(|| format!("cannot split a selector of {name}"))?;
-                let written = parts.join("!");
+                let Some(written) = direct_call(id) else {
+                    if self.levels.expr(ctx, expr)? <= Level::State {
+                        return self.leaf(expr, scope, name, true);
+                    }
+                    return Err(format!("cannot split a selector of {name}"));
+                };
                 let args = id.last().args.as_ref().map_or(&[][..], |a| &a.items);
                 if let Some(local) = scope.definitions.get(&written) {
-                    let (body, lexical) = match local {
-                        Local::Let(body) => (body, scope),
-                        Local::Argument(arg, caller) => (arg, caller.as_ref()),
+                    return match local {
+                        Local::Let(body) => self.walk(body, scope, &written, depth + 1),
+                        Local::Argument(arg, caller) => self.walk(arg, caller, name, depth + 1),
                     };
-                    return self.walk(body, lexical, name, depth + 1);
                 }
                 match self.levels.resolver.call(ctx, &written)? {
                     Call::Value(Value::Bool(true)) => Ok(()),
@@ -813,7 +829,7 @@ mod tests {
         assert_eq!(
             kinds(&info),
             [
-                s("Alias", "Early", ClauseKind::Invariant, "(Small)"),
+                s("Alias", "Small", ClauseKind::Invariant, "(Small)"),
                 s("ByCall", "Bounded", ClauseKind::Invariant, "(x < n)"),
                 s("ByCall", "Bounded", sub, "x' >= x"),
                 s("ByLet", "ByLet", ClauseKind::Invariant, "(x < k)"),
@@ -1013,7 +1029,7 @@ All == /\ [](LET Unused == Flag IN TRUE)
             [
                 (
                     "Early".into(),
-                    "Early".into(),
+                    "High".into(),
                     ClauseKind::Invariant,
                     "High".into()
                 ),

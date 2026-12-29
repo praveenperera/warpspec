@@ -2234,6 +2234,159 @@ Next == x < 3 /\ x' = x + 1
 
     #[test]
     #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn ordinary_property_operands_keep_their_state_checks() {
+        let trace = claim(Witness::Invariant("Prop".into()), &[0, 1, 2]);
+        let inner = "EXTENDS Integers\nCONSTANT N\nVARIABLE x\nSmall == x < N";
+        for (imports, definitions, predicate) in [
+            (
+                "EXTENDS Integers, FiniteSets",
+                "",
+                "Cardinality({x}) + x < 3",
+            ),
+            (
+                "EXTENDS Integers, FiniteSets",
+                "",
+                "IsFiniteSet({x}) /\\ x < 2",
+            ),
+            (
+                "EXTENDS Integers, Sequences",
+                "",
+                r"Len(Append(<<>>, x) \o <<x>>) = 2 /\ <<x>> \in Seq(0..1)",
+            ),
+            (
+                "EXTENDS Integers, Sequences",
+                "",
+                "SubSeq(<<x>>, 1, 1)[1] < 2",
+            ),
+            (
+                "EXTENDS Integers, Bags",
+                "",
+                r"IsABag([i \in {x} |-> 1]) /\ x < 2",
+            ),
+            ("LOCAL INSTANCE Integers", "", "x + 1 < 3"),
+            (
+                "EXTENDS Integers",
+                "RECURSIVE Sum(_)\nSum(n) == IF n = 0 THEN 0 ELSE n + Sum(n-1)",
+                "Sum(x) < 3",
+            ),
+            (
+                "EXTENDS Integers",
+                "",
+                "LET RECURSIVE F(_) F(n) == IF n = 0 THEN 0 ELSE 1 + F(n-1) IN F(x) < 2",
+            ),
+            (
+                "EXTENDS Integers",
+                "I == INSTANCE Inner WITH N <- 5",
+                r"I!Small /\ x < 2",
+            ),
+            (
+                "EXTENDS Integers",
+                "I(n) == INSTANCE Inner WITH N <- n",
+                "I(2)!Small",
+            ),
+            (
+                "EXTENDS Integers",
+                "",
+                "LET I == INSTANCE Inner WITH N <- 2 IN I!Small",
+            ),
+        ] {
+            let (run, result) = original_with_modules(
+                &[("Inner", inner)],
+                &format!(
+                    "{imports}\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\n{definitions}\nProp == []({predicate})"
+                ),
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| validate_safety(o, m, &trace, w),
+            );
+            assert_eq!(
+                (run.exit_code, run.level),
+                (12, 3),
+                "{predicate}: {:?}",
+                run.error
+            );
+            assert_eq!(run.error, TlcError::Invariant("Prop".into()), "{predicate}");
+            result.unwrap_or_else(|e| panic!("{predicate}: {e:?}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn the_box_operand_names_the_check_and_includes_only_its_own_let_definitions() {
+        let trace = claim(Witness::Invariant("I!Small".into()), &[0, 1, 2]);
+        let inner = "EXTENDS Integers\nCONSTANT N\nVARIABLE x\nSmall == x < N\nLive == []<>(x = 0)";
+        let (run, result) = original_with_modules(
+            &[("Inner", inner)],
+            r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Earlier == [](LET J == INSTANCE Inner WITH N <- 1 IN J!Small)
+I == INSTANCE Inner WITH N <- 2
+Prop == []I!Small",
+            "INIT Init NEXT Next PROPERTY Earlier Prop",
+            |o, m, w| validate_safety(o, m, &trace, w),
+        );
+        assert_eq!((run.exit_code, run.level), (12, 3), "{:?}", run.error);
+        assert_eq!(run.error, TlcError::Invariant("I!Small".into()));
+        result.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn lasso_checks_the_state_property_of_a_substituted_instance() {
+        let lasso = Lasso {
+            property: "Never".into(),
+            stem: vec![],
+            cycle: steps(&[0, 1]),
+            closing: Closing::Named("Next".into()),
+        };
+        for n in [1, 5] {
+            let (run, result) = original_with_modules(
+                &[(
+                    "Inner",
+                    "EXTENDS Integers\nCONSTANT N\nVARIABLE x\nSmall == x < N",
+                )],
+                &format!(
+                    "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nI == INSTANCE Inner WITH N <- {n}\nSafe == []I!Small\nNever == <>(x = 2)"
+                ),
+                "INIT Init NEXT Next PROPERTY Safe Never",
+                |o, m, w| validate_lasso(o, m, &lasso, w),
+            );
+            if n == 1 {
+                assert_eq!((run.exit_code, run.level), (12, 2));
+                assert!(
+                    matches!(&result, Err(Failure::Refuted(why)) if why.contains("lasso state 2 violates")),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(run.exit_code, 13);
+                assert_eq!(run.error, TlcError::Temporal("Never".into()));
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn let_clauses_keep_their_names_through_calls_and_conjunctions() {
+        let trace = claim(Witness::Invariant("A".into()), &[0, 1, 2]);
+        for body in ["A", "Id(A)", r"A /\ []<>(x >= 0)"] {
+            let (run, result) = original_and_replay(
+                "VARIABLE x",
+                &format!(
+                    "Init == x = 0\nNext == x < 3 /\\ x' = x + 1\nId(v) == v\nProp == LET A == [](x < 2) IN {body}"
+                ),
+                "INIT Init NEXT Next PROPERTY Prop",
+                |o, m, w| validate_safety(o, m, &trace, w),
+            );
+            assert_eq!((run.exit_code, run.level), (12, 3), "{body}");
+            assert_eq!(run.error, TlcError::Invariant("A".into()), "{body}");
+            result.unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
     fn named_operator_arguments_contribute_only_when_applied_in_context() {
         let deadlock = claim(Witness::Deadlock, &[0, 1, 2, 3]);
         let violation = claim(Witness::Invariant("Prop".into()), &[0, 1]);

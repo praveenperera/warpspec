@@ -253,6 +253,8 @@ Replay classifies properties after applying replacements. A replacement can turn
 
 Replay checks each property clause in its own scope. In `LET A == Live IN []P`, the definition of `A` is outside the box. In `[](LET A == Live IN P)`, the definition contributes to the level of the operand, even when `P` does not use `A`. Replay preserves this distinction for initial states, earlier violations, the reported failure and lassos. It keeps the checks as boxed properties because TLC checks the static level of a configured `INVARIANT` before it applies replacements.
 
+Replay uses the clause name that TLC reports. For example, `LET A == [](x < 2) IN A` reports `A`, and `[]I!Small` reports `I!Small`. To classify a clause, replay follows local definitions, counts recursive calls without unfolding the same body again, and uses the levels of the expressions supplied to an instance. When looking for the next action in a specification, it skips initial state predicates such as `C(a)!Init /\ C(b)!Init`.
+
 A replacement of `I!P` itself takes effect before the instance substitutions. A replacement inside `P` keeps the substitutions. For example, with `I == INSTANCE Base WITH x <- y`, an inner replacement can check `y` instead of the root variable `x`. Even an implicit binding or `WITH x <- x` can refer to a different declaration in another module. Replay follows the selected instance and checks the declarations through every enclosing instance. When it cannot express a check or the next-state action with the same substitutions, it reports validation as unavailable.
 
 Like TLC, replay requires definitions for `INIT`, `NEXT` and `SPECIFICATION`, even for a lasso. A global value for a constraint, invariant or property must be `TRUE`.
