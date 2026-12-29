@@ -640,3 +640,119 @@ Inv == {predicate}
         }
     }
 }
+
+#[test]
+fn recursive_guards_keep_the_same_action_question() {
+    use crate::gen_error_class::Answer;
+    use crate::support::check;
+
+    enum Expected {
+        OnePath,
+        TwoPaths,
+        HiddenGuard,
+        ProjectedGuard,
+        MaskedFault,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let fault = r"[q \in 1..2 |-> TRUE \/ 1 \div x = 1]";
+    let hidden = r"[s \in SUBSET {1} |-> TRUE \/ TRUE]";
+    let tuple = "RECURSIVE F(_)\nF(n) == IF n = 0 THEN";
+    for (name, definition, guard, expected) in [
+        (
+            "OneDirect",
+            r"P[p \in 1..3] == IF p = 1 THEN TRUE ELSE P[p - 1]".into(),
+            "P[3]",
+            Expected::OnePath,
+        ),
+        (
+            "TwoDirect",
+            r"P[p \in 1..3] == IF p = 1 THEN TRUE \/ TRUE ELSE P[p - 1]".into(),
+            "P[3]",
+            Expected::TwoPaths,
+        ),
+        (
+            "ErrFun",
+            format!(r"P[p \in 1..2] == IF p = 1 THEN <<{fault}, {fault}>> ELSE P[p - 1][1]"),
+            "P[2][1]",
+            Expected::MaskedFault,
+        ),
+        (
+            "ErrHead",
+            format!(
+                "RECURSIVE F(_, _)\nF(n, g) == IF n = 0 THEN g ELSE F(n - 1, Head(<<{fault}>>))"
+            ),
+            r"F(1, [q \in 1..2 |-> TRUE])[1]",
+            Expected::MaskedFault,
+        ),
+        (
+            "DepthTuple",
+            format!(r"{tuple} <<[q \in 1..2 |-> TRUE \/ TRUE]>> ELSE F(n - 1)[1]"),
+            "F(1)[1]",
+            Expected::ProjectedGuard,
+        ),
+        (
+            "MixedMode",
+            r"RECURSIVE F(_)
+F(n) == IF n=0 THEN [q \in 1..2 |-> TRUE \/ TRUE] ELSE F(n-1)[1]
+G == [i \in 1..2 |-> F(i)]"
+                .into(),
+            "G[1]",
+            Expected::ProjectedGuard,
+        ),
+        (
+            "HidTuple",
+            format!("{tuple} <<flag>> ELSE F(n - 1)[1]"),
+            "F(1)[{}]",
+            Expected::HiddenGuard,
+        ),
+    ] {
+        let (flag, extra) = match expected {
+            Expected::HiddenGuard => (hidden, "VIEW View\n"),
+            Expected::MaskedFault => ("0", "INVARIANT Inv\n"),
+            _ => ("0", ""),
+        };
+        let tla = format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, Sequences, TLC
+VARIABLES flag, x
+{definition}
+Init == flag = {flag} /\ x = 0
+Next == {guard} /\ x < 3 /\ x' = x + 1 /\ UNCHANGED flag
+Inv == x < 5
+View == x
+===="
+        );
+        let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{extra}");
+        let (spec, cfg) = write_spec(dir.path(), name, &tla, &cfg);
+        for backend in ["jit", "rustc"] {
+            let spill = dir.path().join(format!("{name}-{backend}"));
+            let mut modes = vec![
+                vec![],
+                vec![
+                    "--spill".into(),
+                    arg(&spill).into(),
+                    "--spill-ram".into(),
+                    "0".into(),
+                ],
+            ];
+            if !matches!(expected, Expected::HiddenGuard) {
+                modes.push(vec!["--compact".into(), "64".into()]);
+            }
+            for options in modes {
+                let at = format!("{name} {backend} {options:?}");
+                let (code, v) = check(&spec, &cfg, backend, &options);
+                match expected {
+                    Expected::OnePath => {
+                        Answer::new(0, (4, 4, 4)).assert(&at, code, &v);
+                        assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+                    }
+                    Expected::TwoPaths
+                    | Expected::MaskedFault
+                    | Expected::ProjectedGuard
+                    | Expected::HiddenGuard => assert_guard_stop(&at, backend, code, &v),
+                }
+            }
+        }
+    }
+}

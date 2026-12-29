@@ -6,6 +6,8 @@
 //! an action applies a function only where TLC is sure to have built it, where it is
 //! constructed anew right there, or where its body has a single path either way
 
+use std::rc::Rc;
+
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, VarId};
 use warpspec_sema::startup::ConstantForm;
@@ -24,16 +26,73 @@ const VISITS: u32 = 4096;
 enum Uncertain {
     Application(ExprId),
     StoredGuard(ExprId),
+    RecursiveCall(ExprId),
 }
 
-/// One question about a body, which ends at the bodies it is already inside
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Question {
+    Action,
+    Applied(u32),
+}
+
+enum Inputs<'a> {
+    Operator(Env<'a>, &'a [Expr]),
+    KeptDomain(Option<&'a Expr>),
+    Expression,
+}
+
+impl Inputs<'_> {
+    fn repeats(&self, outer: &Self) -> bool {
+        match (self, outer) {
+            (Self::Operator(scope, args), Self::Operator(previous, _)) => {
+                let same_scope = match (scope, previous) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    _ => false,
+                };
+                same_scope && !args.is_empty() && args.iter().all(scalar_argument)
+            }
+            (Self::KeptDomain(Some(key)), Self::KeptDomain(_)) => scalar_argument(key),
+            _ => false,
+        }
+    }
+}
+
+fn scalar_argument(e: &Expr) -> bool {
+    use BuiltinId as B;
+    matches!(
+        e.kind,
+        ExprKind::Lit(_)
+            | ExprKind::Builtin(
+                B::Plus
+                    | B::Minus
+                    | B::Times
+                    | B::Div
+                    | B::Mod
+                    | B::Pow
+                    | B::Neg
+                    | B::Lt
+                    | B::Gt
+                    | B::Le
+                    | B::Ge
+                    | B::Len
+                    | B::Cardinality
+                    | B::IsFiniteSet,
+                _
+            )
+    )
+}
+
+struct Active<'a> {
+    body: ExprId,
+    question: Question,
+    inputs: Inputs<'a>,
+}
+
 struct Paths<'s, 'a> {
     spec: &'s Spec<'a>,
     st: &'s St<'a>,
-    /// The function bodies being followed: a call back into one adds no path of its own
-    entries: Vec<ExprId>,
-    /// The operator bodies being followed, whose arguments may differ from call to call
-    calls: Vec<ExprId>,
+    active: Vec<Active<'a>>,
     left: u32,
     uncertain: Uncertain,
 }
@@ -56,7 +115,12 @@ impl<'a> Spec<'a> {
     /// the domain of, which every use shares
     pub(super) fn kept_once(&self, body: &'a Expr, st: &St<'a>) -> R<()> {
         self.one_path(body.id(), st, |p| {
-            p.within(body, |p| p.once(body, &Env::global().values()))
+            p.ask(
+                body,
+                Question::Action,
+                Inputs::KeptDomain(None),
+                &Env::global(),
+            )
         })
     }
 
@@ -69,8 +133,7 @@ impl<'a> Spec<'a> {
         let mut paths = Paths {
             spec: self,
             st,
-            entries: Vec::new(),
-            calls: Vec::new(),
+            active: Vec::new(),
             left: VISITS,
             uncertain: Uncertain::Application(at),
         };
@@ -91,6 +154,10 @@ impl<'a> Spec<'a> {
             Uncertain::StoredGuard(expr) => Halt::Decline(Doubt {
                 trap: None,
                 reason: reason(expr, "VIEW may leave a stored action function unbuilt"),
+            }),
+            Uncertain::RecursiveCall(expr) => Halt::Decline(Doubt {
+                trap: None,
+                reason: reason(expr, "a recursive call can change the action paths"),
             }),
         })
     }
@@ -145,10 +212,10 @@ impl<'a> Paths<'_, 'a> {
             ExprKind::App(g, _) | ExprKind::Field(g, _) => self.applied(g, env, depth + 1),
             ExprKind::FuncCons(binds, body) => {
                 let inner = member_frames(binds, env);
-                match depth.checked_sub(1) {
-                    Some(depth) => self.applied(body, &inner, depth),
-                    None => self.within(body, |p| p.once(body, &inner)),
-                }
+                let question = depth
+                    .checked_sub(1)
+                    .map_or(Question::Action, Question::Applied);
+                self.ask(body, question, Inputs::Expression, &inner)
             }
             // an action reads an entry of a tuple or record as a value
             ExprKind::Tuple(xs) => match depth.checked_sub(1) {
@@ -180,15 +247,22 @@ impl<'a> Paths<'_, 'a> {
                 ConstantForm::Scalar | ConstantForm::ScalarSet
             ),
             ExprKind::Call(op, args) => {
-                let def = &self.spec.input.program.ops[*op];
-                // a direct recursive call can have one path even when TLC
-                // never builds the function. Stored guards need the proof above
-                self.called(&def.body, args, |p| {
-                    p.applied(&def.body, &Env::global().arguments(args, env), depth)
-                })
+                let body = match application(self.spec.input, f, Entry::Value) {
+                    Ok(Application::KeptDomain { body, .. }) => body,
+                    Ok(_) => &self.spec.input.program.ops[*op].body,
+                    Err(_) => return false,
+                };
+                self.ask(
+                    body,
+                    Question::Applied(depth),
+                    Inputs::Operator(Env::global(), args),
+                    env,
+                )
             }
             ExprKind::Local(slot) => match name(env, *slot) {
-                Name::Alias(x, at) => self.applied(x, &at, depth),
+                Name::Alias(x, at) => {
+                    self.ask(x, Question::Applied(depth), Inputs::Expression, &at)
+                }
                 Name::Member(set, at) => self.member(set, &at, depth),
                 Name::Value | Name::Operator => false,
             },
@@ -302,21 +376,29 @@ impl<'a> Paths<'_, 'a> {
                 return true;
             }
             Ok(Application::Function(f, _)) => return self.applied(f, env, 0),
-            Ok(Application::KeptDomain { body, .. }) => {
-                return self.within(body, |p| p.once(body, &Env::global().values()));
+            Ok(Application::KeptDomain { body, key, .. }) => {
+                return self.ask(body, Question::Action, Inputs::KeptDomain(Some(key)), env);
             }
             Ok(Application::Operator(OperatorCall::Global(op, args))) => {
                 let body = &self.spec.input.program.ops[op].body;
-                let inner = Env::global().arguments(args, env);
-                return self.called(body, args, |p| p.once(body, &inner));
+                return self.ask(
+                    body,
+                    Question::Action,
+                    Inputs::Operator(Env::global(), args),
+                    env,
+                );
             }
             Ok(Application::Operator(OperatorCall::Local(slot, args))) => {
                 return match lookup(env, slot) {
-                    Some((Bound::Let(def), at) | (Bound::Op(Callable::Let(def, at)), _)) => self
-                        .called(&def.body, args, |p| {
-                            p.once(&def.body, &at.arguments(args, env))
-                        }),
-                    Some((Bound::Lazy(scoped), _)) => self.once(scoped.expr, &scoped.env),
+                    Some((Bound::Let(def), at) | (Bound::Op(Callable::Let(def, at)), _)) => {
+                        self.ask(&def.body, Question::Action, Inputs::Operator(at, args), env)
+                    }
+                    Some((Bound::Lazy(scoped), _)) => self.ask(
+                        scoped.expr,
+                        Question::Action,
+                        Inputs::Expression,
+                        &scoped.env,
+                    ),
                     Some((Bound::Val(_), _)) => true,
                     Some((Bound::Op(_), _)) | None => false,
                 };
@@ -335,7 +417,7 @@ impl<'a> Paths<'_, 'a> {
             ExprKind::Implies(_, b) => self.once(b, env),
             ExprKind::Quant(true, binds, body) => self.once(body, &member_frames(binds, env)),
             ExprKind::Local(slot) => match name(env, *slot) {
-                Name::Alias(x, at) => self.called(x, &[], |p| p.once(x, &at)),
+                Name::Alias(x, at) => self.ask(x, Question::Action, Inputs::Expression, &at),
                 Name::Member(..) | Name::Value => true,
                 Name::Operator => false,
             },
@@ -350,33 +432,36 @@ impl<'a> Paths<'_, 'a> {
         matches!(self.spec.target(x, env, self.st), Ok(None))
     }
 
-    /// `f` inside the function entry `body`, true where the question is already inside it
-    fn within(&mut self, body: &'a Expr, f: impl FnOnce(&mut Self) -> bool) -> bool {
-        if self.entries.contains(&body.id()) {
-            return true;
-        }
-        self.entries.push(body.id());
-        let r = f(self);
-        self.entries.pop();
-        r
-    }
-
-    /// `f` inside the operator `body` called with `args`. A call back into it adds no path of
-    /// its own where the arguments are values no path runs through
-    fn called(
+    fn ask(
         &mut self,
         body: &'a Expr,
-        args: &'a [Expr],
-        f: impl FnOnce(&mut Self) -> bool,
+        question: Question,
+        inputs: Inputs<'a>,
+        caller: &Env<'a>,
     ) -> bool {
-        if self.calls.contains(&body.id()) {
-            let plain = |x: &Expr| matches!(x.kind, ExprKind::Lit(_) | ExprKind::Builtin(..));
-            return !args.is_empty() && args.iter().all(plain);
+        if let Some(outer) = self.active.iter().find(|a| a.body == body.id()) {
+            if question == outer.question && inputs.repeats(&outer.inputs) {
+                return true;
+            }
+            self.uncertain = Uncertain::RecursiveCall(body.id());
+            return false;
         }
-        self.calls.push(body.id());
-        let r = f(self);
-        self.calls.pop();
-        r
+        let env = match &inputs {
+            Inputs::Operator(scope, args) => scope.arguments(args, caller),
+            Inputs::KeptDomain(_) => Env::global().values(),
+            Inputs::Expression => caller.clone(),
+        };
+        self.active.push(Active {
+            body: body.id(),
+            question,
+            inputs,
+        });
+        let answer = match question {
+            Question::Action => self.once(body, &env),
+            Question::Applied(depth) => self.applied(body, &env, depth),
+        };
+        self.active.pop();
+        answer
     }
 }
 
