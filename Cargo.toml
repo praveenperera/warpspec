@@ -100,10 +100,13 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(warpspec_gpu_pruned_checks)",
 ] }
 
-# What the release archives ship: no symbols and no line tables
+# What the release archives ship: no symbols and no line tables. ThinLTO with one codegen unit
+# per crate speeds up the interpreter and cold checks
 [profile.release]
 debug = false
 strip = "symbols"
+lto = "thin"
+codegen-units = 1
 
 # The release build with its symbols and debug info, for profilers and backtraces
 [profile.profiling]
