@@ -2,7 +2,7 @@
 
 `warpspec conform Spec.tla Spec.cfg log.jsonl` checks that a log of a real system's execution is a behavior of the spec. Each observation can include all or part of a state and the action that led to it. The command answers with an exit code and, when the log does not conform, the first line no behavior of the spec explains, the spec states matched just before it and the spec states nearest to what the log says.
 
-The command reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. By default, it tries the Cranelift JIT. If the compiler cannot represent the model, the interpreter checks the log from the first observation with the same startup values. It also restarts from the recorded startup if a compiled check cannot finish, a value exceeds the encoding, or a successor walk is incomplete. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 in these cases and gives no partial result. Use `--cpu-backend interp` to select the interpreter directly.
+The command reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. By default, it tries the Cranelift JIT. If the compiler cannot represent the model or refuses a layout that exceeds the room allowed by `--no-auto-widen`, the interpreter checks the log from the first observation with the same startup values. It also restarts from the recorded startup if a compiled check cannot finish, a value exceeds the encoding, or a successor walk is incomplete. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 in these cases and gives no partial result. Use `--cpu-backend interp` to select the interpreter directly.
 
 If compilation exceeds a limit you set with `--max-temps` or `--max-code-mb`, the command stops with exit 1 even under `auto`. These limits do not apply to `interp`.
 
@@ -22,7 +22,13 @@ warpspec conform DynamicSpec.tla DynamicSpec.cfg trace.json --cpu-backend interp
 | `--behavior` | off | Print a full-state matching spec behavior when the log conforms (also populated in JSON `behavior`) |
 | `--max-frontier N` | `1048576` (`2^20`) | Maximum spec states one observation or hidden step may match before stopping with exit 1 |
 | `--nearest N` | `3` | Number of matched states and nearest candidate states shown on a mismatch |
-| `--skip-liveness` | off | Drop non-invariant `PROPERTIES` from the model |
+| `--skip-liveness` | off | Skip liveness, initial-state and `[][A]_v` properties. State predicates written as `[]P` still run as invariants |
+| `--int-bits N` | `5` | Set room for open integer bounds (1 to 32). Conflicts with `--tlc-ints` |
+| `--tlc-ints` | off | Use TLC’s signed 32-bit literals, arithmetic and open bounds |
+| `--seq-words N` | one or two words, depending on element width | Reserve 64-bit words per unbounded sequence (1 to 16) |
+| `--seq-cap-room` | off | Reserve one extra element in sequences capped by a constraint |
+| `--set-cap N` | `16` | Set member capacity for unbounded sparse sets (1 to 64) |
+| `--no-auto-widen` | off | Refuse a compiled layout that needs more integer, sequence or sparse-set room than the layout budgets allow |
 | `--max-temps N` | `4000000` | Stop with exit 1 if compiling the model needs more than `N` temporaries. Without this flag, `auto` uses the interpreter above the default. `0` removes the limit. Ignored by `interp` |
 | `--max-code-mb MB` | none | Stop with exit 1 if the generated model exceeds `MB` MiB. `0` removes the limit. Ignored by `interp` |
 | `--cpu-backend <auto\|jit\|rustc\|interp>` | `auto` | Execution engine (`auto` compiles via Cranelift and falls back to `interp` if codegen refuses) |

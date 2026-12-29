@@ -4,7 +4,8 @@
 //! error TLC does not raise
 
 use crate::support::{
-    BACKENDS, Verdict, assert_verdict, assert_verdict_past, check_modes, stopped_counts,
+    BACKENDS, Verdict, assert_verdict, assert_verdict_past, check, check_modes, stopped_counts,
+    write_spec,
 };
 
 /// TLC 2026.11.28 passes every ASSUME (exit 0, 1 distinct and 2 generated states)
@@ -78,4 +79,70 @@ PastEnd == SubSeq(Indices, 1, x) = <<>>
             }
         }
     }
+}
+
+/// Tail of a tuple with no stored sequence must reserve capacity for the resulting sequence
+/// and preserve its elements: TLC exits 12 on `Inv` (400-state trace on the 0..399 counter;
+/// 2-state trace on the 0..2 spec) and exits 0 (27 distinct, 244 generated) on the branch/Sum check
+#[test]
+fn tail_of_tuple_without_stored_sequence_preserves_elements() {
+    let small_viol = r"---- MODULE M ----
+EXTENDS Naturals, Sequences
+VARIABLES a, b, c
+Init == a = 0 /\ b = 0 /\ c = 0
+Next == a' \in 0..2 /\ b' \in 0..2 /\ c' = a
+Inv == Head(Tail(<<a, b, c>>)) /= 2
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for backend in BACKENDS {
+        for (mode, (code, v)) in check_modes(small_viol, cfg, &[], backend) {
+            let at = format!("TailTupleSmall {mode}: {v}");
+            assert_eq!(code, Some(12), "{at}");
+            assert_eq!(v["result"], "violation", "{at}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            let last = v["trace"]
+                .as_array()
+                .and_then(|t| t.last())
+                .unwrap_or_else(|| panic!("missing trace: {at}"));
+            assert_eq!(last["vars"]["b"], 2, "{at}");
+        }
+    }
+
+    let counter_viol = r"---- MODULE M ----
+EXTENDS Naturals, Sequences
+VARIABLES a, b, c
+Init == a = 0 /\ b = 0 /\ c = 0
+Next == a' = (a + 1) % 400 /\ b' \in {b, (b + 1) % 300} /\ c' = a % 3
+Inv == Head(Tail(<<c, a, b>>)) /= 399
+====
+";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (counter_spec, counter_cfg) = write_spec(dir.path(), "M", counter_viol, cfg);
+    for backend in BACKENDS {
+        let (code, v) = check(&counter_spec, &counter_cfg, backend, &[]);
+        let at = format!("TailTupleCounter {backend}: {v}");
+        assert_eq!(code, Some(12), "{at}");
+        assert_eq!(v["result"], "violation", "{at}");
+        assert_eq!(v["violation"]["property"], "Inv", "{at}");
+        let trace = v["trace"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing trace: {at}"));
+        assert_eq!(trace.len(), 400, "{at}");
+        assert_eq!(trace.last().unwrap()["vars"]["a"], 399, "{at}");
+    }
+
+    let branch = r"---- MODULE M ----
+EXTENDS Naturals, Sequences
+VARIABLES a, b, c
+RECURSIVE Sum(_)
+Sum(s) == IF s = <<>> THEN 0 ELSE Head(s) + Sum(Tail(s))
+Init == a = 0 /\ b = 0 /\ c = 0
+Next == a' \in 0..2 /\ b' \in 0..2 /\ c' = a
+Inv == /\ (LET t == IF a = 1 THEN <<a>> ELSE Tail(<<a, b, c>>) IN Len(t) \in 1..2)
+       /\ Head(Tail(<<a, b, c>>)) = b
+       /\ Sum(<<a, b, c>>) = a + b + c
+====
+";
+    assert_verdict("TailTupleBranch", branch, cfg, &[], Verdict::Ok(27, 244));
 }

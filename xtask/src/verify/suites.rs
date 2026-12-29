@@ -105,11 +105,14 @@ pub const COMMUNITY_MODULES: Pin = Pin {
     sparse: &["/tests/", "/modules/"],
 };
 
+pub(crate) const COMMUNITY_SHA256: &str =
+    "8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d";
+
 /// The CommunityModules jar released from [`COMMUNITY_MODULES`], with its Java overrides
 const COMMUNITY_MODULES_JAR: PinnedFile = PinnedFile {
     url: "https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps-202612012002.jar",
     file: "third_party/suites/CommunityModules-deps-202612012002.jar",
-    sha256: "8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d",
+    sha256: COMMUNITY_SHA256,
 };
 
 /// The variables CommunityModules' own test target sets for `IOUtilsTests`

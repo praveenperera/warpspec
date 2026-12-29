@@ -91,7 +91,7 @@ impl Lowering<'_> {
                 let table = V::array(warpspec_lir::ir::Ty::Int(Int::U64), hashes)?;
                 Ok(table.index(x.cast(Int::U64)?)?)
             }
-            Rep::Members(elem, _) | Rep::Seq(elem, _) => {
+            Rep::Members(elem, _) => {
                 let n = x.clone().field(0)?;
                 let h = start(b, LIST, n.clone())?;
                 carry(|held| {
@@ -100,12 +100,31 @@ impl Lowering<'_> {
                         add(b, &h, child)
                     })
                 })?;
-                let tag = if matches!(rep, Rep::Seq(..)) {
-                    SEQ
-                } else {
-                    SET
-                };
-                Ok(finish(b, tag, h)?)
+                Ok(finish(b, SET, h)?)
+            }
+            Rep::Seq(elem, spec) => {
+                if let Some(id) = spec.pack {
+                    let pack = self.u.seq_pack(id);
+                    let n = pack.len(&x)?;
+                    let h = start(b, LIST, n.clone())?;
+                    carry(|held| {
+                        b.for_range_val("member", u64v(0), n, |b, i| {
+                            let item = pack.get(b, &x, i)?;
+                            let child = held.hold(self.view_hash(b, item, elem))?;
+                            add(b, &h, child)
+                        })
+                    })?;
+                    return Ok(finish(b, SEQ, h)?);
+                }
+                let n = x.clone().field(0)?;
+                let h = start(b, LIST, n.clone())?;
+                carry(|held| {
+                    b.for_range_val("member", u64v(0), n, |b, i| {
+                        let child = held.hold(self.view_hash(b, x.field(1)?.index(i)?, elem))?;
+                        add(b, &h, child)
+                    })
+                })?;
+                Ok(finish(b, SEQ, h)?)
             }
             Rep::Tuple(parts) => {
                 let h = b.let_val("hash", u64v(mix_u64(LIST ^ parts.len() as u64)))?;

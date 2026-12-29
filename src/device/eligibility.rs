@@ -309,9 +309,6 @@ pub(super) fn dispatch_walks<'a>(
     if let Some(why) = walk_runtime(&ready) {
         return unanswered(Attempt::Uncompiled(why), ready, output);
     }
-    if forced && let Err(why) = probe_device(backend) {
-        return unanswered(Attempt::Declined(why), ready, output);
-    }
     let target = target(cuda);
     let snapshot = match ready.snapshot() {
         Ok(s) => s.clone(),
@@ -577,8 +574,6 @@ pub(super) fn dispatch(
         Attempt::Declined(cpu_only(flag))
     } else if plan.live_spill_ram.is_some() && ready.has_liveness() {
         Attempt::Declined(live_spill())
-    } else if forced && let Err(why) = probe_device(backend) {
-        Attempt::Declined(why)
     } else if !forced && ready.prove_unused::<warpspec_interp::Registers>().is_none() {
         Attempt::Uncompiled(finalizer_registers())
     } else if !forced

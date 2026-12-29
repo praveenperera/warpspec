@@ -5,12 +5,15 @@
 //! record alternatives hold zeros that name no value, and the arena refuses a handle it never
 //! gave out. The way back checks at each part that the value has the form asked for
 
-use warpspec_lir::build::{BlockBuilder, StagedLocal, StagedVal};
+use warpspec_lir::build::{BlockBuilder, BuildError, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, Int, LazySet};
 
 use super::{CoreVal, Ctx, FaultSiteId, LR, Role, bug, carry, u64v};
 use crate::pipeline::core_ir::{ArenaOp, SetOp};
-use crate::pipeline::lower::rep::{Keys, Rep, index};
+use crate::pipeline::lower::arena::discard_buffer;
+use crate::pipeline::lower::compare::same_handle;
+use crate::pipeline::lower::mask::Bits;
+use crate::pipeline::lower::rep::{Keys, Kind, Rep, index};
 
 /// Where a conversion or an operation that fails stops: the site of the check it is, none for a
 /// value no form holds
@@ -70,7 +73,18 @@ impl Ctx<'_> {
             Ok(ArenaFn::MemLazy)
         };
         let f = match op {
-            ArenaOp::Eq => ArenaFn::Eq,
+            ArenaOp::Eq => {
+                let x = b.share("left_handle", xs[0].clone())?;
+                let y = b.share("right_handle", xs[1].clone())?;
+                let equal = b.let_val("equal", same_handle(&x, &y)?)?;
+                carry(|held| {
+                    b.if_then(equal.get().logical_not()?, |b| {
+                        let checked = held.hold(self.arena(b, ArenaFn::Eq, vec![x, y], site))?;
+                        b.assign_local(&equal, checked)
+                    })
+                })?;
+                return Ok(equal.get());
+            }
             ArenaOp::InNatSeq => membership(LazySet::Seq(Box::new(LazySet::Nat)))?,
             ArenaOp::ProductArity(n) => membership(LazySet::Product(vec![LazySet::Any; n]))?,
             ArenaOp::RecordKey => membership(LazySet::Str)?,
@@ -184,38 +198,79 @@ impl Ctx<'_> {
                 })?;
                 Ok(out.get())
             }
-            (Rep::Seq(fe, fcap), Rep::Seq(te, tcap)) => {
-                let len = b.share("len", x.clone().field(0)?)?;
-                if *fcap > *tcap {
-                    self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
+            (Rep::Seq(fe, fspec), Rep::Seq(te, tspec)) => {
+                let u = self.u();
+                let len = match fspec.pack {
+                    Some(fid) => b.share("len", u.seq_pack(fid).len(&x)?)?,
+                    None => b.share("len", x.clone().field(0)?)?,
+                };
+                if fspec.cap > tspec.cap {
+                    self.guard_fail(b, len.clone().le(u64v(u64::from(tspec.cap)))?, None)?;
                 }
-                let out = b.let_val("seq_dst", to.zero(self.u())?)?;
-                b.assign(out.place().field(0)?, len.clone())?;
-                carry(|held| {
-                    b.for_range_val("i", u64v(0), len, |b, i| {
-                        let item = x.clone().field(1)?.index(i.clone())?;
-                        let item = held.hold(self.recast(b, fe, item, te, site))?;
-                        b.assign(out.place().field(1)?.index(i)?, item)
-                    })
-                })?;
+                let out = b.let_val("seq_dst", to.zero(u)?)?;
+                if let Some(tid) = tspec.pack {
+                    let tpack = u.seq_pack(tid);
+                    carry(|held| {
+                        b.for_range_val("i", u64v(0), len, |b, i| {
+                            let item = match fspec.pack {
+                                Some(fid) => u.seq_pack(fid).get(b, &x, i.clone())?,
+                                None => x.clone().field(1)?.index(i.clone())?,
+                            };
+                            let item = held.hold(self.recast(b, fe, item, te, site))?;
+                            if !tpack.elem.always_fits() {
+                                let ok = tpack.elem.fits(&item)?;
+                                held.hold(self.guard_fail(b, ok, None))?;
+                            }
+                            let code = tpack.elem.encode(&item)?;
+                            let updated = tpack.push_raw(b, &out.get(), &i, code)?;
+                            b.assign_local(&out, updated)
+                        })
+                    })?;
+                } else {
+                    b.assign(out.place().field(0)?, len.clone())?;
+                    carry(|held| {
+                        b.for_range_val("i", u64v(0), len, |b, i| {
+                            let item = match fspec.pack {
+                                Some(fid) => u.seq_pack(fid).get(b, &x, i.clone())?,
+                                None => x.clone().field(1)?.index(i.clone())?,
+                            };
+                            let item = held.hold(self.recast(b, fe, item, te, site))?;
+                            b.assign(out.place().field(1)?.index(i)?, item)
+                        })
+                    })?;
+                }
                 Ok(out.get())
             }
-            (Rep::Seq(fe, fcap), Rep::Tuple(ts)) if ts.len() <= *fcap as usize => {
-                self.guard_fail(b, x.clone().field(0)?.eq(u64v(ts.len() as u64))?, site)?;
+            (Rep::Seq(fe, fspec), Rep::Tuple(ts)) if ts.len() <= fspec.cap as usize => {
+                let u = self.u();
+                let len = match fspec.pack {
+                    Some(fid) => u.seq_pack(fid).len(&x)?,
+                    None => x.clone().field(0)?,
+                };
+                self.guard_fail(b, len.eq(u64v(ts.len() as u64))?, site)?;
                 let mut parts = Vec::with_capacity(ts.len());
                 for (i, tr) in ts.iter().enumerate() {
-                    let item = x.clone().field(1)?.index(u64v(i as u64))?;
+                    let item = match fspec.pack {
+                        Some(fid) => u.seq_pack(fid).get_const(b, &x, i)?,
+                        None => x.clone().field(1)?.index(u64v(i as u64))?,
+                    };
                     parts.push(self.recast(b, fe, item, tr, site)?);
                 }
                 Ok(StagedVal::tuple(parts))
             }
-            (Rep::Tuple(rs), Rep::Seq(e, cap)) if rs.len() <= *cap as usize => {
+            (Rep::Tuple(rs), Rep::Seq(e, spec)) if rs.len() <= spec.cap as usize => {
                 let mut parts = Vec::with_capacity(rs.len());
                 for (i, r) in rs.iter().enumerate() {
                     let item = x.clone().field(index(i)?)?;
                     parts.push(self.recast(b, r, item, e, site)?);
                 }
-                Ok(Rep::seq(e, *cap, parts, self.u())?)
+                match spec.pack {
+                    Some(id) => self
+                        .u()
+                        .seq_pack(id)
+                        .pack_elems(b, &parts, &|b, ok| self.guard_fail(b, ok, None)),
+                    None => Ok(Rep::seq(e, spec.cap, parts, self.u())?),
+                }
             }
             _ => {
                 let whole = self.interned(b, from, x)?;
@@ -233,15 +288,36 @@ impl Ctx<'_> {
         x: StagedVal,
     ) -> LR<StagedVal> {
         self.needs_arena()?;
+        self.intern_part(b, rep, x, &[])
+    }
+
+    fn intern_part(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        x: StagedVal,
+        parents: &[StagedLocal],
+    ) -> LR<StagedVal> {
         let u = self.u();
-        let push = |b: &mut BlockBuilder<'_, '_>, out: &StagedLocal, r: &Rep, x: StagedVal| {
-            let part = self.interned(b, r, x)?;
+        let with_buffer = |out: &StagedLocal| {
+            let mut active = parents.to_vec();
+            active.push(out.clone());
+            active
+        };
+        let push = |b: &mut BlockBuilder<'_, '_>, active: &[StagedLocal], r: &Rep, x: StagedVal| {
+            let part = self.intern_part(b, r, x, active)?;
+            let out = active.last().expect("a literal's buffer");
             Ok::<_, super::Stop>(b.arena_stmt(ArenaFn::VecPush, vec![out.get(), part])?)
         };
         match rep {
             Rep::Handle => Ok(x),
-            Rep::Bool => Ok(StagedVal::arena(ArenaFn::Boolean, vec![x])?),
-            Rep::Int => self.arena(b, ArenaFn::Int, vec![x], None),
+            Rep::Bool => {
+                let values = u.values(Kind::Bool);
+                let no = StagedVal::u32(u.handle(&values[0])?);
+                let yes = StagedVal::u32(u.handle(&values[1])?);
+                Ok(StagedVal::select(x, yes, no)?)
+            }
+            Rep::Int => self.intern_call(b, ArenaFn::Int, x, parents),
             Rep::Atom(k) => {
                 let Some(table) = u.handles(Keys::Scalar(*k)) else {
                     return self.l.no("an atom with no handle table");
@@ -251,36 +327,60 @@ impl Ctx<'_> {
             }
             Rep::Set(_) | Rep::Mask(_) | Rep::Members(..) => {
                 let x = b.share("set", x)?;
+                if let Some(handle) = self.small_set_handle(rep, &x)? {
+                    return Ok(handle);
+                }
                 let out = self.buffer(b)?;
+                let active = with_buffer(&out);
                 let elem = self.elem_rep(rep)?;
-                self.each_value(b, rep, &x, &|b, member| push(b, &out, &elem, member))?;
-                self.arena(b, ArenaFn::SetOfVec, vec![out.get()], None)
+                self.each_value(b, rep, &x, &|b, member| push(b, &active, &elem, member))?;
+                self.intern_call(b, ArenaFn::SetOfVec, out.get(), parents)
             }
-            Rep::Seq(e, _) => {
+            Rep::Seq(e, spec) => {
                 let x = b.share("seq", x)?;
                 let out = self.buffer(b)?;
-                carry(|held| {
-                    b.for_range_val("i", u64v(0), x.clone().field(0)?, |b, i| {
-                        held.hold(push(b, &out, e, x.clone().field(1)?.index(i)?))
-                    })
-                })?;
-                self.arena(b, ArenaFn::SeqOfVec, vec![out.get()], None)
+                let active = with_buffer(&out);
+                if let Some(id) = spec.pack {
+                    let pack = u.seq_pack(id);
+                    let len = pack.len(&x)?;
+                    carry(|held| {
+                        b.for_range_val("i", u64v(0), len, |b, i| {
+                            let item = pack.get(b, &x, i)?;
+                            held.hold(push(b, &active, e, item))
+                        })
+                    })?;
+                } else {
+                    carry(|held| {
+                        b.for_range_val("i", u64v(0), x.clone().field(0)?, |b, i| {
+                            held.hold(push(b, &active, e, x.clone().field(1)?.index(i)?))
+                        })
+                    })?;
+                }
+                self.intern_call(b, ArenaFn::SeqOfVec, out.get(), parents)
             }
             Rep::Tuple(rs) => {
-                let out = self.buffer(b)?;
+                let mut parts = Vec::with_capacity(rs.len());
                 for (i, r) in rs.iter().enumerate() {
-                    push(b, &out, r, x.clone().field(index(i)?)?)?;
+                    let part = self.intern_part(b, r, x.clone().field(index(i)?)?, parents)?;
+                    parts.push(b.share("handle", part)?);
                 }
-                self.arena(b, ArenaFn::SeqOfVec, vec![out.get()], None)
+                let out = self.buffer(b)?;
+                for part in parts {
+                    b.arena_stmt(ArenaFn::VecPush, vec![out.get(), part])?;
+                }
+                self.intern_call(b, ArenaFn::SeqOfVec, out.get(), parents)
             }
             Rep::Record(fs) => {
-                let out = self.buffer(b)?;
+                let mut parts = Vec::with_capacity(fs.len());
                 for (i, (name, r)) in fs.iter().enumerate() {
-                    let part = self.interned(b, r, x.clone().field(index(i)?)?)?;
-                    let name = StagedVal::u32(u.field(name)?);
+                    let part = self.intern_part(b, r, x.clone().field(index(i)?)?, parents)?;
+                    parts.push((StagedVal::u32(u.field(name)?), b.share("handle", part)?));
+                }
+                let out = self.buffer(b)?;
+                for (name, part) in parts {
                     b.arena_stmt(ArenaFn::VecPush2, vec![out.get(), name, part])?;
                 }
-                self.arena(b, ArenaFn::RecOfVec, vec![out.get()], None)
+                self.intern_call(b, ArenaFn::RecOfVec, out.get(), parents)
             }
             Rep::Variants(rows) => {
                 let out = b.let_val("whole", StagedVal::u32(0))?;
@@ -289,7 +389,7 @@ impl Ctx<'_> {
                     let payload = x.clone().field(index(tag + 1)?)?;
                     carry(|held| {
                         b.if_then(here, |b| {
-                            let part = held.hold(self.interned(b, row, payload))?;
+                            let part = held.hold(self.intern_part(b, row, payload, parents))?;
                             b.assign_local(&out, part)
                         })
                     })?;
@@ -299,6 +399,7 @@ impl Ctx<'_> {
             Rep::Fun(k, r) => {
                 let x = b.share("fun", x)?;
                 let out = self.buffer(b)?;
+                let active = with_buffer(&out);
                 let n = u.keys(*k).len();
                 if let Some(table) = u.handles(*k) {
                     carry(|held| {
@@ -308,15 +409,78 @@ impl Ctx<'_> {
                             b.if_then(has.ne(u64v(0))?, |b| {
                                 let key = b.const_val(&table)?.index(i.clone())?;
                                 let part = x.clone().field(1)?.index(i)?;
-                                let part = held.hold(self.interned(b, r, part))?;
+                                let part = held.hold(self.intern_part(b, r, part, &active))?;
                                 b.arena_stmt(ArenaFn::VecPush2, vec![out.get(), key, part])
                             })
                         })
                     })?;
                 }
-                self.arena(b, ArenaFn::FunOfVec, vec![out.get()], None)
+                self.intern_call(b, ArenaFn::FunOfVec, out.get(), parents)
             }
         }
+    }
+
+    /// Read a small closed set's seeded handle directly from the packed mask.
+    fn small_set_handle(&self, rep: &Rep, x: &StagedVal) -> LR<Option<StagedVal>> {
+        let u = self.u();
+        let members = match rep {
+            Rep::Set(k) => u.values(*k),
+            Rep::Mask(id) => u.universe(*id).values(),
+            Rep::Handle
+            | Rep::Bool
+            | Rep::Int
+            | Rep::Atom(_)
+            | Rep::Members(..)
+            | Rep::Tuple(_)
+            | Rep::Record(_)
+            | Rep::Variants(_)
+            | Rep::Fun(..)
+            | Rep::Seq(..) => return Ok(None),
+        };
+        let Some(seed) = &u.seed else {
+            return bug("set interning without an arena");
+        };
+        let handles = seed
+            .borrow_mut()
+            .small_sets(self.l.tree, members)
+            .map_err(|e| BuildError::InvalidLayout(e.to_string()))?;
+        let Some(handles) = handles else {
+            return Ok(None);
+        };
+        let Some(bits) = Bits::of(rep, x, u)? else {
+            return bug("a packed set without its mask");
+        };
+        let mut handle = StagedVal::u32(handles[0]);
+        let bits = &bits.words()[0];
+        for (i, &h) in handles.iter().enumerate().skip(1) {
+            handle =
+                StagedVal::select(bits.clone().eq(u64v(i as u64))?, StagedVal::u32(h), handle)?;
+        }
+        Ok(Some(handle))
+    }
+
+    /// A consuming call has already released its own buffer when it reports failure.
+    /// Unwind the enclosing buffers before leaving the generated walk.
+    fn intern_call(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        op: ArenaFn,
+        arg: StagedVal,
+        parents: &[StagedLocal],
+    ) -> LR<StagedVal> {
+        if parents.is_empty() {
+            return self.arena(b, op, vec![arg], None);
+        }
+        let result = b.let_val("arena", StagedVal::arena(op, vec![arg])?)?;
+        carry(|held| {
+            b.guard(result.get().field(1)?, |b| {
+                for parent in parents.iter().rev() {
+                    discard_buffer(b, parent.get())?;
+                }
+                held.hold(self.fail(b, None))
+            })
+        })?;
+        Ok(result.get().field(0)?)
     }
 
     /// A new buffer of handles, which one call that takes it consumes
@@ -353,16 +517,29 @@ impl Ctx<'_> {
                 })?;
                 Ok(out.get())
             }
-            Rep::Seq(e, cap) => {
+            Rep::Seq(e, spec) => {
                 let out = b.let_val("seq", rep.zero(u)?)?;
                 let xs = self.arena(b, ArenaFn::Elems, vec![x], site)?;
                 let n = xs.clone().field(1)?;
-                self.guard_fail(b, n.clone().le(u64v(u64::from(*cap)))?, None)?;
-                b.assign(out.place().field(0)?, n)?;
-                self.each_at(b, xs, &|b, i, x| {
-                    let x = self.typed(b, x, e, site)?;
-                    Ok(b.assign(out.place().field(1)?.index(i)?, x)?)
-                })?;
+                self.guard_fail(b, n.clone().le(u64v(u64::from(spec.cap)))?, None)?;
+                if let Some(id) = spec.pack {
+                    let pack = u.seq_pack(id);
+                    self.each_at(b, xs, &|b, i, x| {
+                        let x = self.typed(b, x, e, site)?;
+                        if !pack.elem.always_fits() {
+                            self.guard_fail(b, pack.elem.fits(&x)?, None)?;
+                        }
+                        let code = pack.elem.encode(&x)?;
+                        let updated = pack.push_raw(b, &out.get(), &i, code)?;
+                        Ok(b.assign_local(&out, updated)?)
+                    })?;
+                } else {
+                    b.assign(out.place().field(0)?, n)?;
+                    self.each_at(b, xs, &|b, i, x| {
+                        let x = self.typed(b, x, e, site)?;
+                        Ok(b.assign(out.place().field(1)?.index(i)?, x)?)
+                    })?;
+                }
                 Ok(out.get())
             }
             Rep::Tuple(rs) => {

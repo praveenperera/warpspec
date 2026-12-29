@@ -256,8 +256,12 @@ fn check_search_string_trace(body: &str, cfg: &str, first: Value, last: Value) {
         assert_eq!(out.status.code(), Some(1), "{v}");
         assert_eq!(v["result"], "stopped");
         assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
-        assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
-        assert_eq!(v["gpu_ineligible"]["blockers"][0]["kind"], "device", "{v}");
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        assert_eq!(
+            v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
+            "{v}"
+        );
         for field in [
             "model",
             "device",

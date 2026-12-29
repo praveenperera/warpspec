@@ -16,7 +16,7 @@ pub(crate) use warpspec_sema::level::{Level, LevelSemantics};
 
 use crate::eval::{Binding, Closure, Env, lookup};
 use warpspec_sema::hir::{
-    BuiltinId, Expr, ExprId, ExprKind, LetGroup, LocalSlot, OpDef, OpId, PathEl,
+    BuiltinId, Expr, ExprId, ExprKind, LetDef, LetGroup, LocalSlot, OpDef, OpId, PathEl,
 };
 
 /// What the run's frames beneath a walked expression are to the level rules
@@ -216,7 +216,7 @@ impl<'p> IrLevels<'p> {
     /// called with `args` from `c`
     fn let_call(
         &self,
-        d: &'p warpspec_sema::hir::LetDef,
+        d: &'p LetDef,
         home: Ctx<'p>,
         around: Scope,
         args: &'p [Expr],
@@ -244,7 +244,7 @@ impl<'p> IrLevels<'p> {
     }
 
     /// What slot `s` of `c` read as a value is
-    fn local(&self, s: LocalSlot, c: &Ctx<'p>) -> Form<Node<'p>, Key> {
+    fn local(&self, s: LocalSlot, c: &Ctx<'p>, sem: LevelSemantics) -> Form<Node<'p>, Key> {
         // what a name stands for is read in one scope at every reference to it, so its level
         // is kept for that scope: a chain of LET definitions each naming the one before twice
         // is walked once per definition, not once per path through the chain
@@ -258,6 +258,16 @@ impl<'p> IrLevels<'p> {
                 by_args: false,
             }),
         };
+        let definition = |d: &'p LetDef, home: &Ctx<'p>, around| {
+            if !d.params.is_empty() && sem == LevelSemantics::TlcBound {
+                return Form::Constant;
+            }
+            lazy(
+                &d.body,
+                home.bound(self, usize::from(!d.params.is_empty())),
+                around,
+            )
+        };
         if let Some(k) = c.frame(s.depth) {
             return match k {
                 Kind::Bound => Form::Constant,
@@ -265,24 +275,17 @@ impl<'p> IrLevels<'p> {
                     Some(x) => lazy(x, caller.clone(), caller.scope()),
                     None => Form::Constant,
                 },
-                Kind::Let(g, before) => {
-                    let d = &g.defs[s.idx as usize];
-                    if d.params.is_empty() {
-                        lazy(
-                            &d.body,
-                            before.push(self, Kind::Let(g, before.clone())),
-                            before.scope(),
-                        )
-                    } else {
-                        Form::Constant
-                    }
-                }
+                Kind::Let(g, before) => definition(
+                    &g.defs[s.idx as usize],
+                    &before.push(self, Kind::Let(g, before.clone())),
+                    before.scope(),
+                ),
                 Kind::LetTlc(g, before) => {
                     let d = &g.defs[s.idx as usize];
-                    if d.body.let_private && d.params.is_empty() {
-                        lazy(
-                            &d.body,
-                            before.push(self, Kind::LetTlc(g, before.clone())),
+                    if d.body.let_private {
+                        definition(
+                            d,
+                            &before.push(self, Kind::LetTlc(g, before.clone())),
                             before.scope(),
                         )
                     } else {
@@ -302,12 +305,27 @@ impl<'p> IrLevels<'p> {
                 let scope = at.scope();
                 lazy(x, at, scope)
             }
-            Binding::Let(d, ..) if d.params.is_empty() => {
-                let at = Ctx::new(&Some(frame.clone()));
-                let scope = at.scope();
-                lazy(&d.body, at, scope)
+            Binding::Let(d, ..) => {
+                let home = Ctx::new(&Some(frame.clone()));
+                definition(d, &home, home.scope())
             }
-            _ => Form::Constant,
+            Binding::Op(op) if self.outer == Outer::Bound && sem == LevelSemantics::SanyLexical => {
+                match op {
+                    Closure::Global(id) => self.form(&Node::Op(*id), sem),
+                    Closure::Let(d, f) => {
+                        let home = Ctx::new(&Some(f.clone()));
+                        definition(d, &home, home.scope())
+                    }
+                    Closure::Lambda(l, e) => {
+                        let home = Ctx::new(e);
+                        lazy(&l.body, home.push(self, Kind::Bound), home.scope())
+                    }
+                    Closure::Undefined => Form::Constant,
+                }
+            }
+            Binding::Val(_) | Binding::Op(_) | Binding::Thunk(..) | Binding::Arg(..) => {
+                Form::Constant
+            }
         }
     }
 
@@ -414,7 +432,7 @@ impl<'p> LevelHost for IrLevels<'p> {
             | ExprKind::EvalError(_)
             | ExprKind::Unsupported(_) => Form::Constant,
             ExprKind::Var(_) | ExprKind::Fresh(_) => Form::Variable,
-            ExprKind::Local(s) => self.local(*s, c),
+            ExprKind::Local(s) => self.local(*s, c, sem),
             ExprKind::CallLocal(s, args) => self.call_local(*s, args, c, sem),
             ExprKind::Primed(_) => Form::Action(Vec::new()),
             ExprKind::Prime(x) | ExprKind::Unchanged(x) => Form::Action(vec![at(x)]),

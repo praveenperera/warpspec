@@ -255,3 +255,77 @@ fn continued_replay_does_not_apply_a_level_limit_to_the_whole_graph() {
         assert_eq!(events[0]["trace"], v["trace"], "{backend}: {v}");
     }
 }
+
+#[test]
+fn overlapping_rows_fail_on_the_first_discovery_past_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill = dir.path().join("spill");
+    for (name, width, parent, bad, generated, distinct, row_slots) in [
+        ("Split", 284, 40, 14250, 5316, 4536, 330),
+        ("Single", 1, 1, 10350, 353, 353, 350),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                r"---- MODULE {name} ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \/ x = 0 /\ x' \in 1..{width}
+        \/ x \in 1..{width} /\ \E k \in 0..(IF x = {parent} THEN 399 ELSE 119) : x' = 10000 + (x-1)*100 + k
+Inv == x < {bad}
+====
+"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        let trace = [json!({"x":0}), json!({"x":parent}), json!({"x":bad})];
+        for (slots, storage) in [
+            (distinct - 1, &[][..]),
+            (distinct - width - 2, &["--compact", "1024"]),
+            (
+                row_slots,
+                &[
+                    "--compact",
+                    "1024",
+                    "--spill",
+                    arg(&spill),
+                    "--spill-ram",
+                    "0",
+                ],
+            ),
+        ] {
+            for threads in ["1", "4"] {
+                for limit in ["2", "3"] {
+                    let mut flags = [
+                        "--threads",
+                        threads,
+                        "--trace-limit",
+                        limit,
+                        "--slots",
+                        &slots.to_string(),
+                    ]
+                    .map(String::from)
+                    .to_vec();
+                    flags.extend(storage.iter().copied().map(String::from));
+                    let (code, v) = check(&tla, &cfg, "jit", &flags);
+                    let at = format!("{name} {flags:?}");
+                    assert_eq!(code, Some(12), "{at}: {v}");
+                    assert_eq!(v["result"], "violation", "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                    assert_eq!(stopped_counts(&v), (distinct, generated, 3), "{at}: {v}");
+                    if threads == "1" || width == 1 {
+                        assert_eq!(v["workers_ran"], 1, "{at}: {v}");
+                        assert_eq!(v["parallel_batches"], 0, "{at}: {v}");
+                    }
+                    if limit == "3" {
+                        assert_report(&at, code, v, &Tlc::Violated("Inv", &trace));
+                    } else {
+                        assert!(v["trace"].is_null(), "{at}: {v}");
+                    }
+                }
+            }
+        }
+    }
+}

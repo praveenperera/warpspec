@@ -13,8 +13,8 @@
 //! The cfg's PROPERTIES are checked on the walks too, unless `--skip-liveness`. For each
 //! successor Next generates, kept or pruned, the walk checks its invariants and then its
 //! `[][A]_v` conjuncts in generation order, stopping at the first failure as TLC's simulator
-//! does; initial-state predicates are left unchecked, as TLC's simulator leaves them unchecked;
-//! and each temporal check, fairness included, runs on each behavior that ends, over the graph
+//! does. Initial predicates run on the retained batch after all invariants and constraints.
+//! Each temporal check, fairness included, runs on each behavior that ends, over the graph
 //! of its states and steps with every state stuttering, as TLC's simulator checks a trace. None
 //! of them draws, so the behaviors a seed walks do not depend on the PROPERTIES
 //!
@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use crate::check_err;
 use crate::check_order::{
-    ActionFail, PrunedCheck, check_post_init_stop, check_pre_init_eval, deadlock_on_simulation,
+    ActionFail, CheckMode, PrunedCheck, check_post_init_stop, check_pre_init_eval, deadlock_on_simulation,
     eval_action_props, overflow_generated_at, pruned_burst_first_gen,
 };
 use crate::generated::{Cause, GenArgs, GenSink, OverflowAction, Raised, RaisedOn, SPEC_ERRORS, Spec, Stopped};
@@ -943,9 +943,6 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
     let live = &P::meta().live;
     let props = live.on && !args.skip_liveness;
-    if props && live.checks.windows(2).any(|w| w[0].0 != w[1].0) {
-        bail!("simulation with multiple temporal properties needs TLC’s joint violation report");
-    }
     // the bound is read once, as every behavior's product is small and checked many times
     let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::auto(None)?) } else { None };
     let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, live: spill.as_ref(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth, refuse_draws: sim.refuse_draws, generate };
@@ -974,17 +971,13 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
         })
     };
 
-    // TLC checks every initial state in Init's order before it walks from any, so a failing
-    // one stops the run whatever the seed, the CONSTRAINT's pruned ones and each state of a
-    // SYMMETRY or VIEW class included; TLC's simulator leaves initial-state PROPERTY
-    // predicates unchecked
+    let mode = if generate { CheckMode::Generate } else { CheckMode::Simulate };
     crate::rt::set_thread_level(Some(0));
     let item_end = |item: crate::init_order::Item| match item {
         crate::init_order::Item::Kept(i) => (vec![P::init()[i]], End::Kept),
         crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
     };
-    // TLC's simulator scans every initial state's invariants first, its effects running
-    if let Some(stop) = crate::init_order::simulator_safety::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
+    if let Some(stop) = crate::init_order::simulator_safety::<P>(mode, trace::PrunedChecks::Checked) {
         let (states, end) = item_end(stop.item);
         let f = Failure {
             trace_id: 0,
@@ -1001,6 +994,16 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     crate::rt::started();
     // a CONSTRAINT or VIEW error on a later initial state stops once earlier ones are checked
     check_post_init_stop::<P>()?;
+    if props && let Some((state, k)) = crate::init_order::simulator_property::<P>(mode)? {
+        let f = Failure {
+            trace_id: 0,
+            fault: Fault::Property(PropertyKind::Initial, k),
+            states: vec![state],
+            end: End::Kept,
+            regs: Vec::new(),
+        };
+        return finish::<P>(f, true, traced, summary(&Tally::default(), None));
+    }
 
     // TLC stops on an Init no state satisfies, and a pass over no behavior would claim too much
     if P::init().is_empty() {
@@ -1008,6 +1011,9 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
         bail!("no initial state satisfies Init and the CONSTRAINT, so {flag} has no behavior to walk");
     }
 
+    if props && live.checks.windows(2).any(|w| w[0].0 != w[1].0) {
+        bail!("simulation with multiple temporal properties needs TLC’s joint violation report");
+    }
     // TLC checks every concrete initial state before LiveCheck.checkTrace uses
     // symmetry fingerprints. Our behavior checker compares concrete states
     if plan.live.is_some() && P::meta().symmetry {
@@ -1235,6 +1241,32 @@ mod tests {
         let e = crate::generated::with_spec_64::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads: 2, sim: &sim }).and_then(|r| r).expect_err("a draw is refused");
         assert!(e.downcast_ref::<Stopped>().is_none(), "{e:#}");
         format!("{e:#}")
+    }
+
+    #[test]
+    fn walks_check_initial_properties_only_on_retained_states() {
+        use crate::bfs::test_support::args;
+        use crate::generated::{init_prop_error, init_prop_error_pruned, live_counter_init};
+
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let sim = SimArgs { num_traces: 1, depth: 1, seed: Some(1), replay: None, refuse_draws: false };
+        for generate in [false, true] {
+            let v = run_with_mode::<live_counter_init::Params>(&args("live_counter_init"), 1, &sim, generate).unwrap();
+            assert_eq!(v["status"], "property_violated");
+            assert_eq!(v["kind"], "initial");
+            assert_eq!(v["trace"][0]["vars"]["x"], 0);
+            assert_eq!(v["simulation"]["states_generated"], 1);
+            assert_eq!(v["simulation"]["traces_completed"], 0);
+
+            let err = run_with_mode::<init_prop_error::Params>(&args("init_prop_error"), 1, &sim, generate).unwrap_err();
+            let stop = err.downcast_ref::<crate::HostStop>().unwrap();
+            assert_eq!(stop.reason, warpspec_abi::StopReason::LivenessAtomError);
+            assert!(stop.initial);
+
+            let v = run_with_mode::<init_prop_error_pruned::Params>(&args("init_prop_error_pruned"), 1, &sim, generate).unwrap();
+            assert_eq!(v["simulation"]["states_generated"], 4);
+            assert_eq!(v["simulation"]["traces_completed"], 1);
+        }
     }
 
     #[test]

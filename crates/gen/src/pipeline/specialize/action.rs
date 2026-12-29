@@ -39,7 +39,8 @@ use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
     Binding, DeclineReason, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder,
-    WitnessUnion, WitnessValue, judge_prefix, prefix, sorts, static_bool, too_large, unsupported,
+    WitnessUnion, WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large,
+    unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
@@ -71,6 +72,16 @@ pub(super) enum Cont<'a> {
     /// The end of the body of a universal action, which found this many variables assigned
     Passed(usize),
     Then(&'a Expr, Env<'a>, Rc<Cont<'a>>),
+    /// The rest of a wide interval after the first member
+    ForallTail {
+        binds: &'a [Bind],
+        body: &'a Expr,
+        env: Env<'a>,
+        first: i32,
+        last: i32,
+        site: ExprId,
+        next: Rc<Cont<'a>>,
+    },
     /// The part of `<<A>>_v` after A: v has another value in the successor, as far as the path
     /// has assigned it, than in the current state
     Changed(&'a Expr, Env<'a>, Rc<Cont<'a>>),
@@ -118,6 +129,7 @@ impl<'a> Cont<'a> {
                 Self::Done => return true,
                 Self::Found | Self::Passed(_) => return false,
                 Self::Then(_, _, rest)
+                | Self::ForallTail { next: rest, .. }
                 | Self::Changed(_, _, rest)
                 | Self::Unchanged(_, _, _, rest) => at = rest,
             }
@@ -134,6 +146,11 @@ pub(super) enum Same<'a> {
     Apart(VarId, &'a Expr, Env<'a>),
     /// An expression TLC compares with its primed value
     Whole(&'a Expr, Env<'a>),
+}
+
+enum ForallDomains {
+    Unordered(Vec<Domain>),
+    IntervalTail { first: i32, last: i32 },
 }
 
 const ALIAS_DEPTH: u32 = warpspec_sema::MAX_UNFOLD_DEPTH;
@@ -324,9 +341,7 @@ impl<'a> Spec<'a> {
             Cont::Found => Ok(Action::Found),
             Cont::Passed(n) => match st.primed.iter().flatten().count() == *n {
                 true => Ok(Action::Found),
-                false => {
-                    unsupported("a universal action that assigns, over a set known at run time")
-                }
+                false => unsupported("a new assignment inside a universal action loop"),
             },
             Cont::Changed(v, env, rest) => {
                 let same = self.action_comparison(v, env, &st)?;
@@ -334,6 +349,28 @@ impl<'a> Spec<'a> {
                 self.guarded(changed, rest.clone(), st)
             }
             Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
+            Cont::ForallTail {
+                binds,
+                body,
+                env,
+                first,
+                last,
+                site,
+                next,
+            } => self.forall_loop(
+                (
+                    binds,
+                    ForallDomains::IntervalTail {
+                        first: *first,
+                        last: *last,
+                    },
+                ),
+                body,
+                env,
+                next.clone(),
+                st,
+                Some(*site),
+            ),
             Cont::Unchanged(parts, at, e, rest) => {
                 self.unchanged(parts.clone(), *at, e, rest.clone(), st)
             }
@@ -900,7 +937,33 @@ impl<'a> Spec<'a> {
                 .collect()
         };
         let Some(statics) = static_domains(&domains) else {
-            return self.forall_loop((binds, domains), body, env, k, st, id);
+            if let ([bind], [Domain::Interval { lo, hi }]) = (binds, domains.as_slice())
+                && !bind.tuple
+                && let (Some(first), Some(last)) = (static_int(lo), static_int(hi))
+                && first < last
+            {
+                // Walk the first member as an action so each path carries its assignments
+                // into the tail and then into the rest of the original continuation.
+                let benv = self.bind_context(binds, &[self.tree.int(first)], env, id)?;
+                let tail = Rc::new(Cont::ForallTail {
+                    binds,
+                    body,
+                    env: env.clone(),
+                    first,
+                    last,
+                    site: e.id(),
+                    next: k,
+                });
+                return self.act(body, &benv, tail, st);
+            }
+            return self.forall_loop(
+                (binds, ForallDomains::Unordered(domains)),
+                body,
+                env,
+                k,
+                st,
+                id,
+            );
         };
         let contexts = self.contexts(&statics)?;
         let mut envs = Vec::with_capacity(contexts.len());
@@ -936,13 +999,12 @@ impl<'a> Spec<'a> {
         self.next_conj(k, st)
     }
 
-    /// `\A` over sets known only at run time, for a body that assigns no variable. Each way it
-    /// has of holding for every member is a path of its own, and as all of them give one
-    /// successor, the rest runs as often as there are ways. TLC walks the members in another
-    /// order, so an error in one is not known to be reached
+    /// A universal action loop tests members with the assignments already made. A single
+    /// path per member can stop at the first false test. With multiple paths, count only
+    /// where reordering the paths cannot change a reported error or effect.
     fn forall_loop(
         &mut self,
-        (binds, domains): (&'a [Bind], Vec<Domain>),
+        (binds, domains): (&'a [Bind], ForallDomains),
         body: &'a Expr,
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
@@ -952,9 +1014,24 @@ impl<'a> Spec<'a> {
         if !st.mode.action() {
             return unsupported("a universal action over a set known only at run time in Init");
         }
+        let (domains, reversed) = match domains {
+            ForallDomains::Unordered(domains) => (domains, false),
+            ForallDomains::IntervalTail { first, last } => {
+                // Complementing both endpoints reverses the interval. The first member
+                // is already walked, and first < last ensures first + 1 fits.
+                let lo = CoreVal::Static(self.tree.int(!last));
+                let hi = CoreVal::Static(self.tree.int(!(first + 1)));
+                (vec![Domain::Interval { lo, hi }], true)
+            }
+        };
         let assigned = |st: &St<'a>| st.primed.iter().flatten().count();
         let done = Rc::new(Cont::Passed(assigned(&st)));
-        let passes = |s: &mut Self, members: Vec<CoreVal>| {
+        let passes = |s: &mut Self, mut members: Vec<CoreVal>| {
+            if reversed {
+                let minus_one = CoreVal::Static(s.tree.int(-1));
+                let reverse = CoreExpr::Binary(CoreBinOp::Sub, minus_one, members[0].clone());
+                members[0] = s.bind(reverse, Sort::Int);
+            }
             let benv = s.bind_members(binds, members, env, id)?;
             s.region(|s| s.act(body, &benv, done.clone(), st.clone()))
         };
@@ -963,7 +1040,7 @@ impl<'a> Spec<'a> {
             let (_, members) = s.plan(domains.clone());
             s.looped(|s| passes(s, members)).map(|a| one_path(&a))
         })?;
-        let ways = self.order_free(false, id, |s| {
+        let ways = self.order_free(reversed && single, id, |s| {
             let (plan, members) = s.plan(domains);
             if single {
                 let acc = s.b.fresh_temp(Sort::Bool);

@@ -1,6 +1,6 @@
 [package]
 name = "warpspec-cuda"
-description = "CUDA C++ BFS backend for warpspec: models compiled in-process with NVRTC, no per-spec rustc"
+description = "WarpSpec CUDA backend for BFS, liveness and simulation, with direct PTX by default and optional NVRTC compilation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -364,6 +364,34 @@ pub(crate) fn raised_name(fault: Option<Fault>) -> Option<RaisedKind> {
     crate::generated::Raised::of(fault).map(crate::generated::Raised::kind)
 }
 
+pub(crate) enum PredicateFault {
+    Raised(Option<RaisedKind>),
+    Trap(Option<warpspec_abi::TrapReason>),
+}
+
+impl From<Option<Fault>> for PredicateFault {
+    fn from(fault: Option<Fault>) -> Self {
+        match fault {
+            Some(Fault::Overflow) => Self::Trap(None),
+            Some(Fault::Trap(reason)) => Self::Trap(Some(reason)),
+            other => Self::Raised(raised_name(other)),
+        }
+    }
+}
+
+impl PredicateFault {
+    pub(crate) fn initial<P: Spec>(s: &P::St, code: u32) -> Self {
+        AtomRaised { on: AtomOn::State(*s), code }.fault::<P>().into()
+    }
+
+    pub(crate) fn raised<P: Spec>(self, base: usize, code: u32) -> Result<Option<RaisedKind>> {
+        match self {
+            Self::Raised(raised) => Ok(raised),
+            Self::Trap(reason) => Err(atom_trap_stop::<P>(base, code, reason)),
+        }
+    }
+}
+
 /// The name of the liveness atom `code` (1-based) past the first `base` atoms.
 pub(crate) fn atom_name<P: Spec>(base: usize, code: u32) -> &'static str {
     P::meta()
@@ -1048,16 +1076,32 @@ pub fn check_init_safety<P: Spec>() -> Option<Stop<Safety>> {
 /// Checks Init's states in TLC's simulator order: invariants before `CONSTRAINT` effects,
 /// checking every kept state (even duplicates under `SYMMETRY`).
 pub fn simulator_init_safety<P: Spec>(
+    mode: CheckMode,
     checks: PrunedChecks,
-    candidates: Candidates,
 ) -> Option<Stop<Safety>> {
-    walk_init::<P, _>(
-        checks,
-        candidates,
-        CheckMode::Simulate,
-        kept_safety::<P>,
-        pruned_safety,
-    )
+    walk_init::<P, _>(checks, Candidates::Every, mode, kept_safety::<P>, pruned_safety)
+}
+
+/// First retained state and initial predicate it violates, after all Init effects.
+pub fn simulator_init_property<P: Spec>(mode: CheckMode) -> Result<Option<(P::St, usize)>> {
+    let live = &P::meta().live;
+    if !mode.retained_init_properties() || live.init.is_empty() {
+        return Ok(None);
+    }
+    let mut bits = vec![0u64; crate::fair::words(live.state_atoms)];
+    crate::rt::rehearse(|| {
+        for s in P::init() {
+            match eval_init_props::<P>(s, &mut bits) {
+                InitPropCheck::Holds => {}
+                InitPropCheck::Violated(k) => return Ok(Some((*s, k))),
+                InitPropCheck::Error(code) => {
+                    PredicateFault::initial::<P>(s, code).raised::<P>(0, code)?;
+                    atom_error::<P>(0, code, true)?;
+                }
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// Checks Init's states in TLC's order with effects rehearsed (no lasting side effects).
@@ -2223,7 +2267,7 @@ mod tests {
                     fair: &[],
                     init: &[("InitP", 0), ("InitQ", 1)],
                     action: &[("ActP", 0), ("ActQ", 1)],
-                    checks: &[],
+                    checks: &[("EventuallyP", &[], &[]), ("EventuallyQ", &[], &[])],
                     tableau: None,
                     solutions: &[],
                     safety_sinks: &[],
@@ -2460,6 +2504,21 @@ mod tests {
     }
 
     #[test]
+    fn simulation_reports_init_failure_before_multiple_temporal_properties() {
+        use crate::generated::{Simulate, Stopped, WithModel};
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let mut args = crate::bfs::test_support::args("mock_check_order");
+        args.trace.no_trace = true;
+        let sim = crate::simulate::SimArgs { num_traces: 1, depth: 1, seed: Some(1), replay: None, refuse_draws: false };
+        let err = Simulate { args: &args, threads: 1, sim: &sim }.run::<MockModel>().unwrap_err();
+        let stop = err.downcast::<Stopped>().expect("initial invariant failure");
+        assert!(matches!(stop.cause, Cause::Invariant { code: 2, failure: InvFailure::Violated("InvB") }));
+        let summary = stop.summary.unwrap();
+        assert_eq!(summary["simulation"]["states_generated"], 4);
+        assert_eq!(summary["simulation"]["traces_completed"], 0);
+    }
+
+    #[test]
     fn init_order_interleaves_pruned_and_kept_and_respects_symmetry_candidates() {
         let _runtime = crate::rt::test_support::runtime_alone();
         // Place 0 is Pruned(0) failing InvB (code 2), which precedes Kept(0) at place 1.
@@ -2482,7 +2541,7 @@ mod tests {
         // - Candidates::Every (simulator) checks Kept(1) ([11], place 2) even though its orbit
         //   matches Kept(0), so it fails earlier at place 2!
         let every_stop =
-            simulator_init_safety::<MockModel>(PrunedChecks::Unchecked, Candidates::Every)
+            simulator_init_safety::<MockModel>(CheckMode::Simulate, PrunedChecks::Unchecked)
                 .expect("simulator checks every initial state");
         assert_eq!(every_stop.at, 2);
         assert_eq!(every_stop.item, Item::Kept(1));

@@ -691,14 +691,24 @@ impl Visit<'_> {
                 }
                 Self::close(b)
             }
-            Rep::Seq(e, cap) => {
+            Rep::Seq(e, spec) => {
                 Self::open(b, warpspec_abi::KIND_SEQ)?;
-                let n = b.let_val("len", x.clone().field(0)?)?;
-                let elems = b.share("elements", x.field(1)?)?;
-                for j in 0..u64::from(*cap) {
-                    let elem = elems.clone().index(u64v(j))?;
-                    let shown = u64v(j).lt(n.get())?;
-                    carry(|held| b.if_then(shown, |b| held.hold(self.rep(b, elem, e))))?;
+                if let Some(id) = spec.pack {
+                    let pack = u.seq_pack(id);
+                    let n = b.let_val("len", pack.len(&x)?)?;
+                    for j in 0..spec.cap as usize {
+                        let elem = pack.get_const(b, &x, j)?;
+                        let shown = u64v(j as u64).lt(n.get())?;
+                        carry(|held| b.if_then(shown, |b| held.hold(self.rep(b, elem, e))))?;
+                    }
+                } else {
+                    let n = b.let_val("len", x.clone().field(0)?)?;
+                    let elems = b.share("elements", x.field(1)?)?;
+                    for j in 0..u64::from(spec.cap) {
+                        let elem = elems.clone().index(u64v(j))?;
+                        let shown = u64v(j).lt(n.get())?;
+                        carry(|held| b.if_then(shown, |b| held.hold(self.rep(b, elem, e))))?;
+                    }
                 }
                 Self::close(b)
             }

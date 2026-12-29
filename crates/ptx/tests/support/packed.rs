@@ -286,7 +286,7 @@ struct Catalog {
 // models checked beside those in `model/gen`; `source` finds each one's spec and config.
 // `wide_fork` is omitted because without fork-count collapsing its 2^30 copies exceed the
 // simulator's fuel budget; `trace_sim` tests the fork-overflow ABI via a verified LIR module
-const FIXTURES: [&str; 25] = [
+const FIXTURES: [&str; 26] = [
     "abi_faults",
     "cdot_sites",
     "generated_site",
@@ -302,11 +302,13 @@ const FIXTURES: [&str; 25] = [
     "normalized_fn",
     "ordered_cut",
     "ordered_trace",
+    "packed_queue",
     "pruned_cup",
     "pruned_family",
     "pruning_fault",
     "runtime_effect",
     "sim_pruned_copies",
+    "sym_bitset_wide",
     "variant_msgs",
     "varying_domain",
     "view_eval_error",
@@ -406,11 +408,13 @@ fn catalog() -> &'static Catalog {
             "module_fault",
             "ordered_cut",
             "ordered_trace",
+            "packed_queue",
             "pruned_cup",
             "pruned_family",
             "pruning_fault",
             "runtime_effect",
             "sim_pruned_copies",
+            "sym_bitset_wide",
             "view_eval_error",
             "view_init_error",
             "view_record",
@@ -481,8 +485,7 @@ const EXPECTED_VERDICT_DECLINED: [&str; 11] = [
     "varying_domain",
 ];
 
-const EXPECTED_PROBE_DECLINED: [&str; 5] = [
-    "lm_n4c3",
+const EXPECTED_PROBE_DECLINED: [&str; 4] = [
     "membership_guards",
     "normalized_fn",
     "variant_msgs",
