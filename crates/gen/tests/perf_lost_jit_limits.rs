@@ -1,0 +1,142 @@
+//! Bounded specialization must preserve initial rows and successor multiplicities.
+
+#[path = "support/parity.rs"]
+mod parity;
+
+use parity::{Case, on_checker_stack};
+use warpspec_cranelift::{CompiledModel, LiveModel, bfs};
+use warpspec_gen::pipeline::control::{ControlledError, Unbounded};
+use warpspec_gen::pipeline::lower::LowerError;
+use warpspec_gen::pipeline::{CompiledPackage, DeclineReason};
+use warpspec_lir::budget::NODE_LIMIT;
+use warpspec_lir::ir::Liveness;
+use warpspec_lir::opt::node_counts;
+
+fn check(case: Case, initial: u64, generated: u64, distinct: u64, depth: u64) -> CompiledPackage {
+    let pkg = case.compile_under(&Unbounded).unwrap();
+    let lir = pkg.lir().unwrap();
+    let (exprs, stmts) = node_counts(lir.module());
+    assert!(
+        exprs + stmts < 10_000,
+        "{exprs} expressions, {stmts} statements"
+    );
+    assert_eq!(lir.meta.init_generated, initial);
+    let jit = CompiledModel::compile(lir).unwrap();
+    assert_eq!(
+        bfs::search(&jit),
+        bfs::Counts {
+            generated,
+            distinct,
+            depth,
+            stop: None
+        }
+    );
+    pkg
+}
+
+#[test]
+fn two_function_spaces_keep_the_temporal_checks() {
+    on_checker_stack(|| {
+        let case = Case::new(
+            "Fan",
+            r"EXTENDS Naturals
+VARIABLES a, b, p
+Nodes == 0..6
+vars == <<a,b,p>>
+Init == a \in [Nodes -> BOOLEAN] /\ b \in [Nodes -> BOOLEAN] /\ p \in Nodes
+Next == UNCHANGED vars
+Liveness == []<>(p \in Nodes)
+Stable == [][p' = p]_vars
+Spec == Init /\ [][Next]_vars",
+            "SPECIFICATION Spec\nPROPERTIES Liveness Stable\n",
+        );
+        // Seven token positions per pair of bit vectors, with only self edges.
+        let pkg = check(case, 114_688, 229_376, 114_688, 1);
+        let lir = pkg.lir().unwrap();
+        let Liveness::Lowered(live) = &lir.live else {
+            panic!("missing temporal checks")
+        };
+        let meta = live.meta().unwrap();
+        assert_eq!(meta.checks.len(), 1);
+        assert_eq!(meta.checks[0].property, "Liveness");
+        assert_eq!(meta.action.len(), 1);
+        assert_eq!(meta.action[0].0, "Stable");
+        let live = LiveModel::compile(lir).unwrap().unwrap();
+        let mut atoms = vec![0; live.state_words()];
+        let mut steps = vec![0; live.step_words()];
+        for state in lir.meta.init.chunks_exact(lir.meta.words as usize) {
+            atoms.fill(0);
+            steps.fill(0);
+            assert_eq!(live.live_state(state, true, &mut atoms), 0);
+            assert_eq!(live.live_step(state, state, true, &mut steps), 0);
+            assert_ne!(atoms[0] & 1, 0);
+            assert_ne!(steps[0] & 1, 0);
+        }
+    });
+}
+
+#[test]
+fn binary_choices_in_each_action_keep_duplicate_successors() {
+    on_checker_stack(|| {
+        let case = Case::new(
+            "Binary",
+            r"EXTENDS Naturals
+VARIABLES x,y
+Nodes == 1..4
+Init == x = 1 /\ y = 0
+Step(d) == /\ x > 0
+           /\ \E i \in {1,2} : \E j \in {1,2} : \E k \in {1,2} :
+                \E l \in {1,2} : \E m \in {1,2} : \E n \in {1,2} :
+                \E o \in {1,2} : \E p \in {1,2} :
+                    /\ x' = ((x + d + i + j + k + l + m + n + o + p) % 4) + 1
+                    /\ y' = IF x = d THEN 1 ELSE 0
+Next == \E d \in Nodes : Step(d)
+Inv == x \in Nodes /\ y \in 0..1",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        // The interpreter generates all 4 * 256 successors of each state.
+        check(case, 1, 8_193, 8, 2);
+    });
+}
+
+#[test]
+fn a_bounded_inductive_invariant_is_the_initial_predicate() {
+    on_checker_stack(|| {
+        let case = Case::new(
+            "Bounded",
+            r"EXTENDS Naturals
+VARIABLES a, b, c
+Proc == 1..2
+TypeOK == a \in [Proc -> 0..3] /\ b \in [Proc -> 0..3] /\ c \in [Proc -> 0..7]
+Ordered == \A i \in Proc : a[i] <= b[i] /\ (a[i] = 0 \/ b[i] < c[i])
+Inv == TypeOK /\ Ordered
+vars == <<a,b,c>>
+Next == UNCHANGED vars
+ISpec == Inv /\ [][Next]_vars",
+            "SPECIFICATION ISpec\nINVARIANT Inv\n",
+        );
+        // Per process, a = 0 permits all 32 pairs. For positive a, the
+        // remaining choices grouped by b give 6 + 10 + 12 more.
+        check(case, 3_600, 7_200, 3_600, 1);
+    });
+}
+
+#[test]
+fn a_runaway_dependent_product_stops_before_lir() {
+    on_checker_stack(|| {
+        let case = Case::new(
+            "Runaway",
+            r"EXTENDS Naturals
+VARIABLES a,b
+Init == a \in 1..4096 /\ b \in 1..4096 /\ a < b
+Next == UNCHANGED <<a,b>>",
+            "INIT Init\nNEXT Next\n",
+        );
+        let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(e)))) =
+            case.compile_under(&Unbounded)
+        else {
+            panic!("expected an expansion stop")
+        };
+        assert_eq!(e.size, NODE_LIMIT.get() + 1);
+    });
+}

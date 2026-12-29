@@ -51,7 +51,7 @@ use std::rc::Rc;
 
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::budget::NodeBudget;
-use warpspec_sema::evaluation::FunctionTarget;
+use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, StartupRegister, TemporalAtom, TemporalTest,
@@ -66,9 +66,9 @@ use super::analysis::{
 };
 use super::control::{self, ControlledError, Polling};
 use super::core_ir::{
-    Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, EffectPhase, End,
-    Invariant, Judge, LiveProgram, Mark, SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt,
-    TempId, action_raises, needs_runtime,
+    Action, AtomEval, AtomSource, Block, CoreBuilder, CoreParts, CoreProgram, Domain, EffectPhase,
+    End, Generated, Invariant, IterPlan, Judge, LiveProgram, LoopPlan, Mark, SiteCause, Slot,
+    StateAtom, StateValue, StepAtom, Stmt, TempId, action_raises, needs_runtime,
 };
 use super::schema::Layout;
 use super::types::{
@@ -89,7 +89,7 @@ const MAX_UNROLL: usize = 4096;
 /// How many contexts a quantifier over sets known at compile time may have to be unrolled, which
 /// lets each member simplify its own copy: from the most, which runs fastest, to the fewest, for
 /// a program too large otherwise
-pub(super) const UNROLLS: [usize; 3] = [MAX_UNROLL, 16, 2];
+pub(super) const UNROLLS: [usize; 4] = [MAX_UNROLL, 16, 2, 1];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InitExpansion {
@@ -107,7 +107,7 @@ struct InitTrials {
     active: bool,
 }
 
-/// Init has its own expansion limit. Only a complete Init can enter the search retry loop
+/// Retry the whole program, including Init, with smaller static quantifiers.
 pub(super) fn unrolled<'i, 's, T>(
     layout: Rc<Layout<'i, 's>>,
     control: Polling<'_>,
@@ -133,17 +133,18 @@ pub(super) fn unrolled<'i, 's, T>(
         if used <= unroll {
             continue;
         }
-        let (s, init) = initialize(&layout, &mut expansion, control)?;
-        let attempt = specialize_search(layout.clone(), s, init, unroll).and_then(|made| {
-            let contexts = made.unrolled;
-            finish(made).map(|result| (result, contexts))
-        });
+        let attempt = initialize(&layout, &mut expansion, control, unroll, &mut used)
+            .and_then(|(s, init)| specialize_search(layout.clone(), s, init))
+            .and_then(|made| {
+                // Even if lowering overflows, a higher limit would emit the same code.
+                used = made.unrolled;
+                finish(made)
+            });
         match attempt {
-            Ok((made, contexts)) => {
+            Ok(made) => {
                 if fits(&made) {
                     return Ok(made);
                 }
-                used = contexts;
                 if least.as_ref().is_none_or(|least| under(&made, least)) {
                     least = Some(made);
                 }
@@ -215,6 +216,8 @@ fn initialize<'a>(
     layout: &'a Layout<'_, '_>,
     expansion: &mut InitExpansion,
     control: Polling<'a>,
+    unroll: usize,
+    used: &mut usize,
 ) -> Result<(Spec<'a>, Action), ControlledError> {
     let input = layout.input();
     let plan = layout.plan();
@@ -234,12 +237,39 @@ fn initialize<'a>(
     loop {
         control.check()?;
         let mut s = Spec::new(facts, plan, *expansion, control);
+        s.unroll = unroll;
+        // A product of function sets grows exponentially even for short
+        // domains. Try the ordered stored-only loops before copying its tail.
+        let function_set = |p: &&Expr| matches!(&p.kind, ExprKind::In(_, set) if matches!(set.kind, ExprKind::FuncSet(..)));
+        if *expansion == InitExpansion::Standard
+            && let Ok(root) = s.definition(init, Entry::Init)
+            && let ExprKind::And(parts) = &root.kind
+            && parts.iter().filter(function_set).nth(1).is_some()
+        {
+            s.init_expansion = InitExpansion::ShareStored;
+        }
         match s.init(init) {
             Ok(action) => return Ok((s, action)),
             Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))))
                 if s.init_expansion == InitExpansion::CanShare =>
             {
                 *expansion = InitExpansion::ShareStored;
+            }
+            Err(e @ ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_)))) => {
+                *used = s.unrolled;
+                if *expansion != InitExpansion::UnrollOnly
+                    && input.checks.constraints.is_empty()
+                    && input.startup.registers.is_empty()
+                {
+                    let mut compact = Spec::new(facts, plan, InitExpansion::ShareStored, control);
+                    compact.unroll = unroll;
+                    match compact.product(init) {
+                        Ok(Some(action)) => return Ok((compact, action)),
+                        Err(Halt::Halted(h)) => return Err(h.into()),
+                        Ok(None) | Err(_) => {}
+                    }
+                }
+                return Err(e);
             }
             Err(e) => return Err(e),
         }
@@ -250,14 +280,11 @@ fn specialize_search<'i, 's>(
     layout: Rc<Layout<'i, 's>>,
     mut s: Spec<'_>,
     init: Action,
-    unroll: usize,
 ) -> Result<Specialized<'i, 's>, ControlledError> {
     let input = layout.input();
     let plan = layout.plan();
     let vars = input.program.vars.len();
     let search = &s.facts.search;
-    s.unroll = unroll;
-    s.unrolled = 0;
     s.freeze(&init)?;
     // with no possible projected key, Init can only prune every row or stop
     let can_expand = input.plan.view.is_none() || plan.view.is_some();
@@ -799,7 +826,216 @@ fn kept_domains(input: &CompilerInput<'_>) -> HashMap<ExprId, CanonValue> {
     kept
 }
 
+/// One conjunct of a fully bound initial predicate. A short circuit can read
+/// different subsets of the slots. Index each result by exactly the inputs
+/// observed on its path, using the product's mixed-radix row number.
+struct InitTest<'a> {
+    expr: &'a Expr,
+    env: Env<'a>,
+    tables: Vec<(Vec<usize>, HashMap<usize, bool>)>,
+}
+
+impl<'a> InitTest<'a> {
+    fn holds(&mut self, s: &mut Spec<'a>, st: &St<'a>, digits: &[usize]) -> R<bool> {
+        let key = |slots: &[usize]| slots.iter().map(|&i| digits[i]).sum::<usize>();
+        for (slots, table) in &self.tables {
+            if let Some(answer) = table.get(&key(slots)) {
+                return Ok(*answer);
+            }
+        }
+        // Only the memo entry survives. All evaluations together spend the
+        // same trial allowance as the loops that supplied the domains.
+        std::mem::swap(&mut s.budget, &mut s.init_trials.work);
+        let result = s.trial(|s| {
+            s.open();
+            let (answer, reads) =
+                s.track_primed_reads(|s| s.truth(self.expr, &self.env, st, "an initial predicate"));
+            let statements = s.close();
+            let answer = answer?;
+            if !statements.is_empty() {
+                return unsupported("a residual initial predicate");
+            }
+            match static_bool(&answer) {
+                Some(b) => Ok((b, reads)),
+                None => unsupported("a dynamic initial predicate"),
+            }
+        });
+        std::mem::swap(&mut s.budget, &mut s.init_trials.work);
+        let (answer, reads) = result?;
+        s.charge(1)?;
+        let slots: Vec<_> = match reads.into_deps(st, s.changing) {
+            env::PrimedDeps::None => vec![],
+            env::PrimedDeps::Slots { slots, .. } => slots.into_iter().map(|(i, _)| i).collect(),
+        };
+        let index = key(&slots);
+        if let Some((_, table)) = self.tables.iter_mut().find(|(seen, _)| *seen == slots) {
+            table.insert(index, answer);
+        } else {
+            // Bound the cost of looking up a short circuit with many paths.
+            if self.tables.len() >= 16 {
+                return unsupported("too many initial predicate projections");
+            }
+            s.charge(slots.len())?;
+            self.tables.push((slots, HashMap::from([(index, answer)])));
+        }
+        Ok(answer)
+    }
+}
+
 impl<'a> Spec<'a> {
+    fn definition(&self, e: &'a Expr, entry: Entry) -> R<&'a Expr> {
+        Ok(match analysis::application(self.input, e, entry)? {
+            analysis::Application::Operator(analysis::OperatorCall::Global(op, [])) => {
+                &self.input.program.ops[op].body
+            }
+            _ => e,
+        })
+    }
+
+    /// Fold a bounded product followed by a universal conjunction. Require
+    /// the ordinary Init walk to prove the prefix assigns every slot once
+    /// from independent, ordered sets. Once bound, TLC tests the remainder
+    /// as a value, so each successful tuple contributes exactly one state.
+    fn product(&mut self, init: &'a Expr) -> R<Option<Action>> {
+        let ExprKind::And(parts) = &self.definition(init, Entry::Init)?.kind else {
+            return Ok(None);
+        };
+        let [prefix, guard] = parts.as_slice() else {
+            return Ok(None);
+        };
+        let ExprKind::Quant(true, binds, body) = &self.definition(guard, Entry::Value)?.kind else {
+            return Ok(None);
+        };
+        let ExprKind::And(tests) = &body.kind else {
+            return Ok(None);
+        };
+        let mut st = St {
+            mode: Mode::Init,
+            primed: vec![None; self.vars()],
+        };
+        let product = self.trial(|s| s.action_root(prefix, &None, st.clone()))?;
+        let mut at = &product;
+        let mut bounds = Vec::new();
+        while let Action::ForEach {
+            plan: LoopPlan::Enumerate(plan),
+            body,
+        } = at
+        {
+            let [b] = plan.bounds.as_slice() else {
+                return Ok(None);
+            };
+            let Domain::Set(CoreVal::Static(set)) = &b.domain else {
+                return Ok(None);
+            };
+            let Node::Set(xs) = set.node() else {
+                return Ok(None);
+            };
+            bounds.push((b, xs));
+            at = body;
+        }
+        let Action::Generate(Generated::Complete {
+            state,
+            judge: Judge::Keep,
+        }) = at
+        else {
+            return Ok(None);
+        };
+        if bounds.len() != state.len() {
+            return Ok(None);
+        }
+        // The innermost loop changes fastest. Its accepted subsets are
+        // shared across outer rows, without changing their enumeration order.
+        let mut size = 1usize;
+        let mut axes = Vec::new();
+        for (bound, xs) in bounds.into_iter().rev() {
+            let Some(i) = state
+                .iter()
+                .position(|v| matches!(v, CoreVal::Dynamic(t, _) if *t == bound.elem))
+            else {
+                return Ok(None);
+            };
+            axes.push((i, xs, size));
+            size = size.saturating_mul(xs.len());
+        }
+        // At most twice the Init walk's output limit in candidate tuples.
+        if size <= 1 || size > 1 << 21 {
+            return Ok(None);
+        }
+        let (last, members, _) = axes[0];
+        self.open();
+        let domains = self.bind_domains(binds, &None, &st, Some(guard.id()))?;
+        let Some(sets) = value::static_domains(&domains) else {
+            return Ok(None);
+        };
+        let mut checks = Vec::new();
+        for ctx in self.contexts(&sets)? {
+            let env = self.bind_context(binds, &ctx, &None, Some(guard.id()))?;
+            self.charge(tests.len())?;
+            checks.extend(tests.iter().map(|expr| InitTest {
+                expr,
+                env: env.clone(),
+                tables: Vec::new(),
+            }));
+        }
+        if !self.close().is_empty() || size.saturating_mul(checks.len()) > 1 << 25 {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        let mut digits = vec![0; state.len()];
+        let mut sets: HashMap<Vec<CanonValue>, CanonValue> = HashMap::new();
+        for start in (0..size).step_by(members.len()) {
+            for &(i, xs, stride) in &axes[1..] {
+                let n = (start / stride) % xs.len();
+                digits[i] = n * stride;
+                st.primed[i] = Some(Binding::Stored.bind(CoreVal::Static(xs[n].clone())));
+            }
+            let mut accepted = Vec::new();
+            'member: for (n, member) in members.iter().enumerate() {
+                self.control.tick()?;
+                digits[last] = n;
+                st.primed[last] = Some(Binding::Stored.bind(CoreVal::Static(member.clone())));
+                for test in &mut checks {
+                    if !test.holds(self, &st, &digits)? {
+                        continue 'member;
+                    }
+                }
+                accepted.push(member.clone());
+            }
+            if accepted.is_empty() {
+                continue;
+            }
+            self.charge(state.len() + 2)?;
+            let set = match sets.entry(accepted) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    self.charge(e.key().len())?;
+                    let Ok(set) = self.tree.set(e.key().clone()) else {
+                        return Ok(None);
+                    };
+                    e.insert(set).clone()
+                }
+            };
+            let (bound, val) = self.bound(Domain::Set(CoreVal::Static(set)));
+            let mut state: Vec<_> = st
+                .primed
+                .iter()
+                .flatten()
+                .map(|x| x.value.clone())
+                .collect();
+            state[last] = val;
+            rows.push(Action::ForEach {
+                plan: LoopPlan::Enumerate(IterPlan {
+                    bounds: vec![bound],
+                }),
+                body: Box::new(Action::Generate(Generated::Complete {
+                    state,
+                    judge: Judge::Keep,
+                })),
+            });
+        }
+        Ok(Some(Action::Choose(rows)))
+    }
+
     fn new(
         facts: &'a ProgramFacts<'a, 'a>,
         layout: &'a LayoutPlan,
