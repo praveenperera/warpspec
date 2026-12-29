@@ -759,3 +759,249 @@ V == x
     assert_eq!(r_warm["result"], "stopped", "{r_warm}");
     assert_eq!(r_warm["error"], r_cold["error"], "{r_warm} vs {r_cold}");
 }
+
+#[test]
+fn non_traced_build_only_never_downgrades_cached_traced_image_or_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+
+    fs::write(
+        root.join("BuildRaceArena.tla"),
+        "\
+---- MODULE BuildRaceArena ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = [tag |-> \"num\", v |-> 0]
+Next == \\/ (x.tag = \"num\" /\\ x.v < 3 /\\ x' = [tag |-> \"num\", v |-> x.v + 1])
+        \\/ (x.tag = \"num\" /\\ x.v = 3 /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
+        \\/ (x.tag = \"seq\" /\\ x' = [tag |-> \"set\", v |-> {1, 2}])
+        \\/ (x.tag = \"set\" /\\ x' = [tag |-> \"num\", v |-> 0])
+Inv == x.tag \\in {\"num\", \"seq\", \"set\"}
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("BuildRaceArena.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    // 1. Cold check upgrades .wscode with trace walks and writes paired .wsmeta + .wswarm
+    let check_args = [
+        "check",
+        "BuildRaceArena.tla",
+        "BuildRaceArena.cfg",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "1",
+        "--json",
+    ];
+    let build_only_args = [
+        "check",
+        "BuildRaceArena.tla",
+        "BuildRaceArena.cfg",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "1",
+        "--build-only",
+        "--json",
+    ];
+    let (c_cold, cold) = run_warpspec(root, &cache, &check_args, &[]);
+    assert_eq!(c_cold, Some(0), "{cold}");
+    let key = cold["cache"]["key"].as_str().unwrap().to_owned();
+    let code_path = cache.join(format!("v1/code/{key}.wscode"));
+    let meta_path = cache.join(format!("v1/meta/{key}.wsmeta"));
+    let upgraded_code = fs::read(&code_path).unwrap();
+    let upgraded_meta = fs::read(&meta_path).unwrap();
+    assert!(decode_cached(&cache, &key).model.has_traced());
+
+    // Running --build-only after a traced upgrade must leave both .wscode and .wsmeta intact
+    let (c_build, build_rep) = run_warpspec(root, &cache, &build_only_args, &[]);
+    assert_eq!(c_build, Some(0), "{build_rep}");
+    assert_eq!(fs::read(&code_path).unwrap(), upgraded_code);
+    assert_eq!(fs::read(&meta_path).unwrap(), upgraded_meta);
+
+    // 2. Race concurrent --build-only and normal checks on a fresh cache; once a check upgrades
+    // .wscode, no concurrent --build-only may downgrade it or write stale metadata
+    let race_cache = root.join("race-cache");
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let args: &[&str] = if i % 2 == 0 {
+                &build_only_args
+            } else {
+                &check_args
+            };
+            handles.push(scope.spawn(|| run_warpspec(root, &race_cache, args, &[])));
+        }
+        for handle in handles {
+            let (code, rep) = handle.join().unwrap();
+            assert_eq!(code, Some(0), "{rep}");
+        }
+    });
+    assert!(
+        decode_cached(&race_cache, &key).model.has_traced(),
+        "concurrent --build-only must never leave .wscode downgraded without trace walks"
+    );
+
+    let (c_warm, warm) = run_warpspec(root, &race_cache, &check_args, &[]);
+    assert_eq!(c_warm, Some(0), "{warm}");
+    assert_eq!(warm["stats"]["distinct"], 6, "{warm}");
+    assert_eq!(warm["stats"]["generated"], 7, "{warm}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(
+        warm["timings"]["generate_s"].as_f64().unwrap(),
+        0.0,
+        "{warm}"
+    );
+    assert_eq!(warm["timings"]["build_s"].as_f64().unwrap(), 0.0, "{warm}");
+}
+
+#[test]
+fn tight_code_cache_budget_preserves_original_pair_when_traced_pair_exceeds_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    fs::write(
+        root.join("TightBudgetArena.tla"),
+        "\
+---- MODULE TightBudgetArena ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = [tag |-> \"num\", v |-> 0]
+Next == \\/ (x.tag = \"num\" /\\ x.v < 3 /\\ x' = [tag |-> \"num\", v |-> x.v + 1])
+        \\/ (x.tag = \"num\" /\\ x.v = 3 /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
+        \\/ (x.tag = \"seq\" /\\ x' = [tag |-> \"set\", v |-> {1, 2}])
+        \\/ (x.tag = \"set\" /\\ x' = [tag |-> \"num\", v |-> 0])
+Inv == x.tag \\in {\"num\", \"seq\", \"set\"}
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("TightBudgetArena.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    let check_args = [
+        "check",
+        "TightBudgetArena.tla",
+        "TightBudgetArena.cfg",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "1",
+        "--json",
+    ];
+    let build_only_args = [
+        "check",
+        "TightBudgetArena.tla",
+        "TightBudgetArena.cfg",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "1",
+        "--build-only",
+        "--json",
+    ];
+
+    // Measure exact bare pair size and upgraded pair size
+    let bare_cache = root.join("bare-measure");
+    let (c_bare, bare_rep) = run_warpspec(root, &bare_cache, &build_only_args, &[]);
+    assert_eq!(c_bare, Some(0), "{bare_rep}");
+    let key = bare_rep["cache"]["key"].as_str().unwrap().to_owned();
+    let bare_code_len = fs::metadata(bare_cache.join(format!("v1/code/{key}.wscode")))
+        .unwrap()
+        .len();
+    let bare_meta_len = fs::metadata(bare_cache.join(format!("v1/meta/{key}.wsmeta")))
+        .unwrap()
+        .len();
+
+    let full_cache = root.join("full-measure");
+    let (c_full, full_rep) = run_warpspec(root, &full_cache, &check_args, &[]);
+    assert_eq!(c_full, Some(0), "{full_rep}");
+    let upgraded_code_len = fs::metadata(full_cache.join(format!("v1/code/{key}.wscode")))
+        .unwrap()
+        .len();
+    let upgraded_meta_len = fs::metadata(full_cache.join(format!("v1/meta/{key}.wsmeta")))
+        .unwrap()
+        .len();
+    assert!(
+        upgraded_code_len > bare_code_len,
+        "upgraded traced image must be larger than bare image"
+    );
+
+    // Choose a budget that fits bare (.wscode + .wsmeta) AND fits upgraded .wscode alone,
+    // but does NOT fit upgraded (.wscode + .wsmeta): upgrade must refuse without evicting .wsmeta
+    let tight_limit = upgraded_code_len.max(bare_code_len + bare_meta_len);
+    assert!(
+        tight_limit < upgraded_code_len + upgraded_meta_len,
+        "fixture sizes must leave a gap between image-only and pair budgets: bare=({bare_code_len}+{bare_meta_len}), upgraded=({upgraded_code_len}+{upgraded_meta_len})"
+    );
+    let tight_limit_str = tight_limit.to_string();
+    let tight_env = [("WARPSPEC_CODE_CACHE_MAX", tight_limit_str.as_str())];
+
+    let tight_cache = root.join("tight-cache");
+    let (c_cold, cold) = run_warpspec(root, &tight_cache, &check_args, &tight_env);
+    assert_eq!(c_cold, Some(0), "{cold}");
+    assert_eq!(cold["stats"]["distinct"], 6, "{cold}");
+    assert_eq!(cold["stats"]["generated"], 7, "{cold}");
+    assert!(
+        !decode_cached(&tight_cache, &key).model.has_traced(),
+        "upgrade must be skipped when upgraded image + metadata exceeds WARPSPEC_CODE_CACHE_MAX"
+    );
+    assert!(
+        tight_cache.join(format!("v1/meta/{key}.wsmeta")).is_file(),
+        "original .wsmeta must remain intact instead of being evicted by post-upgrade trim"
+    );
+
+    // Repeat warm check under the same tight budget must keep zero generation/build time
+    let (c_warm, warm) = run_warpspec(root, &tight_cache, &check_args, &tight_env);
+    assert_eq!(c_warm, Some(0), "{warm}");
+    assert_eq!(warm["stats"]["distinct"], 6, "{warm}");
+    assert_eq!(warm["stats"]["generated"], 7, "{warm}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(
+        warm["timings"]["generate_s"].as_f64().unwrap(),
+        0.0,
+        "preserving original .wsmeta must keep repeat generation time at 0: {warm}"
+    );
+    assert_eq!(warm["timings"]["build_s"].as_f64().unwrap(), 0.0, "{warm}");
+
+    // Once the budget fits the combined upgraded pair, upgrade commits and keeps both files
+    let pair_limit_str = (upgraded_code_len + upgraded_meta_len).to_string();
+    let pair_env = [("WARPSPEC_CODE_CACHE_MAX", pair_limit_str.as_str())];
+    let pair_cache = root.join("pair-cache");
+    let (c_pair_cold, pair_cold) = run_warpspec(root, &pair_cache, &check_args, &pair_env);
+    assert_eq!(c_pair_cold, Some(0), "{pair_cold}");
+    assert!(
+        decode_cached(&pair_cache, &key).model.has_traced(),
+        "combined pair budget must allow traced upgrade"
+    );
+    assert!(
+        pair_cache.join(format!("v1/meta/{key}.wsmeta")).is_file(),
+        "combined pair budget must retain .wsmeta after trim"
+    );
+    let (c_pair_warm, pair_warm) = run_warpspec(root, &pair_cache, &check_args, &pair_env);
+    assert_eq!(c_pair_warm, Some(0), "{pair_warm}");
+    assert_eq!(pair_warm["cache"]["hit"], true, "{pair_warm}");
+    assert_eq!(
+        pair_warm["timings"]["generate_s"].as_f64().unwrap(),
+        0.0,
+        "{pair_warm}"
+    );
+    assert_eq!(
+        pair_warm["timings"]["build_s"].as_f64().unwrap(),
+        0.0,
+        "{pair_warm}"
+    );
+}
