@@ -1247,12 +1247,13 @@ fn execute(
     if !matches!(storage.table, Keys::Compact(_)) && !ready.bounded_by_slots() {
         storage.slots = None;
     }
-    let mut exit = match run(prepared, &storage, cache, keyed.as_ref(), output) {
-        Ok(exit) => exit,
-        Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
-        Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
-        Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
-    };
+    let (mut exit, traced_cached) =
+        match run_with_traced_status(prepared, &storage, cache, keyed.as_ref(), output) {
+            Ok(ran) => ran,
+            Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
+            Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+            Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
+        };
     // drop the borrowed `Keyed` reference before mutating `exec_model` for arena installation
     drop(keyed);
     output.checkpoint = exit.checkpoint().cloned();
@@ -1396,7 +1397,7 @@ fn execute(
         && input.plan.alias.is_none()
         && input.plan.postconditions.is_empty()
         && !exec_model.has_runtime()
-        && !exec_model.has_intern_arena()
+        && (!exec_model.has_intern_arena() || traced_cached)
         && ready.prove_unused::<warpspec_interp::Registers>().is_some()
         && ready
             .prove_unused::<warpspec_interp::SeenStates>()
@@ -1595,16 +1596,49 @@ fn run(
     keyed: Option<&crate::cache::Keyed<'_>>,
     output: &mut report::Output,
 ) -> Result<HostExit, Run> {
+    run_with_traced_status(prepared, storage, cache, keyed, output).map(|(exit, _)| exit)
+}
+
+/// As [`run`], also reporting whether the cached `.wscode` entry now carries compiled trace walks
+fn run_with_traced_status(
+    prepared: Prepared,
+    storage: &Storage,
+    cache: Option<&crate::cache::Store>,
+    keyed: Option<&crate::cache::Keyed<'_>>,
+    output: &mut report::Output,
+) -> Result<(HostExit, bool), Run> {
     match prepared {
         Prepared::Jit(jit, used) => {
             output.start(Path::Compiled(Engine::Jit));
+            let had_traced = jit.has_traced();
+            if !had_traced && cache.is_some_and(crate::cache::Store::keeps_images) && used.is_some()
+            {
+                jit.capture_traced();
+            }
             let drivers = progress::drivers();
             let exit = jit
                 .search_with(storage)
                 .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))?;
             drop(drivers);
+            let internal_stop = matches!(
+                exit.claim().outcome(),
+                SearchExit::Stopped(warpspec_abi::wire::claim::EngineStop {
+                    reason: ClaimStop::Internal { .. },
+                    ..
+                })
+            );
+            let traced_cached = if had_traced {
+                true
+            } else if !internal_stop
+                && let Some(traced) = jit.take_built_traced()
+                && let (Some(store), Some(code)) = (cache, used.as_ref())
+            {
+                store.persist_traced(&code.key, traced, keyed.map(crate::cache::Keyed::package))
+            } else {
+                false
+            };
             output.cached(used);
-            Ok(exit)
+            Ok((exit, traced_cached))
         }
         Prepared::Rustc(source) => {
             output.start(Path::Compiled(Engine::Rustc));
@@ -1627,12 +1661,14 @@ fn run(
                 }
                 let exit = run(&held.runner, &cwd).map_err(failed)?;
                 output.cached(Some(held.code.clone()));
-                return Ok(exit);
+                return Ok((exit, false));
             }
             let building = Instant::now();
             let scratch = crate::cache::RunnerDir::build_scratch(cache, &source).map_err(failed)?;
             output.spent_building(building.elapsed());
-            run(&scratch.runner, &cwd).map_err(failed)
+            run(&scratch.runner, &cwd)
+                .map_err(failed)
+                .map(|exit| (exit, false))
         }
     }
 }

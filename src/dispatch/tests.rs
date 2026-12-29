@@ -507,9 +507,8 @@ fn warm_jit_passing_arena_and_liveness_models_never_invoke_lazy_compile() {
         (calls, answer)
     };
 
-    // passing interned-arena model: row 0 stays ordered to preserve branch-order soundness when
-    // an earlier violating disjunct precedes a later unanswerable arena operation, so warm JIT
-    // loads the cached search image and compiles lazily for row 0
+    // passing interned-arena model: cold run compiles TracedImage lazily on row 0 and persists
+    // it into .wscode, so the warm run loads the precompiled trace walks with 0 compiles
     let arena_tla = "\
 ---- MODULE ArenaPass ----
 EXTENDS Naturals, Sequences
@@ -527,13 +526,13 @@ Inv == x.tag \\in {\"num\", \"seq\", \"set\"}
     assert_eq!(cold_ans.verdict(), &interp::Verdict::Passed);
     let (warm_calls, warm_ans) = run_spec("ArenaPass", arena_tla, arena_cfg, Cpu::Jit, &[]);
     assert_eq!(
-        warm_calls, 1,
-        "arena model keeps row 0 ordered via lazy compile"
+        warm_calls, 0,
+        "arena model persists lazy traced image on first run so warm check makes 0 compiles"
     );
     assert_eq!(warm_ans.verdict(), &interp::Verdict::Passed);
 
     // row-0 arena violation before a later unanswerable arena disjunct must report the invariant
-    // violation rather than stopping as unsettled
+    // violation rather than stopping as unsettled, and persist traced so warm repeats skip compile
     let arena_viol_tla = "\
 ---- MODULE ArenaRowZeroViol ----
 EXTENDS Naturals
@@ -567,7 +566,7 @@ Inv == n < 5
         Cpu::Jit,
         &[],
     );
-    assert_eq!(warm_viol_calls, 1);
+    assert_eq!(warm_viol_calls, 0);
     assert_eq!(warm_viol_ans.verdict(), cold_viol_ans.verdict());
 
     // passing liveness model: warm hit must make 0 pipeline::compile calls (including row 0)
@@ -592,7 +591,8 @@ ReachesTwo == <>(x = 2)
     );
     assert_eq!(warm_ans.verdict(), &interp::Verdict::Passed);
 
-    // failing model: warm hit skips upfront compile and invokes lazy_module once for its trace
+    // failing model: cold run persists lazy trace walks so warm repeats reconstruct the trace
+    // without invoking lazy_module
     let fail_tla = "\
 ---- MODULE FailWarm ----
 EXTENDS Naturals
@@ -611,10 +611,38 @@ Inv == x < 3
     ));
     let (warm_calls, warm_ans) = run_spec("FailWarm", fail_tla, fail_cfg, Cpu::Jit, &[]);
     assert_eq!(
-        warm_calls, 1,
-        "violated warm model must invoke lazy_module once to reconstruct the trace"
+        warm_calls, 0,
+        "violated warm model reuses persisted trace walks with 0 lazy_module compiles"
     );
     assert_eq!(warm_ans.verdict(), cold_ans.verdict());
+
+    // pruned violation persists lazy trace walks too, so warm repeats reconstruct the pruned
+    // trace with 0 lazy_module compiles
+    let pruned_tla = "\
+---- MODULE PrunedWarm ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Keep == x < 3
+Inv == x < 3
+====
+";
+    let pruned_cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\n";
+    let (cold_pruned_calls, cold_pruned_ans) =
+        run_spec("PrunedWarm", pruned_tla, pruned_cfg, Cpu::Jit, &[]);
+    assert_eq!(cold_pruned_calls, 1);
+    assert!(matches!(
+        cold_pruned_ans.verdict(),
+        interp::Verdict::Violated { .. }
+    ));
+    let (warm_pruned_calls, warm_pruned_ans) =
+        run_spec("PrunedWarm", pruned_tla, pruned_cfg, Cpu::Jit, &[]);
+    assert_eq!(
+        warm_pruned_calls, 0,
+        "pruned violation reuses persisted trace walks with 0 lazy_module compiles"
+    );
+    assert_eq!(warm_pruned_ans.verdict(), cold_pruned_ans.verdict());
 }
 
 #[test]

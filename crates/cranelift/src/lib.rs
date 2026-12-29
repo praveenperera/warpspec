@@ -1219,6 +1219,32 @@ impl ModelImage {
         self.parts.traced.is_some()
     }
 
+    /// Attaches lazily compiled trace walks to this model image so the combined artifact can be
+    /// persisted in `.wscode` without recompiling the search entry points; rejects trace walks
+    /// compiled for a different state width, runtime requirement, or module digest
+    pub fn with_traced(mut self, traced: TracedImage) -> Result<Self, Error> {
+        if traced.words() != self.parts.meta.words {
+            return Err(Error::new(
+                "module",
+                "a traced image of another state width",
+            ));
+        }
+        if traced.runtime() != self.parts.meta.runtime {
+            return Err(Error::new(
+                "module",
+                "a traced image with a different runtime requirement",
+            ));
+        }
+        if traced.module_digest() != self.parts.module_digest {
+            return Err(Error::new(
+                "module",
+                "a traced image compiled from a different module",
+            ));
+        }
+        self.parts.traced = Some(traced);
+        Ok(self)
+    }
+
     /// Maps this image's precompiled trace walks executable against `hosts`, if present
     pub fn load_traced_in(&self, hosts: &Hosts) -> Option<Result<TracedModel, Error>> {
         self.parts.traced.as_ref().map(|t| t.load_in(hosts))
