@@ -132,3 +132,117 @@ fn a_union_widens_an_existing_record_shape() {
         }
     }
 }
+
+/// Mixed string and sequence shapes must keep string length unbounded through `Tail`, `SubSeq`,
+/// and `\o` so invariants cannot fold to `TRUE` from the shorter sequence member. TLC finds
+/// `Inv` violated (exit 12) on every case below
+#[test]
+fn mixed_string_and_sequence_ops_match_tlc() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+    let cases = [
+        (
+            "StrTail",
+            r#"---- MODULE StrTail ----
+EXTENDS Naturals, Sequences
+VARIABLE b
+Init == b = 0
+Next == b' = (b + 1) % 3
+X == IF b = 2 THEN "abc" ELSE <<1>>
+Inv == Len(Tail(X)) <= 1
+====
+"#,
+        ),
+        (
+            "StrSubSeqDyn",
+            r#"---- MODULE StrSubSeqDyn ----
+EXTENDS Naturals, Sequences
+VARIABLE b
+Init == b = 0
+Next == b' = (b + 1) % 3
+X == IF b = 2 THEN "abc" ELSE <<1>>
+Inv == Len(SubSeq(X, 1, Len(X))) <= 1
+====
+"#,
+        ),
+        (
+            "StrSubSeqConst",
+            r#"---- MODULE StrSubSeqConst ----
+EXTENDS Naturals, Sequences
+VARIABLE b
+Init == b = 0
+Next == b' = (b + 1) % 3
+X == IF b = 2 THEN "abc" ELSE <<1>>
+Inv == b = 2 => Len(SubSeq(X, 1, 3)) <= 1
+====
+"#,
+        ),
+        (
+            "StrConcat",
+            r#"---- MODULE StrConcat ----
+EXTENDS Naturals, Sequences
+VARIABLE b
+Init == b = 0
+Next == b' = (b + 1) % 3
+X == IF b = 2 THEN "abc" ELSE <<1>>
+Inv == Len(X \o (IF b = 2 THEN "de" ELSE <<2>>)) <= 2
+====
+"#,
+        ),
+        (
+            "StrOpTail",
+            r#"---- MODULE StrOpTail ----
+EXTENDS Naturals, Sequences
+VARIABLE b
+Init == b = 0
+Next == b' = (b + 1) % 3
+Name(k) == IF k = 2 THEN "abcd" ELSE <<k>>
+Inv == Len(Tail(Name(b))) < 2
+====
+"#,
+        ),
+        (
+            "StrRecTail",
+            r#"---- MODULE StrRecTail ----
+EXTENDS Naturals, Sequences
+VARIABLE b
+Init == b = 0
+Next == b' = (b + 1) % 3
+R == IF b = 2 THEN [n |-> "abcd"] ELSE [n |-> <<1>>]
+Inv == Len(Tail(R.n)) < 2
+====
+"#,
+        ),
+        (
+            "StrConstSubSeq",
+            r#"---- MODULE StrConstSubSeq ----
+EXTENDS Naturals, Sequences
+VARIABLE b
+Init == b = 1
+Next == b' = IF b = 1 THEN 2 ELSE 1
+Cv == <<<<1>>, "abcd">>
+Inv == Len(SubSeq(Cv[b], 1, Len(Cv[b]))) < 2
+====
+"#,
+        ),
+    ];
+    let modes: [&[&str]; 3] = [
+        &[],
+        &["--compact", "1024"],
+        &["--compact", "1024", "--spill", "SPILL"],
+    ];
+    for (name, tla) in cases {
+        for b in ["interp"].into_iter().chain(BACKENDS) {
+            for extra in modes {
+                if (b == "interp" || b == crate::harness::AUTO_COLD) && !extra.is_empty() {
+                    continue;
+                }
+                let (code, v) = check(name, tla, cfg, b, extra);
+                assert_eq!(code, Some(12), "{name} {b} {extra:?}: {v}");
+                assert_eq!(
+                    v["violation"]["property"], "Inv",
+                    "{name} {b} {extra:?}: {v}"
+                );
+            }
+        }
+    }
+}
