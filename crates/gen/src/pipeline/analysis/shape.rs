@@ -1073,7 +1073,12 @@ impl<'t> Shapes<'t> {
                 keys,
                 range: self.widen(x, y, steps),
             },
-            (_, Shape::Atoms(_)) if steps.is_empty() => {
+            (_, Shape::Atoms(vs))
+                if steps.is_empty()
+                    && !vs.iter().all(|v| {
+                        matches!(v.node(), Node::Bool(_) | Node::Str(_) | Node::Model(_))
+                    }) =>
+            {
                 if self.is_seq_like(o) && self.is_seq_like(n) {
                     let ((x, c), (y, d)) = (self.run(o), self.run(n));
                     Shape::Seq {
@@ -2287,10 +2292,36 @@ mod tests {
 
     #[test]
     fn widen_atoms_promotes_growing_lists_once_steps_are_exhausted() {
-        let tree = Tree::new(NameTable::new(["NIL", "ts", "a", "p1"]));
+        let tree = Tree::new(NameTable::new(["NIL", "ts", "a", "b", "c", "p1"]));
         let mut s = Shapes::new(&tree);
 
         let nil = model(&tree, "NIL");
+        let p1 = model(&tree, "p1");
+        let a = text(&tree, "a");
+        let b = text(&tree, "b");
+        let c = text(&tree, "c");
+
+        // finite non-arithmetic scalar atoms (Bool, Str, Model) stay enumerated even with &[]
+        let old_bool = s.value(tree.bool(false));
+        let val_true = s.value(tree.bool(true));
+        let widened_bool = s.widen(old_bool, val_true, &[]);
+        assert!(matches!(s.get(widened_bool), Shape::Atoms(vs) if vs.len() == 2));
+
+        let old_str = s.atoms(vec![a.clone(), b.clone()]);
+        let val_c = s.value(c);
+        let widened_str = s.widen(old_str, val_c, &[]);
+        assert!(matches!(s.get(widened_str), Shape::Atoms(vs) if vs.len() == 3));
+
+        let old_model = s.value(nil.clone());
+        let val_p1 = s.value(p1.clone());
+        let widened_model = s.widen(old_model, val_p1, &[]);
+        assert!(matches!(s.get(widened_model), Shape::Atoms(vs) if vs.len() == 2));
+
+        let old_mixed_scalar = s.atoms(vec![nil.clone(), tree.bool(false), a.clone()]);
+        let val_b = s.value(b);
+        let widened_mixed_scalar = s.widen(old_mixed_scalar, val_b, &[]);
+        assert!(matches!(s.get(widened_mixed_scalar), Shape::Atoms(vs) if vs.len() == 4));
+
         let rec0 = rec(&tree, &[("ts", tree.int(0))]);
         let rec1 = rec(&tree, &[("ts", tree.int(1))]);
         let old_rec = s.atoms(vec![nil.clone(), rec0]);
@@ -2332,7 +2363,6 @@ mod tests {
         );
 
         // heterogeneous-element sequence atoms recursively widen their element to Dynamic
-        let a = text(&tree, "a");
         let t0 = tree.seq(vec![a.clone(), tree.int(0)]).unwrap();
         let t1 = tree.seq(vec![a, tree.int(1)]).unwrap();
         let old_hetero_seq = s.atoms(vec![empty, t0]);
@@ -2347,7 +2377,6 @@ mod tests {
         );
 
         // nested inside Shape::Fun, growing Atoms range widens cleanly
-        let p1 = model(&tree, "p1");
         let old_fun = s.add(Shape::Fun {
             keys: Rc::from([p1.clone()]),
             range: old_seq,

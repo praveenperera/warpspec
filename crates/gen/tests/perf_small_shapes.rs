@@ -612,8 +612,8 @@ Next == x' \in {NIL, <<k1>>, <<k1, 1>>}"#,
 }
 
 /// Builds a record-tag chain `[tag |-> "s1"]`..`[tag |-> "s{count}"]` that outruns analysis's
-/// 48-round fixpoint cap (unlike string `Shape::Atoms`, which widens at `STEP_ROUNDS`), so the
-/// late transition only fires at runtime after layout selection has already closed `args`/`q`
+/// 48-round fixpoint cap, so the late transition only fires at runtime after layout selection has
+/// already closed `args`/`q`
 fn late_chain_clauses(count: usize) -> String {
     let mut out = String::new();
     for i in 1..count {
@@ -1582,5 +1582,159 @@ Inv == m = NIL \/ m.ts < 80
                 "GDeepViol counts {backend} {extra:?}: {report}"
             );
         }
+    });
+}
+
+#[test]
+fn finite_scalar_and_fold_atoms_stay_packed_and_gpu_eligible() {
+    on_checker_stack(|| {
+        let cpu = parity::CPU;
+        let gpu = CompileRequest::verdict(CompileTarget::Gpu);
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+        let scalar_chain: String = (0..20)
+            .map(|i| {
+                format!(
+                    "    \\/ pc = \"s{i}\" /\\ pc' = \"s{next}\" /\\ y' = y\n",
+                    next = i + 1
+                )
+            })
+            .collect();
+
+        // 1) 20-label scalar pc with UNCHANGED pc stays 5-bit Enum and GPU-eligible
+        let scalar_body = format!(
+            "EXTENDS Naturals\nVARIABLES pc, y\nInit == pc = \"s0\" /\\ y = 0\n\
+             Next ==\n{scalar_chain}    \\/ y' = 1 - y /\\ UNCHANGED pc\n"
+        );
+        let scalar_case = Case::new("ScalarPc20", &scalar_body, cfg);
+        scalar_case.with_input(cpu, |input| {
+            let compiled = compile(input, Default::default()).expect("ScalarPc20 CPU compiles");
+            let schema = &compiled.plan().schema;
+            assert!(!schema.uses_intern, "ScalarPc20 must not intern");
+            let pc = schema.vars.iter().find(|v| v.name == "pc").unwrap();
+            assert_eq!(pc.bit_width.bits(), 5, "ScalarPc20 pc width: {pc:#?}");
+            assert!(
+                matches!(&pc.repr, VarRepr::Enum { values, .. } if values.len() == 21),
+                "ScalarPc20 expected 21-value Enum, got {:?}",
+                pc.repr
+            );
+        });
+        scalar_case.with_input(gpu, |input| {
+            let compiled = compile(input, Default::default()).expect("ScalarPc20 GPU compiles");
+            assert!(!compiled.plan().schema.uses_intern);
+        });
+
+        // 2) 20-label 8-process pc stays 40 bits / 1 word and GPU-eligible
+        let proc_cfg = "CONSTANT P = {p1, p2, p3, p4, p5, p6, p7, p8}\n\
+                        INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let proc_chain: String = (0..20)
+            .map(|i| {
+                format!(
+                    "        \\/ pc[p] = \"s{i}\" /\\ pc' = [pc EXCEPT ![p] = \"s{next}\"]\n",
+                    next = i + 1
+                )
+            })
+            .collect();
+        let proc_body = format!(
+            "EXTENDS Naturals\nCONSTANT P\nVARIABLE pc\nInit == pc = [p \\in P |-> \"s0\"]\n\
+             Next == \\E p \\in P :\n{proc_chain}"
+        );
+        let proc_case = Case::new("ProcPc20", &proc_body, proc_cfg);
+        proc_case.with_input(cpu, |input| {
+            let compiled = compile(input, Default::default()).expect("ProcPc20 CPU compiles");
+            let schema = &compiled.plan().schema;
+            assert!(!schema.uses_intern, "ProcPc20 must not intern");
+            assert_eq!(schema.state_words, 1, "ProcPc20 state_words: {schema:#?}");
+            let pc = schema.vars.iter().find(|v| v.name == "pc").unwrap();
+            assert_eq!(pc.bit_width.bits(), 40, "ProcPc20 pc width: {pc:#?}");
+        });
+        proc_case.with_input(gpu, |input| {
+            let compiled = compile(input, Default::default()).expect("ProcPc20 GPU compiles");
+            assert!(!compiled.plan().schema.uses_intern);
+            assert_eq!(compiled.plan().schema.state_words, 1);
+        });
+
+        // 3) 20-label pc + UNCHANGED pc + VIEW V == <<pc, y>> matches TLC (42, 83, 22) everywhere
+        let view_cfg = "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n";
+        let view_body = format!(
+            "EXTENDS Naturals\nVARIABLES pc, y\nInit == pc = \"s0\" /\\ y = 0\n\
+             Next ==\n{scalar_chain}    \\/ y' = 1 - y /\\ UNCHANGED pc\nV == <<pc, y>>\n"
+        );
+        let view_dir = write_case("ViewPc20", &view_body, view_cfg);
+        if let Some(tlc) = run_tlc(view_dir.path(), "ViewPc20", "ViewPc20.cfg") {
+            assert_eq!(tlc.exit, 0);
+            assert_eq!((tlc.distinct, tlc.generated, tlc.depth), (42, 83, 22));
+        }
+        let view_case = Case::new("ViewPc20", &view_body, view_cfg);
+        view_case.with_input(cpu, |input| {
+            let compiled = compile(input, Default::default()).expect("ViewPc20 CPU compiles");
+            let schema = &compiled.plan().schema;
+            assert!(!schema.uses_intern, "ViewPc20 must not intern");
+            let pc = schema.vars.iter().find(|v| v.name == "pc").unwrap();
+            assert_eq!(pc.bit_width.bits(), 5, "ViewPc20 pc width: {pc:#?}");
+        });
+        view_case.with_input(gpu, |input| {
+            let compiled = compile(input, Default::default()).expect("ViewPc20 GPU compiles");
+            assert!(!compiled.plan().schema.uses_intern);
+        });
+        for backend in ["jit", "rustc", "auto"] {
+            let (code, report) = run_cli(view_dir.path(), "ViewPc20", backend, &[]);
+            assert_cli_matches_counts(
+                code,
+                &report,
+                (0, 42, 83, 22),
+                &format!("ViewPc20 {backend}"),
+            );
+        }
+
+        // 4) Boolean first set TRUE at step 20 stays 1 bit and GPU-eligible
+        let bool_body = r#"EXTENDS Naturals
+VARIABLES step, flag
+Init == step = 0 /\ flag = FALSE
+Next ==
+    \/ /\ step < 20 /\ step' = step + 1 /\ UNCHANGED flag
+    \/ /\ step = 20 /\ flag' = TRUE /\ UNCHANGED step
+"#;
+        let bool_case = Case::new("LateBool20", bool_body, cfg);
+        bool_case.with_input(cpu, |input| {
+            let compiled = compile(input, Default::default()).expect("LateBool20 CPU compiles");
+            let schema = &compiled.plan().schema;
+            assert!(!schema.uses_intern, "LateBool20 must not intern");
+            let flag = schema.vars.iter().find(|v| v.name == "flag").unwrap();
+            assert_eq!(flag.bit_width.bits(), 1, "LateBool20 flag width: {flag:#?}");
+        });
+        bool_case.with_input(gpu, |input| {
+            let compiled = compile(input, Default::default()).expect("LateBool20 GPU compiles");
+            assert!(!compiled.plan().schema.uses_intern);
+        });
+
+        // 5) FoldLeft through 6 string labels stays 3 bits and GPU-eligible
+        let fold_body = r#"EXTENDS Naturals, Sequences, SequencesExt
+VARIABLES st, k
+Step(acc, e) ==
+    IF acc = "s0" THEN "s1"
+    ELSE IF acc = "s1" THEN "s2"
+    ELSE IF acc = "s2" THEN "s3"
+    ELSE IF acc = "s3" THEN "s4"
+    ELSE IF acc = "s4" THEN "s5"
+    ELSE "s5"
+Init == st = "s0" /\ k = 0
+Next ==
+    \/ /\ k < 5 /\ k' = k + 1 /\ st' = FoldLeft(Step, "s0", [i \in 1..k' |-> i])
+    \/ /\ k = 5 /\ UNCHANGED <<st, k>>
+"#;
+        let fold_case = Case::new("FoldLabels6", fold_body, cfg);
+        let fold_ran = fold_case.run();
+        assert_eq!(fold_ran.reference.end, End::Pass);
+        let fold_expected = fold_ran.reference.counts.expect("FoldLabels6 counts");
+        let fold_compiled = fold_case.compiles(End::Pass, fold_expected);
+        let fold_schema = &fold_compiled.package.plan().schema;
+        assert!(!fold_schema.uses_intern, "FoldLabels6 must not intern");
+        let st = fold_schema.vars.iter().find(|v| v.name == "st").unwrap();
+        assert_eq!(st.bit_width.bits(), 3, "FoldLabels6 st width: {st:#?}");
+        fold_case.with_input(gpu, |input| {
+            let compiled = compile(input, Default::default()).expect("FoldLabels6 GPU compiles");
+            assert!(!compiled.plan().schema.uses_intern);
+        });
     });
 }
