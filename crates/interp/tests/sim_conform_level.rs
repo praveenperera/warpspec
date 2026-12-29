@@ -215,7 +215,7 @@ Prop == (p \in {a, b}) /\ []<>(p \in {a, b})",
 }
 
 #[test]
-fn conform_continues_past_a_pruned_state_outside_the_log() {
+fn conform_checks_pruned_invariants_even_outside_the_log() {
     let model = Model::new(
         r"VARIABLE x
 Init == x \in 0..1
@@ -240,16 +240,16 @@ Inv == IF x = 0 THEN 1 \div x = 0 ELSE TRUE",
             RunConfig::recorded(Options::default(), Limits::default()),
         )
     };
-    for invariants in [true, false] {
-        let report = observe("{\"x\":1}\n", invariants).unwrap();
+    for log in ["{\"x\":1}\n", "{}\n"] {
+        assert!(matches!(
+            observe(log, true),
+            Err(ConformStop::Stop(Stop::Unsupported(_)))
+        ));
+        let report = observe(log, false).unwrap();
         assert_eq!(report["verdict"], "conforms");
         assert_eq!(report["matched"], 1);
         assert_eq!(report["behavior"][0]["vars"], json!({"x":1}));
     }
-    assert!(matches!(
-        observe("{}\n", true),
-        Err(ConformStop::Stop(Stop::Unsupported(_)))
-    ));
 }
 
 fn property(formula: &str) -> Report {

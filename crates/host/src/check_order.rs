@@ -1048,16 +1048,27 @@ pub fn check_init_safety<P: Spec>() -> Option<Stop<Safety>> {
 /// Checks Init's states in TLC's simulator order: invariants before `CONSTRAINT` effects,
 /// checking every kept state (even duplicates under `SYMMETRY`).
 pub fn simulator_init_safety<P: Spec>(
+    mode: CheckMode,
     checks: PrunedChecks,
-    candidates: Candidates,
 ) -> Option<Stop<Safety>> {
-    walk_init::<P, _>(
-        checks,
-        candidates,
-        CheckMode::Simulate,
-        kept_safety::<P>,
-        pruned_safety,
-    )
+    walk_init::<P, _>(checks, Candidates::Every, mode, kept_safety::<P>, pruned_safety)
+}
+
+/// First retained state and initial predicate it violates, after all Init effects.
+pub fn simulator_init_property<P: Spec>(mode: CheckMode) -> Result<Option<(P::St, usize)>> {
+    let live = &P::meta().live;
+    if !mode.retained_init_properties() || live.init.is_empty() {
+        return Ok(None);
+    }
+    let mut bits = vec![0u64; crate::fair::words(live.state_atoms)];
+    for s in P::init() {
+        match eval_init_props::<P>(s, &mut bits) {
+            InitPropCheck::Holds => {}
+            InitPropCheck::Violated(k) => return Ok(Some((*s, k))),
+            InitPropCheck::Error(code) => atom_error::<P>(0, code, true)?,
+        }
+    }
+    Ok(None)
 }
 
 /// Checks Init's states in TLC's order with effects rehearsed (no lasting side effects).
@@ -2482,7 +2493,7 @@ mod tests {
         // - Candidates::Every (simulator) checks Kept(1) ([11], place 2) even though its orbit
         //   matches Kept(0), so it fails earlier at place 2!
         let every_stop =
-            simulator_init_safety::<MockModel>(PrunedChecks::Unchecked, Candidates::Every)
+            simulator_init_safety::<MockModel>(CheckMode::Simulate, PrunedChecks::Unchecked)
                 .expect("simulator checks every initial state");
         assert_eq!(every_stop.at, 2);
         assert_eq!(every_stop.item, Item::Kept(1));
