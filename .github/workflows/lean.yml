@@ -4,10 +4,12 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['formal/**/*.lean', 'formal/**/lean-toolchain', '.github/workflows/lean.yml']
+    paths: ['formal/**/*.lean', 'formal/**/lean-toolchain', '.github/workflows/lean.yml',
+            'crates/abi/src/packed.rs', 'crates/abi/src/lib.rs']
   pull_request:
     branches: [master]
-    paths: ['formal/**/*.lean', 'formal/**/lean-toolchain', '.github/workflows/lean.yml']
+    paths: ['formal/**/*.lean', 'formal/**/lean-toolchain', '.github/workflows/lean.yml',
+            'crates/abi/src/packed.rs', 'crates/abi/src/lib.rs']
 
 concurrency:
   group: lean-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -37,19 +39,28 @@ jobs:
           lean --version
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          sym=formal/sym-liveness/lean
-          (
-            cd "$sym"
-            export LEAN_PATH="$tmp"
-            for module in SymLiveness Fairness Examples Models Search Check; do
-              lean -DwarningAsError=true -o "$tmp/$module.olean" "$module.lean"
+          check_modules() (
+            export LEAN_PATH="$tmp/$1"
+            mkdir -p "$LEAN_PATH"
+            cd "$1"
+            shift
+            for module in "$@"; do
+              lean -DwarningAsError=true -o "$LEAN_PATH/$module.olean" "$module.lean"
             done
             lean -DwarningAsError=true --run Check.lean
           )
+          check_modules formal/sym-liveness/lean SymLiveness Fairness Examples Models Search Check
+          check_modules formal/compiled-subset/lean Values PackedAbi Layout Check | tee "$tmp/audit"
+          awk '
+            /depends on axioms:/ {
+              seen = 1
+              if (!/depends on axioms: \[(propext|Quot\.sound)(, (propext|Quot\.sound))*\]$/) bad = 1
+            }
+            END { exit (bad || !seen) }
+          ' "$tmp/audit"
           shopt -s globstar
           for file in formal/**/*.lean; do
-            relative=${file#"$sym/"}
-            if [[ "$relative" != "$file" && -f "$tmp/${relative%.lean}.olean" ]]; then
+            if [[ -f "$tmp/${file%.lean}.olean" ]]; then
               continue
             fi
             lean -DwarningAsError=true "$file"
