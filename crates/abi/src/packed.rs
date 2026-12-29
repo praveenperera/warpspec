@@ -65,7 +65,7 @@ pub const PRUNED_PROPERTY: u32 = 1 << 28;
 pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// Shift of the four detail bits shared by traps and pruned property evaluation errors
 pub const INV_TRAP_SHIFT: u32 = 23;
-/// With overflow alone, the detail is a [`TrapReason`] (1–8) or bare overflow (0)
+/// With overflow alone, the detail is a [`TrapReason`] code or bare overflow (0)
 pub const INV_TRAP_MASK: u32 = 0xF << INV_TRAP_SHIFT;
 // property evaluation errors use distinct detail IDs even before checking the flags
 const MODULE: u32 = 9 << INV_TRAP_SHIFT;

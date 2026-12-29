@@ -61,17 +61,32 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         use BuiltinId as B;
-        // the infinite sets are values no walk lists; membership tests them apart
-        if let B::Nat | B::IntSet | B::Real | B::Strings | B::Seq = b {
-            return unsupported("an infinite set as a value");
-        }
+        let unplanned = || {
+            let name = if let B::Java(method) = b {
+                method.name()
+            } else if let B::BagMethod(check) = b {
+                let op = crate::pipeline::analysis::bag_method(check).operator();
+                format!("{}!{}", op.module, op.name)
+            } else {
+                format!("{b:?}")
+            };
+            let forms: Vec<_> = args.iter().map(|a| operand_form(&a.kind)).collect();
+            Halt::Decline(super::Doubt {
+                trap: Some((TrapReason::UnsupportedBuiltin, id)),
+                reason: DeclineReason::UnsupportedFeature {
+                    why: format!("{name} at {:?} in {:?} ({forms:?})", e.id(), st.mode),
+                },
+            })
+        };
         if let Some(method) = FoldMethod::of(b) {
             return self.fold(method, args, env, st, e.id());
         }
         if let (B::SelectSeq, [seq, test]) = (b, args) {
             return self.select_sequence(seq, test, env, st, id);
         }
-        if let (B::BagMethod(check), [operand, body]) = (b, args) {
+        if let (B::BagMethod(check @ (BagCheck::Set | BagCheck::Function)), [operand, body]) =
+            (b, args)
+        {
             return self.bag_method(check, operand, body, env, st, id);
         }
         if let (B::Java(JavaNative::BagCup), [a, b]) = (b, args) {
@@ -89,6 +104,18 @@ impl<'a> Spec<'a> {
         if let (B::Domain, [operand]) = (b, args) {
             return self.function_domain(operand, env, st, id);
         }
+        // The Java override also accepts a record set, using its field
+        // expressions as images without enumerating their Cartesian product.
+        if let (B::Java(JavaNative::IsInjective), [operand]) = (b, args)
+            && let ExprKind::RecordSet(fields) = &operand.kind
+        {
+            let mut images = Vec::with_capacity(fields.len());
+            for (name, value) in fields {
+                images.push((self.string(*name)?, self.value(value, env, st)?));
+            }
+            let record = self.make_function(images, id)?;
+            return self.is_injective(record, id);
+        }
         if let (B::Permutations, [set]) = (b, args) {
             let v = self.value(set, env, st)?;
             if let CoreVal::Static(c) = &v
@@ -99,13 +126,10 @@ impl<'a> Spec<'a> {
                     .op(self.tree.set(vec![empty_fn]), id)
                     .map(CoreVal::Static);
             }
-            return unsupported("the module operator Permutations");
+            return Err(unplanned());
         }
-        let Some(arity) = arity(b) else {
-            return unsupported(format!("the operator {b:?}"));
-        };
-        if args.len() != arity {
-            return unsupported(format!("{b:?} applied to {} arguments", args.len()));
+        if arity(b, args) != Some(args.len()) {
+            return Err(unplanned());
         }
         // a subset test against a non-reducible set, an interval, or of a set TLC lists in an
         // order of its own, walks the left set's members one at a time in TLC's order through
@@ -156,10 +180,25 @@ impl<'a> Spec<'a> {
         }
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
-            vals.push(self.value(a, env, st)?);
+            vals.push(if b == B::BigUnion {
+                self.union_operand(a, env, st)?
+            } else {
+                self.value(a, env, st)?
+            });
         }
         let arg = |i: usize| vals[i].clone();
         match b {
+            B::Java(JavaNative::IsPrefix) => self.is_prefix(arg(0), arg(1), id),
+            B::Java(JavaNative::IsInjective) => self.is_injective(arg(0), id),
+            B::Java(
+                method @ (JavaNative::AreConnectedIn | JavaNative::UndirectedAreConnectedIn),
+            ) => self.connected(
+                arg(0),
+                arg(1),
+                arg(2),
+                method == JavaNative::UndirectedAreConnectedIn,
+                id,
+            ),
             B::Java(_) => {
                 // Java casts only after evaluating every argument, including the two
                 // recursion parameters its And, Or and Xor implementations ignore
@@ -173,7 +212,7 @@ impl<'a> Spec<'a> {
                         }
                         expr
                     }
-                    None => return unsupported(format!("the module operator {b:?}")),
+                    None => return Err(unplanned()),
                 };
                 Ok(self.bind(expr, Sort::Int))
             }
@@ -341,9 +380,7 @@ impl<'a> Spec<'a> {
                 op: None,
                 why: "RandomElement draws from the run's random stream".into(),
             })),
-            B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => {
-                unsupported("an infinite set as a value")
-            }
+            B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => Err(unplanned()),
             B::JavaTime
             | B::TlcEval
             | B::Any
@@ -367,8 +404,345 @@ impl<'a> Spec<'a> {
             | B::RemoveFirstMatch
             | B::FoldBag
             | B::DotDiGraph
-            | B::BagMethod(_) => unsupported(format!("the module operator {b:?}")),
+            | B::BagMethod(_) => Err(unplanned()),
         }
+    }
+
+    /// AbstractGraphs validates both sets before looking up the endpoints.
+    /// Growing the reachable subset of node for |node| rounds covers every
+    /// simple path and excludes edges through vertices outside the graph.
+    fn connected(
+        &mut self,
+        start: CoreVal,
+        goal: CoreVal,
+        graph: CoreVal,
+        undirected: bool,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let invalid = "AreConnectedIn expected a graph record with node and edge sets";
+        let sort = sorts::of(&graph);
+        if !matches!(&sort, Sort::Record(fields) if fields.contains_key("node") && fields.contains_key("edge"))
+            && !matches!(
+                sort,
+                Sort::Dynamic | Sort::Variants(_) | Sort::Function { .. }
+            )
+        {
+            return self.fail(FaultCause::ModuleError, invalid.into(), id);
+        }
+        let mut field = |name| {
+            let key = CoreVal::Static(self.op(self.tree.str(self.ranked_name(name)?), id)?);
+            let value = self.apply(graph.clone(), key, id)?;
+            let sort = sorts::of(&value);
+            if sort == Sort::Dynamic {
+                self.cardinality(value.clone(), id)?;
+            } else if !matches!(sort, Sort::Set(_)) {
+                return self.fail(FaultCause::ModuleError, invalid.into(), id);
+            }
+            Ok(value)
+        };
+        let nodes = field("node")?;
+        let edges = field("edge")?;
+        let present = self.contains(start.clone(), nodes.clone(), id)?;
+        let both = self.short(true, present, |s| {
+            s.contains(goal.clone(), nodes.clone(), id)
+        })?;
+        self.short(true, both, |s| {
+            let same = s.eq(start.clone(), goal.clone(), id)?;
+            // AbstractGraphs ignores edges which cannot yield two endpoints.
+            let edge = sorts::elem(&sorts::of(&edges));
+            let pairs = edge == Sort::Dynamic
+                || if undirected {
+                    matches!(edge, Sort::Set(_))
+                } else {
+                    is_sequence(&edge) || matches!(edge, Sort::Function { .. })
+                };
+            if !pairs || s.most(&edges) == Some(0) || s.most(&nodes) == Some(0) {
+                return Ok(same);
+            }
+            s.short(false, same, |s| {
+                let seed = s.make_set(vec![start], id)?;
+                let (rounds, _) = s.plan(vec![Domain::Set(nodes.clone())]);
+                let reached = s.fold_loop(seed, FoldSource::Members(rounds), id, |s, seen| {
+                    let (bound, to) = s.bound(Domain::Set(nodes.clone()));
+                    let sort = sorts::set(bound.sort.clone());
+                    let plan = IterPlan {
+                        bounds: vec![bound],
+                    };
+                    let body = s.looped(|s| {
+                        s.block(|s| {
+                            let known = s.contains(to.clone(), seen.clone(), id)?;
+                            s.short(false, known, |s| {
+                                s.test_members(false, Domain::Set(seen), |s, from| {
+                                    let pair = if undirected {
+                                        s.make_set(vec![from, to], id)?
+                                    } else {
+                                        s.make_seq(vec![from, to], id)?
+                                    };
+                                    s.contains(pair, edges.clone(), id)
+                                })
+                            })
+                        })
+                    })?;
+                    s.produce(
+                        SetSource::Comprehension {
+                            kind: Collect::Filter,
+                            plan,
+                            body,
+                        },
+                        sort,
+                        id,
+                    )
+                })?;
+                s.contains(goal, reached, id)
+            })
+        })
+    }
+
+    /// Short-circuit over a domain without constructing a set of results.
+    fn test_members(
+        &mut self,
+        all: bool,
+        domain: Domain,
+        test: impl FnOnce(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let (bound, item) = self.bound(domain);
+        let plan = IterPlan {
+            bounds: vec![bound],
+        };
+        let acc = self.b.fresh_temp(Sort::Bool);
+        let body = self.looped(|s| s.block(|s| test(s, item)))?;
+        self.b.push(Stmt::quantifier(acc, all, plan, body));
+        Ok(CoreVal::Dynamic(acc, Sort::Bool))
+    }
+
+    fn is_prefix(&mut self, prefix: CoreVal, seq: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let mut string = |v: &CoreVal| {
+            let sort = sorts::of(v);
+            if matches!(sort, Sort::Dynamic | Sort::Symbol) {
+                self.on_arena(ArenaOp::RecordKey, [v.clone()], id)
+            } else {
+                Ok(self.bool(sort == Sort::Str))
+            }
+        };
+        let p = string(&prefix)?;
+        let q = string(&seq)?;
+        let same_kind = self.eq(p.clone(), q, id)?;
+        self.check(
+            same_kind,
+            FaultCause::ModuleError,
+            "IsPrefix expected two sequences or two strings".into(),
+            id,
+        )?;
+        self.cond(
+            p,
+            |s| s.string_prefix(&prefix, &seq, id),
+            |s| s.sequence_prefix(&prefix, &seq, id),
+        )
+    }
+
+    /// Strings are interned atoms. Compare their text at specialization time
+    /// and emit only the matching pairs from the two finite domains.
+    fn string_prefix(&mut self, prefix: &CoreVal, seq: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let p = self.shape(prefix);
+        let q = self.shape(seq);
+        let Some((ps, qs)) = self.shapes.list(p, 64).zip(self.shapes.list(q, 64)) else {
+            return unsupported("IsPrefix on strings without a finite alphabet");
+        };
+        self.charge(ps.len() * qs.len())?;
+        let mut result = self.bool(false);
+        for x in ps {
+            let Node::Str(a) = x.node() else { continue };
+            for y in &qs {
+                if let Node::Str(b) = y.node()
+                    && b.as_str().starts_with(a.as_str())
+                {
+                    let left = self.eq(prefix.clone(), CoreVal::Static(x.clone()), id)?;
+                    let right = self.eq(seq.clone(), CoreVal::Static(y.clone()), id)?;
+                    let both = self.connect(true, left, right);
+                    result = self.connect(false, result, both);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn sequence_prefix(
+        &mut self,
+        prefix: &CoreVal,
+        seq: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let sequence_len = |s: &mut Self, v: &CoreVal| {
+            let sort = sorts::of(v);
+            if is_sequence(&sort) || matches!(sort, Sort::Dynamic | Sort::Symbol) {
+                s.length(v, id)
+            } else if let Sort::Function { dom, .. } = sort {
+                // A packed function need not have an arena handle. Its domain
+                // is 1..n exactly when all n distinct keys lie in that range.
+                let keys = s.domain(v.clone(), id)?;
+                let (n, valid) = if let CoreVal::Static(set) = &keys
+                    && let Some(xs) = members(set)
+                {
+                    let valid = xs.iter().enumerate().all(|(i, x)| {
+                        matches!(x.node(), Node::Int(k) if usize::try_from(k) == Ok(i + 1))
+                    });
+                    (s.int(xs.len())?, s.bool(valid))
+                } else {
+                    let n = s.cardinality(keys.clone(), id)?;
+                    let valid = if *dom == Sort::Int {
+                        s.test_members(true, Domain::Set(keys), |s, key| {
+                            let lo = s.compare(CoreBinOp::Le, s.int(1)?, key.clone(), id)?;
+                            let hi = s.compare(CoreBinOp::Le, key, n.clone(), id)?;
+                            Ok(s.connect(true, lo, hi))
+                        })?
+                    } else {
+                        s.eq(n.clone(), s.int(0)?, id)?
+                    };
+                    (n, valid)
+                };
+                s.check(
+                    valid,
+                    FaultCause::ModuleError,
+                    "IsPrefix expected a sequence".into(),
+                    id,
+                )?;
+                Ok(n)
+            } else {
+                s.fail(
+                    FaultCause::ModuleError,
+                    "IsPrefix expected two sequences or two strings".into(),
+                    id,
+                )
+            }
+        };
+        let n = sequence_len(self, prefix)?;
+        let len = sequence_len(self, seq)?;
+        let fits = self.compare(CoreBinOp::Le, n.clone(), len, id)?;
+        self.short(true, fits, |s| {
+            let same = |s: &mut Self, i: CoreVal| {
+                let a = s.apply(prefix.clone(), i.clone(), id)?;
+                let b = s.apply(seq.clone(), i, id)?;
+                s.eq(a, b, id)
+            };
+            // Constant positions also preserve the individual sorts of a tuple.
+            if let Some(count) = static_int(&n).filter(|&n| n <= 32) {
+                let mut ok = s.bool(true);
+                for i in 1..=count {
+                    ok = s.short(true, ok, |s| same(s, CoreVal::Static(s.tree.int(i))))?;
+                }
+                return Ok(ok);
+            }
+            s.test_members(
+                true,
+                Domain::Interval {
+                    lo: s.int(1)?,
+                    hi: n,
+                },
+                same,
+            )
+        })
+    }
+
+    /// Test images pairwise. Building the range would sort the images and
+    /// compare values after an earlier pair has already decided the answer.
+    fn is_injective(&mut self, f: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let sort = sorts::of(&f);
+        let different = |s: &mut Self, i, j| {
+            let a = s.apply(f.clone(), i, id)?;
+            let b = s.apply(f.clone(), j, id)?;
+            let equal = s.eq(a, b, id)?;
+            Ok(s.not(equal))
+        };
+        // Visit each pair once in position order for a variable-length sequence.
+        if let CoreVal::Dynamic(_, Sort::Seq(_)) = &f {
+            let n = self.length(&f, id)?;
+            let one = self.int(1)?;
+            let shape = self.shape(&f);
+            if self.shapes.run(shape).1.is_some_and(|max| max <= 2) {
+                if self.range_of(&n).hi.is_some_and(|max| max < 2) {
+                    return Ok(self.bool(true));
+                }
+                let short = self.compare(CoreBinOp::Lt, n, self.int(2)?, id)?;
+                return self.short(false, short, |s| different(s, one, s.int(2)?));
+            }
+            let last = self.arith(CoreBinOp::Sub, n.clone(), one.clone(), id)?;
+            return self.test_members(
+                true,
+                Domain::Interval {
+                    lo: one.clone(),
+                    hi: last,
+                },
+                |s, i| {
+                    let lo = s.arith(CoreBinOp::Add, i.clone(), one, id)?;
+                    s.test_members(true, Domain::Interval { lo, hi: n }, |s, j| {
+                        different(s, i, j)
+                    })
+                },
+            );
+        }
+        let keys = if sort.is_function() {
+            self.domain(f.clone(), id)?
+        } else if sort == Sort::Dynamic {
+            self.on_arena(ArenaOp::ModuleDomain, [f.clone()], id)?
+        } else {
+            return self.fail(
+                FaultCause::ModuleError,
+                "IsInjective expected a function".into(),
+                id,
+            );
+        };
+        if let CoreVal::Static(d) = &keys
+            && let Some(xs) = members(d)
+            && xs.len() <= 16
+        {
+            let mut ok = self.bool(true);
+            for (i, x) in xs.iter().enumerate() {
+                for y in &xs[i + 1..] {
+                    ok = self.short(true, ok, |s| {
+                        different(s, CoreVal::Static(x.clone()), CoreVal::Static(y.clone()))
+                    })?;
+                }
+            }
+            return Ok(ok);
+        }
+        self.test_members(true, Domain::Set(keys.clone()), |s, i| {
+            s.test_members(true, Domain::Set(keys), |s, j| {
+                let same_key = s.eq(i.clone(), j.clone(), id)?;
+                s.short(false, same_key, |s| different(s, i, j))
+            })
+        })
+    }
+
+    /// In UNION {f[x] : x \in S}, a local f == [x \in S |-> body] needs no
+    /// membership test against S. The two references must name the very same
+    /// binding in the defining frame, even when its lazy set form is unknown.
+    fn union_operand(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        if let ExprKind::SetMap(map, binds) = &a.kind
+            && let [bind] = binds.as_slice()
+            && !bind.tuple
+            && let ExprKind::Local(domain) = bind.set.kind
+            && let ExprKind::App(f, keys) = &map.kind
+            && let [key] = keys.as_slice()
+            && matches!(key.kind, ExprKind::Local(LocalSlot { depth: 0, idx: 0 }))
+            && let ExprKind::Local(LocalSlot { depth: 1, idx }) = f.kind
+            && let Some(Bound::Let(def)) =
+                env.as_ref().and_then(|frame| frame.slots.get(idx as usize))
+            && def.params.is_empty()
+            && !def.recursive
+            && let ExprKind::FuncCons(params, body) = &def.body.kind
+            && let [param] = params.as_slice()
+            && !param.tuple
+            && matches!(param.set.kind, ExprKind::Local(slot) if slot == domain)
+            && !self.facts.effects.at(def.body.id()).any()
+            && self.form(st, &bind.set, env).reduces().is_none()
+        {
+            let id = Some(a.id());
+            let sets = self.bind_sets(binds, env, st, id)?;
+            let listed = self.listed_contexts(st, binds, &sets, env, id)?;
+            self.lists(listed, id)?;
+            return self.collect_set(Collect::Map, (params, sets), body, env, st, id);
+        }
+        self.value(a, env, st)
     }
 
     /// TLC's EvaluatingValue wraps errors evaluating the operand as core evaluator errors
@@ -1616,8 +1990,54 @@ impl<'a> Spec<'a> {
     }
 }
 
+fn operand_form(kind: &ExprKind) -> &'static str {
+    match kind {
+        ExprKind::Lit(_) => "literal",
+        ExprKind::Const(_) => "constant",
+        ExprKind::Var(_) => "variable",
+        ExprKind::Prime(_) | ExprKind::Primed(_) => "primed",
+        ExprKind::Local(_) => "local",
+        ExprKind::Tuple(_) => "tuple",
+        ExprKind::Record(_) => "record",
+        ExprKind::SetEnum(_)
+        | ExprKind::SetMap(..)
+        | ExprKind::SetFilter(..)
+        | ExprKind::Product(_)
+        | ExprKind::RecordSet(_)
+        | ExprKind::FuncSet(..) => "set",
+        ExprKind::Lambda(_) | ExprKind::OpRef(_) => "operator",
+        ExprKind::FuncCons(..) => "function",
+        ExprKind::App(..) => "application",
+        ExprKind::Builtin(..) | ExprKind::Call(..) | ExprKind::CallLocal(..) => "call",
+        ExprKind::Field(..) => "field",
+        ExprKind::Except(..) => "update",
+        ExprKind::If(..) | ExprKind::Case(..) => "conditional",
+        ExprKind::Let(..) => "let",
+        ExprKind::Quant(..) | ExprKind::Choose(..) => "binder",
+        ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::Label(_)
+        | ExprKind::Fresh(_)
+        | ExprKind::And(_)
+        | ExprKind::Or(_)
+        | ExprKind::Not(_)
+        | ExprKind::Implies(..)
+        | ExprKind::Equiv(..)
+        | ExprKind::Eq(..)
+        | ExprKind::Neq(..)
+        | ExprKind::In(..)
+        | ExprKind::NotIn(..)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(..)
+        | ExprKind::AngleAct(..)
+        | ExprKind::Compose(..)
+        | ExprKind::Enabled(_)
+        | ExprKind::Temporal(..) => "expression",
+    }
+}
+
 /// How many arguments built-in `b` takes, none for one this pass never computes
-fn arity(b: BuiltinId) -> Option<usize> {
+fn arity(b: BuiltinId, args: &[Expr]) -> Option<usize> {
     use BuiltinId as B;
     Some(match b {
         B::Boolean => 0,
@@ -1685,7 +2105,18 @@ fn arity(b: BuiltinId) -> Option<usize> {
         | B::FoldBag
         | B::DotDiGraph
         | B::BagMethod(_) => return None,
-        B::Java(method) => method.id().operator().arity,
+        B::Java(method)
+            if matches!(
+                method,
+                JavaNative::IsPrefix
+                    | JavaNative::IsInjective
+                    | JavaNative::AreConnectedIn
+                    | JavaNative::UndirectedAreConnectedIn
+            ) || BitCall::of(b, args).is_some() =>
+        {
+            method.id().operator().arity
+        }
+        B::Java(_) => return None,
     })
 }
 

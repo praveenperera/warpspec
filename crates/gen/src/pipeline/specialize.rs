@@ -410,26 +410,30 @@ pub(crate) enum Halt {
 #[derive(Debug)]
 pub(crate) struct Doubt {
     /// The reason a trap there gives, none where the decline is about the whole check
-    trap: Option<TrapReason>,
+    trap: Option<(TrapReason, Option<ExprId>)>,
     reason: DeclineReason,
 }
 
 impl Doubt {
     /// Whether deferring this decision could change which operand error comes first
     fn needs_order(&self) -> bool {
-        self.trap.is_some_and(Self::order_sensitive)
+        self.trap
+            .is_some_and(|(reason, _)| Self::order_sensitive(reason))
     }
 
     fn order_sensitive(reason: TrapReason) -> bool {
         matches!(
             reason,
-            TrapReason::Unsupported | TrapReason::SetOrder | TrapReason::MixedKinds
+            TrapReason::Unsupported
+                | TrapReason::UnsupportedBuiltin
+                | TrapReason::SetOrder
+                | TrapReason::MixedKinds
         )
     }
 
     pub fn new(trap: TrapReason, reason: DeclineReason) -> Self {
         Doubt {
-            trap: Some(trap),
+            trap: Some((trap, reason.expr())),
             reason,
         }
     }
@@ -438,7 +442,7 @@ impl Doubt {
 impl From<DeclineReason> for Halt {
     fn from(reason: DeclineReason) -> Self {
         Halt::Decline(Doubt {
-            trap: reason.trap_reason(),
+            trap: reason.trap_reason().map(|trap| (trap, reason.expr())),
             reason,
         })
     }
@@ -1439,11 +1443,9 @@ impl<'a> Spec<'a> {
                 Err(Halt::Decline(doubt))
             }
             Halt::Decline(Doubt {
-                trap: Some(reason),
+                trap: Some((reason, expr)),
                 reason: why,
-            }) if self.guards > 0 => {
-                Ok(Fails::Raise(self.trap(reason, why.to_string(), why.expr())))
-            }
+            }) if self.guards > 0 => Ok(Fails::Raise(self.trap(reason, why.to_string(), expr))),
             h @ (Halt::Decline(_) | Halt::Halted(_)) => Err(h),
         }
     }

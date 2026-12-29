@@ -34,7 +34,7 @@ pub const FAULT_UNKNOWN: u32 = 64;
 /// [`FAULT_OVERFLOW`] with no evaluation flags set). Bit 7 is reserved for [`NextFault::Fork`].
 pub const FAULT_TRAP_SHIFT: u32 = 8;
 
-/// 4-bit mask selecting the [`TrapReason`] field (`1..=8`, with `0` reserved for bare
+/// 4-bit mask selecting the [`TrapReason`] field (`1..=9`, with `0` reserved for bare
 /// [`FaultCause::EncodingLimit`]).
 pub const FAULT_TRAP_MASK: u32 = 0xF << FAULT_TRAP_SHIFT;
 
@@ -76,11 +76,13 @@ pub enum TrapReason {
     IntervalRoom,
     /// Recursion deeper than the compiled levels.
     RecursionDepth,
+    /// A builtin without a compiled operand plan.
+    UnsupportedBuiltin,
 }
 
 impl TrapReason {
-    /// Every defined trap reason in wire-code order (`1..=8`).
-    pub const ALL: [Self; 8] = [
+    /// Every defined trap reason in wire-code order.
+    pub const ALL: [Self; 9] = [
         Self::Unsupported,
         Self::SetOrder,
         Self::SetCharge,
@@ -89,9 +91,10 @@ impl TrapReason {
         Self::Capacity,
         Self::IntervalRoom,
         Self::RecursionDepth,
+        Self::UnsupportedBuiltin,
     ];
 
-    /// Non-zero 4-bit wire identifier (`1..=8`, reserving `0` for bare `EncodingLimit`).
+    /// Non-zero 4-bit wire identifier (reserving `0` for bare `EncodingLimit`).
     #[inline]
     pub const fn to_code(self) -> u32 {
         match self {
@@ -103,10 +106,11 @@ impl TrapReason {
             Self::Capacity => 6,
             Self::IntervalRoom => 7,
             Self::RecursionDepth => 8,
+            Self::UnsupportedBuiltin => 9,
         }
     }
 
-    /// Parses a 4-bit trap identifier (`1..=8`), returning `None` for `0` or unknown values.
+    /// Parses a 4-bit trap identifier, returning `None` for `0` or unknown values.
     #[inline]
     pub const fn from_code(id: u32) -> Option<Self> {
         match id {
@@ -118,6 +122,7 @@ impl TrapReason {
             6 => Some(Self::Capacity),
             7 => Some(Self::IntervalRoom),
             8 => Some(Self::RecursionDepth),
+            9 => Some(Self::UnsupportedBuiltin),
             _ => None,
         }
     }
@@ -160,6 +165,7 @@ impl TrapReason {
             Self::Capacity => "capacity",
             Self::IntervalRoom => "interval_room",
             Self::RecursionDepth => "recursion_depth",
+            Self::UnsupportedBuiltin => "unsupported_builtin",
         }
     }
 
@@ -174,6 +180,7 @@ impl TrapReason {
             "capacity" => Some(Self::Capacity),
             "interval_room" => Some(Self::IntervalRoom),
             "recursion_depth" => Some(Self::RecursionDepth),
+            "unsupported_builtin" => Some(Self::UnsupportedBuiltin),
             _ => None,
         }
     }
@@ -185,7 +192,9 @@ impl TrapReason {
             Self::OutsideUniverse | Self::Capacity | Self::IntervalRoom | Self::RecursionDepth => {
                 TrapClass::Encoding
             }
-            Self::Unsupported | Self::MixedKinds => TrapClass::Unsupported,
+            Self::Unsupported | Self::UnsupportedBuiltin | Self::MixedKinds => {
+                TrapClass::Unsupported
+            }
             Self::SetOrder | Self::SetCharge => TrapClass::Unsettled,
         }
     }
@@ -201,6 +210,7 @@ impl TrapReason {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Unsupported => "unsupported construct in compiled model",
+            Self::UnsupportedBuiltin => "unsupported builtin in compiled model",
             Self::SetOrder => "result depends on TLC's Java set enumeration order",
             Self::SetCharge => "set size may exceed TLC's -maxSetSize limit",
             Self::MixedKinds => "comparison of mixed value kinds depends on TLC's Java class order",

@@ -592,6 +592,7 @@ implemented! {
     BitNot,
     BitShiftR,
     AreConnectedIn,
+    UndirectedAreConnectedIn,
     KSubset,
     ReplaceFirstSubSeq,
     ReplaceAllSubSeqs,
@@ -661,8 +662,12 @@ impl JavaNative {
             | CopiesIn | BagCardinality | BagCup | And | Or | Xor | BitNot | BitShiftR
             | KSubset => false,
             // their Java names record fields the text of their own module states too
-            NodeOfRingNetwork | PointOnLine | DyadicReduce | ConnectedComponents
-            | AreConnectedIn => false,
+            NodeOfRingNetwork
+            | PointOnLine
+            | DyadicReduce
+            | ConnectedComponents
+            | AreConnectedIn
+            | UndirectedAreConnectedIn => false,
             // it interns the name of each option it looks up, whether or not the options have it
             NodesOfDirectedMultiGraph => {
                 let sized = [

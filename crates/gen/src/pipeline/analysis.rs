@@ -248,7 +248,7 @@ impl FoldMethod {
 }
 
 /// The operator of the Java method that makes `check` before its definition is evaluated
-fn bag_method(check: BagCheck) -> JavaOverride {
+pub(super) fn bag_method(check: BagCheck) -> JavaOverride {
     match check {
         BagCheck::Image => JavaOverride::BagOfAll,
         BagCheck::Difference => JavaOverride::BagDiff,
@@ -337,29 +337,8 @@ pub(crate) fn application<'p>(
             Ok(Application::Walk)
         }
         ExprKind::Builtin(..) if !entry.evaluates_value() => Ok(Application::Predicate),
-        // the operand's checks precede the source body, which gives the result
-        ExprKind::Builtin(
-            b @ (BuiltinId::BagMethod(BagCheck::Set | BagCheck::Function | BagCheck::Difference)
-            | BuiltinId::Java(JavaNative::BagCup)),
-            args,
-        ) => Ok(Application::Builtin(*b, args)),
-        ExprKind::Builtin(BuiltinId::BagMethod(check), _) => gap(&unplanned(bag_method(*check))),
-        ExprKind::Builtin(b @ BuiltinId::Java(j), args)
-            if BagCall::of(*b, args).is_none() && BitCall::of(*b, args).is_none() =>
-        {
-            gap(&unplanned(j.id()))
-        }
-        ExprKind::Builtin(
-            BuiltinId::SortSeq
-            | BuiltinId::Quantify
-            | BuiltinId::SelectInSeq
-            | BuiltinId::SelectInSubSeq
-            | BuiltinId::SelectLastInSeq
-            | BuiltinId::SelectLastInSubSeq
-            | BuiltinId::RemoveFirstMatch
-            | BuiltinId::DotDiGraph,
-            _,
-        ) => gap("a Java method without a proven operand plan"),
+        // Specialization records unplanned methods at their call site before
+        // evaluating any operands, including higher-order arguments.
         ExprKind::Builtin(b, args) => Ok(Application::Builtin(*b, args)),
         ExprKind::And(_)
         | ExprKind::Or(_)
