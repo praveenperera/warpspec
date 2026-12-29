@@ -221,6 +221,8 @@ struct TracedShape {
 pub struct TracedImage {
     image: Image,
     shape: TracedShape,
+    runtime: bool,
+    module_digest: String,
 }
 
 impl TracedImage {
@@ -233,6 +235,8 @@ impl TracedImage {
                 "the model has no slot functions for a trace walk to call",
             )
         })?;
+        let module_digest = warpspec_lir::wire::module_digest(m.module())
+            .map_err(|reason| Error::new("module", reason))?;
         let shape = TracedShape {
             words: shape.words,
             famw: shape.famw,
@@ -247,7 +251,12 @@ impl TracedImage {
             Export::plain(TRACE_FAULT_FN),
         ];
         let image = Image::compile(&with, &exports, runtime)?;
-        Ok(TracedImage { image, shape })
+        Ok(TracedImage {
+            image,
+            shape,
+            runtime,
+            module_digest,
+        })
     }
 
     /// Maps the compiled trace walks executable against `hosts`
@@ -284,15 +293,29 @@ impl TracedImage {
         self.shape.words
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    /// Whether these trace walks were compiled against the checker's runtime
+    pub(crate) fn runtime(&self) -> bool {
+        self.runtime
+    }
+
+    /// Deterministic SHA-256 digest of the unoptimized module these trace walks were compiled from
+    pub(crate) fn module_digest(&self) -> &str {
+        &self.module_digest
+    }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
         out.extend_from_slice(&self.shape.words.to_le_bytes());
         out.extend_from_slice(&self.shape.famw.to_le_bytes());
         out.push(u8::from(self.shape.family));
         out.push(u8::from(self.shape.pruned));
-        self.image.encode(out);
+        self.image.encode(out)
     }
 
-    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, String> {
+    pub(crate) fn decode(
+        r: &mut Reader<'_>,
+        runtime: bool,
+        module_digest: String,
+    ) -> Result<Self, String> {
         let words = r.u64()?;
         let famw = r.u64()?;
         let family = match r.take(1)?[0] {
@@ -317,6 +340,8 @@ impl TracedImage {
                 family,
                 pruned,
             },
+            runtime,
+            module_digest,
         })
     }
 }

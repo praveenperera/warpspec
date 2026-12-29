@@ -226,15 +226,20 @@ For `community-io` and `statement-cache`, each run starts with a separate copy o
 
 ### The checks
 
+Each check uses pinned TLC (`faafd17`) as its reference. Checks that need the same TLC search share its result. Worker and storage checks do not use another WarpSpec run as the reference.
+
+Native checks pass `--tlc-ints` for TLC's signed 32-bit arithmetic, including cold automatic selection. The compatibility CLI already uses TLC integers. The separate `default-ints` check runs the interpreter without `--tlc-ints`, using checked signed 64-bit arithmetic. If TLC reports an out-of-range literal or arithmetic overflow, this check records `no_reference` instead of comparing the wider result with the 32-bit error. The other checks still compare that error. Random campaigns include both integer modes. Use `--checks interp,default-ints` to compare them on any template.
+
 | Check | Reference | warpspec | Compared |
 |---|---|---|---|
 | `bfs` | TLC, `-workers 1` | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass, distinct and generated states and depth; on a violation, the state sequence and the invariant |
-| `threads` | warpspec `bfs` | `--threads 4` | verdict; on a pass, the counts |
-| `compact` | warpspec `bfs` | `--compact 2^14` | verdict, counts, state sequence, invariant |
-| `spill` | warpspec `bfs` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to files | verdict, counts, state sequence, invariant |
+| `threads`, `threads-jit`, `threads-interp` | TLC, `-workers 1` | `--threads 4` with `--cpu-backend rustc`, `jit` or `interp` | same as `bfs` |
+| `compact` | TLC, `-workers 1` | `--compact 2^14` | same as `bfs` |
+| `spill` | TLC, `-workers 1` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to files | same as `bfs` |
 | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts, and every violated invariant with its shortest trace |
-| `dfid` | TLC `-dfid D`, D from 2 to 5 | `--dfid D` | verdict; on a pass, distinct and generated states |
+| `dfid` | TLC `-dfid D`, D from 2 to 5 | `--dfid D` | verdict; on a pass, distinct and generated states; on a violation, shortest trace and invariant, with replay for ties |
 | `jit`, `interp` | TLC | `--cpu-backend jit` or `--cpu-backend interp` | same as `bfs` |
+| `default-ints` | TLC within its integer range | `--cpu-backend interp --threads 1` with default integers | same as `bfs` |
 | `cold-auto` | TLC | default backend with one thread, tier 0 enabled and an empty cache | same as `bfs` |
 | `continue-deadlock` | TLC `-continue` | `check --continue` | verdict, counts, depth, deadlock trace and the invariants reported before the deadlock |
 | `continue-tlc` | TLC `-continue` | `tlc -continue` | TLC's final verdict, counts and shortest traces |
@@ -244,13 +249,19 @@ Deterministic breadth-first checks compare every variable in every state, from t
 
 Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 
-TLC selects initial states and successors at random in depth-first search. If the only difference is an evaluation error code and the traces take different paths, the check runs TLC again up to 12 times without the cache. Agreement requires a TLC run with the same state sequence and exit code as warpspec. A missing trace, a shorter prefix, or different codes on the same path leave the mismatch in place. If every run takes a different path from warpspec, the check counts as unanswered.
+TLC selects initial states and successors at random in depth-first search, even with a fixed seed. A different finite failure path is acceptable only if the verdict kind and trace length match and TLC successfully replays the WarpSpec trace. For an action property, TLC must report the same failing clause and the exact sequence of states, including the final step. If the invariant name differs, TLC `-continue` must find that invariant at the same shortest depth.
+
+If the only difference is an evaluation error code and the traces take different paths, the check runs TLC again up to 12 times without the cache. Agreement requires a TLC run with the same state sequence and exit code as warpspec. A missing trace, a shorter prefix, or different codes on the same path leave the mismatch in place. If every run takes a different path from warpspec, the check counts as unanswered.
 
 When the checker cannot determine which error TLC encounters first, it stops with exit 1 and sets `error.reason` to `unsettled` in the JSON report. This stop and a refused postcondition count as refusals. Neither counts as agreement.
 
 Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed varies the spec. A walk that cannot reproduce TLC's random draws counts as a refusal. A model that needs an unsupported operation counts as unsupported.
 
-Use `--checks` to select checks. The four backend checks are `bfs,jit,interp,cold-auto`. Each family has these defaults, subject to template skips:
+Use `--checks` to select checks. Selecting `threads` also selects `threads-jit` and `threads-interp`. A match requires the requested backend, search mode and `threads: 4` in the JSON report. This checks that the engine accepted the four-worker configuration. It does not prove that the engine started helper threads or gave them work. A narrow breadth-first search can stay below the dispatch threshold and still report `threads: 4`.
+
+If the interpreter selects a serial search and reports `threads: 1`, the answer still goes through the TLC comparison. A wrong answer fails. A correct answer does not count as a match for the four-worker configuration.
+
+The four backend checks are `bfs,jit,interp,cold-auto`. Each family has these defaults, subject to template skips:
 
 | Family | Default checks |
 |---|---|
@@ -261,6 +272,7 @@ Use `--checks` to select checks. The four backend checks are `bfs,jit,interp,col
 | `continued-deadlock` | Four backend checks plus `continue-deadlock,continue-tlc` |
 | `init-order` | Four backend checks plus `threads` |
 | `pruned-action` | Four backend checks plus `threads,compact,spill` |
+| `random` | Four backend checks plus `default-ints,threads,compact,spill,continue,dfid` |
 | All others, including `bitwise`, `bag-queries` and `filter-fault` | Four backend checks plus `threads,compact,spill,continue,dfid` |
 
 A report that names a different backend from the one requested is a fault. The cache counts come from the JSON report's `cache.hit`. The `warpspec tlc` commands use a private cache and one worker. Their text output omits the backend and cache status, so both are `unreported`. A miss can occur in an existing directory when a different backend compiles the model. Only new model directories under `<cache>/v1/models/` are removed after the spec. Ctrl-C (SIGINT, SIGTERM or SIGHUP) stops the TLC and warpspec processes running at the time along with the campaign. Each process group gets SIGTERM first, so warpspec can stop the compilers it started, and SIGKILL 500 ms later. A run past its time limit is stopped the same way.
@@ -270,7 +282,7 @@ Each check of each spec ends in one [terminal outcome](#comparison-accounting):
 | Result | Outcome | Meaning |
 |---|---|---|
 | `agree` | `matched` | Everything compared matched |
-| `mismatch` | `mismatched` | A candidate bug. Every warpspec fault (a crash, a build failure, a report its exit status contradicts) is a mismatch. That includes a fault of the rustc run that `spill`, `threads` and `compact` compare against, so a campaign of only those checks still reports it. So is a stop on an initial value outside the encoding warpspec inferred where TLC gave a verdict, because Init produced that value and the inference is wrong |
+| `mismatch` | `mismatched` | A candidate bug. Every warpspec fault (a crash, a build failure, a report its exit status contradicts) is a mismatch. So is a stop on an initial value outside the encoding warpspec inferred where TLC gave a verdict, because Init produced that value and the inference is wrong |
 | unanswered | `refused`, `unsupported`, `timed_out` or `no_reference` | A side had no answer: a refusal or encoding stop on a successor (`refused`), a model the backend cannot lower (`unsupported`); a timeout (`timed_out`); a spec TLC rejects, or a TLC exit 255 the JVM itself raised, such as a `java.lang.` failure (`no_reference`). A standard module's error, also exit 255, compares as an evaluation error. Each check runs independently |
 | skipped | `skipped` | The template skips the check before running it |
 
@@ -280,13 +292,22 @@ Every selected check that the template does not skip is mandatory unless `--opti
 
 - it compared no spec, whatever it attempted, so 40 `bfs` matches beside 40 `continue` timeouts fail;
 - it compared fewer than `--min-compared` specs (default 1);
-- it compared under `--min-coverage` percent of the specs it attempted. The default is 50%, except for `continue-tlc` on `mixed-failures` (25%) and `interp` on `infinite-compare` (20%).
+- it compared under `--min-coverage` percent of the specs it attempted. The default is 50%, except for `continue-tlc` on `mixed-failures` (25%), `interp` on `infinite-compare` (20%) and `continue` on `tlcget-key` (35%).
+- on a mix of wide and original cases, it compared only wide cases. This rule applies even with an explicit percentage. It excludes `threads-interp`, because all original cases can require serial evaluation.
+
+For `threads-interp` on `temporal` and `tlcget-key`, liveness graphs and stateful registers can require serial evaluation. By default the check requires comparisons with the four-worker configuration on at least half the eligible inputs, rounded up, and at least `--min-compared`. An answer with `threads: 1` or an evaluation error before search is ineligible only if it agrees with TLC. It remains `unsupported/no_workers` in the totals. The summary expresses this requirement as a minimum count. An explicit `--min-coverage` applies to all attempts.
+
+Every fourth `temporal` case checks a state or action property without a liveness graph. It creates 40 to 80 states at the second level before a possible failure at the third. This gives each 25-case campaign six wide searches.
+
+Every fourth `tlcget-key` case, starting at index 0, starts with 40 to 80 states and can send multiple parents to the same successor. A postcondition checks `TLCGet("level")` and the initial and distinct counts in `TLCGet("stats")` without a shared register. The other cases cycle through groups of invalid keys, registers and startup effects. Both templates select cases by seed and index before any check runs. A rerun with `--only` generates the same model.
+
+Compiled `continue` compared 93 of 500 original `tlcget-key` cases sampled before grouping. Properties and runtime effects required the interpreter in 341 of those 500 cases. With a quarter of the cases wide, the 35% minimum requires at least two original comparisons in a 25-case run and 20 in a 200-case run, even if every wide case matches.
 
 The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing its threshold. A campaign with zero comparisons still fails.
 
 `summary.json` reports, for each check under `per_check`:
 
-- `mode`: the reference, the search, the storage, the requested CPU backend and the thread count (`null` for automatic selection);
+- `mode`: the reference, the search, the storage, the requested CPU backend, the integer policy and the requested thread count;
 - `outcomes`: `attempted`, `compared`, `matched`, `mismatched`, `refused`, `unsupported`, `timed_out`, `no_reference` and `skipped`;
 - `reasons`: why each uncompared check went uncompared;
 - `actual_backend`: the backend each warpspec run reported (`unreported` for a run that stopped first, `not_run` for a check with no run of its own);

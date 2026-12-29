@@ -107,6 +107,7 @@ const VALUES: &[&str] = &[
 ];
 
 const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
+const GUARD_WITNESSES: &[&str] = &["multiplicity", "liveness_atoms", "enabled_overflow"];
 const RULES: &[(&str, &[&str])] = &[
     ("crates/abi/src/wire/observe", &["conformance"]),
     ("crates/host/src/conform", &["conformance"]),
@@ -140,10 +141,13 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/cachefile/", &["tier0_race"]),
     ("crates/cranelift/", ENGINE_TESTS),
     ("crates/cuda/", ENGINE_TESTS),
+    ("crates/gen/src/pipeline/specialize/guard", GUARD_WITNESSES),
+    ("crates/gen/src/pipeline/lower/walk", GUARD_WITNESSES),
     ("crates/gen/", &["invariant_order", "gen_error_class"]),
     (
         "crates/gen/src/pipeline/analysis",
         &[
+            "continue_invariants",
             "evaluation_order",
             "let_effects",
             "runtime_effects",
@@ -449,11 +453,19 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/", &["tier0_values", "interp_recursion_ops"]),
     (
         "crates/interp/src/action",
-        &["assigned", "composition", "multiplicity", "let_effects"],
+        &[
+            "assigned",
+            "composition",
+            "multiplicity",
+            "let_effects",
+            "startup",
+        ],
     ),
     (
         "crates/interp/src/builtins",
         &[
+            "bag_dispatch",
+            "startup",
             "tlcget_keys",
             "tlc_module_errors",
             "assert_error_text",
@@ -464,6 +476,7 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/interp/src/check",
         &[
+            "first_failure",
             "dfid",
             "lazy_filter_errors",
             "lasso_recovery",
@@ -477,6 +490,7 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/interp/src/eval",
         &[
+            "bag_dispatch",
             "evaluation_order",
             "value_order",
             "lazy_apply",
@@ -511,6 +525,9 @@ const RULES: &[(&str, &[&str])] = &[
         &["fingerprint", "lazy_fingerprint"],
     ),
     ("crates/interp/src/java.rs", RECORDS),
+    ("crates/interp/src/java.rs", &["startup_effects"]),
+    ("src/report/dump", &["startup_effects"]),
+    ("src/cache", &["continue_invariants"]),
     ("crates/interp/src/level", &["level_bounds", "tlc_eval"]),
     (
         "crates/interp/src/live",
@@ -526,7 +543,7 @@ const RULES: &[(&str, &[&str])] = &[
         &["fresh_constants", "startup_scope", "property_setup"],
     ),
     ("crates/interp/src/memory", &["allocation"]),
-    ("crates/interp/src/par", &["lazy_filter_errors"]),
+    ("crates/interp/src/par", &["lazy_filter_errors", "startup"]),
     (
         "crates/interp/src/simulate",
         &["sim_effects", "tlc_seed", "tlcget_modes", "tool_answers"],
@@ -940,6 +957,8 @@ fn needs_parity(change: &Change<'_>) -> bool {
         "crates/gen/src/pipeline/mod",
         "crates/gen/src/pipeline/schema",
         "crates/gen/src/pipeline/lower",
+        "crates/gen/src/pipeline/analysis",
+        "crates/gen/src/pipeline/specialize",
     ]
     .iter()
     .any(|prefix| path.starts_with(prefix))
@@ -991,6 +1010,9 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    // evaluation spans the shared value regressions as well as function and bag dispatch
+    const MAX_OWNER_MODULES: usize = 17;
+
     #[test]
     fn shared_owners_select_their_regressions() {
         let inventory = inventory();
@@ -1041,7 +1063,80 @@ mod tests {
         ] {
             let selected = inventory.select([Change::Present(path)]).unwrap();
             assert!(selected.contains(module), "{path}: {selected:?}");
-            assert!(selected.len() <= 16, "{path}: {selected:?}");
+            assert!(selected.len() <= MAX_OWNER_MODULES, "{path}: {selected:?}");
+        }
+    }
+
+    #[test]
+    fn shared_search_and_evaluation_paths_reach_their_regressions() {
+        let inventory = inventory();
+        for (path, expected) in [
+            ("crates/interp/src/action.rs", &["startup"][..]),
+            ("crates/interp/src/par.rs", &["startup"]),
+            (
+                "crates/interp/src/java.rs",
+                &["startup_effects", "hostile_text", "trace_validation"],
+            ),
+            ("src/report/dump.rs", &["startup_effects"]),
+            (
+                "crates/interp/src/builtins.rs",
+                &["startup", "bag_dispatch"],
+            ),
+            ("crates/interp/src/eval/function.rs", &["bag_dispatch"]),
+            ("crates/interp/src/eval.rs", &["bag_dispatch"]),
+            (
+                "crates/gen/src/pipeline/analysis/infer.rs",
+                &["continue_invariants"],
+            ),
+            (
+                "crates/gen/src/pipeline/analysis/shape.rs",
+                &["continue_invariants"],
+            ),
+            ("src/cache/key.rs", &["continue_invariants"]),
+            ("crates/interp/src/check/store.rs", &["first_failure"]),
+            (
+                "crates/interp/src/check/witness/path.rs",
+                &["first_failure"],
+            ),
+            ("crates/interp/src/check/expand.rs", &["first_failure"]),
+            ("crates/interp/src/check/dfid.rs", &["first_failure"]),
+            ("crates/interp/src/check/judge.rs", &["first_failure"]),
+            (
+                "crates/gen/src/pipeline/specialize/guard.rs",
+                &["multiplicity", "liveness_atoms", "enabled_overflow"],
+            ),
+            (
+                "crates/gen/src/pipeline/lower/walk.rs",
+                &["multiplicity", "liveness_atoms", "enabled_overflow"],
+            ),
+        ] {
+            for change in [Change::Present(path), Change::Deleted(path)] {
+                let selected = inventory.select([change]).unwrap();
+                for module in expected {
+                    assert!(
+                        selected.contains(module),
+                        "{path} missing {module}: {selected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_selected_prefix_has_a_runnable_test() {
+        let inventory = inventory();
+        let emitted = inventory
+            .select(RULES.iter().map(|(path, _)| Change::Deleted(path)))
+            .unwrap();
+        for (path, name) in &inventory.modules {
+            assert!(emitted.contains(name.as_str()), "no selector for {name}::");
+            let file = syn::parse_file(&fs::read_to_string(root().join(path)).unwrap()).unwrap();
+            assert!(
+                file.items.iter().any(|item| matches!(item, Item::Fn(f)
+                if f.attrs.iter().any(|a| a.path().is_ident("test"))
+                && !f.attrs.iter().any(|a| a.path().is_ident("ignore")))),
+                "no runnable test for {name}:: in {path}"
+            );
         }
     }
 
@@ -1054,6 +1149,8 @@ mod tests {
             "crates/gen/src/pipeline/schema.rs",
             "crates/gen/src/pipeline/mod.rs",
             "crates/gen/src/pipeline/lower/walk.rs",
+            "crates/gen/src/pipeline/analysis/infer.rs",
+            "crates/gen/src/pipeline/specialize/guard.rs",
         ] {
             assert!(needs_parity(&Change::Present(path)));
             assert!(needs_parity(&Change::Deleted(path)));
@@ -1154,7 +1251,7 @@ mod tests {
             for change in [Change::Present(path), Change::Deleted(path)] {
                 let selected = inventory.select([change]).unwrap();
                 assert!(selected.contains(name), "{path}: {selected:?}");
-                assert!(selected.len() <= 16, "{path}: {selected:?}");
+                assert!(selected.len() <= MAX_OWNER_MODULES, "{path}: {selected:?}");
             }
         }
     }
@@ -1213,6 +1310,7 @@ mod tests {
         assert_eq!(
             selected,
             BTreeSet::from([
+                "bag_dispatch",
                 "connected_components",
                 "evaluation_order",
                 "gen_error_class",

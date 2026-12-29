@@ -53,7 +53,7 @@ Otherwise the collector refuses it. Capture it again, or leave out `--reuse-corp
 run the comparison during assembly.
 
 Time the release build against v0.4.0 on idle, fixed hardware, and against the previous
-release as well so that small losses cannot add up. Keep both reports with the other
+release as well so that small losses cannot add up. Keep the reports with the other
 release inputs. [Benchmarks](benchmarks.md#the-cli-against-v040) describes the cases and limits.
 Set `previous` to the preceding release tag and `previous_sha256` to the SHA-256 of its binary.
 
@@ -62,11 +62,17 @@ cargo build --release --bin warpspec
 cargo xtask bench cli --baseline v0.4.0/warpspec --json-out "$inputs/bench-v0.4.0.json"
 cargo xtask bench cli --baseline previous/warpspec --baseline-tag "$previous" \
   --baseline-sha256 "$previous_sha256" --json-out "$inputs/bench-previous.json"
+cargo xtask bench cli --suite release --baseline v0.4.0/warpspec \
+  --json-out "$inputs/bench-release-v0.4.0.json"
+cargo xtask bench cli --suite release --baseline previous/warpspec --baseline-tag "$previous" \
+  --baseline-sha256 "$previous_sha256" --json-out "$inputs/bench-release-previous.json"
 cargo xtask bench jit-coverage --baseline v0.4.0/warpspec
 ```
 
-These commands only report for now. Add `--gate` to make them fail when the candidate is
-over a limit. The release record does not read these reports, so check them by hand.
+The [release suite](benchmarks.md#release-comparisons) requires an idle host and
+fails on a regression without `--gate`. Both release comparisons must pass.
+The default suite and JIT coverage report results unless you add `--gate`.
+Check the reports by hand because the release record does not read them.
 
 The release workflow builds with `[profile.release]` in the root `Cargo.toml` and sets no
 profile overrides, so this local build has the same settings as the archives. It has no
@@ -97,13 +103,20 @@ cargo xtask verify release-record verify release-record.json --version "${tag#v}
 gh release upload "$tag" release-record.json
 ```
 
-Upload the record only after both commands succeed. If verification stopped because
-the draft lacked the record, use **Re-run failed jobs** after upload. A full rerun
-replaces the draft and requires a new record for the new archive bytes.
+Upload the record only after both commands succeed. If the audit passed and
+verification stopped because the draft lacked the record, use **Re-run failed jobs**
+after upload.
+
+If an audit shard fails on a tag release, use **Re-run all jobs**. The audit
+summary reads shard receipts from the current attempt only. **Re-run failed jobs**
+cannot supply receipts for shards that passed earlier. A full rerun replaces the
+draft. Regenerate and upload `release-record.json` for the new archive bytes.
 
 The workflow checks the tag commit, version, archive sizes and SHA-256 hashes,
 workflow paths, and the latest attempt of each recorded GitHub run. All 18 audit
-shard jobs must succeed in that same attempt. A manual run
+shard jobs must succeed in that same attempt. Nightly soundness also requires
+`windows-tlc` and all fuzz jobs to pass. An audit-only retry does not qualify.
+A manual release run
 uses the published tag and its assets, including the record and `SHA256SUMS.txt`.
 Manual publication reads reference data from the tag and uses the current verifier.
 The verifier refuses earlier schemas. A missing record, changed archive, skipped

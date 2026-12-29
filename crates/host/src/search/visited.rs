@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use color_eyre::eyre::{Report, Result, ensure, eyre};
 use warpspec_abi::CapacityKind;
+use warpspec_abi::check_order::CheckMode;
 use warpspec_abi::wire::VisitedIndex;
 use warpspec_store::dense::{AtomicBitmap, DenseKey, Insert};
 use warpspec_store::spill::{Config, DiscoveryRuns, Entry as Filed, FindScratch};
 
+use super::Discoveries;
 use super::claims::fetch;
 use super::pool::{Pool, WorkerId};
 use crate::Storage;
@@ -26,6 +28,8 @@ const MOVED: usize = 1 << 14;
 /// Why a search can admit no state
 #[derive(Debug)]
 pub(crate) enum IndexStop {
+    /// The index recorded a new key beyond the requested slot count
+    PastSlots,
     Full(CapacityKind),
     Error(Report),
     /// A depth-first search met a VIEW class through two distinct states
@@ -45,6 +49,48 @@ pub(crate) enum Admitted {
     New,
     /// An earlier discovery has its key: its number, where the store keeps numbers
     Repeat(Option<u64>),
+}
+
+/// A discovery can supply failure evidence even when it cannot enter the queue
+#[must_use = "finish the admission before continuing the search"]
+pub(super) enum Pending {
+    Stored(Admitted),
+    PastSlots,
+}
+
+impl Pending {
+    pub(super) fn admission(&self) -> Admitted {
+        match self {
+            Self::Stored(admitted) => *admitted,
+            Self::PastSlots => Admitted::New,
+        }
+    }
+
+    pub(super) fn into_failed_admission(self) -> Admitted {
+        self.admission()
+    }
+
+    /// A passing state needs a slot before the search can take another step
+    pub(super) fn finish(self) -> Result<(), IndexStop> {
+        match self {
+            Self::Stored(_) => Ok(()),
+            Self::PastSlots => Err(IndexStop::PastSlots),
+        }
+    }
+}
+
+impl<P: Spec> Discoveries<P> {
+    pub(super) fn admit_for_check(&mut self, table: &mut Visited, mode: CheckMode, state: P::St) -> Result<Pending, IndexStop> {
+        match self.admit(table, mode, state) {
+            Ok(admitted) => Ok(Pending::Stored(admitted)),
+            Err(IndexStop::PastSlots) => {
+                // the key already has its discovery number. Keep its state for replay, too
+                self.states.push(&state)?;
+                Ok(Pending::PastSlots)
+            }
+            Err(stop) => Err(stop),
+        }
+    }
 }
 
 /// Whether a store can say which discovery a repeated key stands for
@@ -874,12 +920,12 @@ impl Visited {
     }
 
     /// The limit that discovery `id`, the row's newest, passes
-    fn limit(&self, id: u64) -> Option<CapacityKind> {
+    fn limit(&self, id: u64) -> Option<IndexStop> {
         let passed = |limit: Option<u64>, start: u64| limit.is_some_and(|n| id - start >= n);
         if passed(self.limits.total, 0) || passed(self.limits.level, self.level_start) || passed(self.limits.row, self.row_start) {
-            return Some(CapacityKind::TableFull);
+            return Some(IndexStop::PastSlots);
         }
-        passed(self.limits.frontier, self.level_start).then_some(CapacityKind::FrontierFull)
+        passed(self.limits.frontier, self.level_start).then_some(IndexStop::Full(CapacityKind::FrontierFull))
     }
 
     /// Whether `state` is new, on the only thread that uses the store. `id` is the next
@@ -911,7 +957,7 @@ impl Visited {
             runs.insert(key, id)?;
         }
         match self.limit(id) {
-            Some(full) => Err(IndexStop::Full(full)),
+            Some(stop) => Err(stop),
             None => Ok(Admitted::New),
         }
     }
@@ -1020,7 +1066,7 @@ mod tests {
         for id in 0..8u64 {
             assert_eq!(visited.admit::<Params>(id, &[id]).unwrap(), Admitted::New);
         }
-        assert!(matches!(visited.admit::<Params>(8, &[8]), Err(IndexStop::Full(CapacityKind::TableFull))));
+        assert!(matches!(visited.admit::<Params>(8, &[8]), Err(IndexStop::PastSlots)));
     }
 
     #[test]

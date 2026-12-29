@@ -140,9 +140,10 @@ impl VerifiedProgram {
     /// candidate widths and fault sites for every branch
     pub(crate) fn init_events(
         &self,
-        mut emit: impl FnMut(super::InitEvent) -> Result<(), super::DeclineReason>,
-    ) -> Result<(), super::DeclineReason> {
-        super::walk_init(&self.program.init, HashMap::new(), &mut emit).map(|_| ())
+        control: super::Polling<'_>,
+        emit: impl FnMut(super::InitEvent) -> Result<(), super::DeclineReason>,
+    ) -> Result<(), super::ControlledError> {
+        super::init_events(&self.program.init, control, emit)
     }
 
     /// The number of the last successor effect through each slot, in slot order, 0 before

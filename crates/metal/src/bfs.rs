@@ -77,10 +77,7 @@ impl Options {
     }
 }
 
-/// Fewest table slots: the slot-relative key encoding needs the probe window of 2^16 slots to
-/// cover at most 2^30 values of a key's top half
-pub const MIN_SLOTS_LOG2: u32 = 18;
-pub const MAX_SLOTS_LOG2: u32 = 32;
+pub use crate::{MAX_SLOTS_LOG2, MIN_SLOTS_LOG2};
 /// Most states a frontier holds: the kernels count them in uints
 pub const MAX_FRONTIER: u64 = u32::MAX as u64;
 

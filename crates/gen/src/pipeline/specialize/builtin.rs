@@ -1039,9 +1039,17 @@ impl<'a> Spec<'a> {
             return unsupported("TLCSet in an invariant, a PROPERTY or the VIEW");
         }
         let reg = self.register(&key)?;
-        match (&mut self.regs, &value) {
-            (Some(regs), CoreVal::Static(v)) => {
-                regs.insert(reg.clone(), Ok(v.clone()));
+        match (&self.regs, &value) {
+            (Some(_), CoreVal::Static(v)) => {
+                self.effect(Effect::WriteRegister {
+                    key: reg.clone(),
+                    value: value.clone(),
+                })?;
+                let regs = self.regs.as_mut().expect("Init register write");
+                let previous = regs.insert(reg.clone(), Ok(v.clone()));
+                if let Some(log) = &mut self.changes {
+                    log.registers.push((reg, previous));
+                }
             }
             (Some(_), CoreVal::Dynamic(..)) => {
                 return unsupported("TLCSet in Init of a value known only at run time");
@@ -1054,9 +1062,8 @@ impl<'a> Spec<'a> {
                     why: "TLCSet in Next of a value that is no integer".into(),
                 }));
             }
-            (None, _) => {}
+            (None, _) => self.effect(Effect::WriteRegister { key: reg, value })?,
         }
-        self.effect(Effect::WriteRegister { key: reg, value })?;
         Ok(self.bool(true))
     }
 
@@ -1319,7 +1326,7 @@ impl<'a> Spec<'a> {
         let lo = self.integer(lo.clone(), FaultCause::EvalError, id)?;
         let hi = self.integer(hi.clone(), FaultCause::EvalError, id)?;
         if let (Some(lo), Some(hi)) = (static_int(&lo), static_int(&hi)) {
-            return self.span(lo.into(), hi.into(), id);
+            return self.span(lo.into(), hi.into(), id).map(CoreVal::Static);
         }
         let (a, b) = (self.range_of(&lo), self.range_of(&hi));
         let (least, most) = match (a.lo, b.hi) {
@@ -1355,7 +1362,7 @@ impl<'a> Spec<'a> {
                 id,
             )?;
         }
-        let domain = self.span(least, most, id)?;
+        let domain = CoreVal::Static(self.span(least, most, id)?);
         let (bound, x) = self.bound(Domain::Set(domain));
         let plan = IterPlan {
             bounds: vec![bound],
@@ -1378,7 +1385,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The set of the integers from `lo` to `hi`
-    fn span(&mut self, lo: i64, hi: i64, id: Option<ExprId>) -> R<CoreVal> {
+    pub(super) fn span(&mut self, lo: i64, hi: i64, id: Option<ExprId>) -> R<CanonValue> {
         // an empty interval has no members; a length past usize is past the cap too
         match usize::try_from((hi - lo + 1).max(0)) {
             Ok(n) if n <= super::MAX_UNROLL => {}
@@ -1391,7 +1398,7 @@ impl<'a> Spec<'a> {
         let Ok(xs) = xs else {
             return super::too_large("an interval", None, id);
         };
-        self.op(self.tree.set(xs), id).map(CoreVal::Static)
+        self.op(self.tree.set(xs), id)
     }
 
     /// `Append(s, x)` (`append`) or `s \o t`

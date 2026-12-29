@@ -57,6 +57,53 @@ fn check_in(dir: &Path, tla: &str, cfg: &str, backend: &str) -> (Option<i32>, Va
     (out.status.code(), json(&out))
 }
 
+#[test]
+fn discarded_init_branches_do_not_change_startup_registers() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let write = r"(IF x = 0 THEN TLCSet(1, 1) ELSE TRUE) /\ y = TLCGet(1)";
+    let read = "y = IF x = 0 THEN TLCGet(1) ELSE 0";
+    for (init, expected) in [(write, 1), (write, 0), (read, 0)] {
+        let tla = format!(
+            r"---- MODULE M ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+ASSUME TLCSet(1, 0)
+Init == x \in 1..257 /\ {init}
+Next == UNCHANGED <<x, y>>
+Inv == y = {expected}
+====
+"
+        );
+        for b in EVERY_BACKEND {
+            let (code, v) = check(&tla, cfg, None, b);
+            let at = format!("{init}, y = {expected} on {b}: {v}");
+            assert_eq!(v["prints"], json!([]), "{at}");
+            if expected == 0 {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(counts(&v), (257, 514, 1), "{at}");
+                assert_eq!(v["stats"]["init"], 257, "{at}");
+                assert_eq!(v["stats"]["init_generated"], 257, "{at}");
+            } else if forced(b) {
+                // Witness verification replays the live TLCGet in Init.
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "runner", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                for field in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+                    assert!(v[field].is_null(), "{field}: {at}");
+                }
+            } else {
+                assert_eq!(code, Some(12), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}");
+                assert_eq!(v["trace"][0]["vars"], json!({"x": 1, "y": 0}), "{at}");
+            }
+        }
+    }
+}
+
 /// A check TLC finishes with no error and these distinct and generated counts
 fn assert_ok((code, v): (Option<i32>, Value), distinct: u64, generated: u64, what: &str) {
     assert_eq!(code, Some(0), "{what}: {v}");

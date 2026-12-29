@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use warpspec_abi::FaultKind;
@@ -226,6 +226,39 @@ impl JitRun {
         })
     }
 
+    /// Whether this run already holds compiled trace walks (preloaded from `.wscode` or built
+    /// lazily during execution)
+    #[allow(
+        dead_code,
+        reason = "used by dispatch; standalone jit tests omit dispatch"
+    )]
+    pub(crate) fn has_traced(&self) -> bool {
+        self.model.traced.get().is_some_and(Result::is_ok)
+    }
+
+    /// Retains any lazily compiled [`warpspec_cranelift::TracedImage`] so the caller can persist
+    /// it back into the code cache after search finishes
+    #[allow(
+        dead_code,
+        reason = "used by dispatch; standalone jit tests omit dispatch"
+    )]
+    pub(crate) fn capture_traced(&self) {
+        self.model.capture_traced.store(true, Ordering::Relaxed);
+    }
+
+    /// Takes the relocatable trace-walk image lazily compiled during this run, if any
+    #[allow(
+        dead_code,
+        reason = "used by dispatch; standalone jit tests omit dispatch"
+    )]
+    pub(crate) fn take_built_traced(&self) -> Option<warpspec_cranelift::TracedImage> {
+        self.model
+            .built_traced
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
     /// Search with this run's explicit storage policy
     pub fn search_with(&self, storage: &warpspec_host::Storage) -> Result<HostExit, JitError> {
         let extras = self.extras();
@@ -358,6 +391,11 @@ struct JitModel {
     /// Compiled lazily on demand when trace walks, overflow diagnostics, or repeated ordered
     /// walks need native code
     traced: OnceLock<Result<TracedModel, warpspec_cranelift::Error>>,
+    /// Relocatable trace-walk image built lazily during this run, kept when `capture_traced` is
+    /// set so the caller can persist it into `.wscode` without recompiling
+    built_traced: Mutex<Option<warpspec_cranelift::TracedImage>>,
+    /// Whether a lazily compiled `TracedImage` should be retained for cache persistence
+    capture_traced: AtomicBool,
     /// Number of `traced_ordered` calls seen so far; the first call interprets the ordered walk
     /// directly when pure and bounded, avoiding Cranelift trace compilation on passing runs
     ordered_calls: AtomicUsize,
@@ -482,6 +520,8 @@ impl JitModel {
             module: ModuleSource::Ready(m.clone()),
             has_runtime: m.meta.runtime,
             traced: traced_cell,
+            built_traced: Mutex::new(None),
+            capture_traced: AtomicBool::new(false),
             ordered_calls: AtomicUsize::new(0),
             live,
             layout,
@@ -546,6 +586,8 @@ impl JitModel {
             },
             has_runtime: meta.runtime.is_some(),
             traced: traced_cell,
+            built_traced: Mutex::new(None),
+            capture_traced: AtomicBool::new(false),
             ordered_calls: AtomicUsize::new(0),
             live,
             layout,
@@ -568,7 +610,17 @@ impl JitModel {
                         reason: reason.to_owned(),
                     })?;
                 on_big_stack("traced-compile", || {
-                    TracedModel::compile_with(module, &self.hosts)
+                    let image = warpspec_cranelift::TracedImage::compile(
+                        module,
+                        self.hosts.runtime.is_some(),
+                    )?;
+                    let model = image.load_in(&self.hosts)?;
+                    if self.capture_traced.load(Ordering::Relaxed)
+                        && let Ok(mut slot) = self.built_traced.lock()
+                    {
+                        *slot = Some(image);
+                    }
+                    Ok(model)
                 })
             })
             .as_ref()

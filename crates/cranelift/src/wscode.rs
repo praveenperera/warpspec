@@ -31,7 +31,7 @@
 use std::{collections::BTreeMap, num::NonZeroU64};
 use warpspec_lir::ir::{Intern, Meta};
 
-use crate::image::{Image, Reader, put_bytes, put_u32};
+use crate::image::{Image, Reader, put_bytes, put_len, put_u32};
 use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 
 /// The version of the layout below; a change to it, or to how an image's code reaches its data,
@@ -106,16 +106,16 @@ impl Artifact {
     /// The file's bytes, stamped with this host's CPU target, `key` and the verdict purpose; an
     /// error only when Cranelift has no target for this host, which compiled nothing
     pub fn encode(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        let mut body = body(self.model.parts());
+        let mut body = body(self.model.parts())?;
         match &self.live {
             None => body.push(0),
             Some(l) => {
                 body.push(1);
                 let (image, widths) = l.parts();
                 for w in widths {
-                    put_u32(&mut body, w as u32);
+                    put_len(&mut body, w, "liveness width")?;
                 }
-                image.encode(&mut body);
+                image.encode(&mut body)?;
             }
         }
         frame(ImagePurpose::Verdict, key, &body)
@@ -183,7 +183,7 @@ impl ProbeArtifact {
 
     /// The file's bytes, stamped with this host's CPU target, `key` and the probe purpose
     pub fn encode(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        frame(ImagePurpose::Probe, key, &body(self.probe.parts()))
+        frame(ImagePurpose::Probe, key, &body(self.probe.parts())?)
     }
 
     /// The probe `encode` wrote stamped with `key`; an error for a verdict model's file, an image
@@ -213,33 +213,33 @@ impl ProbeArtifact {
 
 /// The body every image starts with: its metadata, Init's states, its arena seed, whether it
 /// has `invariant_failed`, and its code
-fn body(parts: &ImageParts) -> Vec<u8> {
+fn body(parts: &ImageParts) -> Result<Vec<u8>, String> {
     let mut body = Vec::with_capacity(parts.image.size() + 4096);
     let mut bare = parts.meta.clone();
     let init = std::mem::take(&mut bare.init);
     put_bytes(
         &mut body,
         &serde_json::to_vec(&bare).expect("Meta serializes"),
-    );
-    put_u32(&mut body, init.len() as u32);
+    )?;
+    put_len(&mut body, init.len(), "initial state words")?;
     for w in &init {
         body.extend_from_slice(&w.to_le_bytes());
     }
     put_bytes(
         &mut body,
         &serde_json::to_vec(&parts.intern).expect("Intern serializes"),
-    );
-    put_bytes(&mut body, parts.module_digest.as_bytes());
+    )?;
+    put_bytes(&mut body, parts.module_digest.as_bytes())?;
     body.push(u8::from(parts.one_by_one));
-    parts.image.encode(&mut body);
+    parts.image.encode(&mut body)?;
     match &parts.traced {
         None => body.push(0),
         Some(traced) => {
             body.push(1);
-            traced.encode(&mut body);
+            traced.encode(&mut body)?;
         }
     }
-    body
+    Ok(body)
 }
 
 /// The image [`body`] wrote
@@ -269,7 +269,7 @@ fn parts(r: &mut Reader<'_>) -> Result<ImageParts, String> {
     let one_by_one = flag(r)?;
     let image = Image::decode(r)?;
     let traced = if flag(r)? {
-        let traced = crate::TracedImage::decode(r)?;
+        let traced = crate::TracedImage::decode(r, meta.runtime, module_digest.clone())?;
         if traced.words() != meta.words {
             return Err("a traced image of another state width".into());
         }
@@ -294,8 +294,8 @@ fn frame(purpose: ImagePurpose, key: &[u8], body: &[u8]) -> Result<Vec<u8>, Stri
     out.extend_from_slice(MAGIC);
     put_u32(&mut out, FORMAT);
     out.extend_from_slice(&crate::image::IMPORT_HASH.to_le_bytes());
-    put_bytes(&mut out, target.as_bytes());
-    put_bytes(&mut out, key);
+    put_bytes(&mut out, target.as_bytes())?;
+    put_bytes(&mut out, key)?;
     out.push(purpose.tag());
     out.extend_from_slice(&(body.len() as u64).to_le_bytes());
     out.extend_from_slice(&checksum(body).to_le_bytes());
@@ -389,7 +389,7 @@ mod tests {
 
     /// `parts` written as a file of `purpose`, as a writer that skipped the compilers' checks would
     fn forged(purpose: ImagePurpose, parts: &ImageParts) -> Vec<u8> {
-        let mut body = body(parts);
+        let mut body = body(parts).expect("body encodes");
         if purpose == ImagePurpose::Verdict {
             // no liveness part
             body.push(0);
@@ -414,12 +414,12 @@ mod tests {
 
     fn rejects_bad_meta(change: impl FnOnce(&mut serde_json::Value)) {
         let image = ModelImage::compile(&width(1), false).unwrap();
-        let mut bytes = body(image.parts());
+        let mut bytes = body(image.parts()).expect("body encodes");
         let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         let mut meta: serde_json::Value = serde_json::from_slice(&bytes[4..4 + size]).unwrap();
         change(&mut meta);
         let mut changed = vec![];
-        super::put_bytes(&mut changed, &serde_json::to_vec(&meta).unwrap());
+        super::put_bytes(&mut changed, &serde_json::to_vec(&meta).unwrap()).unwrap();
         changed.extend_from_slice(&bytes.split_off(4 + size));
         changed.push(0);
         let file = frame(ImagePurpose::Verdict, b"key", &changed).unwrap();
@@ -556,5 +556,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn encode_rejects_oversized_liveness_width() {
+        let model = ModelImage::compile(&width(1), false).expect("compile");
+        let live = crate::LiveImage::from_parts(
+            model.parts().image.clone(),
+            [u32::MAX as usize + 1, 0, 0],
+        );
+        let artifact = Artifact {
+            model,
+            live: Some(live),
+        };
+        let err = artifact
+            .encode(b"key")
+            .expect_err("oversized liveness width must fail");
+        assert!(err.contains("exceeds u32::MAX"), "{err}");
+    }
+
+    #[test]
+    fn model_image_with_traced_validates_module_width_and_runtime() {
+        use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
+        use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+
+        let compile_spec = |body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let tla = dir.path().join("M.tla");
+            let cfg = dir.path().join("M.cfg");
+            std::fs::write(&tla, body).unwrap();
+            std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+            startup(
+                &tla,
+                &cfg,
+                RunConfig::recorded(Options::default(), Default::default()),
+                |out| {
+                    let StartupOutcome::Ready(ready) = out else {
+                        panic!("expected ready run");
+                    };
+                    let snap = ready.snapshot().unwrap().clone();
+                    let input = snap
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Denied,
+                        )))
+                        .unwrap();
+                    let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
+                    Ok(package.lir().expect("verdict LIR").clone())
+                },
+            )
+            .unwrap()
+        };
+
+        let m1 = compile_spec(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n====\n",
+        );
+        let m2 = compile_spec(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 2) % 3\n====\n",
+        );
+        let m_wide = compile_spec(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y, z\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 1000000000 /\\ y' = (y + 1) % 1000000000 /\\ z' = (z + 1) % 1000000000\n====\n",
+        );
+        assert_ne!(m_wide.meta.words, m1.meta.words);
+
+        let base = ModelImage::compile(&m1, false).expect("compile base");
+        assert!(!base.has_traced());
+
+        // matching module succeeds and roundtrips cleanly through .wscode
+        let traced_m1 = crate::TracedImage::compile(&m1, false).expect("compile traced m1");
+        let attached = base
+            .clone()
+            .with_traced(traced_m1)
+            .expect("matching traced attaches");
+        assert!(attached.has_traced());
+        let artifact = Artifact {
+            model: attached.clone(),
+            live: None,
+        };
+        let encoded = artifact.encode(b"key").expect("encode");
+        // SAFETY: encoded from images compiled in this test
+        let decoded = unsafe { Artifact::decode(&encoded, b"key") }.expect("decode");
+        assert!(decoded.model.has_traced());
+        assert_eq!(decoded.model, attached);
+
+        // different module body with identical state width is rejected
+        let traced_m2 = crate::TracedImage::compile(&m2, false).expect("compile traced m2");
+        let err = base
+            .clone()
+            .with_traced(traced_m2)
+            .expect_err("different module digest must be rejected");
+        assert!(err.reason.contains("different module"), "{err}");
+
+        // different state width is rejected
+        if m_wide.meta.words != m1.meta.words {
+            let traced_wide =
+                crate::TracedImage::compile(&m_wide, false).expect("compile traced wide");
+            let err = base
+                .clone()
+                .with_traced(traced_wide)
+                .expect_err("different state width must be rejected");
+            assert!(err.reason.contains("state width"), "{err}");
+        }
+
+        // mismatched runtime requirement is rejected
+        let traced_rt = crate::TracedImage::compile(&m1, true).expect("compile traced runtime");
+        let err = base
+            .with_traced(traced_rt)
+            .expect_err("different runtime requirement must be rejected");
+        assert!(err.reason.contains("runtime"), "{err}");
     }
 }

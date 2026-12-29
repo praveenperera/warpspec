@@ -80,8 +80,8 @@ pub(super) fn try_run(
         return WarmRun::Fallthrough(Box::new(output));
     }
     // interned-arena BFS always runs row 0 via ordered_builds (needing a traced image or lazy
-    // module), so skip warm BFS rather than spinning up a doomed run
-    if walk_plan.is_none() && jit.model.intern.is_some() {
+    // module), so skip warm BFS when the cached image has no precompiled trace walks
+    if walk_plan.is_none() && jit.model.intern.is_some() && !jit.artifact.model.has_traced() {
         return WarmRun::Fallthrough(Box::new(output));
     }
     if matches!(plan.storage.table, Keys::Compact(_)) && jit.model.meta.view {

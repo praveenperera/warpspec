@@ -560,6 +560,15 @@ pub(super) fn settled_message(verdict: &Verdict, mode: CheckMode) -> String {
     }
 }
 
+/// Why [`Answer::resolve`] stopped the check instead of publishing an answer
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ResolveStop {
+    /// The search verdict itself has no known TLC exit code
+    Verdict(String),
+    /// A `POSTCONDITION` or `_POSSIBLE` check stopped the check
+    Checks(String),
+}
+
 impl Answer {
     /// Checks that the counterexample's states and rows agree, before any row is shown or any
     /// write is made, and gives up the writes the check holds. `aliased` gives the JSON states
@@ -575,7 +584,7 @@ impl Answer {
         Ok(Some((writes, files.unwrap_or_default())))
     }
 
-    pub(super) fn resolve<'a>(&'a self, output: &'a Output) -> Result<Resolved<'a>, String> {
+    pub(super) fn resolve<'a>(&'a self, output: &'a Output) -> Result<Resolved<'a>, ResolveStop> {
         let (mut code, mut result, message) =
             match outcome(self.verdict(), output.check_mode(), output.continued) {
                 VerdictOutcome::Answered {
@@ -583,7 +592,7 @@ impl Answer {
                     result,
                     message,
                 } => (code, result, message),
-                VerdictOutcome::Stopped(why) => return Err(why),
+                VerdictOutcome::Stopped(why) => return Err(ResolveStop::Verdict(why)),
             };
         if self.simulation().is_some() {
             code = super::simulate::exit(self.verdict(), code);
@@ -592,7 +601,9 @@ impl Answer {
         match self.post() {
             Postconditions::NotRun | Postconditions::None => {}
             Postconditions::OverIncompleteInit => {
-                return Err("postcondition over incomplete Init".into());
+                return Err(ResolveStop::Checks(
+                    "postcondition over incomplete Init".into(),
+                ));
             }
             Postconditions::Unresolved {
                 name,
@@ -600,7 +611,9 @@ impl Answer {
                 disposition: action,
             } => match action {
                 Disposition::Swallow => {}
-                Disposition::Exit1 => return Err(resolution(name, *failure)),
+                Disposition::Exit1 => {
+                    return Err(ResolveStop::Checks(resolution(name, *failure)));
+                }
                 Disposition::Exit151 | Disposition::Exit255 => {
                     code = if *action == Disposition::Exit151 {
                         151
@@ -616,7 +629,9 @@ impl Answer {
                     match &check.held {
                         PostconditionHeld::Refused(_)
                             if self.simulation().is_some() && code != 0 => {}
-                        PostconditionHeld::Refused(why) => return Err(why.clone()),
+                        PostconditionHeld::Refused(why) => {
+                            return Err(ResolveStop::Checks(why.clone()));
+                        }
                         PostconditionHeld::False | PostconditionHeld::Failed { .. }
                             if matches!(self.verdict(), Verdict::Passed) =>
                         {

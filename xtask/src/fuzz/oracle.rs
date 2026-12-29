@@ -15,6 +15,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::adapter::{ReportError, Stopped, WarpspecBin, one_line, panicked};
+use super::corpus::{IntLimit, tlc_integer_limit};
 use crate::util::{self, Waited};
 use crate::verify::conformance::Evidence;
 use crate::verify::trace_validate::{
@@ -69,6 +70,8 @@ pub enum Unanswered {
     Tlc,
     /// A backend, mode or operation explicitly unsupported for this spec
     Backend,
+    /// The interpreter reported a serial configuration or evaluation ended before search
+    NoWorkers,
 }
 
 impl Outcome {
@@ -91,6 +94,7 @@ impl Outcome {
                 Unanswered::Timeout => "timeout",
                 Unanswered::Tlc => "tlc_unanswered",
                 Unanswered::Backend => "backend_unanswered",
+                Unanswered::NoWorkers => "no_workers",
             },
         }
     }
@@ -133,11 +137,10 @@ pub struct Stats {
 /// How a native counterexample can be checked
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TraceCheck {
-    /// TLC prints the finite prefix of the initial or action property it names
-    Prefix,
-    /// TLC must find that the prefix alone violates the named temporal property, since its own
-    /// report can name others beside it
-    TemporalPrefix,
+    /// Compare the initial state directly with TLC's, without replay
+    Initial,
+    /// TLC must confirm the named action or safety-temporal failure on the exact path
+    PropertyPrefix,
     /// TLC can replay an invariant violation or deadlock
     Safety,
     /// TLC must verify a fair cycle
@@ -148,6 +151,8 @@ pub(super) enum TraceCheck {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Run {
     pub outcome: Outcome,
+    #[serde(skip)]
+    pub(super) integer_limit: Option<IntLimit>,
     pub(super) evidence: Evidence,
     #[serde(skip)]
     pub(super) trace_check: Option<TraceCheck>,
@@ -172,6 +177,8 @@ pub struct Run {
     /// The CPU backend warpspec's report names
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// Configured worker count after eligibility checks, not the number of threads spawned
+    pub threads: Option<u32>,
     /// The interpreter supplied a result after another engine declined the search
     pub fallback: bool,
     /// The properties TLC lists together; the outcome then names none. TLC lists each one that
@@ -193,6 +200,7 @@ impl Run {
     pub(crate) fn new(outcome: Outcome, detail: impl Into<String>) -> Self {
         Self {
             outcome,
+            integer_limit: None,
             evidence: Evidence::default(),
             trace_check: None,
             replay_failure: None,
@@ -204,6 +212,7 @@ impl Run {
             before_stop: None,
             detail: detail.into(),
             backend: None,
+            threads: None,
             fallback: false,
             one_of: Vec::new(),
             model_dir: None,
@@ -252,7 +261,7 @@ pub enum TlcMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CpuBackend {
-    /// The rustc runner: every reference run, so no zero-rustc backend checks itself
+    /// The compiled rustc runner
     Rustc,
     /// Cranelift in-process, driving the host's search through the model ABI
     Jit,
@@ -277,8 +286,10 @@ impl CpuBackend {
 pub enum WsMode {
     /// The CPU's breadth-first search on one thread
     Bfs,
+    /// One interpreter worker with the default checked 64-bit arithmetic
+    DefaultInts,
     /// The same on several threads
-    Threads(u32),
+    Threads(CpuBackend),
     /// `--compact`: the visited set in compact buckets
     Compact,
     /// `--compact 64 --spill DIR --spill-ram 0`: a compact set of 64 buckets whose overflow
@@ -308,7 +319,24 @@ impl TlcMode {
     }
 }
 
+/// Arithmetic requested by a differential check
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegerPolicy {
+    Tlc,
+    Default,
+}
+
 impl WsMode {
+    /// The integer policy of this invocation, including the compatibility CLI
+    pub fn integer_policy(self) -> IntegerPolicy {
+        if self == Self::DefaultInts {
+            IntegerPolicy::Default
+        } else {
+            IntegerPolicy::Tlc
+        }
+    }
+
     // the compatibility CLI uses TLC's last error for -continue and its stream for -seed
     fn compatibility(self) -> Option<TlcMode> {
         match self {
@@ -322,22 +350,77 @@ impl WsMode {
     pub fn label(self) -> String {
         match self {
             Self::Bfs => "bfs".into(),
+            Self::DefaultInts => "default-ints".into(),
             Self::Continue => "continue".into(),
             Self::ContinueDeadlock => "continue-deadlock".into(),
             Self::Dfid(n) => format!("dfid-{n}"),
             Self::Walk(w) => w.flag()[1..].into(),
             Self::ContinueTlc => "continue-tlc".into(),
-            Self::Threads(n) => format!("threads-{n}"),
+            Self::Threads(b) => format!("threads-{}-{}", b.name(), self.threads()),
             Self::Compact => "compact".into(),
             Self::Spill => "spill".into(),
             Self::Backend(b) => format!("backend-{}", b.name()),
         }
     }
 
+    pub(super) fn threads(self) -> u32 {
+        if matches!(self, Self::Threads(_)) {
+            4
+        } else {
+            1
+        }
+    }
+
+    // the report can show a serial downgrade, not whether a frontier triggered dispatch
+    pub(super) fn missing_execution(self, run: &Run) -> Option<(Unanswered, String)> {
+        if self.compatibility().is_some() {
+            return None;
+        }
+        if self == Self::Threads(CpuBackend::Interp) && !run.fallback {
+            match (run.backend.as_deref(), run.threads, &run.outcome) {
+                (Some("interp"), Some(1), _) => {
+                    return Some((
+                        Unanswered::NoWorkers,
+                        "the interpreter reported a serial search configuration".into(),
+                    ));
+                }
+                (None, None, Outcome::EvalError(_)) => {
+                    return Some((
+                        Unanswered::NoWorkers,
+                        "evaluation failed before any backend ran".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if run.fallback || run.backend.is_none() {
+            return Some((
+                Unanswered::Backend,
+                format!(
+                    "{} did not execute on the requested backend: {:?}",
+                    self.label(),
+                    run.backend
+                ),
+            ));
+        }
+        if run.threads != Some(self.threads()) {
+            return Some((
+                Unanswered::Backend,
+                format!(
+                    "requested a {}-worker configuration, reported threads: {:?}",
+                    self.threads(),
+                    run.threads
+                ),
+            ));
+        }
+        None
+    }
+
     /// The backend the mode runs on: rustc unless the mode names another
     pub fn backend(self) -> CpuBackend {
         match self {
-            WsMode::Backend(b) => b,
+            WsMode::Backend(b) | WsMode::Threads(b) => b,
+            WsMode::DefaultInts => CpuBackend::Interp,
             WsMode::Walk(_) | WsMode::ContinueTlc => CpuBackend::Auto,
             _ => CpuBackend::Rustc,
         }
@@ -368,8 +451,8 @@ impl Tlc {
         let expect = match run.trace_check {
             Some(TraceCheck::Lasso) => Some(Expect::Lasso),
             Some(TraceCheck::Safety) => Some(Expect::Safety),
-            Some(TraceCheck::TemporalPrefix) => None,
-            Some(TraceCheck::Prefix) | None => return run,
+            Some(TraceCheck::PropertyPrefix) => None,
+            Some(TraceCheck::Initial) | None => return run,
         };
         let oracle = Oracle::for_search(
             self.java.clone(),
@@ -397,7 +480,8 @@ impl Tlc {
     /// Checks `<dir>/<module>.tla` under `<dir>/<module>.cfg`
     pub fn check(&self, dir: &Path, module: &str, mode: TlcMode) -> Result<Run> {
         use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome as Answer, TlcArg};
-        let mut tlc: Vec<_> = TlcArg::flags(["-workers", "1", "-noGenerateSpecTE"]).collect();
+        let mut tlc: Vec<_> =
+            TlcArg::flags(["-workers", "1", "-cleanup", "-noGenerateSpecTE"]).collect();
         tlc.extend([
             TlcArg::Metadir(format!("tlc-states-{}", std::process::id()).into()),
             TlcArg::Config(format!("{module}.cfg").into()),
@@ -411,10 +495,15 @@ impl Tlc {
         }
         let invocation = OracleInvocation {
             java: self.java.clone(),
-            jvm: ["-XX:+UseSerialGC", "-Xss4m", "-Xmx1g"]
-                .into_iter()
-                .map(JvmArg::parse)
-                .collect::<Result<_>>()?,
+            jvm: [
+                "-XX:+UseSerialGC",
+                "-Xss4m",
+                "-Xmx1g",
+                "-Dtlc2.tool.impl.Tool.cdot=true",
+            ]
+            .into_iter()
+            .map(JvmArg::parse)
+            .collect::<Result<_>>()?,
             classpath: self.classpath(),
             library: Vec::new(),
             tlc,
@@ -686,6 +775,14 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         _ => Outcome::Unanswered(Unanswered::Tlc),
     };
     let mut run = Run::new(outcome, first_error);
+    // an invariant evaluation error can put its arithmetic cause on the next line
+    if matches!(run.outcome, Outcome::EvalError(_) | Outcome::Rejected(_)) {
+        run.integer_limit = out
+            .lines()
+            .skip_while(|line| !line.starts_with("Error:"))
+            .take_while(|line| !line.starts_with("State "))
+            .find_map(tlc_integer_limit);
+    }
     if matches!(mode, TlcMode::Walk(_)) {
         run.generated = out.lines().find_map(|line| {
             line.strip_prefix("The number of states generated: ")?
@@ -888,22 +985,22 @@ impl Warpspec {
             .arg(format!("{module}.tla"))
             .arg(format!("{module}.cfg"))
             .arg("--json");
+        if mode.integer_policy() == IntegerPolicy::Tlc {
+            cmd.arg("--tlc-ints");
+        }
         if mode == WsMode::Backend(CpuBackend::Auto) {
             cmd.args(["--threads", "1"]);
             cmd.env("WARPSPEC_CACHE_DIR", dir.join("cold-cache"));
             return cmd;
         }
         cmd.args(["--cpu", "--threads"])
-            .arg(match mode {
-                WsMode::Threads(n) => n.to_string(),
-                _ => "1".into(),
-            })
+            .arg(mode.threads().to_string())
             .arg("--cpu-backend")
             .arg(mode.backend().name())
             .arg("--cache-dir")
             .arg(&self.cache_dir);
         match mode {
-            WsMode::Bfs | WsMode::Threads(_) | WsMode::Backend(_) => {}
+            WsMode::Bfs | WsMode::DefaultInts | WsMode::Threads(_) | WsMode::Backend(_) => {}
             WsMode::Compact => {
                 cmd.args(["--compact", "2^14"]);
             }
@@ -954,7 +1051,7 @@ impl Warpspec {
                     Ok(value) => value,
                     Err(e) => return Ok(Run::new(Outcome::Fault, format!("no JSON report: {e}"))),
                 };
-                let parsed = parse_report_value(&raw, c.status.code(), mode.backend());
+                let parsed = parse_native_mode(&raw, c.status.code(), mode);
                 let mut run = tlc.check_report(dir, module, &raw, parsed);
                 if run.outcome == Outcome::Fault && run.detail.is_empty() {
                     run.detail = one_line(&util::tail_lines(&c.stderr, 5));
@@ -1019,6 +1116,7 @@ struct Report {
     violations: Option<Vec<Found>>,
     cache: Option<ReportCache>,
     cpu_backend: Option<String>,
+    threads: Option<u32>,
     speculative: Option<Speculative>,
     tier0: Option<ReportTier0>,
 }
@@ -1127,6 +1225,32 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
     }
 }
 
+fn parse_native_mode(raw: &Value, code: Option<i32>, mode: WsMode) -> Run {
+    let mut run = parse_report_value(raw, code, mode.backend());
+    let expected = if matches!(mode, WsMode::Dfid(_)) {
+        "dfid"
+    } else {
+        "exhaustive"
+    };
+    if run.outcome.answered()
+        && run.backend.is_some()
+        && (raw["backend"] != "cpu"
+            || raw["mode"] != expected
+            || matches!(mode, WsMode::Dfid(depth) if run.outcome == Outcome::Pass
+                && raw["stats"]["dfid"]["max_depth"] != depth))
+    {
+        run.outcome = Outcome::Fault;
+        run.detail = format!(
+            "expected CPU {}, got {} mode {} with DFID {}",
+            mode.label(),
+            raw["backend"],
+            raw["mode"],
+            raw["stats"]["dfid"]
+        );
+    }
+    run
+}
+
 fn parse_report_value(raw: &Value, code: Option<i32>, backend: CpuBackend) -> Run {
     let mut report = match Report::deserialize(raw) {
         Ok(r) => r,
@@ -1213,6 +1337,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     }
     let mut run = Run::new(outcome, message);
     run.backend = report.cpu_backend;
+    run.threads = report.threads;
     // auto can take the answer of tier zero's probe, which ran beside the compiled pipeline
     run.fallback = run.outcome.answered()
         && run.backend.as_deref() == Some("interp")
@@ -1248,8 +1373,9 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
         depth: run.evidence.depth,
     });
     run.trace_check = match (&run.outcome, violation_kind.as_deref()) {
-        (Outcome::Invariant(_), Some("safety_temporal")) => Some(TraceCheck::TemporalPrefix),
-        (Outcome::Temporal(_), Some("action" | "initial")) => Some(TraceCheck::Prefix),
+        (Outcome::Invariant(_), Some("safety_temporal"))
+        | (Outcome::Temporal(_), Some("action")) => Some(TraceCheck::PropertyPrefix),
+        (Outcome::Temporal(_), Some("initial")) => Some(TraceCheck::Initial),
         (Outcome::Invariant(_), None | Some("invariant")) | (Outcome::Deadlock, _) => {
             Some(TraceCheck::Safety)
         }
@@ -1261,7 +1387,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     };
     run.finite_trace = matches!(
         run.trace_check,
-        Some(TraceCheck::Prefix | TraceCheck::TemporalPrefix | TraceCheck::Safety)
+        Some(TraceCheck::Initial | TraceCheck::PropertyPrefix | TraceCheck::Safety)
     );
     run.trace = if run.trace_check == Some(TraceCheck::Lasso) {
         match parse_report(raw) {
@@ -1286,7 +1412,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     }
     if matches!(
         run.trace_check,
-        Some(TraceCheck::Prefix | TraceCheck::TemporalPrefix)
+        Some(TraceCheck::Initial | TraceCheck::PropertyPrefix)
     ) && run.trace.is_none()
     {
         return Run::new(Outcome::Fault, "missing finite property trace");
@@ -1335,6 +1461,42 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_checks_require_the_reported_engine_and_configuration() {
+        let mode = WsMode::Threads(CpuBackend::Interp);
+        let mut report = serde_json::json!({
+            "result":"ok", "exit_code":0, "backend":"cpu","cpu_backend":"interp",
+            "stats":{"distinct":1,"generated":1,"depth":1}, "mode":"exhaustive","threads":4
+        });
+        let ran = parse_native_mode(&report, Some(0), mode);
+        assert_eq!(ran.outcome, Outcome::Pass);
+        assert_eq!(mode.missing_execution(&ran), None);
+        for (count, reason) in [
+            (Value::Null, Unanswered::Backend),
+            (Value::from(1), Unanswered::NoWorkers),
+            (Value::from(2), Unanswered::Backend),
+        ] {
+            report["threads"] = count;
+            assert_eq!(
+                mode.missing_execution(&parse_native_mode(&report, Some(0), mode))
+                    .unwrap()
+                    .0,
+                reason
+            );
+        }
+        report["threads"] = 4.into();
+        report["cpu_backend"] = "jit".into();
+        assert_eq!(
+            parse_native_mode(&report, Some(0), mode).outcome,
+            Outcome::Fault
+        );
+        report["cpu_backend"] = "rustc".into();
+        assert_eq!(
+            parse_native_mode(&report, Some(0), WsMode::Dfid(4)).outcome,
+            Outcome::Fault
+        );
+    }
 
     #[test]
     fn interpreter_answers_distinguish_tier_zero_from_fallback() {
@@ -1402,7 +1564,7 @@ mod tests {
         let bin = dir.join("warpspec");
         let cache = dir.join("cache");
         let script = format!(
-            "#!/bin/sh\nmkdir -p '{m}'\nprintf '%s' '{{\"result\":\"ok\",\"exit_code\":0,\"stats\":{{\"distinct\":1,\"generated\":1,\"depth\":1}},\"cpu_backend\":\"rustc\",\"cache\":{{\"dir\":\"{m}\",\"hit\":false}}}}'\n",
+            "#!/bin/sh\nmkdir -p '{m}'\nprintf '%s' '{{\"result\":\"ok\",\"exit_code\":0,\"stats\":{{\"distinct\":1,\"generated\":1,\"depth\":1}},\"cpu_backend\":\"rustc\",\"threads\":1,\"backend\":\"cpu\",\"mode\":\"exhaustive\",\"cache\":{{\"dir\":\"{m}\",\"hit\":false}}}}'\n",
             m = cache.join("v1/models/k").display()
         );
         std::fs::write(&bin, script).unwrap();
@@ -1582,6 +1744,35 @@ mod tests {
         drop(created);
         assert!(!c.exists(), "the campaign removes what it put off");
         assert!(kept.is_dir(), "the campaign did not create this one");
+    }
+
+    #[test]
+    fn only_the_default_integer_check_omits_tlc_integers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = fake_warpspec(dir.path());
+        for mode in [
+            WsMode::Bfs,
+            WsMode::DefaultInts,
+            WsMode::Threads(CpuBackend::Interp),
+            WsMode::Threads(CpuBackend::Jit),
+            WsMode::Threads(CpuBackend::Rustc),
+            WsMode::Backend(CpuBackend::Auto),
+            WsMode::Backend(CpuBackend::Interp),
+            WsMode::Backend(CpuBackend::Jit),
+            WsMode::Compact,
+            WsMode::Spill,
+            WsMode::Continue,
+            WsMode::ContinueDeadlock,
+            WsMode::Dfid(4),
+        ] {
+            let cmd = ws.command(dir.path(), "Counter", mode);
+            assert_eq!(cmd.get_args().next().unwrap(), "check");
+            assert_eq!(
+                cmd.get_args().any(|arg| arg == "--tlc-ints"),
+                mode != WsMode::DefaultInts,
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

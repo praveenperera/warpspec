@@ -138,6 +138,99 @@ result = "ok"
 exit_code = 0
 totals = { distinct = 20001, generated = 60000, depth = 10001 }
 
+# release comparisons use the examples corpus and one-worker TLC totals
+
+[[case]]
+name = "ReadersWriters"
+suite = "release"
+spec = "corpus/examples/specifications/ReadersWriters/MC.tla"
+cfg = "corpus/examples/specifications/ReadersWriters/MC.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 21527, generated = 59674, depth = 13 }
+
+[[case]]
+name = "MCPaxosSmall"
+suite = "release"
+spec = "corpus/examples/specifications/PaxosHowToWinATuringAward/MCPaxos.tla"
+cfg = "corpus/examples/specifications/PaxosHowToWinATuringAward/MCPaxosSmall.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 185369, generated = 1361380, depth = 25 }
+
+[[case]]
+name = "PConProof"
+suite = "release"
+spec = "corpus/examples/specifications/byzpaxos/PConProof.tla"
+cfg = "corpus/examples/specifications/byzpaxos/PConProof.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 1009133, generated = 115774725, depth = 28 }
+
+[[case]]
+name = "MCDisruptor_SPMC"
+suite = "release"
+spec = "corpus/examples/specifications/Disruptor/MCDisruptor_SPMC.tla"
+cfg = "corpus/examples/specifications/Disruptor/MCDisruptor_SPMC.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 8496, generated = 28049, depth = 82 }
+
+[[case]]
+name = "MCbtree"
+suite = "release"
+spec = "corpus/examples/specifications/btree/MCbtree.tla"
+cfg = "corpus/examples/specifications/btree/MCbtree.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 374727, generated = 2820091, depth = 38 }
+
+[[case]]
+name = "EWD840"
+suite = "release"
+spec = "corpus/examples/specifications/ewd840/EWD840.tla"
+cfg = "specs/bench/EWD840_N7.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 172286, generated = 4615557, depth = 21 }
+
+[[case]]
+name = "MCKVSSafetyMedium"
+suite = "release"
+spec = "corpus/examples/specifications/KeyValueStore/MCKVS.tla"
+cfg = "corpus/examples/specifications/KeyValueStore/MCKVSSafetyMedium.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 17220672, generated = 365609473, depth = 22 }
+
+[[case]]
+name = "ElevatorSafetySmall"
+suite = "release"
+spec = "corpus/examples/specifications/MultiCarElevator/Elevator.tla"
+cfg = "corpus/examples/specifications/MultiCarElevator/ElevatorSafetySmall.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 4122, generated = 14296, depth = 36 }
+
+[[case]]
+name = "MCKVsnap"
+suite = "release"
+backend = "auto"
+spec = "corpus/examples/specifications/KeyValueStore/MCKVsnap.tla"
+cfg = "corpus/examples/specifications/KeyValueStore/MCKVsnap.cfg"
+[case.expect]
+result = "ok"
+exit_code = 0
+totals = { distinct = 32293, generated = 63082, depth = 13 }
+
 # Action composition
 
 [[jit_exception]]

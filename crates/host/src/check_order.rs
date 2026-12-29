@@ -432,7 +432,7 @@ pub(crate) fn atom_trap_stop<P: Spec>(
     }
 }
 
-/// A hash of a state's own words, distinguishing concrete states within one orbit or view.
+/// A hash of a state's own words, distinguishing concrete states within one orbit or view
 pub(crate) fn state_fp(words: &[u64]) -> u64 {
     let fmix = |mut x: u64| {
         x ^= x >> 30;
@@ -444,6 +444,7 @@ pub(crate) fn state_fp(words: &[u64]) -> u64 {
     words
         .iter()
         .fold(0x243f_6a88_85a3_08d3, |h, &w| fmix(h ^ w))
+        .max(1)
 }
 
 /// A second hash of a state's own words, with its own seed and MurmurHash3's finalizer, which
@@ -456,7 +457,10 @@ pub(crate) fn state_fp_hi(words: &[u64]) -> u64 {
         x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
         x ^ (x >> 33)
     };
-    words.iter().fold(0x6a09_e667_f3bc_c909, |h, &w| fmix(h ^ w))
+    words
+        .iter()
+        .fold(0x6a09_e667_f3bc_c909, |h, &w| fmix(h ^ w))
+        .max(1)
 }
 
 /// [`state_fp`] as a key of width `K`, so a run keyed on 128 bits tells concrete states apart
@@ -3647,6 +3651,46 @@ mod tests {
                         "{trap:?}: {exit:?}"
                     ),
                 }
+            }
+        }
+
+        #[test]
+        fn concrete_state_fingerprints_are_nonzero_and_deduplicate() {
+            use crate::generated::{Fp128, FpTable, Inserted};
+
+            let zero_lo_1 = [0x243f_6a88_85a3_08d3];
+            let zero_hi_1 = [0x6a09_e667_f3bc_c909];
+            let zero_lo_2 = [0, 0xe9e0_033e_3bad_af36];
+            let zero_hi_2 = [0, 0xc25a_bb1c_bd5e_0221];
+
+            assert_ne!(state_fp(&zero_lo_1), 0);
+            assert_ne!(state_fp_hi(&zero_hi_1), 0);
+            assert_ne!(state_fp(&zero_lo_2), 0);
+            assert_ne!(state_fp_hi(&zero_hi_2), 0);
+
+            for words in [&zero_lo_1[..], &zero_hi_1[..], &zero_lo_2[..], &zero_hi_2[..]] {
+                let narrow = FpTable::<u64>::new(16, None).unwrap();
+                let key = state_key::<u64>(words);
+                assert_ne!(key, 0);
+                let slot = match narrow.insert(key) {
+                    Inserted::Added(slot) => slot,
+                    other => panic!("expected first insert to add {key:#x}, got {other:?}"),
+                };
+                assert_eq!(narrow.insert(key), Inserted::Present(slot));
+                assert_eq!(narrow.key_at(slot), Some(key));
+            }
+
+            let wide = FpTable::<Fp128>::new(16, None).unwrap();
+            for words in [&zero_lo_1[..], &zero_hi_1[..], &zero_lo_2[..], &zero_hi_2[..]] {
+                let key = state_key::<Fp128>(words);
+                assert_ne!(key.lo, 0);
+                assert_ne!(key.hi, 0);
+                let slot = match wide.insert(key) {
+                    Inserted::Added(slot) => slot,
+                    other => panic!("expected first insert to add {key:?}, got {other:?}"),
+                };
+                assert_eq!(wide.insert(key), Inserted::Present(slot));
+                assert_eq!(wide.key_at(slot), Some(key));
             }
         }
 

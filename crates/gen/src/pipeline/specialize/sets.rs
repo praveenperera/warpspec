@@ -2425,37 +2425,8 @@ impl<'a> Spec<'a> {
         parts: &[SetVal<'a>],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let mut factors = Vec::with_capacity(parts.len());
-        for part in parts {
-            let SetVal::Value(CoreVal::Static(set)) = part else {
-                return unsupported("a function domain product without listed factors");
-            };
-            let Node::Set(xs) = set.node() else {
-                return unsupported("a function domain product with a non-set factor");
-            };
-            if !matches!(
-                sorts::elem(&sorts::of_value(set)),
-                Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model
-            ) {
-                return mixed(
-                    id,
-                    "a function domain product without comparable scalar factors".into(),
-                );
-            }
-            factors.push(xs);
-        }
-        // each factor is distinct, so the checked row count is the domain size
-        let rows = self.op(
-            ops::product_rows(factors, MAX_UNROLL, "a function domain product"),
-            id,
-        )?;
-        self.lists(Some(rows.len() as u64), id)?;
-        self.charge(rows.len().saturating_mul(parts.len()))?;
-        let mut keys = Vec::with_capacity(rows.len());
-        for row in rows {
-            keys.push(self.op(self.tree.seq(row), id)?);
-        }
         // TLC normalizes the candidate before checking its range in key order
+        let keys = self.product_keys(parts, id)?;
         let dom = self.op(self.tree.set(keys), id)?;
         let key = sorts::elem(&sorts::of_value(&dom));
         if !comparable(&sorts::domain(&sorts::of(x)), &key, self.types) {
@@ -2465,6 +2436,77 @@ impl<'a> Spec<'a> {
             );
         }
         Ok(CoreVal::Static(dom))
+    }
+
+    /// Bound the rows and columns before materializing any interval
+    fn product_keys(&mut self, parts: &[SetVal<'a>], id: Option<ExprId>) -> R<Vec<CanonValue>> {
+        enum Factor<'v> {
+            Listed(&'v CanonValue),
+            Interval(i32, i32),
+        }
+        let mut factors = Vec::with_capacity(parts.len());
+        let mut count = 1usize;
+        for part in parts {
+            let (factor, size) = if let SetVal::Interval(lo, hi) = part
+                && let (Some(lo), Some(hi)) = (static_int(lo), static_int(hi))
+            {
+                let size = (i64::from(hi) - i64::from(lo) + 1).max(0);
+                (
+                    Factor::Interval(lo, hi),
+                    usize::try_from(size).unwrap_or(usize::MAX),
+                )
+            } else if let SetVal::Value(CoreVal::Static(set)) = part {
+                let Node::Set(xs) = set.node() else {
+                    return unsupported("a function domain product with a non-set factor");
+                };
+                if !matches!(
+                    sorts::elem(&sorts::of_value(set)),
+                    Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model
+                ) {
+                    return mixed(
+                        id,
+                        "a function domain product without comparable scalar factors".into(),
+                    );
+                }
+                (Factor::Listed(set), xs.len())
+            } else {
+                return unsupported("a function domain product without static factors");
+            };
+            if size > MAX_UNROLL {
+                return too_large("a function domain factor", Some(size), id);
+            }
+            // a later empty factor makes even an overflowing prefix empty
+            count = count.saturating_mul(size);
+            factors.push(factor);
+        }
+        if count > MAX_UNROLL {
+            return too_large("a function domain product", Some(count), id);
+        }
+        self.lists(Some(count as u64), id)?;
+        self.charge(count.saturating_mul(parts.len()))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let sets = factors
+            .into_iter()
+            .map(|factor| match factor {
+                Factor::Listed(set) => Ok(set.clone()),
+                Factor::Interval(lo, hi) => self.span(lo.into(), hi.into(), id),
+            })
+            .collect::<R<Vec<_>>>()?;
+        let factors = sets
+            .iter()
+            .map(|set| self.set_members(set, id))
+            .collect::<R<Vec<_>>>()?;
+        let rows = self.op(
+            ops::product_rows(factors, MAX_UNROLL, "a function domain product"),
+            id,
+        )?;
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in rows {
+            keys.push(self.op(self.tree.seq(row), id)?);
+        }
+        Ok(keys)
     }
 
     /// Whether the value of `x` at every key of its domain `dom`, listed in `keys` where they

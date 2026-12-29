@@ -204,21 +204,126 @@ fn a_postcondition_replays_the_startup_process_and_clock() {
     }
 }
 
-/// A false ASSUME fails the build whatever the build skipped, so `--build-only` stops with
-/// TLC's assumption error (exit 10) without printing or writing: it retried with the effects
-/// performed whenever it had skipped any, and printed "assume" and wrote the row
+/// A false ASSUME without withheld writes stops `--build-only` with TLC's assumption error
+/// (exit 10) without printing. Once startup skips a CSV/JSON/CBOR write, `--build-only`
+/// refuses (exit 1, usage) rather than publish a settled verdict or startup error computed
+/// past an unvalidated or skipped write (pinned TLC faafd17 fails an invalid CSVWrite path
+/// with exit 10 before reaching later checks, writes valid rows on `ASSUME FALSE` exit 10
+/// and an ASSUME-only spec exit 0, and rejects constant `Init == FALSE` with exit 151)
 #[test]
 fn a_failed_build_only_makes_no_prints_or_writes() {
-    let tla = "---- MODULE BF1 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nASSUME PrintT(\"assume\") /\\ CSVWrite(\"%1$s\", <<\"row\">>, \"BF1.csv\") /\\ FALSE\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n";
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let print_only = "---- MODULE BF0 ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME PrintT(\"assume\") /\\ FALSE\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n";
     for b in BACKENDS {
         let dir = tempdir().unwrap();
-        write_spec(dir.path(), "BF1", tla, cfg);
-        std::fs::write(dir.path().join("BF1.csv"), "").unwrap();
-        let (code, v) = check_in(dir.path(), "BF1", b, &["--build-only"]);
+        write_spec(dir.path(), "BF0", print_only, cfg);
+        let (code, v) = check_in(dir.path(), "BF0", b, &["--build-only"]);
         assert_eq!(code, Some(10), "{b}: {v}");
         assert_eq!(v["prints"], Value::Array(Vec::new()), "{b}: {v}");
-        assert_eq!(rows(dir.path(), "BF1.csv"), 0, "{b}");
+    }
+
+    struct Case {
+        name: &'static str,
+        tla: &'static str,
+        cfg: &'static str,
+        file: Option<(&'static str, usize)>,
+        check_exit: i32,
+    }
+    let cases = [
+        Case {
+            name: "BF1",
+            tla: "---- MODULE BF1 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nASSUME PrintT(\"assume\") /\\ CSVWrite(\"%1$s\", <<\"row\">>, \"BF1.csv\") /\\ FALSE\nInit == x = 0\nNext == x' = x\n====\n",
+            cfg,
+            file: Some(("BF1.csv", 1)),
+            check_exit: 10,
+        },
+        Case {
+            name: "BF2",
+            tla: "---- MODULE BF2 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nASSUME CSVWrite(\"x\\n\", <<>>, \"/no/such/dir/out.csv\")\nASSUME FALSE\nInit == x = 0\nNext == x' = x\n====\n",
+            cfg,
+            file: None,
+            check_exit: 10,
+        },
+        Case {
+            name: "BF3",
+            tla: "---- MODULE BF3 ----\nEXTENDS CSV\nASSUME CSVWrite(\"%1$s\", <<\"row\">>, \"BF3.csv\")\n====\n",
+            cfg: "",
+            file: Some(("BF3.csv", 1)),
+            check_exit: 0,
+        },
+        Case {
+            name: "BF4",
+            tla: "---- MODULE BF4 ----\nEXTENDS CSV\nASSUME CSVWrite(\"%1$s\", <<\"row\">>, \"/no/such/dir/out.csv\")\n====\n",
+            cfg: "",
+            file: None,
+            check_exit: 10,
+        },
+        Case {
+            name: "BF5",
+            tla: "---- MODULE BF5 ----\nEXTENDS Naturals, TLC, CSV\nC == CSVWrite(\"%1$s\", <<\"row\">>, \"BF5.csv\")\nVARIABLE x\nInit == FALSE\nNext == x' = x\n====\n",
+            cfg,
+            file: Some(("BF5.csv", 1)),
+            check_exit: 151,
+        },
+    ];
+    for case in cases {
+        let Case {
+            name,
+            tla,
+            cfg: case_cfg,
+            file,
+            check_exit,
+        } = case;
+        for b in BACKENDS {
+            let dir = tempdir().unwrap();
+            write_spec(dir.path(), name, tla, case_cfg);
+            if let Some((csv, _)) = file {
+                std::fs::write(dir.path().join(csv), "").unwrap();
+            }
+            let (code, v) = check_in(dir.path(), name, b, &["--build-only"]);
+            assert_eq!(code, Some(1), "{name} {b}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {b}: {v}");
+            assert_eq!(v["error"]["kind"], "usage", "{name} {b}: {v}");
+            assert_eq!(v["prints"], Value::Array(Vec::new()), "{name} {b}: {v}");
+            if let Some((csv, _)) = file {
+                assert_eq!(rows(dir.path(), csv), 0, "{name} {b}: --build-only wrote");
+            }
+
+            let (code, v) = check_in(dir.path(), name, b, &[]);
+            assert_eq!(code, Some(check_exit), "{name} check {b}: {v}");
+            if let Some((csv, want_rows)) = file {
+                assert_eq!(rows(dir.path(), csv), want_rows, "{name} check {b}");
+            }
+        }
+    }
+
+    // empty Init (`x \in {}`) reaches compilation instead of settling in startup, so
+    // `--build-only` declines without publishing an answer or performing the skipped write
+    for (name, path, check_exit) in [("BF6", "BF6.csv", 0), ("BF7", "/no/such/dir/out.csv", 10)] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nASSUME CSVWrite(\"%1$s\", <<\"row\">>, \"{path}\")\nInit == x \\in {{}}\nNext == x' = x\n====\n"
+        );
+        for b in BACKENDS {
+            let dir = tempdir().unwrap();
+            write_spec(dir.path(), name, &tla, cfg);
+            let (code, v) = check_in(dir.path(), name, b, &["--build-only"]);
+            assert_eq!(code, Some(1), "{name} {b}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} {b}: {v}");
+            assert!(v["stats"].is_null(), "{name} {b}: {v}");
+            assert!(
+                !dir.path().join(path).exists(),
+                "{name} {b}: --build-only wrote"
+            );
+        }
+        for b in ["interp", crate::harness::AUTO_COLD] {
+            let dir = tempdir().unwrap();
+            write_spec(dir.path(), name, &tla, cfg);
+            let (code, v) = check_in(dir.path(), name, b, &[]);
+            assert_eq!(code, Some(check_exit), "{name} check {b}: {v}");
+            if check_exit == 0 {
+                assert_eq!(rows(dir.path(), path), 1, "{name} check {b}");
+            }
+        }
     }
 }
 

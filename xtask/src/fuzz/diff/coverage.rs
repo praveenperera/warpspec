@@ -237,6 +237,10 @@ pub enum Shortfall {
     NoComparisons {
         attempted: u64,
     },
+    /// Only wide searches compared in a mixed campaign
+    NoOriginalComparisons {
+        attempted: u64,
+    },
     TooFewComparisons {
         compared: u64,
         min: u64,
@@ -253,6 +257,12 @@ impl fmt::Display for Shortfall {
         match self {
             Shortfall::NoComparisons { attempted } => {
                 write!(f, "0 comparisons of {attempted} attempted")
+            }
+            Shortfall::NoOriginalComparisons { attempted } => {
+                write!(
+                    f,
+                    "0 comparisons of {attempted} original cases; only wide searches compared"
+                )
             }
             Shortfall::TooFewComparisons { compared, min } => {
                 write!(f, "{compared} comparisons, fewer than the minimum {min}")

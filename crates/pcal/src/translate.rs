@@ -837,27 +837,23 @@ impl Exploder<'_> {
         Ok(result)
     }
 
-    /// `ExplodeReturn`. A `return` from a macro has no procedure until here, where it gets
-    /// the one being exploded; pcal.trans's null is the port's empty name
+    /// `ExplodeReturn`. A `return` from a macro has no procedure (`None`) until here, where it
+    /// gets the procedure being exploded
     fn explode_return(&self, ast: &mut Return) -> PcalResult<Vec<Stmt>> {
-        if ast.from.is_empty()
+        if ast.from.is_none()
             && let Some(cp) = &self.current_procedure
         {
-            ast.from.clone_from(cp);
+            ast.from = Some(cp.clone());
         }
-        if ast.from.is_empty() {
+        let Some(from) = ast.from.as_deref() else {
             return Err(positioned("`return' statement not in procedure", &ast.meta));
-        }
-        let pe = self
-            .st
-            .procs
-            .get(self.st.find_proc(&ast.from))
-            .ok_or_else(|| {
-                positioned(
-                    "Error in procedure (perhaps name used elsewhere)",
-                    &ast.meta,
-                )
-            })?;
+        };
+        let pe = self.st.procs.get(self.st.find_proc(from)).ok_or_else(|| {
+            positioned(
+                "Error in procedure (perhaps name used elsewhere)",
+                &ast.meta,
+            )
+        })?;
         let (line, col) = (ast.meta.line, ast.meta.col);
         let restore = |var: &str, rhs: TLAExpr, origin: Option<Region>| {
             let mut meta = meta_at(line, col);
@@ -894,9 +890,16 @@ impl Exploder<'_> {
         Ok(result)
     }
 
-    /// `ExplodeCallReturn`: a call whose return goes straight back to the caller's caller
-    fn explode_call_return(&self, ast: &CallReturn) -> PcalResult<Vec<Stmt>> {
-        if ast.from.is_empty() {
+    /// `ExplodeCallReturn`: a call whose return goes straight back to the caller's caller. A
+    /// `call ...; return;` expanded from a macro has `from == None` until here, where it gets
+    /// the procedure being exploded
+    fn explode_call_return(&self, ast: &mut CallReturn) -> PcalResult<Vec<Stmt>> {
+        if ast.from.is_none()
+            && let Some(cp) = &self.current_procedure
+        {
+            ast.from = Some(cp.clone());
+        }
+        let Some(from) = ast.from.as_deref() else {
             return Err(PcalError::at(
                 ErrorKind::Translate,
                 format!(
@@ -906,18 +909,18 @@ impl Exploder<'_> {
                 ast.meta.line,
                 ast.meta.col,
             ));
-        }
+        };
         let pe_from = self
             .st
             .procs
-            .get(self.st.find_proc(&ast.from))
-            .ok_or_else(|| PcalError::bug(format!("no procedure {}", ast.from)))?;
+            .get(self.st.find_proc(from))
+            .ok_or_else(|| PcalError::bug(format!("no procedure {from}")))?;
         let pe_to = self.called_procedure(&ast.to, &ast.meta)?;
         let mut ass = Assign {
             meta: meta_at(ast.meta.line, ast.meta.col),
             ass: Vec::new(),
         };
-        if ast.from != ast.to {
+        if from != ast.to {
             for decl in &pe_from.decls {
                 ass.ass.push(SingleAssign {
                     meta: meta_at(ast.meta.line, ast.meta.col),

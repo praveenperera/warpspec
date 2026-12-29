@@ -136,6 +136,36 @@ fn only_searches_that_answer_count_on_the_feature_spec() {
             "{check:?}: {result:?}"
         );
     }
+    let default = session.made(WsMode::DefaultInts).unwrap();
+    assert_eq!(default.backend.as_deref(), Some("interp"));
+    assert_eq!(default.stats, tlc.stats);
+}
+
+#[test]
+fn tlc_integer_overflow_is_not_a_verdict_on_default_arithmetic() {
+    let scratch = tempfile::tempdir().unwrap();
+    let oracles = oracles(&scratch.path().join("cache"));
+    for (template, index, code) in [
+        (Template::Override, 4, 255),
+        (Template::MixedFailures, 5, 76),
+        (Template::Multiplicity, 1, 255),
+        (Template::TlcgetKey, 12, 255),
+    ] {
+        let dir = scratch.path().join(template.label());
+        let seed = xtask::fuzz::spec::spec_seed(52241821827, index);
+        Case::generate(template, seed).0.write(&dir).unwrap();
+        let mut session = Session::for_spec(&oracles, &dir, 3);
+        assert_eq!(
+            session.tlc(TlcMode::Bfs).unwrap().outcome,
+            Outcome::EvalError(Some(code))
+        );
+        assert_eq!(session.check(Check::Interp).unwrap(), CheckResult::Agree);
+        assert_eq!(
+            session.check(Check::DefaultInts).unwrap().terminal(),
+            Terminal::NoReference
+        );
+        assert!(session.made(WsMode::DefaultInts).is_none());
+    }
 }
 
 #[test]
@@ -511,7 +541,7 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
         if matches!(t, Template::Temporal | Template::SimulationOrder) {
             continue;
         }
-        // native checks use wider integers, so compare boundary cases in TLC mode
+        // the query overflow campaign exercises the compatibility CLI's continuation
         let (primary, mode) = match t {
             Template::QueryOverflow => (Check::ContinueTlc, TlcMode::ContinueDeadlock),
             _ => (Check::Interp, TlcMode::Bfs),
@@ -615,8 +645,7 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     | (Check::Bfs | Check::Jit | Check::Spill, Template::FilterFault, _) => {
                         result.terminal() == Terminal::Unsupported
                     }
-                    (Check::Interp, Template::FilterFault, 0)
-                    | (Check::ContinueDeadlock, Template::ContinuedDeadlock, 1) => {
+                    (Check::Interp, Template::FilterFault, 0) => {
                         result.terminal() == Terminal::Refused
                     }
                     (Check::Interp | Check::ContinueTlc, _, _)
@@ -664,9 +693,24 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                         || format!("Override {seed} {check:?}: {run:?}"),
                     );
                 }
-                // a comparison is unanswered where either side stopped, so where bfs stops it
-                // would hide an answer the spill run gave: the checked run must itself have
-                // stopped. An automatic run answers through its fallback, checked above
+                if (check, t, seed) == (Check::ContinueDeadlock, Template::ContinuedDeadlock, 1) {
+                    let continued = s.tlc(TlcMode::ContinueDeadlock).unwrap();
+                    let violations = continued.violations.unwrap();
+                    assert_eq!(violations.get("Inv"), Some(&10));
+                    assert_eq!(violations.get("deadlock"), Some(&12));
+                    let run = own_run(&s, check);
+                    assert_eq!(run.outcome, Outcome::Deadlock);
+                    assert_eq!(run.trace, Some(12));
+                    assert_eq!(
+                        run.stats,
+                        Some(Stats {
+                            generated: 12,
+                            distinct: 12,
+                            depth: Some(12)
+                        })
+                    );
+                }
+                // a missing reference alone must not pass for a backend refusal
                 if let CheckResult::Unanswered { why, .. } = &result
                     && check != Check::ColdAuto
                 {
@@ -787,6 +831,50 @@ fn seeded_walks_keep_tlc_order_and_report_unavailable_modes() {
     assert_eq!(tally.attempted(), 12);
     assert_eq!(tally.matched(), 9);
     assert_eq!(tally.count(Terminal::Unsupported), 3);
+}
+
+#[test]
+fn temporal_safety_cases_reach_the_four_worker_interpreter() {
+    let scratch = tempfile::tempdir().unwrap();
+    let oracles = oracles(&scratch.path().join("cache"));
+    for (index, expected) in [
+        (3, Outcome::Pass),
+        (7, Outcome::Invariant("Prop".into())),
+        (15, Outcome::Temporal("Prop".into())),
+    ] {
+        let dir = scratch.path().join(index.to_string());
+        let seed = Template::Temporal.case_seed(15838, index);
+        Case::generate(Template::Temporal, seed)
+            .0
+            .write(&dir)
+            .unwrap();
+        let mut session = Session::for_spec(&oracles, &dir, 3);
+        assert_eq!(session.tlc(TlcMode::Bfs).unwrap().outcome, expected);
+        assert_eq!(
+            session.check(Check::ThreadsInterp).unwrap(),
+            CheckResult::Agree
+        );
+        let run = session.made(WsMode::Threads(CpuBackend::Interp)).unwrap();
+        assert_eq!(run.backend.as_deref(), Some("interp"));
+        assert_eq!(run.threads, Some(4));
+    }
+}
+
+#[test]
+fn temporal_action_conjunct_replays_by_source_location() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let oracles = oracles(&dir.join("cache"));
+    let seed = Template::Temporal.case_seed(31676, 1);
+    let (case, features) = Case::generate(Template::Temporal, seed);
+    assert!(features.contains(&"mixed_step_eventuality"));
+    case.write(dir).unwrap();
+    let mut session = Session::for_spec(&oracles, dir, 3);
+    assert_eq!(
+        session.tlc(TlcMode::Bfs).unwrap().outcome,
+        Outcome::Temporal("line 8, col 9 to line 8, col 23 of module Fuzz".into())
+    );
+    assert_eq!(session.check(Check::Interp).unwrap(), CheckResult::Agree);
 }
 
 #[test]
@@ -1017,6 +1105,113 @@ fn with_report(dir: &Path, code: i32) -> Oracles {
 }
 
 #[test]
+fn dfid_replays_tied_action_violations_on_the_reported_path() {
+    use serde_json::json;
+    use std::fs;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    fs::write(
+        dir.join("Fork.tla"),
+        r"---- MODULE Fork ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN x' \in {1, 2} ELSE x' = x + 2
+Prop == [][x' < 3]_x
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Fork.cfg"),
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    )
+    .unwrap();
+    let native = oracles(&dir.join("cache"));
+    let mut session = Session::new(&native, dir, "Fork", 5);
+    let reference = session.tlc(TlcMode::Dfid(5)).unwrap();
+    assert_eq!(reference.outcome, Outcome::Temporal("Prop".into()));
+    assert_eq!(reference.trace, Some(3));
+    assert_eq!(session.check(Check::Dfid).unwrap(), CheckResult::Agree);
+
+    // both paths end in a violation, but swapping their final states breaks Next
+    let reports = with_report(dir, 13);
+    for (middle, last, valid) in [
+        ("1", "3", true),
+        ("2", "4", true),
+        ("1", "4", false),
+        ("2", "3", false),
+    ] {
+        let report = json!({
+            "result":"violation","exit_code":13,"cpu_backend":"rustc","mode":"dfid","backend":"cpu","threads":1,
+            "violation":{"kind":"action","property":"Prop"},
+            "trace":[{"action":"Initial predicate","tla":{"x":"0"}},
+                     {"action":"Next","tla":{"x":middle}},
+                     {"action":"Next","tla":{"x":last}}]
+        });
+        fs::write(dir.join("report.json"), report.to_string()).unwrap();
+        let result = Session::new(&reports, dir, "Fork", 5)
+            .check(Check::Dfid)
+            .unwrap();
+        if valid {
+            assert_eq!(result, CheckResult::Agree);
+        } else {
+            assert!(matches!(result, CheckResult::Mismatch { .. }), "{result:?}");
+        }
+    }
+}
+
+#[test]
+fn dfid_replays_the_other_shortest_invariant_failure() {
+    use serde_json::json;
+    use std::fs;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    fs::write(
+        dir.join("Fork.tla"),
+        r"---- MODULE Fork ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN x' \in {1, 2} ELSE IF x < 3 THEN x' = x + 2 ELSE UNCHANGED x
+Inv == x # 3
+Inv2 == x # 4
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Fork.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv Inv2\n",
+    )
+    .unwrap();
+    let oracles = with_report(dir, 12);
+    let mut session = Session::new(&oracles, dir, "Fork", 4);
+    let reference = session.tlc(TlcMode::Dfid(4)).unwrap();
+    assert_eq!(reference.trace, Some(3));
+    // force a tie regardless of the branch TLC happened to explore first
+    let (name, middle, last) = match reference.outcome {
+        Outcome::Invariant(inv) if inv == "Inv" => ("Inv2", "2", "4"),
+        Outcome::Invariant(inv) if inv == "Inv2" => ("Inv", "1", "3"),
+        other => panic!("unexpected DFID verdict: {other:?}"),
+    };
+    let report = json!({
+        "result":"violation","exit_code":12,"cpu_backend":"rustc","mode":"dfid","backend":"cpu","threads":1,
+        "violation":{"kind":"invariant","property":name},
+        "trace":[{"action":"Initial predicate","tla":{"x":"0"}},
+                 {"action":"Next","tla":{"x":middle}},
+                 {"action":"Next","tla":{"x":last}}]
+    });
+    fs::write(dir.join("report.json"), report.to_string()).unwrap();
+    assert_eq!(session.check(Check::Dfid).unwrap(), CheckResult::Agree);
+    let found = session.tlc(TlcMode::Continue).unwrap().violations.unwrap();
+    assert_eq!(found["Inv"], 3);
+    assert_eq!(found["Inv2"], 3);
+}
+
+#[test]
 fn a_tied_invariant_needs_a_real_path_to_its_own_failure() {
     use serde_json::json;
     use std::fs;
@@ -1044,7 +1239,7 @@ Second == x # 2
     let mut oracles = with_report(dir, 12);
     let report = |x| {
         json!({
-            "result":"violation","exit_code":12,"cpu_backend":"rustc",
+            "result":"violation","exit_code":12,"cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
             "violation":{"kind":"invariant","property":"Second"},
             "trace":[{"action":"Initial predicate","tla":{"x":"0"}},{"action":"Next","tla":{"x":x}}]
         })
@@ -1137,7 +1332,7 @@ Other == <><<x' = x + 1>>_x
     let start = json!({"action":"Initial predicate","tla":{"x":"0"}});
     let finite = |property: &str| {
         json!({
-            "result":"violation","exit_code":12,"cpu_backend":"rustc",
+            "result":"violation","exit_code":12,"cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
             "violation":{"kind":"safety_temporal","property":property},
             "trace":[start],
             "stats":{"generated":2,"distinct":2,"depth":2}
@@ -1190,7 +1385,7 @@ Other == <><<x' = x + 1>>_x
     assert_eq!(reference.outcome, Outcome::Temporal("Eventually".into()));
     assert!(!reference.finite_trace);
     let mut lasso = json!({
-        "result":"violation","exit_code":13,"cpu_backend":"rustc",
+        "result":"violation","exit_code":13,"cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
         "violation":{"kind":"temporal","property":"Eventually"},
         "stats":reference.stats.unwrap(),
         "lasso_trace":{
@@ -1247,7 +1442,7 @@ Taut == TRUE
                 ("Taut", "{2}", false),
             ] {
                 let report = json!({
-                    "result":"violation","exit_code":12,"cpu_backend":"rustc",
+                    "result":"violation","exit_code":12,"cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
                     "violation":{"kind":"safety_temporal","property":property},
                     "trace":[{"action":"Initial predicate","tla":{"x":value}}]
                 });
@@ -1293,7 +1488,7 @@ Live == <>(x = 2)
         .unwrap();
     assert_eq!(reference.outcome, Outcome::Temporal("Live".into()));
     let report = json!({
-        "result":"violation", "exit_code":13, "cpu_backend":"rustc",
+        "result":"violation", "exit_code":13, "cpu_backend":"rustc","mode":"exhaustive","backend":"cpu","threads":1,
         "violation":{"kind":"temporal","property":"Live"},
         "stats":reference.stats.unwrap(),
         "lasso_trace":{"stem":[],"cycle":[

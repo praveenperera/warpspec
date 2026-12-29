@@ -137,9 +137,9 @@ impl<'a> LazyArgument<'a> {
     fn record(&self, spec: &mut Spec, next: ArgumentUse) -> ArgumentUse {
         let previous = self.usage.replace(next);
         if previous != next
-            && let Some(changes) = &mut spec.argument_changes
+            && let Some(changes) = &mut spec.changes
         {
-            changes.push(ArgumentChange {
+            changes.arguments.push(ArgumentChange {
                 usage: self.usage.clone(),
                 previous,
             });
@@ -347,7 +347,25 @@ pub(super) struct PrimedReads {
     changing: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ReadMark {
+    slots: usize,
+    changing: bool,
+}
+
 impl PrimedReads {
+    pub(super) fn mark(&self) -> ReadMark {
+        ReadMark {
+            slots: self.slots.len(),
+            changing: self.changing,
+        }
+    }
+
+    pub(super) fn rewind(&mut self, mark: ReadMark) {
+        self.slots.truncate(mark.slots);
+        self.changing = mark.changing;
+    }
+
     pub(super) fn record_slot(&mut self, idx: usize) {
         self.slots.push(idx);
     }
