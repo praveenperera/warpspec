@@ -1,6 +1,6 @@
 //! Sets held as one bit per member of a listed universe
 //!
-//! A set of compound values the layout stores as bits keeps them in a register too, one word
+//! A set over a small finite universe keeps one bit per possible member, one word
 //! per 64 members, so a union, a subset test or a quantifier costs words and not members. A
 //! [`Universe`] lists the members in TLC's order, so a walk over the bits meets them as TLC
 //! does. Its columns are constant tables, one per scalar part of a member, which read a field
@@ -603,6 +603,12 @@ impl Universe {
     /// How many members there are
     pub fn len(&self) -> usize {
         self.values.len()
+    }
+
+    /// Both domains are in TLC order, so containment is a subsequence check.
+    pub(super) fn covers(&self, other: &Self) -> bool {
+        let mut values = self.values.iter();
+        other.len() <= self.len() && other.values.iter().all(|v| values.any(|x| x == v))
     }
 
     /// The position of `v`, none for no member
