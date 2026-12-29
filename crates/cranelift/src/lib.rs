@@ -1103,6 +1103,14 @@ pub(crate) struct ImageParts {
 
 impl ImageParts {
     fn compile(m: &Module, runtime: bool) -> Result<Self, Error> {
+        Self::compile_with(m, runtime, Image::compile)
+    }
+
+    fn compile_with(
+        m: &Module,
+        runtime: bool,
+        compile: impl FnOnce(&Module, &[Export<'_>], bool) -> Result<Image, Error>,
+    ) -> Result<Self, Error> {
         check_entry_points(m)?;
         let module_digest =
             warpspec_lir::wire::module_digest(m).map_err(|reason| Error::new("module", reason))?;
@@ -1127,7 +1135,7 @@ impl ImageParts {
         let optimized = warpspec_lir::opt::optimize_reachable(m, &names);
         let m = &optimized;
         Ok(ImageParts {
-            image: Image::compile(m, &exports, runtime)?,
+            image: compile(m, &exports, runtime)?,
             traced: None,
             meta: m.meta.clone(),
             one_by_one,

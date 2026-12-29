@@ -229,6 +229,14 @@ impl TracedImage {
     /// Compiles `m`'s trace walks to a relocatable image, against the checker's runtime when
     /// `runtime` is set
     pub fn compile(m: &VerifiedModule, runtime: bool) -> Result<Self, Error> {
+        Self::compile_with(m, runtime, Image::compile)
+    }
+
+    pub(crate) fn compile_with(
+        m: &VerifiedModule,
+        runtime: bool,
+        compile: impl FnOnce(&warpspec_lir::ir::Module, &[Export<'_>], bool) -> Result<Image, Error>,
+    ) -> Result<Self, Error> {
         let shape = m.shape().ok_or_else(|| {
             Error::new(
                 "module",
@@ -250,7 +258,7 @@ impl TracedImage {
             Export::plain(TraceWalk::Ordered.name()),
             Export::plain(TRACE_FAULT_FN),
         ];
-        let image = Image::compile(&with, &exports, runtime)?;
+        let image = compile(&with, &exports, runtime)?;
         Ok(TracedImage {
             image,
             shape,

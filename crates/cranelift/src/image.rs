@@ -15,7 +15,9 @@
 //! abort rather than unwind on a panic, so nothing ever unwinds through it
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
@@ -37,6 +39,9 @@ const NS_DATA: u32 = 1;
 const NS_INTERNAL: u32 = 2;
 /// The data index that names the import table rather than a constant
 const IMPORT_TABLE: u32 = u32::MAX;
+
+const MIN_PARALLEL_INSTRUCTIONS: usize = 1024;
+const MAX_COMPILE_THREADS: usize = 8;
 
 /// Something outside the image the compiled code reaches, through the import table
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +286,12 @@ struct Fixup {
     addend: i64,
 }
 
+struct CompiledFunction {
+    bytes: Vec<u8>,
+    align: u32,
+    fixups: Vec<Fixup>,
+}
+
 enum Target {
     Constant(u32),
     Imports,
@@ -319,6 +330,19 @@ impl Image {
         exports: &[Export<'_>],
         runtime: bool,
     ) -> Result<Self, Error> {
+        Self::compile_with_threads(m, exports, runtime, || {
+            thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(MAX_COMPILE_THREADS)
+        })
+    }
+
+    fn compile_with_threads(
+        m: &Module,
+        exports: &[Export<'_>],
+        runtime: bool,
+        threads: impl FnOnce() -> usize,
+    ) -> Result<Self, Error> {
         let isa = host_isa()?;
         let call_conv = isa.default_call_conv();
         let consts = consts(m)?;
@@ -334,12 +358,10 @@ impl Image {
             internal: Vec::new(),
         };
 
-        let mut ctx = Context::new();
         let mut fctx = FunctionBuilderContext::new();
-        let mut funcs: Vec<(&str, Vec<u8>, u32, Vec<Fixup>)> = Vec::new();
-        // lowering a body queues only the private callees it actually calls
-        while funcs.len() < exports.len() + syms.internal.len() {
-            let k = funcs.len();
+        let mut lowered: Vec<(&str, Function)> = Vec::with_capacity(exports.len());
+        while lowered.len() < exports.len() + syms.internal.len() {
+            let k = lowered.len();
             let (name, entry) = match exports.get(k) {
                 Some(export) => (export.name, lower::Entry::Export { ctx: export.ctx }),
                 None => (
@@ -358,64 +380,30 @@ impl Image {
                 lower::Entry::Internal => lower::internal_signature(f, &syms),
             };
             let index = u32::try_from(k).map_err(|_| Error::new(name, "too many functions"))?;
-            ctx.func = Function::with_name_signature(UserFuncName::user(0, index), sig);
-            {
-                let b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
-                lower::translate(&cx, &mut syms, b, f, entry).map_err(|e| Error::new(name, e))?;
-            }
-            let code = ctx
-                .compile(&*isa, &mut ControlPlane::default())
-                .map_err(|e| Error::new(name, codegen_error(&e.inner, e.func)))?;
-            let align = code
-                .buffer
-                .min_alignment
-                .max(isa.function_alignment().preferred);
-            let bytes = code.code_buffer().to_vec();
-            let relocs = code.buffer.relocs().to_vec();
-            let mut fixups = Vec::new();
-            for r in &relocs {
-                let target = match &r.target {
-                    RelocTarget::ExternalName(ExternalName::User(u)) => {
-                        let n = &ctx.func.params.user_named_funcs()[*u];
-                        match (n.namespace, n.index) {
-                            (NS_DATA, IMPORT_TABLE) => Target::Imports,
-                            (NS_DATA, i) => Target::Constant(i),
-                            (NS_INTERNAL, i) => Target::Internal(i),
-                            _ => {
-                                return Err(Error::new(
-                                    name,
-                                    format!("a relocation against {n:?}"),
-                                ));
-                            }
-                        }
-                    }
-                    t => {
-                        return Err(Error::new(
-                            name,
-                            format!(
-                                "Cranelift emitted a relocation the image cannot resolve: {t:?}"
-                            ),
-                        ));
-                    }
-                };
-                fixups.push(Fixup {
-                    offset: r.offset,
-                    kind: r.kind,
-                    target,
-                    addend: r.addend,
-                });
-            }
-            funcs.push((name, bytes, align, fixups));
-            ctx.clear();
+            let mut func = Function::with_name_signature(UserFuncName::user(0, index), sig);
+            let b = FunctionBuilder::new(&mut func, &mut fctx);
+            lower::translate(&cx, &mut syms, b, f, entry).map_err(|e| Error::new(name, e))?;
+            lowered.push((name, func));
         }
+        drop(fctx);
+
+        let threads = compile_threads(&lowered, threads);
+        let funcs = if threads <= 1 {
+            lowered
+                .into_iter()
+                .map(|(name, func)| compile_function(&*isa, name, func).map(|code| (name, code)))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            compile_parallel(&*isa, lowered, threads - 1)?
+        };
 
         // code, then constants, then the import table
         let mut bytes = Vec::new();
         let mut placed = Vec::with_capacity(funcs.len());
-        for (_, code, align, _) in &funcs {
-            pad_to(&mut bytes, *align as usize);
+        for (_, code) in &funcs {
+            pad_to(&mut bytes, code.align as usize);
             placed.push(bytes.len());
-            bytes.extend_from_slice(code);
+            bytes.extend_from_slice(&code.bytes);
         }
         let mut const_at = Vec::with_capacity(consts.len());
         for c in &consts {
@@ -431,8 +419,8 @@ impl Image {
             return Err(too_big());
         }
 
-        for ((name, _, _, fixups), &start) in funcs.iter().zip(&placed) {
-            for x in fixups {
+        for ((name, code), &start) in funcs.iter().zip(&placed) {
+            for x in &code.fixups {
                 let target = match x.target {
                     Target::Imports => imports_at,
                     Target::Internal(i) => {
@@ -559,6 +547,111 @@ impl Image {
             imports_at,
         })
     }
+}
+
+fn compile_threads(lowered: &[(&str, Function)], threads: impl FnOnce() -> usize) -> usize {
+    if lowered.len() <= 1
+        || lowered
+            .iter()
+            .map(|(_, func)| func.dfg.num_insts())
+            .sum::<usize>()
+            < MIN_PARALLEL_INSTRUCTIONS
+    {
+        return 1;
+    }
+    threads().min(lowered.len()).max(1)
+}
+
+fn compile_parallel<'a>(
+    isa: &dyn TargetIsa,
+    lowered: Vec<(&'a str, Function)>,
+    workers: usize,
+) -> Result<Vec<(&'a str, CompiledFunction)>, Error> {
+    let jobs: Vec<_> = lowered
+        .into_iter()
+        .map(|(name, func)| (name, Mutex::new(Some(func)), OnceLock::new()))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let end = AtomicUsize::new(jobs.len());
+    let work = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= end.load(Ordering::Relaxed) {
+                break;
+            }
+            let (name, func, result) = &jobs[index];
+            let func = func.lock().unwrap().take().expect("one claim per function");
+            let result = result.get_or_init(|| compile_function(isa, name, func));
+            if result.is_err() {
+                // Every earlier index has been claimed and can still finish.
+                end.fetch_min(index, Ordering::Relaxed);
+            }
+        }
+    };
+
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+
+    jobs.into_iter()
+        .map(|(name, _, result)| {
+            result
+                .into_inner()
+                .expect("each function through the first error finished")
+                .map(|code| (name, code))
+        })
+        .collect()
+}
+
+fn compile_function(
+    isa: &dyn TargetIsa,
+    name: &str,
+    func: Function,
+) -> Result<CompiledFunction, Error> {
+    let mut ctx = Context::for_function(func);
+    ctx.compile(isa, &mut ControlPlane::default())
+        .map_err(|e| Error::new(name, codegen_error(&e.inner, e.func)))?;
+    let code = ctx.compiled_code().expect("successful compilation");
+    let align = code
+        .buffer
+        .min_alignment
+        .max(isa.function_alignment().preferred);
+    let mut fixups = Vec::with_capacity(code.buffer.relocs().len());
+    for r in code.buffer.relocs() {
+        let target = match &r.target {
+            RelocTarget::ExternalName(ExternalName::User(u)) => {
+                let n = &ctx.func.params.user_named_funcs()[*u];
+                match (n.namespace, n.index) {
+                    (NS_DATA, IMPORT_TABLE) => Target::Imports,
+                    (NS_DATA, i) => Target::Constant(i),
+                    (NS_INTERNAL, i) => Target::Internal(i),
+                    _ => return Err(Error::new(name, format!("a relocation against {n:?}"))),
+                }
+            }
+            t => {
+                return Err(Error::new(
+                    name,
+                    format!("Cranelift emitted a relocation the image cannot resolve: {t:?}"),
+                ));
+            }
+        };
+        fixups.push(Fixup {
+            offset: r.offset,
+            kind: r.kind,
+            target,
+            addend: r.addend,
+        });
+    }
+    Ok(CompiledFunction {
+        bytes: code.code_buffer().to_vec(),
+        align,
+        fixups,
+    })
 }
 
 /// An image loaded into executable memory, and where its exported functions are
@@ -782,6 +875,10 @@ impl<'a> Reader<'a> {
         self.take(n)
     }
 }
+
+#[cfg(test)]
+#[path = "image/parallel_tests.rs"]
+mod parallel_tests;
 
 #[cfg(test)]
 mod tests {
