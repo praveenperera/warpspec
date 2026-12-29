@@ -13,8 +13,7 @@
 #   audit-plan chooses affected soundness_audit modules and worker count for PRs and merge groups
 #   soundness runs fixed regressions and, for PRs and merge groups, affected modules
 #   ci-required requires all jobs to succeed
-#   host     the host's unit tests and its chaos-sizing suite on Linux: every thread count and
-#            capacity must give the same counts and verdicts
+#   host     the host's unit, chaos-sizing and worker liveness tests on Linux
 #   macos    four hosted jobs run the core suites and TLC. Only the Metal job uses
 #            the selected Apple silicon runner and probes its GPU
 #   windows  generator, cache-file, unit and core CLI tests alongside TLC tests.
@@ -383,12 +382,12 @@ jobs:
       - name: Standalone host Clippy
         run: cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test chaos -- -D warnings
 
-      - name: Host unit tests and chaos sizing
+      - name: Host unit tests, chaos sizing and worker liveness
         env:
           CARGO_PROFILE_RELEASE_DEBUG: 0
         run: |
           cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --lib
-          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test chaos
+          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test chaos --test perf_worker_liveness
 
   macos:
     needs: choose-runner
@@ -535,7 +534,7 @@ jobs:
             cargo test --locked -p warpspec-gen --no-fail-fast
             cargo test --locked -p warpspec-cachefile --no-fail-fast
             # shellcheck disable=SC2086 # the lists are words
-            cargo test --locked -p warpspec --no-fail-fast --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW
+            cargo test --locked -p warpspec --no-fail-fast --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW --test warm_traced_cache -- $SKIP_SLOW
           elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             python3 scripts/ci_tests.py run windows-tlc-smoke
           else

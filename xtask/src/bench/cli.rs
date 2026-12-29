@@ -2791,7 +2791,7 @@ pub struct JitCoverageArgs {
     /// The models to run [default: specs/regress/manifest.json]
     #[arg(long)]
     pub manifest: Option<PathBuf>,
-    /// Run all models under corpus/examples without JIT exceptions
+    /// Check every corpus manifest entry under corpus/examples, with JIT exceptions disabled
     #[arg(long, conflicts_with = "manifest")]
     pub corpus: bool,
     /// Run only the models whose cfg path contains this text
@@ -2813,8 +2813,8 @@ pub struct JitCoverageArgs {
     #[arg(long, default_value = "0.5", value_parser = baseline_duration)]
     pub min_baseline_s: Duration,
     /// Fail on unexcused JIT losses, changed or lost answers, faults, unknown results,
-    /// timeouts or a slowdown above --max-slowdown. With --corpus, a baseline timeout
-    /// is not a failure only if the candidate answers
+    /// timeouts or a slowdown above --max-slowdown. With --corpus, accept a candidate
+    /// answer after a baseline timeout
     #[arg(long)]
     pub gate: bool,
     /// Also fail the gate when a previously stopped model is newly answered (requires TLC check)
