@@ -7,15 +7,19 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use warpspec_lir::budget::NodeBudget;
-use warpspec_lir::build::{BuildError, BuildResult, StagedVal};
+use warpspec_lir::build::{
+    BlockBuilder, BuildError, BuildResult, StagedLocal, StagedVal, TypedVal,
+};
 use warpspec_lir::ir::{ConstVal, Int, Ty};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::compare::Compared;
 use super::mask::{Universe, UniverseId, words};
+use super::stop::LR;
+use super::walk::u64v;
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::{
     Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain,
@@ -27,6 +31,1689 @@ use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
 
 /// The most keys a represented function may have, or atoms a one-word set: one mask word
 pub const MAX_UNIVERSE: usize = 64;
+
+/// The most 64-bit data words a bit-packed temporary sequence holds
+const MAX_PACK_WORDS: u32 = 4;
+
+/// Index into [`Universes::packed_seqs`] naming one bit-packed sequence layout
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PackId(pub(super) u32);
+
+/// Capacity and storage form of a sequence register
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SeqSpec {
+    pub cap: u32,
+    pub pack: Option<PackId>,
+}
+
+impl SeqSpec {
+    /// An unpacked array-backed sequence register of at most `cap` elements
+    pub const fn unpacked(cap: u32) -> Self {
+        Self { cap, pack: None }
+    }
+
+    /// A bit-packed sequence register of at most `cap` elements
+    pub const fn packed(cap: u32, id: PackId) -> Self {
+        Self {
+            cap,
+            pack: Some(id),
+        }
+    }
+}
+
+/// Bit coding of one element inside a packed sequence word
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PackedElem {
+    Bool,
+    /// `value - min` in `bits` bits (`0..=32`); `bits == 0` when `min == max`
+    Int {
+        min: i64,
+        max: i64,
+        bits: u32,
+    },
+    /// Universe index of kind `kind` in `bits` bits (`0..=32`)
+    Atom {
+        kind: Kind,
+        bits: u32,
+        count: u32,
+    },
+    /// Subset of `kind` atoms packed densely in `bits` bits by strictly increasing rank (`< 64`)
+    Enum {
+        kind: Kind,
+        bits: u32,
+        ranks: Vec<u32>,
+        rank_mask: u64,
+    },
+    /// Product of fields packed contiguously at `(bit_offset, elem)`
+    Tuple(Vec<(u32, PackedElem)>),
+    /// Record fields in `Rep::Record` name order, packed at `(bit_offset, elem)`
+    Record(Vec<(u32, PackedElem)>),
+}
+
+impl PackedElem {
+    /// Total bit width of one encoded element
+    pub fn bits(&self) -> u32 {
+        match self {
+            Self::Bool => 1,
+            Self::Int { bits, .. } | Self::Atom { bits, .. } | Self::Enum { bits, .. } => *bits,
+            Self::Tuple(parts) | Self::Record(parts) => parts
+                .last()
+                .map_or(0, |(off, elem)| off.saturating_add(elem.bits())),
+        }
+    }
+
+    /// Whether every register value of the element's `Rep` fits without a range guard
+    pub fn always_fits(&self) -> bool {
+        match self {
+            Self::Bool | Self::Atom { .. } => true,
+            Self::Int { .. } | Self::Enum { .. } => false,
+            Self::Tuple(parts) | Self::Record(parts) => {
+                parts.iter().all(|(_, elem)| elem.always_fits())
+            }
+        }
+    }
+
+    /// Whether the register value `v` fits inside this element's bit coding
+    pub fn fits(&self, v: &StagedVal) -> BuildResult<StagedVal> {
+        match self {
+            Self::Bool | Self::Atom { .. } => Ok(StagedVal::bool(true)),
+            Self::Int { min, max, .. } => {
+                if min == max {
+                    v.clone().eq(StagedVal::i64(*min))
+                } else {
+                    let lo = v.clone().ge(StagedVal::i64(*min))?;
+                    lo.and(v.clone().le(StagedVal::i64(*max))?)
+                }
+            }
+            Self::Enum { rank_mask, .. } => {
+                let raw = v.clone().cast(Int::U64)?;
+                let inside = raw.clone().lt(u64v(64))?;
+                let at = StagedVal::select(inside.clone(), raw, u64v(0))?;
+                inside.and(
+                    u64v(*rank_mask)
+                        .shift_right(at)?
+                        .bit_and(u64v(1))?
+                        .ne(u64v(0))?,
+                )
+            }
+            Self::Tuple(parts) | Self::Record(parts) => {
+                let mut all = StagedVal::bool(true);
+                for (i, (_, elem)) in parts.iter().enumerate() {
+                    if !elem.always_fits() {
+                        all = all.and(elem.fits(&v.clone().field(index(i)?)?)?)?;
+                    }
+                }
+                Ok(all)
+            }
+        }
+    }
+
+    /// Encodes a register value `v` that fits into its low `self.bits()` bits of a `u64`
+    pub fn encode(&self, v: &StagedVal) -> BuildResult<StagedVal> {
+        match self {
+            Self::Bool => StagedVal::select(v.clone(), u64v(1), u64v(0)),
+            Self::Int { min, bits, .. } => {
+                if *bits == 0 {
+                    return Ok(u64v(0));
+                }
+                let raw = v
+                    .clone()
+                    .wrapping_sub(StagedVal::i64(*min))?
+                    .cast(Int::U64)?;
+                raw.bit_and(u64v(bit_mask(*bits)))
+            }
+            Self::Atom { bits, .. } => {
+                if *bits == 0 {
+                    return Ok(u64v(0));
+                }
+                v.clone().cast(Int::U64)?.bit_and(u64v(bit_mask(*bits)))
+            }
+            Self::Enum {
+                bits, rank_mask, ..
+            } => {
+                if *bits == 0 {
+                    return Ok(u64v(0));
+                }
+                let at = v.clone().cast(Int::U64)?.bit_and(u64v(63))?;
+                let below = u64v(1).shift_left(at)?.wrapping_sub(u64v(1))?;
+                let dense = TypedVal::<u64>::from_val(u64v(*rank_mask).bit_and(below)?)?
+                    .count_ones()
+                    .into_val()
+                    .cast(Int::U64)?;
+                dense.bit_and(u64v(bit_mask(*bits)))
+            }
+            Self::Tuple(parts) | Self::Record(parts) => {
+                let mut acc = u64v(0);
+                for (i, (off, elem)) in parts.iter().enumerate() {
+                    if elem.bits() == 0 {
+                        continue;
+                    }
+                    let mut code = elem.encode(&v.clone().field(index(i)?)?)?;
+                    if *off > 0 {
+                        code = code.shift_left(u64v(u64::from(*off)))?;
+                    }
+                    acc = acc.bit_or(code)?;
+                }
+                Ok(acc)
+            }
+        }
+    }
+
+    /// Decodes a `u64` carrying an element code in its low `self.bits()` bits into a register value
+    pub fn decode(&self, code: StagedVal) -> BuildResult<StagedVal> {
+        match self {
+            Self::Bool => code.bit_and(u64v(1))?.ne(u64v(0)),
+            Self::Int { min, bits, .. } => {
+                if *bits == 0 {
+                    return Ok(StagedVal::i64(*min));
+                }
+                code.bit_and(u64v(bit_mask(*bits)))?
+                    .cast(Int::I64)?
+                    .wrapping_add(StagedVal::i64(*min))
+            }
+            Self::Atom { bits, .. } => {
+                if *bits == 0 {
+                    return Ok(StagedVal::u32(0));
+                }
+                code.bit_and(u64v(bit_mask(*bits)))?.cast(Int::U32)
+            }
+            Self::Enum { bits, ranks, .. } => {
+                if *bits == 0 {
+                    return Ok(StagedVal::u32(ranks[0]));
+                }
+                let c = code.bit_and(u64v(bit_mask(*bits)))?;
+                let mut out = StagedVal::u32(ranks[0]);
+                for (i, &r) in ranks.iter().enumerate().skip(1) {
+                    out = StagedVal::select(c.clone().eq(u64v(i as u64))?, StagedVal::u32(r), out)?;
+                }
+                Ok(out)
+            }
+            Self::Tuple(parts) | Self::Record(parts) => {
+                let mut decoded = Vec::with_capacity(parts.len());
+                for (off, elem) in parts {
+                    let slice = if elem.bits() == 0 {
+                        u64v(0)
+                    } else if *off > 0 {
+                        code.clone().shift_right(u64v(u64::from(*off)))?
+                    } else {
+                        code.clone()
+                    };
+                    decoded.push(elem.decode(slice)?);
+                }
+                Ok(StagedVal::tuple(decoded))
+            }
+        }
+    }
+
+    /// Encodes a static canonical value into its packed `u64` code, or `None` if incompatible
+    pub fn encode_const(&self, v: &CanonValue, u: &Universes) -> Option<u64> {
+        match (self, v.node()) {
+            (Self::Bool, Node::Bool(b)) => Some(u64::from(b)),
+            (Self::Int { min, max, bits }, Node::Int(i)) => {
+                let n = i64::from(i);
+                (n >= *min && n <= *max).then(|| {
+                    if *bits == 0 {
+                        0
+                    } else {
+                        n.abs_diff(*min) & bit_mask(*bits)
+                    }
+                })
+            }
+            (Self::Atom { kind, bits, .. }, _) => {
+                let pos = u.values(*kind).iter().position(|x| x == v)?;
+                Some(if *bits == 0 {
+                    0
+                } else {
+                    (pos as u64) & bit_mask(*bits)
+                })
+            }
+            (
+                Self::Enum {
+                    kind, bits, ranks, ..
+                },
+                _,
+            ) => {
+                let pos = u32::try_from(u.values(*kind).iter().position(|x| x == v)?).ok()?;
+                let dense = ranks.iter().position(|&r| r == pos)? as u64;
+                Some(if *bits == 0 {
+                    0
+                } else {
+                    dense & bit_mask(*bits)
+                })
+            }
+            (Self::Tuple(parts), Node::Seq(xs)) if parts.len() == xs.len() => {
+                let mut acc = 0u64;
+                for ((off, elem), x) in parts.iter().zip(xs) {
+                    let code = elem.encode_const(x, u)?;
+                    if elem.bits() > 0 {
+                        acc |= code << *off;
+                    }
+                }
+                Some(acc)
+            }
+            (Self::Record(parts), Node::Rec(xs)) if parts.len() == xs.len() => {
+                // `CanonValue` records store fields sorted by field name, matching `Rep::Record`
+                let mut sorted: Vec<_> = xs.iter().collect();
+                sorted.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+                let mut acc = 0u64;
+                for ((off, elem), (_, x)) in parts.iter().zip(sorted) {
+                    let code = elem.encode_const(x, u)?;
+                    if elem.bits() > 0 {
+                        acc |= code << *off;
+                    }
+                }
+                Some(acc)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Low `bits` mask (`bits` in `0..=64`)
+pub(super) const fn bit_mask(bits: u32) -> u64 {
+    if bits == 0 {
+        0
+    } else if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+/// Bit width needed to hold every integer in `min..=max` when the span fits in 32 bits
+fn bits_for_span(min: i64, max: i64) -> Option<u32> {
+    if max < min {
+        return None;
+    }
+    let span = i128::from(max) - i128::from(min);
+    if span > i128::from(u32::MAX) {
+        return None;
+    }
+    let bits = if span == 0 {
+        0
+    } else {
+        64 - (span as u64).leading_zeros()
+    };
+    (bits <= 32).then_some(bits)
+}
+
+/// Bit width needed to hold `0..count` (`count >= 1`)
+fn bits_for_count(count: usize) -> Option<u32> {
+    if count == 0 {
+        return None;
+    }
+    let max = u64::try_from(count - 1).ok()?;
+    let bits = if max == 0 {
+        0
+    } else {
+        64 - max.leading_zeros()
+    };
+    (bits <= 32).then_some(bits)
+}
+
+/// Physical word layout of a bit-packed sequence register
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PackLayout {
+    /// Single `u64`: length in high `len_bits` bits (`len_shift = 64 - len_bits`), elements in low bits
+    Inline { len_bits: u32, len_shift: u32 },
+    /// Two scalars `(len: u64, data: u64)` when `cap * elem_bits <= 64`
+    Word,
+    /// Flat `(len: u64, w0: u64, ...)` (`2 <= w <= MAX_PACK_WORDS`) with `per_word = 64 / elem_bits` elements per word
+    Words(u32),
+}
+
+/// Descriptor of one bit-packed temporary sequence representation
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SeqPack {
+    pub cap: u32,
+    pub elem_bits: u32,
+    pub per_word: u32,
+    pub layout: PackLayout,
+    pub elem: PackedElem,
+}
+
+impl SeqPack {
+    /// Builds a packed layout for `cap` elements of `elem`, or `None` when it does not fit
+    fn new(cap: u32, elem: PackedElem) -> Option<Self> {
+        let elem_bits = elem.bits();
+        if cap == 0 || elem_bits == 0 || elem_bits > 32 {
+            return None;
+        }
+        let per_word = 64 / elem_bits;
+        debug_assert!(per_word >= 2);
+        let words = cap.div_ceil(per_word);
+        if words == 0 || words > MAX_PACK_WORDS {
+            return None;
+        }
+        let len_bits = 64 - u64::from(cap).leading_zeros();
+        let data_bits = cap.checked_mul(elem_bits)?;
+        let layout = if words == 1 && len_bits.checked_add(data_bits).is_some_and(|t| t <= 64) {
+            PackLayout::Inline {
+                len_bits,
+                len_shift: 64 - len_bits,
+            }
+        } else if words == 1 {
+            PackLayout::Word
+        } else {
+            PackLayout::Words(words)
+        };
+        Some(Self {
+            cap,
+            elem_bits,
+            per_word,
+            layout,
+            elem,
+        })
+    }
+
+    /// Number of `u64` data words (`1..=MAX_PACK_WORDS`)
+    pub const fn data_words(&self) -> usize {
+        match self.layout {
+            PackLayout::Inline { .. } | PackLayout::Word => 1,
+            PackLayout::Words(w) => w as usize,
+        }
+    }
+
+    /// Number of scalar `u64` leaves (`1` for `Inline`, `2` for `Word`, `1 + w` for `Words(w)`)
+    pub const fn leaf_count(&self) -> usize {
+        match self.layout {
+            PackLayout::Inline { .. } => 1,
+            PackLayout::Word => 2,
+            PackLayout::Words(w) => 1 + w as usize,
+        }
+    }
+
+    /// Low-bit mask of one packed element
+    pub const fn elem_mask(&self) -> u64 {
+        bit_mask(self.elem_bits)
+    }
+
+    /// LIR type of a packed sequence register
+    pub fn ty(&self) -> Ty {
+        match self.layout {
+            PackLayout::Inline { .. } => Ty::Int(Int::U64),
+            PackLayout::Word => Ty::Tuple(vec![Ty::Int(Int::U64), Ty::Int(Int::U64)]),
+            PackLayout::Words(w) => Ty::Tuple(vec![Ty::Int(Int::U64); 1 + w as usize]),
+        }
+    }
+
+    /// Empty sequence register value (canonical zero bits)
+    pub fn zero(&self) -> StagedVal {
+        match self.layout {
+            PackLayout::Inline { .. } => u64v(0),
+            PackLayout::Word => StagedVal::tuple(vec![u64v(0), u64v(0)]),
+            PackLayout::Words(w) => StagedVal::tuple(vec![u64v(0); 1 + w as usize]),
+        }
+    }
+
+    /// Current length as a `u64`
+    pub fn len(&self, s: &StagedVal) -> BuildResult<StagedVal> {
+        match self.layout {
+            PackLayout::Inline { len_shift, .. } => {
+                s.clone().shift_right(u64v(u64::from(len_shift)))
+            }
+            PackLayout::Word | PackLayout::Words(_) => s.clone().field(0),
+        }
+    }
+
+    /// Raw packed data word `w` (`0..self.data_words()`) with canonical zero padding above live bits
+    pub fn data_word(&self, s: &StagedVal, w: usize) -> BuildResult<StagedVal> {
+        match self.layout {
+            PackLayout::Inline { len_shift, .. } => {
+                debug_assert_eq!(w, 0);
+                s.clone().bit_and(u64v(bit_mask(len_shift)))
+            }
+            PackLayout::Word => {
+                debug_assert_eq!(w, 0);
+                s.clone().field(1)
+            }
+            PackLayout::Words(_) => s.clone().field(1 + w as u32),
+        }
+    }
+
+    /// Builds a packed sequence register from a `u64` length and `data_words()` canonical data words
+    pub fn assemble_words(
+        &self,
+        len: StagedVal,
+        mut words: Vec<StagedVal>,
+    ) -> BuildResult<StagedVal> {
+        match self.layout {
+            PackLayout::Inline { len_shift, .. } => {
+                let data = words.pop().unwrap_or_else(|| u64v(0));
+                len.shift_left(u64v(u64::from(len_shift)))?.bit_or(data)
+            }
+            PackLayout::Word => {
+                let data = words.pop().unwrap_or_else(|| u64v(0));
+                Ok(StagedVal::tuple(vec![len, data]))
+            }
+            PackLayout::Words(_) => {
+                let mut fields = Vec::with_capacity(1 + words.len());
+                fields.push(len);
+                fields.extend(words);
+                Ok(StagedVal::tuple(fields))
+            }
+        }
+    }
+
+    /// First element (`Head`), assuming length > 0 was checked beforehand
+    pub fn head(&self, s: &StagedVal) -> BuildResult<StagedVal> {
+        let low = match self.layout {
+            // element 0 sits in bits 0..elem_bits, below len_shift
+            PackLayout::Inline { .. } => s.clone(),
+            PackLayout::Word | PackLayout::Words(_) => s.clone().field(1)?,
+        };
+        self.elem.decode(low.bit_and(u64v(self.elem_mask()))?)
+    }
+
+    /// Sequence with first element removed (`Tail`), leaving zero bits in every vacated slot
+    pub fn tail(&self, b: &mut BlockBuilder<'_, '_>, s: &StagedVal) -> BuildResult<StagedVal> {
+        let s = b.share("tail_src", s.clone())?;
+        let n = b.share("len", self.len(&s)?)?;
+        let non_empty = n.clone().gt(u64v(0))?;
+        let next_len = StagedVal::select(non_empty.clone(), n.wrapping_sub(u64v(1))?, u64v(0))?;
+        match self.layout {
+            PackLayout::Inline { len_shift, .. } => {
+                let shifted = s
+                    .clone()
+                    .bit_and(u64v(bit_mask(len_shift)))?
+                    .shift_right(u64v(u64::from(self.elem_bits)))?;
+                let out = next_len
+                    .shift_left(u64v(u64::from(len_shift)))?
+                    .bit_or(shifted)?;
+                StagedVal::select(non_empty, out, s)
+            }
+            PackLayout::Word => {
+                let shifted = s
+                    .clone()
+                    .field(1)?
+                    .shift_right(u64v(u64::from(self.elem_bits)))?;
+                let out = StagedVal::tuple(vec![next_len, shifted]);
+                StagedVal::select(non_empty, out, s)
+            }
+            PackLayout::Words(w) => {
+                let top_shift = (self.per_word - 1) * self.elem_bits;
+                let mask = self.elem_mask();
+                let mut fields = Vec::with_capacity(1 + w as usize);
+                fields.push(next_len);
+                for k in 0..w as usize {
+                    let cur = s.clone().field(1 + k as u32)?;
+                    let mut shifted = cur.shift_right(u64v(u64::from(self.elem_bits)))?;
+                    if k + 1 < w as usize {
+                        let carry_in = s
+                            .clone()
+                            .field(2 + k as u32)?
+                            .bit_and(u64v(mask))?
+                            .shift_left(u64v(u64::from(top_shift)))?;
+                        shifted = shifted.bit_or(carry_in)?;
+                    }
+                    fields.push(shifted);
+                }
+                let out = StagedVal::tuple(fields);
+                StagedVal::select(non_empty, out, s)
+            }
+        }
+    }
+
+    /// Raw packed code at constant 0-based index `idx` (`idx < self.cap`)
+    pub fn raw_at_const(&self, s: &StagedVal, idx: usize) -> BuildResult<StagedVal> {
+        let w = idx / self.per_word as usize;
+        let off = (idx % self.per_word as usize) as u64 * u64::from(self.elem_bits);
+        let word = self.data_word(s, w)?;
+        let shifted = if off > 0 {
+            word.shift_right(u64v(off))?
+        } else {
+            word
+        };
+        shifted.bit_and(u64v(self.elem_mask()))
+    }
+
+    /// Decoded element at constant 0-based index `idx` (`idx < self.cap`)
+    pub fn get_const(&self, s: &StagedVal, idx: usize) -> BuildResult<StagedVal> {
+        self.elem.decode(self.raw_at_const(s, idx)?)
+    }
+
+    /// Raw packed code at runtime 0-based `idx` (clamped to `0..self.cap`, shift always `< 64`)
+    pub fn raw_at(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedVal,
+        idx: StagedVal,
+    ) -> BuildResult<StagedVal> {
+        let safe = b.share(
+            "idx",
+            StagedVal::select(idx.clone().lt(u64v(u64::from(self.cap)))?, idx, u64v(0))?,
+        )?;
+        match self.layout {
+            PackLayout::Inline { .. } | PackLayout::Word => {
+                let word = match self.layout {
+                    PackLayout::Inline { .. } => s.clone(),
+                    PackLayout::Word => s.clone().field(1)?,
+                    PackLayout::Words(_) => unreachable!(),
+                };
+                let shift = safe.wrapping_mul(u64v(u64::from(self.elem_bits)))?;
+                word.shift_right(shift)?.bit_and(u64v(self.elem_mask()))
+            }
+            PackLayout::Words(w) => {
+                let pw = u64::from(self.per_word);
+                let mut picked_word = s.clone().field(1)?;
+                let mut local = safe.clone();
+                for k in 1..w as usize {
+                    let base = (k as u64) * pw;
+                    let ge = safe.clone().ge(u64v(base))?;
+                    picked_word =
+                        StagedVal::select(ge.clone(), s.clone().field(1 + k as u32)?, picked_word)?;
+                    local = StagedVal::select(ge, safe.clone().wrapping_sub(u64v(base))?, local)?;
+                }
+                let shift = local.wrapping_mul(u64v(u64::from(self.elem_bits)))?;
+                picked_word
+                    .shift_right(shift)?
+                    .bit_and(u64v(self.elem_mask()))
+            }
+        }
+    }
+
+    /// Decoded element at runtime 0-based `idx` (clamped to `0..self.cap`)
+    pub fn get(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedVal,
+        idx: StagedVal,
+    ) -> BuildResult<StagedVal> {
+        let code = self.raw_at(b, s, idx)?;
+        self.elem.decode(code)
+    }
+
+    /// Appends raw packed `code` (already masked to `elem_bits`) at `len` (already checked `< cap`)
+    pub fn push_raw(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedVal,
+        len: &StagedVal,
+        code: StagedVal,
+    ) -> BuildResult<StagedVal> {
+        let code = b.share("code", code)?;
+        match self.layout {
+            PackLayout::Inline { len_shift, .. } => {
+                let shift = len.clone().wrapping_mul(u64v(u64::from(self.elem_bits)))?;
+                let bumped = s.clone().wrapping_add(u64v(1u64 << len_shift))?;
+                bumped.bit_or(code.shift_left(shift)?)
+            }
+            PackLayout::Word => {
+                let shift = len.clone().wrapping_mul(u64v(u64::from(self.elem_bits)))?;
+                let data = s.clone().field(1)?.bit_or(code.shift_left(shift)?)?;
+                Ok(StagedVal::tuple(vec![
+                    len.clone().wrapping_add(u64v(1))?,
+                    data,
+                ]))
+            }
+            PackLayout::Words(w) => {
+                let pw = u64::from(self.per_word);
+                let mut fields = Vec::with_capacity(1 + w as usize);
+                fields.push(len.clone().wrapping_add(u64v(1))?);
+                for k in 0..w as usize {
+                    let lo = (k as u64) * pw;
+                    let hi = ((k + 1) as u64) * pw;
+                    let cur = s.clone().field(1 + k as u32)?;
+                    let here = if k == 0 {
+                        len.clone().lt(u64v(hi))?
+                    } else if k + 1 == w as usize {
+                        len.clone().ge(u64v(lo))?
+                    } else {
+                        len.clone().ge(u64v(lo))?.and(len.clone().lt(u64v(hi))?)?
+                    };
+                    let local = StagedVal::select(
+                        here.clone(),
+                        if lo == 0 {
+                            len.clone()
+                        } else {
+                            len.clone().wrapping_sub(u64v(lo))?
+                        },
+                        u64v(0),
+                    )?;
+                    let shift = local.wrapping_mul(u64v(u64::from(self.elem_bits)))?;
+                    let updated = cur.clone().bit_or(code.clone().shift_left(shift)?)?;
+                    fields.push(StagedVal::select(here, updated, cur)?);
+                }
+                Ok(StagedVal::tuple(fields))
+            }
+        }
+    }
+
+    /// Replaces slot `idx` (`0..len`, checked `< cap`) with `code` (already masked to `elem_bits`)
+    pub fn set_raw(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedVal,
+        idx: StagedVal,
+        code: StagedVal,
+    ) -> BuildResult<StagedVal> {
+        let safe = b.share(
+            "idx",
+            StagedVal::select(idx.clone().lt(u64v(u64::from(self.cap)))?, idx, u64v(0))?,
+        )?;
+        let code = b.share("code", code)?;
+        let emask = self.elem_mask();
+        match self.layout {
+            PackLayout::Inline { .. } => {
+                let shift =
+                    b.share("shift", safe.wrapping_mul(u64v(u64::from(self.elem_bits)))?)?;
+                let clear = u64v(emask).shift_left(shift.clone())?.bit_not()?;
+                s.clone().bit_and(clear)?.bit_or(code.shift_left(shift)?)
+            }
+            PackLayout::Word => {
+                let shift =
+                    b.share("shift", safe.wrapping_mul(u64v(u64::from(self.elem_bits)))?)?;
+                let clear = u64v(emask).shift_left(shift.clone())?.bit_not()?;
+                let data = s
+                    .clone()
+                    .field(1)?
+                    .bit_and(clear)?
+                    .bit_or(code.shift_left(shift)?)?;
+                Ok(StagedVal::tuple(vec![s.clone().field(0)?, data]))
+            }
+            PackLayout::Words(w) => {
+                let pw = u64::from(self.per_word);
+                let mut fields = Vec::with_capacity(1 + w as usize);
+                fields.push(s.clone().field(0)?);
+                for k in 0..w as usize {
+                    let lo = (k as u64) * pw;
+                    let hi = ((k + 1) as u64) * pw;
+                    let cur = s.clone().field(1 + k as u32)?;
+                    let here = if k == 0 {
+                        safe.clone().lt(u64v(hi))?
+                    } else if k + 1 == w as usize {
+                        safe.clone().ge(u64v(lo))?
+                    } else {
+                        safe.clone().ge(u64v(lo))?.and(safe.clone().lt(u64v(hi))?)?
+                    };
+                    let local = StagedVal::select(
+                        here.clone(),
+                        if lo == 0 {
+                            safe.clone()
+                        } else {
+                            safe.clone().wrapping_sub(u64v(lo))?
+                        },
+                        u64v(0),
+                    )?;
+                    let shift = b.share(
+                        "shift",
+                        local.wrapping_mul(u64v(u64::from(self.elem_bits)))?,
+                    )?;
+                    let clear = u64v(emask).shift_left(shift.clone())?.bit_not()?;
+                    let updated = cur
+                        .clone()
+                        .bit_and(clear)?
+                        .bit_or(code.clone().shift_left(shift)?)?;
+                    fields.push(StagedVal::select(here, updated, cur)?);
+                }
+                Ok(StagedVal::tuple(fields))
+            }
+        }
+    }
+
+    /// Appends one element `v`, guarding capacity and element range through `guard`
+    pub fn append(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: &StagedVal,
+        v: &StagedVal,
+        guard: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> LR<()>,
+    ) -> LR<StagedVal> {
+        let s = b.share("app_src", s.clone())?;
+        let n = b.share("len", self.len(&s)?)?;
+        guard(b, n.clone().lt(u64v(u64::from(self.cap)))?)?;
+        if !self.elem.always_fits() {
+            guard(b, self.elem.fits(v)?)?;
+        }
+        let code = self.elem.encode(v)?;
+        Ok(self.push_raw(b, &s, &n, code)?)
+    }
+
+    /// Concatenates two packed sequences of the same layout, guarding total length `<= cap`
+    pub fn concat(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        left: &StagedVal,
+        right: &StagedVal,
+        guard: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> LR<()>,
+    ) -> LR<StagedVal> {
+        let left = b.share("cat_l", left.clone())?;
+        let right = b.share("cat_r", right.clone())?;
+        let m = b.share("len_l", self.len(&left)?)?;
+        let n = b.share("len_r", self.len(&right)?)?;
+        let total = b.share("total", m.clone().wrapping_add(n.clone())?)?;
+        guard(b, total.clone().le(u64v(u64::from(self.cap)))?)?;
+        match self.layout {
+            PackLayout::Inline { len_shift, .. } => {
+                let dmask = u64v(bit_mask(len_shift));
+                let ldata = left.bit_and(dmask.clone())?;
+                let rdata = right.bit_and(dmask)?;
+                // when n > 0 and m + n <= cap, m < cap so m * elem_bits < len_shift < 64
+                let shift = StagedVal::select(
+                    n.gt(u64v(0))?,
+                    m.wrapping_mul(u64v(u64::from(self.elem_bits)))?,
+                    u64v(0),
+                )?;
+                let data = ldata.bit_or(rdata.shift_left(shift)?)?;
+                Ok(total.shift_left(u64v(u64::from(len_shift)))?.bit_or(data)?)
+            }
+            PackLayout::Word => {
+                // when n > 0 and m + n <= cap, m < cap so m * elem_bits <= (cap - 1) * elem_bits < 64
+                let shift = StagedVal::select(
+                    n.gt(u64v(0))?,
+                    m.wrapping_mul(u64v(u64::from(self.elem_bits)))?,
+                    u64v(0),
+                )?;
+                let data = left.field(1)?.bit_or(right.field(1)?.shift_left(shift)?)?;
+                Ok(StagedVal::tuple(vec![total, data]))
+            }
+            PackLayout::Words(_) => {
+                let out: StagedLocal = b.let_val("cat_out", left)?;
+                b.for_range_val("i", u64v(0), n, |b, i| {
+                    let code = self.raw_at(b, &right, i.clone())?;
+                    let pos = m.clone().wrapping_add(i)?;
+                    let updated = self.push_raw(b, &out.get(), &pos, code)?;
+                    b.assign_local(&out, updated)
+                })?;
+                Ok(out.get())
+            }
+        }
+    }
+
+    /// Packs a fixed list of register elements (`elems.len() <= self.cap`), checking element ranges
+    pub fn pack_elems(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        elems: &[StagedVal],
+        guard: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal) -> LR<()>,
+    ) -> LR<StagedVal> {
+        let mut words = vec![u64v(0); self.data_words()];
+        for (i, v) in elems.iter().enumerate() {
+            let v = b.share("elem", v.clone())?;
+            if !self.elem.always_fits() {
+                guard(b, self.elem.fits(&v)?)?;
+            }
+            let code = self.elem.encode(&v)?;
+            let w = i / self.per_word as usize;
+            let off = (i % self.per_word as usize) as u64 * u64::from(self.elem_bits);
+            let shifted = if off > 0 {
+                code.shift_left(u64v(off))?
+            } else {
+                code
+            };
+            words[w] = words[w].clone().bit_or(shifted)?;
+        }
+        Ok(self.assemble_words(u64v(elems.len() as u64), words)?)
+    }
+
+    /// Pure packing of register elements when `self.elem.always_fits()` is true
+    pub fn pack_elems_pure(&self, elems: &[StagedVal]) -> BuildResult<StagedVal> {
+        debug_assert!(self.elem.always_fits());
+        let mut words = vec![u64v(0); self.data_words()];
+        for (i, v) in elems.iter().enumerate() {
+            let code = self.elem.encode(v)?;
+            let w = i / self.per_word as usize;
+            let off = (i % self.per_word as usize) as u64 * u64::from(self.elem_bits);
+            let shifted = if off > 0 {
+                code.shift_left(u64v(off))?
+            } else {
+                code
+            };
+            words[w] = words[w].clone().bit_or(shifted)?;
+        }
+        self.assemble_words(u64v(elems.len() as u64), words)
+    }
+
+    /// Canonical word-level equality of two packed sequences (unused bits are always zero)
+    pub fn eq(&self, x: &StagedVal, y: &StagedVal) -> BuildResult<StagedVal> {
+        match self.layout {
+            PackLayout::Inline { .. } => x.clone().eq(y.clone()),
+            PackLayout::Word => {
+                let same_len = x.clone().field(0)?.eq(y.clone().field(0)?)?;
+                let same_data = x.clone().field(1)?.eq(y.clone().field(1)?)?;
+                same_len.and(same_data)
+            }
+            PackLayout::Words(w) => {
+                let mut all = x.clone().field(0)?.eq(y.clone().field(0)?)?;
+                for k in 0..w as usize {
+                    let a = x.clone().field(1 + k as u32)?;
+                    let c = y.clone().field(1 + k as u32)?;
+                    all = all.and(a.eq(c)?)?;
+                }
+                Ok(all)
+            }
+        }
+    }
+
+    /// Encodes a static canonical sequence `xs` into the `leaf_count()` `u64` words of `self`
+    pub fn encode_const(&self, xs: &[CanonValue], u: &Universes, out: &mut Vec<i128>) -> bool {
+        if xs.len() > self.cap as usize {
+            return false;
+        }
+        let mut words = vec![0u64; self.data_words()];
+        for (i, x) in xs.iter().enumerate() {
+            let Some(code) = self.elem.encode_const(x, u) else {
+                return false;
+            };
+            let w = i / self.per_word as usize;
+            let off = (i % self.per_word as usize) as u32 * self.elem_bits;
+            words[w] |= code << off;
+        }
+        match self.layout {
+            PackLayout::Inline { len_shift, .. } => {
+                out.push(i128::from(((xs.len() as u64) << len_shift) | words[0]));
+            }
+            PackLayout::Word | PackLayout::Words(_) => {
+                out.push(xs.len() as i128);
+                for w in words {
+                    out.push(i128::from(w));
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Element value bounds collected from state layouts and static constants for one sequence sort
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ElemBounds {
+    Bool,
+    Atom(Option<Vec<CanonValue>>),
+    Int { min: i64, max: i64 },
+    Tuple(Vec<ElemBounds>),
+    Record(BTreeMap<String, ElemBounds>),
+    Unsupported,
+}
+
+impl ElemBounds {
+    fn from_repr(sort: &Sort, repr: &VarRepr) -> Self {
+        match (sort, repr) {
+            (Sort::Bool, VarRepr::Bool) => Self::Bool,
+            (Sort::Str | Sort::Model | Sort::Symbol, VarRepr::Enum { values, .. }) => {
+                if values.is_empty() {
+                    Self::Atom(None)
+                } else {
+                    Self::Atom(Some(values.clone()))
+                }
+            }
+            (Sort::Int, VarRepr::Int { min, max, .. }) => Self::Int {
+                min: *min,
+                max: *max,
+            },
+            (Sort::Int, VarRepr::Enum { values, .. }) => {
+                let mut bounds: Option<(i64, i64)> = None;
+                for v in values {
+                    let Node::Int(i) = v.node() else {
+                        return Self::Unsupported;
+                    };
+                    let n = i64::from(i);
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(n), hi.max(n)),
+                        None => (n, n),
+                    });
+                }
+                match bounds {
+                    Some((min, max)) => Self::Int { min, max },
+                    None => Self::Unsupported,
+                }
+            }
+            (Sort::Tuple(ss), VarRepr::Tuple(rs)) if ss.len() == rs.len() => Self::Tuple(
+                ss.iter()
+                    .zip(rs)
+                    .map(|(s, r)| Self::from_repr(s, r))
+                    .collect(),
+            ),
+            (Sort::Record(fs), VarRepr::Record(rs)) if fs.len() == rs.len() => {
+                let mut map = BTreeMap::new();
+                for (name, s) in fs {
+                    let Some((_, r)) = rs.iter().find(|(n, _)| n == name) else {
+                        return Self::Unsupported;
+                    };
+                    map.insert(name.clone(), Self::from_repr(s, r));
+                }
+                Self::Record(map)
+            }
+            _ => Self::Unsupported,
+        }
+    }
+
+    /// Bounds for sorts that need no layout integer range (`Bool` and `Atom` trees)
+    fn default_for_sort(sort: &Sort) -> Option<Self> {
+        match sort {
+            Sort::Bool => Some(Self::Bool),
+            Sort::Str | Sort::Model | Sort::Symbol => Some(Self::Atom(None)),
+            Sort::Tuple(xs) if !xs.is_empty() => Some(Self::Tuple(
+                xs.iter()
+                    .map(Self::default_for_sort)
+                    .collect::<Option<_>>()?,
+            )),
+            Sort::Record(fs) if !fs.is_empty() => Some(Self::Record(
+                fs.iter()
+                    .map(|(n, s)| Some((n.clone(), Self::default_for_sort(s)?)))
+                    .collect::<Option<_>>()?,
+            )),
+            Sort::Bottom
+            | Sort::Int
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. }
+            | Sort::Dynamic => None,
+        }
+    }
+
+    fn union(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Bool, Self::Bool) => {}
+            (Self::Atom(a), Self::Atom(b)) => {
+                if a != b {
+                    *a = None;
+                }
+            }
+            (
+                Self::Int {
+                    min: a_lo,
+                    max: a_hi,
+                },
+                Self::Int {
+                    min: b_lo,
+                    max: b_hi,
+                },
+            ) => {
+                *a_lo = (*a_lo).min(*b_lo);
+                *a_hi = (*a_hi).max(*b_hi);
+            }
+            (Self::Tuple(xs), Self::Tuple(ys)) if xs.len() == ys.len() => {
+                xs.iter_mut().zip(ys).for_each(|(x, y)| x.union(y));
+            }
+            (Self::Record(fs), Self::Record(gs))
+                if fs.len() == gs.len() && fs.keys().eq(gs.keys()) =>
+            {
+                fs.values_mut()
+                    .zip(gs.values())
+                    .for_each(|(x, y)| x.union(y));
+            }
+            (slot, _) => *slot = Self::Unsupported,
+        }
+    }
+
+    fn widen_const(&mut self, v: &CanonValue) {
+        match (self, v.node()) {
+            (Self::Atom(slot @ Some(_)), _) => {
+                if slot.as_ref().is_some_and(|vals| !vals.contains(v)) {
+                    *slot = None;
+                }
+            }
+            (Self::Int { min, max }, Node::Int(i)) => {
+                let n = i64::from(i);
+                *min = (*min).min(n);
+                *max = (*max).max(n);
+            }
+            (Self::Tuple(xs), Node::Seq(ys)) if xs.len() == ys.len() => {
+                xs.iter_mut().zip(ys).for_each(|(x, y)| x.widen_const(y));
+            }
+            (Self::Record(fs), Node::Rec(ys)) if fs.len() == ys.len() => {
+                for (name, y) in ys {
+                    if let Some(slot) = fs.get_mut(name.as_str()) {
+                        slot.widen_const(y);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn build_packed(&self, sort: &Sort, u: &Universes) -> Option<PackedElem> {
+        let elem = match (self, sort) {
+            (Self::Bool, Sort::Bool) => PackedElem::Bool,
+            (Self::Atom(subset), Sort::Str | Sort::Model | Sort::Symbol) => {
+                let kind = match sort {
+                    Sort::Str => Kind::Str,
+                    Sort::Model => Kind::Model,
+                    Sort::Symbol => Kind::Symbol,
+                    Sort::Bottom
+                    | Sort::Bool
+                    | Sort::Int
+                    | Sort::Set(_)
+                    | Sort::Seq(_)
+                    | Sort::Tuple(_)
+                    | Sort::Record(_)
+                    | Sort::Variants(_)
+                    | Sort::Function { .. }
+                    | Sort::Dynamic => return None,
+                };
+                let all = u.values(kind);
+                let enum_elem = subset
+                    .as_ref()
+                    .filter(|vals| !vals.is_empty() && vals.len() <= 16 && vals.len() < all.len())
+                    .and_then(|vals| {
+                        let ranks: Vec<u32> = vals
+                            .iter()
+                            .map(|v| {
+                                all.iter()
+                                    .position(|x| x == v)
+                                    .and_then(|p| u32::try_from(p).ok())
+                            })
+                            .collect::<Option<_>>()?;
+                        if !ranks.iter().all(|&r| r < 64) || !ranks.windows(2).all(|w| w[0] < w[1])
+                        {
+                            return None;
+                        }
+                        let bits = bits_for_count(ranks.len())?;
+                        let rank_mask = ranks.iter().fold(0u64, |acc, &r| acc | (1u64 << r));
+                        Some(PackedElem::Enum {
+                            kind,
+                            bits,
+                            ranks,
+                            rank_mask,
+                        })
+                    });
+                match enum_elem {
+                    Some(pe) => pe,
+                    None => {
+                        let count = all.len();
+                        let bits = bits_for_count(count)?;
+                        PackedElem::Atom {
+                            kind,
+                            bits,
+                            count: u32::try_from(count).ok()?,
+                        }
+                    }
+                }
+            }
+            (Self::Int { min, max }, Sort::Int) => {
+                let bits = bits_for_span(*min, *max)?;
+                PackedElem::Int {
+                    min: *min,
+                    max: *max,
+                    bits,
+                }
+            }
+            (Self::Tuple(bs), Sort::Tuple(ss)) if bs.len() == ss.len() && !ss.is_empty() => {
+                let mut parts = Vec::with_capacity(bs.len());
+                let mut off = 0u32;
+                for (b, s) in bs.iter().zip(ss) {
+                    let pe = b.build_packed(s, u)?;
+                    let w = pe.bits();
+                    parts.push((off, pe));
+                    off = off.checked_add(w)?;
+                }
+                if off > 32 {
+                    return None;
+                }
+                PackedElem::Tuple(parts)
+            }
+            (Self::Record(bs), Sort::Record(ss))
+                if bs.len() == ss.len() && !ss.is_empty() && bs.keys().eq(ss.keys()) =>
+            {
+                let mut parts = Vec::with_capacity(bs.len());
+                let mut off = 0u32;
+                for (b, s) in bs.values().zip(ss.values()) {
+                    let pe = b.build_packed(s, u)?;
+                    let w = pe.bits();
+                    parts.push((off, pe));
+                    off = off.checked_add(w)?;
+                }
+                if off > 32 {
+                    return None;
+                }
+                PackedElem::Record(parts)
+            }
+            _ => return None,
+        };
+        (elem.bits() <= 32).then_some(elem)
+    }
+}
+
+/// Per-sort sequence capacities and element bounds
+#[derive(Default)]
+struct SeqRooms {
+    caps: Vec<(Sort, u32)>,
+    layout_caps: Vec<(Sort, u32)>,
+    flows: Vec<(Sort, Sort)>,
+    elem_bounds: Vec<(Sort, ElemBounds)>,
+}
+
+impl SeqRooms {
+    fn get(&self, sort: &Sort) -> u32 {
+        (self.caps.iter())
+            .find(|(s, _)| s == sort)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    fn layout_cap(&self, sort: &Sort) -> u32 {
+        (self.layout_caps.iter())
+            .find(|(s, _)| s == sort)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    fn max_cap(&self) -> u32 {
+        self.caps.iter().map(|(_, n)| *n).max().unwrap_or(0)
+    }
+
+    fn reserve(&mut self, sort: &Sort, cap: u32) {
+        if cap == 0 {
+            return;
+        }
+        match self.caps.iter_mut().find(|(s, _)| s == sort) {
+            Some((_, n)) => *n = (*n).max(cap),
+            None => self.caps.push((sort.clone(), cap)),
+        }
+    }
+
+    fn reserve_layout(&mut self, sort: &Sort, cap: u32) {
+        self.reserve(sort, cap);
+        if cap == 0 {
+            return;
+        }
+        match self.layout_caps.iter_mut().find(|(s, _)| s == sort) {
+            Some((_, n)) => *n = (*n).max(cap),
+            None => self.layout_caps.push((sort.clone(), cap)),
+        }
+    }
+
+    fn record_bounds(&mut self, sort: &Sort, bounds: ElemBounds) {
+        match self.elem_bounds.iter_mut().find(|(s, _)| s == sort) {
+            Some((_, existing)) => existing.union(&bounds),
+            None => self.elem_bounds.push((sort.clone(), bounds)),
+        }
+    }
+
+    fn widen_elem_const(&mut self, sort: &Sort, c: &CanonValue) {
+        if let Some((_, existing)) = self.elem_bounds.iter_mut().find(|(s, _)| s == sort) {
+            existing.widen_const(c);
+        }
+    }
+
+    fn bounds(&self, sort: &Sort) -> Option<&ElemBounds> {
+        self.elem_bounds
+            .iter()
+            .find(|(s, _)| s == sort)
+            .map(|(_, b)| b)
+    }
+
+    fn flow(&mut self, from: &Sort, to: &Sort) {
+        if from == to || matches!(from, Sort::Bottom) || matches!(to, Sort::Dynamic) {
+            return;
+        }
+        match (from, to) {
+            (Sort::Seq(fe), Sort::Seq(te)) => {
+                let edge = (from.clone(), to.clone());
+                if !self.flows.contains(&edge) {
+                    self.flows.push(edge);
+                }
+                self.flow(fe, te);
+            }
+            (Sort::Tuple(xs), Sort::Seq(te)) => {
+                self.reserve(to, u32::try_from(xs.len()).unwrap_or(u32::MAX));
+                xs.iter().for_each(|x| self.flow(x, te));
+            }
+            (Sort::Seq(fe), Sort::Tuple(ys)) => {
+                ys.iter().for_each(|y| self.flow(fe, y));
+            }
+            (Sort::Set(fe), Sort::Set(te)) => self.flow(fe, te),
+            (Sort::Tuple(xs), Sort::Tuple(ys)) if xs.len() == ys.len() => {
+                xs.iter().zip(ys).for_each(|(x, y)| self.flow(x, y));
+            }
+            (Sort::Record(fs), Sort::Record(gs))
+                if fs.len() == gs.len() && fs.keys().eq(gs.keys()) =>
+            {
+                fs.values()
+                    .zip(gs.values())
+                    .for_each(|(x, y)| self.flow(x, y));
+            }
+            (Sort::Record(fs), Sort::Variants(rows)) => {
+                if let Some(gs) = rows
+                    .iter()
+                    .find(|gs| gs.len() == fs.len() && gs.keys().eq(fs.keys()))
+                {
+                    fs.values()
+                        .zip(gs.values())
+                        .for_each(|(x, y)| self.flow(x, y));
+                }
+            }
+            (Sort::Variants(frows), Sort::Variants(trows)) => {
+                for fs in frows {
+                    if let Some(gs) = trows
+                        .iter()
+                        .find(|gs| gs.len() == fs.len() && gs.keys().eq(fs.keys()))
+                    {
+                        fs.values()
+                            .zip(gs.values())
+                            .for_each(|(x, y)| self.flow(x, y));
+                    }
+                }
+            }
+            (Sort::Tuple(xs), Sort::Function { range, .. }) => {
+                xs.iter().for_each(|x| self.flow(x, range));
+            }
+            (Sort::Record(fs), Sort::Function { range, .. }) => {
+                fs.values().for_each(|x| self.flow(x, range));
+            }
+            (Sort::Function { range: fr, .. }, Sort::Function { range: tr, .. }) => {
+                self.flow(fr, tr);
+            }
+            _ => {}
+        }
+    }
+
+    fn propagate(&mut self) {
+        let flows = self.flows.clone();
+        loop {
+            let mut changed = false;
+            for (from, to) in &flows {
+                let cap = self.get(from);
+                if cap > self.get(to) {
+                    self.reserve(to, cap);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn constant(&mut self, c: &CanonValue) {
+        let sort = sorts::of_value(c);
+        self.constant_as(&sort, c);
+    }
+
+    fn constant_as(&mut self, sort: &Sort, c: &CanonValue) {
+        match (sort, c.node()) {
+            (Sort::Seq(elem), Node::Seq(xs)) => {
+                self.reserve(sort, u32::try_from(xs.len()).unwrap_or(u32::MAX));
+                for x in xs {
+                    self.widen_elem_const(sort, x);
+                    self.constant_as(elem, x);
+                }
+            }
+            (Sort::Tuple(ts), Node::Seq(xs)) if ts.len() == xs.len() => {
+                ts.iter().zip(xs).for_each(|(t, x)| self.constant_as(t, x));
+            }
+            (Sort::Set(elem), Node::Set(xs)) => {
+                xs.iter().for_each(|x| self.constant_as(elem, x));
+            }
+            (Sort::Record(fs), Node::Rec(xs)) => {
+                for (n, x) in xs {
+                    if let Some(t) = fs.get(n.as_str()) {
+                        self.constant_as(t, x);
+                    }
+                }
+            }
+            (Sort::Function { dom, range }, Node::Fun(kvs)) => {
+                for (k, v) in kvs {
+                    self.constant_as(dom, k);
+                    self.constant_as(range, v);
+                }
+            }
+            (_, Node::Set(xs) | Node::Seq(xs)) => xs.iter().for_each(|x| self.constant(x)),
+            (_, Node::Rec(fs)) => fs.iter().for_each(|(_, x)| self.constant(x)),
+            (_, Node::Fun(kvs)) => kvs.iter().for_each(|(k, x)| {
+                self.constant(k);
+                self.constant(x);
+            }),
+            (_, Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_)) => {}
+        }
+    }
+
+    fn layout(&mut self, s: &Sort, r: &VarRepr) {
+        match (s, r) {
+            (Sort::Seq(e), VarRepr::Seq { max_len, elem, .. }) => {
+                self.reserve_layout(s, *max_len);
+                self.record_bounds(s, ElemBounds::from_repr(e, elem));
+                self.layout(e, elem);
+            }
+            (Sort::Set(e), VarRepr::SparseSet { elem, .. })
+            | (
+                Sort::Function { range: e, .. },
+                VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
+            ) => self.layout(e, elem),
+            (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
+                xs.iter().zip(rs).for_each(|(s, r)| self.layout(s, r));
+            }
+            (Sort::Record(fs), VarRepr::Record(rs)) => {
+                for (n, r) in rs {
+                    if let Some(s) = fs.get(n) {
+                        self.layout(s, r);
+                    }
+                }
+            }
+            (_, VarRepr::Enum { values, .. }) => {
+                values.iter().for_each(|v| self.constant_as(s, v));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether `sort` holds a value that `SYMMETRY` may permute (`Model`, `Symbol`, or `Dynamic`)
+fn holds_sym_sort(sort: &Sort) -> bool {
+    match sort {
+        Sort::Model | Sort::Symbol | Sort::Dynamic => true,
+        Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str => false,
+        Sort::Set(e) | Sort::Seq(e) => holds_sym_sort(e),
+        Sort::Tuple(xs) => xs.iter().any(holds_sym_sort),
+        Sort::Record(fs) => fs.values().any(holds_sym_sort),
+        Sort::Variants(rows) => rows.iter().any(|fs| fs.values().any(holds_sym_sort)),
+        Sort::Function { dom, range } => holds_sym_sort(dom) || holds_sym_sort(range),
+    }
+}
+
+/// Collects every `Sort::Seq(_)` nested anywhere inside `sort`
+fn seq_sorts(sort: &Sort, out: &mut Vec<Sort>) {
+    match sort {
+        Sort::Seq(e) => {
+            if !out.contains(sort) {
+                out.push(sort.clone());
+            }
+            seq_sorts(e, out);
+        }
+        Sort::Set(e) => seq_sorts(e, out),
+        Sort::Tuple(xs) => xs.iter().for_each(|x| seq_sorts(x, out)),
+        Sort::Record(fs) => fs.values().for_each(|x| seq_sorts(x, out)),
+        Sort::Variants(rows) => rows
+            .iter()
+            .flat_map(|fs| fs.values())
+            .for_each(|x| seq_sorts(x, out)),
+        Sort::Function { dom, range } => {
+            seq_sorts(dom, out);
+            seq_sorts(range, out);
+        }
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Dynamic => {}
+    }
+}
+
+/// Computes tight per-sort sequence capacities from `Append`, `Concat`, and `Fold` operations
+fn collect_seq_ops(p: &CoreProgram, seq_rooms: &mut SeqRooms, joined: u32) {
+    let mut lengths = HashMap::<TempId, Option<u32>>::new();
+    for s in &p.next {
+        seq_ops_action(&s.body, seq_rooms, joined, &mut lengths);
+    }
+    for inv in &p.invariants {
+        seq_ops_block(&inv.body, seq_rooms, joined, &mut lengths);
+    }
+    if let Some(v) = &p.view {
+        seq_ops_block(v, seq_rooms, joined, &mut lengths);
+    }
+    if let Some(live) = &p.live {
+        for body in live.blocks() {
+            seq_ops_block(body, seq_rooms, joined, &mut lengths);
+        }
+    }
+}
+
+fn val_seq_len(
+    v: &CoreVal,
+    lengths: &HashMap<TempId, Option<u32>>,
+    seq_rooms: &SeqRooms,
+) -> Option<u32> {
+    match v {
+        CoreVal::Static(c) => match c.node() {
+            Node::Seq(xs) => Some(u32::try_from(xs.len()).unwrap_or(u32::MAX)),
+            Node::Bool(_)
+            | Node::Int(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Set(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
+        },
+        CoreVal::Dynamic(t, sort) => lengths.get(t).copied().flatten().or_else(|| match sort {
+            Sort::Tuple(xs) => Some(u32::try_from(xs.len()).unwrap_or(u32::MAX)),
+            Sort::Seq(e) if **e == Sort::Bottom => Some(0),
+            Sort::Seq(_) => {
+                let lc = seq_rooms.layout_cap(sort);
+                (lc > 0).then_some(lc)
+            }
+            Sort::Bottom
+            | Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Model
+            | Sort::Symbol
+            | Sort::Set(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. }
+            | Sort::Dynamic => None,
+        }),
+    }
+}
+
+fn seq_ops_action(
+    a: &Action,
+    seq_rooms: &mut SeqRooms,
+    joined: u32,
+    lengths: &mut HashMap<TempId, Option<u32>>,
+) {
+    match a {
+        Action::Disabled | Action::Raise(_) | Action::Found => {}
+        Action::Do(stmts, rest) => {
+            seq_ops_stmts(stmts, seq_rooms, joined, lengths);
+            seq_ops_action(rest, seq_rooms, joined, lengths);
+        }
+        Action::Choose(xs) => xs
+            .iter()
+            .for_each(|x| seq_ops_action(x, seq_rooms, joined, lengths)),
+        Action::If { then, els, .. } => {
+            seq_ops_action(then, seq_rooms, joined, lengths);
+            seq_ops_action(els, seq_rooms, joined, lengths);
+        }
+        Action::ForEach { body, .. } => seq_ops_action(body, seq_rooms, joined, lengths),
+        Action::Generate(Generated::Incomplete { .. }) => {}
+        Action::Generate(Generated::Complete { judge, .. }) => {
+            seq_ops_judge(judge, seq_rooms, joined, lengths);
+        }
+    }
+}
+
+fn seq_ops_judge(
+    j: &Judge,
+    seq_rooms: &mut SeqRooms,
+    joined: u32,
+    lengths: &mut HashMap<TempId, Option<u32>>,
+) {
+    match j {
+        Judge::Constraint { check, .. } => seq_ops_judge(check, seq_rooms, joined, lengths),
+        Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
+        Judge::Do(stmts, rest) => {
+            seq_ops_stmts(stmts, seq_rooms, joined, lengths);
+            seq_ops_judge(rest, seq_rooms, joined, lengths);
+        }
+        Judge::If { then, els, .. } => {
+            seq_ops_judge(then, seq_rooms, joined, lengths);
+            seq_ops_judge(els, seq_rooms, joined, lengths);
+        }
+    }
+}
+
+fn seq_ops_block(
+    b: &Block,
+    seq_rooms: &mut SeqRooms,
+    joined: u32,
+    lengths: &mut HashMap<TempId, Option<u32>>,
+) -> Option<u32> {
+    seq_ops_stmts(&b.stmts, seq_rooms, joined, lengths);
+    match &b.end {
+        End::Yield(v) => val_seq_len(v, lengths, seq_rooms),
+        End::Raise(_) => None,
+        End::If { then, els, .. } => {
+            let a = seq_ops_block(then, seq_rooms, joined, lengths);
+            let c = seq_ops_block(els, seq_rooms, joined, lengths);
+            match (a, c) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn seq_ops_stmts(
+    stmts: &[Stmt],
+    seq_rooms: &mut SeqRooms,
+    joined: u32,
+    lengths: &mut HashMap<TempId, Option<u32>>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Let { dst, sort, def } => match def {
+                Def::Expr(expr) => {
+                    let len = match expr {
+                        CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {
+                            let lc = seq_rooms.layout_cap(sort);
+                            (lc > 0).then_some(lc)
+                        }
+                        CoreExpr::MakeSeq(vs) => {
+                            if matches!(sort, Sort::Seq(_)) {
+                                for v in vs {
+                                    if let CoreVal::Static(c) = v {
+                                        seq_rooms.widen_elem_const(sort, c);
+                                    }
+                                }
+                            }
+                            Some(u32::try_from(vs.len()).unwrap_or(u32::MAX))
+                        }
+                        CoreExpr::Val(v)
+                        | CoreExpr::Convert { value: v, .. }
+                        | CoreExpr::Unary(CoreUnOp::Tail, v) => val_seq_len(v, lengths, seq_rooms),
+                        CoreExpr::Except { base, value, .. } => {
+                            if matches!(sort, Sort::Seq(_))
+                                && let CoreVal::Static(c) = value
+                            {
+                                seq_rooms.widen_elem_const(sort, c);
+                            }
+                            val_seq_len(base, lengths, seq_rooms)
+                        }
+                        CoreExpr::Select {
+                            then_val, else_val, ..
+                        } => {
+                            if matches!(sort, Sort::Seq(_)) {
+                                for v in [then_val, else_val] {
+                                    if let CoreVal::Static(c) = v {
+                                        seq_rooms.constant_as(sort, c);
+                                    }
+                                }
+                            }
+                            match (
+                                val_seq_len(then_val, lengths, seq_rooms),
+                                val_seq_len(else_val, lengths, seq_rooms),
+                            ) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                _ => None,
+                            }
+                        }
+                        CoreExpr::Binary(CoreBinOp::Apply, _, _) => {
+                            let lc = seq_rooms.layout_cap(sort);
+                            (lc > 0).then_some(lc)
+                        }
+                        CoreExpr::Binary(CoreBinOp::Append, x, y) => {
+                            if matches!(sort, Sort::Seq(_))
+                                && let CoreVal::Static(c) = y
+                            {
+                                seq_rooms.widen_elem_const(sort, c);
+                            }
+                            let cap_limit = joined.max(seq_rooms.layout_cap(sort));
+                            let bound =
+                                val_seq_len(x, lengths, seq_rooms).map(|n| n.saturating_add(1));
+                            let reserve = bound.map_or(cap_limit, |b| b.min(cap_limit));
+                            seq_rooms.reserve(sort, reserve);
+                            Some(reserve)
+                        }
+                        CoreExpr::Binary(CoreBinOp::Concat, x, y) => {
+                            let cap_limit = joined.max(seq_rooms.layout_cap(sort));
+                            let bound = val_seq_len(x, lengths, seq_rooms)
+                                .zip(val_seq_len(y, lengths, seq_rooms))
+                                .map(|(a, b)| a.saturating_add(b));
+                            let reserve = bound.map_or(cap_limit, |b| b.min(cap_limit));
+                            seq_rooms.reserve(sort, reserve);
+                            Some(reserve)
+                        }
+                        CoreExpr::Set(set) => {
+                            if let SetSource::Comprehension { body, .. } = &set.source {
+                                seq_ops_block(body, seq_rooms, joined, lengths);
+                            }
+                            None
+                        }
+                        CoreExpr::First(_)
+                        | CoreExpr::MakeRecord(_)
+                        | CoreExpr::Insert { .. }
+                        | CoreExpr::Unary(..)
+                        | CoreExpr::Binary(..)
+                        | CoreExpr::Arena { .. } => None,
+                    };
+                    lengths.insert(*dst, len);
+                }
+                Def::ReadRegister { .. } => {
+                    lengths.insert(*dst, None);
+                }
+            },
+            Stmt::If {
+                join, then, els, ..
+            } => {
+                let a = seq_ops_block(then, seq_rooms, joined, lengths);
+                let c = seq_ops_block(els, seq_rooms, joined, lengths);
+                let len = match (a, c) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    _ => None,
+                };
+                lengths.insert(*join, len);
+            }
+            Stmt::Fold { acc, plan, body } => {
+                match plan {
+                    FoldPlan::Quantifier { .. } => {
+                        seq_ops_block(body, seq_rooms, joined, lengths);
+                    }
+                    FoldPlan::Value {
+                        seed, sort, source, ..
+                    } => {
+                        let seed_len = val_seq_len(seed, lengths, seq_rooms);
+                        if matches!(sort, Sort::Seq(_)) {
+                            // inside a fold, the accumulator grows across iterations
+                            lengths.insert(*acc, None);
+                            seq_ops_block(body, seq_rooms, joined, lengths);
+                            let cap_limit = joined.max(seq_rooms.layout_cap(sort));
+                            let bound = match source {
+                                FoldSource::Copies {
+                                    count: CoreVal::Static(c),
+                                    ..
+                                } => match (seed_len, c.node()) {
+                                    (Some(s), Node::Int(k)) if k >= 0 => {
+                                        Some(s.saturating_add(k as u32).min(cap_limit))
+                                    }
+                                    _ => Some(cap_limit),
+                                },
+                                FoldSource::Members(_) | FoldSource::Copies { .. } => {
+                                    Some(cap_limit)
+                                }
+                            };
+                            if let Some(n) = bound {
+                                seq_rooms.reserve(sort, n);
+                            }
+                            lengths.insert(*acc, bound);
+                        } else {
+                            lengths.insert(*acc, seed_len);
+                            let out_len = seq_ops_block(body, seq_rooms, joined, lengths);
+                            lengths.insert(*acc, out_len);
+                        }
+                    }
+                }
+            }
+            Stmt::Witness { search, .. } => {
+                seq_ops_action(&search.body, seq_rooms, joined, lengths);
+            }
+            Stmt::Check { .. } | Stmt::Effect { .. } => {}
+        }
+    }
+}
 
 fn check_universe(len: usize) -> Result<(), DeclineReason> {
     if len <= MAX_UNIVERSE {
@@ -113,6 +1800,9 @@ pub enum CompoundKeys {
 pub struct Universes {
     pub(super) seed: Option<std::cell::RefCell<super::arena::Seed>>,
     rooms: SetRooms,
+    seq_rooms: SeqRooms,
+    packed_seqs: Vec<SeqPack>,
+    seq_packs: HashMap<Sort, PackId>,
     bools: Vec<CanonValue>,
     ints: Vec<CanonValue>,
     int_keys: Vec<CanonValue>,
@@ -125,6 +1815,8 @@ pub struct Universes {
     /// The longest sequence the layout or the model names; a longer one computed at run time
     /// stops the search with an encoding error
     pub seq_cap: u32,
+    /// The longest sequence whose `DOMAIN` the model takes
+    domain_seq_cap: u32,
     /// The forms compared by functions of their own
     pub(super) compared: Compared,
 }
@@ -147,8 +1839,8 @@ impl Universes {
         // a permutation may move a value the layout holds to one the model never names
         seen.extend(symmetry.into_iter().flat_map(Group::atoms).cloned());
         let mut fields = std::collections::BTreeSet::new();
-        let mut cap = registers.joined;
         let mut rooms = SetRooms::default();
+        let mut seq_rooms = SeqRooms::default();
         let mut fun_keys = Vec::new();
         for var in layout
             .schema
@@ -160,15 +1852,15 @@ impl Universes {
             // function's keys) may hold sequences and sets the runtime must also represent
             repr_values(&var.repr, &mut |v| {
                 scalars(v, &mut seen, &mut fields);
-                cap = cap.max(value_seq_cap(v));
                 rooms.constant(v);
+                seq_rooms.constant(v);
                 function_keys(v, &mut fun_keys);
             });
             repr_keys(&var.repr, &mut fun_keys);
-            cap = cap.max(repr_seq_cap(&var.repr));
             rooms.layout(&var.sort, &var.repr);
+            seq_rooms.layout(&var.sort, &var.repr);
         }
-        let mut seq_domains = false;
+        let mut domain_seq_sorts: Vec<Sort> = Vec::new();
         let mut static_sorts = Vec::new();
         let mut constant_functions = Vec::new();
         let mut constants = Vec::new();
@@ -181,8 +1873,8 @@ impl Universes {
                     }
                     constant_functions.push(sort);
                     constants.push(c.clone());
-                    cap = cap.max(value_seq_cap(c));
                     rooms.constant(c);
+                    seq_rooms.constant(c);
                     function_keys(c, &mut fun_keys);
                     // a bare integer elsewhere (a bound, an addend) is no member of any set
                     if keyish || !matches!(c.node(), Node::Int(_)) {
@@ -191,23 +1883,35 @@ impl Universes {
                 }
             }
             Seen::Key(c) => {
-                cap = cap.max(value_seq_cap(c));
                 rooms.constant(c);
+                seq_rooms.constant(c);
                 scalars(c, &mut seen, &mut fields);
                 function_keys(c, &mut fun_keys);
                 fun_keys.push(c.clone());
             }
             Seen::Producer(sort, n) => rooms.reserve(sort, n),
-            Seen::Coerce(v, target) => rooms.flow(&sorts::of(v), target),
+            Seen::Coerce(v, target) => {
+                rooms.flow(&sorts::of(v), target);
+                seq_rooms.flow(&sorts::of(v), target);
+                if let CoreVal::Static(c) = v {
+                    seq_rooms.constant_as(target, c);
+                }
+            }
             Seen::Let(_, sort, expr) => match expr {
                 CoreExpr::Val(v) | CoreExpr::Convert { value: v, .. } => {
                     rooms.flow(&sorts::of(v), sort);
+                    seq_rooms.flow(&sorts::of(v), sort);
+                    if let CoreVal::Static(c) = v {
+                        seq_rooms.constant_as(sort, c);
+                    }
                 }
                 CoreExpr::Select {
                     then_val, else_val, ..
                 } => {
                     rooms.flow(&sorts::of(then_val), sort);
                     rooms.flow(&sorts::of(else_val), sort);
+                    seq_rooms.flow(&sorts::of(then_val), sort);
+                    seq_rooms.flow(&sorts::of(else_val), sort);
                 }
                 CoreExpr::First(v) => rooms.reserve(&sorts::of(v), 1),
                 CoreExpr::Set(s) => match &s.source {
@@ -216,15 +1920,19 @@ impl Universes {
                         let elem = sorts::elem(&sorts::of(v));
                         rooms.reserve(&elem, 1);
                         rooms.flow(&elem, sort);
+                        seq_rooms.flow(&elem, sort);
                     }
                     SetSource::Combine(_, x, y) => {
                         rooms.flow(&sorts::of(x), sort);
                         rooms.flow(&sorts::of(y), sort);
+                        seq_rooms.flow(&sorts::of(x), sort);
+                        seq_rooms.flow(&sorts::of(y), sort);
                     }
                     SetSource::Listed(xs) => {
                         if let Sort::Set(elem) = sort {
                             for x in xs {
                                 rooms.flow(&sorts::of(x), elem);
+                                seq_rooms.flow(&sorts::of(x), elem);
                             }
                         }
                     }
@@ -235,17 +1943,22 @@ impl Universes {
                             && let Domain::Set(s) = &b.domain
                         {
                             rooms.flow(&sorts::elem(&sorts::of(s)), elem);
+                            seq_rooms.flow(&sorts::elem(&sorts::of(s)), elem);
                         }
                     }
                 },
                 CoreExpr::MakeSeq(vs) => {
-                    cap = cap.max(u32::try_from(vs.len()).unwrap_or(u32::MAX));
                     if let Sort::Tuple(ts) = sort {
-                        vs.iter()
-                            .zip(ts)
-                            .for_each(|(v, t)| rooms.flow(&sorts::of(v), t));
+                        vs.iter().zip(ts).for_each(|(v, t)| {
+                            rooms.flow(&sorts::of(v), t);
+                            seq_rooms.flow(&sorts::of(v), t);
+                        });
                     } else if let Sort::Seq(elem) = sort {
-                        vs.iter().for_each(|v| rooms.flow(&sorts::of(v), elem));
+                        seq_rooms.reserve(sort, u32::try_from(vs.len()).unwrap_or(u32::MAX));
+                        vs.iter().for_each(|v| {
+                            rooms.flow(&sorts::of(v), elem);
+                            seq_rooms.flow(&sorts::of(v), elem);
+                        });
                     }
                 }
                 CoreExpr::MakeRecord(fs) => {
@@ -253,40 +1966,53 @@ impl Universes {
                         for (n, v) in fs {
                             if let Some(t) = gs.get(n) {
                                 rooms.flow(&sorts::of(v), t);
+                                seq_rooms.flow(&sorts::of(v), t);
                             }
                         }
                     }
                 }
                 CoreExpr::Except { base, key, value } => {
                     rooms.flow(&sorts::of(base), sort);
+                    seq_rooms.flow(&sorts::of(base), sort);
                     if let Sort::Function { range, .. } | Sort::Seq(range) = sort {
                         rooms.flow(&sorts::of(value), range);
+                        seq_rooms.flow(&sorts::of(value), range);
                     } else if let Sort::Record(gs) = sort
                         && let CoreVal::Static(k) = key
                         && let Node::Str(n) = k.node()
                         && let Some(t) = gs.get(n.as_str())
                     {
                         rooms.flow(&sorts::of(value), t);
+                        seq_rooms.flow(&sorts::of(value), t);
                     }
                 }
                 CoreExpr::Insert { base, value, .. } => {
                     rooms.flow(&sorts::of(base), sort);
+                    seq_rooms.flow(&sorts::of(base), sort);
                     if let Sort::Function { range, .. } = sort {
                         rooms.flow(&sorts::of(value), range);
+                        seq_rooms.flow(&sorts::of(value), range);
                     }
                 }
                 CoreExpr::Binary(CoreBinOp::Append, x, y) => {
                     rooms.flow(&sorts::of(x), sort);
+                    seq_rooms.flow(&sorts::of(x), sort);
                     if let Sort::Seq(elem) = sort {
                         rooms.flow(&sorts::of(y), elem);
+                        seq_rooms.flow(&sorts::of(y), elem);
                     }
                 }
                 CoreExpr::Binary(CoreBinOp::Concat, x, y) => {
                     rooms.flow(&sorts::of(x), sort);
                     rooms.flow(&sorts::of(y), sort);
+                    seq_rooms.flow(&sorts::of(x), sort);
+                    seq_rooms.flow(&sorts::of(y), sort);
                 }
-                CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, Sort::Seq(_))) => {
-                    seq_domains = true;
+                CoreExpr::Unary(CoreUnOp::Domain, v) => {
+                    let s = sorts::of(v);
+                    if matches!(s, Sort::Seq(_)) && !domain_seq_sorts.contains(&s) {
+                        domain_seq_sorts.push(s);
+                    }
                 }
                 CoreExpr::ReadVar(_)
                 | CoreExpr::ReadPrime(_)
@@ -296,9 +2022,19 @@ impl Universes {
             },
             Seen::State(..) => {}
         });
-        if seq_domains {
-            check_universe(cap as usize)?;
-            seen.extend((1..=cap).map(|i| tree.int(i32::try_from(i).unwrap_or(i32::MAX))));
+        collect_seq_ops(program, &mut seq_rooms, registers.joined);
+        seq_rooms.propagate();
+        let cap = seq_rooms.max_cap().max(registers.joined);
+        let domain_seq_cap = domain_seq_sorts
+            .iter()
+            .map(|s| seq_rooms.get(s))
+            .max()
+            .unwrap_or(0);
+        if !domain_seq_sorts.is_empty() {
+            check_universe(domain_seq_cap as usize)?;
+            seen.extend(
+                (1..=domain_seq_cap).map(|i| tree.int(i32::try_from(i).unwrap_or(i32::MAX))),
+            );
         }
         for name in program
             .temps
@@ -359,7 +2095,11 @@ impl Universes {
             compounds: Vec::new(),
             listed: Vec::new(),
             rooms,
+            seq_rooms,
+            packed_seqs: Vec::new(),
+            seq_packs: HashMap::new(),
             seq_cap: cap,
+            domain_seq_cap,
         };
         // each kind sorts apart, where TLC's order is total
         for k in [Kind::Int, Kind::Str, Kind::Model] {
@@ -450,14 +2190,88 @@ impl Universes {
                 | Sort::Dynamic => {}
             }
         }
-        if u.seq_cap > 0 {
-            u.rooms.reserve(&Sort::Set(Box::new(Sort::Int)), u.seq_cap);
+        if u.domain_seq_cap > 0 {
+            u.rooms
+                .reserve(&Sort::Set(Box::new(Sort::Int)), u.domain_seq_cap);
         }
         u.rooms.propagate();
+        u.build_seq_packs(program, layout, &static_sorts, symmetry);
         // set membership tables do not require compound function keys
         constants.append(&mut fun_keys);
         u.list_sets(layout, constants, registers.set_integers.as_ref(), tree)?;
         Ok(u)
+    }
+
+    /// Assigns compact bit-packed representations to every eligible sequence sort
+    fn build_seq_packs(
+        &mut self,
+        program: &CoreProgram,
+        layout: &LayoutPlan,
+        static_sorts: &[Sort],
+        symmetry: Option<&Group>,
+    ) {
+        let mut all = Vec::new();
+        for sort in program
+            .temps
+            .iter()
+            .chain(
+                layout
+                    .schema
+                    .vars
+                    .iter()
+                    .chain(layout.view.iter().flat_map(|v| &v.vars))
+                    .map(|v| &v.sort),
+            )
+            .chain(static_sorts)
+            .chain(self.seq_rooms.caps.iter().map(|(s, _)| s))
+            .chain(self.seq_rooms.elem_bounds.iter().map(|(s, _)| s))
+        {
+            seq_sorts(sort, &mut all);
+        }
+        for sort in all {
+            let Sort::Seq(ref elem) = sort else {
+                continue;
+            };
+            let cap = self.seq_rooms.get(&sort);
+            if cap == 0 {
+                continue;
+            }
+            // keep sequences holding permutable model atoms unpacked so symmetry needs no change
+            if symmetry.is_some() && holds_sym_sort(elem) {
+                continue;
+            }
+            let Some(bounds) = self
+                .seq_rooms
+                .bounds(&sort)
+                .cloned()
+                .or_else(|| ElemBounds::default_for_sort(elem))
+            else {
+                continue;
+            };
+            let Some(pe) = bounds.build_packed(elem, self) else {
+                continue;
+            };
+            let Some(pack) = SeqPack::new(cap, pe) else {
+                continue;
+            };
+            let id = PackId(u32::try_from(self.packed_seqs.len()).unwrap_or(u32::MAX));
+            self.packed_seqs.push(pack);
+            self.seq_packs.insert(sort, id);
+        }
+    }
+
+    /// Descriptor of the bit-packed sequence representation `id`
+    pub fn seq_pack(&self, id: PackId) -> &SeqPack {
+        &self.packed_seqs[id.0 as usize]
+    }
+
+    /// Capacity and storage form for a sequence of sort `sort`
+    pub fn seq_spec_of(&self, sort: &Sort) -> SeqSpec {
+        let cap = self.seq_rooms.get(sort);
+        match self.seq_packs.get(sort).copied() {
+            Some(id) => SeqSpec::packed(cap, id),
+            None => SeqSpec::unpacked(cap),
+        }
     }
 
     /// Lists the members of every sort some stored set of `layout` holds as bits: those the
@@ -1005,38 +2819,6 @@ fn variant_names(sort: &Sort) -> Vec<&String> {
     }
 }
 
-/// The longest sequence a layout representation holds
-fn repr_seq_cap(r: &VarRepr) -> u32 {
-    match r {
-        VarRepr::Seq { max_len, elem, .. } => (*max_len).max(repr_seq_cap(elem)),
-        VarRepr::SparseSet { elem, .. } => repr_seq_cap(elem),
-        VarRepr::Function { range, .. } | VarRepr::Map { range, .. } => repr_seq_cap(range),
-        VarRepr::Tuple(xs) => xs.iter().map(repr_seq_cap).max().unwrap_or(0),
-        VarRepr::Record(fs) => fs.iter().map(|(_, x)| repr_seq_cap(x)).max().unwrap_or(0),
-        VarRepr::Bool
-        | VarRepr::Int { .. }
-        | VarRepr::Enum { .. }
-        | VarRepr::BitSet { .. }
-        | VarRepr::Interned => 0,
-    }
-}
-
-/// The longest sequence inside the constant `v`
-fn value_seq_cap(v: &CanonValue) -> u32 {
-    let len = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    match v.node() {
-        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => 0,
-        Node::Seq(xs) => xs.iter().map(value_seq_cap).fold(len(xs.len()), u32::max),
-        Node::Set(xs) => xs.iter().map(value_seq_cap).max().unwrap_or(0),
-        Node::Rec(fs) => fs.iter().map(|(_, x)| value_seq_cap(x)).max().unwrap_or(0),
-        Node::Fun(kv) => kv
-            .iter()
-            .map(|(k, x)| value_seq_cap(k).max(value_seq_cap(x)))
-            .max()
-            .unwrap_or(0),
-    }
-}
-
 /// Every scalar inside `v` and the field names needed to compare records
 fn scalars(
     v: &CanonValue,
@@ -1131,15 +2913,24 @@ pub(super) fn meet_rep(ra: Rep, rb: Rep, allow_handle: bool) -> Rep {
         (Rep::Bool, other) if !matches!(other, Rep::Handle) => other,
         (Rep::Record(_), rb @ Rep::Variants(_)) | (rb @ Rep::Variants(_), Rep::Record(_)) => rb,
         (Rep::Members(..), rb @ Rep::Mask(_)) | (rb @ Rep::Mask(_), Rep::Members(..)) => rb,
-        (Rep::Tuple(ts), Rep::Seq(e, cap)) | (Rep::Seq(e, cap), Rep::Tuple(ts)) => {
-            let cap = cap.max(u32::try_from(ts.len()).unwrap_or(u32::MAX));
+        (Rep::Tuple(ts), Rep::Seq(e, spec)) | (Rep::Seq(e, spec), Rep::Tuple(ts)) => {
+            let cap = spec.cap.max(u32::try_from(ts.len()).unwrap_or(u32::MAX));
             let elem = ts
                 .into_iter()
                 .fold(*e, |acc, r| meet_rep(acc, r, allow_handle));
-            Rep::Seq(Box::new(elem), cap)
+            Rep::Seq(Box::new(elem), SeqSpec::unpacked(cap))
         }
-        (Rep::Seq(ae, ac), Rep::Seq(be, bc)) => {
-            Rep::Seq(Box::new(meet_rep(*ae, *be, allow_handle)), ac.max(bc))
+        (Rep::Seq(ae, aspec), Rep::Seq(be, bspec)) => {
+            if aspec.cap == 0 && bspec.pack.is_some() && (*ae == *be || *ae == Rep::Bool) {
+                return Rep::Seq(be, bspec);
+            }
+            if bspec.cap == 0 && aspec.pack.is_some() && (*ae == *be || *be == Rep::Bool) {
+                return Rep::Seq(ae, aspec);
+            }
+            Rep::Seq(
+                Box::new(meet_rep(*ae, *be, allow_handle)),
+                SeqSpec::unpacked(aspec.cap.max(bspec.cap)),
+            )
         }
         (Rep::Members(ae, ac), Rep::Members(be, bc)) => {
             Rep::Members(Box::new(meet_rep(*ae, *be, allow_handle)), ac.max(bc))
@@ -1395,9 +3186,9 @@ pub enum Rep {
     /// The mask of the keys present over their universe and the value at each, zero where the
     /// key is absent
     Fun(Keys, Box<Rep>),
-    /// A sequence of at most `cap` elements: its length and its elements, every position past
-    /// the length holding the element form's zero, so plain equality is the value's
-    Seq(Box<Rep>, u32),
+    /// A sequence of at most `spec.cap` elements, either bit-packed or an unpacked array
+    /// with zero-padded trailing slots so plain equality is the value's
+    Seq(Box<Rep>, SeqSpec),
 }
 
 /// A set's form and what its members are
@@ -1466,7 +3257,7 @@ impl Rep {
             Sort::Set(e) => {
                 let mut cap = u.rooms.get(sort);
                 match Kind::of(e) {
-                    Some(Kind::Int) => cap = cap.max(u.seq_cap),
+                    Some(Kind::Int) => cap = cap.max(u.domain_seq_cap),
                     Some(k) if u.values(k).len() <= MAX_UNIVERSE => return Ok(Rep::Set(k)),
                     Some(_) | None => {}
                 }
@@ -1536,15 +3327,14 @@ impl Rep {
                     )?),
                 )
             }
-            Sort::Seq(e) => Rep::Seq(
-                Box::new(Self::part(
-                    e,
-                    u,
-                    copies.saturating_mul(u64::from(u.seq_cap)),
-                    width,
-                )?),
-                u.seq_cap,
-            ),
+            Sort::Seq(e) => {
+                let spec = u.seq_spec_of(sort);
+                let elem_copies = match spec.pack {
+                    Some(id) => copies.saturating_mul(u.seq_pack(id).leaf_count() as u64),
+                    None => copies.saturating_mul(u64::from(spec.cap)),
+                };
+                Rep::Seq(Box::new(Self::part(e, u, elem_copies, width)?), spec)
+            }
             Sort::Bottom => Rep::Bool,
             other @ Sort::Tuple(_) | other @ Sort::Record(_) => {
                 return Err(unsupported(format!("a value of sort {other:?}")));
@@ -1574,10 +3364,17 @@ impl Rep {
                 Ty::Int(Int::U64),
                 Ty::Array(Box::new(r.ty(u)), (u.keys(*k).len() as u64).max(1)),
             ]),
-            Rep::Members(e, cap) | Rep::Seq(e, cap) => Ty::Tuple(vec![
+            Rep::Members(e, cap) => Ty::Tuple(vec![
                 Ty::Int(Int::U64),
                 Ty::Array(Box::new(e.ty(u)), u64::from(*cap).max(1)),
             ]),
+            Rep::Seq(e, spec) => match spec.pack {
+                Some(id) => u.seq_pack(id).ty(),
+                None => Ty::Tuple(vec![
+                    Ty::Int(Int::U64),
+                    Ty::Array(Box::new(e.ty(u)), u64::from(spec.cap).max(1)),
+                ]),
+            },
         }
     }
 
@@ -1625,10 +3422,17 @@ impl Rep {
                 StagedVal::u64(0),
                 StagedVal::fill(r.zero(u)?, (u.keys(*k).len() as u64).max(1)),
             ]),
-            Rep::Members(e, cap) | Rep::Seq(e, cap) => StagedVal::tuple(vec![
+            Rep::Members(e, cap) => StagedVal::tuple(vec![
                 StagedVal::u64(0),
                 StagedVal::fill(e.zero(u)?, u64::from(*cap).max(1)),
             ]),
+            Rep::Seq(e, spec) => match spec.pack {
+                Some(id) => u.seq_pack(id).zero(),
+                None => StagedVal::tuple(vec![
+                    StagedVal::u64(0),
+                    StagedVal::fill(e.zero(u)?, u64::from(spec.cap).max(1)),
+                ]),
+            },
         })
     }
 
@@ -1718,7 +3522,11 @@ mod tests {
             }],
             listed: Vec::new(),
             rooms: SetRooms::default(),
+            seq_rooms: SeqRooms::default(),
+            packed_seqs: Vec::new(),
+            seq_packs: HashMap::new(),
             seq_cap: 0,
+            domain_seq_cap: 0,
         }
     }
 
@@ -1775,5 +3583,84 @@ mod tests {
         assert_eq!(rooms.get(&set_seq), 7);
         assert_eq!(rooms.get(&set_dyn), 7);
         assert_eq!(rooms.get(&unrelated), 0);
+    }
+
+    #[test]
+    fn seq_rooms_keeps_distinct_sequence_sorts_tight() {
+        let small = Sort::Seq(Box::new(Sort::Bool));
+        let large = Sort::Seq(Box::new(Sort::Int));
+        let tuple_src = Sort::Tuple(vec![Sort::Bool, Sort::Bool]);
+        let mut rooms = SeqRooms::default();
+        rooms.reserve_layout(&small, 4);
+        rooms.reserve_layout(&large, 30);
+        rooms.flow(&tuple_src, &small);
+        rooms.propagate();
+        assert_eq!(rooms.get(&small), 4);
+        assert_eq!(rooms.get(&large), 30);
+        assert_eq!(rooms.max_cap(), 30);
+    }
+
+    #[test]
+    fn seq_pack_selects_inline_word_and_multiword_layouts() {
+        let five_bit = PackedElem::Record(vec![
+            (
+                0,
+                PackedElem::Int {
+                    min: 0,
+                    max: 7,
+                    bits: 3,
+                },
+            ),
+            (
+                3,
+                PackedElem::Atom {
+                    kind: Kind::Str,
+                    bits: 2,
+                    count: 3,
+                },
+            ),
+        ]);
+        // 4 len bits + 12 * 5 data bits = 64 -> Inline
+        let inline = SeqPack::new(12, five_bit.clone()).expect("inline pack");
+        assert_eq!(
+            inline.layout,
+            PackLayout::Inline {
+                len_bits: 4,
+                len_shift: 60,
+            }
+        );
+        assert_eq!(inline.leaf_count(), 1);
+
+        // 3-bit elements, cap = 21 -> 63 data bits + 5 len bits = 68 > 64 -> Word
+        let three_bit = PackedElem::Tuple(vec![
+            (
+                0,
+                PackedElem::Atom {
+                    kind: Kind::Str,
+                    bits: 1,
+                    count: 2,
+                },
+            ),
+            (
+                1,
+                PackedElem::Int {
+                    min: 1,
+                    max: 3,
+                    bits: 2,
+                },
+            ),
+        ]);
+        let word = SeqPack::new(21, three_bit.clone()).expect("word pack");
+        assert_eq!(word.layout, PackLayout::Word);
+        assert_eq!(word.leaf_count(), 2);
+
+        // 3-bit elements, cap = 22 -> per_word = 21 -> 2 data words
+        let multi = SeqPack::new(22, three_bit).expect("two-word pack");
+        assert_eq!(multi.layout, PackLayout::Words(2));
+        assert_eq!(multi.leaf_count(), 3);
+
+        // zero cap or overflowing element width does not pack
+        assert!(SeqPack::new(0, PackedElem::Bool).is_none());
+        assert!(SeqPack::new(200, five_bit).is_none());
     }
 }

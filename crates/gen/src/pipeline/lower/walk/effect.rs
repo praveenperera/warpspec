@@ -361,25 +361,45 @@ impl Ctx<'_> {
                 out.text.push(if names { ']' } else { ')' });
                 Ok(())
             }
-            Rep::Seq(e, cap) => {
+            Rep::Seq(e, spec) => {
                 out.text.push_str("<<");
                 out.flush(b)?;
-                let n = b.let_val("len", x.clone().field(0)?)?;
-                let elems = b.share("elements", x.field(1)?)?;
-                for j in 0..u64::from(*cap) {
-                    let tok = out.tok.clone();
-                    let elem = elems.clone().index(u64v(j))?;
-                    let shown = u64v(j).lt(n.get())?;
-                    carry(|held| {
-                        b.if_then(shown, |b| {
-                            let mut p = Printer {
-                                tok,
-                                text: if j > 0 { ", ".into() } else { String::new() },
-                            };
-                            held.hold(self.print_rep(b, &mut p, elem, e))?;
-                            p.flush(b)
-                        })
-                    })?;
+                if let Some(id) = spec.pack {
+                    let pack = u.seq_pack(id);
+                    let n = b.let_val("len", pack.len(&x)?)?;
+                    for j in 0..spec.cap as usize {
+                        let tok = out.tok.clone();
+                        let elem = pack.get_const(&x, j)?;
+                        let shown = u64v(j as u64).lt(n.get())?;
+                        carry(|held| {
+                            b.if_then(shown, |b| {
+                                let mut p = Printer {
+                                    tok,
+                                    text: if j > 0 { ", ".into() } else { String::new() },
+                                };
+                                held.hold(self.print_rep(b, &mut p, elem, e))?;
+                                p.flush(b)
+                            })
+                        })?;
+                    }
+                } else {
+                    let n = b.let_val("len", x.clone().field(0)?)?;
+                    let elems = b.share("elements", x.field(1)?)?;
+                    for j in 0..u64::from(spec.cap) {
+                        let tok = out.tok.clone();
+                        let elem = elems.clone().index(u64v(j))?;
+                        let shown = u64v(j).lt(n.get())?;
+                        carry(|held| {
+                            b.if_then(shown, |b| {
+                                let mut p = Printer {
+                                    tok,
+                                    text: if j > 0 { ", ".into() } else { String::new() },
+                                };
+                                held.hold(self.print_rep(b, &mut p, elem, e))?;
+                                p.flush(b)
+                            })
+                        })?;
+                    }
                 }
                 out.text.push_str(">>");
                 Ok(())

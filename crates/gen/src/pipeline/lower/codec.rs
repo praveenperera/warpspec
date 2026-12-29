@@ -38,11 +38,12 @@ impl Codecs {
             repeats,
         };
         let add = |list: &mut Vec<Place>, var: VarId, key: Option<&CanonValue>| {
-            let field = match key {
-                None => vars.fields.get(var.index()),
-                Some(key) => vars.entry(var, key).map(|e| e.field),
+            let pair = match key {
+                None => vars.fields.get(var.index()).zip(vars.reps.get(var.index())),
+                Some(key) => vars.entry(var, key).map(|e| (e.field, e.rep)),
             };
-            let large = field.is_some_and(|f| f.leaves() >= repeats.packed());
+            let large =
+                pair.is_some_and(|(f, r)| f.effective_leaves(r, vars.u) >= repeats.packed());
             if large && !list.iter().any(|(v, k)| *v == var && k.as_ref() == key) {
                 list.push((var, key.cloned()));
             }

@@ -413,7 +413,7 @@ impl Parts {
                         if defs.get(t).is_some_and(|d| d.var().index() == i && !d.is_next()));
                     [same.then_some(v), None]
                 }
-                Seen::Let(_, _, CoreExpr::Unary(CoreUnOp::Domain, f)) => {
+                Seen::Let(_, _, CoreExpr::Unary(CoreUnOp::Domain | CoreUnOp::Len, f)) => {
                     let direct = matches!(f, CoreVal::Dynamic(t, _)
                         if matches!(defs.get(t), Some(Part::Read { var, .. })
                             if matches!(vars.fields[var.index()], Field::Seq { .. })
