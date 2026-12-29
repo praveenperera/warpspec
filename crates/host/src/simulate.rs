@@ -943,9 +943,6 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
     let live = &P::meta().live;
     let props = live.on && !args.skip_liveness;
-    if props && live.checks.windows(2).any(|w| w[0].0 != w[1].0) {
-        bail!("simulation with multiple temporal properties needs TLC’s joint violation report");
-    }
     // the bound is read once, as every behavior's product is small and checked many times
     let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::auto(None)?) } else { None };
     let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, live: spill.as_ref(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth, refuse_draws: sim.refuse_draws, generate };
@@ -1014,6 +1011,9 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
         bail!("no initial state satisfies Init and the CONSTRAINT, so {flag} has no behavior to walk");
     }
 
+    if props && live.checks.windows(2).any(|w| w[0].0 != w[1].0) {
+        bail!("simulation with multiple temporal properties needs TLC’s joint violation report");
+    }
     // TLC checks every concrete initial state before LiveCheck.checkTrace uses
     // symmetry fingerprints. Our behavior checker compares concrete states
     if plan.live.is_some() && P::meta().symmetry {

@@ -13,6 +13,10 @@ struct Model(PathBuf);
 
 impl Model {
     fn new(body: &str, config: &str) -> Self {
+        Self::with_modules("Integers, TLC", body, config)
+    }
+
+    fn with_modules(modules: &str, body: &str, config: &str) -> Self {
         static ID: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "warpspec-sim-level-{}-{}",
@@ -23,7 +27,7 @@ impl Model {
         let model = Self(dir.join("M.tla"));
         fs::write(
             &model.0,
-            format!("---- MODULE M ----\nEXTENDS Integers, TLC\n{body}\n====\n"),
+            format!("---- MODULE M ----\nEXTENDS {modules}\n{body}\n====\n"),
         )
         .unwrap();
         fs::write(
@@ -35,13 +39,17 @@ impl Model {
     }
 
     fn walk(&self) -> SimReport {
+        self.walk_traces(5)
+    }
+
+    fn walk_traces(&self, traces: u64) -> SimReport {
         simulate(
             &self.0,
             &self.0.with_extension("cfg"),
             &SimOptions {
                 seed: 1,
                 startup_seed: 1,
-                traces: 5,
+                traces,
                 depth: 5,
                 workers: 1,
                 replay: None,
@@ -202,6 +210,95 @@ P == IF x = 0 THEN TLCSet(1, 1) /\ PrintT(42) /\ {predicate} ELSE FALSE"
         assert_eq!(
             report.trace.unwrap().json["trace"][0]["vars"],
             json!({"x": 0})
+        );
+    }
+}
+
+#[test]
+fn initial_properties_do_not_register_model_values_for_cbor() {
+    let model = Model::with_modules(
+        "Integers, TLC, Sequences, TLCExt, CBOR",
+        r#"VARIABLE x
+Init == x = 0
+Next == x' = 1
+P == (TLCModelValue("ghost") = TLCModelValue("ghost")) /\ x = 0
+Inv == x = 0 \/ FromCBOR(<<216,39,101,103,104,111,115,116>>) # "ghost""#,
+        "INVARIANT Inv\nPROPERTY P",
+    );
+    assert_successor_error(
+        model.walk_traces(1),
+        r#"FromCBOR: the model value ghost is not defined in the model at byte 0. Declare it in the .cfg or create it with TLCExt!TLCModelValue("ghost")."#,
+    );
+}
+
+fn assert_successor_error(report: SimReport, expected: &str) {
+    let Verdict::InvariantError {
+        invariant,
+        message: CheckError::Raised(error),
+        at: InvariantErrorAt::Successor(_),
+    } = report.verdict
+    else {
+        panic!("expected an invariant error, got {:?}", report.verdict)
+    };
+    assert_eq!(invariant, "Inv");
+    assert_eq!(error.message(), expected);
+    assert_eq!(
+        (report.stats.states_generated, report.stats.traces_completed),
+        (2, 0)
+    );
+    let trace = report.trace.unwrap().json;
+    assert_eq!(trace["trace"][0]["vars"]["x"], 0);
+    assert_eq!(trace["trace"][1]["vars"]["x"], 1);
+}
+
+#[test]
+fn initial_properties_leave_record_field_order_to_the_walk() {
+    for body in [
+        r#"VARIABLE x
+Init == x = 0
+Next == x' = 1
+P == ("z" \o ToString(x + 1) # "") /\ x = 0
+R == [k \in {"a" \o ToString(x), "z" \o ToString(x)} |-> 1]"#,
+        r#"VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ UNCHANGED y
+Z == "z" \o ToString(y + 1)
+P == Z # "" /\ x = 0
+R == [k \in {"a" \o ToString(x), Z} |-> 1]"#,
+    ] {
+        let report = Model::with_modules(
+            "Integers, TLC, Sequences",
+            &format!(
+                r#"{body}
+Inv == x = 0 \/ ToString(R) = "[a1 |-> 1, z1 |-> 1]""#
+            ),
+            "INVARIANT Inv\nPROPERTY P",
+        )
+        .walk();
+        assert_eq!(report.verdict, Verdict::Passed);
+        assert_eq!(
+            (report.stats.states_generated, report.stats.traces_completed),
+            (26, 5)
+        );
+    }
+}
+
+#[test]
+fn a_recursive_initial_property_does_not_change_except_errors() {
+    for domain in ["1..0", "0..1"] {
+        let model = Model::new(
+            &format!(
+                r#"VARIABLES x, f
+Init == x = 0 /\ f = [a \in {domain} |-> a]
+Next == x' = 1 /\ UNCHANGED f
+P == LET r[n \in 0..x] == IF n = 0 THEN 1 ELSE r[n - 1] IN r = r
+Inv == x = 0 \/ ([f EXCEPT !["a"] = 5]) = f"#
+            ),
+            "INVARIANT Inv\nPROPERTY P",
+        );
+        assert_successor_error(
+            model.walk_traces(1),
+            r#"Attempted to apply function with integer domain to the non-integer argument "a""#,
         );
     }
 }

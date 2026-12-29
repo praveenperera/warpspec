@@ -2267,7 +2267,7 @@ mod tests {
                     fair: &[],
                     init: &[("InitP", 0), ("InitQ", 1)],
                     action: &[("ActP", 0), ("ActQ", 1)],
-                    checks: &[],
+                    checks: &[("EventuallyP", &[], &[]), ("EventuallyQ", &[], &[])],
                     tableau: None,
                     solutions: &[],
                     safety_sinks: &[],
@@ -2501,6 +2501,21 @@ mod tests {
         use crate::search::row::{RowStop, pruned_failure};
         let code = warpspec_abi::FaultCause::UnknownError.check_code(PRUNED_PROP | 1);
         assert!(matches!(pruned_failure::<MockModel>(CheckMode::Bfs, code), RowStop::Refusal(_)));
+    }
+
+    #[test]
+    fn simulation_reports_init_failure_before_multiple_temporal_properties() {
+        use crate::generated::{Simulate, Stopped, WithModel};
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let mut args = crate::bfs::test_support::args("mock_check_order");
+        args.trace.no_trace = true;
+        let sim = crate::simulate::SimArgs { num_traces: 1, depth: 1, seed: Some(1), replay: None, refuse_draws: false };
+        let err = Simulate { args: &args, threads: 1, sim: &sim }.run::<MockModel>().unwrap_err();
+        let stop = err.downcast::<Stopped>().expect("initial invariant failure");
+        assert!(matches!(stop.cause, Cause::Invariant { code: 2, failure: InvFailure::Violated("InvB") }));
+        let summary = stop.summary.unwrap();
+        assert_eq!(summary["simulation"]["states_generated"], 4);
+        assert_eq!(summary["simulation"]["traces_completed"], 0);
     }
 
     #[test]
