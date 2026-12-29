@@ -11,6 +11,7 @@ use super::report::{
     self, Action, Closing, Counterexample, PrefixKind, PropertyPrefix, Step, Witness,
 };
 use crate::tlc_cache::TlcCache;
+use crate::verify::traces::Printed;
 
 #[derive(Clone, Debug)]
 pub struct Oracle {
@@ -78,8 +79,12 @@ impl Oracle {
         let unavailable =
             |e: color_eyre::Report| Failure::Unavailable(Reason::Driver(format!("{e:#}")));
         let driver = Driver::new(self, model, work).map_err(unavailable)?;
-        let search = driver.search(&claim).map_err(unavailable)?;
-        decide(&claim, search, || driver.walk(&claim).map_err(unavailable))
+        let walk = || driver.walk(&claim).map_err(unavailable);
+        if claim.failure.kind == Kind::PathOnly {
+            let (traits, result) = walk()?;
+            return checked_path(traits, result).map(|()| claim.confirmed());
+        }
+        decide(&claim, driver.search(&claim).map_err(unavailable)?, walk)
     }
 }
 
@@ -134,7 +139,8 @@ enum Kind {
     Temporal,
     Prefix,
     Deadlock,
-    Successor,
+    Arithmetic,
+    PathOnly,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +149,7 @@ pub(super) struct ReportedFailure {
     name: Option<String>,
 }
 
-type Values = BTreeMap<String, String>;
+type Values = BTreeMap<String, Printed>;
 
 #[derive(Debug, Serialize)]
 struct Want {
@@ -184,7 +190,7 @@ impl From<&Step> for Want {
                 .state
                 .vars()
                 .iter()
-                .map(|(k, v)| (k.clone(), compact(v)))
+                .map(|(k, v)| (k.clone(), Printed::parse(v)))
                 .collect(),
             label: match &step.action {
                 Action::Initial => None,
@@ -211,12 +217,7 @@ impl From<&Counterexample> for Claim {
                     Witness::Invariant(n) => (Kind::Invariant, Some(n.clone())),
                     Witness::InvariantError(n) => (Kind::Evaluation, Some(n.clone())),
                     Witness::Deadlock => (Kind::Deadlock, None),
-                    Witness::Overflow {
-                        invariant: Some(n), ..
-                    } => (Kind::Evaluation, Some(n.clone())),
-                    Witness::Overflow {
-                        invariant: None, ..
-                    } => (Kind::Successor, None),
+                    Witness::Overflow { invariant, .. } => (Kind::PathOnly, invariant.clone()),
                 };
                 Self {
                     failure: ReportedFailure { kind, name },
@@ -365,6 +366,7 @@ pub(super) enum Search {
 pub(super) enum PathFault {
     Initial,
     Transition,
+    Repeated,
     Label,
     Constraint,
     EarlierFailure,
@@ -401,9 +403,12 @@ impl Claim {
         match failure.kind {
             Kind::Evaluation => self.steps.len() == 1,
             Kind::Temporal | Kind::Prefix => true,
-            Kind::Invariant | Kind::Initial | Kind::Action | Kind::Deadlock | Kind::Successor => {
-                false
-            }
+            Kind::Invariant
+            | Kind::Initial
+            | Kind::Action
+            | Kind::Deadlock
+            | Kind::Arithmetic
+            | Kind::PathOnly => false,
         }
     }
 
@@ -423,7 +428,8 @@ impl Claim {
             | Kind::Initial
             | Kind::Deadlock
             | Kind::Temporal
-            | Kind::Successor => {
+            | Kind::Arithmetic
+            | Kind::PathOnly => {
                 format!("TLC replays all {n} states; {labels}/{labels} action names checked")
             }
         }
@@ -460,7 +466,19 @@ fn decide(
         }
         Search::TimedOut => None,
     };
-    let (traits, walk) = walk()?;
+    let (traits, result) = walk()?;
+    checked_path(traits, result)?;
+    match searched {
+        Some(failure) if claim.agrees_after_walk(&failure) => Ok(claim.confirmed()),
+        Some(failure) => Err(Failure::Unavailable(Reason::OtherFailure(format!(
+            "{failure:?}"
+        )))),
+        None if traits.reduced_search => Err(Failure::Unavailable(Reason::Reduced)),
+        None => Ok(claim.confirmed()),
+    }
+}
+
+fn checked_path(traits: ModelTraits, walk: Walk) -> Result<(), Failure> {
     if traits.history_dependent {
         return Err(Failure::Unavailable(Reason::History));
     }
@@ -471,14 +489,7 @@ fn decide(
         Walk::Unknown { reason } => Err(Failure::Unavailable(Reason::Unknown(reason))),
         Walk::Confirms {
             labels: LabelMatch::All,
-        } => match searched {
-            Some(failure) if claim.agrees_after_walk(&failure) => Ok(claim.confirmed()),
-            Some(failure) => Err(Failure::Unavailable(Reason::OtherFailure(format!(
-                "{failure:?}"
-            )))),
-            None if traits.reduced_search => Err(Failure::Unavailable(Reason::Reduced)),
-            None => Ok(claim.confirmed()),
-        },
+        } => Ok(()),
     }
 }
 
@@ -554,7 +565,7 @@ mod tests {
                 name: Some("Live".into()),
             },
             steps: vec![Want {
-                state: Values::from([("x".into(), "0".into())]),
+                state: Values::from([("x".into(), Printed::parse("0"))]),
                 label: None,
             }],
             back: Some(1),

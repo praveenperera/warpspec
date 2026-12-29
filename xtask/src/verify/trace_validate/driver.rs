@@ -21,8 +21,6 @@ fn compile(java: &Path, javac: &Path, cp: &std::ffi::OsStr, output: &Path) -> Re
     let source = output.join("TraceValidateDriver.java");
     fs::write(&source, SOURCE)?;
     let args = [
-        "--release".as_ref(),
-        "17".as_ref(),
         "-cp".as_ref(),
         cp,
         "-d".as_ref(),

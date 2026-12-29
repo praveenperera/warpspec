@@ -241,7 +241,7 @@ fn trace_rich() -> Vec<(&'static str, Value)> {
                 r#"(p1 :> "done" @@ p2 :> "wait" @@ p3 :> "wait")"#,
                 "<<p1, p2, p3>>",
                 "<<TRUE, TRUE>>",
-                "<<[who |-> p1, n |-> 0]>>",
+                "<<[n |-> 0, who |-> p1]>>",
             ),
         ),
         (
@@ -253,7 +253,7 @@ fn trace_rich() -> Vec<(&'static str, Value)> {
                 r#"(p1 :> "done" @@ p2 :> "done" @@ p3 :> "wait")"#,
                 "<<p1, p2, p3>>",
                 "<<TRUE, FALSE>>",
-                "<<[who |-> p1, n |-> 0], [who |-> p2, n |-> 0]>>",
+                "<<[n |-> 0, who |-> p1], [n |-> 0, who |-> p2]>>",
             ),
         ),
     ]
@@ -346,10 +346,14 @@ fn checks_a_box_property_tlc_reports_as_an_invariant() {
 
 #[test]
 fn refutes_a_trace_that_revisits_a_state() {
-    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\n");
+    let c = Counter::with_spec(
+        "Counter",
+        &COUNTER.replace("x' = x + 1", r"x' \in {0, x + 1}"),
+        "INIT Init NEXT Next INVARIANT Low",
+    );
     assert_fail(
         &c.check(&invariant("Low", &counts(&[0, 1, 0, 1, 2, 3]))),
-        "step 2 -> 3 (Inc) is not a step of the model",
+        "state 3 repeats state 1",
     );
 }
 
@@ -1021,7 +1025,7 @@ Low == f[1] < 2
 ====
 ";
     let c = Counter::with_spec("Clash", spec, "INIT Init\nNEXT Next\nINVARIANT Low\n");
-    let f = |a: i64| json!({"f": format!("<<{a}, 0>>")});
+    let f = |a: i64| json!({"f": format!("(1 :> {a} @@ 2 :> 0)")});
     let trace = [("Initial predicate", f(0)), ("Inc", f(1)), ("Inc", f(2))];
     assert_pass(&c.check(&invariant("Low", &trace)));
 }

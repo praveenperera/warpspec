@@ -292,17 +292,20 @@ fn only_exact_search_witnesses_can_depend_on_history() {
     }
 }
 
-fn timeout(c: &Counter, report: &Value) -> Row {
-    let dir = c.dir.path();
+fn timeout_oracle() -> Oracle {
     let tools = tools_dir(&root(), None).unwrap();
-    let oracle = Oracle::with_cache(
+    Oracle::with_cache(
         &tools,
         Duration::ZERO,
         TlcCache::new(CacheSettings::LiveOnly),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn timeout(c: &Counter, report: &Value) -> Row {
+    let dir = c.dir.path();
     validate_report(
-        &oracle,
+        &timeout_oracle(),
         &dir.join("Probe.tla"),
         &dir.join("Probe.cfg"),
         report,
@@ -404,4 +407,191 @@ Live == <>(x = 1 /\ TLCGet("{key}") = 0)
         assert_pass(&c.check(&report));
         assert_eq!(timeout(&c, &report).verdict, RowVerdict::Unavailable);
     }
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn structural_values_match_in_search_and_on_an_alternative_walk() {
+    for (value, same, different) in [
+        (
+            "[z |-> 0, a |-> 1]",
+            "[a |-> 1, z |-> 0]",
+            "[a |-> 0, z |-> 1]",
+        ),
+        ("0..3", "{3, 1, 2, 0}", "{0, 1, 3}"),
+        ("{0, 2, 4}", "{4, 0, 2}", "{0, 2}"),
+        ("<<42, 1>>", "(2 :> 1 @@ 1 :> 42)", "(2 :> 42 @@ 1 :> 1)"),
+        (
+            "[z |-> 0, a |-> 1]",
+            r#"("a" :> 1 @@ "z" :> 0)"#,
+            r#"("z" :> 1 @@ "a" :> 0)"#,
+        ),
+        (
+            "<<{2, 4}, [z |-> 1..3, a |-> 0]>>",
+            "(2 :> [a |-> 0, z |-> {2,3,1}] @@ 1 :> {4,2})",
+            "(2 :> [a |-> 0, z |-> {2,3,1}] @@ 1 :> {2})",
+        ),
+    ] {
+        let c = model(
+            &format!("Init == x = {value}\nNext == x' = x\nInv == x # x"),
+            CFG,
+        );
+        let report = inv(&[same]);
+        assert_pass(&c.check(&report));
+        assert_pass(&timeout(&c, &report));
+        assert_fail(&c.check(&inv(&[different])), "not an initial state");
+    }
+    let c = Counter::with_spec(
+        "Probe",
+        r#"---- MODULE Probe ----
+EXTENDS TLC, Integers
+VARIABLE x
+Init == x = 0
+Next == x' = [z |-> 0, a |-> 0..3]
+Inv == TLCGet("level") < 2
+====
+"#,
+        CFG,
+    );
+    assert_pass(&c.check(&inv(&["0", "[a |-> {0,1,2,3}, z |-> 0]"])));
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn finite_prefix_needs_the_full_temporal_assumptions() {
+    let c = model(
+        r"Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x /\ []<>(x = 99)
+Prop == []((x = 0) => [](x = 0))",
+        "SPECIFICATION Spec PROPERTY Prop",
+    );
+    let d = c.dir.path();
+    let report = json!({
+        "result":"violation",
+        "violation":{"kind":"safety_temporal","property":"Prop"},
+        "trace":steps(&path("Next", &["0","1"])),
+    });
+    for oracle in [oracle(d), timeout_oracle()] {
+        let outcome = validate_prefix_report(
+            &oracle,
+            &d.join("Probe.tla"),
+            &d.join("Probe.cfg"),
+            &report,
+            &d.join("work"),
+        );
+        assert!(matches!(outcome, Err(Failure::Refuted(_))), "{outcome:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn invariants_require_an_unseen_fingerprint() {
+    let c = model(
+        r"Init == x = 0
+Next == x' \in IF x = 0 THEN {1} ELSE {2, 3}
+View == IF x = 3 THEN 0 ELSE x
+Inv == x # 3 /\ x # 2",
+        &format!("{CFG} VIEW View"),
+    );
+    assert_pass(&c.check(&inv(&["0", "1", "2"])));
+    assert_fail(&c.check(&inv(&["0", "1", "3"])), "state 3 repeats state 1");
+    let c = model(
+        r"Init == x = 0
+Next == x' \in {0,1,2}
+Inv == x # 2",
+        CFG,
+    );
+    assert_fail(
+        &c.check(&inv(&["0", "0", "1", "0", "2"])),
+        "state 2 repeats state 1",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn a_fair_lasso_can_revisit_a_view_before_the_full_state_repeats() {
+    let cycle = [
+        ("Initial predicate", json!({"x":"0", "n":"0"})),
+        ("Next", json!({"x":"1", "n":"1"})),
+        ("Next", json!({"x":"0", "n":"2"})),
+        ("Next", json!({"x":"1", "n":"3"})),
+    ];
+    let check = |len| {
+        check_fixture(
+            "ViewLive.tla",
+            "ViewLiveFail.cfg",
+            &lasso("Settles", &[], &cycle[..len], "Next"),
+        )
+    };
+    assert_pass(&check(4));
+    assert_fail(&check(3), "the closing step");
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn continued_search_stops_at_the_first_failure_of_the_claimed_invariant() {
+    let c = model(
+        r"Init == x = 0
+Next == x < 4 /\ x' = x + 1
+Inv == x < 2
+Slow == [][x' = 0]_x",
+        &format!("{CFG} PROPERTY Slow CHECK_DEADLOCK FALSE"),
+    );
+    let report = |xs: &[&str]| {
+        let mut report = inv(xs);
+        report["violations"] = json!([{"kind":"invariant","name":"Inv","states":3,
+            "depth":xs.len(),"trace":report["trace"]}]);
+        report
+    };
+    assert_pass(&c.check(&report(&["0", "1", "2"])));
+    assert_fail(
+        &c.check(&report(&["0", "1", "2", "3"])),
+        "state 3 violates Inv before the end",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn encoding_overflow_checks_the_path_not_a_tlc_error() {
+    let spec = r"Init == x = 0
+Next == x < 4 /\ x' = x + 1
+Inv == x < 3";
+    let report = |xs: &[&str], invariant: Option<&str>| {
+        json!({
+            "result":"stopped",
+            "error":{"kind":"encoding_overflow", "invariant":invariant, "action":"Next"},
+            "trace":steps(&path("Next",xs))
+        })
+    };
+    for cfg in ["INIT Init NEXT Next CHECK_DEADLOCK FALSE", CFG] {
+        let c = model(spec, cfg);
+        assert_pass(&c.check(&report(&["0", "1", "2"], None)));
+        assert_fail(&c.check(&report(&["0", "2"], None)), "not a step");
+    }
+    let c = model(spec, CFG);
+    assert_pass(&c.check(&report(&["0", "1", "2"], Some("Inv"))));
+    assert_fail(
+        &c.check(&report(&["0", "1", "2", "3", "4"], None)),
+        "state 4 violates Inv",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn bitwise_override_does_not_need_search_history() {
+    let c = Counter::with_spec(
+        "Probe",
+        r"---- MODULE Probe ----
+EXTENDS Integers, Bitwise
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Inv == shiftR(x, 1) = 0
+====
+",
+        CFG,
+    );
+    assert_pass(&timeout(&c, &inv(&["0", "1", "2"])));
+    assert_fail(&timeout(&c, &inv(&["0", "2"])), "not a step");
 }
