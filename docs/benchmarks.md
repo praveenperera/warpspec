@@ -240,25 +240,26 @@ The interpreter generates about 0.3 to 1.1 million states a second, and a cold c
 gh release download v0.4.0 -R praveenperera/warpspec -p 'warpspec-v0.4.0-x86_64-unknown-linux-gnu.tar.gz' -D v0.4.0
 tar -xzf v0.4.0/*.tar.gz -C v0.4.0
 cargo build --release --bin warpspec
-cargo xtask bench cli --baseline v0.4.0/warpspec            # every case, report only
+cargo xtask bench cli --baseline v0.4.0/warpspec            # default cases, report only
 cargo xtask bench cli --baseline v0.4.0/warpspec --gate     # exit 1 when a limit is passed
 cargo xtask bench cli --baseline v0.4.0/warpspec --case grid --rounds 3
 ```
 
 The command refuses a baseline whose SHA-256 is not the pinned one. For another release or platform, pass `--baseline-tag` and `--baseline-sha256`. `--candidate` picks a binary other than `target/release/warpspec`.
 
-Every run is `warpspec check SPEC CFG --json --cpu --cpu-backend jit --threads N`, plus the case's storage or simulation flags. The two binaries alternate, and the one that goes first changes each round. A run counts only if it gives the expected answer on the JIT.
+The default suite runs `warpspec check SPEC CFG --json --cpu --cpu-backend jit --threads N`, plus the case's storage or simulation flags. The two binaries alternate, and the one that goes first changes each round. A run counts only if it gives the expected answer on the JIT.
 
 | Measurement | Source |
 | --- | --- |
 | Search time | `timings.run_s` of a run with a warm cache |
 | Process time | The same run, timed from outside |
+| CPU time | User and system time across the process's threads, from `wait4` |
 | Peak memory | The largest resident size the kernel recorded for the process |
 | Cold compile time | `timings.total_s` minus `run_s`, with an empty cache |
 
 `timings.search_s` is not compared. In v0.4.0 it starts with the compiled search, but from v0.5 it starts before the model is compiled. Simulations compare the behaviors walked and their depth, not `states_generated`: v0.4.0 counts every successor it evaluates, and later versions count the states walked. On Linux, peak memory is read from the child's post-exec `/proc/<pid>/status` `VmHWM` at exit rather than `wait4`'s `ru_maxrss`, so the benchmark tool's own memory never raises small models' peaks.
 
-The cases and their expected answers are in `specs/bench/cases.toml`. A case whose files are missing is an error.
+The cases and their expected answers are in `specs/bench/cases.toml`. Missing files in the selected suite are an error.
 
 | Case | Covers |
 | --- | --- |
@@ -280,6 +281,30 @@ With `--gate` the command fails when:
 - cold compile time passes 1.25x (`--max-compile-ratio`)
 
 A time fails only outside the spread of the runs: neither median may lie in the other's range, and they must differ by more than 5 ms. Without `--gate` the same failures are listed and the command exits 0. The measurements go to `target/bench-cli/report.json`. The command waits up to 10 minutes (`--idle-wait`) for a 1-minute load under 2 before starting and checks 1-minute load after each case/thread group against `2 + threads`, recording the before reading and worst post-stage reading in `report.json`. With `--gate`, a busy host writes the refused report and fails instead of emitting a noisy timing verdict (pass `--allow-busy` only for debugging); without `--gate`, it warns and continues.
+
+### Release comparisons
+
+Use the two binaries above and check out the examples before running the release suite.
+
+```sh
+cargo fetch-corpus
+cargo xtask bench cli --baseline v0.4.0/warpspec --suite release
+```
+
+This command runs `ReadersWriters`, `MCPaxosSmall`, `PConProof`, `MCDisruptor_SPMC`, `MCbtree`, `EWD840` with N = 7, `MCKVSSafetyMedium`, `ElevatorSafetySmall` and `MCKVsnap`. The default suite and `--quick` exclude these cases. Use `--suite release --case EWD840` to isolate one case.
+
+The release suite uses one and four workers by default. It requests the JIT except for `MCKVsnap`, which uses automatic CPU selection because v0.4.0 runs it on the interpreter. Both binaries must give the expected answer, including the exit code, distinct states, generated states and depth. The release suite enforces four fixed rules even without `--gate`. The ordinary ratio options and spread test do not apply.
+
+1. If the baseline uses the JIT, the candidate must also use it. A `[[jit_exception]]` with the exact `cfg` path and a nonempty `reason` can permit a fallback or stop. It cannot excuse a wrong answer, crash or timeout.
+2. At each worker count, the median warm process time fails if it exceeds 1.25 times the baseline and increases by at least 0.1 s.
+3. At each worker count, the median warm peak RSS fails if it exceeds 1.5 times the baseline and increases by at least 20 MB (20,000,000 bytes).
+4. Each four-worker candidate run with `parallel_batches > 0` and more than one second of wall time must use at least two effective cores. Divide that run's CPU time by its wall time. This applies to cold and warm checks.
+
+The command exits with an error on failure. Each case's `samples` in `target/bench-cli/report.json` records the requested and actual worker counts, engine, parallel batches, CPU seconds, wall seconds and peak RSS in bytes for both binaries. The interpreter can use one worker even when the command requests four.
+
+Cold runs use the highest requested worker count. At each other count, a `priming` run fills the cache before timing starts. It must pass the answer, engine and CPU checks. It does not contribute to warm medians.
+
+### JIT coverage
 
 `cargo xtask bench jit-coverage --baseline v0.4.0/warpspec` runs the regression manifest with both binaries. It reports the actual engines and compares verdicts, exit codes, violations, counts and ordered trace digests. A changed trace is a `DIFF` even if both runs name the same invariant and report the same counts. Only matching answers from two JIT runs count as keeping the JIT. The report separates answers from other engines and cases where both runs stopped without an answer (`UNRESOLVED`).
 
