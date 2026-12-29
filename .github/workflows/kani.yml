@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['crates/abi/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/trace/**', 'crates/gpu/**', 'crates/store/**', '.github/workflows/kani.yml']
+    paths: ['crates/abi/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/tableau/**', 'crates/trace/**', 'crates/gpu/**', 'crates/store/**', '.github/workflows/kani.yml']
   pull_request:
     branches: [master]
-    paths: ['crates/abi/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/trace/**', 'crates/gpu/**', 'crates/store/**', '.github/workflows/kani.yml']
+    paths: ['crates/abi/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/tableau/**', 'crates/trace/**', 'crates/gpu/**', 'crates/store/**', '.github/workflows/kani.yml']
 
 concurrency:
   group: kani-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -59,6 +59,11 @@ jobs:
           unset CARGO_TARGET_DIR
           cargo kani -p warpspec-value
           cargo kani -p warpspec-sema
+      - name: Verify tableau products
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          cargo kani -p warpspec-tableau --no-default-features
       - name: Verify state layouts and traces
         run: |
           set -euo pipefail
