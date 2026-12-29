@@ -1937,6 +1937,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
             return;
         }
     };
+    m.scope_predicate_closures(&props);
     m.enter_stage(Stage::Search);
     mark_init(&shared, false);
 

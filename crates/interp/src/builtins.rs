@@ -1140,12 +1140,19 @@ impl<'p> Machine<'p> {
             }
             BuiltinId::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
-                self.print_line(vec![self.print_operand(&out)?, self.print_operand(&v)?])?;
+                let out = self
+                    .print_operand(&out)
+                    .map_err(|f| self.leaves_method(f))?;
+                let text = self.print_operand(&v).map_err(|f| self.leaves_method(f))?;
+                self.print_line(vec![out, text])?;
                 Ok(v)
             }
             BuiltinId::PrintT => {
                 let out = ev(0)?;
-                self.print_line(vec![self.print_operand(&out)?])?;
+                let out = self
+                    .print_operand(&out)
+                    .map_err(|f| self.leaves_method(f))?;
+                self.print_line(vec![out])?;
                 Ok(Value::TRUE)
             }
             BuiltinId::Assert => {

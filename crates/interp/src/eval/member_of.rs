@@ -11,11 +11,13 @@ use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
 use crate::eval::env::{Binding, Env, Frame, LetFrom, lookup};
 use crate::eval::filter::FilterSite;
+use crate::eval::function::concrete_function;
 use crate::eval::lazy::ChainTooLong;
+use crate::eval::members::Members;
 use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
 use crate::eval::state_memo::StateMemo;
-use crate::value::{self, Lazy, Value};
+use crate::value::{self, Lazy, LazySet, Value};
 
 /// A set enumeration a membership test reads as TLC holds it
 enum Written<'p, 'e> {
@@ -302,7 +304,35 @@ impl<'p> Machine<'p> {
             },
             _ => source.with_operand(self.source_of(x)),
         };
-        value::member(x, set, self.budget()).inspect_err(|f| self.raised_on(source, &[x], f))
+        self.member_in_value(x, set)
+            .inspect_err(|f| self.raised_on(source, &[x], f))
+    }
+
+    fn member_in_value(&self, x: &Value, set: &Value) -> R<bool> {
+        let budget = self.budget();
+        if let Value::Lazy(sets) = set
+            && let Lazy::FunSet(domain, range) = &**sets
+            && matches!(domain, Value::Lazy(d) if matches!(&**d, Lazy::Product(_)))
+            && x.is_fcn()
+        {
+            // SetOfFcnsValue.member converts the candidate before comparing domains.
+            // Comparing a Cartesian product to its domain opens the product in
+            // factor order, which can fail before a later empty factor is reached.
+            let x = concrete_function(x, budget)?;
+            x.normalize_order_in(budget)?;
+            let members = Members::normalized(domain, budget)?;
+            let keys = match members {
+                Members::Listed(keys) => keys,
+                _ => budget.items(budget.try_collect((0..members.len()).map(|i| {
+                    budget.tick()?;
+                    members.get(i, budget)
+                }))?)?,
+            };
+            let normalized = Value::set_sorted(keys);
+            let set = Value::Lazy(LazySet::new(Lazy::FunSet(normalized, range.clone())));
+            return value::member(&x, &set, budget);
+        }
+        value::member(x, set, budget)
     }
 
     /// Whether the lazy filter `id` holds `x`

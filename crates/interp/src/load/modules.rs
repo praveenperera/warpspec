@@ -13,12 +13,11 @@ use warpspec_sema::hir::{BuiltinId, JavaNative};
 use warpspec_sema::scopes::{Scopes, local_names, parameterized_with, sany_levels, unkept_modules};
 use warpspec_sema::shadow::{
     JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
-    source_only_copy,
 };
 use warpspec_sema::{LoadedModules, PlanError, SpecProcessor};
 use warpspec_syntax::cfg;
 use warpspec_syntax::lower::{self, Ast, Def, Module};
-use warpspec_syntax::{Library, SearchDir, check_file};
+use warpspec_syntax::{Library, SearchDir, check_file, same_module_text};
 
 use super::apart::{Apart, record_apart};
 use super::let_instances::expand_let_instances;
@@ -411,13 +410,14 @@ fn load_inner(
         library: checked
             .sources()
             .iter()
-            .filter(|f| !source_only_copy(f, bundled::source))
-            .map(|f| f.name.to_string())
-            .filter(|n| {
-                !STANDARD.contains(&n.as_str())
-                    && !PROOF.contains(&n.as_str())
-                    && (bundled::source(n).is_some() || n == POSSIBLE_MODULE)
+            .filter(|f| {
+                let name = &*f.name;
+                !STANDARD.contains(&name)
+                    && !PROOF.contains(&name)
+                    && (name == POSSIBLE_MODULE
+                        || bundled::source(name).is_some_and(|src| same_module_text(src, &f.text)))
             })
+            .map(|f| f.name.to_string())
             .collect(),
     };
     let mut loader = Loader::new(
