@@ -746,6 +746,7 @@ impl<'a> Spec<'a> {
                 if st.mode == Mode::Init
                     && matches!(binding, Binding::Stored)
                     && match self.init_expansion {
+                        InitExpansion::UnrollOnly => false,
                         InitExpansion::ShareStored => ms.len() > 1 && !k.mentions(self, v)?,
                         InitExpansion::Standard | InitExpansion::CanShare => ms.len() > LOOPED,
                     }
@@ -810,10 +811,7 @@ impl<'a> Spec<'a> {
         let x = CoreVal::Dynamic(elem, sort.clone());
         let body = self.region(|s| s.assign(v, x, &Binding::Stored, k.clone(), st.clone()))?;
         let mut plain = true;
-        each_action_stmt(&body, &mut |s| {
-            plain &= self.init_expansion != InitExpansion::ShareStored
-                && matches!(s, Stmt::Effect { .. });
-        });
+        each_action_stmt(&body, &mut |_| plain = false);
         if !plain {
             return Ok(None);
         }

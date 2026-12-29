@@ -93,6 +93,7 @@ pub(super) const UNROLLS: [usize; 3] = [MAX_UNROLL, 16, 2];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InitExpansion {
+    UnrollOnly,
     Standard,
     /// Expansion ran out inside a binding the continuation may only store
     CanShare,
@@ -118,7 +119,15 @@ pub(super) fn unrolled<'i, 's, T>(
     let mut least: Option<T> = None;
     let mut large = None;
     let mut used = usize::MAX;
-    let mut expansion = InitExpansion::Standard;
+    let facts = layout.program();
+    let mut expansion = if std::iter::once(facts.search.init)
+        .chain(layout.input().checks.constraints.iter().map(|c| c.expr))
+        .any(|e| facts.effects.at(e.id()).any())
+    {
+        InitExpansion::UnrollOnly
+    } else {
+        InitExpansion::Standard
+    };
     for unroll in limits {
         // a program with nothing more to loop over is as large as it was
         if used <= unroll {
@@ -227,15 +236,8 @@ fn initialize<'a>(
         let mut s = Spec::new(facts, plan, *expansion, control);
         match s.init(init) {
             Ok(action) => return Ok((s, action)),
-            // register reads may have folded to constants before we see the continuation
             Err(ControlledError::Lower(LowerError::Declined(DeclineReason::Expansion(_))))
-                if s.init_expansion == InitExpansion::CanShare
-                    && !facts.effects.at(init.id()).any()
-                    && input
-                        .checks
-                        .constraints
-                        .iter()
-                        .all(|c| !facts.effects.at(c.expr.id()).any()) =>
+                if s.init_expansion == InitExpansion::CanShare =>
             {
                 *expansion = InitExpansion::ShareStored;
             }
@@ -666,12 +668,28 @@ impl Assignment<'_> {
     }
 }
 
-/// The builder and shared argument uses must roll back together. An outermost
-/// mark starts the undo log and a nested mark saves its current length
+type RegisterValue = Result<CanonValue, AdmissionError>;
+
+/// Nested walks append to the same log so an outer rollback includes their changes.
+#[derive(Default)]
+struct Changes {
+    arguments: Vec<env::ArgumentChange>,
+    registers: Vec<(StartupRegister, Option<RegisterValue>)>,
+    held: Vec<(TempId, Option<ShapeId>)>,
+    branches: Vec<ExprId>,
+}
+
 #[must_use]
 struct SpecMark {
     core: Mark,
     outer: Option<usize>,
+    registers: usize,
+    held: usize,
+    branches: usize,
+    joined: u32,
+    init_reads: bool,
+    init_expansion: InitExpansion,
+    primed: Option<env::ReadMark>,
 }
 
 /// A proof describes a walk that will run separately. A folded result
@@ -713,7 +731,7 @@ pub(crate) struct Spec<'a> {
     kept_domains: HashMap<ExprId, CanonValue>,
     /// Deterministic allocator of lexical frame identifiers for this specialization run
     frames: env::FrameAlloc,
-    argument_changes: Option<Vec<env::ArgumentChange>>,
+    changes: Option<Changes>,
     /// Stack of active dynamic primed-read recorders for nested cached local evaluations
     primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
@@ -756,7 +774,7 @@ pub(crate) struct Spec<'a> {
     unlisted: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
-    regs: Option<BTreeMap<StartupRegister, Result<CanonValue, AdmissionError>>>,
+    regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
     /// The registers that hold an integer once Init is done, which Next may read at run time:
     /// Next writes only integers, so a read of one of these is an integer
     int_registers: BTreeSet<StartupRegister>,
@@ -812,7 +830,7 @@ impl<'a> Spec<'a> {
             held: HashMap::new(),
             fixed: HashMap::new(),
             frames: env::FrameAlloc::default(),
-            argument_changes: None,
+            changes: None,
             primed_reads: Vec::new(),
             names: vec![Vec::new()],
             joined: 0,
@@ -1039,32 +1057,66 @@ impl<'a> Spec<'a> {
     }
 
     fn mark(&mut self) -> SpecMark {
-        let outer = self.argument_changes.as_ref().map(Vec::len);
-        self.argument_changes.get_or_insert_default();
+        let outer = self.changes.as_ref().map(|log| log.arguments.len());
+        let log = self.changes.get_or_insert_default();
         SpecMark {
             core: self.b.mark(),
             outer,
+            registers: log.registers.len(),
+            held: log.held.len(),
+            branches: log.branches.len(),
+            joined: self.joined,
+            init_reads: self.init_reads,
+            init_expansion: self.init_expansion,
+            primed: self.primed_reads.last().map(env::PrimedReads::mark),
         }
     }
 
     /// Keep the changes visible to any enclosing trial
     fn keep(&mut self, mark: SpecMark) {
         if mark.outer.is_none() {
-            self.argument_changes = None;
+            self.changes = None;
         }
     }
 
     /// The folded value survives, but none of its temporaries can dominate later uses
     fn discard_code(&mut self, mark: SpecMark) {
         self.b.rewind(mark.core);
-        self.held.retain(|t, _| (t.0 as usize) < mark.core.temps());
+        self.joined = mark.joined;
+        self.init_expansion = mark.init_expansion;
+        let log = self.changes.as_mut().expect("active mark");
+        for (key, previous) in log.registers.drain(mark.registers..).rev() {
+            let regs = self.regs.as_mut().expect("Init register write");
+            if let Some(value) = previous {
+                regs.insert(key, value);
+            } else {
+                regs.remove(&key);
+            }
+        }
+        for (t, previous) in log.held.drain(mark.held..).rev() {
+            if let Some(shape) = previous {
+                self.held.insert(t, shape);
+            } else {
+                self.held.remove(&t);
+            }
+        }
+        for id in log.branches.drain(mark.branches..) {
+            self.branching.remove(&id);
+        }
         self.keep(mark);
     }
 
     /// Undo the discarded walk, including reads through aliases in enclosing scopes
     fn forget(&mut self, mark: SpecMark) {
-        let changes = self.argument_changes.as_mut().expect("active mark");
-        for change in changes.drain(mark.outer.unwrap_or(0)..).rev() {
+        self.init_reads = mark.init_reads;
+        if let Some(reads) = mark.primed {
+            self.primed_reads
+                .last_mut()
+                .expect("active recorder")
+                .rewind(reads);
+        }
+        let log = self.changes.as_mut().expect("active mark");
+        for change in log.arguments.drain(mark.outer.unwrap_or(0)..).rev() {
             change.undo();
         }
         self.discard_code(mark);
@@ -1673,5 +1725,88 @@ pub(crate) fn static_str(v: &CanonValue) -> Option<String> {
     match v.node() {
         Node::Str(s) => Some(Reader.str_text(s).to_owned()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{CompileOptions, CompileRequest, CompileTarget, schema};
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    #[test]
+    fn a_discarded_outer_trial_undoes_inner_register_reads_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("NestedWrites.tla");
+        let cfg = path.with_extension("cfg");
+        std::fs::write(
+            &path,
+            r"---- MODULE NestedWrites ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == TLCSet(1, 1) /\ TLCSet(2, TLCGet(1)) /\ x = TLCGet(2)
+Next == UNCHANGED x
+Inv == x = 1
+====",
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .unwrap();
+        let snapshot = startup(
+            &path,
+            &cfg,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| match outcome {
+                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
+                StartupOutcome::Settled(_) => panic!("expected a search"),
+            },
+        )
+        .unwrap();
+        for grant in [EffectGrant::Runtime, EffectGrant::Denied] {
+            let input = snapshot
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(grant)))
+                .unwrap();
+            let layout =
+                schema::infer_schema(analysis::analyze(&input, CompileOptions::default()).unwrap())
+                    .unwrap();
+            let polls = control::PollState::default();
+            let control = Polling::new(&control::Unbounded, &polls);
+            let facts = layout.program();
+            let mut s = Spec::new(facts, layout.plan(), InitExpansion::Standard, control);
+            s.regs = Some(input.startup.registers.iter().cloned().collect());
+            let before = s.regs.clone();
+            let st = St {
+                mode: Mode::Init,
+                primed: vec![None],
+            };
+            if grant == EffectGrant::Denied {
+                assert!(matches!(
+                    s.action_root(facts.search.init, &None, st),
+                    Err(Halt::Decline(_))
+                ));
+            } else {
+                let result = s
+                    .init_trial(|s| {
+                        let kept = s.init_trial(|s| {
+                            s.action_root(facts.search.init, &None, st).map(Some)
+                        })?;
+                        assert!(kept.is_some() && s.init_reads);
+                        let regs = s.regs.as_ref().unwrap();
+                        for index in [1, 2] {
+                            let value = regs[&StartupRegister::Index(index)].as_ref().unwrap();
+                            assert!(matches!(value.node(), Node::Int(1)));
+                        }
+                        Ok(None::<Action>)
+                    })
+                    .unwrap();
+                assert!(result.is_none());
+            }
+            assert_eq!(s.regs, before);
+            assert!(!s.init_reads);
+        }
     }
 }

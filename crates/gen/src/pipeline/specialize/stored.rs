@@ -317,7 +317,12 @@ impl Spec<'_> {
     /// Records that every value of the temporary `t` belongs to `shape`
     pub(super) fn holds(&mut self, t: TempId, shape: ShapeId) {
         if shape != Shapes::DYNAMIC {
-            self.held.insert(t, shape);
+            let previous = self.held.insert(t, shape);
+            if previous != Some(shape)
+                && let Some(log) = &mut self.changes
+            {
+                log.held.push((t, previous));
+            }
         }
     }
 

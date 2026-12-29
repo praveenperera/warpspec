@@ -109,7 +109,11 @@ impl<'a> Spec<'a> {
             Ok(_) | Err(Halt::Fails(_) | Halt::Decline(_)) => {}
         }
         self.forget(mark);
-        self.branching.insert(e.id());
+        if self.branching.insert(e.id())
+            && let Some(log) = &mut self.changes
+        {
+            log.branches.push(e.id());
+        }
         Ok(None)
     }
 

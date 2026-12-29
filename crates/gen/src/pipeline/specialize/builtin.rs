@@ -1039,9 +1039,17 @@ impl<'a> Spec<'a> {
             return unsupported("TLCSet in an invariant, a PROPERTY or the VIEW");
         }
         let reg = self.register(&key)?;
-        match (&mut self.regs, &value) {
-            (Some(regs), CoreVal::Static(v)) => {
-                regs.insert(reg.clone(), Ok(v.clone()));
+        match (&self.regs, &value) {
+            (Some(_), CoreVal::Static(v)) => {
+                self.effect(Effect::WriteRegister {
+                    key: reg.clone(),
+                    value: value.clone(),
+                })?;
+                let regs = self.regs.as_mut().expect("Init register write");
+                let previous = regs.insert(reg.clone(), Ok(v.clone()));
+                if let Some(log) = &mut self.changes {
+                    log.registers.push((reg, previous));
+                }
             }
             (Some(_), CoreVal::Dynamic(..)) => {
                 return unsupported("TLCSet in Init of a value known only at run time");
@@ -1054,9 +1062,8 @@ impl<'a> Spec<'a> {
                     why: "TLCSet in Next of a value that is no integer".into(),
                 }));
             }
-            (None, _) => {}
+            (None, _) => self.effect(Effect::WriteRegister { key: reg, value })?,
         }
-        self.effect(Effect::WriteRegister { key: reg, value })?;
         Ok(self.bool(true))
     }
 

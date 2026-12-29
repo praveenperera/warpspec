@@ -1293,6 +1293,66 @@ Next == UNCHANGED x",
 }
 
 #[test]
+fn unreachable_writes_leave_every_initial_row_at_the_startup_value() {
+    let case = Case {
+        name: "DiscardedRegWritePass",
+        body: r"VARIABLES x, y
+ASSUME TLCSet(1, 0)
+Init == x \in 1..257 /\ (IF x = 0 THEN TLCSet(1, 1) ELSE TRUE) /\ y = TLCGet(1)
+Next == UNCHANGED <<x, y>>
+Inv == y = 1",
+        cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    };
+    for grant in [EffectGrant::Denied, EffectGrant::Runtime] {
+        let target = CompileTarget::Cpu(grant);
+        let init = evidence(&case, target).unwrap();
+        assert_eq!(init.end, InitEnd::Complete);
+        assert!(init.start.is_empty());
+        assert_eq!(init.generated, 257);
+        assert_eq!(init.distinct(), 257);
+        let pkg = package(&case, target).unwrap();
+        let mut rows = init.words.chunks_exact(init.state_words);
+        for x in 1..=257 {
+            let row = rows.next().unwrap();
+            let values = [0, 1].map(|i| pkg.layout().decode_var(row, i).unwrap());
+            assert_eq!(values, [x, 0].map(warpspec_trace::Val::Int));
+        }
+        assert_eq!(rows.next(), None);
+    }
+}
+
+#[test]
+fn unreachable_register_reads_allow_runtime_effects_in_next() {
+    for case in [
+        Case {
+            name: "DiscardedRead",
+            body: r"VARIABLES x, y
+ASSUME TLCSet(1, 0)
+Init == x \in 1..257 /\ y = IF x = 0 THEN TLCGet(1) ELSE 0
+Next == TLCSet(1, 1) /\ UNCHANGED <<x, y>>
+Inv == y = 0",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+        },
+        Case {
+            name: "DeadConstraint",
+            body: r"VARIABLES x, y
+ASSUME TLCSet(1, 0)
+Init == x \in 1..257 /\ y = 0
+Keep == IF x = 0 THEN TLCGet(1) = 0 ELSE TRUE
+Next == PrintT(x) /\ FALSE /\ UNCHANGED <<x, y>>
+Inv == y = 0",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE",
+        },
+    ] {
+        let pkg = package(&case, CompileTarget::Cpu(EffectGrant::Runtime)).unwrap();
+        let meta = &pkg.lir().unwrap().meta;
+        assert!(meta.runtime);
+        assert_eq!(meta.init_generated, 257);
+        assert!(!meta.recovery.as_ref().unwrap().init_reads);
+    }
+}
+
+#[test]
 fn a_folded_register_read_prevents_shared_expansion() {
     let case = Case {
         name: "ReadRegister",
