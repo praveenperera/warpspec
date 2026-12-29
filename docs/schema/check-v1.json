@@ -35,7 +35,7 @@
     },
     "cpu_backend": {
       "enum": ["jit", "interp", "c", "rustc", null],
-      "description": "What ran a CPU check: a compiled model, or the tier-0 interpreter (interp)"
+      "description": "What ran a CPU check: jit, rustc or the interpreter (interp). The value c is retained for schema v1 compatibility with pre-v0.3 reports."
     },
     "threads": { "type": ["integer", "null"], "minimum": 1, "description": "The CPU threads that searched. The interpreter searches on one, whatever --threads asks, where a spec needs TLC's order on one worker" },
     "workers_ran": { "type": "integer", "minimum": 1, "description": "Most workers that took work in the same search batch, or one for serial execution. Absent when not measured" },
@@ -183,7 +183,7 @@
               "location": { "type": "string", "description": "Where its definition is, as TLC names it" },
               "outcome": {
                 "enum": ["true", "false", "failed", "failed_at_init", "refused", "unknown"],
-                "description": "failed: evaluating it raised an error, as TLC's would (for a _POSSIBLE predicate, on a state the search met, where TLC stops its search with that error); failed_at_init: a _POSSIBLE predicate's evaluation raised an error on an initial state, which is the check's error (possible_evaluation); refused: warpspec cannot evaluate it; unknown: for a _POSSIBLE predicate, whether TLC's evaluation of it succeeded up to where the check stopped is not known, so the check stops"
+                "description": "v0.5.0 emits true when the check held, false when it did not, failed when evaluation raised an error, or refused when warpspec could not evaluate it. Schema v1 also accepts failed_at_init for a historical _POSSIBLE error on an initial state and unknown when the result was unresolved."
               },
               "message": { "type": ["string", "null"], "description": "Why it failed or was refused" }
             }
@@ -264,7 +264,7 @@
       }
     },
     "auto_widen": {
-      "description": "What adaptive re-layout did: null when the check never widened its layout and had no reason to report for not widening",
+      "description": "Retained for schema v1 compatibility. Always null in v0.5.0 because the compiled layout is chosen once before search.",
       "oneOf": [
         { "type": "null" },
         {
@@ -273,7 +273,7 @@
           "properties": {
             "steps": {
               "type": "array",
-              "description": "Each rerun with a wider layout, in order",
+              "description": "In older reports, each rerun with a wider layout, in order",
               "items": {
                 "type": "object",
                 "required": ["cause", "action", "from", "to"],
@@ -477,7 +477,8 @@
             "action_property_evaluation", "liveness_assert", "liveness_evaluation",
             "property_evaluation", "temporal_evaluation", "spec_evaluation",
             "invariant_level", "tautology"
-          ]
+          ],
+          "description": "possible_evaluation is historical and retained for schema v1 compatibility. v0.5.0 does not emit it."
         },
         "invariant": { "type": ["string", "null"], "description": "evaluation and int errors in an invariant, and invariant_level: the INVARIANT; temporal_evaluation on an initial state: the predicate that raised" },
         "action": { "type": ["string", "null"], "description": "int_overflow and int_error at next, assert, next_evaluation, composed_evaluation and incomplete_successor: the action whose successor failed, when known" },
@@ -494,7 +495,7 @@
       }
     },
     "encoding_limit": {
-      "description": "A value fell outside warpspec's state encoding where no wider layout the check tried holds it, or TLC may hold it in a form or meet it in an order warpspec does not know: a limit of warpspec's own, which TLC does not have, so the check stops (result stopped, exit 1) with no verdict of TLC's",
+      "description": "A compiled layout or encoding limit prevented the check from giving a verdict (result stopped, exit 1).",
       "type": "object",
       "required": ["kind", "invariant", "message", "hint", "cause"],
       "properties": {
@@ -503,7 +504,7 @@
         "action": { "type": ["string", "null"], "description": "The action whose successor held the value, when a successor did and the trace names it" },
         "atom": { "type": "string", "description": "The temporal PROPERTY's or fairness condition's part whose evaluation built the value, when a liveness check did" },
         "cause": {
-          "description": "The overflow's cause, as auto_widen names it, or null when it named none",
+          "description": "The cause of the encoding stop, or null when no cause was recorded",
           "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/widen_cause" }]
         },
         "message": { "type": "string" },
@@ -511,11 +512,14 @@
       }
     },
     "widen_cause": {
-      "description": "The reason a compiled check reached a limit. runtime_effect and invariant_effect identify an unsupported operation in a successor or invariant. int, seq_len, set_cap, limit, cut, value and fingerprint name the site (`at`) and its limit (`detail`). evaluation_error is an error TLC raises too. fork means a successor had more copies than the check counts. unknown means the run did not identify the overflow. same_level means an overflow occurred on the level where an invariant failed.",
+      "description": "The reason a compiled check reached a limit, also used by historical auto_widen reports.",
       "type": "object",
       "required": ["kind"],
       "properties": {
-        "kind": { "enum": ["int", "seq_len", "set_cap", "limit", "cut", "value", "fingerprint", "evaluation_error", "fork", "unknown", "same_level", "runtime_effect", "invariant_effect"] },
+        "kind": {
+          "enum": ["int", "seq_len", "set_cap", "limit", "cut", "value", "fingerprint", "evaluation_error", "fork", "unknown", "same_level", "runtime_effect", "invariant_effect"],
+          "description": "In v0.5.0, int, seq_len and set_cap mark a layout that exceeds a room budget. The at field names the variable (or \"VIEW\" for a VIEW layout stop). With limit, at gives the recorded encoding trap code. In both cases detail describes the limit. The fork value means a successor had more copies than the check can count. The other values are retained for schema v1 compatibility."
+        },
         "at": { "type": "string" },
         "detail": { "type": "string" }
       }

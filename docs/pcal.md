@@ -1,6 +1,6 @@
 # The Rust PlusCal translator
 
-`pcal/` is `warpspec-pcal`, a PlusCal translator written in Rust that needs no Java. It is a port of `pcal.trans` 1.12, the translator in the [TLA+ tools](https://github.com/tlaplus/tlaplus) (rev `40a7882`, the `tla2tools.jar` 2.0 build of 2026-11-28 that the oracle scripts use). The goal is to write exactly the text pcal.trans writes: the same translation, the same checksums and the same `.cfg`. `warpspec pcal` runs it.
+`crates/pcal/` is `warpspec-pcal`, a PlusCal translator written in Rust that needs no Java. It is a port of `pcal.trans` 1.12, the translator in the [TLA+ tools](https://github.com/tlaplus/tlaplus) (rev `40a7882`, the `tla2tools.jar` 2.0 build of 2026-11-28 that the oracle scripts use). The goal is to write exactly the text pcal.trans writes: the same translation, the same checksums and the same `.cfg`. `warpspec pcal` runs it.
 
 ## Using it
 
@@ -64,4 +64,4 @@ The `chksum(pcal)` in the `BEGIN TRANSLATION` line is the CRC-32 of pcal.trans's
 
 On 2026-12-03, against pcal.trans 1.12 from `tla2tools.jar` (rev `40a7882`), all 125 modules matched byte for byte. These were the 40 PlusCal modules in `corpus/examples` (`specs` holds none) and the 85 in the TLA+ tools' `test-model/pcal`, run as `--extra`. The oracle translates 124 of them, and both translators refuse the remaining one, `bug-05-12-10.tla`, with the same message. With `--sany --tlc --tlc-timeout 180`, SANY accepted both translations of 123 of them and rejected both of `DiningPhilosophers2.tla`, which TLC therefore never checked. TLC checked 96 to the same verdict and state counts. It stopped on 24 before checking, the same way for both translations, because their `.cfg` gives no value to a constant, and 3 (`BPConProof.tla`, `PConProof.tla` and `AddTwo.tla`) ran past the limit, as they did with 600 seconds. The results are in `results/pcal/parity.tsv`. A further 500 modules, made by blanking a line, deleting or doubling a token, or swapping two adjacent lines inside these algorithms, also matched byte for byte: 229 translated identically, and both translators refused 271 with the same message.
 
-`pcal/tests/` holds the tests that need no Java: small PlusCal modules with pcal.trans's output beside them, and, when the corpus is checked out, a manifest of the SHA-256 of pcal.trans's output for each corpus module that the port must reproduce.
+`crates/pcal/tests/` holds the tests that need no Java: small PlusCal modules with pcal.trans's output beside them, and, when the corpus is checked out, a manifest of the SHA-256 of pcal.trans's output for each corpus module that the port must reproduce.

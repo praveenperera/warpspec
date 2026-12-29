@@ -70,7 +70,7 @@ pub(crate) struct Gen {
     /// Limit the number of lowered temporaries, zero for no limit
     #[arg(long)]
     pub max_temps: Option<u64>,
-    /// Request extra sequence capacity (unsupported for inferred layouts)
+    /// Reserve one extra element in sequences capped by a constraint
     #[arg(long)]
     pub seq_cap_room: bool,
 }
