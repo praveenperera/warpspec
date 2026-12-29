@@ -9,7 +9,6 @@ use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Env, Frame, lookup};
-use crate::eval::function::apply;
 use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
 use crate::value::{self, Value};
@@ -71,6 +70,7 @@ pub(super) struct EntryHelper<'p> {
 
 pub(super) struct Activation<'p> {
     pub(super) helper: &'p Expr,
+    pub(super) binds: &'p [Bind],
     pub(super) sets: Vec<Value>,
 }
 
@@ -226,33 +226,61 @@ impl<'p> Machine<'p> {
             },
             None => self.recursive_function(owner_id, binds, cx)?,
         };
-        let key = self.eval(arg, env, cx)?;
-        self.check_function_key(&key, &sets)?;
+        let key = self.check_function_key(self.eval(arg, env, cx)?, binds, &sets)?;
         let (body, env) = function_entry(&op.body, None, Vec::new(), key, None)?;
         Ok(RecursiveEntry { body, env, state })
     }
 
-    fn check_function_key(&self, arg: &Value, sets: &[Value]) -> R<()> {
-        let budget = self.budget();
-        let in_dom = if sets.len() == 1 {
-            value::member(arg, &sets[0], budget)?
-        } else {
-            let mut ok = true;
-            for (j, s) in sets.iter().enumerate() {
-                let part = apply(arg, &Value::Int(j as i64 + 1), budget)?;
-                if !value::member(&part, s, budget)? {
-                    ok = false;
-                    break;
+    fn check_function_key(&self, arg: Value, binds: &[Bind], sets: &[Value]) -> R<Value> {
+        let outside = || {
+            self.evaluator_fault(format!(
+                "In applying a function, the argument {arg} is not in its domain"
+            ))
+        };
+        let pattern = || {
+            self.evaluator_fault(format!(
+                "In applying a function, the argument {arg} does not match its formal parameter"
+            ))
+        };
+        let check = |part: &Value, bind: &Bind, set: &Value| -> R<()> {
+            if !value::member(part, set, self.budget())? {
+                return Err(outside());
+            }
+            if bind.tuple {
+                match self.to_tuple(part)? {
+                    Some(items) if items.len() == bind.n as usize => {}
+                    Some(_) if binds.len() == 1 => {
+                        return Err(Fault::unsupported(
+                            "a tuple member of the wrong width makes a lazy function return Java null",
+                        ));
+                    }
+                    _ => return Err(pattern()),
                 }
             }
-            ok
+            Ok(())
         };
-        if !in_dom {
-            return Err(Fault::eval(format!(
-                "In applying a function, the argument {arg} is not in its domain"
+        if let ([bind], [set]) = (binds, sets) {
+            check(&arg, bind, set)?;
+            return Ok(arg);
+        }
+        let parts = self.to_tuple(&arg)?.ok_or_else(pattern)?;
+        if parts.len() > binds.len() {
+            return Err(Fault::unsupported(format!(
+                "applying a function of {} bounds at a tuple of length {}",
+                binds.len(),
+                parts.len()
             )));
         }
-        Ok(())
+        for (index, (bind, set)) in binds.iter().zip(sets).enumerate() {
+            let Some(part) = parts.get(index) else {
+                return Err(self.evaluator_fault(format!(
+                    "Index {index} out of bounds for length {}",
+                    parts.len()
+                )));
+            };
+            check(part, bind, set)?;
+        }
+        Ok(Value::tuple(parts))
     }
 
     pub(super) fn function_helper(
@@ -303,19 +331,30 @@ impl<'p> Machine<'p> {
         sets: &[Value],
     ) -> R<(&'p Expr, Env<'p>)> {
         if let Some(helper) = self.function_helper(body, inner, 0) {
-            let owns = |expr: &Expr| matches!(&expr.kind, ExprKind::FuncCons(_, entry) if std::ptr::eq(entry.as_ref(), body));
-            let own = match &helper.scope {
-                Some(frame) => frame
-                    .slots
-                    .iter()
-                    .any(|binding| matches!(binding, Binding::Let(owner, ..) if owns(&owner.body))),
-                None => self.prog.hir.ops.iter().any(|(_, owner)| owns(&owner.body)),
+            let binds_of = |expr: &'p Expr| match &expr.kind {
+                ExprKind::FuncCons(binds, entry) if std::ptr::eq(entry.as_ref(), body) => {
+                    Some(binds.as_slice())
+                }
+                _ => None,
             };
-            if own {
+            let binds = match &helper.scope {
+                Some(frame) => frame.slots.iter().find_map(|binding| match binding {
+                    Binding::Let(owner, ..) => binds_of(&owner.body),
+                    _ => None,
+                }),
+                None => self
+                    .prog
+                    .hir
+                    .ops
+                    .iter()
+                    .find_map(|(_, owner)| binds_of(&owner.body)),
+            };
+            if let Some(binds) = binds {
                 let (leading, _) = self.instance_args(&helper, body, inner)?;
                 let domain = helper.recursive.then(|| {
                     Rc::new(Activation {
                         helper: helper.body,
+                        binds,
                         sets: sets.to_vec(),
                     })
                 });
@@ -349,8 +388,8 @@ impl<'p> Machine<'p> {
                 }
             {
                 let (leading, arg) = self.instance_args(&helper, e, env)?;
-                let key = self.eval(arg, env, cx)?;
-                self.check_function_key(&key, &domain.sets)?;
+                let key =
+                    self.check_function_key(self.eval(arg, env, cx)?, domain.binds, &domain.sets)?;
                 let state = match &e.kind {
                     ExprKind::Call(id, _) => self
                         .prog
