@@ -533,7 +533,7 @@ pub struct Walks {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
-enum Suite {
+pub enum Suite {
     #[default]
     Default,
     Release,
@@ -1285,7 +1285,8 @@ impl Check<'_> {
         match CheckReport::parse(&process).map_err(fault)? {
             // the interpreter can keep a search on one worker to preserve evaluation order
             CheckReport::Ran(run)
-                if run.threads != self.threads && run.engine != CpuEngine::Interp =>
+                if run.threads != self.threads
+                    && !(run.engine == CpuEngine::Interp && run.threads.get() == 1) =>
             {
                 Err(Observed::Faulted(format!(
                     "it reports {} threads, not the {} asked for",
@@ -1499,15 +1500,23 @@ fn settle_runs(
 pub struct Limits {
     /// Fail when the median search or whole-process time passes this many times the baseline's,
     /// outside the spread of the runs
-    #[arg(long, default_value = "1.10", value_parser = ratio)]
+    #[arg(long, default_value_t = Limits::DEFAULT.max_search_ratio, value_parser = ratio)]
     pub max_search_ratio: f64,
     /// Fail when peak memory passes this many times the baseline's
-    #[arg(long, default_value = "1.10", value_parser = ratio)]
+    #[arg(long, default_value_t = Limits::DEFAULT.max_rss_ratio, value_parser = ratio)]
     pub max_rss_ratio: f64,
     /// Fail when a cold check spends this many times as long before its search, outside the
     /// spread of the runs
-    #[arg(long, default_value = "1.25", value_parser = ratio)]
+    #[arg(long, default_value_t = Limits::DEFAULT.max_compile_ratio, value_parser = ratio)]
     pub max_compile_ratio: f64,
+}
+
+impl Limits {
+    const DEFAULT: Self = Self {
+        max_search_ratio: 1.10,
+        max_rss_ratio: 1.10,
+        max_compile_ratio: 1.25,
+    };
 }
 
 fn ratio(text: &str) -> Result<f64, String> {
@@ -1531,8 +1540,12 @@ pub enum Metric {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateFailure {
+    MissingParallelBatches {
+        round: u32,
+    },
     /// The candidate reported parallel work but used fewer than two cores
     UnderusedCpu {
+        round: u32,
         cpu_s: f64,
         wall_s: f64,
         parallel_batches: u64,
@@ -1565,13 +1578,18 @@ pub enum GateFailure {
 impl fmt::Display for GateFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingParallelBatches { round } => write!(
+                f,
+                "warm round {round} with 4 threads did not report parallel_batches"
+            ),
             Self::UnderusedCpu {
+                round,
                 cpu_s,
                 wall_s,
                 parallel_batches,
             } => write!(
                 f,
-                "4 threads used {:.2} cores over {wall_s:.3} s with {parallel_batches} parallel batches",
+                "warm round {round} with 4 threads used {:.2} cores over {wall_s:.3} s with {parallel_batches} parallel batches",
                 cpu_s / wall_s
             ),
             Self::WrongAnswer {
@@ -1773,28 +1791,9 @@ fn excused(exception: Option<&str>, now: &EngineOutcome) -> bool {
 // ---------------------------------------------------------------------------------------------
 // `cargo xtask bench cli`
 
-/// Suite selection and configurable limits for ordinary comparisons
-#[derive(Debug, Args)]
-pub struct SuiteArgs {
-    /// The release suite enforces fixed limits and defaults to one and four workers
-    #[arg(long, value_enum, default_value = "default")]
-    suite: Suite,
-    #[command(flatten)]
-    limits: Limits,
-}
-
-impl From<Limits> for SuiteArgs {
-    fn from(limits: Limits) -> Self {
-        Self {
-            suite: Suite::Default,
-            limits,
-        }
-    }
-}
-
 /// `cargo xtask bench cli`
 #[derive(Debug, Args)]
-pub struct CliBenchArgs<L: Args = SuiteArgs> {
+pub struct CliBenchArgs {
     #[command(flatten)]
     pub baseline: BaselineArgs,
     /// The `warpspec` binary to test [default: this checkout's target/release/warpspec]
@@ -1803,6 +1802,9 @@ pub struct CliBenchArgs<L: Args = SuiteArgs> {
     /// Run only these comma-separated cases
     #[arg(long = "case", value_name = "NAME", value_delimiter = ',')]
     pub cases: Vec<String>,
+    /// The release suite enforces fixed limits and defaults to one and four workers
+    #[arg(long, value_enum, default_value = "default")]
+    pub suite: Suite,
     /// Run only the small set that pull requests run
     #[arg(long)]
     pub quick: bool,
@@ -1830,14 +1832,14 @@ pub struct CliBenchArgs<L: Args = SuiteArgs> {
     #[arg(long, default_value_t = 600)]
     pub idle_wait: u64,
     #[command(flatten)]
-    pub limits: L,
+    pub limits: Option<Limits>,
     /// Where the measurements go [default: target/bench-cli/report.json]
     #[arg(long)]
     pub json_out: Option<PathBuf>,
     /// Enforce the default suite's limits. The release suite always enforces its limits
     #[arg(long)]
     pub gate: bool,
-    /// Allow `--gate` to proceed even when the host load exceeds the idle threshold (debugging only)
+    /// Allow a comparison on a busy host (debugging only)
     #[arg(long)]
     pub allow_busy: bool,
 }
@@ -1946,14 +1948,14 @@ pub fn finish_after_run(
         } => {
             if failed > 0 {
                 bail!(
-                    "refusing --gate verdict: {failed} case failure(s) occurred and host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
+                    "refusing a timing verdict: {failed} case failure(s) occurred and host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
                     before.load.three_text(),
                     after.load.three_text()
                 );
             }
 
             bail!(
-                "refusing --gate verdict: host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
+                "refusing a timing verdict: host became busy during the run (1-minute load after: {load_one:.2} >= {max_load:.2}, load before: {}, load after: {})",
                 before.load.three_text(),
                 after.load.three_text()
             );
@@ -1998,13 +2000,18 @@ impl ProcessSample {
         }
     }
 
-    fn cpu_failure(&self) -> Option<GateFailure> {
-        let batches = self.parallel_batches?;
-        (self.threads.get() == 4
-            && batches > 0
+    fn cpu_failure(&self, round: u32) -> Option<GateFailure> {
+        if self.threads.get() != 4 {
+            return None;
+        }
+        let Some(batches) = self.parallel_batches else {
+            return Some(GateFailure::MissingParallelBatches { round });
+        };
+        (batches > 0
             && self.wall > Duration::from_secs(1)
             && self.cpu.as_nanos() < self.wall.as_nanos() * u128::from(MIN_CORES))
         .then_some(GateFailure::UnderusedCpu {
+            round,
             cpu_s: self.cpu.as_secs_f64(),
             wall_s: self.wall.as_secs_f64(),
             parallel_batches: batches,
@@ -2015,6 +2022,7 @@ impl ProcessSample {
 #[derive(Debug, Serialize)]
 struct Sample {
     cache: CacheState,
+    round: u32,
     requested_threads: NonZeroU32,
     baseline: ProcessSample,
     candidate: ProcessSample,
@@ -2040,16 +2048,16 @@ pub fn run(root: &RepoRoot, args: CliBenchArgs) -> Result<()> {
 }
 
 /// Compares the candidate with the baseline on each case against `pre_gate`
-pub fn run_with_idle_gate<L: Args + Into<SuiteArgs>>(
-    root: &RepoRoot,
-    args: CliBenchArgs<L>,
-    pre_gate: IdleGate,
-) -> Result<()> {
-    let SuiteArgs { suite, limits } = args.limits.into();
+pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGate) -> Result<()> {
+    let suite = args.suite;
     let policy = match suite {
-        Suite::Default => Policy::Default(limits),
+        Suite::Default => Policy::Default(args.limits.unwrap_or(Limits::DEFAULT)),
         Suite::Release => {
             ensure!(!args.quick, "--quick cannot select the release suite");
+            ensure!(
+                args.limits.is_none(),
+                "--suite release has fixed limits and does not accept --max-*-ratio options"
+            );
             Policy::Release
         }
     };
@@ -2150,7 +2158,7 @@ pub fn run_with_idle_gate<L: Args + Into<SuiteArgs>>(
         } => {
             write_report(None, true, 0, &[])?;
             bail!(
-                "refusing --gate on a busy host before starting: 1-minute load {load_one:.2} >= {max_load:.2} (load {}; waited up to {} s); re-run on an idle host or pass --allow-busy for debugging",
+                "refusing a comparison on a busy host before starting: 1-minute load {load_one:.2} >= {max_load:.2} (load {}; waited up to {} s); re-run on an idle host or pass --allow-busy for debugging",
                 before.load.three_text(),
                 args.idle_wait
             );
@@ -2167,9 +2175,14 @@ pub fn run_with_idle_gate<L: Args + Into<SuiteArgs>>(
             .wrap_err_with(|| format!("case {}", case.name))?;
         let mut failures = judge_comparison(case, &outcome, policy);
         if suite == Suite::Release {
-            failures.extend(samples.iter().filter_map(|s| s.candidate.cpu_failure()));
+            failures.extend(
+                samples
+                    .iter()
+                    .filter(|s| matches!(s.cache, CacheState::Warm))
+                    .filter_map(|s| s.candidate.cpu_failure(s.round)),
+            );
         }
-        print_case(case, &outcome, &failures);
+        print_case(case, &outcome, &samples, &failures);
         failed += failures.len();
         rows.push(json!({"case": case.name.as_str(), "outcome": outcome, "samples": samples, "failures": failures}));
     }
@@ -2314,6 +2327,7 @@ impl CliBench {
         if let (Ok(baseline), Ok(candidate)) = (&observed.baseline, &observed.candidate) {
             samples.push(Sample {
                 cache,
+                round: round + 1,
                 requested_threads: threads,
                 baseline: ProcessSample::new(baseline),
                 candidate: ProcessSample::new(candidate),
@@ -2383,7 +2397,7 @@ fn spreads<T: Quantity>(
     })
 }
 
-fn print_case(case: &Case, outcome: &Comparison, failures: &[GateFailure]) {
+fn print_case(case: &Case, outcome: &Comparison, samples: &[Sample], failures: &[GateFailure]) {
     println!("\n{}", case.name);
     if let Comparison::Measured(r) = outcome {
         let time = |label: &str, p: &Pair<Spread<Duration>>| {
@@ -2417,7 +2431,9 @@ fn print_case(case: &Case, outcome: &Comparison, failures: &[GateFailure]) {
         }
 
         time("cold compile", &r.compile);
-        if case.jit_exception.is_some() {
+        if case.jit_exception.is_some()
+            && samples.iter().all(|s| s.candidate.engine == CpuEngine::Jit)
+        {
             println!("  runs on the JIT again: remove its exception");
         }
     }
@@ -2970,13 +2986,13 @@ mod tests {
             .args
         };
         let ordinary = parse(&["--quick"]);
-        assert_eq!(ordinary.limits.suite, Suite::Default);
+        assert_eq!(ordinary.suite, Suite::Default);
         assert_eq!(
             ordinary.threads.iter().map(|n| n.get()).collect::<Vec<_>>(),
             [1, 8]
         );
         let release = parse(&["--suite", "release"]);
-        assert_eq!(release.limits.suite, Suite::Release);
+        assert_eq!(release.suite, Suite::Release);
         assert_eq!(
             release.threads.iter().map(|n| n.get()).collect::<Vec<_>>(),
             [1, 4]
@@ -3066,11 +3082,12 @@ mod tests {
                 cpu: Duration::from_millis(cpu_ms),
                 peak_rss_bytes: 1234,
             }
-            .cpu_failure()
+            .cpu_failure(2)
         };
         assert_eq!(
             check(4, Some(3), 1001, 2001),
             Some(GateFailure::UnderusedCpu {
+                round: 2,
                 cpu_s: 2.001,
                 wall_s: 1.001,
                 parallel_batches: 3,
@@ -3080,7 +3097,11 @@ mod tests {
         assert_eq!(check(4, Some(3), 1001, 2002), None);
         assert_eq!(check(4, Some(3), 1001, 3000), None);
         assert_eq!(check(4, Some(0), 1001, 1000), None);
-        assert_eq!(check(4, None, 1001, 1000), None);
+        assert_eq!(
+            check(4, None, 1000, 1000),
+            Some(GateFailure::MissingParallelBatches { round: 2 })
+        );
+        assert_eq!(check(1, None, 1001, 1000), None);
         assert_eq!(check(1, Some(3), 1001, 1000), None);
     }
 

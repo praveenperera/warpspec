@@ -293,16 +293,16 @@ cargo xtask bench cli --baseline v0.4.0/warpspec --suite release
 
 This command runs `ReadersWriters`, `MCPaxosSmall`, `PConProof`, `MCDisruptor_SPMC`, `MCbtree`, `EWD840` with N = 7, `MCKVSSafetyMedium`, `ElevatorSafetySmall` and `MCKVsnap`. The default suite and `--quick` exclude these cases. Use `--suite release --case EWD840` to isolate one case.
 
-The release suite uses one and four workers by default. It requests the JIT except for `MCKVsnap`, which uses automatic CPU selection because v0.4.0 runs it on the interpreter. Both binaries must give the expected answer, including the exit code, distinct states, generated states and depth. The release suite enforces four fixed rules even without `--gate`. The ordinary ratio options and spread test do not apply.
+The release suite uses one and four workers by default. It requests the JIT except for `MCKVsnap`, which uses automatic CPU selection because v0.4.0 runs it on the interpreter. Both binaries must give the expected answer, including the exit code, distinct states, generated states and depth. The release suite enforces four fixed rules even without `--gate`. It rejects `--quick` and `--max-*-ratio` options and skips the ordinary spread test.
 
 1. If the baseline uses the JIT, the candidate must also use it. A `[[jit_exception]]` with the exact `cfg` path and a nonempty `reason` can permit a fallback or stop. It cannot excuse a wrong answer, crash or timeout.
 2. At each worker count, the median warm process time fails if it exceeds 1.25 times the baseline and increases by at least 0.1 s.
 3. At each worker count, the median warm peak RSS fails if it exceeds 1.5 times the baseline and increases by at least 20 MB (20,000,000 bytes).
-4. Each four-worker candidate run with `parallel_batches > 0` and more than one second of wall time must use at least two effective cores. Divide that run's CPU time by its wall time. This applies to cold and warm checks.
+4. Each warm candidate run that uses four workers must report `parallel_batches`. If the count is positive and wall time exceeds one second, the run must use at least two effective cores. Divide the process's user and system CPU time combined by its wall time. Older baselines can omit the count.
 
-The command exits with an error on failure. Each case's `samples` in `target/bench-cli/report.json` records the requested and actual worker counts, engine, parallel batches, CPU seconds, wall seconds and peak RSS in bytes for both binaries. The interpreter can use one worker even when the command requests four.
+The command exits with an error on failure. Each case's `samples` in `target/bench-cli/report.json` records the cache state, round number, requested and actual worker counts, engine, parallel batches, CPU seconds, wall seconds and peak RSS in bytes for both binaries. The interpreter can use one worker even when the command requests four.
 
-Cold runs use the highest requested worker count. At each other count, a `priming` run fills the cache before timing starts. It must pass the answer, engine and CPU checks. It does not contribute to warm medians.
+Cold runs use the highest requested worker count. At each other count, a `priming` run fills the cache before warm measurements start. Cold and priming runs must pass the answer and engine checks. Their times can include single-threaded compilation, so the suite excludes them from the CPU check and warm medians.
 
 ### JIT coverage
 
