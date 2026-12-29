@@ -10,34 +10,55 @@
 //! turn a level's errors into the run's error, and an engine hands it states as packed words
 //! with their fingerprints
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 use std::collections::VecDeque;
+#[cfg(all(feature = "spill", any(unix, windows)))]
 use std::fs::{File, OpenOptions};
+#[cfg(all(feature = "spill", any(unix, windows)))]
 use std::io::{BufWriter, Write};
+#[cfg(all(feature = "spill", any(unix, windows)))]
 use std::path::{Path, PathBuf};
+#[cfg(all(feature = "spill", any(unix, windows)))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(feature = "spill", any(unix, windows)))]
 use std::time::Instant;
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 use serde_json::{Value, json};
+#[cfg(not(all(feature = "spill", any(unix, windows))))]
+use serde_json as _;
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 use self::pio::FileExt;
 use crate::cset;
+#[cfg(all(feature = "spill", any(unix, windows)))]
 use crate::packed::{self, Packer};
-use eyre::{Report, Result, bail, eyre};
+use eyre::Result;
+#[cfg(all(feature = "spill", any(unix, windows)))]
+use eyre::{Report, bail, eyre};
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 mod discoveries;
+#[cfg(all(feature = "spill", any(unix, windows)))]
 pub mod live_dirs;
+#[cfg(all(feature = "spill", any(unix, windows)))]
 mod pages;
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 pub use discoveries::{DiscoveryRuns, Entry, FindScratch};
+#[cfg(all(feature = "spill", any(unix, windows)))]
 pub use pages::Pages;
 
 /// Load past which the hot tier is flushed before a batch goes in; the compact set is designed
 /// for 0.9, so inserts below this rarely find their buckets full
+#[cfg(all(feature = "spill", any(unix, windows)))]
 const FLUSH_LOAD: f64 = 0.85;
 /// Keys a file run's fence index covers per entry: 4 KiB blocks, so a sparse batch reads a
 /// page per query and the index takes 1/512 of the run
+#[cfg(all(feature = "spill", any(unix, windows)))]
 const FENCE: usize = 512;
 /// Most fence blocks one read of a file run covers: 4 MiB
+#[cfg(all(feature = "spill", any(unix, windows)))]
 const READ_BLOCKS: usize = 1024;
 /// Least work, in items, worth a thread of its own
 const PER_THREAD: usize = 4096;
@@ -73,6 +94,7 @@ pub fn batch_len(w: usize, chunk: usize, ram: u64) -> usize {
 /// Positioned reads and writes, which take the offset with each call and so let the tier's
 /// threads share one file without a shared cursor. Unix has them in std; Windows has
 /// `seek_read` and `seek_write`, which may stop short, so they are looped here
+#[cfg(all(feature = "spill", any(unix, windows)))]
 mod pio {
     #[cfg(unix)]
     pub use std::os::unix::fs::FileExt;
@@ -129,6 +151,7 @@ mod pio {
 }
 
 /// Where the tier keeps what it spills, and how much of it may stay in host memory
+#[cfg(all(feature = "spill", any(unix, windows)))]
 #[derive(Clone, Debug)]
 pub struct Config {
     pub dir: PathBuf,
@@ -137,6 +160,7 @@ pub struct Config {
 }
 
 /// What `search` needs of the model, known at run time
+#[cfg(all(feature = "spill", any(unix, windows)))]
 pub struct Shape<'a> {
     /// Words a packed state takes
     pub w: usize,
@@ -160,6 +184,7 @@ pub struct Shape<'a> {
 }
 
 /// The totals a search reached, as the summaries report them
+#[cfg(all(feature = "spill", any(unix, windows)))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpillTotals {
     pub init: u64,
@@ -219,6 +244,7 @@ impl Counts {
         self.gen_in = self.gen_in.saturating_add(c.gen_in);
     }
 
+    #[cfg(all(feature = "spill", any(unix, windows)))]
     fn add(&mut self, c: Counts) {
         self.add_generated(c);
         self.expand.add(c.expand);
@@ -305,6 +331,7 @@ pub trait Engine {
 }
 
 /// Counters a spilling run reports
+#[cfg(all(feature = "spill", any(unix, windows)))]
 #[derive(Default, Debug)]
 struct Stats {
     flushes: u64,
@@ -322,11 +349,13 @@ struct Stats {
 }
 
 /// A sorted, duplicate-free array of fingerprints
+#[cfg(all(feature = "spill", any(unix, windows)))]
 struct Run {
     len: u64,
     at: Place,
 }
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 enum Place {
     Ram(Vec<u64>),
     /// An unlinked file and the first key of every `FENCE` keys
@@ -337,6 +366,7 @@ enum Place {
 }
 
 /// A frontier chunk: its states as one buffer of packed blocks (`Packer::into_bytes`)
+#[cfg(all(feature = "spill", any(unix, windows)))]
 enum Chunk {
     Ram { bytes: Vec<u8>, states: usize },
     /// This many bytes at this offset of the frontier's file
@@ -344,6 +374,7 @@ enum Chunk {
 }
 
 /// The spilled runs and frontier chunks, and the host memory they take
+#[cfg(all(feature = "spill", any(unix, windows)))]
 pub struct Store {
     /// A directory of this run's own inside `--spill`'s, removed on drop
     dir: PathBuf,
@@ -355,6 +386,7 @@ pub struct Store {
     stats: Stats,
 }
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 impl Drop for Store {
     fn drop(&mut self) {
         // every file is unlinked once written, so only the empty directory is left; Windows
@@ -379,6 +411,7 @@ pub fn as_bytes_mut(w: &mut [u64]) -> &mut [u8] {
 
 /// Creates a directory of the caller's own under `root`, `warpspec-spill-<pid>-<nanos>-<n>`,
 /// and lists it in [`live_dirs`], from which `warpspec` removes it when a signal ends the process
+#[cfg(all(feature = "spill", any(unix, windows)))]
 pub fn own_dir(root: &Path) -> std::io::Result<PathBuf> {
     // one search makes several at once, so the clock alone may not tell them apart
     static MADE: AtomicU64 = AtomicU64::new(0);
@@ -390,6 +423,7 @@ pub fn own_dir(root: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 impl Store {
     /// A store in a new directory of its own under `cfg.dir`, sorting and looking up across
     /// `threads`
@@ -637,6 +671,7 @@ impl Store {
 }
 
 /// A run being written: in memory with the bytes reserved for it, or to a file
+#[cfg(all(feature = "spill", any(unix, windows)))]
 enum Writer {
     Ram(Vec<u64>, u64),
     /// `bound` is the fence keys the budget holds for it
@@ -649,6 +684,7 @@ enum Writer {
     },
 }
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 impl Writer {
     /// Appends `k`, greater than every key before it
     fn push(&mut self, k: u64) -> Result<()> {
@@ -669,11 +705,13 @@ impl Writer {
 }
 
 /// Reads a run's keys in order
+#[cfg(all(feature = "spill", any(unix, windows)))]
 enum Reader<'a> {
     Ram { keys: &'a [u64], i: usize },
     File { file: &'a File, len: u64, at: u64, buf: Vec<u64>, i: usize, read: u64 },
 }
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 impl<'a> Reader<'a> {
     fn new(r: &'a Run) -> Self {
         match &r.at {
@@ -719,6 +757,7 @@ impl<'a> Reader<'a> {
     }
 }
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 impl Run {
     /// Sets `found[i]` where this run holds `q[i]`, skipping the queries already found; `q` is
     /// sorted and distinct. Returns the bytes read from its file
@@ -792,6 +831,7 @@ impl Run {
 
 /// The first index at or after `from` whose key is at least `x`, found by doubling steps and
 /// then a binary search, so a sorted sweep of queries costs O(q log(n / q))
+#[cfg(all(feature = "spill", any(unix, windows)))]
 fn gallop(keys: &[u64], from: usize, x: u64) -> usize {
     let (mut lo, mut hi, mut step) = (from, from, 1);
     while hi < keys.len() && keys[hi] < x {
@@ -805,6 +845,7 @@ fn gallop(keys: &[u64], from: usize, x: u64) -> usize {
 }
 
 /// A chunk's bytes from the frontier's file
+#[cfg(all(feature = "spill", any(unix, windows)))]
 fn read_chunk(file: &Option<(File, u64)>, at: u64, len: usize) -> Result<Vec<u8>> {
     let (f, _) = file.as_ref().expect("a chunk in a file has its frontier's file");
     let mut bytes = vec![0u8; len];
@@ -813,6 +854,7 @@ fn read_chunk(file: &Option<(File, u64)>, at: u64, len: usize) -> Result<Vec<u8>
 }
 
 /// The `states` states of `w` words each that `bytes`, a buffer of packed blocks, holds
+#[cfg(all(feature = "spill", any(unix, windows)))]
 fn unpack(bytes: &[u8], states: usize, w: usize) -> Vec<u64> {
     let cap = states.checked_mul(w).expect("unpacked frontier chunk exceeds addressable memory");
     let mut words = Vec::with_capacity(cap);
@@ -826,6 +868,7 @@ fn unpack(bytes: &[u8], states: usize, w: usize) -> Vec<u64> {
 /// which is written and read front to back. A chunk is packed (`crate::packed`) as its states
 /// come in, so the frontier takes a tenth or so of the states' `w` words in memory or on disk;
 /// the engine gets each chunk back as whole states
+#[cfg(all(feature = "spill", any(unix, windows)))]
 struct Frontier {
     w: usize,
     chunk: usize,
@@ -838,6 +881,7 @@ struct Frontier {
     states: u64,
 }
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 impl Frontier {
     fn new(w: usize, chunk: usize) -> Self {
         Self { w, chunk, open: Packer::new(w), open_states: 0, sealed: VecDeque::new(), file: None, states: 0 }
@@ -876,6 +920,7 @@ impl Frontier {
 }
 
 // keep the parallel scatter reachable with small inputs under the interpreter
+#[cfg(not(target_arch = "wasm32"))]
 const PAR_SORT_MIN: usize = if cfg!(all(test, miri)) { 64 } else { 1 << 16 };
 
 /// Sorts `v` across `threads`: one pass scatters it into 1,024 buckets by the top bits of
@@ -883,6 +928,21 @@ const PAR_SORT_MIN: usize = if cfg!(all(test, miri)) { 64 } else { 1 << 16 };
 /// return the same key on both passes (otherwise the scatter pass panics). Fingerprints are
 /// uniform, so the buckets are even
 pub fn par_sort<T: Copy + Ord + Send + Sync + Default>(v: &mut Vec<T>, top: impl Fn(&T) -> u64 + Sync, threads: usize) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (top, threads);
+        v.sort_unstable();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    par_sort_native(v, top, threads);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn par_sort_native<T: Copy + Ord + Send + Sync + Default>(
+    v: &mut Vec<T>,
+    top: impl Fn(&T) -> u64 + Sync,
+    threads: usize,
+) {
     const BITS: u32 = 10;
     const B: usize = 1 << BITS;
     let n = v.len();
@@ -978,8 +1038,10 @@ pub fn par_sort<T: Copy + Ord + Send + Sync + Default>(v: &mut Vec<T>, top: impl
     *v = out;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct SyncPtr<T>(*mut T);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T> SyncPtr<T> {
     fn get(&self) -> *mut T {
         self.0
@@ -987,6 +1049,7 @@ impl<T> SyncPtr<T> {
 }
 
 // SAFETY: the pointer is only written through at indices no two threads share
+#[cfg(not(target_arch = "wasm32"))]
 unsafe impl<T: Send> Sync for SyncPtr<T> {}
 
 /// Threads worth giving `n` items, at least `PER_THREAD` each
@@ -997,17 +1060,30 @@ pub fn workers(n: usize, threads: usize) -> usize {
 /// The keys of the hot tier's buckets `j0..j0 + n`, whose words `load` reads, decoded across
 /// `threads`
 pub fn decode(g: &cset::Geo, j0: u64, n: u64, load: impl Fn(u64) -> [u64; cset::WORDS] + Sync, threads: usize) -> Vec<u64> {
-    let part = n.div_ceil(workers((n * g.per as u64) as usize, threads) as u64).max(1);
-    let load = &load;
-    if part >= n {
-        let mut out = Vec::new();
-        for j in j0..j0 + n {
-            g.keys(j, &load(j), |k| out.push(k));
-        }
-
-        return out;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        decode_serial(g, j0, n, load)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    decode_parallel(g, j0, n, load, threads)
+}
 
+fn decode_serial(g: &cset::Geo, j0: u64, n: u64, load: impl Fn(u64) -> [u64; cset::WORDS]) -> Vec<u64> {
+    let mut out = Vec::new();
+    for j in j0..j0 + n {
+        g.keys(j, &load(j), |k| out.push(k));
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_parallel(g: &cset::Geo, j0: u64, n: u64, load: impl Fn(u64) -> [u64; cset::WORDS] + Sync, threads: usize) -> Vec<u64> {
+    let part = n.div_ceil(workers((n * g.per as u64) as usize, threads) as u64).max(1);
+    if part >= n {
+        return decode_serial(g, j0, n, load);
+    }
+    let load = &load;
     let pieces: Vec<Vec<u64>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..n)
             .step_by(part as usize)
@@ -1027,6 +1103,7 @@ pub fn decode(g: &cset::Geo, j0: u64, n: u64, load: impl Fn(u64) -> [u64; cset::
 }
 
 /// The level loop
+#[cfg(all(feature = "spill", any(unix, windows)))]
 struct Search<'e, E: Engine + ?Sized> {
     eng: &'e mut E,
     /// Words a state takes
@@ -1061,6 +1138,7 @@ struct Search<'e, E: Engine + ?Sized> {
 
 /// Runs the search of the model `shape` describes on `eng`, spilling through `cfg`, printing
 /// and reporting each level's time with `levels`; returns the totals and the tier's report
+#[cfg(all(feature = "spill", any(unix, windows)))]
 pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, threads: usize, levels: bool) -> Result<(SpillTotals, Value)> {
     let w = shape.w;
     let mut s = Search::new(eng, shape, Store::new(cfg, threads)?, cfg.ram, threads);
@@ -1078,6 +1156,7 @@ pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, thre
     s.finish(tot, cur)
 }
 
+#[cfg(all(feature = "spill", any(unix, windows)))]
 impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// A loop that reports no level times
     fn new(eng: &'e mut E, shape: &Shape<'e>, store: Store, ram: u64, threads: usize) -> Self {
@@ -1442,7 +1521,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "spill", any(unix, windows)))]
 mod tests {
     use std::collections::{BTreeSet, HashSet};
 
@@ -2205,5 +2284,15 @@ mod tests {
         let shape = Shape { w: 1, init: &[1, 2], init_generated: 2, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
         let err = search(&mut eng, &shape, &cfg, 1, false).expect_err("late fault must fail");
         assert_eq!(err.to_string(), "eval error");
+    }
+}
+
+#[cfg(test)]
+mod sort_tests {
+    #[test]
+    fn one_worker_sorts_without_bucketing() {
+        let mut values: Vec<_> = (0u64..1 << 17).rev().collect();
+        super::par_sort(&mut values, |_| panic!("serial sort uses Ord"), 1);
+        assert!(values.into_iter().eq(0..1 << 17));
     }
 }

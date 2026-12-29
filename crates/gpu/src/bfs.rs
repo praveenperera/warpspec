@@ -5,8 +5,13 @@
 //! overflow) and unified-memory Metal devices (double-buffered in-flight command buffers,
 //! volatile stop polling, and power-of-two table growth).
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use warpspec_abi::search_counts::WorkerStop;
@@ -14,7 +19,7 @@ use warpspec_lir::meta::{ChecksRefusal, InitCutoff, InitEmission, ModelMeta, Sto
 
 use crate::abi::{ERR_FRONTIER_FULL, ERR_TABLE_FULL, STOP_DONE, STOP_PAUSE, span_full};
 use crate::error::{CapacityKind, Inconsistency, SearchError};
-use crate::{LevelStop, Progress, Totals, level_stop};
+use crate::{Clock, DeviceLimits, LevelStop, Progress, Totals};
 
 /// Levels queued per batch by default.
 pub const BATCH: u32 = 16;
@@ -190,7 +195,7 @@ pub fn next(
     table_grow_at: u64,
 ) -> Next {
     let err = st.err;
-    if ctl.stopped == STOP_PAUSE {
+    if ctl.stopped == STOP_PAUSE && err == 0 {
         return Next::Grow {
             table: st.added >= table_grow_at,
             frontier: ctl.n >= front_at(frontier, max_frontier),
@@ -451,27 +456,544 @@ pub trait BfsDevice {
     ) -> Result<SymCommitResult, Self::Error>;
 }
 
-/// Runs the plain breadth-first search on `dev` for `meta` with `cfg`.
+/// Sizes for the visited table, each frontier, and ordered candidate staging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BfsBuffers {
+    pub slots: u64,
+    pub table_bytes: u64,
+    pub frontier: u64,
+    pub frontier_bytes: u64,
+    pub candidate_capacity: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LevelTiming {
+    pub depth: u64,
+    pub states: u64,
+    pub ms: f64,
+}
+
+#[derive(Debug)]
+pub enum BfsAction {
+    Initialize(BfsBuffers),
+    /// Release the old search buffers before attempting this allocation.
+    Restart(BfsBuffers),
+    Submit {
+        first_level: u64,
+        count: u64,
+        n_init: u64,
+        ordered: bool,
+        grow_at: u64,
+        front_at: u64,
+    },
+    /// Wait for the oldest submission.
+    Wait,
+    Poll,
+    Control,
+    Stats,
+    ProgressCounts(BfsControl),
+    /// Allocate a new table and rehash the already inserted fingerprints.
+    GrowTable {
+        slots: u64,
+        bytes: u64,
+        added: u64,
+    },
+    GrowFrontier {
+        states: u64,
+        bytes: u64,
+        current: usize,
+        kept: u64,
+    },
+    Resume {
+        control: BfsControl,
+        refill: bool,
+    },
+    EvalInit,
+    ExpandSpan {
+        current: usize,
+        offset: u64,
+        count: u64,
+    },
+    ReadCandidates(u64),
+    Commit {
+        next: usize,
+        base: u64,
+        winners: Rc<[u32]>,
+    },
+}
+
+#[derive(Debug)]
+pub enum BfsEvent {
+    Initialized(String),
+    Restarted(bool),
+    Submitted,
+    Waited(f64),
+    Polled(bool),
+    Control(BfsControl),
+    Stats(BfsStats),
+    ProgressCounts(u64, u64),
+    TableGrown(Option<(u64, f64)>),
+    FrontierGrown(Option<u64>),
+    Resumed,
+    InitEvaluated(Vec<u64>, Vec<u32>),
+    SpanExpanded(SymExpandResult, u64),
+    Candidates(Vec<u64>, Vec<u64>),
+    Committed(SymCommitResult),
+}
+
+#[derive(Debug)]
+pub enum BfsStep {
+    Action(BfsAction),
+    Finished(PlainOutcome),
+}
+
+#[derive(Default)]
+struct Exchange {
+    action: Option<BfsAction>,
+    event: Option<BfsEvent>,
+}
+
+type SearchFuture<'a> = Pin<Box<dyn Future<Output = Result<PlainOutcome, SearchError>> + 'a>>;
+
+/// Drives the BFS request/response protocol, with one outstanding action at a time.
+/// Each await in the search retains its continuation until the host replies to that action.
+pub struct BfsMachine<'a> {
+    exchange: Rc<RefCell<Exchange>>,
+    search: Option<SearchFuture<'a>>,
+}
+
+impl<'a> BfsMachine<'a> {
+    /// `clock` measures from the start of setup, including setup the host has already done.
+    /// `log` receives level timings. The optional progress hook is in `cfg`.
+    pub fn new(
+        meta: &'a ModelMeta,
+        mut cfg: PlainConfig,
+        limits: DeviceLimits,
+        clock: &'a impl Clock,
+        log: Option<&'a mut dyn FnMut(LevelTiming)>,
+    ) -> Result<(Self, BfsStep), SearchError> {
+        crate::search_checks(meta)?;
+        let row_bytes = (meta.words.max(1) as u64).saturating_mul(8);
+        let bytes = limits.storage_bytes();
+        let ordered = meta.needs_ordered_representatives();
+        let candidate_limit = (bytes / row_bytes).min(u64::from(u32::MAX));
+        cfg.max_slots = cfg.max_slots.min(MAX_SLOTS).min(bytes / 8);
+        cfg.max_frontier = cfg.max_frontier.min(bytes / row_bytes);
+        if cfg.slots == 0 || cfg.max_slots == 0 {
+            return Err(SearchError::Capacity("visited table does not fit".into()));
+        }
+        if cfg.max_frontier == 0
+            || meta.init_states() as u64 > cfg.max_frontier
+            || (ordered && candidate_limit < MIN_SYM_CANDS)
+        {
+            return Err(SearchError::CapacityLimit {
+                kind: CapacityKind::FrontierOverflow,
+                message: if meta.init_states() as u64 > cfg.max_frontier {
+                    "frontier smaller than Init".into()
+                } else {
+                    "frontier or ordered staging does not fit".into()
+                },
+            });
+        }
+        cfg.slots = cfg.slots.min(cfg.max_slots);
+        cfg.frontier = cfg.frontier.clamp(1, cfg.max_frontier);
+
+        let exchange = Rc::new(RefCell::new(Exchange::default()));
+        let io = BfsPort {
+            exchange: Rc::clone(&exchange),
+            row_bytes,
+            ordered,
+        };
+        let search = Box::pin(async move {
+            if ordered {
+                run_plain_ordered(&io, meta, &cfg, clock, log).await
+            } else {
+                run_unordered(&io, meta, &cfg, clock, log).await
+            }
+        });
+        let mut machine = Self {
+            exchange,
+            search: Some(search),
+        };
+        let first = machine.step()?;
+        Ok((machine, first))
+    }
+
+    pub fn advance(&mut self, event: BfsEvent) -> Result<BfsStep, SearchError> {
+        if self.search.is_none() {
+            return Err(SearchError::Stopped("BFS has already finished".into()));
+        }
+        self.exchange.borrow_mut().event = Some(event);
+        self.step()
+    }
+
+    fn step(&mut self) -> Result<BfsStep, SearchError> {
+        let mut context = Context::from_waker(Waker::noop());
+        match self
+            .search
+            .as_mut()
+            .expect("active BFS")
+            .as_mut()
+            .poll(&mut context)
+        {
+            Poll::Pending => Ok(BfsStep::Action(
+                self.exchange
+                    .borrow_mut()
+                    .action
+                    .take()
+                    .expect("BFS request"),
+            )),
+            Poll::Ready(result) => {
+                self.search = None;
+                result.map(BfsStep::Finished)
+            }
+        }
+    }
+}
+
+struct BfsPort {
+    exchange: Rc<RefCell<Exchange>>,
+    row_bytes: u64,
+    ordered: bool,
+}
+
+macro_rules! request {
+    ($io:expr, $action:expr, $response:pat => $result:expr) => {{
+        let $response = $io.exchange($action).await else {
+            return Err(SearchError::Stopped("unexpected BFS response".into()));
+        };
+        Ok::<_, SearchError>($result)
+    }};
+}
+
+impl BfsPort {
+    async fn exchange(&self, action: BfsAction) -> BfsEvent {
+        self.exchange.borrow_mut().action = Some(action);
+        poll_fn(|_| match self.exchange.borrow_mut().event.take() {
+            Some(event) => Poll::Ready(event),
+            None => Poll::Pending,
+        })
+        .await
+    }
+
+    fn buffers(&self, slots: u64, frontier: u64) -> BfsBuffers {
+        let candidate_capacity = if self.ordered {
+            frontier.max(MIN_SYM_CANDS).min(u64::from(u32::MAX))
+        } else {
+            0
+        };
+        BfsBuffers {
+            slots,
+            table_bytes: slots * 8,
+            frontier,
+            frontier_bytes: frontier * self.row_bytes,
+            candidate_capacity,
+        }
+    }
+
+    async fn initialize(&self, slots: u64, frontier: u64) -> Result<String, SearchError> {
+        request!(self, BfsAction::Initialize(self.buffers(slots, frontier)),
+            BfsEvent::Initialized(name) => name)
+    }
+
+    async fn restart(&self, slots: u64, from: u64, to: u64) -> Result<Option<u64>, SearchError> {
+        for frontier in growth_sizes(from, to) {
+            let allocated = request!(self, BfsAction::Restart(self.buffers(slots, frontier)),
+                BfsEvent::Restarted(allocated) => allocated)?;
+            if allocated {
+                return Ok(Some(frontier));
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_batch(
+        &self,
+        first_level: u64,
+        count: u64,
+        n_init: u64,
+        ordered: bool,
+        grow_at: u64,
+        front_at: u64,
+    ) -> Result<(), SearchError> {
+        request!(self, BfsAction::Submit { first_level, count, n_init, ordered, grow_at, front_at },
+            BfsEvent::Submitted => ())
+    }
+
+    async fn wait_batch(&self) -> Result<f64, SearchError> {
+        request!(self, BfsAction::Wait, BfsEvent::Waited(seconds) => seconds)
+    }
+
+    async fn poll_stopped(&self) -> Result<bool, SearchError> {
+        request!(self, BfsAction::Poll, BfsEvent::Polled(stopped) => stopped)
+    }
+
+    async fn read_control(&self) -> Result<BfsControl, SearchError> {
+        request!(self, BfsAction::Control, BfsEvent::Control(control) => control)
+    }
+
+    async fn read_stats(&self) -> Result<BfsStats, SearchError> {
+        request!(self, BfsAction::Stats, BfsEvent::Stats(stats) => stats)
+    }
+
+    async fn read_progress_counts(&self, control: BfsControl) -> Result<(u64, u64), SearchError> {
+        request!(self, BfsAction::ProgressCounts(control),
+            BfsEvent::ProgressCounts(generated, distinct) => (generated, distinct))
+    }
+
+    async fn grow_table(
+        &self,
+        from: u64,
+        slots: u64,
+        added: u64,
+    ) -> Result<Option<(u64, f64)>, SearchError> {
+        let grown = request!(self, BfsAction::GrowTable { slots, bytes: slots * 8, added },
+            BfsEvent::TableGrown(grown) => grown)?;
+        if grown.is_some_and(|(size, _)| !(from + 1..=slots).contains(&size)) {
+            return Err(SearchError::Stopped("invalid grown table size".into()));
+        }
+        Ok(grown)
+    }
+
+    async fn grow_frontier(
+        &self,
+        from: u64,
+        states: u64,
+        current: usize,
+        kept: u64,
+    ) -> Result<Option<u64>, SearchError> {
+        let grown = request!(self, BfsAction::GrowFrontier { states, bytes: states * self.row_bytes, current, kept },
+            BfsEvent::FrontierGrown(grown) => grown)?;
+        if grown.is_some_and(|size| !(from + 1..=states).contains(&size) || size < kept) {
+            return Err(SearchError::Stopped("invalid grown frontier size".into()));
+        }
+        Ok(grown)
+    }
+
+    async fn resume(&self, control: BfsControl, refill: bool) -> Result<(), SearchError> {
+        request!(self, BfsAction::Resume { control, refill }, BfsEvent::Resumed => ())
+    }
+
+    async fn level_stop(
+        &self,
+        meta: &ModelMeta,
+        depth: u64,
+        stop: Stop,
+    ) -> Result<Stop, SearchError> {
+        if crate::replay_seed(depth, stop)
+            && stop.err & (crate::abi::ERR_INVARIANT | crate::abi::ERR_ENCODING) != 0
+        {
+            let evidence = request!(self, BfsAction::EvalInit, BfsEvent::InitEvaluated(fps, codes) => (fps, codes))?;
+            crate::level_stop(meta, depth, stop, |_| Ok(evidence))
+        } else {
+            Ok(stop)
+        }
+    }
+
+    async fn sym_expand_span(
+        &self,
+        current: usize,
+        offset: u64,
+        count: u64,
+    ) -> Result<(SymExpandResult, u64), SearchError> {
+        request!(self, BfsAction::ExpandSpan { current, offset, count },
+            BfsEvent::SpanExpanded(expansion, capacity) => (expansion, capacity))
+    }
+
+    async fn sym_read_candidates(&self, n: u64) -> Result<(Vec<u64>, Vec<u64>), SearchError> {
+        request!(self, BfsAction::ReadCandidates(n), BfsEvent::Candidates(fps, keys) => (fps, keys))
+    }
+
+    async fn sym_commit_winners(
+        &self,
+        next: usize,
+        base: u64,
+        winners: &Rc<[u32]>,
+    ) -> Result<SymCommitResult, SearchError> {
+        request!(self, BfsAction::Commit { next, base, winners: Rc::clone(winners) },
+            BfsEvent::Committed(commit) => commit)
+    }
+}
+
+fn record_level(
+    out: &mut Vec<Value>,
+    log: &mut Option<&mut dyn FnMut(LevelTiming)>,
+    depth: u64,
+    states: u64,
+    ms: f64,
+) {
+    out.push(json!([depth, states, ms]));
+    if let Some(sink) = log {
+        sink(LevelTiming { depth, states, ms });
+    }
+}
+
+/// Runs the plain breadth-first search on a synchronous native backend.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_plain<D: BfsDevice>(
     dev: &D,
     meta: &ModelMeta,
     cfg: &PlainConfig,
-    t_setup: Instant,
+    t_setup: std::time::Instant,
 ) -> Result<PlainOutcome, D::Error> {
-    crate::search_checks(meta).map_err(|error| match error {
-        SearchError::Checks(refusal) => D::Error::from(refusal),
-        other => D::stopped_error(other.to_string()),
-    })?;
-    if meta.needs_ordered_representatives() {
-        return run_plain_ordered(dev, meta, cfg, t_setup);
+    run_with_clock(
+        dev,
+        meta,
+        cfg,
+        DeviceLimits::UNBOUNDED,
+        &crate::SystemClock::from_start(t_setup),
+        Some(&mut crate::print_level),
+    )
+}
+
+/// Drives the same BFS protocol with a synchronous device and caller-provided time and logging.
+pub fn run_with_clock<'a, D: BfsDevice>(
+    dev: &D,
+    meta: &'a ModelMeta,
+    cfg: &PlainConfig,
+    limits: DeviceLimits,
+    clock: &'a impl Clock,
+    log: Option<&'a mut dyn FnMut(LevelTiming)>,
+) -> Result<PlainOutcome, D::Error> {
+    fn backend_error<D: BfsDevice>(error: SearchError) -> D::Error {
+        match error {
+            SearchError::Init(error) => D::Error::from(error),
+            SearchError::Checks(error) => D::Error::from(error),
+            SearchError::CapacityLimit { kind, message } => D::capacity_limit_error(kind, message),
+            error @ (SearchError::Device(_)
+            | SearchError::Load(_)
+            | SearchError::Capacity(_)
+            | SearchError::Stopped(_)
+            | SearchError::Inconsistent(_)
+            | SearchError::OrderedRecord(_)) => D::stopped_error(error.to_string()),
+        }
     }
+
+    let (mut machine, mut step) =
+        BfsMachine::new(meta, *cfg, limits, clock, log).map_err(backend_error::<D>)?;
+    let mut state = None;
+    let mut queue = VecDeque::new();
+    loop {
+        let action = match step {
+            BfsStep::Action(action) => action,
+            BfsStep::Finished(outcome) => return Ok(outcome),
+        };
+        let event = match action {
+            BfsAction::Initialize(b) => {
+                state = Some(dev.init_state(b.slots, b.frontier, meta)?);
+                BfsEvent::Initialized(dev.device_name())
+            }
+            BfsAction::Restart(b) => {
+                drop(state.take());
+                state = match dev.init_state(b.slots, b.frontier, meta) {
+                    Ok(fresh) => Some(fresh),
+                    Err(error) if D::is_capacity_error(&error) => None,
+                    Err(error) => return Err(error),
+                };
+                BfsEvent::Restarted(state.is_some())
+            }
+            BfsAction::Submit {
+                first_level,
+                count,
+                n_init,
+                ordered,
+                grow_at,
+                front_at,
+            } => {
+                queue.push_back(dev.submit_batch(
+                    state.as_ref().expect("allocated BFS"),
+                    first_level,
+                    count,
+                    n_init,
+                    ordered,
+                    grow_at,
+                    front_at,
+                )?);
+                BfsEvent::Submitted
+            }
+            BfsAction::Wait => {
+                BfsEvent::Waited(dev.wait_batch(queue.pop_front().expect("submitted BFS batch"))?)
+            }
+            BfsAction::Poll => {
+                BfsEvent::Polled(dev.poll_stopped(state.as_ref().expect("allocated BFS"))?)
+            }
+            BfsAction::Control => {
+                BfsEvent::Control(dev.read_control(state.as_ref().expect("allocated BFS"))?)
+            }
+            BfsAction::Stats => {
+                BfsEvent::Stats(dev.read_stats(state.as_ref().expect("allocated BFS"))?)
+            }
+            BfsAction::ProgressCounts(control) => {
+                let (generated, distinct) =
+                    dev.read_progress_counts(state.as_ref().expect("allocated BFS"), &control)?;
+                BfsEvent::ProgressCounts(generated, distinct)
+            }
+            BfsAction::GrowTable {
+                slots,
+                bytes: _,
+                added,
+            } => BfsEvent::TableGrown(dev.grow_table(
+                state.as_mut().expect("allocated BFS"),
+                slots,
+                added,
+            )?),
+            BfsAction::GrowFrontier {
+                states,
+                bytes: _,
+                current,
+                kept,
+            } => BfsEvent::FrontierGrown(dev.grow_frontier(
+                state.as_mut().expect("allocated BFS"),
+                states,
+                current,
+                kept,
+            )?),
+            BfsAction::Resume { control, refill } => {
+                dev.resume(state.as_mut().expect("allocated BFS"), &control, refill)?;
+                BfsEvent::Resumed
+            }
+            BfsAction::EvalInit => {
+                let (fps, codes) = dev.eval_init(&meta.init)?;
+                BfsEvent::InitEvaluated(fps, codes)
+            }
+            BfsAction::ExpandSpan {
+                current,
+                offset,
+                count,
+            } => {
+                let allocated = state.as_mut().expect("allocated BFS");
+                let expanded = dev.sym_expand_span(allocated, current, offset, count)?;
+                BfsEvent::SpanExpanded(expanded, dev.sym_cand_cap(allocated))
+            }
+            BfsAction::ReadCandidates(n) => {
+                let (fps, keys) =
+                    dev.sym_read_candidates(state.as_ref().expect("allocated BFS"), n)?;
+                BfsEvent::Candidates(fps, keys)
+            }
+            BfsAction::Commit {
+                next,
+                base,
+                winners,
+            } => BfsEvent::Committed(dev.sym_commit_winners(
+                state.as_mut().expect("allocated BFS"),
+                next,
+                base,
+                &winners,
+            )?),
+        };
+        step = machine.advance(event).map_err(backend_error::<D>)?;
+    }
+}
+
+async fn run_unordered(
+    io: &BfsPort,
+    meta: &ModelMeta,
+    cfg: &PlainConfig,
+    clock: &impl Clock,
+    mut log: Option<&mut dyn FnMut(LevelTiming)>,
+) -> Result<PlainOutcome, SearchError> {
     let n_init = meta.init_states() as u64;
-    if n_init > cfg.max_frontier {
-        return Err(D::capacity_limit_error(
-            warpspec_abi::CapacityKind::FrontierOverflow,
-            "frontier smaller than Init".into(),
-        ));
-    }
     let init_only = meta.view_init_error;
     let per_batch = if cfg.levels || init_only {
         1
@@ -485,11 +1007,10 @@ pub fn run_plain<D: BfsDevice>(
     let mut frontier = cfg.frontier.max(n_init);
     let mut max_frontier = cfg.max_frontier;
 
-    let mut state = dev.init_state(slots, frontier, meta)?;
-    let setup_s = t_setup.elapsed().as_secs_f64();
-    let device = dev.device_name();
+    let device = io.initialize(slots, frontier).await?;
+    let setup_s = clock.now().as_secs_f64();
 
-    let start = Instant::now();
+    let start = clock.now();
     let mut gpu_s = 0.0;
     let mut per_level = Vec::new();
     let mut table_grows = Vec::new();
@@ -500,19 +1021,18 @@ pub fn run_plain<D: BfsDevice>(
     let init_distinct = n_init;
     let mut input: Option<(u64, u64)> = None;
 
-    let build_outcome = |dev: &D,
-                         c: &BfsControl,
-                         st: &BfsStats,
-                         init_distinct: u64,
-                         slots: u64,
-                         frontier: u64,
-                         gpu_s: f64,
-                         per_level: Vec<Value>,
-                         table_grows: Vec<Value>,
-                         frontier_grows: Vec<Value>,
-                         frontier_restarts: Vec<Value>,
-                         override_stop: Option<Stop>|
-     -> Result<PlainOutcome, D::Error> {
+    let build_outcome = async |c: &BfsControl,
+                               st: &BfsStats,
+                               init_distinct: u64,
+                               slots: u64,
+                               frontier: u64,
+                               gpu_s: f64,
+                               per_level: Vec<Value>,
+                               table_grows: Vec<Value>,
+                               frontier_grows: Vec<Value>,
+                               frontier_restarts: Vec<Value>,
+                               override_stop: Option<Stop>|
+           -> Result<PlainOutcome, SearchError> {
         let tot = Totals {
             init: init_distinct,
             // the seed kernel counts no generated states; Init's count comes from the model
@@ -525,19 +1045,17 @@ pub fn run_plain<D: BfsDevice>(
         let stop = match override_stop {
             Some(s) => Some(s),
             None if st.err == 0 => None,
-            None => Some(level_stop(
-                meta,
-                c.depth,
-                Stop::new(st.err, st.inv),
-                |init| dev.eval_init(init),
-            )?),
+            None => Some(
+                io.level_stop(meta, c.depth, Stop::new(st.err, st.inv))
+                    .await?,
+            ),
         };
         Ok(PlainOutcome {
             totals: tot,
             stop,
             device: device.clone(),
             setup_s,
-            seconds: start.elapsed().as_secs_f64(),
+            seconds: clock.elapsed_since(start).as_secs_f64(),
             gpu_s,
             slots,
             frontier,
@@ -552,42 +1070,40 @@ pub fn run_plain<D: BfsDevice>(
         let cur_grow_at = grow_at_load(slots, max_slots, cfg.grow_load);
         let cur_front_at = front_at(frontier, max_frontier);
 
-        let t_first = Instant::now();
-        let cb = dev.submit_batch(
-            &state,
+        let t_first = clock.now();
+        io.submit_batch(
             first_level,
             per_batch,
             n_init,
             false,
             cur_grow_at,
             cur_front_at,
-        )?;
-        let mut queued: VecDeque<(D::InFlight, Instant)> = VecDeque::from([(cb, t_first)]);
-        let mut next_level = first_level + per_batch;
-        let mut progress_due = Instant::now();
+        )
+        .await?;
+        let mut queued: VecDeque<Duration> = VecDeque::from([t_first]);
+        let mut next_level = first_level.saturating_add(per_batch);
+        let mut progress_due = clock.now();
         let mut last_ctl: Option<BfsControl> = None;
 
-        while let Some((front_cb, t_batch)) = queued.pop_front() {
-            let t_wait = Instant::now();
-            gpu_s += dev.wait_batch(front_cb)?;
+        while let Some(t_batch) = queued.pop_front() {
+            let t_wait = clock.now();
+            gpu_s += io.wait_batch().await?;
 
             if max_in_flight == 1 {
-                let c = dev.read_control(&state)?;
+                let c = io.read_control().await?;
                 if cfg.levels {
-                    let ms = t_batch.elapsed().as_secs_f64() * 1e3;
+                    let ms = clock.elapsed_since(t_batch).as_secs_f64() * 1e3;
                     if cfg.log_post_level {
-                        eprintln!("level {} states {} ms {ms:.3}", c.depth, c.n);
-                        per_level.push(json!([c.depth, c.n, ms]));
+                        record_level(&mut per_level, &mut log, c.depth, c.n, ms);
                     } else if let Some((depth, n)) = input {
-                        eprintln!("level {depth} states {n} ms {ms:.3}");
-                        per_level.push(json!([depth, n, ms]));
+                        record_level(&mut per_level, &mut log, depth, n, ms);
                     }
                 }
                 input = Some((c.depth, c.n));
                 if let Some(hook) = cfg.progress
                     && c.stopped != STOP_DONE
                 {
-                    let (gen_all, distinct) = dev.read_progress_counts(&state, &c)?;
+                    let (gen_all, distinct) = io.read_progress_counts(c).await?;
                     hook(
                         c.depth,
                         gen_all.saturating_add(meta.init_generated),
@@ -599,68 +1115,67 @@ pub fn run_plain<D: BfsDevice>(
                     last_ctl = Some(c);
                     break;
                 }
-                let t_next = Instant::now();
-                let cb = dev.submit_batch(
-                    &state,
+                let t_next = clock.now();
+                io.submit_batch(
                     next_level,
                     per_batch,
                     n_init,
                     false,
                     cur_grow_at,
                     cur_front_at,
-                )?;
-                next_level += per_batch;
-                queued.push_back((cb, t_next));
+                )
+                .await?;
+                next_level = next_level.saturating_add(per_batch);
+                queued.push_back(t_next);
             } else {
                 if cfg.levels {
-                    let c = dev.read_control(&state)?;
-                    let ms = t_wait.elapsed().as_secs_f64() * 1e3;
-                    eprintln!("level {} states {} ms {ms:.3}", c.depth, c.n);
-                    per_level.push(json!([c.depth, c.n, ms]));
+                    let c = io.read_control().await?;
+                    let ms = clock.elapsed_since(t_wait).as_secs_f64() * 1e3;
+                    record_level(&mut per_level, &mut log, c.depth, c.n, ms);
                 }
                 if let Some(hook) = cfg.progress
                     && queued.is_empty()
                 {
-                    let c = dev.read_control(&state)?;
-                    let (gen_all, distinct) = dev.read_progress_counts(&state, &c)?;
+                    let c = io.read_control().await?;
+                    let (gen_all, distinct) = io.read_progress_counts(c).await?;
                     hook(
                         c.depth,
                         gen_all.saturating_add(meta.init_generated),
                         distinct,
                         c.n,
                     );
-                    progress_due = Instant::now() + cfg.progress_every;
+                    progress_due = clock.now().saturating_add(cfg.progress_every);
                 }
-                if dev.poll_stopped(&state)? || init_only {
+                if io.poll_stopped().await? || init_only {
                     continue;
                 }
                 let depth = match (cfg.levels, cfg.progress) {
                     (true, _) => 1,
-                    (false, Some(_)) if Instant::now() >= progress_due => 1,
+                    (false, Some(_)) if clock.now() >= progress_due => 1,
                     (false, _) => max_in_flight,
                 };
                 while queued.len() < depth {
-                    let t_next = Instant::now();
-                    let cb = dev.submit_batch(
-                        &state,
+                    let t_next = clock.now();
+                    io.submit_batch(
                         next_level,
                         per_batch,
                         n_init,
                         false,
                         cur_grow_at,
                         cur_front_at,
-                    )?;
-                    next_level += per_batch;
-                    queued.push_back((cb, t_next));
+                    )
+                    .await?;
+                    next_level = next_level.saturating_add(per_batch);
+                    queued.push_back(t_next);
                 }
             }
         }
 
         let c = match last_ctl {
             Some(c) => c,
-            None => dev.read_control(&state)?,
+            None => io.read_control().await?,
         };
-        let st = dev.read_stats(&state)?;
+        let st = io.read_stats().await?;
 
         // Under a VIEW whose evaluation fails on an initial state, TLC checks Init and stops
         // unless Init failed an invariant or filled the table and seeds again into a larger one.
@@ -670,7 +1185,6 @@ pub fn run_plain<D: BfsDevice>(
                 distinct: st.added,
             };
             return build_outcome(
-                dev,
                 &c,
                 &st,
                 init_distinct,
@@ -682,10 +1196,11 @@ pub fn run_plain<D: BfsDevice>(
                 frontier_grows,
                 frontier_restarts,
                 Some(Stop::init_view(cut)),
-            );
+            )
+            .await;
         }
 
-        let t_grow = Instant::now();
+        let t_grow = clock.now();
         let was = (slots, frontier);
         let action = next(
             &c,
@@ -709,7 +1224,7 @@ pub fn run_plain<D: BfsDevice>(
             } => {
                 if grow_t {
                     let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                    match dev.grow_table(&mut state, target, st.added)? {
+                    match io.grow_table(slots, target, st.added).await? {
                         Some((to, g_s)) => {
                             gpu_s += g_s;
                             slots = to;
@@ -722,7 +1237,7 @@ pub fn run_plain<D: BfsDevice>(
                 if grow_f {
                     let target = grown_frontier(frontier, max_frontier);
                     let cur = (c.depth % 2) as usize;
-                    match dev.grow_frontier(&mut state, target, cur, c.n)? {
+                    match io.grow_frontier(frontier, target, cur, c.n).await? {
                         Some(to) => {
                             frontier = to;
                         }
@@ -731,21 +1246,20 @@ pub fn run_plain<D: BfsDevice>(
                         }
                     }
                 }
-                let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+                let ms = clock.elapsed_since(t_grow).as_secs_f64() * 1e3;
                 if slots != was.0 {
                     record_table_grow(&mut table_grows, was.0, slots, ms, false, cfg.log2_grows);
                 }
                 if frontier != was.1 {
                     frontier_grows.push(json!([was.1, frontier, ms]));
                 }
-                dev.resume(&mut state, &c, false)?;
+                io.resume(c, false).await?;
                 first_level = c.depth;
             }
             Next::Refill => {
                 let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                let Some((to, g_s)) = dev.grow_table(&mut state, target, st.added)? else {
+                let Some((to, g_s)) = io.grow_table(slots, target, st.added).await? else {
                     return build_outcome(
-                        dev,
                         &c,
                         &st,
                         init_distinct,
@@ -757,18 +1271,18 @@ pub fn run_plain<D: BfsDevice>(
                         frontier_grows,
                         frontier_restarts,
                         None,
-                    );
+                    )
+                    .await;
                 };
                 gpu_s += g_s;
                 slots = to;
-                let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+                let ms = clock.elapsed_since(t_grow).as_secs_f64() * 1e3;
                 record_table_grow(&mut table_grows, was.0, slots, ms, true, cfg.log2_grows);
-                dev.resume(&mut state, &c, true)?;
+                io.resume(c, true).await?;
                 first_level = c.depth;
             }
             Next::Restart => {
                 let full = build_outcome(
-                    dev,
                     &c,
                     &st,
                     init_distinct,
@@ -780,31 +1294,23 @@ pub fn run_plain<D: BfsDevice>(
                     frontier_grows.clone(),
                     frontier_restarts.clone(),
                     None,
-                )?;
+                )
+                .await?;
                 let from = frontier;
                 let to = grown_frontier(from, max_frontier);
                 // Free the old buffers before allocating the larger pair.
-                drop(state);
-                let fit = first_fit(growth_sizes(from, to), |f| {
-                    match dev.init_state(slots, f, meta) {
-                        Ok(s) => Ok(Some(s)),
-                        Err(e) if D::is_capacity_error(&e) => Ok(None),
-                        Err(e) => Err(e),
-                    }
-                })?;
-                let Some((f, fresh)) = fit else {
+                let Some(f) = io.restart(slots, from, to).await? else {
                     return Ok(full);
                 };
-                state = fresh;
+
                 frontier = f;
-                let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+                let ms = clock.elapsed_since(t_grow).as_secs_f64() * 1e3;
                 frontier_restarts.push(json!([from, f, ms]));
                 first_level = 0;
                 input = None;
             }
             Next::Done => {
                 return build_outcome(
-                    dev,
                     &c,
                     &st,
                     init_distinct,
@@ -816,7 +1322,8 @@ pub fn run_plain<D: BfsDevice>(
                     frontier_grows,
                     frontier_restarts,
                     None,
-                );
+                )
+                .await;
             }
         }
     }
@@ -842,19 +1349,14 @@ fn record_table_grow(out: &mut Vec<Value>, from: u64, to: u64, ms: f64, forced: 
 /// selects per-fingerprint winners by minimum `(parent_idx, succ_ord)` via
 /// [`crate::symmetry::select_winners`], and commits winners in exact `(parent_idx, succ_ord)`
 /// order into the visited table and next frontier.
-fn run_plain_ordered<D: BfsDevice>(
-    dev: &D,
+async fn run_plain_ordered(
+    io: &BfsPort,
     meta: &ModelMeta,
     cfg: &PlainConfig,
-    t_setup: Instant,
-) -> Result<PlainOutcome, D::Error> {
+    clock: &impl Clock,
+    mut log: Option<&mut dyn FnMut(LevelTiming)>,
+) -> Result<PlainOutcome, SearchError> {
     let n_init = meta.init_states() as u64;
-    if n_init > cfg.max_frontier {
-        return Err(D::capacity_limit_error(
-            warpspec_abi::CapacityKind::FrontierOverflow,
-            "frontier smaller than Init".into(),
-        ));
-    }
     let init_only = meta.view_init_error;
 
     let mut slots = cfg.slots;
@@ -862,11 +1364,10 @@ fn run_plain_ordered<D: BfsDevice>(
     let mut frontier = cfg.frontier.max(n_init);
     let mut max_frontier = cfg.max_frontier;
 
-    let mut state = dev.init_state(slots, frontier, meta)?;
-    let setup_s = t_setup.elapsed().as_secs_f64();
-    let device = dev.device_name();
+    let device = io.initialize(slots, frontier).await?;
+    let setup_s = clock.now().as_secs_f64();
 
-    let start = Instant::now();
+    let start = clock.now();
     let mut gpu_s = 0.0;
     let mut per_level = Vec::new();
     let mut table_grows = Vec::new();
@@ -874,35 +1375,32 @@ fn run_plain_ordered<D: BfsDevice>(
     let mut frontier_restarts = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
-    let finish = |dev: &D,
-                  totals: Totals,
-                  err: u64,
-                  inv: u32,
-                  override_stop: Option<Stop>,
-                  slots: u64,
-                  frontier: u64,
-                  gpu_s: f64,
-                  per_level: Vec<Value>,
-                  table_grows: Vec<Value>,
-                  frontier_grows: Vec<Value>,
-                  frontier_restarts: Vec<Value>|
-     -> Result<PlainOutcome, D::Error> {
+    let finish = async |totals: Totals,
+                        err: u64,
+                        inv: u32,
+                        override_stop: Option<Stop>,
+                        slots: u64,
+                        frontier: u64,
+                        gpu_s: f64,
+                        per_level: Vec<Value>,
+                        table_grows: Vec<Value>,
+                        frontier_grows: Vec<Value>,
+                        frontier_restarts: Vec<Value>|
+           -> Result<PlainOutcome, SearchError> {
         let stop = match override_stop {
             Some(s) => Some(s),
             None if err == 0 => None,
-            None => Some(level_stop(
-                meta,
-                totals.depth,
-                Stop::new(err, inv),
-                |init| dev.eval_init(init),
-            )?),
+            None => Some(
+                io.level_stop(meta, totals.depth, Stop::new(err, inv))
+                    .await?,
+            ),
         };
         Ok(PlainOutcome {
             totals,
             stop,
             device: device.clone(),
             setup_s,
-            seconds: start.elapsed().as_secs_f64(),
+            seconds: clock.elapsed_since(start).as_secs_f64(),
             gpu_s,
             slots,
             frontier,
@@ -926,15 +1424,15 @@ fn run_plain_ordered<D: BfsDevice>(
         ) = loop {
             let cur_grow_at = grow_at_load(slots, max_slots, cfg.grow_load);
             let cur_front_at = front_at(frontier, max_frontier);
-            let t_seed = Instant::now();
-            let cb = dev.submit_batch(&state, 0, 1, n_init, true, cur_grow_at, cur_front_at)?;
-            gpu_s += dev.wait_batch(cb)?;
-            let c = dev.read_control(&state)?;
-            let st = dev.read_stats(&state)?;
+            let t_seed = clock.now();
+            io.submit_batch(0, 1, n_init, true, cur_grow_at, cur_front_at)
+                .await?;
+            gpu_s += io.wait_batch().await?;
+            let c = io.read_control().await?;
+            let st = io.read_stats().await?;
             if cfg.levels && cfg.log_post_level {
-                let ms = t_seed.elapsed().as_secs_f64() * 1e3;
-                eprintln!("level {} states {} ms {ms:.3}", c.depth, c.n);
-                per_level.push(json!([c.depth, c.n, ms]));
+                let ms = clock.elapsed_since(t_seed).as_secs_f64() * 1e3;
+                record_level(&mut per_level, &mut log, c.depth, c.n, ms);
             }
             if init_only && st.err == 0 {
                 let tot = Totals {
@@ -950,7 +1448,6 @@ fn run_plain_ordered<D: BfsDevice>(
                     distinct: st.added,
                 };
                 return finish(
-                    dev,
                     tot,
                     0,
                     0,
@@ -962,22 +1459,15 @@ fn run_plain_ordered<D: BfsDevice>(
                     table_grows,
                     frontier_grows,
                     frontier_restarts,
-                );
+                )
+                .await;
             }
             let action = retry(st.err, (slots, max_slots), (frontier, max_frontier));
             if action == Next::Restart {
                 let from = frontier;
                 let to = grown_frontier(from, max_frontier);
-                let t_grow = Instant::now();
-                drop(state);
-                let fit = first_fit(growth_sizes(from, to), |f| {
-                    match dev.init_state(slots, f, meta) {
-                        Ok(s) => Ok(Some(s)),
-                        Err(e) if D::is_capacity_error(&e) => Ok(None),
-                        Err(e) => Err(e),
-                    }
-                })?;
-                let Some((f, fresh)) = fit else {
+                let t_grow = clock.now();
+                let Some(f) = io.restart(slots, from, to).await? else {
                     let tot = Totals {
                         init: c.n,
                         gen_all: st.gen_all.saturating_add(meta.init_generated),
@@ -987,7 +1477,6 @@ fn run_plain_ordered<D: BfsDevice>(
                         widest: c.widest,
                     };
                     return finish(
-                        dev,
                         tot,
                         st.err,
                         st.inv,
@@ -999,29 +1488,34 @@ fn run_plain_ordered<D: BfsDevice>(
                         table_grows,
                         frontier_grows,
                         frontier_restarts,
-                    );
+                    )
+                    .await;
                 };
-                state = fresh;
+
                 frontier = f;
-                frontier_restarts.push(json!([from, f, t_grow.elapsed().as_secs_f64() * 1e3]));
+                frontier_restarts.push(json!([
+                    from,
+                    f,
+                    clock.elapsed_since(t_grow).as_secs_f64() * 1e3
+                ]));
                 continue 'restart;
             }
             if action == Next::Refill {
-                let t_grow = Instant::now();
+                let t_grow = clock.now();
                 let was = slots;
                 let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                if let Some((to, g_s)) = dev.grow_table(&mut state, target, st.added)? {
+                if let Some((to, g_s)) = io.grow_table(slots, target, st.added).await? {
                     gpu_s += g_s;
                     slots = to;
                     record_table_grow(
                         &mut table_grows,
                         was,
                         slots,
-                        t_grow.elapsed().as_secs_f64() * 1e3,
+                        clock.elapsed_since(t_grow).as_secs_f64() * 1e3,
                         true,
                         cfg.log2_grows,
                     );
-                    dev.resume(&mut state, &c, true)?;
+                    io.resume(c, true).await?;
                     continue;
                 }
                 max_slots = slots;
@@ -1036,7 +1530,6 @@ fn run_plain_ordered<D: BfsDevice>(
                     widest: c.widest,
                 };
                 return finish(
-                    dev,
                     tot,
                     st.err,
                     st.inv,
@@ -1048,7 +1541,8 @@ fn run_plain_ordered<D: BfsDevice>(
                     table_grows,
                     frontier_grows,
                     frontier_restarts,
-                );
+                )
+                .await;
             }
             break (c.n, st.gen_all, st.gen_in, st.added, c.depth, c.widest, c.n);
         };
@@ -1056,11 +1550,11 @@ fn run_plain_ordered<D: BfsDevice>(
         let mut cur_idx = (depth % 2) as usize;
         // Proactive table/frontier growth right after seeding if Init already crossed thresholds.
         {
-            let t_grow = Instant::now();
+            let t_grow = clock.now();
             let was = (slots, frontier);
             if distinct >= grow_at_load(slots, max_slots, cfg.grow_load) {
                 let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                match dev.grow_table(&mut state, target, distinct)? {
+                match io.grow_table(slots, target, distinct).await? {
                     Some((to, g_s)) => {
                         gpu_s += g_s;
                         slots = to;
@@ -1070,12 +1564,12 @@ fn run_plain_ordered<D: BfsDevice>(
             }
             if cur_n >= front_at(frontier, max_frontier) {
                 let target = grown_frontier(frontier, max_frontier);
-                match dev.grow_frontier(&mut state, target, cur_idx, cur_n)? {
+                match io.grow_frontier(frontier, target, cur_idx, cur_n).await? {
                     Some(to) => frontier = to,
                     None => max_frontier = frontier,
                 }
             }
-            let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+            let ms = clock.elapsed_since(t_grow).as_secs_f64() * 1e3;
             if slots != was.0 {
                 record_table_grow(&mut table_grows, was.0, slots, ms, false, cfg.log2_grows);
             }
@@ -1094,7 +1588,7 @@ fn run_plain_ordered<D: BfsDevice>(
                     cur_n,
                 );
             }
-            let t_level = Instant::now();
+            let t_level = clock.now();
             let next_idx = 1 - cur_idx;
             let mut next_offset = 0u64;
             let mut level_err = 0u64;
@@ -1105,9 +1599,8 @@ fn run_plain_ordered<D: BfsDevice>(
             while a < cur_n {
                 let b = (a + span).min(cur_n);
                 let count = b - a;
-                let exp = dev.sym_expand_span(&mut state, cur_idx, a, count)?;
+                let (exp, cand_cap) = io.sym_expand_span(cur_idx, a, count).await?;
                 gpu_s += exp.gpu_s_nanos as f64 * 1e-9;
-                let cand_cap = dev.sym_cand_cap(&state);
                 let full = span_full(exp.err, exp.n_cand, cand_cap.min(u64::from(u32::MAX)));
                 if full != 0 {
                     if count > 1 {
@@ -1130,20 +1623,22 @@ fn run_plain_ordered<D: BfsDevice>(
                 gen_in = gen_in.saturating_add(exp.gen_in);
 
                 if exp.n_cand > 0 {
-                    let (fps, keys) = dev.sym_read_candidates(&state, exp.n_cand)?;
+                    let (fps, keys) = io.sym_read_candidates(exp.n_cand).await?;
                     let winners = crate::symmetry::read_winners(exp.n_cand, &fps, &keys)
-                        .map_err(D::stopped_error)?;
+                        .map_err(SearchError::Stopped)?;
+                    let winners: Rc<[u32]> = winners.into();
                     let n_win = winners.len() as u64;
                     if n_win > 0 {
                         // Proactively grow the table before committing if this batch would push
                         // past the growth threshold.
                         while slots < max_slots
-                            && distinct + n_win >= grow_at_load(slots, max_slots, cfg.grow_load)
+                            && distinct.saturating_add(n_win)
+                                >= grow_at_load(slots, max_slots, cfg.grow_load)
                         {
-                            let t_grow = Instant::now();
+                            let t_grow = clock.now();
                             let was = slots;
                             let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                            match dev.grow_table(&mut state, target, distinct)? {
+                            match io.grow_table(slots, target, distinct).await? {
                                 Some((to, g_s)) => {
                                     gpu_s += g_s;
                                     slots = to;
@@ -1151,7 +1646,7 @@ fn run_plain_ordered<D: BfsDevice>(
                                         &mut table_grows,
                                         was,
                                         slots,
-                                        t_grow.elapsed().as_secs_f64() * 1e3,
+                                        clock.elapsed_since(t_grow).as_secs_f64() * 1e3,
                                         false,
                                         cfg.log2_grows,
                                     );
@@ -1168,24 +1663,21 @@ fn run_plain_ordered<D: BfsDevice>(
                         let mut commit_err = 0u64;
                         let mut commit_inv = 0u32;
                         loop {
-                            let cm = dev.sym_commit_winners(
-                                &mut state,
-                                next_idx,
-                                next_offset,
-                                &winners,
-                            )?;
+                            let cm = io
+                                .sym_commit_winners(next_idx, next_offset, &winners)
+                                .await?;
                             gpu_s += cm.gpu_s_nanos as f64 * 1e-9;
-                            distinct += cm.added;
+                            distinct = distinct.saturating_add(cm.added);
                             commit_inv = first_failure(commit_inv, cm.inv);
                             if cm.err & ERR_TABLE_FULL != 0 && slots < max_slots {
                                 // Preserve any non-table-full faults (e.g. invariant or frontier
                                 // overflow) observed on the partial commit before retrying.
                                 commit_err |= cm.err & !ERR_TABLE_FULL;
-                                let t_grow = Instant::now();
+                                let t_grow = clock.now();
                                 let was = slots;
                                 let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
                                 if let Some((to, g_s)) =
-                                    dev.grow_table(&mut state, target, distinct)?
+                                    io.grow_table(slots, target, distinct).await?
                                 {
                                     gpu_s += g_s;
                                     slots = to;
@@ -1193,7 +1685,7 @@ fn run_plain_ordered<D: BfsDevice>(
                                         &mut table_grows,
                                         was,
                                         slots,
-                                        t_grow.elapsed().as_secs_f64() * 1e3,
+                                        clock.elapsed_since(t_grow).as_secs_f64() * 1e3,
                                         true,
                                         cfg.log2_grows,
                                     );
@@ -1205,7 +1697,7 @@ fn run_plain_ordered<D: BfsDevice>(
                             break;
                         }
 
-                        next_offset += n_win;
+                        next_offset = next_offset.saturating_add(n_win);
                         // On a fixed table that filled under SYMMETRY or VIEW, stop before
                         // checking any later span that might contain a copy of a dropped
                         // equivalence class. If this span also had expansion-phase faults (e.g. a
@@ -1244,13 +1736,11 @@ fn run_plain_ordered<D: BfsDevice>(
             }
 
             if cfg.levels {
-                let ms = t_level.elapsed().as_secs_f64() * 1e3;
+                let ms = clock.elapsed_since(t_level).as_secs_f64() * 1e3;
                 if cfg.log_post_level {
-                    eprintln!("level {} states {} ms {ms:.3}", depth + 1, next_offset);
-                    per_level.push(json!([depth + 1, next_offset, ms]));
+                    record_level(&mut per_level, &mut log, depth + 1, next_offset, ms);
                 } else {
-                    eprintln!("level {depth} states {cur_n} ms {ms:.3}");
-                    per_level.push(json!([depth, cur_n, ms]));
+                    record_level(&mut per_level, &mut log, depth, cur_n, ms);
                 }
             }
 
@@ -1258,16 +1748,8 @@ fn run_plain_ordered<D: BfsDevice>(
                 if retry(level_err, (slots, max_slots), (frontier, max_frontier)) == Next::Restart {
                     let from = frontier;
                     let to = grown_frontier(from, max_frontier);
-                    let t_grow = Instant::now();
-                    drop(state);
-                    let fit = first_fit(growth_sizes(from, to), |f| {
-                        match dev.init_state(slots, f, meta) {
-                            Ok(s) => Ok(Some(s)),
-                            Err(e) if D::is_capacity_error(&e) => Ok(None),
-                            Err(e) => Err(e),
-                        }
-                    })?;
-                    let Some((f, fresh)) = fit else {
+                    let t_grow = clock.now();
+                    let Some(f) = io.restart(slots, from, to).await? else {
                         let tot = Totals {
                             init: init_distinct,
                             gen_all: gen_all.saturating_add(meta.init_generated),
@@ -1277,7 +1759,6 @@ fn run_plain_ordered<D: BfsDevice>(
                             widest,
                         };
                         return finish(
-                            dev,
                             tot,
                             level_err,
                             level_inv,
@@ -1289,11 +1770,16 @@ fn run_plain_ordered<D: BfsDevice>(
                             table_grows,
                             frontier_grows,
                             frontier_restarts,
-                        );
+                        )
+                        .await;
                     };
-                    state = fresh;
+
                     frontier = f;
-                    frontier_restarts.push(json!([from, f, t_grow.elapsed().as_secs_f64() * 1e3]));
+                    frontier_restarts.push(json!([
+                        from,
+                        f,
+                        clock.elapsed_since(t_grow).as_secs_f64() * 1e3
+                    ]));
                     continue 'restart;
                 }
                 let tot = Totals {
@@ -1305,7 +1791,6 @@ fn run_plain_ordered<D: BfsDevice>(
                     widest,
                 };
                 return finish(
-                    dev,
                     tot,
                     level_err,
                     level_inv,
@@ -1317,7 +1802,8 @@ fn run_plain_ordered<D: BfsDevice>(
                     table_grows,
                     frontier_grows,
                     frontier_restarts,
-                );
+                )
+                .await;
             }
 
             if next_offset == 0 {
@@ -1330,7 +1816,6 @@ fn run_plain_ordered<D: BfsDevice>(
                     widest,
                 };
                 return finish(
-                    dev,
                     tot,
                     0,
                     0,
@@ -1342,7 +1827,8 @@ fn run_plain_ordered<D: BfsDevice>(
                     table_grows,
                     frontier_grows,
                     frontier_restarts,
-                );
+                )
+                .await;
             }
 
             depth += 1;
@@ -1351,11 +1837,11 @@ fn run_plain_ordered<D: BfsDevice>(
             cur_idx = next_idx;
 
             // Proactive frontier/table growth between levels.
-            let t_grow = Instant::now();
+            let t_grow = clock.now();
             let was = (slots, frontier);
             if distinct >= grow_at_load(slots, max_slots, cfg.grow_load) {
                 let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                match dev.grow_table(&mut state, target, distinct)? {
+                match io.grow_table(slots, target, distinct).await? {
                     Some((to, g_s)) => {
                         gpu_s += g_s;
                         slots = to;
@@ -1365,12 +1851,12 @@ fn run_plain_ordered<D: BfsDevice>(
             }
             if cur_n >= front_at(frontier, max_frontier) {
                 let target = grown_frontier(frontier, max_frontier);
-                match dev.grow_frontier(&mut state, target, cur_idx, cur_n)? {
+                match io.grow_frontier(frontier, target, cur_idx, cur_n).await? {
                     Some(to) => frontier = to,
                     None => max_frontier = frontier,
                 }
             }
-            let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+            let ms = clock.elapsed_since(t_grow).as_secs_f64() * 1e3;
             if slots != was.0 {
                 record_table_grow(&mut table_grows, was.0, slots, ms, false, cfg.log2_grows);
             }

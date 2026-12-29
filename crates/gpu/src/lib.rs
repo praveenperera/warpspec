@@ -2,7 +2,7 @@
 //! `warpspec-metal`.
 //!
 //! Both backends share one plain BFS level loop ([`bfs`]), one compact/spill orchestration
-//! ([`compact`], [`spill`]), one liveness graph-recording and SCC/lasso engine ([`live`]),
+//! (`compact`, `spill`), one liveness graph-recording and SCC/lasso engine ([`live`]),
 //! one random-walk simulation driver ([`sim`]), one two-pass counterexample tracer
 //! ([`trace`]), and the rule for when a plain search keeps a dense bitmap ([`dense`]). Backend-specific kernel compilation, memory layout, and driver APIs stay
 //! thin adapters behind the traits here, with generic monomorphization on the hot path so
@@ -10,12 +10,14 @@
 
 pub mod abi;
 pub mod bfs;
+#[cfg(all(feature = "spill", any(unix, windows)))]
 pub mod compact;
 pub mod dense;
 pub mod error;
 pub mod launch;
 pub mod live;
 pub mod sim;
+#[cfg(all(feature = "spill", any(unix, windows)))]
 pub mod spill;
 pub mod symmetry;
 pub mod trace;
@@ -23,8 +25,21 @@ pub mod trace;
 #[cfg(kani)]
 mod kani_launch;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "spill", any(unix, windows)))]
 mod mock;
+
+#[cfg(all(test, not(all(feature = "spill", any(unix, windows)))))]
+#[path = "test_model.rs"]
+mod mock;
+
+#[cfg(test)]
+mod machine_tests;
+
+#[cfg(not(all(feature = "spill", any(unix, windows))))]
+use eyre as _;
+
+#[cfg(all(test, not(all(feature = "spill", any(unix, windows)))))]
+use tempfile as _;
 
 use std::collections::HashMap;
 
@@ -33,6 +48,83 @@ pub use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
 use warpspec_lir::meta::{InitError, ModelMeta, Stop};
 
 pub use error::{CapacityKind, CapacityLimit, Full, Inconsistency, Limit, LiveError, SearchError};
+
+/// Monotonic time relative to a caller-defined origin.
+pub trait Clock {
+    fn now(&self) -> std::time::Duration;
+
+    fn elapsed_since(&self, start: std::time::Duration) -> std::time::Duration {
+        self.now().saturating_sub(start)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SystemClock(std::time::Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SystemClock {
+    pub fn from_start(start: std::time::Instant) -> Self {
+        Self(start)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Clock for SystemClock {
+    fn now(&self) -> std::time::Duration {
+        self.0.elapsed()
+    }
+}
+
+/// A clock advanced by the host, with no access to a system timer.
+#[derive(Default)]
+pub struct ManualClock(std::cell::Cell<std::time::Duration>);
+
+impl ManualClock {
+    pub fn advance(&self, by: std::time::Duration) {
+        self.0.set(self.now().saturating_add(by));
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> std::time::Duration {
+        self.0.get()
+    }
+}
+
+/// Per-buffer device limits in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceLimits {
+    pub max_storage_buffer_binding_size: u64,
+    pub max_buffer_size: u64,
+}
+
+impl DeviceLimits {
+    pub const UNBOUNDED: Self = Self {
+        max_storage_buffer_binding_size: u64::MAX,
+        max_buffer_size: u64::MAX,
+    };
+
+    pub const fn storage_bytes(self) -> u64 {
+        if self.max_buffer_size < self.max_storage_buffer_binding_size {
+            self.max_buffer_size
+        } else {
+            self.max_storage_buffer_binding_size
+        }
+    }
+}
+
+impl Default for DeviceLimits {
+    fn default() -> Self {
+        Self::UNBOUNDED
+    }
+}
 
 /// A live progress hook: `(depth, generated, distinct, queue)`.
 pub type Progress = fn(u64, u64, u64, u64);
@@ -148,11 +240,21 @@ fn level_stop<E: From<InitError>>(
     stop: Stop,
     eval_init: impl FnOnce(&[u64]) -> Result<(Vec<u64>, Vec<u32>), E>,
 ) -> Result<Stop, E> {
-    if depth == 0 && matches!(LevelStop::try_from(stop), Ok(LevelStop::Replay(_))) {
+    if replay_seed(depth, stop) {
         resolve_init_stop(meta, stop, eval_init)
     } else {
         Ok(stop)
     }
+}
+
+fn replay_seed(depth: u64, stop: Stop) -> bool {
+    depth == 0 && matches!(LevelStop::try_from(stop), Ok(LevelStop::Replay(_)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_level(timing: bfs::LevelTiming) {
+    let bfs::LevelTiming { depth, states, ms } = timing;
+    eprintln!("level {depth} states {states} ms {ms:.3}");
 }
 
 /// Resolves a seed-level stop to the first failing initial state in Init's order (`init_at`),

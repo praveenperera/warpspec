@@ -5,7 +5,7 @@
 //! `TARGET_S`, then sums every walk below the lowest failing behavior so a seed produces the
 //! same verdict and counts across CPU, CUDA, and Metal.
 
-use std::time::Instant;
+use crate::Clock;
 
 use crate::SearchError;
 use crate::abi::{WALK_DONE, WALK_FAILED};
@@ -259,19 +259,29 @@ pub fn next_per_sync(took_s: f64, count: u32) -> u32 {
 }
 
 /// Runs random-walk simulation on `dev` for `opts`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run<D: SimDevice>(
     dev: &D,
     opts: &SimOptions,
     base_setup_s: f64,
 ) -> Result<SimOutcome, D::Error> {
+    run_with_clock(dev, opts, base_setup_s, &crate::SystemClock::default())
+}
+
+pub fn run_with_clock<D: SimDevice>(
+    dev: &D,
+    opts: &SimOptions,
+    base_setup_s: f64,
+    clock: &impl Clock,
+) -> Result<SimOutcome, D::Error> {
     walkable(dev.n_init(), D::stopped_error)?;
-    let t_setup = Instant::now();
+    let t_setup = clock.now();
     let chunk = opts.chunk.clamp(1, dev.max_chunk()).min(opts.traces);
     let mut state = dev.alloc_run(chunk, MAX_PER_SYNC)?;
     let need = opts.depth.div_ceil(u64::from(SEG));
-    let setup_s = base_setup_s + t_setup.elapsed().as_secs_f64();
+    let setup_s = base_setup_s + clock.elapsed_since(t_setup).as_secs_f64();
 
-    let t0 = Instant::now();
+    let t0 = clock.now();
     let mut out = SimOutcome {
         totals: Totals::default(),
         failed: None,
@@ -323,6 +333,6 @@ pub fn run<D: SimDevice>(
         base += n;
     }
 
-    out.seconds = t0.elapsed().as_secs_f64();
+    out.seconds = clock.elapsed_since(t0).as_secs_f64();
     Ok(out)
 }

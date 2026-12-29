@@ -9,12 +9,16 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["spill"]
+spill = ["warpspec-store/spill"]
+
 [dependencies]
 eyre = "0.6"
 serde_json = { version = "1", features = ["preserve_order"] }
 warpspec-abi = { workspace = true, features = ["wire"] }
 warpspec-lir = { workspace = true }
-warpspec-store = { workspace = true }
+warpspec-store = { path = "../store", version = "=0.5.0", default-features = false }
 warpspec-trace = { workspace = true }
 
 [dev-dependencies]

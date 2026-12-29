@@ -463,11 +463,358 @@ fn cursor_width(family_words: usize) -> usize {
     family_words.max(1)
 }
 
-// the first parent can exceed the budget, but its device and host buffers must still fit
-fn column_fits(records: usize, width: usize) -> bool {
-    records
-        .checked_mul(width)
-        .is_some_and(|words| words <= isize::MAX as usize / size_of::<u64>())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceMode {
+    Unordered,
+    Ordered,
+}
+
+/// Layout shared by the count and emission kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct TraceConfig {
+    pub words: usize,
+    pub cursor_words: usize,
+    pub max_run: usize,
+    pub check_deadlock: bool,
+    pub flags: PrunedCodes,
+    pub limits: crate::DeviceLimits,
+}
+
+impl TraceConfig {
+    fn state_bytes(self) -> u64 {
+        (self.words as u64).saturating_mul(8)
+    }
+
+    fn cursor_bytes(self) -> u64 {
+        (cursor_width(self.cursor_words) as u64).saturating_mul(8)
+    }
+
+    /// Maximum parents whose input and count columns can be bound.
+    pub fn max_parents(self) -> usize {
+        let by_bytes = self.buffer_limit() / self.state_bytes().max(8);
+        self.max_run.clamp(1, MAX_RUN).min(by_bytes as usize)
+    }
+
+    fn buffer_limit(self) -> u64 {
+        self.limits.storage_bytes().min(isize::MAX as u64)
+    }
+
+    fn budget(self) -> u64 {
+        KIDS_BYTES.min(self.buffer_limit())
+    }
+}
+
+#[derive(Debug)]
+pub enum TraceAction<'a> {
+    Count {
+        parents: usize,
+    },
+    Emit {
+        offsets: &'a Offsets,
+        words: usize,
+        cursor_words: usize,
+    },
+    EmitOrdered {
+        offsets: &'a OrderedOffsets,
+        words: usize,
+        cursor_words: usize,
+    },
+    Finished,
+}
+
+#[derive(Debug)]
+pub enum TraceEvent {
+    Counted(TraceCounts),
+    Emitted(Emitted),
+    OrderedEmitted(Vec<Row>),
+}
+
+pub enum TraceOutput {
+    Unordered(Expansion),
+    Ordered(Vec<Row>),
+}
+
+pub struct TraceResult {
+    pub output: TraceOutput,
+    pub recovery: RecoveryCounts,
+    pub elapsed: std::time::Duration,
+}
+
+enum TraceState {
+    Count(usize),
+    Emit {
+        counted: Counted,
+        offsets: Offsets,
+    },
+    EmitOrdered {
+        counts: TraceCounts,
+        offsets: OrderedOffsets,
+    },
+    Finished(TraceResult),
+}
+
+/// Reconstructs a prefix of one parent run. Callers keep the uploaded parent buffer until the
+/// emit action completes. The resulting rows or expansion feed the shared trace search.
+pub struct TraceMachine<'a, C> {
+    state: TraceState,
+    config: TraceConfig,
+    mode: TraceMode,
+    clock: &'a C,
+    started: std::time::Duration,
+    recovery: RecoveryCounts,
+}
+
+impl<'a, C: crate::Clock> TraceMachine<'a, C> {
+    pub fn new(
+        config: TraceConfig,
+        mode: TraceMode,
+        input_words: usize,
+        clock: &'a C,
+    ) -> Result<Self, crate::SearchError> {
+        let parents = input_words / config.words.max(1);
+        if config.words == 0
+            || !input_words.is_multiple_of(config.words)
+            || !(1..=config.max_parents()).contains(&parents)
+        {
+            return Err(trace_stop(format!(
+                "invalid trace expansion of {parents} states"
+            )));
+        }
+        Ok(Self {
+            state: TraceState::Count(parents),
+            config,
+            mode,
+            clock,
+            started: clock.now(),
+            recovery: RecoveryCounts::default(),
+        })
+    }
+
+    pub fn action(&self) -> TraceAction<'_> {
+        let words = self.config.words;
+        let cursor_words = cursor_width(self.config.cursor_words);
+        match &self.state {
+            TraceState::Count(parents) => TraceAction::Count { parents: *parents },
+            TraceState::Emit {
+                offsets,
+                counted: _,
+            } => TraceAction::Emit {
+                offsets,
+                words,
+                cursor_words,
+            },
+            TraceState::EmitOrdered { offsets, counts: _ } => TraceAction::EmitOrdered {
+                offsets,
+                words,
+                cursor_words,
+            },
+            TraceState::Finished(_) => TraceAction::Finished,
+        }
+    }
+
+    pub fn advance(mut self, event: TraceEvent) -> Result<Self, crate::SearchError> {
+        self.state = match self.state {
+            TraceState::Count(parents) => {
+                let TraceEvent::Counted(counts) = event else {
+                    return Err(trace_stop("trace expected count results"));
+                };
+                let (state, recovery) = Self::plan(self.config, self.mode, parents, counts)?;
+                self.recovery = recovery;
+                match state {
+                    TraceState::Emit { counted, offsets }
+                        if offsets.total_kids == 0 && offsets.total_pruned == 0 =>
+                    {
+                        TraceState::Finished(self.result(Self::emitted(
+                            self.config,
+                            counted,
+                            &offsets,
+                            Emitted::default(),
+                        )?))
+                    }
+                    TraceState::EmitOrdered { counts, offsets } if offsets.total() == 0 => {
+                        let rows = vec![Row::new(); offsets.ends().len()];
+                        TraceState::Finished(self.result(Self::ordered(
+                            self.config,
+                            &counts,
+                            &offsets,
+                            rows,
+                        )?))
+                    }
+                    state @ (TraceState::Emit { .. } | TraceState::EmitOrdered { .. }) => state,
+                    TraceState::Count(_) | TraceState::Finished(_) => {
+                        unreachable!("counted trace plans emission")
+                    }
+                }
+            }
+            TraceState::Emit { counted, offsets } => {
+                let TraceEvent::Emitted(emitted) = event else {
+                    return Err(trace_stop("trace expected emit results"));
+                };
+                let output = Self::emitted(self.config, counted, &offsets, emitted)?;
+                TraceState::Finished(Self::finish_at(
+                    self.clock,
+                    self.started,
+                    self.recovery,
+                    output,
+                ))
+            }
+            TraceState::EmitOrdered { counts, offsets } => {
+                let TraceEvent::OrderedEmitted(rows) = event else {
+                    return Err(trace_stop("trace expected ordered emit results"));
+                };
+                let output = Self::ordered(self.config, &counts, &offsets, rows)?;
+                TraceState::Finished(Self::finish_at(
+                    self.clock,
+                    self.started,
+                    self.recovery,
+                    output,
+                ))
+            }
+            TraceState::Finished(_) => return Err(trace_stop("trace has already finished")),
+        };
+        Ok(self)
+    }
+
+    pub fn finish(self) -> Result<TraceResult, crate::SearchError> {
+        let TraceState::Finished(result) = self.state else {
+            return Err(trace_stop("trace is awaiting device results"));
+        };
+        Ok(result)
+    }
+
+    fn finish_at(
+        clock: &C,
+        started: std::time::Duration,
+        recovery: RecoveryCounts,
+        output: TraceOutput,
+    ) -> TraceResult {
+        TraceResult {
+            output,
+            recovery,
+            elapsed: clock.elapsed_since(started),
+        }
+    }
+
+    fn result(&self, output: TraceOutput) -> TraceResult {
+        Self::finish_at(self.clock, self.started, self.recovery, output)
+    }
+
+    fn plan(
+        cfg: TraceConfig,
+        mode: TraceMode,
+        n: usize,
+        c: TraceCounts,
+    ) -> Result<(TraceState, RecoveryCounts), crate::SearchError> {
+        if [
+            c.generated.len(),
+            c.kids.len(),
+            c.npruned.len(),
+            c.over.len(),
+            c.site.len(),
+        ] != [n; 5]
+        {
+            return Err(trace_stop("incomplete count pass"));
+        }
+        let mut recovery = RecoveryCounts::default();
+        for (i, &generated) in c.generated.iter().enumerate() {
+            let kept = c.kids[i];
+            let failed_pruned = c.npruned[i];
+            if [generated, kept, failed_pruned].contains(&SATURATED) {
+                return Err(trace_stop(format!("saturated trace count for parent {i}")));
+            }
+            if kept > generated
+                || failed_pruned > generated
+                || (generated == 0 && c.over[i] != NO_SLOT)
+            {
+                return Err(trace_stop(format!(
+                    "inconsistent trace count for parent {i}"
+                )));
+            }
+            recovery.maximum = recovery.maximum.max(generated);
+            recovery.pruned |= generated > kept;
+            recovery.failed |= c.over[i] != NO_SLOT;
+        }
+
+        let w = cfg.state_bytes();
+        let cw = cfg.cursor_bytes();
+        let limit = cfg.buffer_limit();
+        let state = match mode {
+            TraceMode::Ordered => {
+                let bytes = (size_of::<Build>() as u64)
+                    .saturating_add(w.saturating_add(cw).saturating_mul(2));
+                let offsets = OrderedOffsets::new(&c.generated, (cfg.budget() / bytes) as usize)
+                    .map_err(|error| trace_stop(error.to_string()))?;
+                if !column_fits(limit, offsets.total(), w.max(cw)) {
+                    return Err(trace_stop("ordered trace buffer too large"));
+                }
+                TraceState::EmitOrdered { counts: c, offsets }
+            }
+            TraceMode::Unordered => {
+                let counted = Counted::new(c.kids, c.generated, c.over, c.site, c.npruned)
+                    .map_err(|error| trace_stop(error.to_string()))?;
+                let offsets =
+                    counted.offsets(w.saturating_add(16), cw.saturating_add(12), cfg.budget());
+                if !column_fits(limit, offsets.total_kids, w)
+                    || !column_fits(limit, offsets.total_pruned, cw)
+                {
+                    return Err(trace_stop("trace buffer too large"));
+                }
+                TraceState::Emit { counted, offsets }
+            }
+        };
+        Ok((state, recovery))
+    }
+
+    fn emitted(
+        cfg: TraceConfig,
+        counted: Counted,
+        o: &Offsets,
+        e: Emitted,
+    ) -> Result<TraceOutput, crate::SearchError> {
+        let cw = cursor_width(cfg.cursor_words);
+        if [e.kids.len(), e.kids.codes.len(), e.slots.len()] != [o.total_kids; 3]
+            || o.total_kids.checked_mul(cfg.words) != Some(e.kids.words.len())
+            || [
+                e.pruned_codes.len(),
+                e.pruned_slots.len(),
+                e.pruned_after.len(),
+            ] != [o.total_pruned; 3]
+            || o.total_pruned.checked_mul(cw) != Some(e.pruned_its.len())
+        {
+            return Err(trace_stop("trace emit length differs from count"));
+        }
+        Ok(TraceOutput::Unordered(counted.expansion(
+            o,
+            cfg.check_deadlock,
+            cw,
+            e,
+        )))
+    }
+
+    fn ordered(
+        cfg: TraceConfig,
+        counts: &TraceCounts,
+        offsets: &OrderedOffsets,
+        rows: Vec<Row>,
+    ) -> Result<TraceOutput, crate::SearchError> {
+        if rows.is_empty() || rows.len() > offsets.ends().len() {
+            return Err(trace_stop("ordered stream has the wrong number of rows"));
+        }
+        for (i, row) in rows.iter().enumerate() {
+            if !counts.agrees(i, row, cfg.flags) {
+                return Err(trace_stop("ordered stream contradicts count pass"));
+            }
+        }
+        Ok(TraceOutput::Ordered(rows))
+    }
+}
+
+fn column_fits(limit: u64, records: usize, bytes_per_record: u64) -> bool {
+    records as u64 <= limit / bytes_per_record
+}
+
+fn trace_stop(message: impl Into<String>) -> crate::SearchError {
+    crate::SearchError::Stopped(message.into())
 }
 
 /// Platform-independent two-pass GPU tracer implementing [`warpspec_trace::Expand`].
@@ -488,50 +835,62 @@ pub struct Tracer<D> {
 }
 
 impl<D: TraceDevice> Tracer<D> {
-    fn count(&mut self, states: &[u64]) -> Result<(D::Uploaded, TraceCounts), D::Error> {
-        let n = states.len() / self.words;
-        if !states.len().is_multiple_of(self.words) || !(1..=self.max_run).contains(&n) {
-            return Err(D::stopped_error(format!(
-                "invalid trace expansion of {n} states"
-            )));
+    fn reconstruct(&mut self, mode: TraceMode, states: &[u64]) -> Result<TraceOutput, D::Error> {
+        let config = TraceConfig {
+            words: self.words,
+            cursor_words: self.cursor_words,
+            max_run: self.max_run,
+            check_deadlock: self.check_deadlock,
+            flags: self.flags,
+            limits: crate::DeviceLimits::UNBOUNDED,
+        };
+        let clock = crate::ManualClock::default();
+        let mut machine = TraceMachine::new(config, mode, states.len(), &clock)
+            .map_err(|error| D::stopped_error(error.to_string()))?;
+        let mut uploaded = None;
+        loop {
+            let event = match machine.action() {
+                TraceAction::Count { parents } => {
+                    let (buffer, counts) = self.dev.count(states, parents)?;
+                    uploaded = Some(buffer);
+                    TraceEvent::Counted(counts)
+                }
+                TraceAction::Emit {
+                    offsets,
+                    words,
+                    cursor_words,
+                } => TraceEvent::Emitted(self.dev.emit(
+                    uploaded.as_ref().expect("counted parents"),
+                    offsets,
+                    words,
+                    cursor_words,
+                )?),
+                TraceAction::EmitOrdered {
+                    offsets,
+                    words,
+                    cursor_words,
+                } => TraceEvent::OrderedEmitted(self.dev.emit_ordered(
+                    uploaded.as_ref().expect("counted parents"),
+                    offsets,
+                    words,
+                    cursor_words,
+                )?),
+                TraceAction::Finished => {
+                    let result = machine
+                        .finish()
+                        .map_err(|error| D::stopped_error(error.to_string()))?;
+                    self.recovery.maximum = self.recovery.maximum.max(result.recovery.maximum);
+                    self.recovery.pruned |= result.recovery.pruned;
+                    self.recovery.failed |= result.recovery.failed;
+                    return Ok(result.output);
+                }
+            };
+            machine = machine
+                .advance(event)
+                .map_err(|error| D::stopped_error(error.to_string()))?;
         }
-        let (uploaded, c) = self.dev.count(states, n)?;
-        if [
-            c.generated.len(),
-            c.kids.len(),
-            c.npruned.len(),
-            c.over.len(),
-            c.site.len(),
-        ] != [n; 5]
-        {
-            return Err(D::stopped_error("incomplete count pass".into()));
-        }
-        // a saturated count means "at least this many", so it sizes no buffer, and every
-        // expansion refuses it here before either emit pass lays out its records
-        for (i, &generated) in c.generated.iter().enumerate() {
-            let kept = c.kids[i];
-            let failed_pruned = c.npruned[i];
-            if [generated, kept, failed_pruned].contains(&SATURATED) {
-                return Err(D::stopped_error(format!(
-                    "saturated trace count for parent {i}"
-                )));
-            }
-            if kept > generated
-                || failed_pruned > generated
-                || (generated == 0 && c.over[i] != NO_SLOT)
-            {
-                return Err(D::stopped_error(format!(
-                    "inconsistent trace count for parent {i}"
-                )));
-            }
-        }
-        for ((&generated, &kept), &slot) in c.generated.iter().zip(&c.kids).zip(&c.over) {
-            self.recovery.maximum = self.recovery.maximum.max(generated);
-            self.recovery.pruned |= generated > kept;
-            self.recovery.failed |= slot != NO_SLOT;
-        }
-        Ok((uploaded, c))
     }
+
     /// Build a tracer only after checking model eligibility and parsing the initial state tables
     pub fn new(dev: D, meta: &ModelMeta, max_run: usize) -> Result<Self, D::Error> {
         crate::search_checks(meta).map_err(|e| D::stopped_error(e.to_string()))?;
@@ -615,36 +974,9 @@ impl<D: TraceDevice> Expand for Tracer<D> {
     }
 
     fn ordered_expand(&mut self, states: &[u64]) -> Result<Option<Vec<Row>>, Self::Error> {
-        let (uploaded, c) = self.count(states)?;
-        let bytes = std::mem::size_of::<Build>().saturating_add(
-            self.words
-                .saturating_add(self.cursor_words)
-                .saturating_mul(16),
-        );
-        let offsets = OrderedOffsets::new(&c.generated, KIDS_BYTES as usize / bytes)
-            .map_err(|e| D::stopped_error(e.to_string()))?;
-        if !column_fits(offsets.total(), self.words.max(self.cursor_words)) {
-            return Err(D::stopped_error("ordered trace buffer too large".into()));
-        }
-        let rows = if offsets.total() == 0 {
-            vec![Row::new(); offsets.ends().len()]
-        } else {
-            self.dev
-                .emit_ordered(&uploaded, &offsets, self.words, self.cursor_words)?
+        let TraceOutput::Ordered(rows) = self.reconstruct(TraceMode::Ordered, states)? else {
+            unreachable!("ordered expansion returns rows");
         };
-        // an empty answer would expand the same parents forever
-        if rows.is_empty() || rows.len() > offsets.ends().len() {
-            return Err(D::stopped_error(
-                "ordered stream has the wrong number of rows".into(),
-            ));
-        }
-        for (i, row) in rows.iter().enumerate() {
-            if !c.agrees(i, row, self.flags) {
-                return Err(D::stopped_error(
-                    "ordered stream contradicts count pass".into(),
-                ));
-            }
-        }
         Ok(Some(rows))
     }
 
@@ -683,42 +1015,11 @@ impl<D: TraceDevice> Expand for Tracer<D> {
     }
 
     fn expand(&mut self, states: &[u64]) -> Result<Expansion, Self::Error> {
-        let w = self.words.max(1);
-        let (uploaded, counts) = self.count(states)?;
-        let counted = Counted::new(
-            counts.kids,
-            counts.generated,
-            counts.over,
-            counts.site,
-            counts.npruned,
-        )
-        .map_err(|e| D::stopped_error(e.to_string()))?;
-        let cw = self.cursor_words;
-        // A successor's words, fingerprint, code and slot; a pruned record's code, slot,
-        // kept-before count and cursor.
-        let o = counted.offsets((w as u64) * 8 + 16, (cw as u64) * 8 + 12, KIDS_BYTES);
-        if !column_fits(o.total_kids, w) || !column_fits(o.total_pruned, cw) {
-            return Err(D::stopped_error("trace buffer too large".into()));
-        }
-        let mut e = Emitted::default();
-        if o.total_kids + o.total_pruned > 0 {
-            e = self.dev.emit(&uploaded, &o, w, cw)?;
-        }
-        // Counted::expansion indexes every column using the count pass's offsets
-        if [e.kids.len(), e.kids.codes.len(), e.slots.len()] != [o.total_kids; 3]
-            || o.total_kids.checked_mul(w) != Some(e.kids.words.len())
-            || [
-                e.pruned_codes.len(),
-                e.pruned_slots.len(),
-                e.pruned_after.len(),
-            ] != [o.total_pruned; 3]
-            || o.total_pruned.checked_mul(cw) != Some(e.pruned_its.len())
-        {
-            return Err(D::stopped_error(
-                "trace emit length differs from count".into(),
-            ));
-        }
-        Ok(counted.expansion(&o, self.check_deadlock, cw, e))
+        let TraceOutput::Unordered(expansion) = self.reconstruct(TraceMode::Unordered, states)?
+        else {
+            unreachable!("unordered expansion returns counts and successors");
+        };
+        Ok(expansion)
     }
 }
 
@@ -1332,8 +1633,8 @@ mod tests {
 
     #[test]
     fn cursor_column_must_fit_in_bytes() {
-        assert!(!column_fits(1 << 31, 1 << 30));
-        assert!(column_fits(1024, 3));
+        assert!(!column_fits(isize::MAX as u64, 1 << 31, 8 << 30));
+        assert!(column_fits(isize::MAX as u64, 1024, 24));
     }
 
     #[test]

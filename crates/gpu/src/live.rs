@@ -5,10 +5,10 @@
 //! Both `warpspec-cuda` (direct PTX kernels and the host PTX simulator) and `warpspec-metal`
 //! (MSL kernels) implement [`LiveDevice`] and delegate the entire host algorithm to [`run`].
 
+use crate::Clock;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::time::Instant;
 
 use warpspec_lir::meta::{
     AtomError, AtomPhase, Check, Fair, InitCutoff, InitItem, InitPropCheck, LiveMeta, ModelMeta,
@@ -493,11 +493,22 @@ impl<D: LiveDevice> State<'_, D> {
 }
 
 /// Runs the liveness recording search and temporal property checks on `dev`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run<D: LiveDevice>(
     dev: &mut D,
     meta: &ModelMeta,
     live: &LiveMeta,
     params: RunParams,
+) -> Result<Outcome, LiveError> {
+    run_with_clock(dev, meta, live, params, &crate::SystemClock::default())
+}
+
+pub fn run_with_clock<D: LiveDevice>(
+    dev: &mut D,
+    meta: &ModelMeta,
+    live: &LiveMeta,
+    params: RunParams,
+    clock: &impl Clock,
 ) -> Result<Outcome, LiveError> {
     crate::checks_pruned(meta).map_err(|e| LiveError::Load(e.to_string()))?;
     let slots = dev.slots();
@@ -515,7 +526,7 @@ pub fn run<D: LiveDevice>(
         launches: 0,
     };
 
-    let start = Instant::now();
+    let start = clock.now();
     let mut tot = Totals {
         gen_in: meta.init_states() as u64,
         gen_all: meta.init_generated,
@@ -523,8 +534,8 @@ pub fn run<D: LiveDevice>(
     };
     let verdict = record(&mut state, &mut tot, params.deadlock)?;
     let steps = state.dev.read_rec_ctl()?.edges;
-    let search_s = start.elapsed().as_secs_f64();
-    let t_check = Instant::now();
+    let search_s = clock.elapsed_since(start).as_secs_f64();
+    let t_check = clock.now();
     let mut product_nodes = 0;
     let mut launches = Vec::new();
     let verdict = match verdict {
@@ -563,7 +574,7 @@ pub fn run<D: LiveDevice>(
         slots,
         setup_s: params.setup_s,
         search_s,
-        check_s: t_check.elapsed().as_secs_f64(),
+        check_s: clock.elapsed_since(t_check).as_secs_f64(),
         steps,
         product_nodes,
         launches,

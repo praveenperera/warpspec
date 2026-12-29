@@ -12,6 +12,10 @@ repository = "https://github.com/praveenperera/warpspec"
 links = "warpspec_store"
 build = "build.rs"
 
+[features]
+default = ["spill"]
+spill = []
+
 [dependencies]
 eyre = "0.6"
 serde_json = "1"
