@@ -49,21 +49,19 @@ With `-continue`, TLC recovers each trace when it finds the failure. A recovery 
 
 After an evaluation error, TLC can expand the parent again to report the call stack. The prints from this expansion follow the trace. Trace recovery can print between states. It builds each action in full before it checks its successors. It checks constraints again, skips invariants only on kept states it has already seen, and checks action properties even on those states. An incomplete successor does not trigger this pass, but TLC can still repeat prints when it rebuilds that successor. The compiled engines stop if they cannot reproduce those prints or verify the order of checks within an action. If another successor could change the counts or print output and warpspec cannot verify that replay, the check stops without a verdict.
 
-A stopped check omits the raw `runner` report. An encoding limit can keep the path and prints up to the limit. A full table can keep the prints that came before it.
+A stopped check reports `runner: null`. An encoding limit can keep the path and prints up to the limit. A full table can keep the prints that came before it.
 
 `error.kind` says what stopped the check. `generation` means the spec was refused before any search ran: startup could not evaluate it, or the compiler declined it and nothing else could answer. `runner` means the engine that ran the search stopped it, such as `--cpu-backend interp` on an operator the interpreter does not evaluate. Both have `error.reason: "unsupported"`.
 
 `stats` holds the totals of a finished search. When a failure stops the search, `stats` is null and `stopped_bfs` holds the counts at the failure, or `compiled_bfs` for a compiled search. A temporal violation found after the whole graph was searched keeps `stats`. `tier0` tells what the interpreter's probe did and why another engine answered.
 
-On all CPU backends, `check --json` includes `trace_rebuild` if TLC encounters an error when it rebuilds the last step. The JSON trace ends at the last state TLC prints before that error.
+On all CPU backends, `check --json` reports a failure to rebuild the last step in the top-level `trace_rebuild` field. If TLC encounters an error during that rebuild, the JSON trace ends at the last state TLC prints before the error, except when `trace_rebuild` is `null_successor` or `recovered_null`, where the trace also keeps the failing state. If a pruned value cannot be displayed while rendering a trace, the check stops without a verdict. On an answered check, `runner` can report `index` and `extra.liveness`. When a compiled breadth-first search ends early with an answer, `runner.stopped_bfs` mirrors the top-level `compiled_bfs` counts.
 
-When a compiled `check --json` report includes `runner`, `runner.trace_recovery` identifies why recovery could not be verified. If only the display failed, `runner.trace_unprintable` is true. For example, if a constraint fails on a successor with an unreadable lazy value, the report keeps the evaluation error and counts but omits the trace. If no action can reproduce a failing successor of the initial state, TLC prints only the initial state. The JSON trace records the path the search found. If the worker reconstructs that path when it runs `Init` again, `runner.trace_rebuild_detail` is `recovered_null` and `POSTCONDITION` and `-dumpTrace` still use the full path. Otherwise the detail is `null_successor` and neither runs.
-
-With `check --continue --json`, `violations` lists the failures, or is empty on success. When a deadlock or Next error ends the search, `failures_before_stop` lists the failures through that stop. The top-level trace shows the terminal failure. `invariants_before_stop` lists earlier invariant names. On a stop, `stats` is null. Only `compiled_bfs` (compiled search) or `stopped_bfs` (interpreter or tier 0) gives the closing counts.
+With `check --continue --json`, `violations` lists the failures, or is empty on success. When a deadlock or Next error ends the search, `failures_before_stop` lists the failures through that stop. The top-level trace shows the terminal failure. `invariants_before_stop` lists earlier invariant names. When the search ends early, `stats` is null and the report puts the closing counts in `compiled_bfs` (compiled search) or `stopped_bfs` (interpreter or tier 0).
 
 The time of the call matters. A direct `ASSUME TLCSet("exit", TRUE)` asks TLC to stop its checker. With `Stop == TLCSet("exit", TRUE)` and `ASSUME Stop`, TLC can use a value it computed before the checker existed. In that case the search continues. If warpspec cannot tell when TLC evaluated the definition, it stops with exit 1 and gives no verdict.
 
-`--cpu-backend jit` and `--cpu-backend rustc` run a model that stores bags when it builds them with `EmptyBag`, `SetToBag`, `EXCEPT` and function constructors, and reads them with `DOMAIN`, `BagToSet` and `B[x]`. `BagAdd`, `BagRemove` and `BagRemoveAll` compile through their definitions. `(+)`, `(-)`, `BagIn`, `CopiesIn`, `BagUnion`, `BagOfAll`, `\sqsubseteq`, `SubBag` and `BagCardinality` need the interpreter, which the default backend uses for them.
+`--cpu-backend jit` and `--cpu-backend rustc` run a model that stores bags when it builds them with `EmptyBag`, `SetToBag`, `EXCEPT` and function constructors, and reads them with `DOMAIN`, `BagToSet` and `B[x]`. `BagAdd`, `BagRemove` and `BagRemoveAll` compile through their definitions. `IsABag`, `BagIn`, `CopiesIn`, `BagCardinality`, `(+)` and `(-)` compile on CPU. Automatic selection falls back to the interpreter when the compiler cannot establish the key order or domain. `BagUnion`, `BagOfAll`, `\sqsubseteq` and `SubBag` require the interpreter.
 
 A bare `INSTANCE` keeps the Java overrides of the top-level module that defines each operator. A nested module with the same name uses its own definitions. In `Bags`, `BagIn` and `CopiesIn` check only the selected count. It must be an integer. `BagIn` is true only for a positive count. `BagCardinality` and `(+)` require all counts to be positive integers.
 
@@ -280,7 +278,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | Flag | |
 |---|---|
 | `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise NVIDIA GPU 0); `--gpu` stops with the reasons when the model cannot run there |
-| `--cpu-backend auto\|jit\|interp\|rustc` | Select a backend (default `WARPSPEC_CPU_BACKEND` or `auto`). `auto` can use the interpreter, GPU or Cranelift JIT. Add `--cpu` to exclude the GPU. Each other choice selects that CPU engine directly. `cranelift` is an alias for `jit`. |
+| `--cpu-backend auto\|jit\|interp\|rustc` | Select a backend (default `WARPSPEC_CPU_BACKEND` or `auto`). `auto` can use the interpreter, GPU or Cranelift JIT. Add `--cpu` to exclude the GPU. Each other choice selects that CPU engine directly. `cranelift` is an alias for `jit`. `WARPSPEC_CPU_BACKEND` also accepts `interpreter` and `tier0` for `interp`, and `rust` for `rustc`. |
 | `--threads N\|auto` | CPU threads (default `auto`, one per core). Giving more than one also sets the number of TLC workers the spec sees and keeps the search on the CPU. The default leaves the GPU available, and the spec sees one worker on any machine |
 | `--simulate`, `--generate` | Sample behaviors instead of exploring all states. Use `--num-traces N` (alias `--traces`, default 10000), `--depth N` (default 100, `-1` for no bound), `--seed N` and `--aril N` (default 0). With a seed, `--replay N` selects one behavior by its zero-based number. See [simulation and replay](#simulation-and-replay). |
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states, as TLC's `-dfid` does (CPU) |
@@ -320,17 +318,30 @@ Startup runs as it does in a check, but the build writes no file and starts no p
 
 ## `warpspec gen`
 
-`warpspec gen Spec.tla Spec.cfg Out.rs` writes a verified Rust model and `Out.manifest.json`. For an output directory, the file stem is the module name. Use `--target` repeatedly or separate formats with commas:
+`warpspec gen Spec.tla Spec.cfg Out.rs` writes a verified Rust model and `Out.manifest.json`. For an output directory, the file stem is the module name. Repeat `--target` (alias `--emit`) or separate its values with commas.
 
 | Target | Output |
 | --- | --- |
-| `rust` (default) | Rust source (`.rs`) |
+| `rust` (default, alias `rs`) | Rust source (`.rs`) |
 | `lir` | CPU intermediate code (`.gpu.lir`) and the matching Rust file |
 | `gpu-lir` | GPU intermediate code (`.gpu.lir`) and the matching GPU-target Rust file. Use this instead of `lir` with `cuda` for PTX generation. |
-| `msl`, `cuda` | Metal (`.metal`) or CUDA (`.cu`) source |
-| `wscode` | Native CPU image (`.wscode`). The code cache uses the same limits as `check`. |
+| `msl` (alias `metal`), `cuda` | Metal (`.metal`) or CUDA (`.cu`) source |
+| `wscode` (alias `jit`) | Native CPU image (`.wscode`). The code cache uses the same limits as `check`. |
 
 `--emit-lir FILE`, `--emit-msl FILE`, `--emit-cuda FILE` and `--emit-wscode FILE` add outputs at explicit paths. `--manifest FILE` sets the manifest path. With `/dev/null` as the primary output, only explicit files are written. An explicit LIR file still gets its Rust companion beside it.
+
+| Flag | Meaning |
+| --- | --- |
+| `--int-bits N` | Set the width of integers with an open bound (1 to 32 bits). Conflicts with `--tlc-ints` |
+| `--tlc-ints` | Use TLC's signed 32-bit literals, arithmetic and open bounds |
+| `--seq-words N` | Reserve 64-bit words per unbounded sequence (1 to 16) |
+| `--set-cap N` | Set member capacity for unbounded sparse sets (1 to 64) |
+| `--seq-cap-room` | Reserve one extra element in sequences capped by a constraint |
+| `--skip-liveness` | Skip liveness, initial-state and `[][A]_v` `PROPERTY` checks (retaining only `[]P` invariants) |
+| `--lib DIR` | Add a module search directory. Repeat for more directories |
+| `--cache-dir DIR` | Select the cache directory for compiled code |
+| `--max-code-mb MB` | Cap generated Rust output at MB MiB. Zero removes the limit |
+| `--max-temps N` | Limit the number of lowered temporaries. Zero removes the limit |
 
 The manifest gives the intermediate code format, `skip_liveness`, and each file's target, path, SHA-256 and key. Relative paths start at the manifest directory. Keep the Rust file with its intermediate code. The reader checks the Rust file's digest. Generation stages all files first, then replaces each file atomically, with the manifest last.
 
@@ -423,14 +434,14 @@ The JIT cache key includes the model, options including `--no-deadlock` (sharing
 
 ### Locking
 
-Native image access and rustc builds take a shared lock on `v1/cache.lock`. Cleanup and pruning require an exclusive lock. If the cache is busy, they exit 1 without deleting anything. Automatic trimming skips a busy cache. A full warm hit with valid `.wscode` and `.wsmeta` (or `.wswarm`) does not trigger a trim; a `.wscode`-only hit that backfills `.wsmeta` does.
+Native image access and rustc builds take a shared lock on `v1/cache.lock`. Cleanup and pruning require an exclusive lock. If the cache is busy, they exit 1 without deleting anything. Automatic trimming skips a busy cache. `v1/publish.lock` serializes JIT image publication, paired metadata updates and traced-image upgrades. A full warm hit with valid `.wscode` and `.wsmeta` (or `.wswarm`) does not trigger a trim; a `.wscode`-only hit that backfills `.wsmeta` does.
 
 ## `warpspec upgrade`
 
 ```bash
 warpspec upgrade            # install the latest release over this one
 warpspec upgrade --check    # only report whether a newer release exists
-warpspec upgrade --version v0.3.0
+warpspec upgrade --version v0.5.0
 ```
 
 `warpspec upgrade` downloads this platform's archive from the GitHub release and checks its SHA-256 against the release's `SHA256SUMS.txt`. It then runs the new `warpspec --version` and only replaces the installed binary if the version matches. A checksum mismatch, an archive the checksums do not list, or a binary that fails to run or is not a regular file stops the upgrade before anything is replaced. A tag must be `vMAJOR.MINOR.PATCH` with an optional `-PRERELEASE`, and `--check --version TAG` fails unless that release is published. A tag before v0.3.0 is refused, as it is by the install scripts and the GitHub Action. When a newer release is available, `--check` prints the command that installs it, with `--version TAG` when the check named one.
