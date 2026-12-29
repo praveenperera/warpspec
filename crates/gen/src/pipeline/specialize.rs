@@ -227,7 +227,27 @@ pub fn specialize<'i, 's>(layout: Layout<'i, 's>) -> Result<Specialized<'i, 's>,
     .map_err(ControlledError::unbounded)
 }
 
+/// Init under `layout`, unless no state gives a variable a value
 fn initialize<'a>(
+    layout: &'a Layout<'_, '_>,
+    expansion: &mut InitExpansion,
+    control: Polling<'a>,
+    unroll: usize,
+) -> Result<(Spec<'a>, Action), ControlledError> {
+    let made = expand_init(layout, expansion, control, unroll);
+    let Some(no_state) = layout.no_state() else {
+        return made;
+    };
+    Err(match made {
+        Ok((_, init)) if super::core_ir::init_only_fails(&init, control)? => {
+            DeclineReason::InitialEvaluation.into()
+        }
+        Err(e @ ControlledError::Halted(_)) => e,
+        Ok(_) | Err(ControlledError::Lower(_)) => no_state.into(),
+    })
+}
+
+fn expand_init<'a>(
     layout: &'a Layout<'_, '_>,
     expansion: &mut InitExpansion,
     control: Polling<'a>,

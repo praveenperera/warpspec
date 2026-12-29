@@ -937,6 +937,21 @@ impl InitialBindings {
         &self.values[id.0 as usize]
     }
 
+    /// Whose value TLC keeps under `binding`: a declared constant's, which it normalizes in
+    /// place at startup, repeated entries dropped at every depth, wherever one reads it, and
+    /// otherwise a definition's, whose sets keep the entries the cfg wrote
+    pub fn holder(&self, binding: Binding) -> DeclKind {
+        let declared = self
+            .declarations
+            .iter()
+            .any(|(_, d)| d.kind == DeclKind::Constant && d.binding == binding);
+        if declared {
+            DeclKind::Constant
+        } else {
+            DeclKind::Definition
+        }
+    }
+
     /// Every value the plan binds, with its id
     pub fn values(&self) -> impl Iterator<Item = (ConstId, &PlanValue)> {
         self.values

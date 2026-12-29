@@ -23,7 +23,7 @@ use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
 use super::apply::Constructor as Lambda;
-use super::entries::{Evaluated, RawEntries};
+use super::entries::{Evaluated, RawEntries, Repeats};
 use super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, Source, lookup,
 };
@@ -35,8 +35,8 @@ use super::{
     model_member, sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::analysis::{
-    Application, ExceptUpdate, FuncKind, GraphKeys, LazyForm, OperatorCall, SetClass, ShapeId,
-    application,
+    Application, ExceptUpdate, FoldMethod, FuncKind, GraphKeys, LazyForm, OperatorCall, SetClass,
+    ShapeId, application,
 };
 use crate::pipeline::core_ir::{
     Action, ArenaOp, Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, EffectPhase,
@@ -191,6 +191,7 @@ impl<'a> Spec<'a> {
             return unsupported("a lazy set that may repeat members inside an assignment value");
         }
         let mut raw = RawEntries::Unknown;
+        let mut reduces = matches!(e.kind, ExprKind::SetEnum(_) | ExprKind::SetMap(..));
         let v = match &e.kind {
             // forms whose arms or body take the demand
             ExprKind::Label(x) => return self.evaluated(x, env, st, d),
@@ -245,6 +246,19 @@ impl<'a> Spec<'a> {
                 ) => {
                     let result = self.combine_sets(op, [a, b], env, st, id)?;
                     raw = result.raw;
+                    reduces = result.reduces;
+                    result.value
+                }
+                Application::Builtin(BuiltinId::BigUnion, [sets]) => {
+                    let result = self.union_of(sets, env, st, id)?;
+                    raw = result.raw;
+                    reduces = result.reduces;
+                    result.value
+                }
+                Application::Builtin(b, args) if let Some(method) = FoldMethod::of(b) => {
+                    let result = self.fold(method, args, env, st, e.id())?;
+                    raw = result.raw;
+                    reduces = result.reduces;
                     result.value
                 }
                 // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
@@ -412,10 +426,7 @@ impl<'a> Spec<'a> {
                 return unsupported("an action-level or temporal form as a value");
             }
         };
-        Ok(Evaluated {
-            value: self.demand(v, d, id)?,
-            raw,
-        })
+        Ok(Evaluated::new(self.demand(v, d, id)?, raw).reducible(reduces))
     }
 
     /// `v` as demand `d` asks for it
@@ -2784,10 +2795,10 @@ impl<'a> Spec<'a> {
                     // A total map appends once per input, including duplicates.
                     let n = self.set_count(domain, id)?;
                     self.check_count(n.clone(), id)?;
-                    return Ok(Evaluated {
-                        value: result,
-                        raw: RawEntries::Exact(n),
-                    });
+                    return Ok(Evaluated::new(
+                        result,
+                        RawEntries::Exact(n, Repeats::Unknown),
+                    ));
                 }
                 self.lists(listed, id)?;
                 return Ok(Evaluated::bounded(result, listed));

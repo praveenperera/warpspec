@@ -29,6 +29,7 @@ use super::checks::Checked;
 use super::index::Substitution;
 use crate::constraints::WrittenConstraints;
 use crate::eval::CachePlan;
+use crate::value::holds_unsorted;
 
 /// A bound that needs no early evaluation, including a named enumeration or interval
 fn listed_bound<'a>(mut set: &'a Expr, ops: &'a [OpDef]) -> bool {
@@ -433,6 +434,13 @@ impl Loader<'_> {
         // a constant can retain a lambda or observe it before another definition converts
         // it. Settle both in declaration order, before a worker can copy a pending fold
         let functions = shared_functions(ops, uses);
+        // a cfg value TLC has yet to sort is sorted by the first definition to read its
+        // order, used or not
+        let unsorted: Vec<bool> = self.const_table.iter().map(holds_unsorted).collect();
+        let sorts = ops_reaching_expr(
+            ops,
+            |e| matches!(e.kind, ExprKind::Const(c) if unsorted[c.index()]),
+        );
         // a LET INSTANCE includes unused operator bodies. Run the definition at its
         // scheduled site and refuse only if evaluation actually reaches one
         let unevaluated = op_unevaluated(ops);
@@ -578,7 +586,11 @@ impl Loader<'_> {
                             destination,
                             slot: DefinitionSlot::of(OpId::from_index(id), e),
                         },
-                        shows(e) || draws[e.index()] || needs_evaluation || functions[e.index()],
+                        shows(e)
+                            || draws[e.index()]
+                            || needs_evaluation
+                            || functions[e.index()]
+                            || sorts[e.index()],
                     );
                 }
                 at += 1;
