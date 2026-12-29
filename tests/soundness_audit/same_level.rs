@@ -8,6 +8,7 @@
 
 use serde_json::Value;
 
+use crate::evaluation_order::{Decline, assert_declined};
 use crate::harness::{AUTO_COLD, json, run, tier0};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -75,20 +76,23 @@ fn an_overflow_no_layout_holds_beside_a_violation_stops_the_check() {
             args.extend_from_slice(mode);
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
-            assert_eq!(v["error"]["cause"]["kind"], "same_level", "{at}: {v}");
-            assert_eq!(v["violation"], Value::Null, "{at}: {v}");
-            assert_eq!(v["trace"], Value::Null, "{at}: {v}");
-            if i == 1 {
-                assert_eq!(v["auto_widen"], Value::Null, "{at}: {v}");
+            if mode.contains(&"--no-auto-widen") {
+                assert_eq!(out.status.code(), Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+                assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{at}: {v}");
+                assert_eq!(v["error"]["cause"]["at"], "s", "{at}: {v}");
+                for part in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+                    assert!(v[part].is_null(), "{at}: {part}: {v}");
+                }
             } else {
-                // every flag widened to its limit without holding Grow's successor
-                assert!(
-                    v["auto_widen"]["refused"]
-                        .as_str()
-                        .is_some_and(|r| r.contains("already")),
-                    "{at}: {v}"
+                assert_declined(
+                    &at,
+                    out.status.code(),
+                    &v,
+                    Decline::Generation(
+                        "unsupported feature: a function over more than 64 values of one kind",
+                    ),
                 );
             }
         }
@@ -357,16 +361,21 @@ fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
         v["violation"].is_null() && v["trace"].is_null() && v["stats"].is_null(),
         "{v}"
     );
+    // Give the probe a head start when checking which path supplied the answer.
+    // The default race still has to give TLC's exact answer in both cache modes.
+    let head_start = &[("WARPSPEC_TIER0_MAX_MS", "30000")][..];
     for (at, extra, env, how) in [
-        ("cold", &["--no-cache"][..], &[][..], "checked"),
-        ("promoted", &["--no-cache"], promote, "fallback"),
+        ("default cold race", &["--no-cache"][..], &[][..], None),
+        ("cold", &["--no-cache"], head_start, Some("checked")),
+        ("promoted", &["--no-cache"], promote, Some("fallback")),
         (
             "promoted without widening",
             &["--no-cache", "--no-auto-widen", "--seq-words", "16"],
             promote,
-            "fallback",
+            Some("fallback"),
         ),
-        ("cached selection", &[], &[], "checked"),
+        ("default cached race", &[], &[], None),
+        ("cached selection", &[], head_start, Some("checked")),
     ] {
         let out = tier0(&[&base[..], extra].concat())
             .envs(env.iter().copied())
@@ -374,7 +383,10 @@ fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
             .expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(12), "{at}: {v}");
-        assert_eq!(v["tier0"]["outcome"], how, "{at}: {v}");
+        assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+        if let Some(how) = how {
+            assert_eq!(v["tier0"]["outcome"], how, "{at}: {v}");
+        }
         assert_eq!(v["violation"]["property"], "A", "{at}: {v}");
         let trace: Vec<(usize, &Value)> = v["trace"]
             .as_array()
