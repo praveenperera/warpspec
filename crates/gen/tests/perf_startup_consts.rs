@@ -8,6 +8,41 @@ use parity::{Case, Decline, End};
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
 #[test]
+fn startup_keeps_large_constructors_for_membership() {
+    // Startup retains X through each assumption, and the invariant needs its constructor.
+    for (name, definition, assumption, member) in [
+        ("StartupSubset", "SUBSET (1..30)", r"{1} \in X", "{x}"),
+        (
+            "StartupFunctions",
+            "[1..10 -> 1..10]",
+            r"X = X \/ TRUE",
+            r"[i \in 1..10 |-> x]",
+        ),
+        (
+            "StartupProduct",
+            r"(1..200) \X (1..200)",
+            r"<<1, 1>> \in X",
+            "<<x, x>>",
+        ),
+    ] {
+        Case::new(
+            name,
+            &format!(
+                r"EXTENDS Naturals
+VARIABLE x
+X == {definition}
+ASSUME {assumption}
+Init == x = 1
+Next == x' \in 1..2
+Inv == {member} \in X"
+            ),
+            CFG,
+        )
+        .compiles(End::Pass, (2, 5, 2));
+    }
+}
+
+#[test]
 fn captured_record_with_an_interval_function() {
     Case::new(
         "Capture",
@@ -104,14 +139,15 @@ Inv == [k |-> x] \in Rows"#,
 }
 
 #[test]
-fn a_shared_union_walk_may_repeat_members() {
-    // TLC generates nine states here. A canonical walk would generate only five.
+fn a_shared_union_walk_can_depend_on_startup() {
+    // TLC generates five states after the assumption, and nine without it.
     let case = Case::new(
         "SharedWalk",
-        r#"EXTENDS Naturals
+        r#"EXTENDS Naturals, FiniteSets
 VARIABLE x
 R == [k : 1..2]
 U == R \cup R
+ASSUME Cardinality(U) = 2
 Init == x = [k |-> 1]
 Next == x' \in U
 Inv == x \in R"#,
