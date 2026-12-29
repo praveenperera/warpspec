@@ -1,6 +1,7 @@
 //! A completed TLC search takes precedence over a path checked in isolation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -82,7 +83,7 @@ impl Oracle {
         let walk = || driver.walk(&claim).map_err(unavailable);
         if claim.failure.kind == Kind::PathOnly {
             let (traits, result) = walk()?;
-            return checked_path(traits, result).map(|()| claim.confirmed());
+            return checked_path(traits, result).map(|_| claim.confirmed());
         }
         decide(&claim, driver.search(&claim).map_err(unavailable)?, walk)
     }
@@ -367,6 +368,13 @@ pub(super) struct ModelTraits {
     pub reduced_search: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum InitialCandidate {
+    State(Values),
+    Ordinal(NonZeroUsize),
+}
+
 #[derive(Debug)]
 pub(super) enum Search {
     Rejected {
@@ -374,6 +382,10 @@ pub(super) enum Search {
         detail: String,
     },
     NoError,
+    InitializationFailed {
+        candidate: InitialCandidate,
+        traits: ModelTraits,
+    },
     Failed {
         failure: ReportedFailure,
         trace: Option<Trace>,
@@ -410,9 +422,18 @@ pub(super) enum LabelMatch {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status")]
 pub(super) enum Walk {
-    Confirms { labels: LabelMatch },
-    Contradicts { fault: PathFault, reason: String },
-    Unknown { reason: String },
+    Confirms {
+        labels: LabelMatch,
+        #[serde(rename = "initialOrdinal")]
+        initial_ordinal: NonZeroUsize,
+    },
+    Contradicts {
+        fault: PathFault,
+        reason: String,
+    },
+    Unknown {
+        reason: String,
+    },
 }
 
 impl Claim {
@@ -424,9 +445,9 @@ impl Claim {
             return false;
         }
         match failure.kind {
-            Kind::Evaluation => self.steps.len() == 1,
             Kind::Temporal | Kind::Prefix => true,
             Kind::Invariant
+            | Kind::Evaluation
             | Kind::Initial
             | Kind::Action
             | Kind::Deadlock
@@ -474,6 +495,24 @@ fn decide(
             ));
         }
         Search::Unknown { reason } => return Err(Failure::Unavailable(Reason::Unknown(reason))),
+        Search::InitializationFailed { candidate, traits } => {
+            if traits.history_dependent {
+                return Err(Failure::Unavailable(Reason::History));
+            }
+            let (traits, result) = walk()?;
+            let ordinal = checked_path(traits, result)?;
+            let same = match candidate {
+                InitialCandidate::State(state) => claim.steps[0].state == state,
+                InitialCandidate::Ordinal(n) => n == ordinal,
+            };
+            return if claim.failure.kind == Kind::Evaluation && claim.steps.len() == 1 && same {
+                Ok(claim.confirmed())
+            } else {
+                Err(Failure::Unavailable(Reason::OtherFailure(
+                    "TLC stopped during initialization".into(),
+                )))
+            };
+        }
         Search::Failed {
             failure,
             trace,
@@ -501,7 +540,7 @@ fn decide(
     }
 }
 
-fn checked_path(traits: ModelTraits, walk: Walk) -> Result<(), Failure> {
+fn checked_path(traits: ModelTraits, walk: Walk) -> Result<NonZeroUsize, Failure> {
     if traits.history_dependent {
         return Err(Failure::Unavailable(Reason::History));
     }
@@ -512,7 +551,8 @@ fn checked_path(traits: ModelTraits, walk: Walk) -> Result<(), Failure> {
         Walk::Unknown { reason } => Err(Failure::Unavailable(Reason::Unknown(reason))),
         Walk::Confirms {
             labels: LabelMatch::All,
-        } => Ok(()),
+            initial_ordinal,
+        } => Ok(initial_ordinal),
     }
 }
 
@@ -639,7 +679,8 @@ mod tests {
             decide(&claim, search(None, pure), || Ok((
                 pure,
                 Walk::Confirms {
-                    labels: LabelMatch::All
+                    labels: LabelMatch::All,
+                    initial_ordinal: NonZeroUsize::MIN,
                 }
             ))),
             Ok(claim.confirmed())

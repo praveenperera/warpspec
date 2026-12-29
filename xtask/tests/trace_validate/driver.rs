@@ -530,6 +530,149 @@ fn a_fair_lasso_can_revisit_a_view_before_the_full_state_repeats() {
 
 #[test]
 #[ignore = "requires pinned TLC"]
+fn continued_completion_does_not_hide_a_fabricated_initial_state() {
+    let c = model(
+        "Init == x = 0\nNext == x' = 1 - x\nInvA == x = 0\nInvB == x = x",
+        "INIT Init NEXT Next INVARIANT InvA InvB",
+    );
+    let mut report = invariant("InvB", &path("Next", &["999"]));
+    report["violations"] = json!([{"kind":"invariant","name":"InvB","states":1,
+        "depth":1,"trace":report["trace"]}]);
+    assert_fail(
+        &c.check(&report),
+        "state 1 is not an initial state (Initial)",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn continued_violation_and_evaluation_error_on_the_same_invariant_are_distinct() {
+    let c = model(
+        r"Init == x = 0
+Next == x' = 1 - x
+Inv == IF x = 0 THEN FALSE ELSE IF x = 1 THEN (1 \div 0 = 0) ELSE TRUE",
+        CFG,
+    );
+    let mut report = inv(&["0"]);
+    report["violations"] = json!([
+        {"kind":"invariant","name":"Inv","states":1,"depth":1,"trace":report["trace"]},
+        {"kind":"evaluation","name":"Inv","states":1,"depth":2,"trace":steps(&path("Next", &["0","1"]))}
+    ]);
+    let row = c.check(&report);
+    assert_pass(&row);
+    assert_eq!(row.counterexample, "invariant Inv; evaluation error in Inv");
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn initial_errors_need_the_same_candidate_and_a_failing_check() {
+    let report = |x: &str| {
+        json!({
+            "result":"error", "error":{"kind":"evaluation","invariant":"Inv"},
+            "trace":steps(&path("Next", &[x]))
+        })
+    };
+    assert_pass(&check_fixture(
+        "InitInvariantError.tla",
+        "InitInvariantError.cfg",
+        &report("0"),
+    ));
+    let spec = r"Init == \/ x = 0 \/ x = 1
+Next == x' = x
+Inv == 1 \div (1 - x) > 0";
+    assert_pass(&model(spec, CFG).check(&report("1")));
+    let c = model(
+        &format!("{spec}\nView == 1 \\div x"),
+        &format!("{CFG} VIEW View"),
+    );
+    let row = c.check(&report("1"));
+    assert_eq!(row.verdict, RowVerdict::Unavailable, "{}", row.detail);
+    assert!(
+        row.detail.contains("TLC stopped during initialization"),
+        "{}",
+        row.detail
+    );
+    for init in [r"1 \div 0", r"[i \in 1..2 |-> 1 \div (i-1)]"] {
+        let c = model(
+            &format!("Init == x = {init}\nNext == x' = x\nInv == x = x"),
+            CFG,
+        );
+        let row = c.check(&report("0"));
+        assert_eq!(row.verdict, RowVerdict::Unavailable, "{}", row.detail);
+        assert!(row.detail.contains("no TLC verdict"), "{}", row.detail);
+    }
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn implied_property_errors_stop_a_trace_before_the_invariant() {
+    for (property, state) in [(r"1 \div x > 0", 1), (r"[][1 \div x > 0]_x", 2)] {
+        let c = model(
+            &format!("{LINE}\nEarly == {property}"),
+            &format!("{CFG} PROPERTY Early"),
+        );
+        assert_fail(
+            &c.check(&inv(&["0", "1", "2"])),
+            &format!("state {state} violates Early before the end of the trace (EarlierFailure)"),
+        );
+        let wrong_kind = json!({
+            "result":"error","error":{"kind":"evaluation","invariant":"Early"},
+            "trace":steps(&path("Next", &["0", "1"][..state]))
+        });
+        assert_fail(
+            &c.check(&wrong_kind),
+            "Early is not an invariant (DifferentFailure)",
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn lasso_closing_action_constraint_must_evaluate() {
+    let c = model(
+        r"Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x
+Gate == 1 \div (1 - x) > 0
+Live == <>(x = 2)",
+        "SPECIFICATION Spec PROPERTY Live ACTION_CONSTRAINT Gate",
+    );
+    let report = lasso("Live", &[], &path("Next", &["0", "1"]), "Next");
+    assert_fail(
+        &timeout(&c, &report),
+        "closing step ACTION_CONSTRAINT evaluation failed (Constraint)",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
+fn symbolic_set_size_overflow_does_not_hide_a_matching_sibling() {
+    for large in [
+        "SUBSET (1..33)",
+        "[1..10 -> 1..10]",
+        r"(1..100000) \X (1..100000)",
+        "[p: 1..100000, q: 1..100000]",
+    ] {
+        let c = model(
+            &format!(
+                r"Init == \/ x = [a |-> {{1, 3}}, b |-> {large}]
+        \/ x = [a |-> {{1, 3}}, b |-> SUBSET (1..32)]
+Next == x' = x
+Inv == x.a = {{0}}"
+            ),
+            &format!("{CFG} CONSTRAINT Inv"),
+        );
+        let report = |n| inv(&[&format!("[a |-> {{1, 3}}, b |-> SUBSET (1..{n})]")]);
+        assert_pass(&c.check(&report(32)));
+        assert_fail(
+            &c.check(&report(31)),
+            "state 1 is not an initial state (Initial)",
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires pinned TLC"]
 fn continued_search_stops_at_the_first_failure_of_the_claimed_invariant() {
     let c = model(
         r"Init == x = 0

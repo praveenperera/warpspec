@@ -8,7 +8,9 @@ use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::oracle::{Claim, Model, ModelTraits, Oracle, ReportedFailure, Search, Trace, Walk};
+use super::oracle::{
+    Claim, InitialCandidate, Model, ModelTraits, Oracle, ReportedFailure, Search, Trace, Walk,
+};
 use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg};
 use crate::util::{Waited, capture};
 use crate::verify::{suites, tlc_suite::TLAPLUS_REV};
@@ -195,6 +197,7 @@ struct ResultRecord {
     failure: Option<ReportedFailure>,
     trace: Option<Trace>,
     continued: Vec<ReportedFailure>,
+    initialization: Option<InitialCandidate>,
 }
 
 impl ResultRecord {
@@ -208,7 +211,12 @@ impl ResultRecord {
             failure,
             trace,
             continued,
+            initialization,
         } = self;
+        let completed = success && ec == 0 && exit == 0;
+        if completed && failure.is_none() && continued.is_empty() {
+            return Search::NoError;
+        }
         if claim.continued
             && let Some(found) = continued.into_iter().find(|f| *f == claim.failure)
         {
@@ -224,16 +232,15 @@ impl ResultRecord {
                 detail: format!("TLC rejected the model (exit {exit})"),
             };
         }
-        if success && ec == 0 && exit == 0 && failure.is_none() {
-            return Search::NoError;
+        if let Some(candidate) = initialization {
+            return Search::InitializationFailed { candidate, traits };
         }
         if let Some(failure) = failure
-            && ec != 0
-            && !success
+            && ((ec != 0 && !success) || (claim.continued && completed))
         {
             return Search::Failed {
                 failure,
-                trace,
+                trace: (!claim.continued).then_some(trace).flatten(),
                 traits,
             };
         }
@@ -312,7 +319,11 @@ impl<'a> Driver<'a> {
             self.oracle.timeout,
             |out| {
                 serde_json::from_str::<ResultRecord>(&out.stdout).is_ok_and(|r| {
-                    r.exit == out.exit_code && (r.rejected || r.success || r.failure.is_some())
+                    r.exit == out.exit_code
+                        && (r.rejected
+                            || r.success
+                            || r.failure.is_some()
+                            || r.initialization.is_some())
                 })
             },
         )?;
@@ -442,6 +453,48 @@ mod tests {
     }
 
     #[test]
+    fn continued_success_with_another_failure_requires_a_walk() {
+        let report = serde_json::json!({
+            "result":"violation", "violation":{"property":"InvB"},
+            "trace":[{"action":"Initial predicate","tla":{"x":"999"}}],
+            "invariants_before_stop":[]
+        });
+        let Parsed::Counterexamples(cxs) = parse_report(&report).unwrap() else {
+            panic!("expected an invariant trace")
+        };
+        let claim = Claim::try_from(&cxs[0]).unwrap();
+        assert!(claim.continued);
+        let other = serde_json::json!({"kind":"Invariant","name":"InvA"});
+        let mut data = serde_json::json!({
+            "ec":0, "exit":0, "tlcSuccess":true, "rejected":false,
+            "traits":{"history_dependent":false,"reduced_search":false},
+            "continued":[other], "failure":other,
+            "trace":{"steps":[{"state":{"x":"0"},"labels":[]}]}
+        });
+        let search = |value| {
+            serde_json::from_value::<ResultRecord>(value)
+                .unwrap()
+                .search(&claim)
+        };
+        let Search::Failed {
+            failure,
+            trace: None,
+            ..
+        } = search(data.clone())
+        else {
+            panic!("a continued search must not reuse another violation's trace")
+        };
+        assert_eq!(
+            failure,
+            serde_json::from_value::<ReportedFailure>(other).unwrap()
+        );
+        data["failure"] = serde_json::Value::Null;
+        assert!(matches!(search(data.clone()), Search::Unknown { .. }));
+        data["continued"] = serde_json::json!([]);
+        assert!(matches!(search(data), Search::NoError));
+    }
+
+    #[test]
     fn missing_success_or_unknown_code_cannot_settle_a_search() {
         let report = serde_json::json!({
             "result":"deadlock",
@@ -459,6 +512,61 @@ mod tests {
             .unwrap();
             assert!(matches!(record.search(&claim), Search::Unknown { .. }));
         }
+    }
+
+    #[test]
+    #[ignore = "requires pinned TLC and Java"]
+    fn continued_action_stops_at_its_own_first_violation() {
+        use crate::verify::trace_validate::oracle::PathFault;
+        use crate::verify::trace_validate::report::parse_prefix;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tools = crate::verify::trace_validate::tools_dir(root, None).unwrap();
+        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("Toggle.tla");
+        let cfg = spec.with_extension("cfg");
+        fs::write(
+            &spec,
+            "---- MODULE Toggle ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Prop == [][x' = 0]_x
+====",
+        )
+        .unwrap();
+        fs::write(&cfg, "INIT Init NEXT Next PROPERTY Prop").unwrap();
+        let driver = Driver::new(
+            &oracle,
+            &Model {
+                spec: &spec,
+                cfg: &cfg,
+            },
+            dir.path(),
+        )
+        .unwrap();
+        let mut report = serde_json::json!({
+            "violation":{"kind":"action","property":"Prop"},
+            "trace":[{"action":"Initial predicate","tla":{"x":"0"}},
+                     {"action":"Next","tla":{"x":"1"}},
+                     {"action":"Next","tla":{"x":"0"}}]
+        });
+        let walk = |report: &serde_json::Value| {
+            let mut claim = Claim::try_from(&parse_prefix(report).unwrap()).unwrap();
+            claim.continued = true;
+            driver.walk(&claim).unwrap().1
+        };
+        assert!(matches!(
+            walk(&report),
+            Walk::Contradicts {
+                fault: PathFault::EarlierFailure,
+                ..
+            }
+        ));
+        report["trace"].as_array_mut().unwrap().pop();
+        assert!(matches!(walk(&report), Walk::Confirms { .. }));
     }
 
     #[test]

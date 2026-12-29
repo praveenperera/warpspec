@@ -964,7 +964,10 @@ fn continued_search_cannot_confirm_a_failure_tlc_omits() {
     report["violations"] = json!(["Low", "Below3"].map(|name| json!({
         "kind":"invariant", "name":name, "states":1, "depth":4, "trace":steps(&states)
     })));
-    assert_eq!(c.check(&report).verdict, RowVerdict::Unavailable);
+    assert_fail(
+        &c.check(&report),
+        "invariant Below3: TLC does not report Below3 in state 4 (NoFailure)",
+    );
     assert_eq!(
         c.check(&invariant("Below3", &states)).verdict,
         RowVerdict::Fail
@@ -1003,7 +1006,7 @@ fn checks_every_trace_of_a_continued_search() {
     );
     assert_fail(
         &c.check(&report(&[0, 1, 2])),
-        "1 of 2 traces fail; invariant Low: state 3 satisfies Low",
+        "1 of 2 traces fail; invariant Low: TLC does not report Low in state 3",
     );
     assert_fail(
         &c.check(&report(&[0, 2, 3])),
