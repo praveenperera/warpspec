@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
-use warpspec_abi::StopReason;
+use warpspec_abi::{CapacityKind, StopReason};
 use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{
     Acceptance, Admission, Candidate, Edge, Emission, EngineStop, Expansion, History, Initial, Lasso, Later, Node,
@@ -304,16 +304,16 @@ pub(super) fn damaged(why: &'static str) -> SearchExit {
 
 /// The exit of a search whose store took no more states
 pub(super) fn full(stop: IndexStop) -> Result<SearchExit> {
-    match stop {
-        IndexStop::Error(e) => internal(e),
-        IndexStop::Full(limit) => {
-            Ok(SearchExit::Stopped(EngineStop { reason: Stop::Capacity { limit }, progress: Progress::Unavailable }))
-        }
-        IndexStop::MergedView => Ok(claim_refusal(
+    let limit = match stop {
+        IndexStop::Error(e) => return internal(e),
+        IndexStop::PastSlots => CapacityKind::TableFull,
+        IndexStop::Full(limit) => limit,
+        IndexStop::MergedView => return Ok(claim_refusal(
             "--dfid under the cfg's VIEW merged distinct states, whose representative depends on TLC's discovery order",
             Progress::Unavailable,
         )),
-    }
+    };
+    Ok(SearchExit::Stopped(EngineStop { reason: Stop::Capacity { limit }, progress: Progress::Unavailable }))
 }
 
 /// The exit a property's evaluation makes that gives no answer of TLC's

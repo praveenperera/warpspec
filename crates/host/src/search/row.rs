@@ -524,13 +524,14 @@ pub(super) fn ordered_row<P: Spec>(
                         return true;
                     };
                     let kept_ord = log.kept;
-                    let admitted = match seen.admit(table, mode, *b.state) {
-                        Ok(admitted) => admitted,
+                    let pending = match seen.admit_for_check(table, mode, *b.state) {
+                        Ok(pending) => pending,
                         Err(error) => {
                             stop = Some(RowStop::Storage(error));
                             return true;
                         }
                     };
+                    let admitted = pending.admission();
                     let new = admitted == Admitted::New;
                     if new && let Some(lineage) = lineage.as_deref_mut()
                         && let Err(e) = lineage.push(index as u64, kept_ord)
@@ -611,6 +612,10 @@ pub(super) fn ordered_row<P: Spec>(
                             failed_action = Some(action);
                             return false;
                         }
+                        return true;
+                    }
+                    if let Err(error) = pending.finish() {
+                        stop = Some(RowStop::Storage(error));
                         return true;
                     }
                 }
@@ -750,8 +755,9 @@ pub(super) fn ordered_row<P: Spec>(
                             return true;
                         };
                         let kept_ord = log.kept;
-                        let admitted = match seen.admit(table, mode, *b.state) {
-                            Ok(admitted) => admitted,
+                        // copy zero already failed, so the search will never enqueue it
+                        let admitted = match seen.admit_for_check(table, mode, *b.state) {
+                            Ok(pending) => pending.admission(),
                             Err(error) => {
                                 stop = Some(RowStop::Storage(error));
                                 return true;
