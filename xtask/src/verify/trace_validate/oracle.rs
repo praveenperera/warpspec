@@ -1950,17 +1950,20 @@ mod tests {
             search: Search::FirstFailure,
             steps: steps(&[0, 1, 2, 3]),
         };
-        let check = |imports: &str, bound: u32, checks: &str, exit: i32| {
+        let compare = |imports: &str, inner: &str, prop: &str, checks: &str, exit: i32| {
             fs::write(
                 work.path().join("Inner.tla"),
-                format!("---- MODULE Inner ----\nEXTENDS Integers\nVARIABLE x\nP == [](x < {bound})\n===="),
-            ).unwrap();
+                format!("---- MODULE Inner ----\nEXTENDS Integers\nVARIABLE x\n{inner}\n===="),
+            )
+            .unwrap();
             let source = format!(
                 r"---- MODULE Outer ----
 {imports}
 Q == [](x < 1)
 R == [](x < 5)
-Prop == P
+Foo == TRUE
+Alias == Foo
+Prop == {prop}
 Bad == [](x < 0)
 Inv == x < 0
 Init == x = 0
@@ -2010,9 +2013,28 @@ Next == x < 3 /\ x' = x + 1
                         matches!(&verdict, Err(Failure::Refuted(why)) if why.contains("state 2 violates")),
                         "{checks}: {verdict:?}"
                     );
+                    // WarpSpec names the replacement that supplied the failing clause
+                    let violation = SafetyTrace {
+                        witness: Witness::Invariant("Q".into()),
+                        search: Search::FirstFailure,
+                        steps: steps(&[0, 1]),
+                    };
+                    validate_safety(
+                        &oracle,
+                        &Model {
+                            spec: &path,
+                            cfg: &cfg,
+                        },
+                        &violation,
+                        work.path(),
+                    )
+                    .unwrap();
                 }
                 _ => unreachable!(),
             }
+        };
+        let check = |imports: &str, bound: u32, checks: &str, exit: i32| {
+            compare(imports, &format!("P == [](x < {bound})"), "P", checks, exit);
         };
         let extends = "EXTENDS Inner";
         for imports in [
@@ -2049,6 +2071,77 @@ Next == x < 3 /\ x' = x + 1
             ("INVARIANT Inv CONSTANT Inv = FALSE", 151),
         ] {
             check(extends, 5, checks, exit);
+        }
+        let named = "EXTENDS Integers\nVARIABLE x\nI == INSTANCE Inner";
+        let bare = "EXTENDS Integers\nVARIABLE x\nINSTANCE Inner";
+        let nested = "Body == []<>(x >= 0)\nP == Body";
+        let scoped = "PROPERTY Prop CONSTANT Body <- [Inner] Q";
+        compare(
+            named,
+            "P == []<>(x >= 0)",
+            "I!P",
+            "PROPERTY Prop CONSTANT P <- [Inner] Q",
+            12,
+        );
+        compare(named, nested, "I!P", scoped, 12);
+        compare(bare, nested, "P", scoped, 12);
+        compare(
+            bare,
+            nested,
+            "P",
+            "PROPERTY P CONSTANT Body <- [Inner] Q",
+            12,
+        );
+        compare(
+            named,
+            &format!(r"{nested} /\ []<>(x >= 0)"),
+            "I!P",
+            scoped,
+            12,
+        );
+        // the copy of Body in Outer is a different declaration
+        compare(bare, nested, "P", "PROPERTY Prop CONSTANT Body <- Q", 11);
+        for prop in ["Foo", "Alias", r"Foo /\ x = 0"] {
+            compare(extends, "", prop, "PROPERTY Prop CONSTANT Foo <- R", 11);
+            compare(extends, "", prop, "PROPERTY Prop CONSTANT Foo <- Q", 12);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn a_lasso_cannot_replace_a_behavior_bound_to_a_value() {
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
+        let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("_TV.tla");
+        let source = r"---- MODULE _TV ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Prop == <>(x = 2)
+====";
+        fs::write(&path, source).unwrap();
+        let config = "INIT Init NEXT Next PROPERTY Prop";
+        let cfg = parse_cfg(config).unwrap();
+        let model = Model {
+            spec: &path,
+            cfg: &cfg,
+        };
+        let lasso = Lasso {
+            property: "Prop".into(),
+            stem: vec![],
+            cycle: steps(&[0, 1]),
+            closing: Closing::Named("Next".into()),
+        };
+        validate_lasso(&oracle, &model, &lasso, work.path()).unwrap();
+        for op in ["Init", "Next"] {
+            let invalid = format!("{config} CONSTANT {op} = TRUE");
+            let original = oracle
+                .run(&model, &work.path().join("original"), source, &invalid)
+                .unwrap();
+            assert_eq!(original.exit_code, 151);
+            assert!(parse_cfg(&invalid).unwrap_err().contains(op));
         }
     }
 

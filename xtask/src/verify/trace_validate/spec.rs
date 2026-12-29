@@ -21,12 +21,14 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-use warpspec_syntax::ast::{DefKind, Expr, ExprKind, LetItem, Module, OpOrExpr, PathKind, Unit};
+use warpspec_syntax::ast::{
+    DefKind, Expr, ExprKind, GeneralId, LetItem, Module, OpOrExpr, PathKind, Unit,
+};
 use warpspec_syntax::cfg::Value;
 use warpspec_syntax::resolved::{DefRef, Level, ModuleRef, Spec};
 use warpspec_syntax::{Checked, Library, Range, check_file};
 
-use super::cfg::{Behavior, Binding, TlcCfg};
+use super::cfg::{Behavior, Binding, CallBindings, TlcCfg};
 
 /// The module a level probe writes beside the TLC runs
 const PROBE: &str = "_TV_Probe";
@@ -124,6 +126,20 @@ fn unparen(expr: &Expr) -> &Expr {
         ExprKind::Paren(inner) => unparen(inner),
         _ => expr,
     }
+}
+
+// only the last part of a qualified call can take arguments in the wrapper
+fn call_path(id: &GeneralId) -> Option<Vec<&str>> {
+    id.path
+        .iter()
+        .enumerate()
+        .map(|(k, elem)| {
+            let PathKind::Name(ident) = &elem.kind else {
+                return None;
+            };
+            (elem.args.is_none() || k + 1 == id.path.len()).then_some(&*ident.name)
+        })
+        .collect()
 }
 
 /// The byte offset of the char at SANY's 1-based `col` on `line`, and the offset just past it
@@ -240,6 +256,7 @@ struct Splitter<'a> {
     checked: &'a Checked,
     spec: Spec<'a>,
     cfg: &'a TlcCfg,
+    calls: CallBindings<'a>,
     property: String,
     found: Vec<(String, String, Pending)>,
     /// Whether to find the `[][A]_v` clauses of definitions TLC reaches through an
@@ -249,7 +266,10 @@ struct Splitter<'a> {
 
 impl<'a> Splitter<'a> {
     /// Walks the operator the config names `name`
-    fn walk_config_name(&mut self, name: &str) -> Result<(), String> {
+    fn walk_config_name(&mut self, name: &str, depth: usize) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("{name} nests definitions too deep to follow"));
+        }
         let op = self.cfg.configured(name);
         let definition = match op.target {
             Binding::Definition(definition) => definition,
@@ -264,7 +284,7 @@ impl<'a> Splitter<'a> {
         if def.arity() != 0 {
             return Err(format!("{name} takes arguments"));
         }
-        if matches!(def.level(), Some(Level::Constant | Level::State)) {
+        if self.state_leaf(def) {
             self.push(
                 name,
                 Pending::Leaf {
@@ -276,15 +296,57 @@ impl<'a> Splitter<'a> {
         }
         if let Some(source) = def.source() {
             return if self.through {
-                self.actions_through(source, "", name, 1)
+                self.actions_through(source, "", name, depth + 1)
             } else {
-                self.look(source, &BTreeSet::new(), 1)
+                self.look(source, &BTreeSet::new(), depth + 1)
             };
         }
         let (text, _, body) = self
             .body_of(def)
             .ok_or_else(|| format!("cannot locate the body of {name}"))?;
-        self.walk(body, &Scope::top(text), definition, 1)
+        self.walk(body, &Scope::top(text), definition, depth + 1)
+    }
+
+    // SANY computes levels before TLC installs replacements. Follow aliases
+    // and conjunctions to see whether the state shortcut is still valid
+    fn state_leaf(&self, def: DefRef<'a>) -> bool {
+        let mut pending = vec![def];
+        let mut seen = BTreeSet::new();
+        while let Some(def) = pending.pop() {
+            if !matches!(def.level(), Some(Level::Constant | Level::State)) {
+                return false;
+            }
+            if !self.calls.has_replacements() || !seen.insert(def.key()) {
+                continue;
+            }
+            let written = def.written();
+            let (Some(module), Some((_, _, body))) = (written.defined_in(), self.body_of(written))
+            else {
+                continue;
+            };
+            let mut clauses = vec![body];
+            while let Some(expr) = clauses.pop() {
+                match &unparen(expr).kind {
+                    ExprKind::Conj(items) => clauses.extend(items),
+                    ExprKind::Infix(op, a, b) if matches!(&*op.name, "/\\" | "\\land") => {
+                        clauses.extend([a.as_ref(), b.as_ref()]);
+                    }
+                    ExprKind::Let(_, body) => clauses.push(body),
+                    ExprKind::Name(id) => {
+                        let Some(path) = call_path(id) else { continue };
+                        let name = path.join("!");
+                        let callee = match self.calls.get(module, &name) {
+                            Some(Binding::Definition(by)) => self.spec.root().definition(by),
+                            Some(Binding::Value(_)) => None,
+                            None => module.definition(&name),
+                        };
+                        pending.extend(callee);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
     }
 
     fn push(&mut self, name: &str, pending: Pending) {
@@ -395,7 +457,7 @@ impl<'a> Splitter<'a> {
     fn name<'t>(
         &mut self,
         expr: &Expr,
-        id: &warpspec_syntax::ast::GeneralId,
+        id: &GeneralId,
         scope: &Scope<'t>,
         name: &str,
         depth: usize,
@@ -405,23 +467,14 @@ impl<'a> Splitter<'a> {
             this.push(name, Pending::Leaf { text, strict });
             Ok(())
         };
-        // `I!Op` names the definition `Op` of the instance `I`; only the last part may
-        // take arguments
-        let mut parts = Vec::new();
-        for (k, elem) in id.path.iter().enumerate() {
-            let PathKind::Name(ident) = &elem.kind else {
-                return leaf(self, true);
-            };
-            if elem.args.is_some() && k + 1 < id.path.len() {
-                return leaf(self, true);
-            }
-            parts.push(&*ident.name);
-        }
+        let Some(parts) = call_path(id) else {
+            return leaf(self, true);
+        };
         let written = parts.join("!");
         if scope.bound.contains(&written) {
             return leaf(self, true);
         }
-        let op = match self.cfg.called(&written, self.spec) {
+        let op = match self.calls.get(self.spec.root(), &written) {
             None => written.as_str(),
             Some(Binding::Definition(by)) => by,
             Some(Binding::Value(Value::Bool(true))) => return Ok(()),
@@ -436,7 +489,7 @@ impl<'a> Splitter<'a> {
         if def.arity() != args.len() {
             return leaf(self, true);
         }
-        if args.is_empty() && matches!(def.level(), Some(Level::Constant | Level::State)) {
+        if args.is_empty() && self.state_leaf(def) {
             let text = if op == written {
                 scope.wrap(expr.range)?
             } else {
@@ -503,7 +556,7 @@ impl<'a> Splitter<'a> {
         if depth > MAX_DEPTH {
             return Err(format!("{name} nests definitions too deep to follow"));
         }
-        let def = def.source().unwrap_or(def);
+        let def = def.written();
         let (_, _, body) = self
             .body_of(def)
             .ok_or_else(|| Self::unwritable_next(name))?;
@@ -564,7 +617,11 @@ impl<'a> Splitter<'a> {
                 Ok(())
             }
             ExprKind::Name(_) => match operator(expr) {
-                Some((_, def)) => self.actions_through(def, prefix, name, depth + 1),
+                Some((op, def)) => match self.calls.get(module, &op) {
+                    Some(Binding::Definition(by)) => self.walk_config_name(by, depth + 1),
+                    Some(Binding::Value(_)) => Ok(()),
+                    None => self.actions_through(def, prefix, name, depth + 1),
+                },
                 None => Ok(()),
             },
             // initial predicates and fairness hold no next-state action
@@ -574,9 +631,14 @@ impl<'a> Splitter<'a> {
 
     /// Looks through the body of `def`, which TLC reaches through an instance: passes when
     /// TLC would find only temporal clauses there, which only a lasso is checked against
-    fn look(&self, def: DefRef<'a>, bound: &BTreeSet<String>, depth: usize) -> Result<(), String> {
-        let def = def.source().unwrap_or(def);
-        if matches!(def.level(), Some(Level::Constant | Level::State)) {
+    fn look(
+        &mut self,
+        def: DefRef<'a>,
+        bound: &BTreeSet<String>,
+        depth: usize,
+    ) -> Result<(), String> {
+        let def = def.written();
+        if self.state_leaf(def) {
             return Err(Self::hidden(def.name()));
         }
         let (_, params, body) = self.body_of(def).ok_or_else(|| Self::hidden(def.name()))?;
@@ -599,7 +661,7 @@ impl<'a> Splitter<'a> {
     }
 
     fn look_at(
-        &self,
+        &mut self,
         expr: &Expr,
         module: ModuleRef<'a>,
         bound: &BTreeSet<String>,
@@ -644,6 +706,16 @@ impl<'a> Splitter<'a> {
                 };
                 if bound.contains(&*ident.name) {
                     return Err(Self::hidden(name));
+                }
+                // replacements refer to root definitions. Their bodies can be
+                // written directly unless arguments need the instance context
+                match self.calls.get(module, &ident.name) {
+                    Some(Binding::Definition(by)) if elem.args.is_none() => {
+                        return self.walk_config_name(by, depth + 1);
+                    }
+                    Some(Binding::Value(Value::Bool(true))) => return Ok(()),
+                    Some(_) => return Err(Self::hidden(name)),
+                    None => {}
                 }
                 let def = module
                     .definition(&ident.name)
@@ -717,6 +789,7 @@ impl SpecInfo {
             checked: &checked,
             spec: resolved,
             cfg,
+            calls: cfg.calls(resolved),
             property: String::new(),
             found: Vec::new(),
             through: false,
@@ -724,7 +797,7 @@ impl SpecInfo {
         let mut split = Ok(());
         for property in &cfg.properties {
             splitter.property = property.clone();
-            if let Err(why) = splitter.walk_config_name(property) {
+            if let Err(why) = splitter.walk_config_name(property, 0) {
                 split = Err(format!("PROPERTY {property}: {why}"));
                 break;
             }
@@ -737,7 +810,7 @@ impl SpecInfo {
             Behavior::Specification(spec) => {
                 splitter.property = spec.clone();
                 splitter.through = true;
-                splitter.walk_config_name(spec).and_then(|()| {
+                splitter.walk_config_name(spec, 0).and_then(|()| {
                     let actions: Vec<&String> = splitter
                         .found
                         .iter()
@@ -1025,6 +1098,66 @@ Prop == P
                 ClauseKind::Invariant,
                 "(x < 1)".into()
             )]
+        );
+    }
+
+    #[test]
+    fn instance_calls_resolve_the_source_body_and_the_effective_level() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Inner.tla"),
+            r"---- MODULE Inner ----
+EXTENDS Integers
+VARIABLE x
+Body == []<>(x >= 0)
+P == Body
+Start == x = 0
+Alias == Start
+====",
+        )
+        .unwrap();
+        let info = load(
+            dir.path(),
+            "Outer",
+            r"---- MODULE Outer ----
+EXTENDS Integers
+VARIABLE x
+I == INSTANCE Inner
+Init == x = 0
+Next == x' = x + 1
+Early == [](x < 1)
+Loose == [](x < 9)
+ViaInstance == I!P
+Initial == I!Alias
+Foo == TRUE
+Indirect == Foo
+ViaAlias == Indirect
+====",
+            "INIT Init NEXT Next PROPERTY ViaInstance Initial ViaAlias
+             CONSTANT Body <- [Inner] Early Foo <- Loose",
+        );
+        assert_eq!(
+            kinds(&info),
+            [
+                (
+                    "ViaInstance".into(),
+                    "Early".into(),
+                    ClauseKind::Invariant,
+                    "(x < 1)".into()
+                ),
+                (
+                    "Initial".into(),
+                    "Initial".into(),
+                    ClauseKind::Init,
+                    "Initial".into()
+                ),
+                (
+                    "ViaAlias".into(),
+                    "Loose".into(),
+                    ClauseKind::Invariant,
+                    "(x < 9)".into()
+                ),
+            ]
         );
     }
 

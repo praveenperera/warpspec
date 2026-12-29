@@ -2,9 +2,10 @@
 //! `warpspec-syntax`'s config parser, which reads a config as TLC does
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use warpspec_syntax::cfg::{self, Constant, Value};
-use warpspec_syntax::resolved::Spec;
+use warpspec_syntax::resolved::{BodyKey, DeclKey, ModuleRef, Spec};
 
 /// How the config gives the behavior: `INIT` and `NEXT`, or a `SPECIFICATION` formula
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +59,36 @@ fn value(v: &Value) -> String {
 pub(super) enum Binding<'a> {
     Definition(&'a str),
     Value(&'a Value),
+}
+
+/// TLC attaches global bindings to declarations, scoped ones to bodies. A
+/// copied declaration can share its body without sharing its global binding
+#[derive(Default)]
+pub(super) struct CallBindings<'a> {
+    declarations: BTreeMap<DeclKey, Binding<'a>>,
+    bodies: BTreeMap<BodyKey, Binding<'a>>,
+}
+
+impl<'a> CallBindings<'a> {
+    /// Look up the symbol in the module where the call was written
+    pub(super) fn get(&self, module: ModuleRef<'_>, name: &str) -> Option<Binding<'a>> {
+        let symbol = module.symbol(name)?;
+        self.declarations.get(&symbol.key()).copied().or_else(|| {
+            symbol
+                .definition()?
+                .body_layers()
+                .iter()
+                .find_map(|key| self.bodies.get(key).copied())
+        })
+    }
+
+    /// Whether a call could take its level from a different definition
+    pub(super) fn has_replacements(&self) -> bool {
+        self.declarations
+            .values()
+            .chain(self.bodies.values())
+            .any(|binding| matches!(binding, Binding::Definition(_)))
+    }
 }
 
 /// A config entry names a definition, not a call in the root module
@@ -136,45 +167,61 @@ impl TlcCfg {
         Some(binding)
     }
 
-    /// A call sees the declaration binding first, then bindings on its body
-    /// layers. EXTENDS and bare INSTANCE can expose one body in several modules
-    pub(super) fn called(&self, name: &str, spec: Spec<'_>) -> Option<Binding<'_>> {
-        if let Some(global) = self.global(name) {
-            return Some(global);
-        }
-        let def = spec.root().definition(name)?;
-        for layer in def.body_layers() {
-            // TLC visits modules in analysis order, installing scoped values
-            // before scoped replacements. Equal keys keep the last module
-            let winner = spec
-                .modules()
-                .filter_map(|module| {
-                    let binding = self.binding(name, Some(module.name()))?;
-                    let body = module.definition(name)?.body_layers();
-                    (body.first() == Some(&layer)).then_some(binding)
-                })
-                .max_by_key(|b| matches!(b, Binding::Definition(_)));
-            if let Some(binding) = winner {
-                return Some(match binding {
-                    Binding::Definition(by) => self.global(by).unwrap_or(binding),
-                    Binding::Value(_) => binding,
-                });
+    /// Resolve each scope's own spelling before looking up calls such as I!P
+    pub(super) fn calls(&self, spec: Spec<'_>) -> CallBindings<'_> {
+        let mut calls = CallBindings::default();
+        for (name, scope, _) in self.assignments() {
+            if scope.is_none()
+                && let Some(binding) = self.global(name)
+                && let Some(symbol) = spec.root().symbol(name)
+            {
+                calls.declarations.insert(symbol.key(), binding);
             }
         }
-        None
+        // TLC installs values first, then replacements, in module analysis
+        // order. The last assignment to a shared body wins in each pass
+        for replacements in [false, true] {
+            for module in spec.modules() {
+                for (name, scope, binding) in self.assignments() {
+                    if scope != Some(module.name())
+                        || matches!(binding, Binding::Definition(_)) != replacements
+                    {
+                        continue;
+                    }
+                    if let Some(def) = module.definition(name)
+                        && let Some(body) = def.body_layers().first()
+                    {
+                        let target = match binding {
+                            Binding::Definition(by) => self.global(by).unwrap_or(binding),
+                            Binding::Value(_) => binding,
+                        };
+                        calls.bodies.insert(*body, target);
+                    }
+                }
+            }
+        }
+        calls
     }
 
     fn overrides<'a>(&'a self, name: &str) -> impl Iterator<Item = (Option<&'a str>, Binding<'a>)> {
-        self.constants.iter().filter_map(move |entry| {
-            if entry.name().as_str() != name {
-                return None;
-            }
+        self.assignments()
+            .filter_map(move |(target, module, binding)| {
+                (target == name).then_some((module, binding))
+            })
+    }
+
+    fn assignments(&self) -> impl Iterator<Item = (&str, Option<&str>, Binding<'_>)> {
+        self.constants.iter().filter_map(|entry| {
             let (module, binding) = match entry {
                 Constant::Replace { module, by, .. } => (module, Binding::Definition(by.as_str())),
                 Constant::Value { module, value, .. } => (module, Binding::Value(value)),
                 Constant::Point { .. } => return None,
             };
-            Some((module.as_ref().map(cfg::Name::as_str), binding))
+            Some((
+                entry.name().as_str(),
+                module.as_ref().map(cfg::Name::as_str),
+                binding,
+            ))
         })
     }
 
@@ -248,6 +295,24 @@ pub fn parse_cfg(text: &str) -> Result<TlcCfg, String> {
         symmetry: name(&config.symmetry),
         check_deadlock: config.deadlock.unwrap_or(true),
     };
+    // the lasso wrapper supplies its own behavior, so TLC will not see an
+    // invalid value binding on the original behavior there
+    let require_definition = |name: &str| {
+        if matches!(cfg.global(name), Some(Binding::Value(_))) {
+            Err(format!(
+                "TLC requires a definition for the behavior operator {name}"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    match &cfg.behavior {
+        Behavior::InitNext { init, next } => {
+            require_definition(init)?;
+            require_definition(next)?;
+        }
+        Behavior::Specification(spec) => require_definition(spec)?,
+    }
     // TLC rejects a non-TRUE value before search. It is not an invariant
     // violation or a constraint that prunes the entire state graph
     for name in cfg
@@ -324,6 +389,22 @@ mod tests {
                 next: "Next".into()
             }
         );
+    }
+
+    #[test]
+    fn behavior_requires_definitions_even_for_lasso_replay() {
+        for (behavior, op) in [
+            ("INIT Init NEXT Next", "Init"),
+            ("INIT Init NEXT Next", "Next"),
+            ("SPECIFICATION Spec", "Spec"),
+        ] {
+            for value in ["TRUE", "FALSE", "1"] {
+                let invalid = format!("{behavior} CONSTANT {op} = {value}");
+                assert!(parse_cfg(&invalid).unwrap_err().contains(op));
+            }
+            let scoped = parse_cfg(&format!("{behavior} CONSTANT {op} = [M] TRUE")).unwrap();
+            assert_eq!(scoped.configured(op).expr, format!("{op}!:"));
+        }
     }
 
     #[test]
