@@ -19,6 +19,7 @@
 mod resolve;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -64,9 +65,59 @@ pub struct Clause {
     /// The name TLC reports it by: the last operator TLC entered to reach it
     pub name: String,
     pub kind: ClauseKind,
-    /// The formula as wrapper text: the source copied with its columns, inside `LET`s that
-    /// bind the parameters and `LET` definitions around it
-    pub text: String,
+    pub formula: Formula,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Frame {
+    Let(String),
+    Call {
+        parameters: String,
+        arguments: String,
+    },
+}
+
+/// A formula and the scopes TLC enters before classifying it
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Formula {
+    pub body: String,
+    frames: Vec<Frame>,
+}
+
+impl Formula {
+    fn plain(body: String) -> Self {
+        Self {
+            body,
+            frames: Vec::new(),
+        }
+    }
+
+    /// Keep each callee in its own lexical scope, outside its caller's LETs
+    pub(super) fn define(&self, module: &mut String, name: &str, mut expression: String) {
+        for (i, frame) in self.frames.iter().enumerate().rev() {
+            expression = match frame {
+                Frame::Let(defs) => format!("LET{defs}\nIN ({expression})"),
+                Frame::Call {
+                    parameters,
+                    arguments,
+                } => {
+                    let helper = format!("{name}_Call{i}");
+                    let _ = writeln!(module, "{helper}({parameters}) == {expression}");
+                    format!("{helper}({arguments})")
+                }
+            };
+        }
+        let _ = writeln!(module, "{name} == {expression}");
+    }
+
+    /// SpecProcessor peels enclosing LETs and calls before it tests the
+    /// level of the box operand. LETs inside the operand still count
+    pub(super) fn boxed(&self, module: &mut String, operand: &str, predicate: String) -> String {
+        let name = format!("{operand}_Box");
+        let expression = format!("LET\n{operand} == {predicate}\nIN []{operand}");
+        self.define(module, &name, expression);
+        name
+    }
 }
 
 /// The root module's text around its name, to copy it under another one
@@ -93,7 +144,7 @@ pub struct SpecInfo {
     /// PROPERTY cannot be split as TLC splits it
     pub clauses: Result<Vec<Clause>, String>,
     /// The model's next-state action as wrapper text, or why it cannot be had
-    pub next: Result<String, String>,
+    pub next: Result<Formula, String>,
     /// How the wrapper calls TLC's `TLCGet`
     pub tlc_get: &'static str,
     root: RootCopy,
@@ -225,7 +276,7 @@ enum Local<'a> {
 struct Scope<'a> {
     text: &'a str,
     context: Context<'a>,
-    frames: Vec<String>,
+    frames: Vec<Frame>,
     definitions: BTreeMap<String, Local<'a>>,
 }
 
@@ -239,16 +290,15 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn wrap(&self, range: Range) -> Result<String, String> {
+    fn formula(&self, range: Range) -> Result<Formula, String> {
         if self.context.access.prefix().is_some() {
             return Err("cannot write a state or action clause through an instance".into());
         }
         let body = placed(self.text, range).ok_or("cannot locate a formula's text")?;
-        Ok(self
-            .frames
-            .iter()
-            .rev()
-            .fold(body, |acc, frame| format!("LET{frame}\nIN ({acc})")))
+        Ok(Formula {
+            body,
+            frames: self.frames.clone(),
+        })
     }
 }
 
@@ -267,7 +317,7 @@ enum Checks<'s> {
         name: &'s str,
         clauses: &'s mut Vec<Clause>,
     },
-    Next(&'s mut Vec<String>),
+    Next(&'s mut Vec<Formula>),
 }
 
 /// Both kinds of check enter the same definitions with the same substitutions
@@ -297,7 +347,7 @@ impl<'a> Splitter<'_, 'a> {
         )
     }
 
-    fn push(&mut self, name: &str, kind: ClauseKind, text: String) {
+    fn push(&mut self, name: &str, kind: ClauseKind, formula: Formula) {
         if let Checks::Property {
             name: property,
             clauses,
@@ -307,7 +357,7 @@ impl<'a> Splitter<'_, 'a> {
                 property: (*property).into(),
                 name: name.into(),
                 kind,
-                text,
+                formula,
             });
         }
     }
@@ -331,17 +381,17 @@ impl<'a> Splitter<'_, 'a> {
         // value binding rather than scheduling an initial-state check
         if arity == 0
             && matches!(self.checks, Checks::Property { .. })
-            && self.levels.definition(def, access.clone())? == Level::State
+            && self.levels.state_predicate(def, access.clone())?
         {
             if access.prefix().is_some() {
                 return Err(format!("cannot write {name} through an instance"));
             }
             let text = match site {
-                Site::Configured(text) => text,
+                Site::Configured(text) => Formula::plain(text),
                 Site::Call { written, .. } if def.name() != written => {
-                    format!("\n{}!:", def.name())
+                    Formula::plain(format!("\n{}!:", def.name()))
                 }
-                Site::Call { caller, expr, .. } => caller.wrap(expr.range)?,
+                Site::Call { caller, expr, .. } => caller.formula(expr.range)?,
             };
             self.push(name, ClauseKind::Init, text);
             return Ok(());
@@ -365,30 +415,38 @@ impl<'a> Splitter<'_, 'a> {
                     "cannot bind {name} through a parameterized instance"
                 ));
             }
-            let mut frame = String::new();
+            let mut parameters = Vec::new();
+            let mut arguments = Vec::new();
             for (param, arg) in params.iter().zip(args) {
-                let OpOrExpr::Expr(arg) = arg else {
-                    return Err(format!("cannot split an operator argument of {name}"));
+                let name = &*param.name.name;
+                let call = if param.arity == 0 {
+                    let OpOrExpr::Expr(expr) = arg else {
+                        return Err(format!("expected an expression for {name}"));
+                    };
+                    inner
+                        .definitions
+                        .insert(name.into(), Local::Argument(expr, saved.clone()));
+                    Call::Atom(self.levels.expr(&caller.context, expr)?)
+                } else {
+                    self.levels
+                        .resolver
+                        .operator(&caller.context, arg, param.arity)?
                 };
-                if param.arity != 0 {
-                    return Err(format!("cannot split an operator parameter of {name}"));
-                }
-                let level = self.levels.expr(&caller.context, arg)?;
-                inner
-                    .context
-                    .locals
-                    .insert(param.name.name.to_string(), level);
-                inner.definitions.insert(
-                    param.name.name.to_string(),
-                    Local::Argument(arg, saved.clone()),
-                );
-                frame.push_str(&format!(
-                    "\n{} == ({})",
-                    param.name.name,
-                    caller.wrap(arg.range)?
+                inner.context.bind_local(name, param.arity, call);
+                parameters.push(placed(source, param.range).ok_or("cannot locate a parameter")?);
+                arguments
+                    .push(placed(caller.text, arg.range()).ok_or("cannot locate an argument")?);
+            }
+            if caller.context.access.prefix().is_some() {
+                return Err(format!(
+                    "cannot write arguments of {name} through an instance"
                 ));
             }
-            inner.frames.push(frame);
+            inner.frames.clone_from(&caller.frames);
+            inner.frames.push(Frame::Call {
+                parameters: parameters.join(", "),
+                arguments: arguments.join(", "),
+            });
         }
         self.walk(body, &inner, def.name(), depth + 1)
     }
@@ -424,7 +482,7 @@ impl<'a> Splitter<'_, 'a> {
                 if matches!(self.checks, Checks::Property { .. })
                     && self.levels.expr(ctx, inner)? <= Level::State
                 {
-                    self.push(name, ClauseKind::Invariant, scope.wrap(inner.range)?);
+                    self.push(name, ClauseKind::Invariant, scope.formula(inner.range)?);
                 }
                 Ok(())
             }
@@ -457,7 +515,7 @@ impl<'a> Splitter<'_, 'a> {
                         }
                     }
                 }
-                inner.frames.push(frame);
+                inner.frames.push(Frame::Let(frame));
                 self.walk(body, &inner, name, depth)
             }
             ExprKind::Name(id) => {
@@ -506,7 +564,7 @@ impl<'a> Splitter<'_, 'a> {
         }
         match self.levels.expr(&scope.context, expr)? {
             Level::Constant | Level::State => {
-                self.push(name, ClauseKind::Init, scope.wrap(expr.range)?)
+                self.push(name, ClauseKind::Init, scope.formula(expr.range)?)
             }
             Level::Action => {
                 return Err(format!(
@@ -534,9 +592,9 @@ impl<'a> Splitter<'_, 'a> {
             Checks::Property { .. } => self.push(
                 name,
                 ClauseKind::Action {
-                    sub: scope.wrap(sub.range)?,
+                    sub: scope.formula(sub.range)?.body,
                 },
-                scope.wrap(action.range)?,
+                scope.formula(action.range)?,
             ),
             Checks::Next(actions) => {
                 let ctx = &scope.context;
@@ -556,12 +614,12 @@ impl<'a> Splitter<'_, 'a> {
                         return Err(hidden());
                     }
                     if access.prefix().is_some() {
-                        format!("\n{prefix}{op}")
+                        Formula::plain(format!("\n{prefix}{op}"))
                     } else {
-                        format!("\n{}!:", def.name())
+                        Formula::plain(format!("\n{}!:", def.name()))
                     }
                 } else {
-                    scope.wrap(action.range)?
+                    scope.formula(action.range)?
                 };
                 actions.push(text);
             }
@@ -646,7 +704,9 @@ impl SpecInfo {
             .map_err(|why| format!("PROPERTY {name}: {why}"))
         });
         let next = match &cfg.behavior {
-            Behavior::InitNext { next, .. } => Ok(format!("\n{}", cfg.configured(next))),
+            Behavior::InitNext { next, .. } => {
+                Ok(Formula::plain(format!("\n{}", cfg.configured(next))))
+            }
             Behavior::Specification(spec) => {
                 let mut actions = Vec::new();
                 Splitter {
@@ -683,12 +743,14 @@ impl SpecInfo {
         let mut module = info.module_head(PROBE);
         if let Ok(clauses) = &info.clauses {
             for (k, clause) in clauses.iter().enumerate() {
-                let text = &clause.text;
+                let text = &clause.formula.body;
                 let formula = match &clause.kind {
                     ClauseKind::Action { sub } => format!("({text}) \\/ UNCHANGED ({sub})"),
                     _ => text.clone(),
                 };
-                module.push_str(&format!("{PROBE}_{k} == ({formula})\n"));
+                clause
+                    .formula
+                    .define(&mut module, &format!("{PROBE}_{k}"), formula);
             }
         }
         module.push_str("====\n");
@@ -721,7 +783,7 @@ mod tests {
                     ClauseKind::Action { sub } => ClauseKind::Action { sub: flat(&sub) },
                     kind => kind,
                 };
-                (c.property, c.name, kind, flat(&c.text))
+                (c.property, c.name, kind, flat(&c.formula.body))
             })
             .collect()
     }
@@ -744,9 +806,7 @@ mod tests {
         assert_eq!(info.variables.iter().collect::<Vec<_>>(), ["x", "y"]);
         assert_eq!(info.arities.get("Step"), Some(&2));
         assert_eq!(info.tlc_get, "_TV_TLC!TLCGet");
-        let sub = ClauseKind::Action {
-            sub: "LET n == ( 4) IN ( x)".into(),
-        };
+        let sub = ClauseKind::Action { sub: "x".into() };
         let s = |a: &str, b: &str, k: ClauseKind, t: &str| {
             (a.to_string(), b.to_string(), k, t.to_string())
         };
@@ -754,23 +814,20 @@ mod tests {
             kinds(&info),
             [
                 s("Alias", "Early", ClauseKind::Invariant, "(Small)"),
-                s(
-                    "ByCall",
-                    "Bounded",
-                    ClauseKind::Invariant,
-                    "LET n == ( 4) IN ( (x < n))"
-                ),
-                s("ByCall", "Bounded", sub, "LET n == ( 4) IN ( x' >= x)"),
-                s(
-                    "ByLet",
-                    "ByLet",
-                    ClauseKind::Invariant,
-                    "LET k == 2 IN ( (x < k))"
-                ),
+                s("ByCall", "Bounded", ClauseKind::Invariant, "(x < n)"),
+                s("ByCall", "Bounded", sub, "x' >= x"),
+                s("ByLet", "ByLet", ClauseKind::Invariant, "(x < k)"),
                 // TLC names a clause by the operator it entered, not one it found to be a predicate
                 s("Both", "Both", ClauseKind::Init, "Start"),
                 s("Swapped", "Real", ClauseKind::Invariant, "(y = 0)"),
             ]
+        );
+        let clauses = info.clauses.as_ref().unwrap();
+        assert_eq!(clauses[1].formula.frames, clauses[2].formula.frames);
+        assert!(matches!(clauses[1].formula.frames.as_slice(),
+            [Frame::Call { parameters, arguments }] if parameters.trim() == "n" && arguments.trim() == "4"));
+        assert!(
+            matches!(clauses[3].formula.frames.as_slice(), [Frame::Let(defs)] if defs.trim() == "k == 2")
         );
         let head = info.module_head("_TV");
         assert!(
@@ -803,7 +860,7 @@ ViaValue == Masked
             "INIT Init NEXT Next PROPERTY Start Bound Nested ViaValue
              CONSTANT Next = [Box] FALSE Start = [Box] FALSE Bound <- [Box] Other Masked = [Box] TRUE",
         );
-        assert_eq!(info.next.as_deref().unwrap().trim(), "Next!:");
+        assert_eq!(info.next.as_ref().unwrap().body.trim(), "Next!:");
         assert_eq!(
             kinds(&info),
             [
@@ -968,6 +1025,48 @@ All == /\ [](LET Unused == Flag IN TRUE)
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn operator_arguments_and_enclosing_scopes_do_not_raise_a_box_operand() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = load(
+            dir.path(),
+            "Operator",
+            r"---- MODULE Operator ----
+EXTENDS Integers
+VARIABLE x
+CONSTANT Op(_)
+Init == x = 0
+Next == x' = x + 1
+Temp(n) == []<>(x = n)
+Ignore(F(_)) == x < 1
+Apply(F(_)) == []F(0)
+Wrap(a) == [](x < 1)
+ByName == []Ignore(Temp)
+ByConfig == []Ignore(Op)
+Applied == Apply(Op)
+Outside == LET Unused == Temp(0) IN Wrap(Temp(0))
+Inside == [](LET Unused == Temp(0) IN x < 1)
+====",
+            "INIT Init NEXT Next CONSTANT Op <- Temp PROPERTY ByName ByConfig Applied Outside Inside",
+        );
+        let clauses = info.clauses.unwrap();
+        assert_eq!(
+            clauses
+                .iter()
+                .map(|c| (c.property.as_str(), &c.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("ByName", &ClauseKind::Invariant),
+                ("ByConfig", &ClauseKind::Invariant),
+                ("Outside", &ClauseKind::Invariant)
+            ]
+        );
+        assert!(matches!(
+            clauses[2].formula.frames.as_slice(),
+            [Frame::Let(_), Frame::Call { .. }]
+        ));
     }
 
     #[test]

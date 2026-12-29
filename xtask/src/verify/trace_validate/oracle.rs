@@ -48,7 +48,7 @@ use super::cfg::{Behavior, ConfiguredOp, TlcCfg};
 use super::report::{
     Action, Closing, Lasso, PrefixKind, PropertyPrefix, SafetyTrace, Search, State, Step, Witness,
 };
-use super::spec::{Clause, ClauseKind, SpecInfo};
+use super::spec::{Clause, ClauseKind, Formula, SpecInfo};
 use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
 use crate::verify::traces::{TlcState, canon_tla, parse_tlc_trace};
 
@@ -729,66 +729,67 @@ fn clauses(info: &SpecInfo) -> Result<&[Clause], String> {
     info.clauses.as_deref().map_err(Clone::clone)
 }
 
-#[derive(Clone, Copy)]
-enum StateKind {
-    Invariant,
-    Property,
+enum Predicate<'a> {
+    Invariant(Cow<'a, str>),
+    Property(&'a Formula),
 }
 
-impl StateKind {
+impl Predicate<'_> {
     fn register(
-        self,
+        &self,
         name: String,
+        guard: &str,
+        require_true: bool,
         module: &mut String,
         invariants: &mut Vec<String>,
         properties: &mut Vec<String>,
     ) {
+        let text = match self {
+            Self::Invariant(text) => text.as_ref(),
+            Self::Property(formula) => &formula.body,
+        };
+        let test = if require_true {
+            format!("({text})")
+        } else {
+            format!("(({text}) \\/ TRUE)")
+        };
+        let predicate = format!("({guard}) => {test}");
         match self {
-            Self::Invariant => invariants.push(name),
-            Self::Property => properties.push(boxed(module, &name)),
+            Self::Invariant(_) => {
+                let _ = writeln!(module, "{name} == {predicate}");
+                invariants.push(name);
+            }
+            Self::Property(formula) => properties.push(formula.boxed(module, &name, predicate)),
         }
     }
 }
 
 /// A check TLC makes at every state it reaches
 struct StateCheck<'a> {
-    kind: StateKind,
+    predicate: Predicate<'a>,
     /// How diagnoses name it
     label: String,
     /// The names a report may give it by
     answers: Vec<&'a str>,
-    /// Its formula as wrapper text
-    text: Cow<'a, str>,
 }
 
 /// What TLC checks at every state, in its order: each INVARIANT, then each `[]P` clause of
 /// the PROPERTYs, in config order
 fn state_checks<'a>(model: &'a Model, clauses: &'a [Clause]) -> Vec<StateCheck<'a>> {
     let invariants = model.cfg.invariants.iter().map(|i| StateCheck {
-        kind: StateKind::Invariant,
+        predicate: Predicate::Invariant(model.cfg.configured(i).expr),
         label: i.clone(),
         answers: vec![i.as_str()],
-        text: model.cfg.configured(i).expr,
     });
     let boxes = clauses
         .iter()
         .filter(|c| c.kind == ClauseKind::Invariant)
         .map(|c| StateCheck {
-            kind: StateKind::Property,
+            predicate: Predicate::Property(&c.formula),
             label: clause_label(c),
             answers: vec![c.name.as_str(), c.property.as_str()],
-            text: Cow::Borrowed(&c.text),
         });
     invariants.chain(boxes).collect()
-}
-
-/// Keep checks derived from PROPERTYs as boxes. TLC rejects an INVARIANT by
-/// its static level but classifies a box after resolving replacements. Naming
-/// the operand keeps the check's identity in TLC's violation reports
-fn boxed(module: &mut String, operand: &str) -> String {
-    let name = format!("{operand}_Box");
-    let _ = writeln!(module, "{name} == []{operand}");
-    name
 }
 
 /// How diagnoses name a PROPERTY clause: by TLC's name for it, and its PROPERTY when that
@@ -1073,9 +1074,14 @@ pub fn validate_safety(
                 format!("{MODULE}_Inv{j}"),
                 Check::Invariant(c.label.clone()),
             );
-            let _ = writeln!(module, "{name} == {guarded} => ({})", c.text);
-            c.kind
-                .register(name, &mut module, &mut invariants, &mut properties);
+            c.predicate.register(
+                name,
+                &guarded,
+                true,
+                &mut module,
+                &mut invariants,
+                &mut properties,
+            );
         }
         let initial = at_most(tlc_get, explored.min(1));
         for (j, c) in clauses
@@ -1087,8 +1093,14 @@ pub fn validate_safety(
                 format!("{MODULE}_InitProp{j}"),
                 Check::InitialProperty(clause_label(c)),
             );
-            let _ = writeln!(module, "{name} == {initial} => ({})", c.text);
-            properties.push(boxed(&mut module, &name));
+            Predicate::Property(&c.formula).register(
+                name,
+                &initial,
+                true,
+                &mut module,
+                &mut invariants,
+                &mut properties,
+            );
         }
     }
     if !expanded_steps.is_empty() {
@@ -1111,10 +1123,13 @@ pub fn validate_safety(
                     format!("{MODULE}_Act{j}"),
                     Check::ActionProperty(clause_label(c)),
                 );
-                let _ = writeln!(
-                    module,
-                    "{name} == [][({steps}) => (({}) \\/ UNCHANGED ({sub}))]_{vars}",
-                    c.text
+                c.formula.define(
+                    &mut module,
+                    &name,
+                    format!(
+                        "[][({steps}) => (({}) \\/ UNCHANGED ({sub}))]_{vars}",
+                        c.formula.body
+                    ),
                 );
                 properties.push(name);
             }
@@ -1148,7 +1163,9 @@ pub fn validate_safety(
         let name = checks.add(format!("{MODULE}_Reach"), Check::Reach);
         if n == 1 {
             let _ = writeln!(module, "{name} == ~{MODULE}_AtLast");
-            properties.push(boxed(&mut module, &name));
+            let reach = format!("{name}_Box");
+            let _ = writeln!(module, "{reach} == []{name}");
+            properties.push(reach);
         } else {
             let _ = writeln!(module, "{name} == [][~{}]_{vars}", pair(n - 1));
             properties.push(name);
@@ -1254,9 +1271,9 @@ pub fn validate_safety(
             unreachable!("a deadlock or an overflow has no target")
         }
     };
-    let what = match state_checks[at].kind {
-        StateKind::Invariant => "invariant",
-        StateKind::Property => "property",
+    let what = match state_checks[at].predicate {
+        Predicate::Invariant(_) => "invariant",
+        Predicate::Property(_) => "property",
     };
     // TLC checks every INVARIANT, then each []P clause, in config order, and reports the
     // first that fails, so the first that fails must be one the trace names. Each clause
@@ -1271,34 +1288,29 @@ pub fn validate_safety(
         let mut module = module.clone();
         let mut cfg = cfg.clone();
         let mut checks = Checks::default();
-        let before: Vec<String> = state_checks[..j]
-            .iter()
-            // -continue still evaluates earlier checks and stops on evaluation errors
-            .map(|c| {
-                if first_failure {
-                    c.text.to_string()
-                } else {
-                    format!("({}) \\/ TRUE", c.text)
-                }
-            })
-            .collect();
-        let order = checks.add(format!("{MODULE}_Order"), Check::Order);
-        let _ = writeln!(module, "{order} == {MODULE}_AtLast => {}", conj(&before));
-        let witness = checks.add(format!("{MODULE}_Witness"), Check::Witness);
-        let _ = writeln!(
-            module,
-            "{witness} == {MODULE}_AtLast => ({})",
-            state_checks[j].text
-        );
-        match state_checks[j].kind {
-            StateKind::Invariant => {
-                let _ = writeln!(cfg, "INVARIANT {order} {witness}");
-            }
-            StateKind::Property => {
-                let order = boxed(&mut module, &order);
-                let witness = boxed(&mut module, &witness);
-                let _ = writeln!(cfg, "PROPERTY {order} {witness}");
-            }
+        let mut invariants = Vec::new();
+        let mut properties = Vec::new();
+        for (k, check) in state_checks[..=j].iter().enumerate() {
+            let name = if k == j {
+                checks.add(format!("{MODULE}_Witness"), Check::Witness)
+            } else {
+                checks.add(format!("{MODULE}_Order{k}"), Check::Order)
+            };
+            // a continued search still evaluates every preceding check
+            check.predicate.register(
+                name,
+                &format!("{MODULE}_AtLast"),
+                first_failure || k == j,
+                &mut module,
+                &mut invariants,
+                &mut properties,
+            );
+        }
+        if !invariants.is_empty() {
+            let _ = writeln!(cfg, "INVARIANT {}", invariants.join(" "));
+        }
+        if !properties.is_empty() {
+            let _ = writeln!(cfg, "PROPERTY {}", properties.join(" "));
         }
         module.push_str("====\n");
         cfg.push_str("CHECK_DEADLOCK FALSE\n");
@@ -1539,9 +1551,14 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             format!("{MODULE}_Inv{j}"),
             Check::Invariant(c.label.clone()),
         );
-        let _ = writeln!(module, "{name} == {}", c.text);
-        c.kind
-            .register(name, &mut module, &mut invariants, &mut properties);
+        c.predicate.register(
+            name,
+            "TRUE",
+            true,
+            &mut module,
+            &mut invariants,
+            &mut properties,
+        );
     }
     for (j, c) in clauses
         .iter()
@@ -1552,14 +1569,24 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             format!("{MODULE}_InitProp{j}"),
             Check::InitialProperty(clause_label(c)),
         );
-        let _ = writeln!(module, "{name} == ({COUNTER} = 1) => ({})", c.text);
-        properties.push(boxed(&mut module, &name));
+        Predicate::Property(&c.formula).register(
+            name,
+            &format!("{COUNTER} = 1"),
+            true,
+            &mut module,
+            &mut invariants,
+            &mut properties,
+        );
     }
     // TLC builds behaviors from the next-state action's successors and stuttering steps
     // only, so a step that changes only variables outside the spec's subscript is none
     let next = info.next.clone().map_err(Failure::Unavailable)?;
     let edges = checks.add(format!("{MODULE}_Edges"), Check::Edges);
-    let _ = writeln!(module, "{edges} == [][({next})]_{model_vars}");
+    next.define(
+        &mut module,
+        &edges,
+        format!("[][({})]_{model_vars}", next.body),
+    );
     properties.extend([holds, edges]);
     let action_constraints = model.cfg.action_bounds();
     if !action_constraints.is_empty() {
@@ -1579,10 +1606,10 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             format!("{MODULE}_Act{j}"),
             Check::ActionProperty(clause_label(c)),
         );
-        let _ = writeln!(
-            module,
-            "{name} == [][({}) \\/ UNCHANGED ({sub})]_{all_vars}",
-            c.text
+        c.formula.define(
+            &mut module,
+            &name,
+            format!("[][({}) \\/ UNCHANGED ({sub})]_{all_vars}", c.formula.body),
         );
         properties.push(name);
     }
@@ -2159,16 +2186,32 @@ Next == x < 3 /\ x' = x + 1
         config: &str,
         replay: impl FnOnce(&Oracle, &Model, &Path) -> Verdict,
     ) -> (TlcRun, Verdict) {
+        original_with_modules(
+            &[("Base", &format!("EXTENDS Integers\n{base}"))],
+            &format!("EXTENDS Base\n{root}"),
+            config,
+            replay,
+        )
+    }
+
+    fn original_with_modules(
+        modules: &[(&str, &str)],
+        root: &str,
+        config: &str,
+        replay: impl FnOnce(&Oracle, &Model, &Path) -> Verdict,
+    ) -> (TlcRun, Verdict) {
         let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools");
         let oracle = Oracle::in_tools(&tools, Duration::from_secs(30)).unwrap();
         let work = tempfile::tempdir().unwrap();
-        fs::write(
-            work.path().join("Base.tla"),
-            format!("---- MODULE Base ----\nEXTENDS Integers\n{base}\n===="),
-        )
-        .unwrap();
+        for (name, body) in modules {
+            fs::write(
+                work.path().join(format!("{name}.tla")),
+                format!("---- MODULE {name} ----\n{body}\n===="),
+            )
+            .unwrap();
+        }
         let path = work.path().join("_TV.tla");
-        let source = format!("---- MODULE _TV ----\nEXTENDS Base\n{root}\n====");
+        let source = format!("---- MODULE _TV ----\n{root}\n====");
         fs::write(&path, &source).unwrap();
         let cfg = parse_cfg(config).unwrap();
         let model = Model {
@@ -2179,6 +2222,279 @@ Next == x < 3 /\ x' = x + 1
             .run(&model, &work.path().join("original"), &source, config)
             .unwrap();
         (original, replay(&oracle, &model, work.path()))
+    }
+
+    fn claim(witness: Witness, states: &[u32]) -> SafetyTrace {
+        SafetyTrace {
+            witness,
+            search: Search::FirstFailure,
+            steps: steps(states),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn named_operator_arguments_contribute_only_when_applied_in_context() {
+        let deadlock = claim(Witness::Deadlock, &[0, 1, 2, 3]);
+        let violation = claim(Witness::Invariant("Prop".into()), &[0, 1]);
+        for (prop, exit) in [
+            ("[]Ignore(Temp)", 12),
+            ("[]Ignore(Op)", 12),
+            ("Apply(Temp)", 11),
+            ("Apply(Op)", 11),
+            ("Forward(Op)", 11),
+            ("Apply(Small)", 12),
+            ("[]Use(Temp)", 75),
+            ("[]Use(Op)", 75),
+        ] {
+            let (run, result) = original_and_replay(
+                "VARIABLE x\nCONSTANT Op(_)",
+                &format!(
+                    r"Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Temp(n) == []<>(x = n)
+Small(n) == x < n + 1
+Ignore(F(_)) == x < 1
+Use(F(_)) == F(0)
+Apply(F(_)) == []F(0)
+Forward(G(_)) == Apply(G)
+Prop == {prop}"
+                ),
+                "INIT Init NEXT Next PROPERTY Prop CONSTANT Op <- Temp",
+                |o, m, w| {
+                    if exit == 12 {
+                        validate_safety(o, m, &violation, w)
+                            .unwrap_or_else(|e| panic!("{prop}: {e:?}"));
+                    }
+                    validate_safety(o, m, &deadlock, w)
+                },
+            );
+            assert_eq!(run.exit_code, exit, "{prop}: {:?}", run.error);
+            match exit {
+                11 => {
+                    assert_eq!((run.error, run.level), (TlcError::Deadlock, 4));
+                    result.unwrap_or_else(|e| panic!("{prop}: {e:?}"));
+                }
+                12 => {
+                    assert_eq!(run.level, 2);
+                    assert!(
+                        matches!(&result, Err(Failure::Refuted(why)) if why.contains("state 2 violates")),
+                        "{prop}: {result:?}"
+                    );
+                }
+                75 => {
+                    assert_eq!(run.level, 1);
+                    assert!(
+                        matches!(&result, Err(Failure::Refuted(why)) if why.contains("in state 1 is an error")),
+                        "{prop}: {result:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn implicit_substitutions_follow_declarations_not_spelling() {
+        let base = "EXTENDS Integers\nVARIABLE x\nBody == []<>(x >= 0)\nP == Body";
+        for binding in ["", " WITH x <- x"] {
+            let middle = format!("VARIABLE y\nx == y\nI == INSTANCE Base{binding}\nAlias == I!P");
+            for (moving, fixed, expected) in [("x", "y", (11, 4)), ("y", "x", (12, 2))] {
+                let trace = SafetyTrace {
+                    witness: Witness::Deadlock,
+                    search: Search::FirstFailure,
+                    steps: pair_steps(moving, &[0, 1, 2, 3]),
+                };
+                let (run, verdict) = original_with_modules(
+                    &[("Base", base), ("Middle", &middle)],
+                    &format!(
+                        r"EXTENDS Base
+VARIABLE y
+J == INSTANCE Middle
+Q == [](x < 1)
+Prop == J!Alias
+Init == x = 0 /\ y = 0
+Next == {moving} < 3 /\ {moving}' = {moving} + 1 /\ {fixed}' = {fixed}"
+                    ),
+                    "INIT Init NEXT Next PROPERTY Prop CONSTANT Body <- [Base] Q",
+                    |o, m, w| validate_safety(o, m, &trace, w),
+                );
+                assert_eq!(
+                    (run.exit_code, run.level),
+                    expected,
+                    "{binding}: {:?}",
+                    run.error
+                );
+                assert!(
+                    matches!(&verdict, Err(Failure::Unavailable(why))
+                    if why.contains("through an instance with substitutions")),
+                    "{verdict:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn bare_instances_use_the_selected_declarations_substitutions() {
+        let trace = SafetyTrace {
+            witness: Witness::Deadlock,
+            search: Search::FirstFailure,
+            steps: pair_steps("y", &[0, 1, 2, 3]),
+        };
+        for (local, exported, expected) in [("x", "y", (11, 4)), ("y", "x", (12, 2))] {
+            let (run, verdict) = original_with_modules(
+                &[
+                    ("Shared", "EXTENDS Integers\nVARIABLE x"),
+                    ("Base", "EXTENDS Shared\nBody == []<>(x >= 0)\nP == Body"),
+                ],
+                &format!(
+                    r"EXTENDS Shared
+VARIABLE y
+LOCAL INSTANCE Base WITH x <- {local}
+INSTANCE Base WITH x <- {exported}
+Q == [](x < 1)
+Prop == P
+Init == x = 0 /\ y = 0
+Next == y < 3 /\ y' = y + 1 /\ x' = x"
+                ),
+                "INIT Init NEXT Next PROPERTY Prop CONSTANT Body <- [Base] Q",
+                |o, m, w| validate_safety(o, m, &trace, w),
+            );
+            assert_eq!((run.exit_code, run.level), expected, "{:?}", run.error);
+            if local == "x" {
+                verdict.unwrap();
+            } else {
+                assert!(
+                    matches!(&verdict, Err(Failure::Unavailable(why))
+                    if why.contains("through an instance with substitutions")),
+                    "{verdict:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn enclosing_scopes_do_not_demote_witness_order_or_initial_checks() {
+        let witness = claim(Witness::Invariant("Prop".into()), &[0, 1]);
+        let other = claim(Witness::Invariant("Other".into()), &[0, 1]);
+        let deadlock = claim(Witness::Deadlock, &[0, 1, 2, 3]);
+        for (prop, exit) in [
+            ("LET Unused == Live IN [](x < 1)", 12),
+            ("LET Unused == Act IN [](x < 1)", 12),
+            ("Wrap(Live)", 12),
+            ("Wrap(Act)", 12),
+            ("LET Unused == Live IN Outer(x)", 12),
+            ("LET Unused == Live IN (x = 1)", 13),
+            ("LET Unused == Act IN (x = 1)", 13),
+            ("Start(Live)", 13),
+            ("Start(Act)", 13),
+        ] {
+            let (run, result) = original_and_replay(
+                "VARIABLE x",
+                &format!(
+                    r"Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Live == []<>(x = 0)
+Act == x' = 1
+Wrap(a) == [](x < 1)
+Start(a) == x = 1
+Inner(a) == [](a < 1)
+Outer(a) == LET Unused == Act IN Inner(a)
+Prop == {prop}
+Other == [](x < 1)"
+                ),
+                "INIT Init NEXT Next PROPERTY Prop Other",
+                |o, m, w| {
+                    if exit == 12 {
+                        validate_safety(o, m, &witness, w)
+                            .unwrap_or_else(|e| panic!("{prop}: {e:?}"));
+                        let early = validate_safety(o, m, &deadlock, w);
+                        assert!(
+                            matches!(&early, Err(Failure::Refuted(why))
+                            if why.contains("state 2 violates") && !why.contains("Other")),
+                            "{prop}: {early:?}"
+                        );
+                    }
+                    validate_safety(o, m, &other, w)
+                },
+            );
+            let (level, diagnosis) = if exit == 12 {
+                (2, "already fails in state 2")
+            } else {
+                (1, "state 1 violates")
+            };
+            assert_eq!(
+                (run.exit_code, run.level),
+                (exit, level),
+                "{prop}: {:?}",
+                run.error
+            );
+            assert!(
+                matches!(&result, Err(Failure::Refuted(why)) if why.contains(diagnosis)),
+                "{prop}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Java and tools/tla2tools.jar"]
+    fn lasso_replay_keeps_inner_and_outer_scopes_distinct() {
+        let lasso = Lasso {
+            property: "Never".into(),
+            stem: vec![],
+            cycle: steps(&[0, 1]),
+            closing: Closing::Named("Next".into()),
+        };
+        for (prop, level) in [
+            ("LET Unused == Live IN [](x < 1)", Some(2)),
+            ("Wrap(Act)", Some(2)),
+            ("LET Unused == Act IN (x = 1)", Some(1)),
+            ("Start(Live)", Some(1)),
+            ("[](LET Unused == Live IN x < 1)", None),
+            ("[](LET Unused == Act IN x < 1)", None),
+        ] {
+            let (run, result) = original_and_replay(
+                "VARIABLE x",
+                &format!(
+                    r"Init == x = 0
+Next == x' = 1 - x
+Live == []<>(x = 0)
+Act == x' = 1
+Wrap(a) == [](x < 1)
+Start(a) == x = 1
+Prop == {prop}
+Never == <>(x = 2)"
+                ),
+                "INIT Init NEXT Next PROPERTY Prop Never",
+                |o, m, w| validate_lasso(o, m, &lasso, w),
+            );
+            match level {
+                Some(n) => {
+                    assert_eq!(
+                        (run.exit_code, run.level),
+                        (if n == 1 { 13 } else { 12 }, n),
+                        "{prop}: {:?}",
+                        run.error
+                    );
+                    assert!(
+                        matches!(&result, Err(Failure::Refuted(why)) if why.contains(&format!("lasso state {n} violates"))),
+                        "{prop}: {result:?}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        (run.exit_code, run.distinct),
+                        (12, Some(2)),
+                        "{prop}: {:?}",
+                        run.error
+                    );
+                    result.unwrap_or_else(|e| panic!("{prop}: {e:?}"));
+                }
+            }
+        }
     }
 
     fn pair_steps(moving: &str, values: &[u32]) -> Vec<Step> {
