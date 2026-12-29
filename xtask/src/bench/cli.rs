@@ -2473,7 +2473,7 @@ pub fn run_with_idle_gate(root: &RepoRoot, args: CliBenchArgs, pre_gate: IdleGat
             }
             _ => judge_comparison(case, &outcome, policy),
         };
-        if suite != Suite::Default {
+        if suite != Suite::Default && matches!(outcome, Comparison::Measured(_)) {
             failures.extend(
                 samples
                     .iter()

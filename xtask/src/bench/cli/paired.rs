@@ -11,7 +11,6 @@ pub enum Confirmation {
 }
 
 const LIMIT: f64 = 1.10;
-const ESCALATE: f64 = 1.20;
 const MEMORY_FLOOR: u64 = 4 << 20;
 
 #[derive(Debug, PartialEq)]
@@ -33,11 +32,11 @@ impl Confirmation {
     pub(super) fn limits(self) -> serde_json::Value {
         json!({
             "max_paired_ratio": LIMIT,
-            "flag_floors": matches!(self, Self::Flag).then(|| json!({
-                "min_wall_delta_ns": CLOCK_NOISE.as_nanos(),
+            "flag_floors": {
+                "min_time_delta_ns": CLOCK_NOISE.as_nanos(),
                 "min_rss_delta_bytes": MEMORY_FLOOR,
-                "escalate_ratio": ESCALATE,
-            })),
+            },
+            "require_floor_between_ranges": matches!(self, Self::Flag),
             "min_adverse_pairs": matches!(self, Self::Nine).then_some(8),
         })
     }
@@ -98,7 +97,10 @@ impl Confirmation {
         let increase = self.regression(metric, pairs)?;
         if matches!(metric, Metric::Cpu | Metric::ColdCpu)
             && runs
-                .filter(|run| run.candidate.wall < run.baseline.wall)
+                .filter(|run| {
+                    let saved = run.baseline.wall.saturating_sub(run.candidate.wall);
+                    saved >= CLOCK_NOISE && saved.as_nanos() * 20 >= run.baseline.wall.as_nanos()
+                })
                 .count()
                 > self.rounds().get() as usize / 2
         {
@@ -119,7 +121,11 @@ impl Confirmation {
         let mut ratios = Vec::new();
         let mut deltas = Vec::new();
         let mut adverse = 0;
+        let mut max_old = 0;
+        let mut min_new = u128::MAX;
         for (old, new) in pairs {
+            max_old = max_old.max(old);
+            min_new = min_new.min(new);
             adverse += usize::from(new > old);
             deltas.push(new.saturating_sub(old));
             if old > 0 {
@@ -130,21 +136,20 @@ impl Confirmation {
             deltas.len() == self.rounds().get() as usize,
             "incomplete paired {metric:?} measurements"
         );
-        if matches!(self, Self::Nine) && adverse < 8 {
-            return Ok(None);
-        }
         deltas.sort_unstable();
         let mid = deltas.len() / 2;
-        if ratios.len() != deltas.len() {
-            return Ok((deltas[mid] >= floor).then_some(Increase::Absolute(deltas[mid])));
+        if deltas[mid] < floor
+            || (matches!(self, Self::Flag) && min_new.saturating_sub(max_old) < floor)
+            || (matches!(self, Self::Nine) && adverse < 8)
+        {
+            return Ok(None);
+        }
+        if ratios.len() <= mid {
+            return Ok(Some(Increase::Absolute(deltas[mid])));
         }
         ratios.sort_unstable_by(f64::total_cmp);
-        let median = ratios[mid];
-        let failed = match self {
-            Self::Flag => median >= ESCALATE || (median > LIMIT && deltas[mid] >= floor),
-            Self::Five | Self::Nine => median > LIMIT,
-        };
-        Ok(failed.then_some(Increase::Ratio(median)))
+        let median = ratios[(ratios.len() - 1) / 2].midpoint(ratios[ratios.len() / 2]);
+        Ok((median > LIMIT).then_some(Increase::Ratio(median)))
     }
 }
 
@@ -196,6 +201,9 @@ mod tests {
         };
         for metric in [Metric::Cpu, Metric::ColdCpu] {
             assert_eq!(check(metric, [660, 660, 1100]), None);
+            assert_eq!(check(metric, [999; 3]), Some(Increase::Ratio(1.54)));
+            assert_eq!(check(metric, [951; 3]), Some(Increase::Ratio(1.54)));
+            assert_eq!(check(metric, [950; 3]), None);
             assert_eq!(
                 check(metric, [660, 1000, 1100]),
                 Some(Increase::Ratio(1.54))
@@ -205,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_use_floors_and_escalate_large_changes() {
+    fn even_large_ratios_require_an_absolute_increase_above_noise() {
         let flag = |metric, old, new| {
             Confirmation::Flag
                 .regression(metric, [(old, new); 3])
@@ -220,7 +228,17 @@ mod tests {
             Some(Increase::Absolute(5_000_000))
         );
         assert_eq!(flag(Metric::PeakRss, 16 << 20, 18 << 20), None);
-        assert_eq!(flag(Metric::Wall, 100, 120), Some(Increase::Ratio(1.2)));
+        for mode in [Confirmation::Flag, Confirmation::Five, Confirmation::Nine] {
+            let check = |metric, pair| {
+                mode.regression(
+                    metric,
+                    std::iter::repeat_n(pair, mode.rounds().get() as usize),
+                )
+                .unwrap()
+            };
+            assert_eq!(check(Metric::PeakRss, (4 << 20, 7 << 20)), None);
+            assert_eq!(check(Metric::Wall, (800_000, 993_000)), None);
+        }
         assert_eq!(flag(Metric::ColdWall, 100_000_000, 110_000_000), None);
         assert_eq!(
             flag(Metric::Wall, 40_000_000, 45_000_000),
@@ -228,9 +246,46 @@ mod tests {
         );
     }
 
+    fn millis<const N: usize>(pairs: [(u128, u128); N]) -> [(u128, u128); N] {
+        pairs.map(|(old, new)| (old * 1_000_000, new * 1_000_000))
+    }
+
+    #[test]
+    fn quick_flags_require_separate_ranges() {
+        let flag = |pairs| {
+            Confirmation::Flag
+                .regression(Metric::Wall, millis::<3>(pairs))
+                .unwrap()
+        };
+        assert_eq!(flag([(100, 112), (120, 140), (101, 114)]), None);
+        assert_eq!(flag([(51, 64), (46, 65), (63, 66)]), None);
+        assert_eq!(
+            flag([(100, 112), (100, 113), (100, 111)]),
+            Some(Increase::Ratio(1.12))
+        );
+    }
+
+    #[test]
+    fn a_single_zero_does_not_discard_the_other_ratios() {
+        let check = |pairs| {
+            Confirmation::Flag
+                .regression(Metric::ColdCompile, millis::<3>(pairs))
+                .unwrap()
+        };
+        assert_eq!(check([(0, 1006), (1000, 1006), (1000, 1006)]), None);
+        assert_eq!(
+            check([(0, 1200), (1000, 1250), (1000, 1500)]),
+            Some(Increase::Ratio(1.375))
+        );
+        assert_eq!(
+            check([(0, 11), (0, 12), (6, 14)]),
+            Some(Increase::Absolute(11_000_000))
+        );
+    }
+
     #[test]
     fn confirmations_use_complete_pairs_and_count_adverse_signs() {
-        let pairs = [(10, 12), (100, 100), (1000, 1200), (100, 100), (10, 12)];
+        let pairs = millis([(50, 60), (100, 100), (1000, 1200), (100, 100), (50, 60)]);
         assert_eq!(
             Confirmation::Five
                 .regression(Metric::Search, pairs)
@@ -241,12 +296,16 @@ mod tests {
         let mut nine = [(100, 111); 9];
         nine[0] = (100, 90);
         assert_eq!(
-            Confirmation::Nine.regression(Metric::Cpu, nine).unwrap(),
+            Confirmation::Nine
+                .regression(Metric::Cpu, millis(nine))
+                .unwrap(),
             Some(Increase::Ratio(1.11))
         );
         nine[1] = (100, 100);
         assert_eq!(
-            Confirmation::Nine.regression(Metric::Cpu, nine).unwrap(),
+            Confirmation::Nine
+                .regression(Metric::Cpu, millis(nine))
+                .unwrap(),
             None
         );
     }

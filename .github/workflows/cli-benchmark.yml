@@ -7,7 +7,16 @@ on:
   pull_request:
     branches: [master]
     paths:
+      - Cargo.toml
+      - Cargo.lock
       - src/**
+      - crates/value/**
+      - crates/intern/**
+      - crates/tableau/**
+      - crates/cachefile/**
+      - crates/trace/**
+      - crates/abi/**
+      - crates/modules/**
       - crates/tlc-value/**
       - crates/sema/**
       - crates/syntax/**

@@ -323,7 +323,7 @@ Both suites default to one and four workers. They enforce the following checks w
 
 - Both runs must use the requested engine and give the expected verdict, exit code, counts and depth. In automatic mode the candidate must keep a baseline JIT answer. Examples models cannot have JIT exceptions.
 - Compare cold and warm runs separately. The median process time fails above 1.25 times the baseline with an increase of at least 100 ms. Median peak RSS fails above 1.50 times the baseline with an increase of at least 20,000,000 bytes. The paired checks below replace these limits when selected.
-- A warm candidate that uses four workers must report `parallel_batches`. Above one second of wall time, zero batches fail if the baseline used at least two effective cores. With any batch count, a run also fails if it uses fewer than two effective cores and less than 90% of the paired baseline's effective cores. Effective cores equal user plus system CPU time divided by wall time for that process. The interpreter can report one worker to preserve evaluation order.
+- For completed comparisons, a warm candidate that uses four workers must report `parallel_batches`. Above one second of wall time, zero batches fail if the baseline used at least two effective cores. With any batch count, a run also fails if it uses fewer than two effective cores and less than 90% of the paired baseline's effective cores. Effective cores equal user plus system CPU time divided by wall time for that process. The interpreter can report one worker to preserve evaluation order.
 
 All suites compare four-worker speedup when the baseline takes more than one second with one worker and speeds up by at least 1.5 times. Divide median warm wall time with one worker by the value with four. The check fails only if speedup falls below 90% of baseline speedup and the candidate takes more than 5 ms longer with four workers. Select both counts with `--threads 1,4`.
 
@@ -333,15 +333,17 @@ The JSON report contains cold and warm measurements and each pair's requested an
 
 ### Paired checks
 
-Use `--confirm-rounds` instead of `--rounds`, `--cold-rounds` and `--max-*-ratio`. Each setting runs the specified number of cold pairs and the same number of warm pairs at each selected warm worker count. The binaries alternate order. The checks use the median of the candidate-to-baseline ratios for matched pairs. They compare wall time, CPU time and peak RSS separately for cold and warm runs, plus cold time before search and warm search time. An increase in CPU time is allowed when the candidate finishes faster in more than half the pairs at that worker count and cache state.
+Use `--confirm-rounds` instead of `--rounds`, `--cold-rounds` and `--max-*-ratio`. Each setting runs the specified number of cold pairs and the same number of warm pairs at each selected warm worker count. The binaries alternate order. The checks use the median of the candidate-to-baseline ratios for matched pairs. They compare wall time, CPU time and peak RSS separately for cold and warm runs, plus cold time before search and warm search time. An increase in CPU time is allowed when the candidate saves at least 5 ms and at least 5% of the baseline wall time in more than half the pairs at that worker count and cache state.
+
+All three settings require a median increase of at least 5 ms for time or 4 MiB for peak RSS. A large ratio alone cannot trigger a failure.
 
 | Option | Decision |
 | --- | --- |
-| `--confirm-rounds 3` | Flag a median above 1.10 with a median increase of at least 5 ms or 4 MiB. Flag a ratio of 1.20 or more at any size. |
+| `--confirm-rounds 3` | Flag a median above 1.10 only if the smallest candidate measurement exceeds the largest baseline measurement by at least 5 ms or 4 MiB. |
 | `--confirm-rounds 5` | Flag a median above 1.10. Repeat a flagged comparison with nine pairs on an idle host. |
 | `--confirm-rounds 9` | Fail above 1.10 if at least eight pairs show an increase. |
 
-When a baseline measurement is zero, compare the median absolute increase against the 5 ms or 4 MiB threshold. Nine pairs still require eight increases. Use `--gate` to enforce these results on the default suite. For example, run `cargo xtask bench cli --baseline v0.4.0/warpspec --suite release --confirm-rounds 5`. Repeat with `--confirm-rounds 9` for confirmation.
+If most baseline measurements are positive, use only those pairs to calculate the median ratio. For an even count, take the mean of the two middle ratios. If most baseline measurements are zero, use the absolute increase alone. All pairs count toward the minimum increase, the three-pair range check and the nine-pair count of increases. Use `--gate` to enforce these results on the default suite. For example, run `cargo xtask bench cli --baseline v0.4.0/warpspec --suite release --confirm-rounds 5`. Repeat with `--confirm-rounds 9` for confirmation.
 
 ### JIT coverage
 
@@ -364,7 +366,7 @@ cargo xtask bench jit-coverage --baseline v0.4.0/warpspec \
 
 Each check uses one CPU thread. Use `--jobs 1` to run one model at a time. For matching JIT answers, the table shows search times (`timings.run_s`, excluding compilation) in seconds, largest slowdown first. This example fails if the baseline took at least 0.5 seconds (the default minimum) and the candidate took **more than** 1.5 times as long. Without `--max-slowdown`, the table lists all increases above the minimum baseline time, but timing cannot fail the check. Without `--gate`, the command only reports regressions.
 
-The `CLI benchmark` workflow runs `--quick --threads 1,4 --confirm-rounds 3 --gate` on pull requests that change the CLI, CPU engines, code generation, host, storage, value handling, parser, semantic analysis, benchmark cases, benchmark code or the workflow itself. It builds the pull request head and its merge base on the same runner. It passes the base binary's version and SHA-256 to the benchmark. A manual run uses the pinned v0.4.0 release for the full default suite and JIT coverage comparison.
+The `CLI benchmark` workflow runs `--quick --threads 1,4 --confirm-rounds 3 --gate` on pull requests that change the workspace manifest or lockfile, CLI, CPU engines, code generation, host, storage, value handling, interning, ABI, cache files, module library, tableau, trace, parser, semantic analysis, benchmark cases, benchmark code or the workflow itself. The three-pair range check limits false alarms from timing variation on shared runners. It builds the pull request head and its merge base on the same runner. It passes the base binary's version and SHA-256 to the benchmark. A manual run uses the pinned v0.4.0 release for the full default suite and JIT coverage comparison.
 
 ### Engine microbenchmarks
 

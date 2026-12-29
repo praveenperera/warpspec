@@ -1284,6 +1284,23 @@ fn compiled_warm_runs_require_a_hit_and_keep_cpu_safety_settings() {
 }
 
 #[test]
+fn warm_cache_miss_stops_before_checking_parallel_batches() {
+    let bench = Bench::release("");
+    let old = bench.binary("old", &fixture("v0.4.0-pass.json"), RELEASE_RUNS);
+    let new = bench.binary("new", &fixture("master-pass.json"), RELEASE_RUNS);
+    let mut miss = fixture("master-pass.json");
+    miss["threads"] = json!(4);
+    miss["cache"] = json!({"hit":false});
+    fs::write(new.with_extension("call-2.json"), miss.to_string()).unwrap();
+    let out = bench.run(&old, &new, &["--suite", "release", "--threads", "4"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(
+        bench.report()["cases"][0]["failures"],
+        json!([{"warm_cache_miss":{"threads":4,"round":1,"side":"candidate"}}])
+    );
+}
+
+#[test]
 fn paired_gate_compares_each_worker_count_and_excludes_priming() {
     let bench = Bench::release("");
     let old = bench.binary("old", &fixture("v0.4.0-pass.json"), RELEASE_RUNS);
