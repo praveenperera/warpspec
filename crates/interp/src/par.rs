@@ -1987,46 +1987,6 @@ fn mark_init(shared: &Shared, failed: bool) {
     }
 }
 
-/// Whether `v` contains an opaque lazy function or lazy filter handle bound to a single
-/// `Machine` arena (cannot be serialized across worker threads).
-pub(crate) fn value_holds_opaque(v: &Value) -> bool {
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
-        Value::LazyFun(_) => true,
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_opaque),
-        Value::Rec(fs, _) => fs.iter().any(|(_, x)| value_holds_opaque(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .any(|(k, x)| value_holds_opaque(k) || value_holds_opaque(x)),
-        Value::Lazy(l) => match &**l {
-            Lazy::Filter(_) => true,
-            Lazy::Unreduced(xs, _, origin) => {
-                xs.iter().any(value_holds_opaque)
-                    || match origin {
-                        Origin::Filter(s, _) => value_holds_opaque(s),
-                        Origin::Cap(a, b) | Origin::Diff(a, b) => {
-                            value_holds_opaque(a) || value_holds_opaque(b)
-                        }
-                        Origin::Enum => false,
-                    }
-            }
-            Lazy::Held(xs, held) => value_holds_opaque(held) || xs.iter().any(value_holds_opaque),
-            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => {
-                value_holds_opaque(s)
-            }
-            Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
-                value_holds_opaque(a) || value_holds_opaque(b)
-            }
-            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_opaque(s)),
-            Lazy::Product(ss) => ss.iter().any(value_holds_opaque),
-            Lazy::FailedFilter(s, passed, _) => {
-                value_holds_opaque(s) || passed.iter().any(value_holds_opaque)
-            }
-            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
-        },
-    }
-}
-
 /// Whether `v` contains an `Origin::Filter` (directly or inside `Lazy::Held` / compounds),
 /// whose `Listed` flag under `VIEW` depends on whether `VIEW` fingerprinted that exact filter.
 pub(crate) fn value_holds_filter(v: &Value) -> bool {
@@ -2608,7 +2568,7 @@ fn keep_init_state<'a>(
 /// Whether a worker can hold `v` exactly as this thread does: it has no filter fingerprinting
 /// marks, no handle bound to one machine, and nothing fingerprinting normalizes
 fn encodable(v: &Value) -> bool {
-    !value_holds_filter(v) && !value_holds_opaque(v) && !v.needs_fingerprint_norm()
+    !value_holds_filter(v) && !v.has_opaque_lazy() && !v.needs_fingerprint_norm()
 }
 
 fn run_inv_job<'a>(

@@ -31,6 +31,34 @@ use crate::bundled;
 use crate::check::{SpecError, Stop};
 use crate::value::Interner;
 
+impl Options {
+    fn base_library(&self) -> Library {
+        let path = self
+            .lib_first
+            .iter()
+            .cloned()
+            .map(SearchDir::Dir)
+            .chain([SearchDir::RootDir])
+            .chain(self.libs.iter().cloned().map(SearchDir::Dir))
+            .collect();
+        bundled::all().fold(Library::with_path(path), |lib, (n, src)| {
+            lib.with_module(n, src)
+        })
+    }
+
+    /// The spec's module search path, bundled fallback and command-line postconditions.
+    /// Source discovery must resolve the same imports as startup before reusing a model
+    pub fn library(&self) -> Library {
+        let mut library = self.base_library();
+        for check in &self.command_checks {
+            if let crate::diag::CommandCheck::Postcondition { module, .. } = check {
+                library = library.beside(module);
+            }
+        }
+        library
+    }
+}
+
 /// Loads the spec `spec` under the cfg `cfg` for `mode`
 pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
     let cfg_name = cfg_path.display().to_string();
@@ -79,32 +107,8 @@ fn load_inner(
             None => Stop::ConfigFile(d.kind, d.to_string()),
         }
     })?;
-    let base_library = {
-        let path = opts
-            .lib_first
-            .iter()
-            .cloned()
-            .map(SearchDir::Dir)
-            .chain([SearchDir::RootDir])
-            .chain(opts.libs.iter().cloned().map(SearchDir::Dir))
-            .collect();
-        bundled::all().fold(Library::with_path(path), |lib, (n, src)| {
-            lib.with_module(n, src)
-        })
-    };
-    let mut option_modules: Vec<&str> = Vec::new();
-    for check in &opts.command_checks {
-        if let crate::diag::CommandCheck::Postcondition { module, .. } = check
-            && !option_modules.contains(&module.as_str())
-        {
-            option_modules.push(module);
-        }
-    }
-    // the library TLC loads the spec from: the module of each `-postCondition` loads beside
-    // the root module, before it
-    let spec_library = option_modules
-        .iter()
-        .fold(base_library.clone(), |lib, m| lib.beside(*m));
+    let spec_library = opts.library();
+    let option_modules = spec_library.beside_root();
     // TLC parses the module it builds for the cfg's _POSSIBLE predicates after the spec,
     // extending the root module and `_Possible`, whose operators wrap them
     let library = match cfg.possible.is_empty() {
@@ -278,7 +282,7 @@ fn load_inner(
     let option_only: HashSet<String> = match option_modules.is_empty() {
         true => HashSet::new(),
         false => {
-            let of_spec = load_order(&base_library)?;
+            let of_spec = load_order(&opts.base_library())?;
             loaded
                 .iter()
                 .filter(|m| !of_spec.contains(m) && !STANDARD.contains(&m.as_str()))
@@ -319,7 +323,7 @@ fn load_inner(
     if !cfg.possible.is_empty() {
         load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
     }
-    for m in &option_modules {
+    for m in option_modules {
         load_module(&mut scope, m, &mut out)?;
     }
     load_module(&mut scope, checked.root(), &mut out)?;

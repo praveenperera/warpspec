@@ -6,7 +6,7 @@
 //!    `CallStackTool`, `toFcnRcd` catches any `RuntimeException` from the body — including
 //!    standard-module `EvalException` (exit 255) and false `Assert` (exit 14) — and wraps it in
 //!    `FingerprintException` (exit 75). Direct application sets `KeepLazy` and preserves the
-//!    body's own class; lazy domains (`SUBSET`) defer evaluation so body errors are refused.
+//!    body's own class; lazy domains (`SUBSET`) defer evaluation until comparison.
 //! 2. `Nat`, `Int`, `STRING`, and `Seq(S)` are `UserObj` module sets whose `member()` throws
 //!    `EvalException` directly (exit 255 in `Next`), whereas composite sets (`SUBSET`, `\cup`,
 //!    `[a : S]`, `[D -> R]`) wrap inner exceptions in `FingerprintException` (exit 75).
@@ -47,8 +47,6 @@ pub(crate) enum Decline {
     LambdaJavaMethod,
     /// It builds a set whose members TLC cannot all compare
     MixedSet,
-    /// It tests membership in a set TLC holds unlisted, whose own test may fail
-    LazyMembership,
 }
 
 impl Decline {
@@ -69,9 +67,6 @@ impl Decline {
             }
             Self::LambdaJavaMethod => "): a Java method without a proven operand plan".to_string(),
             Self::MixedSet => "TLC's order cannot compare every pair of its members".to_string(),
-            Self::LazyMembership => "membership in a lazy set whose member test may differ from \
-                                     a comparison with the listed members"
-                .to_string(),
         }
     }
 
@@ -509,18 +504,20 @@ fn eager_func_cons_body_errors_exit_75_like_tlc_with_integer_checks() {
 }
 
 #[test]
-fn eager_func_cons_body_errors_exit_75_like_tlc_lazy_domains() {
+fn lazy_domains_keep_module_errors_when_comparison_forces_the_body() {
     let dir = tempfile::tempdir().expect("temp dir");
-    // Lazy domains (`SUBSET {1}` and `DOMAIN [f EXCEPT ...]` over a lazy `f`): TLC keeps
-    // FcnLambdaValue lazy and drops `source` on replay (or skips the body on `DOMAIN`), so
-    // both tier 0 and the compiled pipeline refuse cleanly rather than guessing.
-    for (name, tla) in [
+    // the replay uses a FcnLambdaValue without a source
+    for (name, decline, tla) in [
         (
             "LazySubsetBody",
+            None,
             "---- MODULE LazySubsetBody ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => [i \\in SUBSET {1} |-> IF i = {1} THEN 1 \\div (x - x) ELSE 0] = [i \\in SUBSET {1} |-> 0])\n====\n",
         ),
         (
             "DomExceptLazy",
+            Some(evaluation_order::Decline::Generation(
+                "startup kept a lazy function or filter",
+            )),
             "---- MODULE DomExceptLazy ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nF == [s \\in SUBSET {1} |-> 0]\nG == [F EXCEPT ![{}] = 1]\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => [y \\in DOMAIN G |-> IF y = {1} THEN 1 \\div (x - x) ELSE 0] = [y \\in DOMAIN G |-> 0])\n====\n",
         ),
     ] {
@@ -532,8 +529,14 @@ fn eager_func_cons_body_errors_exit_75_like_tlc_lazy_domains() {
                 Vec::new()
             };
             let (code, v) = check(&p, &f, backend, &extra);
-            assert_eq!(code, Some(1), "{name} on {backend}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
+            if let Some(why) = decline.filter(|_| forced(backend)) {
+                assert_declined(name, code, &v, why);
+            } else {
+                let trace = ["0", "1"].map(|x| serde_json::json!({"x":x}));
+                let want =
+                    evaluation_order::Answer::error(255, "next_evaluation", (2, 2, 2), &trace);
+                evaluation_order::assert_answer(name, code, &v, &want);
+            }
         }
     }
 }
@@ -884,22 +887,22 @@ fn lazy_after_except_preserves_the_error_in_the_second_update() {
         lazy_after_except,
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    // DOMAIN @ can name either the original listed domain or the first update's
-    // unbuilt powerset. Refuse rather than force an entry ahead of its use
-    let why = evaluation_order::Refusals {
-        compiled: evaluation_order::Decline::Generation(
-            r"a function entry that fails, which TLC may never build: The second argument of \div is 0.",
-        ),
-        interp: evaluation_order::Decline::Runner(
-            r"an error in a function over an indirect domain, which TLC evaluates only where it is used: The second argument of \div is 0.",
-        ),
-        cold: evaluation_order::Decline::Generation(
-            r"an error in a function over an indirect domain, which TLC evaluates only where it is used: The second argument of \div is 0.. Compilation stopped because unsupported feature: a function entry that fails, which TLC may never build: The second argument of \div is 0.",
-        ),
-    };
+    let trace = [serde_json::json!({"f": "(0 :> <<0>> @@ 1 :> <<0>>)"})];
+    let want = evaluation_order::Answer::error(255, "next_evaluation", (1, 2, 1), &trace);
     for b in EVERY_BACKEND {
         let (code, v) = check(&p, &c, b, &[]);
-        why.assert(b, code, &v);
+        if forced(b) {
+            assert_declined(
+                b,
+                code,
+                &v,
+                evaluation_order::Decline::Generation(
+                    "a function entry that fails, which TLC may never build",
+                ),
+            );
+        } else {
+            evaluation_order::assert_answer(b, code, &v, &want);
+        }
     }
 }
 

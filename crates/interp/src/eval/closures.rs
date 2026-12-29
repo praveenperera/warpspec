@@ -286,7 +286,7 @@ impl<'p> Machine<'p> {
         if !v.has_model() {
             return Ok(());
         }
-        if !crate::par::value_holds_opaque(v) {
+        if !v.has_opaque_lazy() {
             crate::value::clear_inline_sources(v);
             return Ok(());
         }
@@ -312,6 +312,18 @@ impl<'p> Machine<'p> {
             budget: self.budget(),
             gate: &self.limits.memory,
         })
+    }
+
+    /// Startup values survive the diagnostic re-evaluation, including functions
+    /// reached through a container or another closure.
+    pub(super) fn startup_holds_function(&self, id: LazyFunId) -> R<bool> {
+        let mut live = self.closure_walk(false)?;
+        for op in &self.prog.caches {
+            live.values(op.memo.borrow().value())?;
+            live.values(op.rec_dom.borrow().value().into_iter().flatten())?;
+        }
+        self.follow_closures(&mut live)?;
+        Ok(live.functions[id.0 as usize])
     }
 
     /// A trace boundary has no active evaluation stack or pending successor
@@ -388,7 +400,11 @@ impl<'p> Machine<'p> {
         while let Some(id) = live.pending.pop() {
             match id {
                 Handle::Function(id) => {
-                    let f = funs[id.0 as usize].gc_entry();
+                    let function = &funs[id.0 as usize];
+                    if let Some(graph) = function.graph() {
+                        live.value(graph)?;
+                    }
+                    let f = function.entry();
                     live.values(&f.sets)?;
                     for update in &f.excepts {
                         live.values(&update.path)?;

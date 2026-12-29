@@ -36,7 +36,7 @@ impl<'p> Machine<'p> {
             Binding::Val(v) => Ok(v.clone()),
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
-                match memo.get_callable(cx, self.budget(), None) {
+                match memo.argument(cx, self.budget())? {
                     Some(Callable::Val(v, _)) => return Ok(v),
                     Some(Callable::Lambda {
                         binds,
@@ -44,6 +44,7 @@ impl<'p> Machine<'p> {
                         body,
                         env: lenv,
                         state,
+                        ..
                     }) => {
                         let v =
                             self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
@@ -61,7 +62,7 @@ impl<'p> Machine<'p> {
                 if !d.params.is_empty() {
                     return Err(Fault::unsupported("an operator used as a value"));
                 }
-                let keep = from.keeps_definition(d);
+                let keep = memo.may_keep();
                 if keep {
                     match memo.get_callable(cx, self.budget(), Some(frame)) {
                         Some(Callable::Val(v, _)) => return Ok(v),
@@ -71,11 +72,12 @@ impl<'p> Machine<'p> {
                             body,
                             env: lenv,
                             state,
+                            ..
                         }) => {
                             let v =
                                 self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
                             // TLC evaluates one an action walks again, under the control of this use
-                            if from.keeps_values() {
+                            if from.in_tlc_context() {
                                 self.lazy.built_early.set(true);
                             }
                             memo.put(cx, &v);
@@ -126,6 +128,7 @@ impl<'p> Machine<'p> {
                     body,
                     env: None,
                     state,
+                    walk: Default::default(),
                 });
             }
             let body_mode = if op.rec_fn {
@@ -299,6 +302,7 @@ impl<'p> Machine<'p> {
                 body,
                 env,
                 state,
+                ..
             } => (binds, sets, body, env, state),
         };
         let key = self.function_key(args, env, cx)?;
@@ -548,6 +552,7 @@ impl<'p> Machine<'p> {
             env: fenv,
             // an action walks the entry on the step being built, not on the function's state
             state: _,
+            walk,
         } = target
         else {
             if matches!(
@@ -563,6 +568,7 @@ impl<'p> Machine<'p> {
             };
             return Ok(ActionApplication::Value(v));
         };
+        walk.begin()?;
         let arg = self.function_key(args, env, cx)?;
         let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
             self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)

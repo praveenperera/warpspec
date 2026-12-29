@@ -617,15 +617,27 @@ impl<'p> Machine<'p> {
             .inspect_err(|f| self.leaves_enumerator(f))
     }
 
-    /// The sets of each bound, evaluated in the scope around the binder once per set written:
-    /// a bound sharing the set of the one before it (`x, y \in S`) reuses its value, as TLC
-    /// evaluates `S` once
     pub(crate) fn bind_sets(&self, binds: &'p [Bind], env: &Env<'p>, cx: &Ctx) -> R<Vec<Value>> {
+        Self::bounds(binds, |set| self.eval(set, env, cx))
+    }
+
+    pub(super) fn function_domains(
+        &self,
+        binds: &'p [Bind],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Vec<Value>> {
+        Self::bounds(binds, |set| self.function_domain(set, env, cx))
+    }
+
+    /// A bound sharing the set of the one before it (`x, y \in S`) reuses its
+    /// value, as TLC evaluates `S` once
+    fn bounds(binds: &'p [Bind], eval: impl Fn(&'p Expr) -> R<Value>) -> R<Vec<Value>> {
         let mut sets: Vec<Value> = Vec::with_capacity(binds.len());
         for b in binds {
             let s = match sets.last() {
                 Some(prev) if b.shares_set => prev.clone(),
-                _ => self.eval(&b.set, env, cx)?,
+                _ => eval(&b.set)?,
             };
             sets.push(s);
         }

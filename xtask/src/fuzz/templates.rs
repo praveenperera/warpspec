@@ -1141,6 +1141,8 @@ pub enum Template {
     Multiplicity,
     RuntimeSetTuple,
     LazyFunction,
+    /// Stored functions observed before or after state admission
+    StoredFunction,
     MadeStrings,
     InfiniteCompare,
     Subseq,
@@ -1181,7 +1183,7 @@ const WIDE_KEY: u64 = 1 << 63;
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 25] = [
+    pub const ADVERSARIAL: [Template; 26] = [
         Template::Override,
         Template::ModuleOverrides,
         Template::Symmetry,
@@ -1189,6 +1191,7 @@ impl Template {
         Template::Multiplicity,
         Template::RuntimeSetTuple,
         Template::LazyFunction,
+        Template::StoredFunction,
         Template::MadeStrings,
         Template::InfiniteCompare,
         Template::Subseq,
@@ -1224,6 +1227,7 @@ impl Template {
             Template::Multiplicity => "multiplicity",
             Template::RuntimeSetTuple => "runtime-set-tuple",
             Template::LazyFunction => "lazy-function",
+            Template::StoredFunction => "stored-function",
             Template::MadeStrings => "made-strings",
             Template::InfiniteCompare => "infinite-compare",
             Template::Subseq => "subseq",
@@ -1256,6 +1260,7 @@ impl Template {
             | Template::Multiplicity
             | Template::RuntimeSetTuple
             | Template::LazyFunction
+            | Template::StoredFunction
             | Template::MadeStrings
             | Template::InfiniteCompare
             | Template::Subseq
@@ -1308,6 +1313,18 @@ impl Template {
     pub fn default_checks(self) -> Vec<Check> {
         use Check::*;
         match self {
+            Self::StoredFunction => vec![
+                Bfs,
+                Jit,
+                Interp,
+                ColdAuto,
+                Compact,
+                Spill,
+                Continue,
+                ContinueTlc,
+                Simulate,
+                Dfid,
+            ],
             Self::SimulationOrder => vec![Simulate, Generate],
             // check the compatibility CLI's exit code after a continued overflow
             Self::QueryOverflow => vec![ContinueTlc],
@@ -1351,6 +1368,7 @@ impl Template {
         match self {
             // cycle the high two bits so every fourth case exercises a wide safety search
             Self::Temporal => (seed & !TEMPORAL_STRATUM) | (index << 62),
+            Self::StoredFunction => (seed & !15) | (index & 15),
             // reserve one in eight cases for a wide search on all three backends
             Self::InitOrder | Self::Multiplicity | Self::BagQueries => (seed & !7) | (index & 7),
             Self::TlcgetKey if index.is_multiple_of(4) => seed | WIDE_KEY,
@@ -1395,6 +1413,7 @@ impl Template {
             Template::Multiplicity => multiplicity_spec(&mut rng),
             Template::RuntimeSetTuple => runtime_set_tuple_spec(&mut rng),
             Template::LazyFunction => lazy_function_spec(&mut rng),
+            Template::StoredFunction => stored_function(&mut rng, seed & 15),
             Template::MadeStrings => made_strings(&mut rng),
             Template::InfiniteCompare => infinite_compare_spec(&mut rng),
             Template::Subseq => subseq_spec(&mut rng),
@@ -3619,6 +3638,57 @@ Inv == Len(q) < 2 \/ q[2][1] = {{}}
 
 /// A body that fails whenever TLC evaluates it
 const LAZY_ERRORS: [&str; 3] = ["(1 :> 1)[2]", "CHOOSE y \\in {} : TRUE", "<<>>[1]"];
+
+fn stored_function(rng: &mut Rng, case: u64) -> TextSpec {
+    let key = rng.range(1, 1000);
+    let limit = rng.range(2, 5);
+    let (extra, observation, feature) = match case {
+        0 | 8 => ("", "f[{}] <= n", "stored_lookup"),
+        1 => (
+            "CONSTRAINT Keep\n",
+            r"[f EXCEPT ![m] = 5] = f",
+            "pruned_function",
+        ),
+        2 | 10 => ("", r"{} \in DOMAIN f", "stored_domain"),
+        3 => ("VIEW ViewKey\n", "n # 1", "continued_function"),
+        4 | 12 => ("", "n # 1", "stored_witness"),
+        5 => (
+            "ACTION_CONSTRAINT Step\n",
+            r"[f EXCEPT ![m] = 5] = f",
+            "pruned_action_function",
+        ),
+        6 | 14 => ("", r"f[{}] <= n /\ {} \in DOMAIN f", "stored_lookup_domain"),
+        7 => (
+            "VIEW ViewKey\nCONSTRAINT Keep\n",
+            "n < 1",
+            "hidden_function",
+        ),
+        9 => ("", r"[f EXCEPT ![m] = 5] = f", "walk_function"),
+        11 => ("CONSTRAINT Keep\n", "f[{}] = 0", "pruned_lookup"),
+        13 => (
+            "ACTION_CONSTRAINT Step\n",
+            "f[{}] = 0",
+            "pruned_action_lookup",
+        ),
+        _ => ("", r"n = 0 \/ f[{}] = n - 1", "stored_entry"),
+    };
+    let body = format!(
+        r"CONSTANT m
+VARIABLES f, n
+Init == n = 0 /\ f = [s \in SUBSET {{{key}}} |-> 0]
+Next == n < {limit} /\ n' = n + 1 /\ f' = [s \in SUBSET {{{key}}} |-> n]
+ViewKey == n
+Keep == n < 1
+Step == n' < 1
+Inv == {observation}
+"
+    );
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&["m = m".into()], &["Inv".into()], extra, false),
+        features: BTreeSet::from([feature]),
+    }
+}
 
 /// Lambda functions `[t \in S |-> body]` whose body fails, held in tuples, records,
 /// `DOMAIN` and operator arguments that TLC never forces (#457), beside ones it does
@@ -6587,6 +6657,23 @@ mod tests {
                     "interned_set",
                     "int_sets",
                     "len_bound",
+                ][..],
+            ),
+            (
+                Template::StoredFunction,
+                &[
+                    "pruned_function",
+                    "pruned_action_function",
+                    "continued_function",
+                    "hidden_function",
+                    "walk_function",
+                    "stored_domain",
+                    "stored_lookup",
+                    "stored_witness",
+                    "stored_lookup_domain",
+                    "pruned_lookup",
+                    "pruned_action_lookup",
+                    "stored_entry",
                 ][..],
             ),
             (

@@ -70,7 +70,7 @@ use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
 use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
 use crate::load::{FrozenProgram, PropPart};
-use crate::par::{decode_value, encode_value, value_holds_opaque};
+use crate::par::{decode_value, encode_value};
 use crate::startup::{FrozenChecks, Started, program_nodes};
 use crate::tlc_eval::{ContextUse, Detached};
 use crate::value::{self, Budget, Value, visit_lazy_values};
@@ -238,7 +238,9 @@ impl FrozenSemanticStore {
         let mut fresh = false;
         let mut buf = Vec::new();
         let mut encode = |buf: &mut Vec<u8>, v: &Value| -> Result<Range<usize>, CompileDecline> {
-            if value_holds_opaque(v) {
+            // even a converted lambda stays opaque: a graph alone loses the distinction
+            // between its stored keys and the original domain in the compiler's definition
+            if v.has_opaque_lazy() {
                 return Err(CompileDecline::OpaqueValue);
             }
             let s = buf.len();
@@ -630,6 +632,11 @@ impl StartupSnapshot {
             store,
             checks,
             config: CheckerOptions {
+                admission: if prog.simulate_mode {
+                    warpspec_sema::startup::StateAdmission::RandomWalk
+                } else {
+                    warpspec_sema::startup::StateAdmission::Fingerprint
+                },
                 expansion: if prog.continue_search.is_some() {
                     warpspec_sema::startup::ExpansionPolicy::Continue
                 } else {

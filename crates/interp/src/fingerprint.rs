@@ -136,17 +136,17 @@ pub(crate) fn state_key<'p>(
     // `deepNormalize()` sorts every unsorted set enumeration a variable holds first, VIEW or
     // not, which raises where its members do not compare
     t.values().try_for_each(|v| unsorted(v, budget))?;
-    if let Some(view) = &prog.plan.view
-        && perms.is_empty()
-    {
+    if let Some(view) = &prog.plan.view {
         for v in t.values() {
             order::settle(v.clone(), budget)?;
         }
-        let _level = m.at_level(level);
-        return Ok(StateKey {
-            key: Some(view_key(m, view, t.st())?),
-            state: None,
-        });
+        if perms.is_empty() {
+            let _level = m.at_level(level);
+            return Ok(StateKey {
+                key: Some(view_key(m, view, t.st())?),
+                state: None,
+            });
+        }
     }
     t.values().try_for_each(|v| unfingerprintable(v, budget))?;
     let rebuilt = if t.values().any(Value::needs_fingerprint_norm) {
@@ -193,9 +193,11 @@ pub(crate) fn state_key<'p>(
         if let Some(prev) = saved_trace {
             *m.search.trace_prefix.borrow_mut() = prev;
         }
+        // The orbit needs concrete graphs, but only the VIEW is fingerprinted.
+        // Replacing the stored state would turn a hidden action into a value.
         return Ok(StateKey {
             key: Some(key?),
-            state: Some(built),
+            state: None,
         });
     }
     // without a VIEW, TLC fingerprints every variable of `minvals`, listing the filters it holds

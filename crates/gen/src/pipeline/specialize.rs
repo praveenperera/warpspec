@@ -1125,13 +1125,43 @@ impl<'a> Spec<'a> {
             .map_err(|e| DeclineReason::from(e).into())
     }
 
+    /// Whether an unprimed variable of `mode` is read from a state TLC fingerprinted whole. A
+    /// VIEW fingerprints only its own value, a random walk fingerprints nothing, and an
+    /// invariant also runs on the successors a constraint prunes before their fingerprint
+    fn reads_fingerprinted(&self, mode: Mode) -> bool {
+        let plan = &self.input.plan;
+        if plan.view.is_some()
+            || self.input.config.admission == warpspec_sema::startup::StateAdmission::RandomWalk
+        {
+            return false;
+        }
+        match mode {
+            Mode::Next | Mode::Step => true,
+            Mode::State => {
+                let checks = &self.input.checks;
+                checks.constraints.is_empty() && checks.action_constraints.is_empty()
+            }
+            // an ENABLED can sit in Init, a constraint or a prime
+            Mode::Init
+            | Mode::Witness
+            | Mode::WitnessPrime
+            | Mode::View
+            | Mode::Candidate
+            | Mode::Primed
+            | Mode::Atom
+            | Mode::Edge
+            | Mode::Post => false,
+        }
+    }
+
     /// All form queries read the same witness bindings, including queries in membership
     fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
-        let stored = &self.facts.forms;
+        let scope = analysis::FormScope::new(&self.facts.forms, &self.facts.recursion, self.target)
+            .fingerprinted(self.reads_fingerprinted(st.mode));
         match st.mode {
-            Mode::WitnessPrime => analysis::FormScope::Primed(stored, st),
-            Mode::Witness => analysis::FormScope::Witness(stored, st),
-            _ => analysis::FormScope::Stored(stored),
+            Mode::WitnessPrime => scope.primed(st),
+            Mode::Witness => scope.witness(st),
+            _ => scope,
         }
     }
 
@@ -1402,6 +1432,10 @@ impl<'a> Spec<'a> {
 
     /// The frames startup froze, whose values need no evaluation
     fn environment(&mut self, frames: &[Capture<'a>]) -> Env<'a> {
+        self.captured(frames, env::Evaluation::MayShare)
+    }
+
+    fn captured(&mut self, frames: &[Capture<'a>], origin: env::Evaluation) -> Env<'a> {
         frames.iter().fold(None, |env, frame| match frame {
             Capture::Values(values) => self.push_env_from(
                 &env,
@@ -1411,7 +1445,7 @@ impl<'a> Spec<'a> {
                     .collect(),
                 env::Source::Startup,
             ),
-            Capture::Definitions(group) => self.let_env(group, &env),
+            Capture::Definitions(group) => origin.bind(&mut self.frames, group, &env),
         })
     }
 
@@ -1450,7 +1484,7 @@ impl<'a> Spec<'a> {
                 mode: Mode::Next,
                 primed: vec![None; self.vars()],
             };
-            let env = self.environment(&action.frames);
+            let env = self.captured(&action.frames, env::Evaluation::ActionLet);
             let body = if !can_expand {
                 Action::Disabled
             } else if can_raise {

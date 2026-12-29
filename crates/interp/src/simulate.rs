@@ -446,7 +446,7 @@ fn walk<'a>(
                             at: InitStep::State(InitTotals::SoFar),
                         },
                         render_sim_trace(
-                            prog,
+                            m,
                             &[(st_vals, None)],
                             "init evaluation",
                             None,
@@ -462,7 +462,7 @@ fn walk<'a>(
                                     invariant: name.clone(),
                                 },
                                 render_sim_trace(
-                                    prog,
+                                    m,
                                     &[(st_vals, None)],
                                     "invariant",
                                     Some(&name),
@@ -479,7 +479,7 @@ fn walk<'a>(
                                     at: InvariantErrorAt::Initial(InitTotals::SoFar),
                                 },
                                 render_sim_trace(
-                                    prog,
+                                    m,
                                     &[(st_vals, None)],
                                     "invariant evaluation error",
                                     Some(&name),
@@ -545,7 +545,7 @@ fn walk<'a>(
                             property: name.clone(),
                         },
                         render_sim_trace(
-                            prog,
+                            m,
                             &[(state.clone(), None)],
                             "property",
                             Some(&name),
@@ -563,7 +563,7 @@ fn walk<'a>(
                             totals: InitTotals::SoFar,
                         },
                         render_sim_trace(
-                            prog,
+                            m,
                             &[(state.clone(), None)],
                             "initial property evaluation error",
                             Some(&atom),
@@ -778,7 +778,7 @@ fn walk<'a>(
                                 }
                                 failed_walk = Walked::finite(&fail_path);
                                 let (verdict, mut trace) =
-                                    step_failure(prog, &props, act, fail, &fail_path)?;
+                                    step_failure(m, &props, act, fail, &fail_path)?;
                                 if pruned {
                                     trace.json["trace"][fail_path.len() - 1]["pruned"] =
                                         json!(true);
@@ -902,7 +902,7 @@ fn walk<'a>(
                             }
                         };
                         let trace = render_sim_trace(
-                            prog,
+                            m,
                             &path,
                             "next evaluation",
                             e.action.as_deref(),
@@ -975,7 +975,7 @@ fn walk<'a>(
             if kept_succs.is_empty() {
                 if prog.check_deadlock {
                     let trace =
-                        render_sim_trace(prog, &path, "deadlock", None, "Error: Deadlock reached.")
+                        render_sim_trace(m, &path, "deadlock", None, "Error: Deadlock reached.")
                             .map_err(stop_without_verdict)?;
                     let secs = start.elapsed().as_secs_f64();
                     return Ok(WalkResult {
@@ -1067,7 +1067,7 @@ fn walk<'a>(
                 .map(|(s, l)| (s.clone(), l.as_ref().map(|x| x.name.to_string())))
                 .collect();
             files.push(
-                sim_behavior_file(prefix, worker, local_id, prog, &flat)
+                sim_behavior_file(prefix, worker, local_id, m, &flat)
                     .map_err(stop_without_verdict)?,
             );
         }
@@ -1349,7 +1349,7 @@ impl SuccChecks for SimStep<'_, '_> {
 /// The verdict and trace of a step whose check `fail` stopped the behavior `path`, the
 /// failing successor of action `act` last
 fn step_failure(
-    prog: &Program,
+    m: &Machine<'_>,
     props: &crate::live::ResolvedProps<'_>,
     act: &crate::action::Act,
     fail: SimFail,
@@ -1374,7 +1374,7 @@ fn step_failure(
                     then_deadlocked: false,
                 },
                 render_sim_trace(
-                    prog,
+                    m,
                     path,
                     "next evaluation",
                     Some(&act.name),
@@ -1390,7 +1390,7 @@ fn step_failure(
                         invariant: name.clone(),
                     },
                     render_sim_trace(
-                        prog,
+                        m,
                         path,
                         "invariant",
                         Some(&name),
@@ -1404,7 +1404,7 @@ fn step_failure(
                         at: InvariantErrorAt::Successor(Replay::Quiet),
                     },
                     render_sim_trace(
-                        prog,
+                        m,
                         path,
                         "invariant evaluation error",
                         Some(&name),
@@ -1422,7 +1422,7 @@ fn step_failure(
                         property: name.clone(),
                     },
                     render_sim_trace(
-                        prog,
+                        m,
                         path,
                         "action",
                         Some(&name),
@@ -1430,11 +1430,11 @@ fn step_failure(
                     )?,
                 ),
                 PropBreach::NotBoolean(message) => {
-                    action_property_error(prog, path, name, CheckError::NonBoolean(message), false)?
+                    action_property_error(m, path, name, CheckError::NonBoolean(message), false)?
                 }
                 PropBreach::Raised(f) => {
                     let assert = matches!(f, Fault::Assert(_));
-                    action_property_error(prog, path, name, CheckError::raised(f)?, assert)?
+                    action_property_error(m, path, name, CheckError::raised(f)?, assert)?
                 }
             }
         }
@@ -1447,14 +1447,14 @@ fn step_failure(
 /// The verdict and trace of a `[][A]_v` conjunct `name` whose evaluation raised `message`
 /// on the last step of `path`
 fn action_property_error(
-    prog: &Program,
+    m: &Machine<'_>,
     path: &[(Vec<Value>, Option<Label>)],
     name: String,
     message: CheckError,
     assert: bool,
 ) -> R<(Verdict, Trace)> {
     let trace = render_sim_trace(
-        prog,
+        m,
         path,
         "action property evaluation",
         Some(&name),
@@ -1573,7 +1573,7 @@ fn check_action_props<'a>(
 }
 
 fn render_sim_trace(
-    prog: &Program,
+    m: &Machine<'_>,
     path: &[(Vec<Value>, Option<Label>)],
     kind: &str,
     name: Option<&str>,
@@ -1593,7 +1593,7 @@ fn render_sim_trace(
         if behavior {
             text.push_str(&format!("State {}: <{action}>\n", i + 1));
         }
-        let (shown, vars, tla) = show_state(prog, st.iter().map(Some))?;
+        let (shown, vars, tla) = show_state(m.prog, m.budget(), st.iter().map(Some))?;
         text.push_str(&shown);
         text.push_str("\n\n");
         let mut step = json!({

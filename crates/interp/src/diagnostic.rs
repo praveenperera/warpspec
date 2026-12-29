@@ -392,7 +392,7 @@ impl Machine<'_> {
 
     /// Whether TLC pushes no frame and gives the values it builds no source
     pub(crate) fn untraced(&self) -> bool {
-        self.value_sources() != ValueSources::Tracked
+        !self.value_sources().tracks_expressions()
     }
 
     /// Which sources TLC can consult during this evaluation
@@ -405,6 +405,14 @@ impl Machine<'_> {
         let result = run();
         self.calls.sources.set(outer);
         result
+    }
+
+    pub(crate) fn initial_invariant<T>(&self, run: impl FnOnce() -> T) -> T {
+        if self.in_diagnostic() {
+            run()
+        } else {
+            self.with_sources(ValueSources::InitialInvariant, run)
+        }
     }
 
     /// FastTool sees the original exception when it fingerprints initial states or
@@ -592,7 +600,9 @@ impl Machine<'_> {
     /// holds, whose own source an error can leave through
     pub(crate) fn built_at(&self, e: &Expr) -> ValueSource {
         match self.value_sources() {
-            ValueSources::Tracked => ValueSource::Built(BuildSite(e.id())),
+            ValueSources::Tracked | ValueSources::InitialInvariant => {
+                ValueSource::Built(BuildSite(e.id()))
+            }
             ValueSources::Inherited => ValueSource::Unknown,
             ValueSources::None => ValueSource::Unsourced,
         }
@@ -848,7 +858,7 @@ impl Machine<'_> {
                 Fault::Sourced(_),
             ) => match self.value_sources() {
                 // the value itself knew it holds a source
-                ValueSources::Tracked => Receiver::Sourced(None),
+                ValueSources::Tracked | ValueSources::InitialInvariant => Receiver::Sourced(None),
                 // a value raises as if it held one here, built by the VIEW or read from the state
                 ValueSources::Inherited => Receiver::Unknown,
                 ValueSources::None => Receiver::Unsourced,

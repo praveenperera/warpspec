@@ -199,22 +199,14 @@ impl<'p> Machine<'p> {
                     )),
                 }
             }
-            ExprKind::Eq(a, b) => {
-                let x = self.eval(a, env, cx)?;
-                let y = self.eval(b, env, cx)?;
-                // TLC compares through the left value, `x.equals(y)`
+            ExprKind::Eq(a, b) | ExprKind::Neq(a, b) => {
+                let (a, x) = self.comparison_operand(a, env, cx)?;
+                let (b, y) = self.comparison_operand(b, env, cx)?;
+                // TLC compares through the left value, x.equals(y)
                 let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| {
                     self.raised_on(self.comparison([(a, &x), (b, &y)], env, cx), &[&y], f)
                 })?;
-                Ok(Value::Bool(eq))
-            }
-            ExprKind::Neq(a, b) => {
-                let x = self.eval(a, env, cx)?;
-                let y = self.eval(b, env, cx)?;
-                let eq = value::eq(&x, &y, self.budget()).inspect_err(|f| {
-                    self.raised_on(self.comparison([(a, &x), (b, &y)], env, cx), &[&y], f)
-                })?;
-                Ok(Value::Bool(!eq))
+                Ok(Value::Bool(eq == matches!(e.kind, ExprKind::Eq(..))))
             }
             ExprKind::In(a, b) => {
                 let x = self.eval(a, env, cx)?;
@@ -301,7 +293,7 @@ impl<'p> Machine<'p> {
                 Value::enumeration(out, budget)
             }
             ExprKind::FuncCons(binds, body) => {
-                let sets = self.bind_sets(binds, env, cx)?;
+                let sets = self.function_domains(binds, env, cx)?;
                 // TLC materializes reducible domains outside KeepLazy. Intervals also
                 // guarantee the same entry order, independently of set normalization
                 // eval_lazy_mode handles KeepLazy before it reaches this strict path

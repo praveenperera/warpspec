@@ -38,10 +38,10 @@ pub(super) use self::callgraph::private_union;
 use self::callgraph::{CallGraph, kept};
 pub(crate) use self::effects::EffectFacts;
 pub(crate) use self::forms::{
-    ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, LazyForm, Origin, SetClass, SetForm,
-    ShapeFrames, UnionOrder, ValueForm, VarForms, WitnessForms, computed, enumerates_distinct,
-    func_kind, func_kind_at, inspect_set, lists_tuples, member_func_kind, over_interval, set_form,
-    unwrap_set,
+    ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm, Origin, SetClass,
+    SetForm, ShapeFrames, UnionOrder, ValueForm, VarForms, WitnessForms, computed,
+    enumerates_distinct, func_kind, func_kind_at, inspect_set, lists_tuples, member_func_kind,
+    over_interval, set_form, unwrap_set,
 };
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
@@ -482,7 +482,6 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
         let search = prepared.admit()?;
-        let effects = EffectFacts::of(input, &graph);
         let mut composition = false;
         each_reached(input, &graph, &mut |_, expr| {
             composition |= matches!(expr.kind, ExprKind::Compose(..));
@@ -502,11 +501,12 @@ impl<'i, 's> ProgramFacts<'i, 's> {
                 });
             }
         }
-        let (forms, frozen) = forms::variables(input, &search);
+        let recursion = RecursionPlans::of(input);
+        let (forms, frozen) = forms::variables(input, &recursion, &search);
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects,
-            recursion: RecursionPlans::of(input),
+            recursion,
             forms,
             frozen,
             constrained_sequences,

@@ -337,7 +337,11 @@ impl Graph {
             }
         };
         if w.format == DumpFormat::States {
-            return if new { w.state(m.prog, state) } else { Ok(()) };
+            return if new {
+                w.state(m.prog, m.budget(), state)
+            } else {
+                Ok(())
+            };
         }
         let from = match self.from {
             Some(id) => id,
@@ -346,7 +350,7 @@ impl Graph {
         let to = w.id(m.prog, state, m.budget())?;
         w.edge(from, to, act)?;
         if new {
-            w.node(m.prog, to, state)?;
+            w.node(m.prog, m.budget(), to, state)?;
         }
         Ok(())
     }
@@ -555,14 +559,14 @@ impl DumpWriter {
     }
 
     /// The next state of a plain dump
-    fn state(&mut self, prog: &Program, state: &[Value]) -> R<()> {
+    fn state(&mut self, prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<()> {
         self.nodes += 1;
-        let (shown, _, _) = show_state(prog, state.iter().map(Some))?;
+        let (shown, _, _) = show_state(prog, budget, state.iter().map(Some))?;
         self.text(&format!("State {}:\n{shown}\n\n", self.nodes))
     }
 
-    fn label(prog: &Program, state: &[Value]) -> R<String> {
-        let (shown, _, _) = show_state(prog, state.iter().map(Some))?;
+    fn label(prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<String> {
+        let (shown, _, _) = show_state(prog, budget, state.iter().map(Some))?;
         let mut label = String::new();
         escape_dot(&shown, &mut label);
         Ok(label)
@@ -570,18 +574,21 @@ impl DumpWriter {
 
     fn init(&mut self, prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<()> {
         if self.format == DumpFormat::States {
-            return self.state(prog, state);
+            return self.state(prog, budget, state);
         }
-        let (id, label) = (self.id(prog, state, budget)?, Self::label(prog, state)?);
+        let (id, label) = (
+            self.id(prog, state, budget)?,
+            Self::label(prog, budget, state)?,
+        );
         self.nodes += 1;
         self.rank.push(id);
         self.init_level = true;
         self.text(&format!("{id} [label=\"{label}\",style = filled]\n"))
     }
 
-    fn node(&mut self, prog: &Program, id: Node, state: &[Value]) -> R<()> {
+    fn node(&mut self, prog: &Program, budget: Budget<'_>, id: Node, state: &[Value]) -> R<()> {
         self.nodes += 1;
-        let label = Self::label(prog, state)?;
+        let label = Self::label(prog, budget, state)?;
         self.text(&format!("{id} [label=\"{label}\",tooltip=\"{label}\"];\n"))
     }
 
@@ -867,7 +874,7 @@ pub(crate) fn sim_behavior_file(
     prefix: &Path,
     worker: u64,
     local_id: u64,
-    prog: &Program,
+    m: &Machine<'_>,
     states: &[(Vec<Value>, Option<String>)],
 ) -> R<crate::HeldWrite> {
     let mut os = prefix.as_os_str().to_os_string();
@@ -892,7 +899,7 @@ pub(crate) fn sim_behavior_file(
         let act = action.as_deref().unwrap_or("Initial predicate");
         out.push_str(&format!("\\* <{act}>\n"));
         out.push_str(&format!("STATE_{idx} == \n"));
-        let (shown, _, _) = show_state(prog, st.iter().map(Some))?;
+        let (shown, _, _) = show_state(m.prog, m.budget(), st.iter().map(Some))?;
         out.push_str(&shown);
         out.push_str("\n\n\n");
     }

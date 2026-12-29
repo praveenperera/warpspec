@@ -596,8 +596,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Ok(d) => d,
                 Err(f) => {
                     if self.prog.plan.view.is_some() {
-                        self.evidence
-                            .failed_view(State::Held(t), Some(act.split()), &f)?;
+                        self.evidence.failed_view(
+                            self.m.budget(),
+                            State::Held(t),
+                            Some(act.split()),
+                            &f,
+                        )?;
                     }
                     return Err(f);
                 }
@@ -656,6 +660,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
         }
         self.evidence.candidate(
+            self.m.budget(),
             State::Held(t),
             Some(act.split()),
             match went {

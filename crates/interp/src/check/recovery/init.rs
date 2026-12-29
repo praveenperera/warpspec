@@ -33,6 +33,7 @@ use crate::check::witness::{Evidence, WitnessMismatch};
 pub(in crate::check) enum InitReplay {
     Evaluation(TlcError),
     Check {
+        converted: bool,
         site: InitialSite,
         /// Whether Pass 1 stored this state in the seen set (not pruned by CONSTRAINT)
         stored: bool,
@@ -317,15 +318,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 stored: true,
                 fault,
                 context,
+                ..
             } if batch => {
                 if let Err(f) = res {
                     return Err(f.fault);
                 }
                 return self.settle_skipped(&mut pass, site, fault, context);
             }
-            InitReplay::Check { context, .. } => {
+            InitReplay::Check {
+                context, converted, ..
+            } => {
                 if let Err(f) = res {
                     return Err(f.fault);
+                }
+                if converted && pass.placed.is_none() {
+                    return Err(Fault::unsupported(
+                        "printing a stored function changes the initial check on replay",
+                    ));
                 }
                 let expected = if batch { prior_level } else { self.stats.queue };
                 self.settle_check(&mut pass, context, level.len() as u64 == expected)?;
