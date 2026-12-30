@@ -490,6 +490,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let Successors {
             buf,
             mut entries,
+            composed,
             ahead,
         } = pr.out;
         let ahead = match &mut self.live {
@@ -554,7 +555,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 None => self.within_limits()?,
                 Some(stop) => {
                     if let EarlyStop::Failure(f, _) = &stop {
-                        self.stats.credit(ei as u64 + 1)?;
+                        self.stats.credit(ei as u64 + 1 + composed.at(ei))?;
                         // a kept successor that failed is one TLC never queues
                         let queued = next_level.len() - usize::from(f.kept().is_some());
                         self.stats.queue((waiting + queued) as u64);
@@ -600,6 +601,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         w.pool.reuse(Successors {
             buf,
             entries,
+            composed,
             ahead,
         });
         Ok(None)
