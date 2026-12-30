@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
+use warpspec_tlc_value::SetSource;
 use warpspec_tlc_value::val::ValueSources;
 
 use crate::diagnostic::{ValueSource, is_scalar};
@@ -346,6 +347,12 @@ impl<'p> Machine<'p> {
         if !self.in_diagnostic() {
             return ValueSource::Unknown;
         }
+        self.expression_source(e, env, cx)
+    }
+
+    /// [`Self::built_by`] in any pass. The search's own evaluation holds no sources, so there it
+    /// answers what the call-stack tool will record when it evaluates `e` again
+    fn expression_source(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> ValueSource {
         let Ok(Origin { e, cx, .. }) = self.origin(e, env, cx) else {
             return ValueSource::Unknown;
         };
@@ -663,6 +670,30 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Whether TLC's call-stack tool gives `x`, the left operand `a` of a comparison, a source.
+    /// The search and the replay of its failing step must class an error alike, so both answer
+    /// for the replay. A value neither can trace counts as having none, and its error keeps the
+    /// class it was raised with
+    pub(super) fn compared_source(
+        &self,
+        a: &'p Expr,
+        x: &Value,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> SetSource {
+        let source = match self.source_of(x) {
+            ValueSource::Unknown => self.expression_source(a, env, cx),
+            known => known,
+        };
+        match source {
+            ValueSource::Built(_) => SetSource::Expression,
+            ValueSource::Unsourced
+            | ValueSource::Decoded
+            | ValueSource::Closure(_)
+            | ValueSource::Unknown => SetSource::None,
+        }
+    }
+
     /// Keep the selected branch as the operand source without evaluating its guard twice
     pub(super) fn comparison_operand(
         &self,
@@ -670,7 +701,7 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<(&'p Expr, Value)> {
-        if self.in_diagnostic() && matches!(e.kind, ExprKind::If(..) | ExprKind::Case(..)) {
+        if matches!(e.kind, ExprKind::If(..) | ExprKind::Case(..)) {
             return self.frame(e, || {
                 let _guard = self.enter()?;
                 let Branch::Into { expr, env: None } = self.branch(e, env, cx)? else {
