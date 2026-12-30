@@ -75,7 +75,7 @@ pub(super) fn unreduced_liveness<'p>(
         full: false,
         past_slots: false,
         since_measured: 0,
-        live: Some(Recorder::new(plan, false, exec.counters.clone())),
+        live: Some(Recorder::new(plan, false, &exec)),
         unrecorded: None,
         exec,
         checks: Checks::Temporal,
@@ -220,14 +220,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         Ok((Verdict::PropertyViolated { kind, property }, Some(trace)))
     }
 
-    /// TLC's liveness step on expanded state `from`, with the search to run Next again where
-    /// the step revisits a state
-    pub(super) fn liveness_step(&mut self, from: u32) -> R<Expansion> {
+    /// TLC's liveness step on expanded state `from`, whose Next `finished` unless a failure
+    /// stopped it, with the search to run Next again where the step revisits a state
+    pub(super) fn liveness_step(&mut self, from: u32, finished: bool) -> R<Expansion> {
         let Some(mut g) = self.live.take() else {
             return Ok(Expansion::Complete);
         };
         let level = self.nodes[from as usize].level;
-        let result = g.expanded_schedule(self.m, from, level, &mut Revisit::new(self));
+        let result = g.expanded_schedule(self.m, from, level, finished, &mut Revisit::new(self));
         self.live = Some(g);
         result
     }
@@ -271,7 +271,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             None if self.live.is_none() => return Ok(Replay::Quiet),
             None => {
                 let m = self.m;
-                let step = || self.liveness_step(from);
+                let step = || self.liveness_step(from, false);
                 m.output.prints.within(PrintPhase::Liveness, step)?
             }
         };

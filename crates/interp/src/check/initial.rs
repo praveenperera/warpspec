@@ -17,7 +17,7 @@ use crate::fingerprint::State;
 use crate::list::List;
 use crate::load::Program;
 use crate::memory::BudgetedVec;
-use crate::par::{self, ParPool};
+use crate::par::{self, Carried, ParPool};
 use crate::render::show_state;
 use crate::value::{self, Value};
 
@@ -66,6 +66,7 @@ struct InitFan<'a, 'm, 'p> {
     /// The SYMMETRY's permutations, for the pool this may leave to Next
     pub(super) perms: Permutations,
     pub(super) limits: Limits,
+    pub(super) carried: Carried,
     /// Whether the workers may evaluate the invariants: they read no `TLCGet("level")`
     pub(super) check_invs: bool,
     /// When the walk reached the choice
@@ -97,6 +98,7 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
                 &self.perms,
                 &self.limits,
                 self.m.deadline(),
+                self.carried.clone(),
             );
             self.no_pool = self.pool.is_none();
         }
@@ -221,6 +223,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 prog,
                 perms: self.perms.clone(),
                 limits: self.limits.clone(),
+                carried: Carried::of(self.live.as_ref()),
                 check_invs: !par::inv_uses_level(prog),
                 started: None,
                 pool: &mut init_pool,

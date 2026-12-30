@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use warpspec_sema::hir::{ExprKind, OpDef, VarId};
+use warpspec_sema::hir::{BuiltinId, ExprKind, OpDef, VarId};
 use warpspec_tlc_value::order::OrderStamp;
 
 use crate::error::R;
@@ -23,6 +23,9 @@ pub(crate) enum MemoShape {
     Function,
     /// `\A x \in S : P` or `\E x \in S : P`
     Quantifier,
+    /// `UNION S`, or `\cup`, `\cap` or `\` of a set the definition itself writes by a body a
+    /// memo keeps: a set operation on plain values costs no more than reading its key
+    SetOperation,
 }
 
 impl MemoShape {
@@ -33,6 +36,13 @@ impl MemoShape {
             ExprKind::SetMap(..) => Some(Self::Map),
             ExprKind::FuncCons(..) => Some(Self::Function),
             ExprKind::Quant(..) => Some(Self::Quantifier),
+            ExprKind::Builtin(BuiltinId::BigUnion, _) => Some(Self::SetOperation),
+            ExprKind::Builtin(
+                BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus,
+                sides,
+            ) if sides.iter().any(|side| Self::of(&side.kind).is_some()) => {
+                Some(Self::SetOperation)
+            }
             _ => None,
         }
     }
@@ -43,6 +53,7 @@ impl MemoShape {
 /// only where its evaluation normalized none of them in place, and served only for identical
 /// values that hold no list TLC may still normalize or that match its stamp, so a hit skips
 /// no normalization TLC would make
+#[derive(Clone)]
 pub(crate) struct MemoKey {
     pub(super) vars: Vec<Value>,
     stamp: OrderStamp,
@@ -92,6 +103,10 @@ pub(crate) struct StateMemo {
     vars: Vec<VarId>,
     shape: MemoShape,
     pub(super) last: RefCell<Option<(MemoKey, StateResult)>>,
+    /// The members a quantifier walked the value by, sorted and without repeats, where nothing
+    /// can change them. A lazy value is an object of its own at each use, but a quantifier
+    /// keeps only its members, which each evaluation in the same state lists alike
+    pub(super) walk: RefCell<Option<(MemoKey, Items<Value>)>>,
 }
 
 #[derive(Clone)]
@@ -145,6 +160,7 @@ impl StateMemo {
             vars,
             shape,
             last: RefCell::new(None),
+            walk: RefCell::new(None),
         }
     }
 
@@ -164,9 +180,10 @@ impl StateMemo {
             return Ok(Memoized::Hit(v));
         }
         match self.shape {
-            MemoShape::Map | MemoShape::Function | MemoShape::Quantifier => {
-                Ok(Memoized::Miss(Some(key)))
-            }
+            MemoShape::Map
+            | MemoShape::Function
+            | MemoShape::Quantifier
+            | MemoShape::SetOperation => Ok(Memoized::Miss(Some(key))),
             MemoShape::Filter => {
                 let ExprKind::SetFilter(b, body) = &op.body.kind else {
                     unreachable!("the load plans a filter's memo only for a filter")
@@ -213,6 +230,22 @@ impl StateMemo {
         let v = evaluate()?;
         self.put(key, &v);
         Ok(v)
+    }
+
+    /// The members kept for a quantifier over the value in `cx`'s state, or the key to keep the
+    /// ones it lists under, captured before the evaluation
+    pub(super) fn walked(&self, cx: &Ctx) -> Result<Items<Value>, Option<MemoKey>> {
+        let key = MemoKey::capture(self, cx).ok_or(None)?;
+        match self.walk.borrow().as_ref() {
+            Some((kept, members)) if key.serves(kept) => Ok(members.clone()),
+            _ => Err(Some(key)),
+        }
+    }
+
+    pub(super) fn keep_walk(&self, key: MemoKey, members: &Items<Value>) {
+        if members.iter().all(value::can_reuse) && key.unchanged() {
+            *self.walk.borrow_mut() = Some((key, members.clone()));
+        }
     }
 
     /// Keeps `val`, evaluated in the state `key` was captured from

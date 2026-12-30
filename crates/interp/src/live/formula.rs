@@ -50,6 +50,10 @@ pub(crate) struct Plan<'p> {
     pub state: Vec<Atom<'p>>,
     /// The step atoms the checks and the fairness read, in the front end's order
     pub step: Vec<Atom<'p>>,
+    /// The number the translation gave each of [`Self::state`]
+    pub(super) state_order: Vec<usize>,
+    /// The number the translation gave each of [`Self::step`]
+    pub(super) step_order: Vec<usize>,
     /// Every step atom, each read on every step the search records
     pub used_step: Vec<usize>,
     pub fair: Vec<Fair>,
@@ -1145,6 +1149,27 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
     }
 }
 
+/// What translating the temporal properties gives beside their atoms
+#[derive(Default)]
+struct Translated {
+    fair: Vec<Fair>,
+    assume: Vec<Tf>,
+    /// Each temporal conjunct's formula in the order TLC evaluates it
+    ordered: Vec<Tf>,
+}
+
+/// The atoms of `temporal` and the SPECIFICATION's fairness as [`Plan::build`] numbers them,
+/// or none where it would stop
+pub(super) fn translated<'p>(
+    m: &Machine<'p>,
+    temporal: &[ScopedTemporal<'p>],
+) -> Option<Atoms<&'p Expr, Env<'p>>> {
+    let _deferred = m.defer_as(Deferral::Liveness);
+    let mut build = Build::new(m);
+    build.translate(temporal).ok()?;
+    Some(build.atoms)
+}
+
 struct Build<'m, 'p> {
     host: Host<'m, 'p>,
     atoms: Atoms<&'p Expr, Env<'p>>,
@@ -1161,12 +1186,15 @@ impl<'m, 'p> Build<'m, 'p> {
         }
     }
 
-    fn plan(mut self, temporal: &[ScopedTemporal<'p>]) -> Result<Option<Plan<'p>>, PlanError> {
-        let m = self.host.m;
-        let prog = m.prog;
-        let (mut fair, mut assume) = (Vec::new(), Vec::new());
+    /// Numbers the atoms of `temporal` and the SPECIFICATION's fairness
+    fn translate(&mut self, temporal: &[ScopedTemporal<'p>]) -> Result<Translated, PlanError> {
+        let prog = self.host.m.prog;
+        let Translated {
+            mut fair,
+            mut assume,
+            mut ordered,
+        } = Translated::default();
         let mut tr = Translator::new(&self.host, &mut self.atoms);
-        let mut ordered = Vec::new();
         for item in liveness::setup(&prog.plan.fairness, temporal) {
             match item {
                 Setup::Assumption(f) => tr.fairness(f, &None, &mut fair, &mut assume)?,
@@ -1178,6 +1206,21 @@ impl<'m, 'p> Build<'m, 'p> {
                 }
             }
         }
+        Ok(Translated {
+            fair,
+            assume,
+            ordered,
+        })
+    }
+
+    fn plan(mut self, temporal: &[ScopedTemporal<'p>]) -> Result<Option<Plan<'p>>, PlanError> {
+        let m = self.host.m;
+        let prog = m.prog;
+        let Translated {
+            fair,
+            assume,
+            ordered,
+        } = self.translate(temporal)?;
         // the expansion grows with the formula's disjuncts, so it gives up at the run's
         // deadline as evaluation does, which the check reads as its limit
         let budget = m.budget();
@@ -1242,6 +1285,8 @@ impl<'m, 'p> Build<'m, 'p> {
         let replay = !prog.uses_trace;
         Ok(Some(Plan {
             state,
+            state_order: plan.state_order,
+            step_order: plan.step_order,
             used_step: (0..step.len()).collect(),
             step,
             fair: plan.fair,

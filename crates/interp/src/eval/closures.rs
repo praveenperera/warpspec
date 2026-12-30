@@ -423,6 +423,11 @@ impl<'p> Machine<'p> {
                 }
             }
             if let Some(memo) = &op.state_memo
+                && let Some((key, members)) = memo.walk.borrow().as_ref()
+            {
+                live.values(key.vars.iter().chain(members.iter()))?;
+            }
+            if let Some(memo) = &op.state_memo
                 && let Some((key, v)) = memo.last.borrow().as_ref()
             {
                 live.values(&key.vars)?;

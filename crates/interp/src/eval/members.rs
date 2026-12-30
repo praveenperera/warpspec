@@ -1,12 +1,13 @@
 //! The members of a set in TLC's enumeration orders, and the walks that bind them
 
-use warpspec_sema::hir::{Bind, Expr};
+use warpspec_sema::hir::{Bind, Expr, ExprKind};
 
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Env, bind_slots, enumeration_slots, push};
+use crate::eval::state_memo::{MemoKey, StateMemo};
 use crate::value::{self, Atom, Dom, Items, Lazy, LazySet, Origin, Value};
 
 /// The members of a set value in one of TLC's enumeration orders, an interval kept as its
@@ -107,6 +108,18 @@ fn value_is_empty(
         }
     }
     Ok(value::tlc_is_empty(v, budget)?)
+}
+
+/// A quantifier's bound, evaluated but not yet opened
+#[derive(Clone)]
+pub(super) enum Bound<'p> {
+    /// The members of a definition's value an earlier quantifier listed in the same state
+    Walked(Items<Value>),
+    Set {
+        set: Value,
+        /// Where to keep the members once listed
+        keep: Option<(&'p StateMemo, MemoKey)>,
+    },
 }
 
 impl Members {
@@ -632,8 +645,8 @@ impl<'p> Machine<'p> {
 
     /// A bound sharing the set of the one before it (`x, y \in S`) reuses its
     /// value, as TLC evaluates `S` once
-    fn bounds(binds: &'p [Bind], eval: impl Fn(&'p Expr) -> R<Value>) -> R<Vec<Value>> {
-        let mut sets: Vec<Value> = Vec::with_capacity(binds.len());
+    fn bounds<T: Clone>(binds: &'p [Bind], eval: impl Fn(&'p Expr) -> R<T>) -> R<Vec<T>> {
+        let mut sets: Vec<T> = Vec::with_capacity(binds.len());
         for b in binds {
             let s = match sets.last() {
                 Some(prev) if b.shares_set => prev.clone(),
@@ -642,6 +655,57 @@ impl<'p> Machine<'p> {
             sets.push(s);
         }
         Ok(sets)
+    }
+
+    /// The bounds of a quantifier, each evaluated before any is opened
+    pub(super) fn quantifier_bounds(
+        &self,
+        binds: &'p [Bind],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Vec<Bound<'p>>> {
+        Self::bounds(binds, |set| self.quantifier_bound(set, env, cx))
+    }
+
+    pub(super) fn quantifier_bound(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Bound<'p>> {
+        let keep = match self.walk_memo(set, env) {
+            None => None,
+            Some(memo) => match memo.walked(cx) {
+                Ok(members) => return Ok(Bound::Walked(members)),
+                Err(key) => key.map(|key| (memo, key)),
+            },
+        };
+        let set = self.eval(set, env, cx)?;
+        Ok(Bound::Set { set, keep })
+    }
+
+    /// The memo of the definition `set` names, where a use gives what its body does in the
+    /// state alone. A diagnostic pass follows each evaluation through its frames
+    fn walk_memo(&self, set: &'p Expr, env: &Env<'p>) -> Option<&'p StateMemo> {
+        let ExprKind::Call(id, args) = &set.kind else {
+            return None;
+        };
+        let alone = args.is_empty()
+            && !self.in_diagnostic()
+            && !self.lazy.keep.get()
+            && !self.prog.hir.ops[*id].startup.keeps_value();
+        let memo = self.prog.cache(*id).state_memo.as_ref().filter(|_| alone)?;
+        self.definition_env(*id, env).is_none().then_some(memo)
+    }
+
+    /// The members of `bound` in the order a quantifier walks them
+    pub(super) fn open(&self, bound: Bound<'p>) -> R<Members> {
+        let (set, keep) = match bound {
+            Bound::Walked(members) => return Ok(Members::Listed(members)),
+            Bound::Set { set, keep } => (set, keep),
+        };
+        // a set lists its own members, `elements()`, so its failure is raised through it
+        let members = Members::normalized(&set, self.budget())
+            .inspect_err(|f| self.raised_on(self.source_of(&set), &[], f))?;
+        if let (Some((memo, key)), Members::Listed(xs)) = (keep, &members) {
+            memo.keep_walk(key, xs);
+        }
+        Ok(members)
     }
 
     /// Calls `f` with the environment of each binding of `binds` to members of `sets` until it
@@ -655,15 +719,21 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
     ) -> R<bool> {
+        let dims = (sets.iter().cloned())
+            .map(|set| self.open(Bound::Set { set, keep: None }))
+            .collect::<R<Vec<_>>>()?;
+        self.each_member_binding(binds, &dims, env, f)
+    }
+
+    /// [`Machine::each_binding`] over opened bounds
+    pub(super) fn each_member_binding(
+        &self,
+        binds: &'p [Bind],
+        dims: &[Members],
+        env: &Env<'p>,
+        f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
+    ) -> R<bool> {
         let budget = self.budget();
-        let dims: Vec<Members> = sets
-            .iter()
-            // a set lists its own members, `elements()`, so its failure is raised through it
-            .map(|s| {
-                Members::normalized(s, budget)
-                    .inspect_err(|f| self.raised_on(self.source_of(s), &[], f))
-            })
-            .collect::<R<_>>()?;
         if dims.iter().any(|d| d.len() == 0) {
             return Ok(true);
         }
@@ -671,7 +741,7 @@ impl<'p> Machine<'p> {
         loop {
             budget.tick()?;
             let mut inner = env.clone();
-            for ((b, d), &i) in binds.iter().zip(&dims).zip(&at) {
+            for ((b, d), &i) in binds.iter().zip(dims).zip(&at) {
                 let x = d.get(i, budget)?;
                 inner = push(&inner, bind_slots(b, &x)?);
             }
@@ -846,6 +916,78 @@ mod tests {
                 "{label}: {fault:?}"
             );
         }
+    }
+
+    /// A quantifier over a definition walks the members an earlier one listed in the same state,
+    /// and none of another state's
+    #[test]
+    fn quantifiers_share_the_members_a_state_gives_a_definition() {
+        let dir = std::env::temp_dir().join(format!("warpspec_walks_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (spec, cfg) = (dir.join("Walks.tla"), dir.join("Walks.cfg"));
+        std::fs::write(
+            &spec,
+            "---- MODULE Walks ----\n\
+             EXTENDS Integers\n\
+             CONSTANT Procs\n\
+             VARIABLES queue, other\n\
+             Ids == UNION {[proc : {p}, at : DOMAIN queue[p]] : p \\in Procs}\n\
+             Most == {S \\in SUBSET Ids : \\E i \\in Ids : i \\in S}\n\
+             Long == \\E i \\in Ids : i.at = 2\n\
+             All == \\A S \\in Most : \\E i \\in Ids : i \\in S\n\
+             One == [p \\in Procs |-> <<7>>]\n\
+             Two == [p \\in Procs |-> <<7, 8>>]\n\
+             Init == queue = One /\\ other = 0\n\
+             Next == UNCHANGED <<queue, other>>\n\
+             ====\n",
+        )
+        .unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\nCONSTANT Procs = {p, q}\n").unwrap();
+        let prog = crate::load::load(
+            &spec,
+            &cfg,
+            &crate::load::Options::default(),
+            crate::load::LoadMode::Bfs,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            crate::eval::recursion::stack_for(None),
+        );
+        let named = |name: &str| {
+            (prog.hir.ops.iter())
+                .find(|(_, op)| op.name == name)
+                .unwrap()
+        };
+        let state = |queue: &str| {
+            let queue = m.eval(&named(queue).1.body, &None, &Ctx::CONSTANT);
+            [queue.unwrap(), Value::Int(0)]
+        };
+        let holds = |name: &str, state: &[Value]| {
+            let cx = Ctx::succ(None, crate::eval::St::Full(state));
+            m.bool(&named(name).1.body, &None, &cx).unwrap()
+        };
+        let walked = |name: &str| {
+            let memo = prog.cache(named(name).0).state_memo.as_ref().unwrap();
+            memo.walk.borrow().as_ref().map(|(_, xs)| xs.clone())
+        };
+
+        let (one, two) = (state("One"), state("Two"));
+        assert!(!holds("Long", &one));
+        let first = walked("Ids").expect("the members of Ids");
+        assert_eq!(first.len(), 2);
+        assert!(holds("All", &one));
+        assert!(Items::ptr_eq(&first, &walked("Ids").unwrap()));
+        assert_eq!(walked("Most").unwrap().len(), 3);
+
+        assert!(holds("Long", &two));
+        assert_eq!(walked("Ids").unwrap().len(), 4);
+        assert!(!holds("Long", &one));
+        assert_eq!(walked("Ids").unwrap()[..], first[..]);
     }
 
     #[test]

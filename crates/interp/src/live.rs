@@ -13,11 +13,13 @@
 //! ACTION_CONSTRAINT, so under one it may step to, and start from, a state they prune. Where
 //! replay of the selected counterexample can fail, the check is declined
 
+mod ahead;
 mod formula;
 mod graph;
 mod order;
 mod product;
 
+pub(crate) use ahead::{ReadAhead, ReadPlan, Reader, StepRow};
 pub(crate) use graph::{AtomFault, Expansion, Regenerate, eval_state_raw};
 
 use serde_json::{Value as Json, json};
@@ -37,7 +39,7 @@ use warpspec_abi::finalization::{self as fin, CheckEnd, LassoClose, SearchCounts
 use warpspec_tableau::Tf;
 
 pub(crate) use formula::{Plan, PlanError, ResolvedProps, resolve_props};
-pub(crate) use graph::Recorder;
+pub(crate) use graph::{Recorder, settled};
 
 /// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each
 /// numbered once met

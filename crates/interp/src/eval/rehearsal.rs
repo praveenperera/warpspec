@@ -34,6 +34,7 @@ impl OpCache {
             }
             if let Some(memo) = &self.state_memo {
                 memo.last.take();
+                memo.walk.take();
             }
             if let Some(memo) = &self.subst {
                 for slot in &memo.0 {

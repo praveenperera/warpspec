@@ -21,6 +21,7 @@
 //! check; this graph only decides evaluation and the safety-temporal stop
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroU32;
 
 use crate::tlc_schedule::{Particle, Solution};
 
@@ -81,29 +82,111 @@ enum Target {
     Known(u32),
 }
 
-/// One pair of the graph: its state, its particle and the pairs it steps to, in the order
-/// TLC added the steps
+/// One pair of the graph
+#[derive(Clone, Copy)]
 struct Pair {
     state: u32,
     particle: u32,
-    steps: Vec<u32>,
+    /// The pair of the same state recorded before this one
+    earlier: Option<Link>,
+}
+
+/// A pair's number, one up, so that no link takes no more room than a link
+#[derive(Clone, Copy)]
+struct Link(NonZeroU32);
+
+impl Link {
+    fn to(pair: u32) -> Option<Self> {
+        pair.checked_add(1).and_then(NonZeroU32::new).map(Link)
+    }
+
+    fn pair(self) -> u32 {
+        self.0.get() - 1
+    }
+}
+
+/// What reporting a safety-temporal violation needs of a graph, kept only for a solution that
+/// can have one: its possible error model is empty
+#[derive(Default)]
+struct SafetyPaths {
+    /// The initial pairs in the order TLC added them (`addInitNode`)
+    initial: Vec<u32>,
+    /// The pairs each pair steps to, in the order TLC first added the steps
+    steps: Vec<Vec<u32>>,
+    /// The pair whose stuttering step met an accepting particle (`errorGraphNode`)
+    error: Option<u32>,
+}
+
+impl SafetyPaths {
+    fn step(&mut self, from: u32, to: u32) {
+        let from = from as usize;
+        if self.steps.len() <= from {
+            self.steps.resize_with(from + 1, Vec::new);
+        }
+        self.steps[from].push(to);
+    }
+
+    /// Drops the repeated steps of `pair`, whose one expansion ended
+    /// (`GraphNode.addTransition` adds a step once)
+    fn close(&mut self, pair: u32) {
+        if let Some(steps) = self.steps.get_mut(pair as usize) {
+            let mut seen = HashSet::with_capacity(steps.len());
+            steps.retain(|&to| seen.insert(to));
+            steps.shrink_to_fit();
+        }
+    }
+
+    /// `TableauDiskGraph.getPath`: the shortest path of pairs from an initial pair to `to`,
+    /// breadth first over the initial pairs and each pair's steps in TLC's order
+    fn to(&self, to: u32) -> Vec<u32> {
+        let mut parent: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut queue = VecDeque::new();
+        let mut found = None;
+        for &p in &self.initial {
+            if p == to {
+                found = Some(p);
+                parent.insert(p, None);
+                break;
+            }
+            if parent.insert(p, None).is_none() {
+                queue.push_back(p);
+            }
+        }
+        'bfs: while found.is_none()
+            && let Some(p) = queue.pop_front()
+        {
+            for &q in self.steps.get(p as usize).into_iter().flatten() {
+                if q == to {
+                    parent.entry(q).or_insert(Some(p));
+                    found = Some(q);
+                    break 'bfs;
+                }
+                if let std::collections::hash_map::Entry::Vacant(e) = parent.entry(q) {
+                    e.insert(Some(p));
+                    queue.push_back(q);
+                }
+            }
+        }
+        let mut pairs = Vec::new();
+        let mut at = found;
+        while let Some(p) = at {
+            pairs.push(p);
+            at = parent.get(&p).copied().flatten();
+        }
+        pairs.reverse();
+        pairs
+    }
 }
 
 /// TLC's liveness graph of one solution (`TableauDiskGraph`)
 pub struct TlcGraph {
     particles: Vec<Particle>,
     init: usize,
-    empty_pem: bool,
     pairs: Vec<Pair>,
-    index: HashMap<(u32, u32), u32>,
-    steps: HashSet<(u32, u32)>,
-    /// Each state's particles in the order TLC recorded them (`getNodesByLoc`)
-    by_state: Vec<Vec<u32>>,
+    /// Each state's last recorded pair, which links to the ones before it
+    latest: Vec<Option<Link>>,
     done: Vec<bool>,
-    /// The initial pairs in the order TLC added them (`addInitNode`)
-    initial: Vec<u32>,
-    /// The pair whose stuttering step met an accepting particle (`errorGraphNode`)
-    error: Option<u32>,
+    safety: Option<SafetyPaths>,
 }
 
 /// Where an expansion of a pair stands
@@ -142,14 +225,10 @@ impl TlcGraph {
         TlcGraph {
             particles: solution.particles.clone(),
             init: solution.init_particles,
-            empty_pem: !solution.safety_checks.is_empty(),
             pairs: Vec::new(),
-            index: HashMap::new(),
-            steps: HashSet::new(),
-            by_state: Vec::new(),
+            latest: Vec::new(),
             done: Vec::new(),
-            initial: Vec::new(),
-            error: None,
+            safety: (!solution.safety_checks.is_empty()).then(SafetyPaths::default),
         }
     }
 
@@ -175,34 +254,44 @@ impl TlcGraph {
 
     /// How many pairs of `state` the graph holds
     pub fn pairs_of(&self, state: u32) -> usize {
-        self.by_state.get(state as usize).map_or(0, Vec::len)
+        self.latest_first(state).count()
+    }
+
+    /// The pairs of `state`, the last recorded first
+    fn latest_first(&self, state: u32) -> impl Iterator<Item = u32> + '_ {
+        let latest = self.latest.get(state as usize).copied().flatten();
+        std::iter::successors(latest, |link| self.pairs[link.pair() as usize].earlier)
+            .map(Link::pair)
     }
 
     fn pair(&self, state: u32, particle: u32) -> Option<u32> {
-        self.index.get(&(state, particle)).copied()
+        self.latest_first(state)
+            .find(|&pair| self.pairs[pair as usize].particle == particle)
     }
 
     /// Records the pair of `state` and `particle`, which is not in the graph yet
     fn record<X: Expand>(&mut self, x: &mut X, state: u32, particle: u32) -> Result<u32, X::Err> {
         let id = number(x, self.pairs.len())?;
+        let Some(link) = Link::to(id) else {
+            return Err(x.full());
+        };
         x.grow()?;
+        let s = state as usize;
+        if self.latest.len() <= s {
+            self.latest.resize(s + 1, None);
+        }
+        let earlier = self.latest[s].replace(link);
         self.pairs.push(Pair {
             state,
             particle,
-            steps: Vec::new(),
+            earlier,
         });
-        self.index.insert((state, particle), id);
-        let s = state as usize;
-        if self.by_state.len() <= s {
-            self.by_state.resize_with(s + 1, Vec::new);
-        }
-        self.by_state[s].push(particle);
         Ok(id)
     }
 
     /// Adds the step from pair `from` to the pair of `state` and `particle`
-    /// (`GraphNode.addTransition`) unless it is there, recording that pair if it is new;
-    /// returns its target and whether this step discovered it
+    /// (`GraphNode.addTransition`), recording that pair if it is new; returns its target and
+    /// whether this step discovered it
     fn step<X: Expand>(
         &mut self,
         x: &mut X,
@@ -214,8 +303,8 @@ impl TlcGraph {
             Some(to) => (to, false),
             None => (self.record(x, state, particle)?, true),
         };
-        if self.steps.insert((from, to)) {
-            self.pairs[from as usize].steps.push(to);
+        if let Some(safety) = &mut self.safety {
+            safety.step(from, to);
         }
         Ok(if new {
             Target::New(to)
@@ -235,7 +324,9 @@ impl TlcGraph {
         for p in 0..number(x, self.init)? {
             if x.consistent(p, state, s)? && self.pair(state, p).is_none() {
                 let id = self.record(x, state, p)?;
-                self.initial.push(id);
+                if let Some(safety) = &mut self.safety {
+                    safety.initial.push(id);
+                }
             }
         }
         Ok(())
@@ -259,14 +350,12 @@ impl TlcGraph {
             self.done.resize(s0 + 1, false);
         }
         self.done[s0] = true;
-        let Some(own) = self.by_state.get(s0).cloned() else {
-            return Ok(None);
-        };
+        // `getNodesByLoc` gives a state's pairs in the order TLC recorded them
+        let mut own: Vec<u32> = self.latest_first(state).collect();
+        own.reverse();
         let first = self.len();
-        for t0 in own {
-            let from = self
-                .pair(state, t0)
-                .expect("a recorded particle has its pair");
+        for from in own {
+            let t0 = self.pairs[from as usize].particle;
             for (i, (s1, succ)) in succs.iter().enumerate() {
                 let done = self.done(*s1);
                 for k in 0..self.particles[t0 as usize].next.len() {
@@ -293,8 +382,26 @@ impl TlcGraph {
                     }
                 }
             }
+            self.close(from);
         }
-        Ok(self.error.take().map(|pair| self.path(pair)))
+        Ok(self.violation())
+    }
+
+    fn close(&mut self, pair: u32) {
+        if let Some(safety) = &mut self.safety {
+            safety.close(pair);
+        }
+    }
+
+    /// The path of graph states to the pair whose expansion met a safety-temporal violation,
+    /// consecutive repeats dropped (`printErrorTrace`), if one did
+    fn violation(&mut self) -> Option<Vec<u32>> {
+        let safety = self.safety.as_mut()?;
+        let error = safety.error.take()?;
+        let path = safety.to(error).into_iter();
+        let mut states: Vec<u32> = path.map(|p| self.pairs[p as usize].state).collect();
+        states.dedup();
+        Some(states)
     }
 
     /// `TableauLiveChecker.addNextState(tool, s, fp, tnode, oos, dgraph)`: expands the new
@@ -329,11 +436,11 @@ impl TlcGraph {
                         if !x.consistent(t1, state, s)? {
                             Turn::Stay
                         } else if self.particles[t1 as usize].accepting
-                            && self.error.is_none()
-                            && self.empty_pem
+                            && let Some(safety) = &mut self.safety
+                            && safety.error.is_none()
                         {
                             // the expansion of this pair ends; the ones it is nested in go on
-                            self.error = Some(pair);
+                            safety.error = Some(pair);
                             Turn::Pop
                         } else {
                             match self.step(x, pair, state, t1)? {
@@ -417,6 +524,7 @@ impl TlcGraph {
                 Turn::Stay => {}
                 Turn::Pop => {
                     x.end_pair(pair);
+                    self.close(pair);
                     stack.pop();
                 }
                 Turn::Push(s, state, particle, pair) => {
@@ -449,49 +557,6 @@ impl TlcGraph {
             pair,
             stage: Stage::Stutter { k: 0 },
         })
-    }
-
-    /// `TableauDiskGraph.getPath`: the shortest path of pairs from an initial pair to `to`,
-    /// breadth first over the initial pairs and each pair's steps in TLC's order, as its graph
-    /// states with consecutive repeats dropped (`printErrorTrace`)
-    fn path(&self, to: u32) -> Vec<u32> {
-        let mut parent: HashMap<u32, Option<u32>> = HashMap::new();
-        let mut queue = VecDeque::new();
-        let mut found = None;
-        for &p in &self.initial {
-            if p == to {
-                found = Some(p);
-                parent.insert(p, None);
-                break;
-            }
-            if parent.insert(p, None).is_none() {
-                queue.push_back(p);
-            }
-        }
-        'bfs: while found.is_none()
-            && let Some(p) = queue.pop_front()
-        {
-            for &q in &self.pairs[p as usize].steps {
-                if q == to {
-                    parent.entry(q).or_insert(Some(p));
-                    found = Some(q);
-                    break 'bfs;
-                }
-                if let std::collections::hash_map::Entry::Vacant(e) = parent.entry(q) {
-                    e.insert(Some(p));
-                    queue.push_back(q);
-                }
-            }
-        }
-        let mut states = Vec::new();
-        let mut at = found;
-        while let Some(p) = at {
-            states.push(self.pairs[p as usize].state);
-            at = parent.get(&p).copied().flatten();
-        }
-        states.reverse();
-        states.dedup();
-        states
     }
 }
 

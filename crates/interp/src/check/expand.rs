@@ -12,9 +12,9 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, St};
 use crate::fingerprint::State;
 use crate::list::List;
-use crate::live::{AtomFault, Expansion};
+use crate::live::{AtomFault, Expansion, StepRow};
 use crate::memory::BudgetedVec;
-use crate::par::{self, ParPool};
+use crate::par::{self, Carried, ParPool};
 use crate::value::Value;
 
 use crate::check::failure::{At, Broken, Failure};
@@ -72,6 +72,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     &self.perms,
                     &self.limits,
                     self.m.deadline(),
+                    Carried::of(self.live.as_ref()),
                 );
                 if pool.is_none() {
                     par_eligible = false;
@@ -439,10 +440,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         let expansion = match self.claimed_step(i)? {
             Some(raised) => raised,
-            None => self.liveness_step(i)?,
+            None => self.liveness_step(i, true)?,
         };
+        if let Some(ended) = self.settle_expansion(i, expansion)? {
+            return Ok(Some(ended));
+        }
+        self.within_limits()?;
+        Ok(None)
+    }
+
+    /// The verdict and trace of what TLC's liveness step on `i` met, if it ends the check
+    pub(super) fn settle_expansion(
+        &mut self,
+        i: u32,
+        expansion: Expansion,
+    ) -> R<Option<(Verdict, Option<Trace>)>> {
         match expansion {
-            Expansion::Complete => {}
+            Expansion::Complete => Ok(None),
             Expansion::AtomFault { atom, fault } => {
                 if self.cont.is_some() {
                     return Err(Fault::unsupported(
@@ -467,16 +481,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 self.exec
                     .diagnostic_expansion()
                     .map_err(|r| Fault::unsupported(r.to_string()))?;
-                return self
-                    .failed_after(f, (Replay::Quiet, None), decision)
-                    .map(Some);
+                self.failed_after(f, (Replay::Quiet, None), decision)
+                    .map(Some)
             }
             Expansion::SafetyHit { property, trace } => {
-                return self.safety_temporal(property, &trace, None).map(Some);
+                self.safety_temporal(property, &trace, None).map(Some)
             }
         }
-        self.within_limits()?;
-        Ok(None)
     }
 
     pub(super) fn record_outdegree(&self, start: usize) {
@@ -703,7 +714,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         .values()
                         .zip(self.nodes[to as usize].state.iter())
                         .all(|(a, b)| a.identical(b)));
-            g.edge(self.m, i, to, act.label(), concrete.then(eff_list))?;
+            let ahead = StepRow::default();
+            g.edge(self.m, i, to, act.label(), concrete.then(eff_list), ahead)?;
         }
         if self.checks != Checks::Temporal {
             // TLC checks the invariants of a state it has not seen, then the PROPERTY's

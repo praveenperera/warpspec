@@ -205,11 +205,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
                 .map_err(|why| Stop::Unsupported(why.into()))?
             {
                 TemporalGraph::Direct => (
-                    Some(Recorder::new(
-                        p,
-                        prog.plan.view.is_some(),
-                        exec.counters.clone(),
-                    )),
+                    Some(Recorder::new(p, prog.plan.view.is_some(), &exec)),
                     None,
                 ),
                 TemporalGraph::FullStates => (None, Some(p)),

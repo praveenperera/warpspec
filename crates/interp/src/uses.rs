@@ -378,6 +378,16 @@ pub(crate) struct ExecutionPlan {
     pub counters: Vec<i64>,
 }
 
+/// How the search answers an evaluation TLC's liveness step repeats
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Repeats {
+    /// Again, with its effects and under the run's state by then
+    Evaluated,
+    /// With the value it gave the first time on the same states, as Next, the successor checks
+    /// and the temporal predicates compute nothing but a value from the states they read
+    Recorded,
+}
+
 /// Why the interpreter cannot run a phase as TLC does
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlanRefusal {
@@ -477,6 +487,14 @@ impl ExecutionPlan {
         }
     }
 
+    /// How the liveness step may answer what it repeats
+    pub(crate) fn repeats(&self) -> Repeats {
+        match self.successors.with(self.temporal).is_pure() {
+            true => Repeats::Recorded,
+            false => Repeats::Evaluated,
+        }
+    }
+
     /// What every phase may do
     fn all_phases(&self) -> Uses {
         self.initial
@@ -550,6 +568,35 @@ mod tests {
             mixed.diagnostic_expansion(),
             Err(PlanRefusal::DiagnosticExpansion)
         );
+    }
+
+    #[test]
+    fn only_pure_successors_and_predicates_repeat_their_values() {
+        assert_eq!(ExecutionPlan::default().repeats(), Repeats::Recorded);
+        for uses in [
+            Uses::PRINTS,
+            Uses::READS_REGISTERS,
+            Uses::WRITES_REGISTERS,
+            Uses::DRAWS,
+            Uses::READS_HOST,
+            Uses::NAMES,
+            Uses::CONTEXT,
+            Uses::TRACE,
+            Uses::LEVEL,
+            Uses::ACTION,
+            Uses::COUNTERS,
+        ] {
+            let successors = ExecutionPlan {
+                successors: uses,
+                ..ExecutionPlan::default()
+            };
+            let temporal = ExecutionPlan {
+                temporal: uses,
+                ..ExecutionPlan::default()
+            };
+            assert_eq!(successors.repeats(), Repeats::Evaluated, "{uses:?}");
+            assert_eq!(temporal.repeats(), Repeats::Evaluated, "{uses:?}");
+        }
     }
 
     #[test]
