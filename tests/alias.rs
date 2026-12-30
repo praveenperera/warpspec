@@ -7,7 +7,7 @@ mod harness;
 
 use std::collections::BTreeMap;
 
-use harness::{json, repo, run, stdout, warpspec};
+use harness::{counts, json, repo, run, stdout, warpspec};
 
 const SPEC: &str = "tests/specs/AliasTrace.tla";
 
@@ -23,31 +23,14 @@ fn shapes(alias: &str) -> String {
 
 const CFG_SPEC: &str = "tests/specs/AliasCfg.tla";
 
-/// The counterexample from each CPU backend. The compilers cannot encode the empty function
-/// `CFG_SPEC` holds, so both must refuse it without an answer
-fn answers(spec: &str, cfg: &str) -> Vec<(&'static str, std::process::Output)> {
-    let mut answers = Vec::new();
-    for backend in ["interp", harness::AUTO_COLD, "jit", "rustc"] {
-        let args = ["check", spec, cfg, "--cpu", "--cpu-backend", backend];
-        if spec == CFG_SPEC && matches!(backend, "jit" | "rustc") {
-            unanswered(&[&args[..], &["--json"]].concat());
-        } else {
-            answers.push((backend, check(&args)));
-        }
-    }
-    answers
-}
+const BACKENDS: [&str; 4] = ["interp", harness::AUTO_COLD, "jit", "rustc"];
 
-/// Checks that `args` is refused with no part of an answer
-fn unanswered(args: &[&str]) {
-    let out = run(args);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    for k in ["trace", "alias", "stats", "violation", "simulation"] {
-        assert!(v[k].is_null(), "{v}");
-    }
+/// The counterexample from each CPU backend
+fn answers(spec: &str, cfg: &str) -> [(&'static str, std::process::Output); 4] {
+    BACKENDS.map(|backend| {
+        let args = ["check", spec, cfg, "--cpu", "--cpu-backend", backend];
+        (backend, check(&args))
+    })
 }
 
 /// The counterexample a TLC log prints, without TLC's location suffix on action names
@@ -223,16 +206,33 @@ fn a_lasso_is_aliased_as_tlc_aliases_it() {
     assert_eq!(cycle[2]["unaliased"]["vars"]["hidden"], 0);
 }
 
-/// `--continue` has no display schedule, so it stops before publishing any part of a failure
+/// Under `--continue` the trace of a violation shows the ALIAS's rows, which TLC's `-continue`
+/// prints as it finds the failure, and the search goes on to count every state
 #[test]
-fn inactive_trace_modes_publish_no_alias() {
-    unanswered(&[
-        "check",
-        "tests/specs/AliasContinue.tla",
-        "--cpu",
-        "--continue",
-        "--json",
-    ]);
+fn a_continued_violation_is_aliased_as_tlc_aliases_it() {
+    // TLC faafd17: 4 states generated, 4 distinct, depth 4
+    let rows = [(0, 1), (1, 2), (2, 3), (3, 3)]
+        .map(|(total, next)| serde_json::json!({"total": total, "next": next}));
+    for backend in BACKENDS {
+        let v = json(&check(&[
+            "check",
+            "tests/specs/AliasContinue.tla",
+            "--cpu",
+            "--continue",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]));
+        assert_eq!(counts(&v), (4, 4, 4), "{backend}: {v}");
+        let failures = v["violations"].as_array().expect("violations");
+        assert_eq!(failures.len(), 1, "{backend}: {v}");
+        assert_eq!(failures[0]["name"], "Small", "{backend}: {v}");
+        assert_eq!(failures[0]["states"], 1, "{backend}: {v}");
+        let shown: Vec<_> = (failures[0]["trace"].as_array().expect("a trace").iter())
+            .map(|s| s["vars"].clone())
+            .collect();
+        assert_eq!(shown, rows, "{backend}: {v}");
+    }
 }
 
 /// A random walk through a model with one successor per state is the shortest counterexample, so
@@ -389,7 +389,7 @@ fn alias_reads_distinct_after_search() {
         "--cpu",
         "--json",
     ]));
-    assert_eq!(all["stats"]["distinct"], 5);
+    assert_eq!(counts(&all).0, 5);
     assert_eq!(all["trace"].as_array().unwrap().len(), 4);
     for (n, row) in all["trace"].as_array().unwrap().iter().enumerate() {
         assert_eq!(row["vars"], serde_json::json!({"count":n,"distinct":5}));

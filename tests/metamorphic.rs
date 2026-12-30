@@ -540,11 +540,8 @@ fn a_set_built_in_another_order_is_the_same_state() {
             let v = json(&out);
             assert_eq!(out.status.code(), Some(exit), "{name} {backend}: {v}");
             assert_eq!(
-                (
-                    v["stats"]["generated"].as_u64(),
-                    v["stats"]["distinct"].as_u64()
-                ),
-                (Some(generated), Some(distinct)),
+                counts(&v),
+                (distinct, generated, states as u64),
                 "{name} {backend}: {v}"
             );
             assert_eq!(

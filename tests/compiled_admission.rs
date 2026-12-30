@@ -9,7 +9,7 @@
 #[path = "support/harness.rs"]
 mod harness;
 
-use harness::{counts, json, run};
+use harness::{AUTO_COLD, counts, json, run};
 use serde_json::Value;
 
 const COMPILED: &[&str] = &["jit", "rustc"];
@@ -35,7 +35,12 @@ fn reports<'a>(
             args.extend(["--cpu-backend", backend]);
             args.extend(extra);
             let v = json(&run(&args));
-            assert_eq!(v["cpu_backend"], backend, "{name}: {v}");
+            let answered = if backend == AUTO_COLD {
+                "interp"
+            } else {
+                backend
+            };
+            assert_eq!(v["cpu_backend"], answered, "{name}: {v}");
             (backend, v)
         })
         .collect()
@@ -54,8 +59,14 @@ fn holds_on(engines: &[&str], name: &str, body: &str, cfg: &str, expected: (u64,
     }
 }
 
-/// Each compiled backend stops on `module` before it gives any part of an answer
-fn refused(name: &str, body: &str, cfg: &str) {
+/// The interpreter answers `module` and each compiled backend declines it as `unsupported`
+fn interpreted(name: &str, body: &str, cfg: &str, expected: (u64, u64, u64)) {
+    holds_on(&["interp", AUTO_COLD], name, body, cfg, expected);
+    declined(name, body, cfg, "unsupported");
+}
+
+/// Each compiled backend stops on `module` for `reason` before it gives any part of an answer
+fn declined(name: &str, body: &str, cfg: &str, reason: &str) {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join(format!("{name}.tla"));
     std::fs::write(&spec, format!("---- MODULE {name} ----\n{body}\n====\n")).unwrap();
@@ -65,8 +76,10 @@ fn refused(name: &str, body: &str, cfg: &str) {
         let args = ["check", spec, "--cpu", "--json", "--cpu-backend", backend];
         let v = json(&run(&args));
         assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{name} {backend}: {v}");
-        assert!(v["stats"].is_null() && v["violation"].is_null(), "{name}");
+        assert_eq!(v["error"]["reason"], reason, "{name} {backend}: {v}");
+        for answer in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
+            assert!(v[answer].is_null(), "{name} {backend}: {v}");
+        }
     }
 }
 
@@ -203,7 +216,7 @@ F == [a \in 1..2, b \in 1..2 |-> TRUE \/ TRUE]
 G == [a \in {i + 1 : i \in 1..2} |-> [b \in 1..2 |-> TRUE \/ TRUE]]
 Init == x = 0
 Next == F[1, 2] /\ G[2][1] /\ UNCHANGED x";
-    holds("Built", body, QUIET, (1, 2, 1));
+    interpreted("Built", body, QUIET, (1, 2, 1));
 }
 
 /// TLC computes a constant definition at startup, which builds the functions its entries hold,
@@ -224,13 +237,11 @@ fn an_action_walks_an_entry_only_where_startup_did_not_compute_its_definition() 
         ("[f |-> F(TRUE)]", "G[2].f[1]"),
     ];
     for (def, step) in computed {
-        holds_on(COMPILED, "Computed", &body(def, step), QUIET, (1, 2, 1));
+        interpreted("Computed", &body(def, step), QUIET, (1, 2, 1));
     }
     let left = ["IF a = 0 THEN F(1 \\div a = 1) ELSE F(TRUE)", "F(x = 1)"];
     for def in left {
-        let body = body(def, "G[2][1]");
-        holds_on(&["interp"], "Left", &body, QUIET, (1, 3, 1));
-        refused("Left", &body, QUIET);
+        interpreted("Left", &body(def, "G[2][1]"), QUIET, (1, 3, 1));
     }
 }
 
@@ -245,8 +256,7 @@ Next == x["yes"] /\ UNCHANGED x
 V == 1"#
     );
     let view = format!("{QUIET}VIEW V\n");
-    // the interpreter refuses every function of a state it cannot prove built
-    holds_on(COMPILED, "Unused", &body, &view, (1, 2, 1));
+    interpreted("Unused", &body, &view, (1, 2, 1));
     let body = format!(
         r#"EXTENDS Naturals
 VARIABLE x
@@ -255,7 +265,7 @@ Init == x = [f |-> [i \in 1..2 |-> TRUE], g |-> {UNBUILT}]
 Next == x.f[1] /\ G["a"]["f"][2] /\ UNCHANGED x
 V == 1"#
     );
-    holds_on(COMPILED, "Beside", &body, &view, (1, 2, 1));
+    interpreted("Beside", &body, &view, (1, 2, 1));
 }
 
 /// Under a SYMMETRY alone TLC fingerprints the state or permutes all of it, either of which
@@ -271,7 +281,7 @@ Init == a \in {{A, B}} /\ x = {UNBUILT}
 Next == x[{{}}] /\ UNCHANGED <<a, x>>"
     );
     let cfg = format!("{QUIET}CONSTANTS A = A B = B\nSYMMETRY Sym\n");
-    holds_on(COMPILED, "Symmetric", &body, &cfg, (1, 3, 1));
+    holds("Symmetric", &body, &cfg, (1, 3, 1));
 }
 
 /// A function chosen from a set a constant holds is built, and one read for its value steps
@@ -285,7 +295,7 @@ Init == x = 0
 Next == /\ (CHOOSE f \in S : TRUE)[1]
         /\ (CHOOSE f \in {[b \in 1..2 |-> TRUE \/ TRUE]} : TRUE)[1] = TRUE
         /\ UNCHANGED x";
-    holds_on(COMPILED, "Chosen", body, QUIET, (1, 2, 1));
+    interpreted("Chosen", body, QUIET, (1, 2, 1));
 }
 
 /// Fingerprinting a state builds the functions it holds, at any depth
@@ -297,8 +307,7 @@ VARIABLE x
 Init == x = [q \in 1..2 |-> {UNBUILT}]
 Next == x[1][{{}}] /\ UNCHANGED x"
     );
-    // the interpreter refuses every function of a state it cannot prove built
-    holds_on(COMPILED, "Held", &body, QUIET, (1, 2, 1));
+    holds("Held", &body, QUIET, (1, 2, 1));
 }
 
 /// A constructor an action applies there steps once for each way its body holds
@@ -309,7 +318,7 @@ fn an_action_walks_the_body_of_a_constructor_it_applies() {
 Init == x = 0
 Next == LET F == {UNBUILT} IN F[{{}}] /\ UNCHANGED x"
     );
-    holds("Walked", &body, QUIET, (1, 3, 1));
+    interpreted("Walked", &body, QUIET, (1, 3, 1));
 }
 
 /// Applying an unbuilt function for its value takes one step
@@ -333,7 +342,7 @@ fn an_initial_predicate_applies_a_function_tlc_builds_in_place() {
 VARIABLE x
 Init == (CHOOSE f \in {[b \in 1..2 |-> TRUE \/ TRUE]} : TRUE)[1] /\ x = 0
 Next == UNCHANGED x";
-    holds_on(COMPILED, "InitChosen", body, QUIET, (1, 2, 1));
+    interpreted("InitChosen", body, QUIET, (1, 2, 1));
     let body = format!(
         r"EXTENDS Naturals
 VARIABLE x
@@ -352,7 +361,7 @@ Init == /\ (CHOOSE r \in [a : {{[b \in 1..2 |-> F]}}, unused : {{{UNBUILT}}}] : 
         /\ x = 0
 Next == UNCHANGED x"
     );
-    holds_on(COMPILED, "InitForms", &body, QUIET, (1, 2, 1));
+    interpreted("InitForms", &body, QUIET, (1, 2, 1));
 }
 
 /// A function read for its value steps once however TLC holds it, and an unbuilt one never
@@ -376,7 +385,15 @@ Next == /\ x = 0
         /\ <<\A e \in {{1}} : Cardinality(DOMAIN Fails) = 2>>[1] = TRUE
         /\ x' = <<Cardinality(DOMAIN Fails)>>[1]"
     );
-    holds_on(COMPILED, "ValueForms", &body, QUIET, (2, 2, 2));
+    holds_on(
+        &["interp", AUTO_COLD],
+        "ValueForms",
+        &body,
+        QUIET,
+        (2, 2, 2),
+    );
+    // choosing from the set of functions turns on the order TLC enumerates it in
+    declined("ValueForms", &body, QUIET, "unsettled");
 }
 
 /// TLC evaluates an argument when an operator first reads it. An initial predicate that
@@ -389,7 +406,7 @@ VARIABLE x
 Op(f) == f[1] /\ x = 0
 Init == Op([b \in {1, 2} |-> TRUE \/ TRUE])
 Next == UNCHANGED x";
-    holds_on(COMPILED, "InitOpArgSet", body, QUIET, (1, 2, 1));
+    interpreted("InitOpArgSet", body, QUIET, (1, 2, 1));
     let body = r"EXTENDS Naturals
 VARIABLE x
 F == TRUE \/ TRUE
@@ -410,7 +427,7 @@ Init == /\ Nested([b \in {1, 2} |-> F])
         /\ Constant(K)
         /\ x = 0
 Next == Constant(K) = TRUE /\ (\E g \in {K} : g[1]) /\ UNCHANGED x";
-    holds_on(COMPILED, "InitArguments", body, QUIET, (1, 2, 1));
+    holds("InitArguments", body, QUIET, (1, 2, 1));
 }
 
 /// Every function from four keys to `0..5`, more of them than the analysis lists
@@ -687,22 +704,21 @@ VARIABLE x
 Init == x = [n |-> 0, f |-> {UNBUILT}]
 Next == x.n < 300 /\ x.f[{{}}] /\ x' = [x EXCEPT !.n = @ + 1]"
     );
-    // the interpreter refuses every function of a state it cannot prove built
-    holds_on(COMPILED, "BuiltField", &field, QUIET, (301, 301, 301));
+    holds("BuiltField", &field, QUIET, (301, 301, 301));
     let nested = format!(
         r"EXTENDS Integers
 VARIABLE x
 Init == x = [i \in 1..3 |-> [n |-> 0, g |-> {UNBUILT}]]
 Next == \E i \in 1..3 : x[i].n < 9 /\ x[i].g[{{}}] /\ x' = [x EXCEPT ![i].n = @ + 1]"
     );
-    holds_on(COMPILED, "BuiltNested", &nested, QUIET, (1000, 2701, 28));
+    holds("BuiltNested", &nested, QUIET, (1000, 2701, 28));
 }
 
 /// Under a VIEW no fingerprint builds the function a state holds, so TLC steps once for each
 /// way its body holds until something builds it: 601 states generated for the record, where a
 /// function that looked built would give 301
 #[test]
-fn a_function_a_view_leaves_unbuilt_is_refused_inside_a_value_known_key_by_key() {
+fn only_the_interpreter_walks_a_function_a_view_leaves_unbuilt_inside_a_value() {
     let cfg = format!("{QUIET}VIEW V\n");
     let init = format!(r"x = [n |-> 0, f |-> {UNBUILT}]");
     let grown = r"x' = [x EXCEPT !.n = @ + 1]";
@@ -722,7 +738,7 @@ Init == {init}
 Next == x.n < 300 /\ x.f[{{}}] /\ {step}
 V == x.n"
         );
-        refused(name, &body, &cfg);
+        interpreted(name, &body, &cfg, (301, 601, 301));
         // a read for its value steps once whether or not TLC has built the function
         let read = body.replace("x.f[{}] /", "x.f[{}] = TRUE /");
         holds(name, &read, &cfg, (301, 301, 301));

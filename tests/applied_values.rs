@@ -50,10 +50,9 @@ fn check(source: &str, outcome: Outcome, prints: &[&str], compilation: Compilati
             assert_eq!(output.status.code(), Some(1), "{case}");
             assert_eq!(v["result"], "stopped", "{case}");
             assert_eq!(v["error"]["reason"], "unsupported", "{case}");
-            assert!(
-                v["cpu_backend"].is_null() && v["stats"].is_null() && v["stopped_bfs"].is_null(),
-                "{case}"
-            );
+            for part in ["cpu_backend", "stats", "stopped_bfs", "compiled_bfs"] {
+                assert!(v[part].is_null(), "{part} {case}");
+            }
             assert_eq!(v["prints"], json!([]), "{case}");
             continue;
         }
@@ -178,22 +177,13 @@ Next == UNCHANGED y
 
 #[test]
 fn java_checks_operator_arguments_before_iterating() {
-    let unsupported = [
+    let refused = [
         ("SequencesExt", "SortSeq(<<>>, Bin)"),
         ("SequencesExt", "SelectInSeq(<<>>, Op)"),
         ("SequencesExt", "SelectLastInSeq(<<>>, Op)"),
         ("SequencesExt", "SelectInSubSeq(<<>>, 1, 0, Op)"),
         ("SequencesExt", "SelectLastInSubSeq(<<>>, 1, 0, Op)"),
-        ("SequencesExt", "FoldLeft(Bin, 0, <<>>)"),
-        ("SequencesExt", "FoldRight(Bin, <<>>, 0)"),
-        ("SequencesExt", "FoldLeftDomain(Bin, 0, <<>>)"),
-        ("SequencesExt", "FoldRightDomain(Bin, <<>>, 0)"),
-        ("SequencesExt", "FoldSeq(Bin, 0, <<>>)"),
-        ("Functions", "FoldFunction(Bin, 0, <<>>)"),
-        ("Functions", "FoldFunctionOnSet(Bin, 0, <<>>, {})"),
-        ("FiniteSetsExt", "FoldSet(Bin, 0, {})"),
         ("FiniteSetsExt", "Quantify({}, Op)"),
-        ("BagsExt", "FoldBag(Bin, 0, <<>>)"),
         ("Bags", "BagOfAll(Op, <<>>)"),
         (
             "GraphViz",
@@ -203,19 +193,26 @@ fn java_checks_operator_arguments_before_iterating() {
         ("GraphViz", "DotDiGraph([node |-> {}, edge |-> {}], Op, Op)"),
         ("VectorClocks", "CausalOrder(<<>>, Op, Op, Op)"),
     ];
-    let selected = (
-        "SequencesExt",
-        "SelectSeq(<<1>>, Op)",
-        Compilation::Required,
-    );
-    for (module, expr, compilation) in unsupported
-        .into_iter()
-        .map(|(module, expr)| (module, expr, Compilation::Refused))
-        .chain([selected])
-    {
-        for (op, bin, outcome) in [
-            ("1", "1", Outcome::InitError),
-            ("TRUE", "a < b", Outcome::Pass(2, 1)),
+    let folds = [
+        ("SequencesExt", "FoldLeft(Bin, 0, <<>>)"),
+        ("SequencesExt", "FoldRight(Bin, <<>>, 0)"),
+        ("SequencesExt", "FoldLeftDomain(Bin, 0, <<>>)"),
+        ("SequencesExt", "FoldRightDomain(Bin, <<>>, 0)"),
+        ("SequencesExt", "FoldSeq(Bin, 0, <<>>)"),
+        ("Functions", "FoldFunction(Bin, 0, <<>>)"),
+        ("Functions", "FoldFunctionOnSet(Bin, 0, <<>>, {})"),
+        ("FiniteSetsExt", "FoldSet(Bin, 0, {})"),
+        ("BagsExt", "FoldBag(Bin, 0, <<>>)"),
+    ];
+    // SelectSeq compiles with an operator and is refused with a literal in its place
+    let selected = ("SequencesExt", "SelectSeq(<<1>>, Op)");
+    let cases = (refused.map(|c| (c, [Compilation::Refused; 2])).into_iter())
+        .chain(folds.map(|c| (c, [Compilation::Required; 2])))
+        .chain([(selected, [Compilation::Refused, Compilation::Required])]);
+    for ((module, expr), [literal, operator]) in cases {
+        for (op, bin, outcome, compilation) in [
+            ("1", "1", Outcome::InitError, literal),
+            ("TRUE", "a < b", Outcome::Pass(2, 1), operator),
         ] {
             let source = format!(
                 "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, {module}\nVARIABLE x\nOp(a) == {op}\nBin(a,b) == {bin}\nGood(a) == a\nInit == x = {expr}\nNext == UNCHANGED x\n===="
@@ -238,14 +235,10 @@ fn only_select_seq_skips_the_literal_check_on_empty_input() {
         );
         check(&source, outcome, &[], Compilation::Refused);
     }
-    // storing the empty sequence needs an element sort; taking its length does not
-    for (expr, compilation) in [
-        ("SelectSeq(<<>>, Op)", Compilation::Refused),
-        ("Len(SelectSeq(<<>>, Op))", Compilation::Required),
-    ] {
+    for expr in ["SelectSeq(<<>>, Op)", "Len(SelectSeq(<<>>, Op))"] {
         let source = format!(
             "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC, SequencesExt\nVARIABLE x\nOp(a) == 1\nInit == x = {expr}\nNext == UNCHANGED x\n===="
         );
-        check(&source, Outcome::Pass(2, 1), &[], compilation);
+        check(&source, Outcome::Pass(2, 1), &[], Compilation::Required);
     }
 }

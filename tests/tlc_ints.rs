@@ -93,7 +93,7 @@ const CASES: &[Case] = &[
         "ZeroPow",
         255,
         Some(Error {
-            kind: "next_evaluation",
+            kind: "int_error",
             computing: None,
             message: "0^0 is undefined.",
         }),
@@ -102,7 +102,7 @@ const CASES: &[Case] = &[
         "NegExp",
         255,
         Some(Error {
-            kind: "next_evaluation",
+            kind: "int_error",
             computing: None,
             message: "The second argument of ^ should be a natural number, but instead it is:\n-1",
         }),
@@ -201,7 +201,8 @@ fn check(c: &Case, backend: &str, extra: &[&str]) -> Output {
     run(&args)
 }
 
-/// TLC counts (distinct, generated, depth) and the integer in each trace state
+/// TLC counts (distinct, generated, depth) and the integer in each trace state, none where a
+/// check on an initial state fails to evaluate, which TLC reports without a trace
 fn expected(cfg: &str) -> ((u64, u64, u64), &'static [i32]) {
     match cfg {
         "Count" => ((101, 101, 101), &[]),
@@ -209,7 +210,8 @@ fn expected(cfg: &str) -> ((u64, u64, u64), &'static [i32]) {
         "Level" | "InvLater" | "PropLater" => ((2, 2, 2), &[i32::MAX - 1, i32::MAX]),
         "Cdot" => ((1, 2, 1), &[i32::MAX]),
         "Constr" => ((1, 2, 1), &[i32::MAX, i32::MAX]),
-        "Add" | "InvInit" | "PropInit" => ((1, 1, 1), &[i32::MAX]),
+        "Add" => ((1, 1, 1), &[i32::MAX]),
+        "InvInit" | "PropInit" => ((1, 1, 1), &[]),
         "Neg" | "Sub" | "Div" => ((1, 1, 1), &[i32::MIN]),
         "Mul" => ((1, 1, 1), &[100000]),
         "Pow" | "Pow63" | "NegExp" | "ZeroPow" => ((1, 1, 1), &[0]),
@@ -229,7 +231,7 @@ fn assert_check(c: &Case, backend: &str, extra: &[&str]) {
     if trace.is_empty() || extra.contains(&"--no-trace") {
         assert!(v["trace"].is_null(), "{at}");
     } else {
-        let states = v["trace"].as_array().unwrap();
+        let states = v["trace"].as_array().unwrap_or_else(|| panic!("{at}"));
         assert_eq!(states.len(), trace.len(), "{at}");
         for (state, x) in states.iter().zip(trace) {
             assert_eq!(state["vars"]["x"], *x, "{at}");
@@ -255,7 +257,13 @@ fn assert_check(c: &Case, backend: &str, extra: &[&str]) {
         match c.cfg {
             "InvInit" | "InvLater" => assert_eq!(v["error"]["invariant"], "Inv"),
             "PropInit" | "PropLater" => assert_eq!(v["error"]["invariant"], "Prop"),
-            "InitOver" => assert_eq!(v["stats"]["init"], 0),
+            "InitOver" => {
+                assert_eq!(
+                    harness::closing(&v).get("init"),
+                    Some(&serde_json::Value::Null),
+                    "{at}"
+                );
+            }
             "Cdot" => assert_eq!(v["error"]["action"], "CdotNext"),
             "Constr" => assert_eq!(v["error"]["action"], "Stay"),
             action => assert_eq!(v["error"]["action"], action, "{at}"),

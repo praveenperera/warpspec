@@ -95,9 +95,10 @@ fn configured_invariant_stops_the_verified_search_and_cli() {
     assert_eq!(report["exit_code"], 12);
     assert_eq!(report["result"], "violation");
     assert_eq!(report["violation"]["property"], "Small");
+    assert!(report["stats"].is_null(), "{report}");
     assert_eq!(
-        report["stats"],
-        json!({"generated":3,"distinct":3,"depth":3})
+        report["compiled_bfs"],
+        json!({"generated":3,"distinct":3,"depth":3,"queue":0,"init":1,"init_generated":1})
     );
     let trace = report["trace"].as_array().unwrap();
     assert_eq!(
@@ -152,38 +153,48 @@ Next == x' = C
     assert_eq!((counts.generated, counts.distinct), (2, 1));
 }
 
-#[test]
-fn unsupported_target_is_a_compiler_decline() {
-    let fixture = Fixture::load("Ring", RING, CFG).unwrap();
-    let request = CompileRequest::probe(ProbePlatform::Gpu);
-    assert!(matches!(
-        fixture.compile(request, Default::default()),
-        Err(CompileError::Compile(LowerError::Declined(
-            DeclineReason::UnsupportedFeature { .. }
-        )))
-    ));
-}
-
-#[test]
-fn runtime_grants_do_not_carry_over_to_later_requests() {
-    let tla = r#"---- MODULE Effects ----
+const PRINTS: &str = r#"---- MODULE Effects ----
 EXTENDS Naturals, TLC
 VARIABLE x
 Init == x = 0
 Next == x' = (x + 1) % 3 /\ PrintT(x)
 ====
 "#;
-    let fixture = Fixture::load("Effects", tla, "INIT Init\nNEXT Next\n").unwrap();
+
+#[track_caller]
+fn assert_effects_declined(fixture: &Fixture, request: CompileRequest) {
+    let error = fixture.compile(request, Default::default()).err();
+    assert!(
+        matches!(
+            error,
+            Some(CompileError::Compile(LowerError::Declined(
+                DeclineReason::UnsupportedEffect { .. }
+            )))
+        ),
+        "{request:?}: {error:?}"
+    );
+}
+
+#[test]
+fn a_gpu_probe_compiles_a_model_that_prints_nothing() {
+    let request = CompileRequest::probe(ProbePlatform::Gpu);
+    let silent = Fixture::load("Ring", RING, CFG).unwrap();
+    let package = silent.compile(request, Default::default()).unwrap();
+    assert_eq!(package.request(), request);
+    assert!(matches!(package.artifact(), CompiledArtifact::Probe(_)));
+
+    let prints = Fixture::load("Effects", PRINTS, "INIT Init\nNEXT Next\n").unwrap();
+    assert_effects_declined(&prints, request);
+}
+
+#[test]
+fn runtime_grants_do_not_carry_over_to_later_requests() {
+    let fixture = Fixture::load("Effects", PRINTS, "INIT Init\nNEXT Next\n").unwrap();
     let runtime = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
     let package = fixture.compile(runtime, Default::default()).unwrap();
     assert_eq!(package.request(), runtime);
     assert!(matches!(package.artifact(), CompiledArtifact::Verdict(_)));
     for request in [PROBE, VERDICT] {
-        assert!(matches!(
-            fixture.compile(request, Default::default()),
-            Err(CompileError::Compile(LowerError::Declined(
-                DeclineReason::UnsupportedEffect { op: Some(_), .. }
-            )))
-        ));
+        assert_effects_declined(&fixture, request);
     }
 }

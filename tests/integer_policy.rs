@@ -359,9 +359,12 @@ fn runtime_integer_limits_in_next_and_invariant() {
                         if invariant { (2, 2, 1) } else { (2, 3, 1) },
                         "{v}"
                     );
-                    assert_eq!(v["trace"][0]["vars"]["x"], i32::MAX, "{v}");
                     if invariant {
                         assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+                        // TLC prints no trace for an initial state whose check fails to evaluate
+                        assert!(v["trace"].is_null(), "{v}");
+                    } else {
+                        assert_eq!(v["trace"][0]["vars"]["x"], i32::MAX, "{v}");
                     }
                     return;
                 }

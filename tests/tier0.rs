@@ -14,12 +14,20 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{counts, json, tier0, warpspec};
+use harness::{counts, json, tier0 as raced, warpspec};
 
 const DIR: &str = "tests/specs/tier0";
 
 fn spec(name: &str) -> String {
     format!("{DIR}/{name}.tla")
+}
+
+/// A check with tier 0 on and bounded at ten minutes, which keeps it from racing the generator:
+/// the interpreter settles whatever it can, however fast the machine compiles the model
+fn tier0(args: &[&str]) -> Command {
+    let mut cmd = raced(args);
+    cmd.env("WARPSPEC_TIER0_MAX_MS", "600000");
+    cmd
 }
 
 /// A cold `--cpu --json` check of `name` with tier 0 on and the environment `env`
@@ -32,6 +40,31 @@ fn cold(name: &str, env: &[(&str, &str)]) -> Output {
 
 fn outcome(v: &Value) -> &str {
     v["tier0"]["outcome"].as_str().unwrap_or("none")
+}
+
+/// Checks that the interpreter gave the answer of a check [`tier0`] bounds: it finished, or the
+/// generator compiling beside it declined the model first and left the check to it
+fn assert_interpreted(v: &Value, at: &str) {
+    assert_eq!(v["cpu_backend"], "interp", "{at}");
+    let kind = v["tier0"]["fallback_kind"].as_str();
+    assert!(
+        matches!(
+            (outcome(v), kind),
+            ("checked", None) | ("fallback", Some("declined"))
+        ),
+        "{at}"
+    );
+}
+
+/// Checks that a run stopped with a typed refusal and no part of an answer
+fn assert_refused(out: &Output, v: &Value, at: &str) {
+    assert_eq!(out.status.code(), Some(1), "{at}");
+    assert_eq!(v["result"], "stopped", "{at}");
+    let reason = v["error"]["reason"].as_str();
+    assert!(matches!(reason, Some("unsupported" | "unsettled")), "{at}");
+    for part in ["stats", "verdict", "violation", "trace", "stopped_bfs"] {
+        assert!(v[part].is_null(), "{part}: {at}");
+    }
 }
 
 /// Models the interpreter checks and the compiled model refuses or cannot hold, with TLC's
@@ -110,39 +143,36 @@ fn the_interpreter_reaches_tlcs_counts_where_the_compiled_model_cannot() {
     for &(name, want) in PASSING {
         let v = json(&cold(name, &[]));
         assert_eq!(v["result"], "ok", "{name}: {v}");
-        assert_eq!(outcome(&v), "checked", "{name}: {v}");
+        assert_interpreted(&v, &format!("{name}: {v}"));
         assert_eq!(counts(&v), want, "{name}");
     }
 }
 
 #[test]
 fn a_violation_past_the_compiled_encoding_is_tlcs() {
-    // without tier 0 or widening the compiled model stops at x = 32 with an encoding overflow
+    // the compiled model alone stops at x = 32 with an encoding overflow
     let s = spec("Runaway");
-    let out = warpspec(&[
-        "check",
-        &s,
-        "--cpu",
-        "--no-cache",
-        "--json",
-        "--no-auto-widen",
-    ])
-    .output()
-    .expect("run warpspec");
+    let forced = ["check", &s, "--cpu", "--no-cache", "--json"];
+    let out = tier0(&[&forced[..], &["--cpu-backend", "jit"]].concat())
+        .output()
+        .expect("run warpspec");
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+    for part in ["stats", "verdict", "violation", "trace"] {
+        assert!(v[part].is_null(), "{part}: {v}");
+    }
 
     // cold, the interpreter finds TLC's violation; promoted at once, the compiled check
-    // overflows, widens and finds it on the JIT, a record of the promotion kept through the
-    // reruns, and with widening off falls back to the interpreter
+    // overflows and falls back to the interpreter; with widening off the generator declines a
+    // model whose counter needs more bits
     let promote = ("WARPSPEC_TIER0_MAX_STATES", "1");
-    for (env, widen, how, backend) in [
-        (None, true, "checked", "interp"),
-        (Some(promote), true, "promoted", "jit"),
-        (Some(promote), false, "fallback", "interp"),
+    for (env, widen, kind) in [
+        (None, true, None),
+        (Some(promote), true, Some("encoding")),
+        (Some(promote), false, Some("declined")),
     ] {
-        let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
+        let mut cmd = tier0(&forced);
         cmd.envs(env);
         if !widen {
             cmd.arg("--no-auto-widen");
@@ -150,10 +180,14 @@ fn a_violation_past_the_compiled_encoding_is_tlcs() {
         let out = cmd.output().expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(12), "{v}");
-        assert_eq!(outcome(&v), how, "{v}");
-        assert_eq!(v["cpu_backend"], backend, "{v}");
-        let widenings = v["auto_widen"]["steps"].as_array().map_or(0, Vec::len);
-        assert_eq!(widenings > 0, backend == "jit", "{v}");
+        match kind {
+            None => assert_eq!(outcome(&v), "checked", "{v}"),
+            Some(kind) => {
+                assert_eq!(outcome(&v), "fallback", "{v}");
+                assert_eq!(v["tier0"]["fallback_kind"], kind, "{v}");
+                assert_eq!(v["cpu_backend"], "interp", "{v}");
+            }
+        }
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
         let trace = v["trace"].as_array().expect("a trace");
         assert_eq!(trace.len(), 41, "TLC's trace has 41 states");
@@ -163,67 +197,70 @@ fn a_violation_past_the_compiled_encoding_is_tlcs() {
 }
 
 #[test]
-fn an_overflow_past_every_widening_falls_back_to_tlcs_verdict() {
-    // promoted at once, the compiled check widens --seq-words to 16, the most it gives, and
-    // still overflows, so tier 0 checks it; with tier 0 off the overflow stands
+fn a_long_sequence_violates_as_in_tlc_on_every_tier() {
+    // cold, promoted at once, and compiled with tier 0 off
     let s = spec("PastWidest");
-    for (tier0_on, code, how) in [(true, 12, "fallback"), (false, 1, "none")] {
+    let promote = ("WARPSPEC_TIER0_MAX_STATES", "1");
+    for (env, how, totals) in [
+        (&[][..], None, "stopped_bfs"),
+        (&[promote][..], Some("promoted"), "compiled_bfs"),
+        (
+            &[promote, ("WARPSPEC_TIER0", "off")][..],
+            Some("none"),
+            "compiled_bfs",
+        ),
+    ] {
         let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
-        cmd.env("WARPSPEC_TIER0_MAX_STATES", "1");
-        if !tier0_on {
-            cmd.env("WARPSPEC_TIER0", "off");
-        }
+        cmd.envs(env.iter().copied());
         let out = cmd.output().expect("run warpspec");
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(code), "{v}");
-        assert_eq!(outcome(&v), how, "{v}");
-        let widened: Vec<Option<u64>> = v["auto_widen"]["steps"]
-            .as_array()
-            .expect("the widenings")
-            .iter()
-            .map(|step| step["to"]["seq_words"].as_u64())
-            .collect();
-        assert_eq!(widened, [Some(4), Some(8), Some(16)], "{v}");
-        assert!(
-            v["auto_widen"]["refused"]
-                .as_str()
-                .is_some_and(|r| r.contains("--seq-words is already 16")),
-            "{v}"
-        );
-        if tier0_on {
-            assert_eq!(v["cpu_backend"], "interp", "{v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{v}");
-            let trace = v["trace"].as_array().expect("a trace");
-            assert_eq!(trace.len(), 111, "TLC's trace has 111 states");
-            assert_eq!(trace[110]["vars"]["s"].as_array().map(Vec::len), Some(110));
-            assert_eq!(trace[110]["vars"]["s"][109], 763);
-        } else {
-            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        match how {
+            None => assert_eq!(outcome(&v), "checked", "{v}"),
+            Some(how) => {
+                assert_eq!(outcome(&v), how, "{v}");
+                assert_eq!(v["cpu_backend"], "jit", "{v}");
+            }
         }
+        for count in ["generated", "distinct", "depth"] {
+            assert_eq!(v[totals][count], 111, "{count}: {v}");
+        }
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 111, "TLC's trace has 111 states");
+        assert_eq!(trace[110]["vars"]["s"].as_array().map(Vec::len), Some(110));
+        assert_eq!(trace[110]["vars"]["s"][109], 763);
     }
 }
 
 #[test]
-fn a_compiled_check_the_generator_refuses_or_overflows_falls_back() {
+fn a_compiled_check_the_generator_refuses_falls_back() {
     // a limit of one state promotes every check, so the compiled model runs first
     let promote = [("WARPSPEC_TIER0_MAX_STATES", "1")];
-    // the generator refuses Unbounded's Seq(Int) and Nat, so the interpreter checks it
-    let refused = PASSING.iter().filter(|(n, _)| *n == "Unbounded");
-    for &(name, want) in refused {
+    for (module, how, kind, backend) in [
+        // the generator holds Seq(Int) and Nat
+        ("Unbounded", "promoted", None, "jit"),
+        // it declines a cfg's `Seq <- Short` and UndirectedGraphs's Java method
+        ("StandardReplace", "fallback", Some("declined"), "interp"),
+        ("Components", "fallback", Some("declined"), "interp"),
+        // the JIT stops at DyadicRationals's Java method
+        ("Dyadic", "fallback", Some("unsupported"), "interp"),
+    ] {
+        let &(name, want) = (PASSING.iter())
+            .find(|(name, _)| *name == module)
+            .expect("a passing model");
         let v = json(&cold(name, &promote));
         assert_eq!(v["result"], "ok", "{name}: {v}");
-        assert_eq!(outcome(&v), "fallback", "{name}: {v}");
+        assert_eq!(outcome(&v), how, "{name}: {v}");
+        assert_eq!(v["tier0"]["fallback_kind"].as_str(), kind, "{name}: {v}");
+        assert_eq!(v["cpu_backend"], backend, "{name}: {v}");
         assert_eq!(counts(&v), want, "{name}");
-        let notes = v["notes"].to_string();
-        assert!(
-            notes.contains("the interpreter checked it instead"),
-            "{name}: {notes}"
-        );
     }
 }
 
 /// A PROPERTY's state predicate fails on an initial state and its `[][A]_v` on a step, as
-/// TLC reports them: exit 13, named for the definition the conjunct is the body of
+/// TLC reports them: exit 13, named for the definition the conjunct is the body of. The
+/// interpreter alone answers so, and so does whichever tier wins the race of a default check
 #[test]
 fn property_conjuncts_are_checked_as_tlc_checks_them() {
     let p = spec("Properties");
@@ -232,21 +269,25 @@ fn property_conjuncts_are_checked_as_tlc_checks_them() {
         ("PropertiesInitial", "initial", "YZero", (0, 1)),
     ] {
         let cfg = format!("{DIR}/{cfg}.cfg");
-        let out = tier0(&["check", &p, &cfg, "--cpu", "--no-cache", "--json"])
-            .output()
-            .expect("run warpspec");
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(13), "{cfg}: {v}");
-        assert_eq!(outcome(&v), "checked", "{cfg}: {v}");
-        assert_eq!(v["violation"]["kind"], kind, "{cfg}: {v}");
-        assert_eq!(v["violation"]["property"], name, "{cfg}: {v}");
-        let trace = v["trace"].as_array().expect("a trace");
-        let end = &trace[trace.len() - 1]["vars"];
-        assert_eq!(
-            (&end["x"], &end["y"]),
-            (&last.0.into(), &last.1.into()),
-            "{cfg}: {v}"
-        );
+        let args = ["check", &p, &cfg, "--cpu", "--no-cache", "--json"];
+        for (mut cmd, tiers) in [
+            (tier0(&args), &["checked"][..]),
+            (raced(&args), &["checked", "fallback", "promoted"]),
+        ] {
+            let out = cmd.output().expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(13), "{cfg}: {v}");
+            assert!(tiers.contains(&outcome(&v)), "{cfg}: {v}");
+            assert_eq!(v["violation"]["kind"], kind, "{cfg}: {v}");
+            assert_eq!(v["violation"]["property"], name, "{cfg}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            let end = &trace[trace.len() - 1]["vars"];
+            assert_eq!(
+                (&end["x"], &end["y"]),
+                (&last.0.into(), &last.1.into()),
+                "{cfg}: {v}"
+            );
+        }
     }
 }
 
@@ -280,51 +321,64 @@ fn forced_interpreter_checks_without_a_limit() {
 /// A cfg replacing a standard operator (`+ <- Left`, `++ <- +`) or replacing by one of
 /// another arity (`Id <- Len`, which TLC holds as a Java method whose arity it never checks),
 /// or naming a SPECIFICATION the spec lacks beside an INVARIANT TLC checks first, is no cfg
-/// error of TLC's (exit 0, 10 and 76 there): the interpreter does not follow TLC on these, so `--cpu-backend interp`
-/// stops as unsupported (exit 1) rather than report a cfg error (exit 151), and a cold check
-/// gives the compiled pipeline's answer, TLC's
+/// error of TLC's: every backend gives TLC's exit, and its counts or its error
 #[test]
-fn a_cfg_the_interpreter_does_not_model_is_unsupported_not_a_cfg_error() {
+fn a_cfg_replacing_standard_operators_is_no_cfg_error() {
+    enum Tlc {
+        Pass((u64, u64, u64)),
+        Error(i32, &'static str, &'static str),
+    }
     for (spec, cfg, tlc) in [
-        ("StandardOverride", "StandardOverride.cfg", 0),
-        ("CfgSymbols", "CfgSymbolsStandardRhs.cfg", 0),
-        ("StandardAssume", "StandardAssume.cfg", 10),
-        ("InvalidInvariant", "InvalidInvariantTemporal.cfg", 76),
+        ("StandardOverride", "StandardOverride", Tlc::Pass((1, 2, 1))),
+        ("CfgSymbols", "CfgSymbolsStandardRhs", Tlc::Pass((3, 4, 3))),
+        (
+            "StandardAssume",
+            "StandardAssume",
+            Tlc::Error(
+                10,
+                "assumption",
+                "Assumption line 6, col 8 to line 6, col 16 of module StandardAssume is false",
+            ),
+        ),
+        (
+            "InvalidInvariant",
+            "InvalidInvariantTemporal",
+            Tlc::Error(
+                76,
+                "invariant_level",
+                "The invariant Boxed is not a state predicate (one with no primes or temporal operators).",
+            ),
+        ),
         (
             "cases/standard_named_rhs_arity/M",
-            "cases/standard_named_rhs_arity/M.cfg",
-            0,
+            "cases/standard_named_rhs_arity/M",
+            Tlc::Pass((1, 2, 1)),
         ),
     ] {
         let (s, c) = (
             format!("tests/specs/tlc/{spec}.tla"),
-            format!("tests/specs/tlc/{cfg}"),
+            format!("tests/specs/tlc/{cfg}.cfg"),
         );
-        let out = tier0(&[
-            "check",
-            &s,
-            &c,
-            "--cpu",
-            "--cpu-backend",
-            "interp",
-            "--no-cache",
-            "--json",
-        ])
-        .output()
-        .expect("run warpspec");
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{cfg} on interp: {v}");
-        let msg = v["error"]["message"].as_str().expect("a message");
-        assert!(
-            msg.starts_with("unsupported by the interpreter"),
-            "{cfg} on interp: {msg}"
-        );
-        let out = tier0(&["check", &s, &c, "--cpu", "--no-cache", "--json"])
-            .output()
-            .expect("run warpspec");
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(tlc), "{cfg} cold: {v}");
-        assert_eq!(outcome(&v), "declined", "{cfg} cold: {v}");
+        for backend in ["interp", "auto", "jit"] {
+            let flags = ["--cpu", "--cpu-backend", backend, "--no-cache", "--json"];
+            let out = tier0(&[&["check", &s, &c], &flags[..]].concat())
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            let at = format!("{cfg} on {backend}: {v}");
+            match tlc {
+                Tlc::Pass(want) => {
+                    assert_eq!(out.status.code(), Some(0), "{at}");
+                    assert_eq!(v["result"], "ok", "{at}");
+                    assert_eq!(counts(&v), want, "{at}");
+                }
+                Tlc::Error(code, kind, message) => {
+                    assert_eq!(out.status.code(), Some(code), "{at}");
+                    assert_eq!(v["error"]["kind"], kind, "{at}");
+                    assert_eq!(v["error"]["message"], message, "{at}");
+                }
+            }
+        }
     }
 }
 
@@ -562,31 +616,26 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         assert_eq!(counts(&v), (2, 3, 2));
     }
 
-    // an encoding overflow: TLC's violation, widened on the JIT, and with widening off from
-    // the interpreter
+    // an encoding overflow, or a counter the generator declines with widening off: TLC's
+    // violation from the interpreter
     let runaway = spec("Runaway");
-    for (extra, how, backend) in [
-        (None, "promoted", "jit"),
-        (Some("--no-auto-widen"), "fallback", "interp"),
-    ] {
+    for (extra, kind) in [(None, "encoding"), (Some("--no-auto-widen"), "declined")] {
         let mut args = vec!["check", &runaway, "--cpu", "--no-cache", "--json"];
         args.extend(extra);
         let (code, v) = check(&args, &promote);
         assert_eq!(code, Some(12), "{v}");
         assert_eq!(
             (outcome(&v), &v["cpu_backend"]),
-            (how, &backend.into()),
+            ("fallback", &"interp".into()),
             "{v}"
         );
+        assert_eq!(v["tier0"]["fallback_kind"], kind, "{v}");
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(41), "{v}");
     }
 
-    // a variable held as handles into the interned arena, which the JIT runs, cold on tier 0
-    // and promoted to the JIT: TLC's counts either way
-    for (env, how, backend) in [
-        (&stay[..], "checked", "interp"),
-        (&promote[..], "promoted", "jit"),
-    ] {
+    // a variable held as handles into the interned arena, whose members of different kinds the
+    // JIT will not order, cold on tier 0 and handed back to it: TLC's counts either way
+    for (env, how) in [(&stay[..], "checked"), (&promote[..], "fallback")] {
         let (code, v) = check(
             &[
                 "check",
@@ -599,7 +648,7 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         );
         assert_eq!(code, Some(0), "{v}");
         assert_eq!(outcome(&v), how, "{v}");
-        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(v["cpu_backend"], "interp", "{v}");
         assert_eq!(counts(&v), (31, 86, 3), "{v}");
     }
 
@@ -621,8 +670,7 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         assert_eq!(counts(&v), (2, 3, 2), "{v}");
     }
 
-    // a spec both the interpreter and the generator refuse stops with the generator's reason
-    // rather than reaching for rustc
+    // a SYMMETRY both tiers refuse stops the check before either runs, without reaching for rustc
     let (code, v) = check(
         &[
             "check",
@@ -634,8 +682,9 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         &[],
     );
     assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert_eq!(outcome(&v), "refused", "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    assert_eq!(outcome(&v), "none", "{v}");
 
     assert!(
         !ran.exists(),
@@ -647,7 +696,7 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
 
 /// The review repros in `interp/tests/specs` the generator had wrong too: each tier, forced,
 /// gives TLC's exit code and the property or error TLC names, so a promoted check agrees
-/// with a cold one
+/// with a cold one, or the generator refuses the model
 #[test]
 fn both_tiers_agree_with_tlc_on_the_review_repros() {
     const SPECS: &str = "crates/interp/tests/specs";
@@ -693,7 +742,7 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
             "AssertNext",
             None,
             14,
-            "Error: The first argument of Assert evaluated to FALSE computing a successor with action Next.",
+            "The first argument of Assert evaluated to FALSE; the second argument was:\n\"bad\"",
         ),
     ];
     for &(module, cfg, flag, code, what) in cases {
@@ -708,6 +757,11 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
             let out = tier0(&args).output().expect("run warpspec");
             let v = json(&out);
             let at = format!("{cfg} under {backend}: {v}");
+            // the generator refuses a label whose name TLC resolves again at each use
+            if (module, backend) == ("LabelUnusedPass", "jit") {
+                assert_refused(&out, &v, &at);
+                continue;
+            }
             assert_eq!(out.status.code(), Some(code), "{at}");
             match code {
                 0 => assert_eq!(counts(&v), (3, 8, 1), "{at}"),
@@ -719,8 +773,7 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
     }
 
     // TLC cannot tell whether `Nat \ Nat` is finite, so Inv fails to evaluate on the initial
-    // state (exit 75, 1 generated, 1 distinct, 1 left, depth 1): the interpreter reaches that
-    // error and hands it to the compiled tier, which reports it, and alone reports it too
+    // state (exit 75, 1 generated, 1 distinct, 1 left, depth 1)
     let infinite_diff = format!("{SPECS}/InfiniteDiff.tla");
     for backend in ["auto", "interp"] {
         let mut args = vec!["check", &infinite_diff, "--cpu", "--no-cache", "--json"];
@@ -732,9 +785,7 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
         let stopped =
             ["generated", "distinct", "queue", "depth"].map(|k| v["stopped_bfs"][k].as_u64());
         assert_eq!(stopped, [Some(1); 4], "{backend}: {v}");
-        if backend == "auto" {
-            assert_eq!(outcome(&v), "declined", "{v}");
-        }
+        assert_interpreted(&v, &format!("{backend}: {v}"));
     }
 }
 
@@ -743,28 +794,28 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
 #[test]
 fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r6_repros() {
     const SPECS: &str = "crates/interp/tests/specs";
-    // (module, TLC's exit, the violated property or the cfg error, whether only the
-    // interpreter refuses it, where the JIT refuses it too)
-    let cases: &[(&str, i32, &str, bool)] = &[
+    // (module, TLC's exit, the violated property or the cfg error, the backends that refuse it)
+    let every = &["auto", "interp", "jit"][..];
+    let cases: &[(&str, i32, &str, &[&str])] = &[
         // a helper's LOCAL Len, through EXTENDS, a bare INSTANCE and a LOCAL INSTANCE
-        ("LocalLen", 12, "Inv", true),
-        ("LocalLenInst", 12, "Inv", true),
-        ("LocalInstLen", 12, "Inv", true),
-        // a function's entries TLC never applies run no TLCSet
-        ("LazyFalsePass", 12, "Inv", false),
-        ("LazyFalseFail", 0, "", false),
-        // TLC fails to list Nat \ Nat (exit 75), which the generator refuses
-        ("InfiniteEq", 75, "", false),
-        // TLC fails on a local TLAPS's ASSUME (exit 10), which the generator refuses
-        ("ShadowTlaps/ShadowTlaps", 10, "", false),
+        ("LocalLen", 12, "Inv", &[]),
+        ("LocalLenInst", 12, "Inv", &[]),
+        ("LocalInstLen", 12, "Inv", &[]),
+        // a function's entries TLC never applies run no TLCSet, which the generator refuses
+        ("LazyFalsePass", 12, "Inv", &["jit"]),
+        ("LazyFalseFail", 0, "", &["jit"]),
+        // TLC fails to list Nat \ Nat (exit 75)
+        ("InfiniteEq", 75, "", every),
+        // TLC fails on a local TLAPS's ASSUME (exit 10)
+        ("ShadowTlaps/ShadowTlaps", 10, "", every),
         (
             "NoVars",
             151,
             "The initial predicate Init cannot be a constant.",
-            false,
+            &[],
         ),
     ];
-    for &(module, code, what, interp_only) in cases {
+    for &(module, code, what, refusing) in cases {
         for backend in ["auto", "interp", "jit"] {
             let (s, c) = (
                 format!("{SPECS}/{module}.tla"),
@@ -783,10 +834,8 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r6_repros() {
             let out = tier0(&args).output().expect("run warpspec");
             let v = json(&out);
             let at = format!("{module} under {backend}: {v}");
-            let refused = matches!(code, 10 | 75) || (backend == "interp" && interp_only);
-            if refused {
-                assert_eq!(out.status.code(), Some(1), "{at}");
-                assert_eq!(v["error"]["kind"], "generation", "{at}");
+            if refusing.contains(&backend) {
+                assert_refused(&out, &v, &at);
                 continue;
             }
             assert_eq!(out.status.code(), Some(code), "{at}");
@@ -795,9 +844,8 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r6_repros() {
                 12 => assert_eq!(v["violation"]["property"], what, "{at}"),
                 _ => assert_eq!(v["error"]["message"], what, "{at}"),
             }
-            // the default backend hands what the interpreter refuses to the compiled model
-            if backend == "auto" && interp_only {
-                assert_eq!(outcome(&v), "declined", "{at}");
+            if backend == "auto" && code != 151 {
+                assert_interpreted(&v, &at);
             }
         }
     }
@@ -819,12 +867,9 @@ fn tier0_refuses_the_options_the_compiled_tier_refuses() {
             "would both be written to",
         ),
         (vec!["--lib", "/nonexistent-lib-dir"], "is not a directory"),
-        (
-            vec!["--skip-liveness", "--spill", spill],
-            "spills the liveness pass's state graph",
-        ),
+        (vec!["--compact", "1"], "--compact takes 16..=2^32 buckets"),
     ] {
-        for backend in ["interp", "auto"] {
+        for backend in ["interp", "auto", "jit"] {
             let mut args = vec!["check", &s, "--cpu", "--no-cache", "--json"];
             args.extend(["--cpu-backend", backend]);
             args.extend(&extra);
@@ -838,7 +883,20 @@ fn tier0_refuses_the_options_the_compiled_tier_refuses() {
         }
     }
     assert!(!dir.path().join("trace.out").exists());
-    assert!(!dir.path().join("spill").exists());
+
+    // a directory that exists is searched, and a spilled check may skip liveness
+    let modules = dir.path().to_str().expect("utf-8 temp dir");
+    for extra in [
+        &["--lib", modules][..],
+        &["--skip-liveness", "--spill", spill],
+    ] {
+        let out = tier0(&[&["check", &s, "--cpu", "--no-cache", "--json"], extra].concat())
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{extra:?}: {v}");
+        assert_eq!(counts(&v), (3, 3, 3), "{extra:?}: {v}");
+    }
 }
 
 /// What one tier answers on a review repro
@@ -852,7 +910,7 @@ enum Answer {
     Error(i32, &'static [&'static str]),
     /// TLC's config error
     Config(&'static str),
-    /// a refusal before the search
+    /// a refusal with no part of an answer
     Refused,
 }
 
@@ -901,14 +959,14 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             &[],
             Violation("Inv", &["0", "1", "2"]),
             Violation("Inv", &["0", "1", "2"]),
-            Violation("Inv", &["0", "1", "2"]),
+            Refused,
         ),
         (
             "NextEffectsPass",
             &[],
             Pass((2, 3, 2)),
             Pass((2, 3, 2)),
-            Pass((2, 3, 2)),
+            Refused,
         ),
         (
             "NextAfterPlain",
@@ -953,7 +1011,7 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
         ("NotPerm", &[], Refused, Refused, Refused),
         // TLC still checks these invariants when liveness is skipped
         ("SkipForall", skip, forall, forall, forall),
-        ("SkipParam", skip, param, param, param),
+        ("SkipParam", skip, param, param, Refused),
         ("SkipLet", skip, local, local, local),
         // a VIEW reads TLCGet("level") of the successor it fingerprints
         (
@@ -1060,13 +1118,13 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             Error(75, &["0", "1"]),
         ),
         // TLC traces the successor Next left incomplete, which the compiled tiers, with no
-        // null in a state, stop short of
+        // null in a state, refuse
         (
             "ImpliedAssign",
             &[],
             Error(75, &["0", "1", "2", "null"]),
             Error(75, &["0", "1", "2", "null"]),
-            Error(75, &["0", "1", "2"]),
+            Refused,
         ),
         // a cfg value outranks the invariant it names
         (
@@ -1123,10 +1181,7 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
                     assert_eq!(out.status.code(), Some(151), "{at}");
                     assert_eq!(v["error"]["message"], message, "{at}");
                 }
-                Refused => {
-                    assert_eq!(out.status.code(), Some(1), "{at}");
-                    assert_eq!(v["error"]["kind"], "generation", "{at}");
-                }
+                Refused => assert_refused(&out, &v, &at),
             }
         }
     }
@@ -1180,7 +1235,6 @@ fn storage_flags_skip_tier_0() {
     // 1000 states of `x' = (x + 1) % 1000`
     let cases: &[(&[&str], Want)] = &[
         (&["--compact", "16"], ("stopped", Some("capacity"), None)),
-        (&["--compact", "1"], ("stopped", Some("runner"), None)),
         (
             &["--compact", "1024", "--spill", spill, "--spill-ram", "0"],
             ("ok", None, Some(1000)),
@@ -1221,11 +1275,7 @@ fn storage_flags_skip_tier_0() {
         let out = tier0(&args).output().expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(1), "interp {flags:?}: {v}");
-        assert_eq!(v["error"]["kind"], "usage", "interp {flags:?}: {v}");
-        assert_eq!(
-            v["error"]["message"], "--cpu-backend interp does not support --compact",
-            "interp {flags:?}: {v}"
-        );
+        assert_refused(&out, &v, &format!("interp {flags:?}: {v}"));
     }
 }
 
@@ -1294,54 +1344,31 @@ fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
         );
     }
     // `Seq({}) = {<<>>}` compares TLC's Java set with a listed one, which stops TLC on the
-    // initial state ("Attempted to compare overridden value Seq({}) with non-overridden
-    // value"; exit 75, 1 generated, 1 distinct, TLC 2026.11.28). Tier 0 refuses it; the
-    // compiled tier, which a cold or promoted auto check falls back to, raises it as TLC does
+    // initial state (exit 75, 1 generated, 1 distinct)
     let s = "crates/interp/tests/specs/SeqEmptyEq.tla";
-    let forced = tier0(&[
-        "check",
-        s,
-        "--cpu",
-        "--cpu-backend",
-        "interp",
-        "--no-cache",
-        "--json",
-    ])
-    .output()
-    .expect("run warpspec interp");
-    let v = json(&forced);
-    assert_eq!(forced.status.code(), Some(1), "SeqEmptyEq interp: {v}");
-    assert_eq!(v["error"]["kind"], "runner", "SeqEmptyEq interp: {v}");
-    for env in [None, Some(("WARPSPEC_TIER0_MAX_STATES", "0"))] {
-        let mut cmd = tier0(&[
-            "check",
-            s,
-            "--cpu",
-            "--cpu-backend",
-            "auto",
-            "--no-cache",
-            "--json",
-        ]);
-        cmd.envs(env);
-        let out = cmd.output().expect("run warpspec auto");
+    for (backend, env) in [
+        ("interp", None),
+        ("auto", None),
+        ("auto", Some(("WARPSPEC_TIER0_MAX_STATES", "0"))),
+    ] {
+        let args = ["check", s, "--cpu", "--no-cache", "--json"];
+        let out = tier0(&[&args[..], &["--cpu-backend", backend]].concat())
+            .envs(env)
+            .output()
+            .expect("run warpspec");
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(75), "SeqEmptyEq auto {env:?}: {v}");
+        let at = format!("SeqEmptyEq {backend} {env:?}: {v}");
+        assert_eq!(out.status.code(), Some(75), "{at}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}");
         assert_eq!(
-            v["error"]["kind"], "evaluation",
-            "SeqEmptyEq auto {env:?}: {v}"
+            v["error"]["message"],
+            "Attempted to compare overridden value Seq({}) with non-overridden value:\n{<<>>}",
+            "{at}"
         );
-        assert_eq!(
-            v["error"]["invariant"], "Inv",
-            "SeqEmptyEq auto {env:?}: {v}"
-        );
-        assert_eq!(
-            v["compiled_bfs"]["generated"], 1,
-            "SeqEmptyEq auto {env:?}: {v}"
-        );
-        assert_eq!(
-            v["compiled_bfs"]["distinct"], 1,
-            "SeqEmptyEq auto {env:?}: {v}"
-        );
+        let totals =
+            ["generated", "distinct", "queue", "depth"].map(|k| v["stopped_bfs"][k].as_u64());
+        assert_eq!(totals, [Some(1); 4], "{at}");
     }
     // exit 75, counts and traces match TLC: the subset checks fail at x = 0, SeqEmptyInit
     // before any state. "TLC encountered the non-enumerable set" is warpspec's wording
@@ -1377,9 +1404,9 @@ fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
             if let Some(set) = set {
                 assert_eq!(v["error"]["kind"], "evaluation", "{at}");
                 assert_eq!(v["error"]["invariant"], "Inv", "{at}");
-                assert!(
-                    v["notes"].as_array().expect("notes").iter().any(|note| note
-                        == &format!("TLC's error: TLC encountered the non-enumerable set {set}")),
+                assert_eq!(
+                    v["error"]["message"],
+                    format!("TLC encountered the non-enumerable set {set}"),
                     "{at}"
                 );
                 assert_eq!(totals, [Some(1); 4], "{at}");
@@ -1388,7 +1415,7 @@ fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
             } else {
                 assert_eq!(v["error"]["kind"], "init_evaluation", "{at}");
                 assert_eq!(
-                    v["error"]["message"], "Error: TLC encountered the non-enumerable set Seq({}).",
+                    v["error"]["message"], "TLC encountered the non-enumerable set Seq({})",
                     "{at}"
                 );
                 assert_eq!(totals, [Some(0); 4], "{at}");
@@ -1446,7 +1473,7 @@ fn tier0_gives_tlcs_verdict_trace_and_totals_on_the_r12_repros() {
             let v = json(&out);
             let at = format!("{module} under {backend}: {v}");
             assert_eq!(out.status.code(), Some(code), "{at}");
-            assert_eq!(outcome(&v), "checked", "{at}");
+            assert_interpreted(&v, &at);
             let states: Vec<String> = v["trace"]
                 .as_array()
                 .expect("a trace")
@@ -1623,11 +1650,15 @@ fn tier0_successor_fault_exit_codes_and_incomplete_counts_match_tlc() {
         "{v}"
     );
 
-    // DivInView under interp, cold auto fallback, and forced promotion fallback: exit 255, 2/1/0
-    for (backend, env) in [
-        ("interp", None),
-        ("auto", None),
-        ("auto", Some(("WARPSPEC_TIER0_MAX_STATES", "0"))),
+    // DivInView under interp, cold auto and promoted to the JIT: exit 255, 2/1/0
+    for (backend, env, stopped) in [
+        ("interp", None, "stopped_bfs"),
+        ("auto", None, "stopped_bfs"),
+        (
+            "auto",
+            Some(("WARPSPEC_TIER0_MAX_STATES", "0")),
+            "compiled_bfs",
+        ),
     ] {
         let mut cmd = tier0(&[
             "check",
@@ -1646,7 +1677,7 @@ fn tier0_successor_fault_exit_codes_and_incomplete_counts_match_tlc() {
         assert_eq!(out.status.code(), Some(255), "{backend} {env:?}: {v}");
         assert_eq!(trace_x(&v), ["0"], "{backend} {env:?}: {v}");
         assert_eq!(
-            totals(&v["stopped_bfs"]),
+            totals(&v[stopped]),
             (Some(2), Some(1), Some(0), Some(1)),
             "{backend} {env:?}: {v}"
         );
@@ -1749,7 +1780,8 @@ fn an_interval_subset_test_finishes_within_a_cold_time_limit() {
         .output()
         .expect("run warpspec");
     let v = json(&out);
-    assert!(matches!(outcome(&v), "checked" | "promoted"), "{v}");
+    // past the limit the generator declines an interval that long
+    assert_interpreted(&v, &v.to_string());
     let seconds = v["tier0"]["seconds"].as_f64().expect("tier 0's seconds");
     assert!(seconds < 1.0, "tier 0 took {seconds} s: {v}");
     assert_eq!(out.status.code(), Some(0), "{v}");
@@ -1999,7 +2031,7 @@ fn an_error_checking_an_initial_state_closes_with_tlcs_totals() {
     // TLC 2026.11.28. TLC computes the initial states again after the error: membership in a
     // set written in place fails there as a fingerprint error, which TLC counts past, every
     // initial state (ListedKind*, InitConstraintListed); another error stops that second pass
-    // where it is raised (StateConstraintInt, CardWrap)
+    // where it is raised (StateConstraintInt)
     type Case = (&'static str, i32, (u64, u64, u64, u64), Option<Value>);
     let cases: &[Case] = &[
         (
@@ -2016,7 +2048,6 @@ fn an_error_checking_an_initial_state_closes_with_tlcs_totals() {
         ),
         ("InitConstraintListed", 75, (3, 1, 1, 1), None),
         ("StateConstraintInt", 75, (1, 0, 0, 1), None),
-        ("CardWrap", 75, (1, 1, 1, 1), None),
         // an error evaluating Init itself stops TLC with its totals so far
         ("InitPredicateListed", 75, (1, 1, 1, 1), None),
     ];
@@ -2046,6 +2077,25 @@ fn an_error_checking_an_initial_state_closes_with_tlcs_totals() {
                 assert_eq!(serde_json::json!(got), *want, "{at}");
             }
         }
+    }
+    // TLC sizes a set product in 32 bits and stops the second pass there too, which only
+    // `--tlc-ints` reproduces: 64-bit integers refuse a size past their own range
+    let wrap = s("CardWrap");
+    for backend in ["interp", "auto"] {
+        let run = |flags: &[&str]| {
+            let args = ["check", &wrap, "--cpu", "--no-cache", "--json"];
+            let out = tier0(&[&args[..], &["--cpu-backend", backend], flags].concat())
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            (out, v)
+        };
+        let (out, v) = run(&["--tlc-ints"]);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{backend}: {v}");
+        assert_eq!(totals(&v), (Some(1), Some(1), Some(1), Some(1)), "{v}");
+        let (out, v) = run(&[]);
+        assert_refused(&out, &v, &format!("{backend}: {v}"));
     }
     // an initial state Init leaves a variable unassigned in stops TLC with no totals (exit 255)
     let (code, v) = check("InitUnassigned", "interp");
@@ -2267,16 +2317,7 @@ fn tier0_raises_tlcs_value_errors_with_tlcs_exit_and_message() {
             let v = json(&out);
             let at = format!("{module} traced {traced}: {v}");
             assert_eq!(out.status.code(), Some(code), "{at}");
-            let notes: Vec<&str> = v["notes"]
-                .as_array()
-                .expect("notes")
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            assert!(
-                notes.contains(&format!("TLC's error: {message}").as_str()),
-                "{at}"
-            );
+            assert_eq!(v["error"]["message"], message, "{at}");
             let b = &v["stopped_bfs"];
             let n = |k: &str| b[k].as_u64();
             assert_eq!(
@@ -2517,6 +2558,13 @@ fn action_split_uses_the_empty_state_before_the_checker_exists() {
             .unwrap();
             let v = json(&out);
             let at = format!("{next} {backend}: {v}");
+            // TLC evaluates an argument with effects at each use, which the generator refuses
+            if matches!(backend, "jit" | "rustc") && out.status.code() == Some(1) {
+                assert_refused(&out, &v, &at);
+                assert_eq!(v["error"]["kind"], "generation", "{at}");
+                assert_eq!(v["prints"], serde_json::json!(prints), "{at}");
+                continue;
+            }
             assert_eq!(out.status.code(), Some(code), "{at}");
             assert_eq!(v["prints"], serde_json::json!(prints), "{at}");
             assert_eq!(v["trace"][1]["call"], serde_json::json!(call), "{at}");

@@ -1,8 +1,19 @@
 //! Failed tools, unsupported startup operations and genuine specification errors
 use serde_json::Value;
-use std::{fs, process::Command};
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 fn check(source: &str, config: &str, backend: &str, exit: i32) -> Value {
+    check_with_cargo(None, source, config, backend, exit)
+}
+
+/// [`check`] with the script `cargo` in place of cargo, or with none installed
+fn check_with_cargo(
+    cargo: Option<&str>,
+    source: &str,
+    config: &str,
+    backend: &str,
+    exit: i32,
+) -> Value {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("M.tla"),
@@ -10,6 +21,11 @@ fn check(source: &str, config: &str, backend: &str, exit: i32) -> Value {
     )
     .unwrap();
     fs::write(dir.path().join("M.cfg"), config).unwrap();
+    let program = dir.path().join("cargo");
+    if let Some(script) = cargo {
+        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .current_dir(dir.path())
         .args([
@@ -22,7 +38,7 @@ fn check(source: &str, config: &str, backend: &str, exit: i32) -> Value {
             "--cache-dir",
             "cache",
         ])
-        .env("CARGO", dir.path().join("missing-cargo"))
+        .env("CARGO", &program)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(exit), "{out:?}");
@@ -36,11 +52,18 @@ fn check(source: &str, config: &str, backend: &str, exit: i32) -> Value {
 
 #[test]
 fn a_failed_runner_build_is_not_a_refusal() {
-    let v = check("Next == UNCHANGED x", "INIT Init NEXT Next", "rustc", 1);
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["kind"], "runner", "{v}");
-    assert_eq!(v["error"]["reason"], "fault", "{v}");
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
+    let (source, cfg) = ("Next == UNCHANGED x", "INIT Init NEXT Next");
+    let missing = check(source, cfg, "rustc", 1);
+    assert_eq!(missing["result"], "stopped", "{missing}");
+    assert_eq!(missing["error"]["kind"], "build", "{missing}");
+    assert!(missing["error"]["reason"].is_null(), "{missing}");
+    assert!(missing["error"]["hint"].is_string(), "{missing}");
+
+    let failed = check_with_cargo(Some("exit 101"), source, cfg, "rustc", 1);
+    assert_eq!(failed["result"], "stopped", "{failed}");
+    assert_eq!(failed["error"]["kind"], "runner", "{failed}");
+    assert_eq!(failed["error"]["reason"], "fault", "{failed}");
+    assert_eq!(failed["cpu_backend"], "rustc", "{failed}");
 }
 
 #[test]

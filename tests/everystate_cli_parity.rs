@@ -1,5 +1,5 @@
 //! Integration tests for CLI parity with TLC and EveryState across `-simulate`, stale PlusCal
-//! translation warnings, `-lncheck off`, `--coverage --json`, `warpspec java
+//! translation warnings, `-lncheck`, `--coverage --json`, `warpspec java
 //! tla2sany.xml.XMLExporter`, and `JavaTime` handling in `warpspec tlc`.
 
 #[path = "support/harness.rs"]
@@ -130,6 +130,17 @@ fn tla2tools_jar() -> Option<PathBuf> {
     repo_checkout("tools/tla2tools.jar").filter(|p| p.is_file())
 }
 
+/// Checks that a forced compiled engine left a walk to the interpreter with no part of an answer
+fn assert_declined(out: &Output, why: &str) {
+    let text = stdout(out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(why), "{text}");
+    assert!(!text.contains("states generated"), "{text}");
+}
+
+/// Why a compiled engine leaves a seeded walk, or one that reads TLC's runtime, to the interpreter
+const NEEDS_INTERPRETER: &str = "this walk requires the interpreter";
+
 #[test]
 fn simulate_file_prefix_writes_valid_tla_modules() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -146,6 +157,15 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
     );
 
     for backend in ["jit", "rustc"] {
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        let sim_opt = format!("num=3,file={}", out_dir.path().join("sim").display());
+        let args = ["-workers", "1", "-simulate", &sim_opt, "TwoVar"];
+        let out = tlc_on(backend, dir.path(), &args);
+        assert_declined(&out, "compiled walks do not emit behavior trace files");
+        let files = std::fs::read_dir(out_dir.path()).expect("out_dir").count();
+        assert_eq!(files, 0, "{backend}: a refused walk wrote a trace file");
+    }
+    for backend in ["interp", AUTO_COLD] {
         let out_dir = tempfile::tempdir().expect("out_dir");
         let prefix = out_dir.path().join("sim");
         let sim_opt = format!("num=3,file={}", prefix.display());
@@ -268,7 +288,7 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
     let stut_dir = tempfile::tempdir().expect("stut_dir");
     let stut_opt = format!("num=1,file={}", stut_dir.path().join("stut").display());
     let stut_out = tlc_on(
-        "jit",
+        "interp",
         dir.path(),
         &[
             "-tool",
@@ -392,9 +412,9 @@ fn simulate_unbounded_runs_until_error_or_signal() {
                 loop {
                     let text = std::fs::read_to_string(&progress).unwrap();
                     if text.lines().any(|line| {
-                        line.split_once(" states checked, ")
-                            .and_then(|(_, rest)| rest.strip_suffix(" traces generated."))
-                            .and_then(|n| n.parse::<u64>().ok())
+                        line.strip_prefix("Progress(")
+                            .and_then(|rest| rest.split_once(')'))
+                            .and_then(|(n, _)| n.parse::<u64>().ok())
                             .is_some_and(|n| n > 10_000)
                     }) {
                         break;
@@ -406,6 +426,20 @@ fn simulate_unbounded_runs_until_error_or_signal() {
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
+            }
+            let text = std::fs::read_to_string(&progress).unwrap();
+            if running {
+                let before: Vec<_> = text
+                    .lines()
+                    .take_while(|l| !l.starts_with("Progress("))
+                    .skip_while(|l| !l.starts_with("Computed "))
+                    .collect();
+                assert!(
+                    matches!(before[..], ["Computed 1 initial states...", init]
+                        if init.starts_with("Finished computing initial states: 1 distinct state generated at ")),
+                    "{text}"
+                );
+                assert!(!text.contains("Computing initial states"), "{text}");
             }
             // SAFETY: this child has not been reaped
             let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
@@ -511,67 +545,49 @@ fn simulate_depth_minus_one_walks_past_default_depth() {
     assert_eq!(report["result"], "violation");
     assert_eq!(report["violation"]["property"], "Inv");
 
-    // `-depth -1` and `-depth 2147483647` refuse specs reading `TLCGet("config")` (including
-    // inside EXCEPT selectors) rather than silently exposing i32::MAX where TLC exposes -1
+    // `-depth -1` and `-depth 2147483647` both leave the depth unbounded, which TLC gives as -1
+    // wherever `TLCGet("config")` is read, an EXCEPT selector and a function's domain included
     write_file(
         dir.path(),
         "DepthCfg.tla",
-        "---- MODULE DepthCfg ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = [[k \\in {-1, 0} |-> 0] EXCEPT ![TLCGet(\"config\").depth] = 1]\nNext == x' = x\n====\n",
+        "---- MODULE DepthCfg ----\nEXTENDS Integers, TLC\nVARIABLE x\nD[i \\in {TLCGet(\"config\").depth}] == i\nE == [[k \\in {-1, 7} |-> 0] EXCEPT ![TLCGet(\"config\").depth] = 1]\nInit == x = 0 /\\ PrintT(<<\"depth\", TLCGet(\"config\").depth, DOMAIN D, E[-1]>>)\nNext == x < 3 /\\ x' = x + 1\n====\n",
     );
     write_file(dir.path(), "DepthCfg.cfg", "INIT Init\nNEXT Next\n");
-    for depth_arg in ["-1", "2147483647"] {
-        let cfg_refused = tlc_on(
-            "jit",
-            dir.path(),
-            &[
-                "-workers",
-                "1",
-                "-simulate",
-                "num=1",
-                "-depth",
-                depth_arg,
-                "DepthCfg",
-            ],
-        );
-        assert_eq!(
-            cfg_refused.status.code(),
-            Some(1),
-            "{depth_arg}: {}",
-            stdout(&cfg_refused)
-        );
-        assert!(
-            stdout(&cfg_refused).contains("TLCGet(\"config\").depth"),
-            "{depth_arg}: {}",
-            stdout(&cfg_refused)
-        );
-    }
-
-    // Function-domain bounds reading `TLCGet("config")` are caught too
-    write_file(
-        dir.path(),
-        "DepthFcn.tla",
-        "---- MODULE DepthFcn ----\nEXTENDS Naturals, TLC\nVARIABLE x\nD[i \\in {TLCGet(\"config\").depth}] == i\nInit == x \\in DOMAIN D\nNext == x' = x\n====\n",
-    );
-    write_file(dir.path(), "DepthFcn.cfg", "INIT Init\nNEXT Next\n");
-    let fcn_refused = tlc_on(
-        "jit",
-        dir.path(),
-        &[
+    for (depth, printed) in [
+        ("-1", r#"<<"depth", -1, {-1}, 1>>"#),
+        ("2147483647", r#"<<"depth", -1, {-1}, 1>>"#),
+        ("7", r#"<<"depth", 7, {7}, 0>>"#),
+    ] {
+        let args = [
             "-workers",
             "1",
+            "-deadlock",
             "-simulate",
             "num=1",
             "-depth",
-            "-1",
-            "DepthFcn",
-        ],
-    );
-    assert_eq!(
-        fcn_refused.status.code(),
-        Some(1),
-        "{}",
-        stdout(&fcn_refused)
-    );
+            depth,
+            "DepthCfg",
+        ];
+        for backend in ["interp", AUTO_COLD] {
+            let out = tlc_on(backend, dir.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} {depth}: {text}");
+            assert_eq!(
+                text.lines()
+                    .filter(|l| l.starts_with("<<"))
+                    .collect::<Vec<_>>(),
+                [printed],
+                "{backend} {depth}: {text}"
+            );
+            assert!(
+                text.contains("The number of states generated: 4\n"),
+                "{backend} {depth}: {text}"
+            );
+        }
+        for backend in ["jit", "rustc"] {
+            assert_declined(&tlc_on(backend, dir.path(), &args), NEEDS_INTERPRETER);
+        }
+    }
 }
 
 #[test]
@@ -596,7 +612,7 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
 
     // In `warpspec tlc`, `-aril 7` emits no ignored-flag warning and prints `and aril 7`
     let out = tlc_on(
-        "jit",
+        "interp",
         dir.path(),
         &[
             "-workers",
@@ -620,9 +636,18 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
     );
     assert!(!text.contains("-aril is ignored"), "{text}");
 
+    for backend in ["jit", "rustc"] {
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &["-simulate", "num=2", "-seed", "42", "-aril", "7", "DetAril"],
+        );
+        assert_declined(&out, NEEDS_INTERPRETER);
+    }
+
     // TLC ignores `-aril` without `-seed` and treats negative `-aril` as 0
     let no_seed = tlc_on(
-        "jit",
+        "interp",
         dir.path(),
         &[
             "-workers",
@@ -644,7 +669,7 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
     );
 
     let neg = tlc_on(
-        "jit",
+        "interp",
         dir.path(),
         &[
             "-workers",
@@ -935,250 +960,88 @@ end algorithm; *)
     );
 }
 
+/// `-lncheck off` is refused, since skipping cycle checks alone would leave a PROPERTY unchecked,
+/// where the strategies that check liveness at the end answer as TLC does
 #[test]
-fn lncheck_off_skips_temporal_liveness_and_preserves_init_and_action_properties() {
+fn lncheck_off_is_refused_and_checking_at_the_end_answers() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_file(
         dir.path(),
         "LiveOff.tla",
-        "---- MODULE LiveOff ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nInitBad == x = 1\nBoxBad == [](x < 1)\nActBad == [][x' = 0]_x\nTempBad == <>(x = 5)\n====\n",
+        "---- MODULE LiveOff ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nInitBad == x = 1\nBoxBad == [](x < 1)\nActBad == [][x' = 0]_x\nTempBad == <>(x = 5)\nHolds == <>[](x < 5)\n====\n",
     );
-    for (cfg_name, prop) in [
-        ("InitBad.cfg", "PROPERTY InitBad\n"),
-        ("BoxBad.cfg", "PROPERTY BoxBad\n"),
-        ("ActBad.cfg", "PROPERTY ActBad\n"),
-        ("TempBad.cfg", "PROPERTY TempBad\n"),
-        ("Mixed.cfg", "PROPERTY ActBad\nPROPERTY TempBad\n"),
-    ] {
-        write_file(dir.path(), cfg_name, &format!("SPECIFICATION Spec\n{prop}"));
+    let cases = [
+        (
+            "InitBad.cfg",
+            "PROPERTY InitBad\n",
+            13,
+            "Property InitBad is violated by the initial state",
+        ),
+        (
+            "BoxBad.cfg",
+            "PROPERTY BoxBad\n",
+            12,
+            "Invariant BoxBad is violated.",
+        ),
+        (
+            "ActBad.cfg",
+            "PROPERTY ActBad\n",
+            13,
+            "Action property ActBad is violated",
+        ),
+        (
+            "TempBad.cfg",
+            "PROPERTY TempBad\n",
+            13,
+            "Temporal property TempBad was violated.",
+        ),
+        (
+            "Mixed.cfg",
+            "PROPERTY ActBad\nPROPERTY TempBad\n",
+            13,
+            "Action property ActBad is violated",
+        ),
+        (
+            "Holds.cfg",
+            "PROPERTY Holds\n",
+            0,
+            "Model checking completed. No error has been found.",
+        ),
+    ];
+    for (cfg, properties, code, found) in cases {
+        write_file(
+            dir.path(),
+            cfg,
+            &format!("SPECIFICATION Spec\n{properties}"),
+        );
+        let args = |lncheck| {
+            [
+                "-workers",
+                "1",
+                "-deadlock",
+                "-lncheck",
+                lncheck,
+                "-config",
+                cfg,
+                "LiveOff",
+            ]
+        };
+        for backend in BACKENDS {
+            let out = tlc_on(backend, dir.path(), &args("final"));
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(code), "{backend} {cfg}: {text}");
+            assert!(text.contains(found), "{backend} {cfg}: {text}");
+        }
+        let out = tlc_on("jit", dir.path(), &args("off"));
+        assert_declined(&out, "the TLC option -lncheck off is not supported");
+        assert!(!stdout(&out).contains(found), "{cfg}: {}", stdout(&out));
     }
-
-    for backend in BACKENDS {
-        // Temporal liveness property fails without `-lncheck off` (exit 13), passes with `-lncheck off` (exit 0)
-        let normal = tlc_on(
-            backend,
-            dir.path(),
-            &[
-                "-workers",
-                "1",
-                "-deadlock",
-                "-config",
-                "TempBad.cfg",
-                "LiveOff",
-            ],
-        );
-        assert_eq!(
-            normal.status.code(),
-            Some(13),
-            "{backend}: {}",
-            stdout(&normal)
-        );
-
-        let temp_off = tlc_on(
-            backend,
-            dir.path(),
-            &[
-                "-workers",
-                "1",
-                "-deadlock",
-                "-lncheck",
-                "off",
-                "-config",
-                "TempBad.cfg",
-                "LiveOff",
-            ],
-        );
-        assert_eq!(
-            temp_off.status.code(),
-            Some(0),
-            "{backend}: {}",
-            stdout(&temp_off)
-        );
-
-        // `[]P` remains checked as an invariant (exit 12)
-        let box_off = tlc_on(
-            backend,
-            dir.path(),
-            &[
-                "-workers",
-                "1",
-                "-deadlock",
-                "-lncheck",
-                "off",
-                "-config",
-                "BoxBad.cfg",
-                "LiveOff",
-            ],
-        );
-        assert_eq!(
-            box_off.status.code(),
-            Some(12),
-            "{backend}: {}",
-            stdout(&box_off)
-        );
-
-        // Initial-state PROPERTY remains checked (exit 13)
-        let init_off = tlc_on(
-            backend,
-            dir.path(),
-            &[
-                "-workers",
-                "1",
-                "-deadlock",
-                "-lncheck",
-                "off",
-                "-config",
-                "InitBad.cfg",
-                "LiveOff",
-            ],
-        );
-        assert_eq!(
-            init_off.status.code(),
-            Some(13),
-            "{backend}: {}",
-            stdout(&init_off)
-        );
-        assert!(
-            stdout(&init_off).contains("Property InitBad is violated by the initial state"),
-            "{backend}: {}",
-            stdout(&init_off)
-        );
-
-        // Action PROPERTY `[][A]_v` remains checked (exit 13)
-        let act_off = tlc_on(
-            backend,
-            dir.path(),
-            &[
-                "-workers",
-                "1",
-                "-deadlock",
-                "-lncheck",
-                "off",
-                "-config",
-                "ActBad.cfg",
-                "LiveOff",
-            ],
-        );
-        assert_eq!(
-            act_off.status.code(),
-            Some(13),
-            "{backend}: {}",
-            stdout(&act_off)
-        );
-        assert!(
-            stdout(&act_off).contains("Action property ActBad is violated"),
-            "{backend}: {}",
-            stdout(&act_off)
-        );
-
-        // Mixed action + temporal liveness still catches the action property (exit 13), matching TLC
-        let mixed_off = tlc_on(
-            backend,
-            dir.path(),
-            &[
-                "-workers",
-                "1",
-                "-deadlock",
-                "-lncheck",
-                "off",
-                "-config",
-                "Mixed.cfg",
-                "LiveOff",
-            ],
-        );
-        assert_eq!(
-            mixed_off.status.code(),
-            Some(13),
-            "{backend}: {}",
-            stdout(&mixed_off)
-        );
-        assert!(
-            stdout(&mixed_off).contains("Action property ActBad is violated"),
-            "{backend}: {}",
-            stdout(&mixed_off)
-        );
-    }
-
-    // `-lncheck off` applies only to exhaustive BFS: `-simulate -lncheck off` still checks
-    // temporal properties on each simulated behavior, matching TLC (exit 13)
-    let sim_off = tlc_on(
+    let out = tlc_on(
         "jit",
         dir.path(),
-        &[
-            "-workers",
-            "1",
-            "-deadlock",
-            "-simulate",
-            "num=3",
-            "-depth",
-            "4",
-            "-lncheck",
-            "off",
-            "-config",
-            "TempBad.cfg",
-            "LiveOff",
-        ],
+        &["-simulate", "num=3", "-lncheck", "off", "LiveOff"],
     );
-    assert_eq!(sim_off.status.code(), Some(13), "{}", stdout(&sim_off));
-
-    // `-lncheck off` still evaluates temporal state atoms on every reachable state (catching
-    // out-of-bounds tuple indexing just like TLC) and skips `LET`-wrapped temporal violations
-    write_file(
-        dir.path(),
-        "LiveAtoms.tla",
-        "---- MODULE LiveAtoms ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nStateErr == <>(<<7, 8>>[x] = 9)\nLetTemp == LET Q == x = 1 IN <>Q\n====\n",
-    );
-    write_file(
-        dir.path(),
-        "StateErr.cfg",
-        "SPECIFICATION Spec\nPROPERTY StateErr\n",
-    );
-    write_file(
-        dir.path(),
-        "LetTemp.cfg",
-        "SPECIFICATION Spec\nPROPERTY LetTemp\n",
-    );
-    for backend in BACKENDS {
-        let err_out = tlc_on(
-            backend,
-            dir.path(),
-            &[
-                "-workers",
-                "1",
-                "-lncheck",
-                "off",
-                "-config",
-                "StateErr.cfg",
-                "LiveAtoms",
-            ],
-        );
-        assert_eq!(
-            err_out.status.code(),
-            Some(255),
-            "{backend}: {}",
-            stdout(&err_out)
-        );
-
-        let let_out = tlc_on(
-            backend,
-            dir.path(),
-            &[
-                "-workers",
-                "1",
-                "-lncheck",
-                "off",
-                "-config",
-                "LetTemp.cfg",
-                "LiveAtoms",
-            ],
-        );
-        assert_eq!(
-            let_out.status.code(),
-            Some(0),
-            "{backend}: {}",
-            stdout(&let_out)
-        );
-    }
+    assert_declined(&out, "the TLC option -lncheck off is not supported");
 }
 
 #[test]
