@@ -227,6 +227,42 @@ fn an_unused_difference_runs_no_predicate() {
     }
 }
 
+/// A set of tuples, records or functions compared with a listed set asks each part whether it is
+/// empty, in order up to the first that is, and otherwise walks its members reading one ahead
+#[test]
+fn a_comparison_lists_a_product_one_member_at_a_time() {
+    for (name, expr, prints) in [
+        ("empty_last", format!(r"({PRINTING} \X {{}}) = {{}}"), "1"),
+        ("empty_first", format!(r"({{}} \X {PRINTING}) = {{}}"), ""),
+        ("on_the_right", format!(r"{{}} = ({PRINTING} \X {{}})"), "1"),
+        (
+            "inside_cup",
+            format!(r"((({PRINTING} \X {{1,2}}) \cup {{}}) \X {{}}) = {{}}"),
+            "1",
+        ),
+        ("record", format!("[a : {PRINTING}, b : {{}}] = {{}}"), "1"),
+        ("domain", format!("[{PRINTING} -> {{}}] = {{}}"), "1"),
+        (
+            "nonempty",
+            format!(r"({PRINTING} \X {{5}}) # {{}}"),
+            "1 1 2 3",
+        ),
+        (
+            "function",
+            format!("[{{1,2}} -> {PRINTING}] # {{}}"),
+            "1 1 1 2 3 1 2 2 3 1 3 2 3 1",
+        ),
+    ] {
+        Model::value(name, &expr).prints(prints);
+    }
+    // TLC keeps the listing in the set, so comparing it again runs no predicate
+    Model::value(
+        "compared_twice",
+        &format!(r"LET S == {PRINTING} \X {{5}} IN S # {{}} /\ S # {{}}"),
+    )
+    .refuses();
+}
+
 /// TLC may keep a listed filter in place of its predicate, so a use after a listing is refused
 /// rather than run the predicate again, while a single use is answered
 #[test]

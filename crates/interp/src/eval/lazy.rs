@@ -5,8 +5,9 @@ use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
+use warpspec_tlc_value::val::ValueSources;
 
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
@@ -196,7 +197,19 @@ impl<'p> Machine<'p> {
         let prev = self.lazy.keep.replace(true);
         let target = self.eval_lazy_mode(f, env, cx, FunctionTarget::KeepLazy);
         self.lazy.keep.set(prev);
-        target
+        match target? {
+            // a VIEW builds a tuple or record with no source whatever its parts hold, and a miss
+            // is the tuple's own, found without asking any part
+            Callable::Val(v @ (Value::Seq(..) | Value::Rec(..)), ValueSource::Unknown)
+                if self.value_sources() == ValueSources::Inherited
+                    && self.origin(f, env, cx).is_ok_and(|at| {
+                        matches!(at.e.kind, ExprKind::Tuple(_) | ExprKind::Record(_))
+                    }) =>
+            {
+                Ok(Callable::Val(v, ValueSource::Unsourced))
+            }
+            target => Ok(target),
+        }
     }
 
     /// TLC passes the caller's evaluation control to the operand of `DOMAIN`
@@ -477,13 +490,15 @@ impl<'p> Machine<'p> {
             | ExprKind::Builtin(BuiltinId::Subset, _) => MemberSources::All(ValueSource::Unsourced),
             ExprKind::SetEnum(items) => {
                 let source = |e| self.built_by(e, &at.env, &at.cx);
-                if let [e] = &items[..] {
-                    return MemberSources::All(source(e));
+                if let [e, rest @ ..] = &items[..] {
+                    let shared = source(e);
+                    if rest.iter().all(|e| source(e) == shared) {
+                        return MemberSources::All(shared);
+                    }
                 }
-                if !items.iter().all(is_literal) {
+                if !items.iter().all(evaluates_again) {
                     return unknown;
                 }
-                // the members are literals, which evaluate again with no effect
                 let listed = items.iter().map(|e| {
                     let v = self.off_stack(|| self.eval(e, &at.env, &at.cx))?;
                     Ok((v, source(e)))
@@ -512,6 +527,111 @@ impl<'p> Machine<'p> {
             }
             (known, _) => known,
         }
+    }
+
+    /// The source an error listing `UNION v` leaves through, where `v` is the value of `set` in
+    /// `env` and `cx`. TLC adds each member to a new enumeration, which holds no source, by asking
+    /// every member before it whether it equals the new one, so only the two compared can hold one
+    pub(crate) fn union_source(
+        &self,
+        set: &'p Expr,
+        v: &Value,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> ValueSource {
+        if !self.in_diagnostic() {
+            return ValueSource::Unknown;
+        }
+        let Ok(at) = self.origin(set, env, cx) else {
+            return ValueSource::Unknown;
+        };
+        let sets = match &at.e.kind {
+            ExprKind::SetEnum(sets) => &sets[..],
+            _ => &[],
+        };
+        let written = (!sets.is_empty())
+            .then(|| {
+                sets.iter()
+                    .map(|set| self.written_members(set, &at.env, &at.cx))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
+        if let Some(written) = written {
+            let written = written.concat();
+            return self
+                .refused_equality(&written)
+                .map_or(ValueSource::Unknown, |[asked, new]| {
+                    self.between(asked, new)
+                });
+        }
+        let unsourced = |x: &Value| self.source_of(x) == ValueSource::Unsourced;
+        let scalars = (warpspec_tlc_value::set_enum_items(v).into_iter())
+            .flat_map(|sets| sets.iter())
+            .all(|set| {
+                warpspec_tlc_value::set_enum_items(set).is_some_and(|xs| xs.iter().all(unsourced))
+            });
+        let built_unsourced = !sets.is_empty()
+            && sets.iter().all(|set| {
+                matches!(
+                    self.member_sources(set, &at.env, &at.cx),
+                    MemberSources::All(ValueSource::Unsourced)
+                )
+            });
+        match scalars || built_unsourced {
+            true => ValueSource::Unsourced,
+            false => ValueSource::Unknown,
+        }
+    }
+
+    /// The members of the enumeration `set` in the order it writes them, each with its source,
+    /// none where evaluating them again could have an effect
+    fn written_members(
+        &self,
+        set: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> Option<Vec<(Value, ValueSource)>> {
+        let at = self.origin(set, env, cx).ok()?;
+        let ExprKind::SetEnum(items) = &at.e.kind else {
+            return None;
+        };
+        let listed = items.iter().map(|e| {
+            let from = self.origin(e, &at.env, &at.cx).ok()?;
+            let bound = matches!(&from.e.kind, ExprKind::Local(s)
+                if matches!(lookup(&from.env, *s).0, Binding::Val(_)));
+            if !bound && !evaluates_again(from.e) {
+                return None;
+            }
+            let v = self
+                .off_stack(|| self.eval(from.e, &from.env, &from.cx))
+                .ok()?;
+            let source = self.receiver(from.e, &v, &from.env, &from.cx);
+            Some((v, source))
+        });
+        listed.collect()
+    }
+
+    /// The sources of the first two `members` whose equality fails, as TLC compares each with
+    /// every one kept before it: the one asked, and the one it is compared with
+    fn refused_equality(&self, members: &[(Value, ValueSource)]) -> Option<[ValueSource; 2]> {
+        let mut kept: Vec<&(Value, ValueSource)> = Vec::new();
+        for new in members {
+            let mut held = false;
+            for asked in &kept {
+                match value::eq(&asked.0, &new.0, self.budget()) {
+                    Ok(equal) => held = equal,
+                    Err(_) if is_scalar(&asked.0) => return Some([ValueSource::Unsourced; 2]),
+                    Err(_) => return Some([asked.1, new.1]),
+                }
+                if held {
+                    break;
+                }
+            }
+            if !held {
+                kept.push(new);
+            }
+        }
+        None
     }
 
     /// The source an error updating `v`, the value of `f` in `env` and `cx`, at the path `keys`
@@ -688,12 +808,12 @@ fn builds_with_source(e: &Expr) -> bool {
     )
 }
 
-/// Whether `e` is a value written out, which any evaluation gives with no effect
-fn is_literal(e: &Expr) -> bool {
+/// Whether evaluating `e` again in one state gives the same value with no effect
+fn evaluates_again(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Lit(_) | ExprKind::Const(_) => true,
-        ExprKind::Tuple(xs) | ExprKind::SetEnum(xs) => xs.iter().all(is_literal),
-        ExprKind::Record(fields) => fields.iter().all(|(_, x)| is_literal(x)),
+        ExprKind::Lit(_) | ExprKind::Const(_) | ExprKind::Var(_) => true,
+        ExprKind::Tuple(xs) | ExprKind::SetEnum(xs) => xs.iter().all(evaluates_again),
+        ExprKind::Record(fields) => fields.iter().all(|(_, x)| evaluates_again(x)),
         _ => false,
     }
 }

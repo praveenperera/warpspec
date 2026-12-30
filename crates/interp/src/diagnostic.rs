@@ -273,7 +273,7 @@ pub(crate) struct CallStack {
 }
 
 /// Whether `v` is a value TLC's call-stack tool never gives a source
-fn is_scalar(v: &Value) -> bool {
+pub(crate) fn is_scalar(v: &Value) -> bool {
     matches!(
         v,
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)

@@ -559,6 +559,16 @@ impl<'p> Machine<'p> {
         })
     }
 
+    /// Records that TLC may hold a listing of `set`, so no filter in it runs its predicate again
+    pub(super) fn keeps_listing(&self, set: &Value) {
+        value::any_lazy_filter(set, &mut |id| {
+            let entry = self.lazy_filter(id);
+            self.lazy.filters.borrow()[id.0 as usize].listed.set(true);
+            self.keeps_listing(&entry.set);
+            false
+        });
+    }
+
     /// The set the lazy filter `id` filters
     pub(super) fn filter_set(&self, id: value::LazyFilterId) -> Value {
         self.lazy.filters.borrow()[id.0 as usize].set.clone()

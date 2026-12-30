@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use warpspec_syntax::lower::{self, Ast, Def, Instance, Module, children, pinst};
+use warpspec_syntax::lower::{self, Ast, Def, Instance, InstanceRole, Module, children, pinst};
 
 use crate::{DeclId, Node, Scopes, SymKind, shadow};
 
@@ -184,6 +184,22 @@ impl LetOverrides {
                         if let Some(bodies) = by_name.get(n.as_str()) {
                             pending.extend(bodies);
                         }
+                    }
+                    // an INSTANCE expanded already keeps what its LET cannot reach for level
+                    // checks alone, and nothing evaluates those bodies
+                    Ast::Let(local, inner) => {
+                        let evaluated = local.iter().filter(|d| match d.instance {
+                            InstanceRole::LetLevelOnly | InstanceRole::LetPrivateLevelOnly => false,
+                            InstanceRole::Plain
+                            | InstanceRole::Substitution
+                            | InstanceRole::SubstitutedCopy
+                            | InstanceRole::BuiltinCopy
+                            | InstanceRole::LetPrivate
+                            | InstanceRole::LetPrivateSubstituted => true,
+                        });
+                        pending.extend(evaluated.map(|d| &d.body));
+                        pending.push(inner);
+                        continue;
                     }
                     _ => {}
                 }
