@@ -41,6 +41,12 @@ impl ViewProjection {
         !self.uses_ctx
     }
 
+    /// Whether variable `i` is itself a part of what the VIEW gives, so fingerprinting the VIEW
+    /// fingerprints the variable's value
+    pub fn keeps(&self, i: usize) -> bool {
+        self.reads[i] == ViewRead::Direct
+    }
+
     /// How `view` reads each of the program's `vars` variables, through its definitions `ops`
     pub fn analyze(view: &Expr, ops: &[OpDef], vars: usize) -> Self {
         #[derive(Clone, Copy, PartialEq, Eq)]

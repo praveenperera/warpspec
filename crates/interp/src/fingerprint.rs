@@ -16,7 +16,7 @@ use warpspec_tlc_value::order::{self, Settled};
 use crate::action::Succ;
 use crate::check::{Permutations, check_view_symmetry_order, min_orbit};
 use crate::diagnostic::permuted_sources;
-use crate::error::R;
+use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::list::List;
 use crate::load::Program;
@@ -148,13 +148,35 @@ pub(crate) fn state_key<'p>(
             });
         }
     }
-    t.values().try_for_each(|v| unfingerprintable(v, budget))?;
-    let rebuilt = if t.values().any(Value::needs_fingerprint_norm) {
+    let unbuilt = match prog.plan.view {
+        Some(_) => m.unbuilt_functions(t),
+        None => Vec::new(),
+    };
+    // without a VIEW, TLC fingerprints every variable it permutes
+    let fingerprinted = |i| prog.plan.view.is_none() || prog.view_projection.keeps(i);
+    // a failure TLC raises only where it reaches the variable
+    let deferred = |i, f: &Fault| f.is_tlc_error() && !fingerprinted(i);
+    let mut raised: Vec<(usize, Fault)> = Vec::new();
+    for (i, v) in t.values().enumerate() {
+        match unfingerprintable(v, budget) {
+            Err(f) if deferred(i, &f) => raised.push((i, f)),
+            checked => checked?,
+        }
+    }
+    let rebuilt = if !raised.is_empty() || t.values().any(Value::needs_fingerprint_norm) {
         let mut norm = Vec::with_capacity(prog.hir.vars.len());
-        for v in t.values() {
-            let nv = order::settle_listed(v.clone(), budget)?;
-            unfingerprintable(&nv, budget)?;
-            norm.push(nv.into_value());
+        for (i, v) in t.values().enumerate() {
+            if raised.iter().any(|&(j, _)| i == j) {
+                norm.push(Value::FALSE);
+                continue;
+            }
+            norm.push(match listed(v, budget) {
+                Err(f) if deferred(i, &f) => {
+                    raised.push((i, f));
+                    Value::FALSE
+                }
+                listed => listed?,
+            });
         }
         Some(List::from(norm))
     } else {
@@ -173,8 +195,26 @@ pub(crate) fn state_key<'p>(
     }
     let built = rebuilt.unwrap_or_else(|| t.to_list());
     let orbit = min_orbit(&built, perms, budget).map_err(|f| m.orbit_fault(f, &built))?;
+    if !raised.is_empty() {
+        let reached = raised.into_iter().find(|(i, _)| orbit.reached[*i]);
+        return Err(reached.map_or_else(
+            || {
+                Fault::unsupported(
+                    "VIEW with SYMMETRY on a state holding a value that fails beside a permuted \
+                     variable, where whether TLC builds it depends on SANY's internal variable \
+                     order",
+                )
+            },
+            |(_, f)| f,
+        ));
+    }
     if let Some(view) = &prog.plan.view {
         check_view_symmetry_order(prog, &built, &orbit)?;
+        for (i, id) in unbuilt {
+            if !orbit.reached[i] && !fingerprinted(i) {
+                m.may_stay_unbuilt(id);
+            }
+        }
         // TLC evaluates `viewMap` on `this` when `minvals == this.values` (keeping `level`
         // and `Trace`) and on `new TLCStateMut(minvals)` otherwise, whose `TLCState.level`
         // is 1 and whose `TLCExt!Trace` is a singleton of `minvals`
@@ -265,6 +305,13 @@ fn fingerprint(v: Value, budget: Budget<'_>) -> R<Settled> {
 
 fn unsorted(v: &Value, budget: Budget<'_>) -> R<()> {
     value::unsorted_error(v, budget).map_or(Ok(()), Err)
+}
+
+/// Value `v` as TLC permutes and fingerprints it, its functions built and its sets listed
+fn listed(v: &Value, budget: Budget<'_>) -> R<Value> {
+    let listed = order::settle_listed(v.clone(), budget)?;
+    unfingerprintable(&listed, budget)?;
+    Ok(listed.into_value())
 }
 
 // a held filter whose predicate failed raises once TLC fingerprints it

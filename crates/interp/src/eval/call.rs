@@ -593,6 +593,14 @@ impl<'p> Machine<'p> {
             }
             let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
             match pending.view()? {
+                FunctionView::Graph(_)
+                    if pending.built_by_order() && !is_one_step(pending.entry().body) =>
+                {
+                    return Err(Fault::unsupported(
+                        "an action through a stored function beside a permuted variable, where \
+                         whether TLC built it depends on SANY's internal variable order",
+                    ));
+                }
                 FunctionView::Graph(_) => Callable::Val(Value::LazyFun(id), source),
                 FunctionView::Lambda(entry) => {
                     // TLC walks the underlying body of an unconverted function.
@@ -652,6 +660,30 @@ impl<'p> Machine<'p> {
         })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))
+    }
+}
+
+/// Whether an action through `e` takes one step where `e` is true, as testing its value does
+fn is_one_step(e: &Expr) -> bool {
+    use ExprKind::*;
+    match &e.kind {
+        Lit(_) | Const(_) | Var(_) => true,
+        Not(_) | Neq(..) | NotIn(..) => true,
+        Eq(left, _) | In(left, _) => !may_name_primed(left),
+        And(parts) => parts.iter().all(is_one_step),
+        Label(inner) => is_one_step(inner),
+        _ => false,
+    }
+}
+
+/// Whether `e` may stand for a primed variable, which an action assigns
+fn may_name_primed(e: &Expr) -> bool {
+    use ExprKind::*;
+    match &e.kind {
+        Primed(_) | Prime(_) | Call(..) | CallLocal(..) | OpRef(_) | Label(_) => true,
+        // the entry's own bound holds a value
+        Local(slot) => slot.depth > 0,
+        _ => false,
     }
 }
 

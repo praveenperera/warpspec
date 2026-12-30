@@ -25,6 +25,10 @@ pub(crate) struct Orbit {
     pub(crate) changed: bool,
     /// Per variable index, whether any permutation moved this variable's value
     pub(crate) moved: Vec<bool>,
+    /// Per variable index, whether TLC permutes this variable's value in whichever order it
+    /// compares the variables. Its loop leaves an image at the first variable greater than the
+    /// least one's, so it may never build what a later variable holds
+    pub(crate) reached: Vec<bool>,
 }
 
 /// The atoms one permutation moves, and where to
@@ -309,6 +313,7 @@ pub(crate) fn min_orbit(built: &List<Value>, perms: &Permutations, budget: Budge
     let mut best: Vec<Value> = built.iter().cloned().collect();
     let mut changed = false;
     let mut moved = vec![false; n];
+    let mut reached = vec![false; n];
     let mut cmp_err: Option<(usize, Fault)> = None;
     let mut temp: Vec<Value> = Vec::with_capacity(n);
     let may_move: Vec<bool> = built.iter().map(|v| perms.may_move(v)).collect();
@@ -321,6 +326,8 @@ pub(crate) fn min_orbit(built: &List<Value>, perms: &Permutations, budget: Budge
             });
         }
         let mut ord = Ordering::Equal;
+        // the variables an order may leave this image at, and the last of them
+        let (mut leaving, mut last) = (0, 0);
         for i in (0..n).filter(|&i| may_move[i]) {
             let c = if temp[i].identical(&best[i]) {
                 Ok(Ordering::Equal)
@@ -331,16 +338,28 @@ pub(crate) fn min_orbit(built: &List<Value>, perms: &Permutations, budget: Budge
                 Ok(Ordering::Equal) => {}
                 Ok(o) => {
                     moved[i] = true;
+                    if o == Ordering::Greater {
+                        (leaving, last) = (leaving + 1, i);
+                    }
                     if ord == Ordering::Equal {
                         ord = o;
                     }
                 }
                 Err(f) => {
                     moved[i] = true;
+                    (leaving, last) = (leaving + 1, i);
                     if cmp_err.is_none() {
                         cmp_err = Some((i, f));
                     }
                 }
+            }
+        }
+        // an order that found a lesser image before this one permuted every variable for it
+        if !changed {
+            match leaving {
+                0 => reached.fill(true),
+                1 => reached[last] = true,
+                _ => {}
             }
         }
         if cmp_err.is_none() && ord == Ordering::Less {
@@ -405,6 +424,7 @@ pub(crate) fn min_orbit(built: &List<Value>, perms: &Permutations, budget: Budge
         state,
         changed,
         moved,
+        reached,
     })
 }
 
