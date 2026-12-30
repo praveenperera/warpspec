@@ -252,10 +252,6 @@ pub enum Fault {
     Raised(RaisedKind, FaultStage),
 }
 impl ViolationDetail {
-    /// Decodes a trace produced after a device search stopped
-    pub fn from_trace(raw: &Value) -> Result<Self, &'static str> {
-        field(raw, "violation")?.ok_or("missing GPU trace failure")
-    }
     /// Resolves the model's reserved sites before interpreting the overflow bit
     pub fn fault(&self) -> Result<Fault, &'static str> {
         match (self.kind, self.site, self.raised, self.stage) {

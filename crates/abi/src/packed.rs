@@ -254,23 +254,6 @@ pub const fn build_is_fork_overflow(raw: u32) -> bool {
     !matches!(build_outcome(raw), BuildOutcome::Disabled) && build_raw_count(raw) == 0
 }
 
-/// Returns `true` when `raw` stops the search (either `OVERFLOW` or fork overflow past
-/// [`MULT_MAX`]).
-#[inline]
-pub const fn build_stops_search(raw: u32) -> bool {
-    matches!(build_outcome(raw), BuildOutcome::Overflow) || build_is_fork_overflow(raw)
-}
-
-/// Returns the overflow site for a stopping `build` result `raw` given `t[0]`.
-#[inline]
-pub const fn build_overflow_site(raw: u32, first_word: u64) -> u64 {
-    if matches!(build_outcome(raw), BuildOutcome::Overflow) {
-        first_word
-    } else {
-        FORK_SITE
-    }
-}
-
 /// Decodes a packed `(count << 2) | outcome` `build` return value.
 #[inline]
 pub const fn decode_build(raw: u32) -> DecodedBuild {
@@ -354,11 +337,6 @@ impl StepEvent {
             SUCC_PRUNED => Some(Self::Pruned),
             _ => None,
         }
-    }
-
-    #[inline]
-    pub const fn to_u32(self) -> u32 {
-        self as u32
     }
 }
 

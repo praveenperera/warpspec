@@ -133,12 +133,6 @@ impl TrapReason {
         self.to_code() << FAULT_TRAP_SHIFT
     }
 
-    /// Extracts the [`TrapReason`] encoded in the [`FAULT_TRAP_MASK`] bits of a fault code.
-    #[inline]
-    pub const fn from_fault_bits(code: u32) -> Option<Self> {
-        Self::from_code((code & FAULT_TRAP_MASK) >> FAULT_TRAP_SHIFT)
-    }
-
     /// Shifted bit pattern placed inside an `invariants_hold` or pruned-property code beside
     /// [`crate::INV_OVERFLOW`].
     #[inline]
@@ -319,12 +313,6 @@ impl FaultCause {
             | Self::UndefinedIdent
             | Self::UnknownError => None,
         }
-    }
-
-    /// Whether this cause is a compiled model trap carrying a [`TrapReason`].
-    #[inline]
-    pub const fn is_trap(self) -> bool {
-        self.trap_reason().is_some()
     }
 
     /// Whether this cause stops the compiled run without a TLC error (`EncodingLimit` or any
@@ -628,12 +616,6 @@ impl FaultKind {
     #[inline]
     pub const fn trap_reason(self) -> Option<TrapReason> {
         self.cause().trap_reason()
-    }
-
-    /// Whether this fault is a compiled model trap carrying a [`TrapReason`].
-    #[inline]
-    pub const fn is_trap(self) -> bool {
-        self.cause().is_trap()
     }
 
     /// Whether this fault stops the compiled run without a TLC error (`EncodingLimit` or any

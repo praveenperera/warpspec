@@ -2,10 +2,12 @@
 //! generator, Cranelift JIT, LIR lowering, PTX emitter, counterexample tracer, and CLI.
 //!
 //! Every packed bit-layout (`(count << 2) | outcome`), fault code, invariant code, search
-//! error bit, overflow site sentinel, stop reason, and MSL/CUDA/PTX constant definition lives
-//! here once so no two subsystems can silently drift, as does TLC's check order for each search
-//! mode ([`check_order`]), trace recovery ([`trace_recovery`]), and the single owner of a
-//! check’s external effects across speculative runs, handoffs and postconditions ([`effect_gate`])
+//! error bit, overflow site sentinel and stop reason lives here once so no two subsystems can
+//! silently drift, as does TLC's check order for each search mode ([`check_order`]), trace
+//! recovery ([`trace_recovery`]), and the single owner of a check's external effects from
+//! startup to publication ([`effect_gate`])
+//!
+//! `cargo xtask check-arch` fails on a `pub fn` here that no production code reaches
 //!
 //! Optional ABI proofs with Kani 0.68.0: `cargo kani -p warpspec-abi --no-default-features`
 
@@ -15,7 +17,6 @@
 extern crate std;
 
 pub mod check_order;
-pub mod codegen;
 #[cfg(feature = "wire")]
 pub mod dfid;
 pub mod effect;
@@ -36,9 +37,9 @@ pub mod wire;
 pub use check_order::{InitPropCheck, check_init_props};
 pub use effect::{CHECK_EFFECT, DeniedEffect, InitEffect};
 pub use effect_gate::{
-    AfterSearch, EffectGate, EffectGateError, EffectPermission, FirstOwner, LiveExecutionPhase,
-    ProbeLedger, ReuseBlockedReason, SpeculativeLedger, SpeculativeReuseProof, SpeculativeRun,
-    StartupPhase, can_reuse_speculative,
+    AfterSearch, EffectGate, EffectGateError, FirstOwner, LiveExecutionPhase, ProbeLedger,
+    ReuseBlockedReason, SpeculativeLedger, SpeculativeReuseProof, SpeculativeRun, StartupPhase,
+    can_reuse_speculative,
 };
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
@@ -56,25 +57,23 @@ pub use packed::{
     KIND_SET, MULT_CAP_I64, MULT_MAX, MULT_MAX_I64, NEED_DISABLED, NO_SITE, NO_SLOT, OUTCOME_MASK,
     OVERFLOW, PRUNED_PROPERTY, PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED, PrunedCodes,
     SATURATED, SPEC_ERRORS, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, SiteRef,
-    StepEvent, TRUNCATED_SITE, build_is_fork_overflow, build_outcome, build_overflow_site,
-    build_raw_count, build_stops_search, classify_site, decode_build, decode_inv_code,
-    decode_pruned_code, pack_build, saturating_copies_add,
+    StepEvent, TRUNCATED_SITE, build_is_fork_overflow, build_outcome, build_raw_count,
+    classify_site, decode_build, decode_inv_code, decode_pruned_code, pack_build,
+    saturating_copies_add,
 };
 pub use stop::{
     CapacityKind, CheckerCauseKind, GENERATION_STOP_HINT, GenHintKind, RaisedOn, StopKind,
     StopReason, TemporalFailureKind, UNSETTLED_DFID_ORDER, UNSETTLED_REPLAY,
 };
 pub use trace_recovery::{
-    ContinueGate, DeadlockAfterError, DecidedRecovery, DiagnosticFormatOutcome, EffectEvidence,
-    EvalErrorSite, ExpandedState, FinalActionRebuild, InvariantSite, PassEvidence, PathEvidence,
-    PrunedTwinRisk, RecoveryContext, RecoveryFailure, RecoveryFailureKind, RecoveryObservation,
-    RecoveryPasses, RecoveryPhase, RecoveryPlan, RecoveryRequirements, RecoveryVisibility,
-    RenderedTrace, SearchContinuation, SecondTrace, SpecFeatures, StateSource, StepEvidence,
-    StorageMode, TlcRecoveryEffect, TraceDisplayPolicy, TraceEmission, TraceExtent, TraceFailure,
-    TraceRecoveryOutcome, TraceShape, TraceText, TracedBuild, Uncertainty,
-    UnresolvedRecoveryReason, continuation_of, decide_recovery, decide_recovery_outcome,
-    gate_continue_emission, plan_trace_recovery, recovery_requirements, render_trace,
-    trace_emission,
+    DeadlockAfterError, DecidedRecovery, EffectEvidence, EvalErrorSite, ExpandedState,
+    FinalActionRebuild, InvariantSite, PassEvidence, PathEvidence, PrunedTwinRisk, RecoveryContext,
+    RecoveryFailure, RecoveryFailureKind, RecoveryObservation, RecoveryPasses, RecoveryPhase,
+    RecoveryPlan, RecoveryRequirements, RecoveryVisibility, SearchContinuation, SecondTrace,
+    SpecFeatures, StateSource, StepEvidence, StorageMode, TlcRecoveryEffect, TraceDisplayPolicy,
+    TraceEmission, TraceExtent, TraceFailure, TraceRecoveryOutcome, TraceShape, TracedBuild,
+    Uncertainty, UnresolvedRecoveryReason, continuation_of, decide_recovery,
+    decide_recovery_outcome, plan_trace_recovery, recovery_requirements, trace_emission,
 };
 
 /// Current C model ABI table version (`ModelVTable::abi_version` and `host/include/model_abi.h`).
@@ -97,8 +96,6 @@ pub const MAX_WORDS: usize = 512;
 
 #[cfg(test)]
 mod tests {
-    use std::string::String;
-
     use super::*;
 
     #[test]
@@ -129,7 +126,6 @@ mod tests {
                 assert_eq!(dec.copies, count);
                 assert!(!dec.fork_overflow);
                 assert_eq!(dec.stops_search(), outcome == BuildOutcome::Overflow);
-                assert_eq!(build_stops_search(raw), dec.stops_search());
                 assert_eq!(build_outcome(raw), outcome);
                 assert_eq!(build_raw_count(raw), count);
             }
@@ -143,14 +139,12 @@ mod tests {
                 assert!(dec.fork_overflow);
                 assert!(dec.stops_search());
                 assert!(build_is_fork_overflow(raw));
-                assert!(build_stops_search(raw));
                 let expected_site = if outcome == BuildOutcome::Overflow {
                     42
                 } else {
                     FORK_SITE
                 };
                 assert_eq!(dec.overflow_site(42), expected_site);
-                assert_eq!(build_overflow_site(raw, 42), expected_site);
             }
         }
 
@@ -183,10 +177,6 @@ mod tests {
         for reason in TrapReason::ALL {
             all_causes.push(FaultCause::Trap(reason));
             assert_eq!(TrapReason::from_code(reason.to_code()), Some(reason));
-            assert_eq!(
-                TrapReason::from_fault_bits(reason.to_fault_bits()),
-                Some(reason)
-            );
             assert_eq!(TrapReason::from_wire(reason.as_wire()), Some(reason));
             assert!(!reason.description().is_empty());
         }
@@ -213,7 +203,6 @@ mod tests {
                 assert_eq!(fk.is_encoding_limit(), cause.is_encoding_limit());
                 assert_eq!(fk.is_non_tlc_stop(), cause.is_non_tlc_stop());
                 assert_eq!(fk.trap_reason(), cause.trap_reason());
-                assert_eq!(fk.is_trap(), cause.is_trap());
                 assert_eq!(
                     fault::NextFault::decode(fault::NextFault::Check(cause).code()),
                     Some(fault::NextFault::Check(cause))
@@ -254,7 +243,6 @@ mod tests {
             (SUCC_PRUNED, StepEvent::Pruned),
         ] {
             assert_eq!(StepEvent::from_u32(raw), Some(ev));
-            assert_eq!(ev.to_u32(), raw);
         }
         assert_eq!(StepEvent::from_u32(4), None);
 
@@ -512,46 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn codegen_emitters_and_schema_hash_are_consistent() {
-        let mut rust_model = String::new();
-        codegen::emit_rust_model_consts(&mut rust_model).unwrap();
-        assert!(rust_model.contains("const BUILT: u32 = 0;"));
-        assert!(rust_model.contains("const OVERFLOW: u32 = 3;"));
-        assert!(rust_model.contains("pub const FAULT_CONSTRAINT: u32 = 4;"));
-        assert!(rust_model.contains("pub const FAULT_ACTION_CONSTRAINT: u32 = 8;"));
-        assert!(rust_model.contains(
-            "pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;"
-        ));
-        assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;"));
-        assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;"));
-        assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;"));
-        assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_TRAP_SHIFT: u32 = 8;"));
-        assert!(
-            rust_model.contains("#[allow(dead_code)] pub const FAULT_TRAP_MASK: u32 = 0xf << 8;")
-        );
-
-        let mut rust_inv = String::new();
-        codegen::emit_rust_inv_consts(&mut rust_inv).unwrap();
-        assert!(rust_inv.contains("pub const INV_EVAL_ERROR: u32 = 1 << 30;"));
-        assert!(rust_inv.contains("pub const PRUNED_TRUNCATED: u32 = 1 << 27;"));
-        assert!(rust_inv.contains("#[allow(dead_code)] pub const INV_TRAP_SHIFT: u32 = 23;"));
-        assert!(rust_inv.contains("#[allow(dead_code)] pub const INV_TRAP_MASK: u32 = 0xf << 23;"));
-
-        let mut msl = String::new();
-        codegen::emit_msl_consts(&mut msl).unwrap();
-        assert!(msl.contains("constant uint ERR_TABLE_FULL = 8u;"));
-        assert!(msl.contains("constant ulong WS_FORK_SITE = 0xfffffffffffffffdul;"));
-
-        let mut cuda = String::new();
-        codegen::emit_cuda_consts(&mut cuda).unwrap();
-        assert!(cuda.contains("#define WS_ERR_TABLE_FULL 8ull"));
-        assert!(cuda.contains("#define WS_FORK_SITE 0xfffffffffffffffdull"));
-
-        let mut ptx = String::new();
-        codegen::emit_ptx_consts(&mut ptx).unwrap();
-        assert!(ptx.contains("TABLE_FULL=8"));
-        assert!(ptx.contains("FORK_SITE=0xfffffffffffffffd"));
-
+    fn the_contract_hash_covers_the_version_and_the_schema() {
         assert_ne!(ABI_SCHEMA_HASH, 0);
         assert_ne!(
             derive_contract_hash(10, b"gen"),

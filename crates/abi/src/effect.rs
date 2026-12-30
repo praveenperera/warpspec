@@ -71,25 +71,11 @@ impl InitEffect {
         }
     }
 
-    /// The effect a recorded `number` stands for, none for a number with bits above
-    /// [`CHECK_EFFECT`]
-    pub const fn of_number(number: u64) -> Option<Self> {
-        if number >> 33 != 0 {
-            return None;
-        }
-        Self::at(number & !CHECK_EFFECT, number & CHECK_EFFECT != 0)
-    }
-
     /// Its place in Init's order
     pub const fn place(self) -> u64 {
         match self {
             Self::Own(place) | Self::Check(place) => place as u64,
         }
-    }
-
-    /// Whether a CONSTRAINT on an initial state made it
-    pub const fn is_check(self) -> bool {
-        matches!(self, Self::Check(_))
     }
 }
 
@@ -98,13 +84,12 @@ mod tests {
     use super::{CHECK_EFFECT, InitEffect};
 
     #[test]
-    fn an_init_effect_number_round_trips_and_keeps_checks_apart() {
+    fn an_init_effect_number_keeps_its_place_and_sets_checks_apart() {
         for (place, check) in [(0, false), (0, true), (7, false), (7, true)] {
             let e = InitEffect::at(place, check).expect("a place below the bit");
             assert_eq!(e.place(), place);
-            assert_eq!(e.is_check(), check);
-            assert_eq!(InitEffect::of_number(e.number()), Some(e));
-            assert_eq!(e.number() & CHECK_EFFECT != 0, check);
+            let bit = if check { CHECK_EFFECT } else { 0 };
+            assert_eq!(e.number(), place | bit);
         }
         let last = CHECK_EFFECT - 1;
         assert_eq!(
@@ -113,7 +98,5 @@ mod tests {
         );
         // a place that would set the bit itself is no place the runtime tells apart
         assert_eq!(InitEffect::at(CHECK_EFFECT, false), None);
-        assert_eq!(InitEffect::of_number(CHECK_EFFECT << 1), None);
-        assert_eq!(InitEffect::of_number(u64::MAX), None);
     }
 }
