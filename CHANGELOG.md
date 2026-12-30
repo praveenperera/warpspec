@@ -75,6 +75,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - On Unix, an interrupted check tries to remove its temporary spill directories before it exits.
 - A spec, cfg or imported module can be a named pipe or another input that can be read only once. `check`, `check --gpu-report`, `gen` and `warpspec tlc` read each file once, where they waited forever for a second copy.
 - A `_TLCTrace.tla`, `_Possible.tla` or Java override class added during a check no longer leaves tier 0 or the code cache with an answer for the old set of files.
+- `warpspec tlc --cpu-backend jit` and `rustc` stop with exit 1 when only the interpreter can answer. A breadth-first search used to run the interpreter instead without saying so. `WARPSPEC_CPU_BACKEND` still lets the interpreter answer such a search.
 - Trace and state dumps are written whole or not at all. A failed write leaves what the path held before.
 - Checks detect conflicting output paths, including aliases through symbolic links, before they write anything.
 - File writers that cannot open their file fail with TLC's message. `IOSerialize` no longer creates missing parent directories.

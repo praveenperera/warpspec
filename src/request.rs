@@ -482,6 +482,27 @@ fn module_path(s: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// What may answer in place of the CPU compiler a command names
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuChoice {
+    /// Nothing: the compiler answers, or the check stops
+    Required,
+    /// The interpreter, for a plain breadth-first `warpspec tlc` search whose messages report
+    /// events that a compiled one lacks
+    Preferred,
+}
+
+impl CpuChoice {
+    /// The choice of a `warpspec tlc` command, which `--cpu-backend` makes a requirement.
+    /// `WARPSPEC_CPU_BACKEND` reaches a drop-in `java tlc2.TLC` that names no engine itself
+    pub(crate) fn of_tlc(flag: Option<Cpu>) -> Self {
+        match flag {
+            Some(_) => Self::Required,
+            None => Self::Preferred,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
     Automatic { cpu: Cpu, cuda: Option<CudaBackend> },
@@ -642,6 +663,7 @@ pub(crate) struct Request {
     pub mode: Mode,
     pub storage: Storage,
     pub backend: Backend,
+    pub cpu_choice: CpuChoice,
     pub effects: Effects,
     pub options: Options,
     pub compile: CompileOptions,
@@ -737,6 +759,7 @@ impl Check {
                 live_spill_ram,
             },
             backend,
+            cpu_choice: CpuChoice::Required,
             effects: Effects {
                 output: Output::new(self.json, self.quiet),
                 no_trace: self.no_trace,
