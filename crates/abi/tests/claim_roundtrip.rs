@@ -851,6 +851,201 @@ fn envelope_is_named_versioned_and_cannot_downgrade_to_a_summary() {
     assert!(ExitClaim::decode(&data, &r).is_err());
     assert!(serde_json::from_slice::<RunnerSummary>(&data).is_err());
 }
+
+/// The VIEW raised on the last state of the second row
+fn view_stop() -> SearchExit {
+    let (ending, failure) = ExpansionFault::view(occ(2), vec![2], fault());
+    stopped(
+        history(vec![row(0, vec![child(1)]), row(1, vec![ending])]),
+        failure,
+    )
+}
+
+#[test]
+fn a_raising_view_ends_its_row_before_insertion() {
+    let exit = view_stop();
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(e)) = &exit else {
+        unreachable!()
+    };
+    let ending = emit(2, candidate(2, Admission::BeforeInsertion));
+    assert_eq!(
+        e.failure,
+        ExpansionFault::Check(SuccessorCheck::View { fault: fault() })
+    );
+    assert_eq!(
+        e.history.rows[0].settled(),
+        (&[child(1)][..], RowEnding::Settled)
+    );
+    assert_eq!(
+        e.history.rows[1].settled(),
+        (&[][..], RowEnding::Raised(&ending))
+    );
+    assert_eq!(round(Search::Bfs, exit.clone()), bfs(1, 3, 2, 0, 2));
+    // neither half stands without the other
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(mut inserted)) = exit.clone() else {
+        unreachable!()
+    };
+    inserted.history.rows[1].emissions[0] = child(2);
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::ExpansionFailure(inserted)),
+    );
+    let SearchExit::Bfs(BfsExit::ExpansionFailure(mut passed)) = exit else {
+        unreachable!()
+    };
+    passed.failure = ExpansionFault::Next {
+        occurrence: occ(3),
+        fault: fault(),
+    };
+    reject(
+        Search::Bfs,
+        SearchExit::Bfs(BfsExit::ExpansionFailure(passed)),
+    );
+}
+
+#[test]
+fn only_the_records_own_shape_decodes() {
+    let r = request(Search::Bfs);
+    let claim = ExitClaim::new(r.clone(), view_stop()).unwrap();
+    let canonical = serde_json::to_string(&claim).unwrap();
+    let tree: Value = serde_json::from_str(&canonical).unwrap();
+    // sorted fields put the payload of every tagged enum before its tag
+    let sorted = {
+        fn sort(v: &Value) -> Value {
+            match v {
+                Value::Object(o) => {
+                    let mut fields: Vec<_> = o.iter().collect();
+                    fields.sort_by_key(|(k, _)| k.as_str());
+                    fields
+                        .into_iter()
+                        .map(|(k, v)| (k.clone(), sort(v)))
+                        .collect()
+                }
+                Value::Array(a) => a.iter().map(sort).collect(),
+                other => other.clone(),
+            }
+        }
+        sort(&tree)
+    };
+    for text in [
+        canonical.clone(),
+        sorted.to_string(),
+        serde_json::to_string_pretty(&tree).unwrap(),
+        format!(" \n{canonical}\t\r\n"),
+        canonical.replacen("Counter/Inv", "Counter\\/\\u0049nv", 1),
+        canonical.replacen("\"outcome\"", "\"\\u006futcome\"", 1),
+    ] {
+        assert_eq!(ExitClaim::decode(text.as_bytes(), &r).unwrap(), claim);
+    }
+
+    let malformed = |text: &str, why: &str| {
+        assert!(
+            matches!(
+                ExitClaim::decode(text.as_bytes(), &r),
+                Err(ClaimError::Malformed(_))
+            ),
+            "{why}: {text}"
+        );
+    };
+    let row = "/outcome/data/data/history/rows/0";
+    let emission = format!("{row}/emissions/0");
+    for (at, value) in [
+        (
+            format!("{row}/visit"),
+            json!({"kind":"dequeue","data":null}),
+        ),
+        (format!("{row}/visit"), json!({"kind":0})),
+        (format!("{row}/visit"), json!("dequeue")),
+        (format!("{row}/parent"), json!(0.0)),
+        (format!("{row}/parent"), json!("0")),
+        (format!("{row}/parent"), json!(-1)),
+        (emission.clone(), json!([occ(1), new(1)])),
+        (
+            format!("{emission}/occurrence"),
+            json!([1, 0, 1, Vec::<u64>::new(), 0]),
+        ),
+        (
+            format!("{emission}/candidate"),
+            json!([[1], {"kind":"new"}]),
+        ),
+        (format!("{emission}/candidate/state"), json!({"0":1})),
+        (
+            format!("{emission}/candidate/admission"),
+            json!({"kind":"new","data":null}),
+        ),
+        (format!("{emission}/candidate/admission"), json!(["new"])),
+        ("/dispatch".into(), Value::Null),
+        ("/request/encoding".into(), json!(["scalar"])),
+        (
+            "/request/encoding".into(),
+            json!({"kind":"scalar","x":[{}]}),
+        ),
+        ("/outcome/data/data/step".into(), json!({"kind":"none"})),
+    ] {
+        let mut bad = tree.clone();
+        let (parent, field) = at.rsplit_once('/').unwrap();
+        match bad.pointer_mut(parent).unwrap() {
+            Value::Array(items) => items[field.parse::<usize>().unwrap()] = value,
+            object => object[field] = value,
+        }
+        malformed(&bad.to_string(), &at);
+    }
+
+    // a stray, repeated or missing field at each depth
+    let mut objects = vec![String::new()];
+    let mut depth = 0;
+    while depth < objects.len() {
+        let at = objects[depth].clone();
+        let children: Vec<String> = match tree.pointer(&at).unwrap() {
+            Value::Object(o) => o.keys().cloned().collect(),
+            Value::Array(a) => (0..a.len()).map(|i| i.to_string()).collect(),
+            _ => vec![],
+        };
+        objects.extend(children.iter().map(|c| format!("{at}/{c}")));
+        depth += 1;
+    }
+    objects.retain(|at| tree.pointer(at).unwrap().is_object());
+    assert!(objects.len() > 15);
+    for at in &objects {
+        let mut bad = tree.clone();
+        bad.pointer_mut(at).unwrap()["stray"] = json!({"a":[1]});
+        malformed(&bad.to_string(), at);
+        let object = tree.pointer(at).unwrap().as_object().unwrap();
+        for (field, value) in object {
+            let mut bad = tree.clone();
+            let slot = bad.pointer_mut(at).unwrap().as_object_mut().unwrap();
+            slot.remove(field);
+            slot.insert("stray".into(), json!("mark"));
+            let spelled = format!("{}:{value}", json!(field));
+            let marked = bad.to_string();
+            let mark = "\"stray\":\"mark\"";
+            malformed(
+                &marked.replace(mark, &format!("{spelled},{spelled}")),
+                field,
+            );
+            let missing = marked
+                .replace(&format!(",{mark}"), "")
+                .replace(&format!("{mark},"), "")
+                .replace(mark, "");
+            // an Option field reads as absent, so only the shape tells it is missing
+            malformed(&missing, field);
+        }
+    }
+
+    for end in 0..canonical.len() {
+        assert!(ExitClaim::decode(&canonical.as_bytes()[..end], &r).is_err());
+    }
+    for tail in ["0", "{}", ",", "\"\""] {
+        malformed(&format!("{canonical}{tail}"), tail);
+    }
+    let mut other = r.clone();
+    other.words = nz(2);
+    assert!(matches!(
+        ExitClaim::decode(canonical.as_bytes(), &other),
+        Err(ClaimError::WrongMode)
+    ));
+}
+
 #[test]
 fn no_extra_counts_or_progress_can_override_the_stop() {
     let r = request(Search::Bfs);

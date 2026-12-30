@@ -420,8 +420,10 @@ impl Graph {
                 level_end = states.len();
             }
             let from = states.get(i).ok_or_else(invalid)?.clone();
+            let stopped = failed && i + 1 == history.rows.len();
+            let (settled, ending) = row.settled();
             self.expand();
-            for e in &row.emissions {
+            for e in settled {
                 let act = usize::try_from(e.occurrence.action)
                     .ok()
                     .and_then(|a| actions.get(a))
@@ -442,8 +444,11 @@ impl Graph {
                 };
                 self.step(m, &from, &act.act, to)?;
             }
-            if !failed || i + 1 < history.rows.len() {
-                self.expanded(m, &from)?;
+            match (ending, stopped) {
+                (claim::RowEnding::Settled, false) => self.expanded(m, &from)?,
+                // a state whose check raised before its insertion never became a step
+                (claim::RowEnding::Settled | claim::RowEnding::Raised(_), true) => {}
+                (claim::RowEnding::Raised(_), false) => return Err(invalid()),
             }
         }
         Ok(())

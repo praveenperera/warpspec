@@ -655,19 +655,13 @@ pub(super) fn ordered_row<P: Spec>(
                         if meta.view && site == warpspec_abi::GENERATED_SITE
                             && let Some(raised) = raised
                         {
-                            log.push(
-                                true,
-                                Emission {
-                                    occurrence,
-                                    candidate: Candidate {
-                                        state: b.state.as_ref()[..P::words()].to_vec(),
-                                        admission: Admission::BeforeInsertion,
-                                    },
-                                },
+                            let (ending, failure) = ExpansionFault::view(
+                                occurrence,
+                                b.state.as_ref()[..P::words()].to_vec(),
+                                ClaimFault { site, raised },
                             );
-                            RowStop::Fault(ExpansionFault::Check(SuccessorCheck::View {
-                                fault: ClaimFault { site, raised },
-                            }))
+                            log.push(true, ending);
+                            RowStop::Fault(failure)
                         } else {
                             failed_build(fault, site, occurrence)
                         }
