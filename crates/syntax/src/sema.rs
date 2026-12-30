@@ -9,11 +9,10 @@ pub mod graph;
 pub mod level;
 pub mod load;
 
-use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::diag::{Diagnostic, Phase};
-use crate::{Checked, Library};
+use crate::{Checked, Library, Snapshot};
 use graph::{Graph, Loc};
 
 /// SANY's `Errors`: the errors and warnings found so far; warnings do not reject a spec
@@ -56,15 +55,16 @@ fn diagnostic(phase: Phase, module: &str, loc: Option<&Loc>, message: String) ->
     }
 }
 
-/// Loads, generates and level-checks the spec rooted at `path`, as SANY's
+/// Loads, generates and level-checks the spec in `snapshot`, as SANY's
 /// `frontEndSemanticAnalysis` does
-pub fn check(path: &Path, library: &Library) -> Checked {
-    let root = path
+pub(crate) fn check(snapshot: &Snapshot, library: &Library) -> Checked {
+    let root = snapshot
+        .root()
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (files, absent_files) = match load::load(path, library) {
-        Ok(loaded) => loaded,
+    let files = match load::load(snapshot, library) {
+        Ok(files) => files,
         Err(errors) => {
             return Checked {
                 root,
@@ -72,7 +72,6 @@ pub fn check(path: &Path, library: &Library) -> Checked {
                 warnings: Vec::new(),
                 dump: OnceLock::new(),
                 sources: Vec::new(),
-                absent_files: Vec::new(),
                 resolved: None,
             };
         }
@@ -107,7 +106,6 @@ pub fn check(path: &Path, library: &Library) -> Checked {
         warnings: report.warnings,
         dump: OnceLock::new(),
         sources: files,
-        absent_files,
         resolved: accepted.then_some((graph, modules)),
     }
 }

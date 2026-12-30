@@ -36,31 +36,24 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         seq_cap_room: args.seq_cap_room,
         ..CompileOptions::default()
     };
-    // spool non-rereadable cfg inputs (such as /dev/stdin pipes or redirected fds on macOS)
-    // once so both source hashing and startup read the exact same cfg bytes
-    let (_spooled_cfg, cfg_path) = if cache::key::is_rereadable(&args.cfg) {
-        (None, args.cfg.clone())
-    } else {
-        let mut temp = NamedTempFile::new()?;
-        temp.write_all(&fs::read(&args.cfg)?)?;
-        let path = temp.path().to_path_buf();
-        (Some(temp), path)
-    };
-    let sources = cache::key::Sources::read(&args.spec, &cfg_path, &options)?;
-    let snap = startup(
+    // startup is the only reader of the spec and cfg, either of which may be a pipe, so the key
+    // hashes what it read
+    let (snap, sources) = startup(
         &args.spec,
-        &cfg_path,
-        RunConfig::recorded(options, Default::default()),
+        &args.cfg,
+        RunConfig::recorded(options.clone(), Default::default()),
         |outcome| {
             let StartupOutcome::Ready(ready) = outcome else {
                 return Err(Stop::Unsupported(
                     "startup settled before generation".into(),
                 ));
             };
-            ready
+            let snap = ready
                 .snapshot()
                 .cloned()
-                .map_err(|e| Stop::Unsupported(e.to_string()))
+                .map_err(|e| Stop::Unsupported(e.to_string()))?;
+            let sources = cache::key::Sources::of(&args.spec, ready.source_deps(), &options);
+            Ok((snap, sources))
         },
     )
     .map_err(|e| eyre!("{}", e.message()))?;

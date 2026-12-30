@@ -9,8 +9,8 @@
 
 use super::{CheckEffects, CpuOnly, Plan, eligibility, simulate};
 use crate::device::ConstraintNames;
+use crate::report;
 use crate::request::{Backend, CudaBackend, Mode, Output as Format, Request};
-use crate::{cache::key, report};
 use serde::Serialize;
 use std::path::{Path, PathBuf, absolute};
 use std::process::ExitCode;
@@ -24,12 +24,12 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_interp::{
     self as interp, CompilerInput, EffectObserver, LiveEffects, ProcessGrant, ReadyRun, Registers,
-    RunConfig, SeenStates, StartupOutcome, StartupWrite, Stop,
+    RunConfig, SeenStates, SourceDeps, StartupOutcome, StartupWrite, Stop,
 };
 use warpspec_lir::Blocker;
 use warpspec_lir::gpu::{Kind, Location, SubjectKind};
 use warpspec_syntax::ast::{Def, ExprKind, Ident, Module, PathKind, Unit};
-use warpspec_syntax::{Checked, cfg, check_file};
+use warpspec_syntax::{Checked, cfg};
 
 /// Startup's effects without a process or a write, which a report never makes
 #[derive(Debug)]
@@ -272,12 +272,13 @@ struct Report<'a> {
 impl Report<'_> {
     /// Every blocker, those of the flags and settings before those of the cfg and the spec
     fn blockers(&self, ready: &ReadyRun<'_, LiveEffects>) -> Result<Vec<Blocker>, Stop> {
-        let places = Places::of(self.spec, &self.libraries);
+        let deps = ready.source_deps();
+        let places = Places::of(self.spec, deps, &self.libraries);
         let mut found: Vec<Blocker> = self.plan.cpu_only.iter().map(|o| flag(*o)).collect();
         if self.plan.live_spill_ram.is_some() && ready.has_liveness() {
             found.push(eligibility::live_spill());
         }
-        let possible = self.possible(&places)?;
+        let possible = self.possible(deps, &places)?;
         let counted = !possible.is_empty();
         found.extend(possible);
         found.extend(eligibility::behavior_files(ready));
@@ -367,10 +368,11 @@ impl Report<'_> {
     }
 
     /// The cfg's `_POSSIBLE` predicates, which only the interpreter's labeled search counts
-    fn possible(&self, places: &Places) -> Result<Vec<Blocker>, Stop> {
+    fn possible(&self, deps: &SourceDeps, places: &Places) -> Result<Vec<Blocker>, Stop> {
         let range = self.libraries.integers.range();
-        let config = cfg::parse_file_with_range(self.cfg, range)
-            .map_err(|e| Stop::Fault(format!("read the cfg again: {e}")))?;
+        let text = String::from_utf8_lossy(&deps.cfg_bytes);
+        let config = cfg::parse_with_range(&self.cfg.display().to_string(), &text, range)
+            .map_err(|e| Stop::Fault(format!("parse the cfg again: {e}")))?;
         Ok(config
             .possible
             .iter()
@@ -574,9 +576,10 @@ struct Places {
 }
 
 impl Places {
-    fn of(spec: &Path, options: &interp::Options) -> Self {
+    /// The places in the sources startup loaded, which `deps` holds, without reading them again
+    fn of(spec: &Path, deps: &SourceDeps, options: &interp::Options) -> Self {
         Self {
-            checked: check_file(spec, &key::library(options)),
+            checked: deps.snapshot(spec).check(&options.library()),
         }
     }
 

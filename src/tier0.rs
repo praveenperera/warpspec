@@ -892,6 +892,39 @@ mod tests {
         assert!(!inputs.unchanged());
     }
 
+    #[test]
+    fn a_file_startup_would_now_find_first_voids_the_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let write = |name: &str, text: &str| std::fs::write(at(name), text).unwrap();
+        write(
+            "M.tla",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nP == x = 0\n====\n",
+        );
+        write("M.cfg", "INIT Init\nNEXT Next\n_POSSIBLE P\n");
+        let inputs = Inputs::read(&at("M.tla"), &at("M.cfg"), &Options::default())
+            .expect("the sources read");
+        assert!(inputs.unchanged());
+        // even a copy of the built-in text, which startup accepts, was not there to be loaded
+        for module in ["Naturals", "_TLCTrace", "_Possible"] {
+            let file = format!("{module}.tla");
+            write(&file, warpspec_syntax::standard_source(module).unwrap());
+            assert!(!inputs.unchanged(), "{file}");
+            std::fs::remove_file(at(&file)).unwrap();
+            assert!(inputs.unchanged(), "{file}");
+        }
+        for class in [
+            "M.class",
+            "Naturals.class",
+            "tlc2.overrides.TLCOverrides.class",
+        ] {
+            write(class, "");
+            assert!(!inputs.unchanged(), "{class}");
+            std::fs::remove_file(at(class)).unwrap();
+            assert!(inputs.unchanged(), "{class}");
+        }
+    }
+
     /// A finished probe of a one-state model for the check `effects` owns
     fn finished_probe(effects: &CheckEffects) -> Probe {
         let dir = tempfile::tempdir().unwrap();

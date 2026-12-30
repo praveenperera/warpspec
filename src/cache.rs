@@ -27,6 +27,7 @@ use warpspec_lir::{
     ir::{InitReplay, InitStop, Intern, LayoutId},
     meta::{Liveness, ModelMeta, Pruned},
 };
+use warpspec_syntax::ReadPolicy;
 use warpspec_trace::{Layout, Val};
 use warpspec_value::canon::{CanonValue, MadeStrings, Tree};
 
@@ -989,11 +990,10 @@ impl Store {
         if Some(sources.digest()) != self.initial_digest {
             return;
         }
-        // bind the pre-startup key to the exact bytes startup loaded, and require them to match
-        // the verified rereadable snapshot so no mid-run edit can key an old pass under new bytes
-        let root_digest: [u8; 32] = Sha256::digest(&deps.root_bytes).into();
-        let cfg_digest: [u8; 32] = Sha256::digest(&deps.cfg_bytes).into();
-        if root_digest != sources.spec_digest() || cfg_digest != sources.cfg_digest() {
+        // bind the pre-startup key to the exact bytes startup loaded, and require everything it
+        // depended on to match the verified snapshot so no mid-run edit can key an old pass
+        // under new bytes
+        if key::Sources::of(&self.spec, deps, &self.options).digest() != sources.digest() {
             return;
         }
         let Ok(source_key) = key::pre_startup_key_from_bytes(
@@ -1066,7 +1066,7 @@ pub(crate) fn load_warm_startup(
     let warm_bytes = read_warm_bytes(&root, &source_key).ok()?;
     let warm = decode_warm(&source_key, &warm_bytes)?;
     for (path, expected_sha) in &warm.modules {
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = ReadPolicy::RereadableOnly.read(path).ok()?;
         let actual: [u8; 32] = Sha256::digest(&bytes).into();
         if actual != *expected_sha {
             return None;

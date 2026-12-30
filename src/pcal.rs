@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::Args;
 use color_eyre::eyre;
 use warpspec_pcal::{FairnessOption, FileOptions, FileReport, Params, PcalError, translate_file};
+use warpspec_syntax::ReadPolicy;
 
 #[derive(Args)]
 pub struct PcalArgs {
@@ -335,7 +336,11 @@ pub fn check_stale_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, String)> {
         if !seen.insert(key) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(path) else {
+        // the check already took what a pipe held, and a warning is not worth waiting for more
+        let Ok(bytes) = ReadPolicy::RereadableOnly.read(path) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         let module = path
