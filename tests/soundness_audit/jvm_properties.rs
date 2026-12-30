@@ -48,15 +48,6 @@ fn tlcget_reads_the_cdot_property_of_the_tlc_run_warpspec_matches() {
             "--json",
         ]);
         let v = json(&out);
-        if forces_compiled(backend) {
-            assert_declined(
-                backend,
-                out.status.code(),
-                &v,
-                Decline::Generation("an unsupported action entry"),
-            );
-            continue;
-        }
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(counts(&v), (3, 5, 3), "{backend}: {v}");
     }

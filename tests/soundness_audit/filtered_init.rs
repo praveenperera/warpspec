@@ -131,7 +131,7 @@ fn a_filtered_record_set_init_counts_what_tlc_counts() {
                     backend,
                     &mode,
                 );
-                if bounded && forces_compiled(backend) && code == Some(1) {
+                if bounded && (forces_compiled(backend) || !mode.is_empty()) {
                     assert_eq!(v["result"], "stopped", "{at}: {v}");
                     assert_eq!(v["error"]["kind"], "capacity", "{at}: {v}");
                     assert_eq!(

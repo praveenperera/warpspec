@@ -957,6 +957,15 @@ impl Verifier<'_> {
                             && set.capacity > 0
                     }
                     SetSource::Flatten(x) => elem(x)? == *sort,
+                    SetSource::Image { base, graph } => {
+                        let of = elem(base)?;
+                        let known: HashSet<&CanonValue> = graph.iter().map(|(x, _)| x).collect();
+                        known.len() == graph.len()
+                            && graph.iter().all(|(x, y)| {
+                                fits(&CoreVal::Static(x.clone()), &of)
+                                    && fits(&CoreVal::Static(y.clone()), member)
+                            })
+                    }
                     SetSource::Comprehension { kind, plan, body } => {
                         let want = match kind {
                             Collect::Map => member,

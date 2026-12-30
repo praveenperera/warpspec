@@ -353,26 +353,32 @@ fn ewd840_preserves_initial_order_and_both_temporal_checks() {
 fn a_filtered_initial_product_needs_no_repeat_expansion() {
     use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
     on_checker_stack(|| {
-        let dir = "corpus/examples/specifications/Bakery-Boulangerie";
-        if !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../corpus/examples/specifications")
-            .is_dir()
-        {
-            eprintln!("skipped: no corpus/examples checkout");
-            return;
-        }
-        let case = Case::repo(dir, "MCBakery", "MCBakery");
-        // one attempt takes about 240 polls and a second would take over 480
+        let case = Case::new(
+            "Filtered",
+            r"EXTENDS Naturals
+VARIABLES f, g
+Init == /\ f \in [1..5 -> 0..3]
+        /\ g \in [1..5 -> BOOLEAN]
+        /\ \A i \in 1..5 : f[i] > 1 => g[i]
+Next == UNCHANGED <<f, g>>",
+            "INIT Init\nNEXT Next",
+        );
+        // one attempt at each unroll limit takes about 950 polls, and repeating the failed
+        // expansions takes about 1200
         let control = StopsAfter {
-            left: Cell::new(350),
+            left: Cell::new(1100),
             halt: Halt::Deadline,
         };
-        assert!(matches!(
-            case.compile_under(&control),
-            Err(ControlledError::Lower(LowerError::Declined(
-                DeclineReason::Expansion(_)
-            )))
-        ));
+        let outcome = case.compile_under(&control).map(|_| ());
+        assert!(
+            matches!(
+                outcome,
+                Err(ControlledError::Lower(LowerError::Declined(
+                    DeclineReason::Expansion(_)
+                )))
+            ),
+            "{outcome:?}"
+        );
     });
 }
 

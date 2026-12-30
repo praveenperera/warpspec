@@ -1,9 +1,10 @@
 //! Reduced safety counts and full-state temporal verdicts under SYMMETRY
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::harness::{counts, json, repo, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::evaluation_order::{Answer, assert_answer};
+use crate::harness::{AUTO_COLD, counts, json, repo, run};
+use crate::support::{self, BACKENDS, arg, modes, write_spec};
 
 /// How a check ends: exit 0 with its counts, or exit 13 for the named PROPERTY with its counts
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -382,6 +383,78 @@ fn jit_symmetry_liveness_matches_reference_across_threads_fp128_and_spill() {
                     "{cfg} ({label}): spill files left behind in {}",
                     spill_dir.display()
                 );
+            }
+        }
+    }
+}
+
+/// Strings and model values that meet in one variable are ranked together, and a permutation
+/// moves only the model values
+#[test]
+fn strings_beside_model_values_stay_where_a_permutation_moves_those() {
+    let state =
+        |owner: &str, seen: &str, msg: &str| json!({"owner": owner, "seen": seen, "msg": msg});
+    let witness = [
+        state("\"none\"", "{}", "[type |-> \"idle\"]"),
+        state("p1", "{p1}", "[type |-> \"one\", to |-> p1]"),
+        state(
+            "p2",
+            "{p1, p2}",
+            "[type |-> \"two\", to |-> p2, from |-> p1]",
+        ),
+        state(
+            "p3",
+            "{p1, p2, p3}",
+            "[type |-> \"two\", to |-> p3, from |-> p1]",
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (name, body, want) in [
+        (
+            "SymSymbols",
+            r#"EXTENDS Naturals, FiniteSets, TLC
+CONSTANTS p1, p2, p3
+P == {p1, p2, p3}
+Sym == Permutations(P)
+VARIABLES owner, seen, held, msgs
+Init == owner = "none" /\ seen = {"none"} /\ held = [q \in P \cup {"lock"} |-> "free"] /\ msgs = {}
+Next == \/ \E p \in P : /\ owner = "none" /\ owner' = p /\ seen' = seen \cup {p}
+                        /\ held' = [held EXCEPT !["lock"] = p] /\ msgs' = msgs \cup {[type |-> "req", from |-> p]}
+        \/ \E p \in P : /\ owner = p /\ owner' = "none" /\ seen' = seen \ {"none"}
+                        /\ held' = [held EXCEPT !["lock"] = "free", ![p] = "done"]
+                        /\ msgs' = msgs \cup {[type |-> "ack"]}
+Inv == /\ (owner = "none") = (held["lock"] = "free")
+       /\ \A m \in msgs : m.type = "req" => m.from \in seen"#,
+            Answer::passed((10, 19, 8)),
+        ),
+        (
+            "SymViolated",
+            r#"EXTENDS Naturals, FiniteSets, TLC
+CONSTANTS p1, p2, p3
+P == {p1, p2, p3}
+Sym == Permutations(P)
+VARIABLES owner, seen, msg
+Init == owner = "none" /\ seen = {} /\ msg = [type |-> "idle"]
+Next == \E p, q \in P : /\ owner # p /\ owner' = p /\ seen' = seen \cup {p}
+                        /\ msg' = IF p = q THEN [type |-> "one", to |-> p] ELSE [type |-> "two", to |-> p, from |-> q]
+Inv == ~(Cardinality(seen) = 3 /\ msg.type = "two" /\ msg.from = owner) /\ Cardinality(seen) < 3"#,
+            Answer::violated("Inv", (7, 24, 4), &witness),
+        ),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!("---- MODULE {name} ----\n{body}\n====\n"),
+            "CONSTANTS p1 = p1 p2 = p2 p3 = p3\nINIT Init\nNEXT Next\nSYMMETRY Sym\n\
+             INVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                if i > 0 && backend == "interp" {
+                    continue;
+                }
+                let (code, v) = support::check(&tla, &cfg, backend, mode);
+                assert_answer(&format!("{name} mode {i} {backend}"), code, &v, &want);
             }
         }
     }

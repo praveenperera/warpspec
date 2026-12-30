@@ -248,7 +248,7 @@ impl FoldMethod {
 }
 
 /// The operator of the Java method that makes `check` before its definition is evaluated
-pub(super) fn bag_method(check: BagCheck) -> JavaOverride {
+fn bag_method(check: BagCheck) -> JavaOverride {
     match check {
         BagCheck::Image => JavaOverride::BagOfAll,
         BagCheck::Difference => JavaOverride::BagDiff,
@@ -260,12 +260,35 @@ pub(super) fn bag_method(check: BagCheck) -> JavaOverride {
 }
 
 /// Why a Java method whose operand order and checks are not proven has no application
-pub(super) fn unplanned(java: JavaOverride) -> String {
+fn unplanned(java: JavaOverride) -> String {
     let op = java.operator();
     format!(
         "{}!{}, a Java method without a proven operand plan",
         op.module, op.name
     )
+}
+
+/// Why an application of `b` has no compiled plan
+pub(super) fn unplanned_builtin(b: BuiltinId) -> String {
+    match b {
+        BuiltinId::Java(method) => unplanned(method.id()),
+        BuiltinId::BagMethod(check) => unplanned(bag_method(check)),
+        BuiltinId::Nat
+        | BuiltinId::IntSet
+        | BuiltinId::Real
+        | BuiltinId::Strings
+        | BuiltinId::Seq => "an infinite set as a value".into(),
+        BuiltinId::SortSeq
+        | BuiltinId::Quantify
+        | BuiltinId::SelectInSeq
+        | BuiltinId::SelectInSubSeq
+        | BuiltinId::SelectLastInSeq
+        | BuiltinId::SelectLastInSubSeq
+        | BuiltinId::RemoveFirstMatch
+        | BuiltinId::DotDiGraph => "a Java method without a proven operand plan".into(),
+        BuiltinId::Permutations => "the module operator Permutations".into(),
+        b => format!("the operator {b:?}"),
+    }
 }
 
 /// How `e` is entered at `entry`, from its syntax and what startup kept
@@ -460,11 +483,9 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
+        let composition = composes(input, &graph);
+        let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
         let search = prepared.admit()?;
-        let mut composition = false;
-        each_reached(input, &graph, &mut |_, expr| {
-            composition |= matches!(expr.kind, ExprKind::Compose(..));
-        });
         if composition {
             // A pure operand can be replayed to visit its paths in order. Include
             // effects in actual arguments and captured definitions in this proof.
@@ -474,7 +495,9 @@ impl<'i, 's> ProgramFacts<'i, 's> {
                     why: "effects during action composition".into(),
                 });
             }
-            if !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty() {
+            let checked =
+                !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty();
+            if stepped && checked {
                 return Err(DeclineReason::UnsupportedFeature {
                     why: "action composition with checks on the outer step".into(),
                 });
@@ -543,6 +566,8 @@ pub(super) struct LayoutHints<'i> {
     exact_vars: Vec<ShapeId>,
     /// What the VIEW gives on those states, where the cfg names one
     view: Option<ShapeId>,
+    /// What the VIEW gives on the states of [`Self::exact_vars`]
+    exact_view: Option<ShapeId>,
 }
 
 /// The sort and bounds a value is laid out for, none where the hints saw it take no value
@@ -570,7 +595,7 @@ impl LayoutHints<'_> {
         // a map in a VIEW is one the layout refuses by name
         (
             vars,
-            self.view.map(|v| one(v, None, Maps::Stored)),
+            self.view.map(|v| one(v, self.exact_view, Maps::Stored)),
             view_values,
         )
     }
@@ -708,6 +733,15 @@ fn each_reached<'p>(
             walk(Some(id), &op.body, f);
         }
     }
+}
+
+/// Whether the check reaches an action composition from the roots of `graph`
+fn composes(input: &CompilerInput<'_>, graph: &CallGraph) -> bool {
+    let mut found = false;
+    each_reached(input, graph, &mut |_, e| {
+        found |= matches!(e.kind, ExprKind::Compose(..));
+    });
+    found
 }
 
 fn unsupported(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {
@@ -884,8 +918,16 @@ pub(super) fn uncompiled_checks(input: &CompilerInput<'_>) -> Result<(), Decline
 /// Every check [`uncompiled_checks`] declines, in the order the check lists them
 pub(super) fn uncompiled(input: &CompilerInput<'_>) -> impl Iterator<Item = DeclineReason> {
     let left_out = temporal_plan(input).is_none();
+    let merged = input.temporal.is_some();
     let temporal = input.checks.temporal.iter().filter(move |_| left_out);
-    temporal.map(|check| DeclineReason::UncompiledTemporal {
-        name: check.source.name.clone(),
+    temporal.map(move |check| {
+        let name = check.source.name.clone();
+        if merged {
+            DeclineReason::UncompiledTemporal { name }
+        } else {
+            DeclineReason::UnsupportedFeature {
+                why: format!("the temporal property {name}, which startup gave no liveness plan"),
+            }
+        }
     })
 }

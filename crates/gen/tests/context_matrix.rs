@@ -1765,28 +1765,36 @@ fn pinned_set_error(ctx: Context, probe: &Probe) -> Option<(Reference, Option<Ve
     if probe.expect != ProbeExpect::InterpRefused {
         return None;
     }
-    let (end, verdict) = match ctx {
-        Context::DirectInv | Context::IfMixed => (End::InvariantError("Inv".into()), None),
+    let raised = |cause| {
+        Some(Verdict::NextError {
+            action: Some("Next".into()),
+            message: CheckError::Raised(TlcError::Eval(probe.expr("x"))),
+            cause,
+            keep_call_stack: Default::default(),
+            then_deadlocked: false,
+        })
+    };
+    let (end, counts, verdict) = match ctx {
+        Context::DirectInv | Context::IfMixed => {
+            (End::InvariantError("Inv".into()), (2, 2, 2), None)
+        }
         Context::DirectNext
         | Context::InstanceTop
         | Context::LetRepeated
         | Context::OpRepeated
-        | Context::QuantCommaExists => (
+        | Context::QuantCommaExists => (End::NextError, (2, 2, 2), raised(NextCause::Eval)),
+        Context::InNextPrimed => (End::NextError, (1, 1, 1), raised(NextCause::Eval)),
+        Context::PrunedConstraint => (
             End::NextError,
-            Some(Verdict::NextError {
-                action: Some("Next".into()),
-                message: CheckError::Raised(TlcError::Eval(probe.expr("x"))),
-                cause: NextCause::Eval,
-                keep_call_stack: Default::default(),
-                then_deadlocked: false,
-            }),
+            (1, 2, 1),
+            raised(NextCause::ConstraintEval(Pruner::Constraint)),
         ),
         _ => return None,
     };
     Some((
         Reference {
             end,
-            counts: Some((2, 2, 2)),
+            counts: Some(counts),
             prints: Vec::new(),
         },
         verdict,
@@ -1930,10 +1938,8 @@ fn bags_and_selectseq_error_class_matrix() {
 
 #[test]
 fn set_and_mixed_kind_matrix() {
-    const EXPECTED_DECLINED: &[(&str, Decline)] = &[
-        ("ViewMerge_CrossValid", Decline::Feature),
-        ("ViewMerge_CrossWrongType", Decline::Interned),
-    ];
+    const EXPECTED_DECLINED: &[(&str, Decline)] =
+        &[("ViewMerge_CrossWrongType", Decline::Interned)];
     const EXPECTED_STOPPED: &[&str] = &[
         "DirectInv_CrossWrongType",
         "DirectNext_CrossWrongType",
@@ -2065,26 +2071,22 @@ fn extra_context_variants_control_view_matrix() {
 #[test]
 fn known_master_bug_set_error_class_and_refusal_parity() {
     const EXPECTED_DECLINED: &[(&str, Decline)] = &[
-        ("InNextPrimed_SetCupWrongType", Decline::Set),
         ("ViewMerge_BigUnionNonSetWrongType", Decline::Interned),
         ("ViewMerge_BigUnionWrongType", Decline::Interned),
-        ("ViewMerge_SubsetWrongType", Decline::Interned),
     ];
     const EXPECTED_STOPPED: &[&str] = &[
         "InNextPrimed_BigUnionNonSetWrongType",
         "InNextPrimed_BigUnionWrongType",
-        "InNextPrimed_SubsetWrongType",
         "PrunedConstraint_BigUnionNonSetWrongType",
         "PrunedConstraint_BigUnionWrongType",
-        "PrunedConstraint_SetCupWrongType",
-        "PrunedConstraint_SubsetWrongType",
         "ViewMerge_SetCupWrongType",
+        "ViewMerge_SubsetWrongType",
     ];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();
         stats.run_cells(Context::CANONICAL, KNOWN_MASTER_BUG_PROBES);
         stats.assert_exact("known_master_bugs", EXPECTED_DECLINED, EXPECTED_STOPPED);
-        assert_eq!(stats.compiled_agreed, 28);
+        assert_eq!(stats.compiled_agreed, 32);
     });
 }
 

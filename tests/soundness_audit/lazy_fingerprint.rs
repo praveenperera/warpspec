@@ -9,6 +9,8 @@
 
 use std::path::Path;
 
+use serde_json::json;
+
 use crate::evaluation_order::{Decline, assert_declined};
 use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::counts;
@@ -31,7 +33,8 @@ enum Want {
     Raises(&'static str),
     /// The constraint raises before admission and the successor cannot be displayed
     ConstraintError,
-    /// The invariant `Inv` is violated (exit 12) in a successor whose `y` cannot be printed
+    /// The invariant `Inv` is violated (exit 12) in a successor TLC cannot rebuild, after a
+    /// trace of the initial state alone
     Violated,
 }
 
@@ -119,7 +122,8 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
             Want::Raises("init_evaluation"),
             Decline::Receiver(r"\cap"),
         ),
-        // the invariant fails on the pruned successor, whose `y` TLC cannot print either
+        // the invariant fails on the pruned successor, which TLC cannot rebuild for the trace: it
+        // prints the initial state and stops there
         (
             "PrunedViolation",
             next(CAP),
@@ -170,7 +174,9 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
                     Want::Violated => {
                         assert_eq!(code, Some(12), "{what}");
                         assert_eq!(v["violation"]["property"], "Inv", "{what}");
-                        assert!(v["trace"].is_null(), "{what}");
+                        let states: Vec<_> = v["trace"].as_array().into_iter().flatten().collect();
+                        assert_eq!(states.len(), 1, "{what}");
+                        assert_eq!(states[0]["tla"], json!({"x": "0", "y": "{}"}), "{what}");
                     }
                 }
             }
@@ -182,9 +188,9 @@ fn a_lazy_set_raises_only_in_a_successor_the_constraints_keep() {
 /// set assigned beside it, however Next guards it. The generator once packed every variable
 /// before the bound's check, building the set and stopping with an evaluation error (exit 75)
 /// where TLC 2026.11.28 passes. An invariant that reads the set raises TLC's error on the
-/// pruned successor (exit 75); warpspec cannot print the set to tell that error from one the
-/// invariant raises later, as a read that does not enumerate the set raises nothing, so it
-/// stops with an error rather than guess TLC's exit code
+/// pruned successor, then fails rebuilding that successor for its trace, which interrupts the
+/// worker before it finishes reporting (exit 75); warpspec does not model that order, so it stops
+/// without an answer rather than guess TLC's exit code and counts
 #[test]
 fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -252,10 +258,10 @@ fn a_constraint_bound_prunes_before_the_lazy_set_is_built() {
                     None => {
                         assert_eq!(code, Some(1), "{what}");
                         assert_eq!(v["error"]["kind"], "generation", "{what}");
-                        let message = v["error"]["message"].as_str().unwrap_or_default();
-                        assert!(message.contains("invariant TypeOK"), "{what}");
-                        assert!(message.contains("y could not be printed"), "{what}");
-                        assert!(v["trace"].is_null(), "{what}");
+                        assert_eq!(v["error"]["reason"], "unsupported", "{what}");
+                        for part in ["stats", "stopped_bfs", "violation", "trace"] {
+                            assert!(v[part].is_null(), "{part}: {what}");
+                        }
                     }
                 }
             }

@@ -150,6 +150,47 @@ Next == \E r \in Readers :
 }
 
 #[test]
+fn an_integer_update_keeps_an_empty_function_of_any_form() {
+    on_checker_stack(|| {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE";
+        Case::new(
+            "EmptyForms",
+            r"EXTENDS Integers
+VARIABLES f, x
+Init == x \in 0..2 /\ f \in {<<>>, [k \in {} |-> k], [k \in 1..0 |-> k]}
+Next == x < 3 /\ x' = x + 1 /\ f' = [f EXCEPT ![x] = 1 \div 0]",
+            cfg,
+        )
+        .compiles(End::Pass, (4, 6, 2));
+
+        Case::new(
+            "EmptiedForms",
+            r"EXTENDS Integers
+VARIABLES f, x
+Init == x = 0 /\ f = [k \in 2..3 |-> k]
+Next == \/ x = 0 /\ x' = 1 /\ f' = [k \in {3, 4} |-> k]
+        \/ x = 1 /\ x' = 2 /\ f' = [k \in 5..4 |-> k]
+        \/ x = 2 /\ x' = 3 /\ f' = [k \in {y \in {2, 3} : y > x + 1} |-> k]
+        \/ x <= 3 /\ UNCHANGED x /\ f' = [f EXCEPT ![x] = 7]",
+            cfg,
+        )
+        .compiles(End::Pass, (4, 8, 4));
+
+        // a record fails on the key even where the function of an unknown form is empty
+        Case::new(
+            "RecordForm",
+            r#"EXTENDS Integers
+VARIABLES f, x
+Init == x = 0 /\ f = [a |-> 1]
+Next == \/ x = 0 /\ x' = 1 /\ f' = [k \in {y \in {"a"} : x > 0} |-> 1]
+        \/ x = 1 /\ UNCHANGED x /\ f' = [f EXCEPT ![x] = 7]"#,
+            cfg,
+        )
+        .stops(End::Pass, Some((2, 3, 2)), Some(TrapReason::MixedKinds));
+    });
+}
+
+#[test]
 fn explicit_history_limits_keep_checked_element_slots() {
     on_checker_stack(|| {
         let case = histories();

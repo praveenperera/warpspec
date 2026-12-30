@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use warpspec_abi::walk::StepRule;
 use warpspec_lir::{GpuModule, ProbeModule, VerifiedModule, verify};
@@ -54,71 +55,42 @@ fn by_action(m: &GpuModule<warpspec_lir::VerdictReady>) -> StepRule {
     StepRule::Action { actions }
 }
 
-/// Assembles the search's and the simulation's modules of the model `src` for every arch in
-/// [`ARCHS`], giving ptxas's errors
-fn assemble(ptxas: &Path, dir: &Path, name: &str, m: &VerifiedModule) -> Result<(), String> {
+/// Assembles the search's and the simulation's modules of the model `src` for `arch`,
+/// giving ptxas's errors
+fn assemble(
+    ptxas: &Path,
+    dir: &Path,
+    name: &str,
+    m: &VerifiedModule,
+    arch: &str,
+) -> Result<(), String> {
     let m = &GpuModule::try_from(m.clone()).map_err(|b| b.to_string())?;
-    for arch in ARCHS {
-        let target = Target::parse(arch).expect("a known arch");
-        let search = emit(m, target).map_err(|b| format!("{arch}: {b}"))?;
-        let walks = |rule| emit_simulation(m, rule, target).map_err(|b| format!("{arch}: {b}"));
-        let simulate = walks(by_action(m))?;
-        let generate = walks(StepRule::Successor)?;
-        for (what, ptx, entries) in [
-            ("search", &search, &SEARCH[..]),
-            ("simulate", &simulate, &SIMULATION[..]),
-            ("generate", &generate, &SIMULATION[..]),
-        ] {
-            for k in entries {
-                if !ptx.contains(&format!(".entry {k}(")) {
-                    return Err(format!("{arch}: the {what} module has no {k}"));
-                }
-            }
-            let path = dir.join(format!("{name}_{what}_{arch}.ptx"));
-            std::fs::write(&path, ptx).expect("write the PTX");
-            let out = Command::new(ptxas)
-                .args(["--gpu-name", arch, "-o"])
-                .arg(dir.join(format!("{name}_{what}_{arch}.cubin")))
-                .arg(&path)
-                .output()
-                .expect("run ptxas");
-            if !out.status.success() {
-                return Err(format!(
-                    "{arch} {what}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                        .lines()
-                        .take(8)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                ));
+    let target = Target::parse(arch).expect("a known arch");
+    let search = emit(m, target).map_err(|b| format!("{arch}: {b}"))?;
+    let walks = |rule| emit_simulation(m, rule, target).map_err(|b| format!("{arch}: {b}"));
+    let simulate = walks(by_action(m))?;
+    let generate = walks(StepRule::Successor)?;
+    for (what, ptx, entries) in [
+        ("search", &search, &SEARCH[..]),
+        ("simulate", &simulate, &SIMULATION[..]),
+        ("generate", &generate, &SIMULATION[..]),
+    ] {
+        for k in entries {
+            if !ptx.contains(&format!(".entry {k}(")) {
+                return Err(format!("{arch}: the {what} module has no {k}"));
             }
         }
-    }
-    Ok(())
-}
-
-/// Assembles a probe-only model's search and counterexample kernels for every arch in [`ARCHS`]
-fn assemble_probe(ptxas: &Path, dir: &Path, name: &str, m: &ProbeModule) -> Result<(), String> {
-    let m = &GpuModule::try_from(m.clone()).map_err(|b| b.to_string())?;
-    for arch in ARCHS {
-        let target = Target::parse(arch).expect("a known arch");
-        let search = emit_skipping_pruned_checks(m, target).map_err(|b| format!("{arch}: {b}"))?;
-        for k in SEARCH {
-            if !search.contains(&format!(".entry {k}(")) {
-                return Err(format!("{arch}: the probe search module has no {k}"));
-            }
-        }
-        let path = dir.join(format!("{name}_probe_{arch}.ptx"));
-        std::fs::write(&path, &search).expect("write the PTX");
+        let path = dir.join(format!("{name}_{what}_{arch}.ptx"));
+        std::fs::write(&path, ptx).expect("write the PTX");
         let out = Command::new(ptxas)
             .args(["--gpu-name", arch, "-o"])
-            .arg(dir.join(format!("{name}_probe_{arch}.cubin")))
+            .arg(dir.join(format!("{name}_{what}_{arch}.cubin")))
             .arg(&path)
             .output()
             .expect("run ptxas");
         if !out.status.success() {
             return Err(format!(
-                "{arch} probe: {}",
+                "{arch} {what}: {}",
                 String::from_utf8_lossy(&out.stderr)
                     .lines()
                     .take(8)
@@ -128,6 +100,74 @@ fn assemble_probe(ptxas: &Path, dir: &Path, name: &str, m: &ProbeModule) -> Resu
         }
     }
     Ok(())
+}
+
+/// Assembles a probe-only model's search and counterexample kernels for `arch`
+fn assemble_probe(
+    ptxas: &Path,
+    dir: &Path,
+    name: &str,
+    m: &ProbeModule,
+    arch: &str,
+) -> Result<(), String> {
+    let m = &GpuModule::try_from(m.clone()).map_err(|b| b.to_string())?;
+    let target = Target::parse(arch).expect("a known arch");
+    let search = emit_skipping_pruned_checks(m, target).map_err(|b| format!("{arch}: {b}"))?;
+    for k in SEARCH {
+        if !search.contains(&format!(".entry {k}(")) {
+            return Err(format!("{arch}: the probe search module has no {k}"));
+        }
+    }
+    let path = dir.join(format!("{name}_probe_{arch}.ptx"));
+    std::fs::write(&path, &search).expect("write the PTX");
+    let out = Command::new(ptxas)
+        .args(["--gpu-name", arch, "-o"])
+        .arg(dir.join(format!("{name}_probe_{arch}.cubin")))
+        .arg(&path)
+        .output()
+        .expect("run ptxas");
+    if !out.status.success() {
+        return Err(format!(
+            "{arch} probe: {}",
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .take(8)
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    Ok(())
+}
+
+/// Most assemblers one test runs at a time, each of which may hold a gigabyte
+const ASSEMBLERS: usize = 4;
+
+/// The errors `assemble` gives for the `models` on every arch in [`ARCHS`], in their order
+fn failures<T: Sync>(
+    models: &[T],
+    assemble: impl Fn(&T, &str) -> Result<(), String> + Sync,
+) -> Vec<String> {
+    let jobs: Vec<_> = (models.iter())
+        .flat_map(|m| ARCHS.map(|arch| (m, arch)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut failed = Vec::new();
+        while let i = next.fetch_add(1, Ordering::Relaxed)
+            && let Some((m, arch)) = jobs.get(i)
+        {
+            failed.extend(assemble(m, arch).err().map(|e| (i, e)));
+        }
+        failed
+    };
+    let mut failed: Vec<_> = std::thread::scope(|s| {
+        let workers = [(); ASSEMBLERS].map(|()| s.spawn(work));
+        (workers.into_iter())
+            .flat_map(|w| w.join().expect("an assembler thread"))
+            .collect()
+    });
+    failed.sort_unstable();
+    failed.into_iter().map(|(_, e)| e).collect()
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -144,18 +184,11 @@ fn every_model_assembles() {
     };
     let dir = scratch("ptxas-models");
     let models = packed::compiled_models();
-    let mut failed: Vec<String> = models
-        .iter()
-        .filter_map(|(name, m, _)| {
-            assemble(&ptxas, &dir, name, m)
-                .err()
-                .map(|e| format!("{name}: {e}"))
-        })
-        .collect();
-    failed.extend(packed::probe_only_models().iter().filter_map(|(name, p)| {
-        assemble_probe(&ptxas, &dir, name, p)
-            .err()
-            .map(|e| format!("{name} (probe): {e}"))
+    let mut failed = failures(models, |(name, m, _), arch| {
+        assemble(&ptxas, &dir, name, m, arch).map_err(|e| format!("{name}: {e}"))
+    });
+    failed.extend(failures(packed::probe_only_models(), |(name, p), arch| {
+        assemble_probe(&ptxas, &dir, name, p, arch).map_err(|e| format!("{name} (probe): {e}"))
     }));
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
     let required = packed::corpus();
@@ -169,8 +202,15 @@ fn ordered_cut_assembles() {
         return;
     };
     let (m, _) = packed::recorded("ordered_cut").expect("compile OrderedCut");
-    assemble(&ptxas, &scratch("ptxas-ordered-cut"), "ordered_cut", &m)
-        .expect("assemble OrderedCut search, trace and simulation kernels");
+    let dir = scratch("ptxas-ordered-cut");
+    let failed = failures(&[m], |m, arch| {
+        assemble(&ptxas, &dir, "ordered_cut", m, arch)
+    });
+    assert!(
+        failed.is_empty(),
+        "assemble OrderedCut search, trace and simulation kernels: {}",
+        failed.join("\n\n")
+    );
 }
 
 #[test]
@@ -180,18 +220,12 @@ fn every_width_assembles() {
         return;
     };
     let dir = scratch("ptxas-widths");
-    let failed: Vec<String> = (1..=64)
-        .filter_map(|w| {
-            assemble(
-                &ptxas,
-                &dir,
-                &format!("w{w}"),
-                &warpspec_gen::fixtures::width(w),
-            )
-            .err()
-            .map(|e| format!("W={w}: {e}"))
-        })
+    let widths: Vec<_> = (1..=64)
+        .map(|w| (w, warpspec_gen::fixtures::width(w)))
         .collect();
+    let failed = failures(&widths, |(w, m), arch| {
+        assemble(&ptxas, &dir, &format!("w{w}"), m, arch).map_err(|e| format!("W={w}: {e}"))
+    });
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
@@ -239,7 +273,7 @@ fn kernels_with_recursive_calls_and_large_locals_assemble() {
     model.funcs.retain(|f| f.name != "fingerprint");
     model.funcs.extend(m.finish().unwrap().funcs);
     let model = verify(model).expect("a verdict module");
-    assemble(&ptxas, &dir, "calls", &model)
-        .expect("assemble recursive device calls and local stores");
+    let failed = failures(&[model], |m, arch| assemble(&ptxas, &dir, "calls", m, arch));
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -181,9 +181,9 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     })
 }
 
-/// Only plain CPU layouts without typed model values can share symbol ranks
+/// Only CPU layouts without a VIEW or typed model values can share symbol ranks
 fn symbols(input: &CompilerInput<'_>) -> bool {
-    maps(input) == Maps::Stored
+    !input.request.target().is_gpu()
         && input.plan.view.is_none()
         && input
             .names

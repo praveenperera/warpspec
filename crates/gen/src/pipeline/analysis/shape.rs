@@ -1616,7 +1616,13 @@ impl<'t> Shapes<'t> {
             }
             Shape::Records(rows) => {
                 if !rows.iter().all(|row| row.same_names(&rows[0])) {
-                    return dynamic;
+                    return match self.list(id, MAX_SET_BITS).and_then(|vs| self.sorted(vs)) {
+                        Some(vs) => match sorts::listed(&vs, self.symbols) {
+                            sort if sorts::plain_rows(&sort) => (sort, Bounds::FiniteDomain(vs)),
+                            _ => dynamic,
+                        },
+                        None => dynamic,
+                    };
                 }
                 let mut fields: BTreeMap<String, ShapeId> = BTreeMap::new();
                 for row in rows.iter() {

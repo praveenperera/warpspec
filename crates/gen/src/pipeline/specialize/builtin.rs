@@ -22,10 +22,13 @@ use warpspec_value::{Fault, FaultClass};
 use super::bags::Combine;
 use super::entries::{Evaluated, Repeats};
 use super::env::{Bound, Env};
+use super::lexical::StateRead;
+use super::sets::TupleWidth;
 use super::value::{Demand, SEQ_ROOM, all_static, comparable};
 use super::varying::ModelTypes;
 use crate::pipeline::analysis::{
-    BagCall, BitCall, FoldMethod, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span, over_interval,
+    BagCall, BitCall, FoldMethod, FuncKind, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span,
+    over_interval, unplanned_builtin,
 };
 
 use super::{
@@ -43,6 +46,13 @@ const INTERVAL_ROOM: i64 = 256;
 
 /// Most times the body of a fold is specialized to settle what its accumulator holds
 const FOLD_ROUNDS: usize = 8;
+
+/// Whether a set operation still has to count the members of its operands
+#[derive(Clone, Copy)]
+enum Listing {
+    Counted,
+    Settled,
+}
 
 /// A resolved binary operator with its lexical frame, not the caller's
 struct FoldBody<'a> {
@@ -62,12 +72,16 @@ struct Held {
     shape: ShapeId,
     repeats: Repeats,
     reduces: bool,
+    func: FuncKind,
 }
 
 impl Held {
     /// The accumulator `value` as a step reads it
     fn entries(&self, value: CoreVal) -> Evaluated {
-        self.repeats.of(value).reducible(self.reduces)
+        self.repeats
+            .of(value)
+            .reducible(self.reduces)
+            .held_as(self.func)
     }
 }
 
@@ -83,18 +97,11 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         use BuiltinId as B;
         let unplanned = || {
-            use crate::pipeline::analysis::{bag_method, unplanned};
-
-            let why = if let B::Java(method) = b {
-                unplanned(method.id())
-            } else if let B::BagMethod(check) = b {
-                unplanned(bag_method(check))
-            } else {
-                format!("the operator {b:?}")
-            };
             Halt::Decline(super::Doubt {
                 trap: Some((TrapReason::UnsupportedBuiltin, id)),
-                reason: DeclineReason::UnsupportedFeature { why },
+                reason: DeclineReason::UnsupportedFeature {
+                    why: unplanned_builtin(b),
+                },
             })
         };
         if let Some(method) = FoldMethod::of(b) {
@@ -118,9 +125,6 @@ impl<'a> Spec<'a> {
         }
         if let Some(call) = BagCall::of(b, args) {
             return self.bag_query(call, env, st, id);
-        }
-        if let (B::TlcEval, [operand]) = (b, args) {
-            return self.tlc_eval(operand, env, st);
         }
         if let (B::Domain, [operand]) = (b, args) {
             return self.function_domain(operand, env, st, id);
@@ -790,25 +794,33 @@ impl<'a> Spec<'a> {
             let sets = self.bind_sets(binds, env, st, id)?;
             let listed = self.listed_contexts(st, binds, &sets, env, id)?;
             self.lists(listed, id)?;
-            return self.collect_set(Collect::Map, (params, sets), body, env, st, id);
+            return self.collect_set(
+                (Collect::Map, TupleWidth::Exact),
+                (params, sets),
+                body,
+                env,
+                st,
+                id,
+            );
         }
         self.value(a, env, st)
     }
 
     /// TLC's EvaluatingValue wraps errors evaluating the operand as core evaluator errors
-    fn tlc_eval(&mut self, operand: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    pub(super) fn tlc_eval(&mut self, operand: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
         // TLCEval evaluates a lexical constant in an empty context without a state.
         // a bound name gives TLC a real context even when its actual value is constant
         let bound = std::iter::successors(env.as_deref(), |f| f.next.as_deref())
             .any(|f| f.slots.iter().any(|slot| matches!(slot, Bound::Val(_))));
-        if !bound && self.hidden_state(operand, env)? {
+        let read = self.state_read(operand, env)?;
+        if !bound && read == StateRead::Hidden {
             return unsupported("a TLCEval override that can hide a state read from SANY");
         }
         // keep fingerprint mode for VIEW keys (including symmetry and forced
         // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
-        let result = self.raising(self.raising.caught(), |s| s.value(operand, env, st));
+        let result = self.raising(self.raising.caught(), |s| s.operand(operand, env, st));
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches
         let wraps = |site: &FaultSite| {
@@ -832,7 +844,8 @@ impl<'a> Spec<'a> {
                 return self.fail(FaultCause::EvalError, site.label.clone(), site.expr);
             }
         }
-        result
+        // a constant TLC may keep is normalized, which drops its repeats
+        result.map(|v| v.converted(read == StateRead::Visible))
     }
 
     /// DOMAIN reads an unbuilt constructor's bound without forcing any entry
@@ -1282,6 +1295,7 @@ impl<'a> Spec<'a> {
         let mut held = Held {
             repeats: seed.repeats(),
             reduces: seed.reduces,
+            func: seed.func,
             sort: sorts::of(&seed.value),
             shape: self.shape(&seed.value),
         };
@@ -1296,25 +1310,35 @@ impl<'a> Spec<'a> {
                     sorts::of(&v.value),
                     v.repeats(),
                     v.reduces,
+                    v.func,
                 ))
             });
-            let (shape, given, repeats, reduces): (ShapeId, Sort, Repeats, bool) = match next {
-                Ok(next) => next,
-                // a body that always fails gives the accumulator nothing
-                Err(Halt::Fails(_)) => (Shapes::BOTTOM, Sort::Bottom, Repeats::None, true),
-                Err(h) => return Err(h),
-            };
+            let (shape, given, repeats, reduces, func): (ShapeId, Sort, Repeats, bool, FuncKind) =
+                match next {
+                    Ok(next) => next,
+                    // a body that always fails gives the accumulator nothing
+                    Err(Halt::Fails(_)) => (
+                        Shapes::BOTTOM,
+                        Sort::Bottom,
+                        Repeats::None,
+                        true,
+                        FuncKind::NotFunction,
+                    ),
+                    Err(h) => return Err(h),
+                };
             let wider = sorts::join(&held.sort, &given);
             if sorts::has_dynamic(&wider) && !self.has_arena() {
                 return unsupported("a fold whose accumulator has values of different shapes");
             }
             let joined = self.shapes.join(held.shape, shape);
             let grown = joined != held.shape || wider != held.sort;
-            if !grown && repeats <= held.repeats && reduces >= held.reduces {
+            let func = held.func.join(func);
+            if !grown && repeats <= held.repeats && reduces >= held.reduces && func == held.func {
                 return self.settled_fold(seed.value, held, source, f);
             }
             held.repeats = held.repeats.max(repeats);
             held.reduces &= reduces;
+            held.func = func;
             if !grown {
                 continue;
             }
@@ -1344,7 +1368,9 @@ impl<'a> Spec<'a> {
         let body = self.looped(|s| {
             s.block(|s| {
                 let v = f(s, held.entries(value.clone()))?;
-                kept = v.repeats() <= held.repeats && v.reduces >= held.reduces;
+                kept = v.repeats() <= held.repeats
+                    && v.reduces >= held.reduces
+                    && held.func.join(v.func) == held.func;
                 Ok(s.convert(v.value, &sort, None))
             })
         })?;
@@ -1644,13 +1670,7 @@ impl<'a> Spec<'a> {
         reduces: [bool; 2],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let (n, m) = (self.listed_most(&a, id)?, self.listed_most(&b, id)?);
-        let listed = match op {
-            SetOp::Union => n.zip(m).and_then(|(n, m)| n.checked_add(m)),
-            SetOp::Intersect | SetOp::Difference => n,
-        };
-        self.lists(listed.map(|n| n.max(self.entries)), id)?;
-        self.canonical_set_op(op, a, b, reduces, id)
+        self.combined(op, [a, b], reduces, Listing::Counted, id)
     }
 
     pub(super) fn canonical_set_op(
@@ -1659,6 +1679,37 @@ impl<'a> Spec<'a> {
         a: CoreVal,
         b: CoreVal,
         reduces: [bool; 2],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.combined(op, [a, b], reduces, Listing::Settled, id)
+    }
+
+    /// Stops a run whose operands have more members than TLC may list
+    fn count_operands(
+        &mut self,
+        op: SetOp,
+        [a, b]: [&CoreVal; 2],
+        listing: Listing,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        match listing {
+            Listing::Settled => return Ok(()),
+            Listing::Counted => {}
+        }
+        let (n, m) = (self.listed_most(a, id)?, self.listed_most(b, id)?);
+        let listed = match op {
+            SetOp::Union => n.zip(m).and_then(|(n, m)| n.checked_add(m)),
+            SetOp::Intersect | SetOp::Difference => n,
+        };
+        self.lists(listed.map(|n| n.max(self.entries)), id)
+    }
+
+    fn combined(
+        &mut self,
+        op: SetOp,
+        [a, b]: [CoreVal; 2],
+        reduces: [bool; 2],
+        listing: Listing,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         // TLC's Reducible (SetEnumValue / IntervalValue) cup/cap/diff short-circuit on empty
@@ -1679,6 +1730,7 @@ impl<'a> Spec<'a> {
             SetOp::Union | SetOp::Intersect | SetOp::Difference => {}
         }
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
+            self.count_operands(op, [&a, &b], listing, id)?;
             let r = match op {
                 SetOp::Union => ops::union::<_, OpError>(self.tree, x, y),
                 SetOp::Intersect => ops::intersect::<_, OpError>(self.tree, x, y),
@@ -1689,13 +1741,15 @@ impl<'a> Spec<'a> {
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));
         let sort = sorts::join(&sa, &sb);
         let sets = [&sa, &sb].map(|s| matches!(s, Sort::Set(_) | Sort::Dynamic));
-        if sets == [true, true]
-            && self.has_arena()
-            && !super::value::comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types)
+        if self.has_arena()
+            && (sets != [true, true]
+                || !comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types))
         {
             let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
-            let combine =
-                |s: &mut Self| s.on_arena(ArenaOp::Combine(op), [a.clone(), b.clone()], id);
+            let combine = |s: &mut Self| {
+                s.count_operands(op, [&a, &b], listing, id)?;
+                s.on_arena(ArenaOp::Combine(op), [a.clone(), b.clone()], id)
+            };
             let a_empty = match reduces[0] {
                 true => self.is_empty_set(&a, id)?,
                 false => self.bool(false),
@@ -1737,6 +1791,7 @@ impl<'a> Spec<'a> {
                 ),
             );
         }
+        self.count_operands(op, [&a, &b], listing, id)?;
         self.produce(SetSource::Combine(op, a, b), sort, id)
     }
 

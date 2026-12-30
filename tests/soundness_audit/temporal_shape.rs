@@ -8,6 +8,7 @@
 
 use serde_json::json;
 
+use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, json, run, warpspec};
 use crate::support::{BACKENDS, Tlc, arg, assert_tlc, write_spec};
 
@@ -36,9 +37,30 @@ fn a_box_of_a_box_is_liveness_and_a_box_of_a_name_is_named_by_it() {
         Expected::TemporalError,
     );
     check_temporal_case(r"WF_x(x' = x + 1)", "", Expected::Stutter);
-    let box_deadlock = [json!({ "x": 0 }), json!({ "x": 1 })];
-    for backend in ["auto", "interp", "jit"] {
-        assert_tlc("BoxBox", backend, &Tlc::Deadlock(&box_deadlock));
+    // TLC reports the deadlock and then the temporal violation on the same trace (exit 11),
+    // which one report cannot carry; without the deadlock check it reports the second alone
+    let boxed = "---- MODULE BoxBox ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x = 0 /\\ x' = 1\nProp == [][](x = 0)\n====\n";
+    for (cfg, both) in [("", true), ("CHECK_DEADLOCK FALSE\n", false)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = format!("INIT Init\nNEXT Next\nPROPERTY Prop\n{cfg}");
+        let (tla, cfg) = write_spec(dir.path(), "BoxBox", boxed, &cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = crate::support::check(&tla, &cfg, backend, &[]);
+            if both {
+                super::tableau_constants::refused(code, &v, backend);
+                let message = v["error"]["message"].as_str().unwrap();
+                assert!(message.contains("second error"), "{backend}: {v}");
+                continue;
+            }
+            assert_eq!(code, Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Prop", "{backend}: {v}");
+            let xs = v["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| &s["vars"]["x"]);
+            assert_eq!(xs.collect::<Vec<_>>(), [0, 1], "{backend}: {v}");
+        }
     }
 
     let x0 = [json!({ "x": 0 })];
@@ -313,8 +335,9 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
         );
     }
 
-    // 2. Per-solution order: an earlier safety-temporal violation (`P1 == ~<>(x = 0)`) beats
-    //    a later solution's atom evaluation error (`P2 == []<>(1 \div x = 0)`), matching TLC.
+    // 2. A safety-temporal violation (`P1 == ~<>(x = 0)`) and a later solution's atom error
+    //    (`P2 == []<>(1 \div x = 0)`): TLC reports both (exit 12), which one report cannot
+    //    carry.
     let (tla_p, cfg_p) = write_spec(
         dir.path(),
         "SolutionOrderSafetyFirst",
@@ -334,22 +357,12 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(
-            out.status.code(),
-            Some(12),
+        super::tableau_constants::refused(out.status.code(), &v, backend);
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("both of which TLC reports"),
             "SolutionOrderSafetyFirst [{backend}]: {v}"
         );
-        assert_eq!(
-            v["violation"]["property"], "P1",
-            "SolutionOrderSafetyFirst [{backend}]: {v}"
-        );
-        let trace: Vec<i64> = v["trace"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["vars"]["x"].as_i64().unwrap())
-            .collect();
-        assert_eq!(trace, vec![0], "SolutionOrderSafetyFirst [{backend}]: {v}");
     }
 
     // 3. Effects stop at the failing parent without running later parents or replaying `Next`.
@@ -360,6 +373,11 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
         "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
     );
     for backend in BACKENDS.into_iter().chain(["interp"]) {
+        if forces_compiled(backend) {
+            let (code, v) = crate::support::check(&tla_p, &cfg_p, backend, &[]);
+            assert_declined("SafetyTemporalPrintOnce", code, &v, Decline::Effects);
+            continue;
+        }
         let out = run(&[
             "check",
             arg(&tla_p),
@@ -470,11 +488,12 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
         "LabeledBoxActionRefused [interp] must not pass"
     );
 
-    // 6. Generation-order successor traversal matches TLC's finite trace (`0 -> 2 -> 1`, not `0 -> 2 -> 0`).
+    // 6. States 0 and 1 each complete the violation after 2. TLC walks a state's successors in
+    //    the order of their fingerprints, so its `-fp` polynomial decides which one it reports.
     let (tla_p, cfg_p) = write_spec(
         dir.path(),
-        "SafetyTemporalGenOrder",
-        "---- MODULE SafetyTemporalGenOrder ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {0, 1}\nNext == (x \\in {0, 1} /\\ x' = 2) \\/ (x = 2 /\\ x' = 1) \\/ (x = 2 /\\ x' = 0)\nSpec == Init /\\ [][Next]_x\nProp == ~<>(x = 2 /\\ <>(x \\in {0, 1}))\n====\n",
+        "SafetyTemporalFingerprintOrder",
+        "---- MODULE SafetyTemporalFingerprintOrder ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {0, 1}\nNext == (x \\in {0, 1} /\\ x' = 2) \\/ (x = 2 /\\ x' = 1) \\/ (x = 2 /\\ x' = 0)\nSpec == Init /\\ [][Next]_x\nProp == ~<>(x = 2 /\\ <>(x \\in {0, 1}))\n====\n",
         "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
     );
     for backend in BACKENDS.into_iter().chain(["interp"]) {
@@ -493,18 +512,21 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
         assert_eq!(
             out.status.code(),
             Some(12),
-            "SafetyTemporalGenOrder [{backend}]: {v}"
+            "SafetyTemporalFingerprintOrder [{backend}]: {v}"
         );
+        assert_eq!(v["violation"]["property"], "Prop", "{backend}: {v}");
+        let totals = crate::harness::closing(&v);
+        let totals = ["distinct", "generated"].map(|k| totals[k].as_u64());
+        assert_eq!(totals, [Some(3), Some(6)], "{backend}: {v}");
         let trace: Vec<i64> = v["trace"]
             .as_array()
             .unwrap()
             .iter()
             .map(|s| s["vars"]["x"].as_i64().unwrap())
             .collect();
-        assert_eq!(
-            trace,
-            vec![0, 2, 1],
-            "SafetyTemporalGenOrder [{backend}] trace: {v}"
+        assert!(
+            [[0, 2, 0], [0, 2, 1]].iter().any(|t| trace == t),
+            "SafetyTemporalFingerprintOrder [{backend}] trace: {v}"
         );
     }
 
@@ -867,6 +889,15 @@ fn initial_enabled_unassigned_prime_exits_151_and_op_param_action_keeps_tlc_name
             "--json",
         ]);
         let v = json(&out);
+        if forces_compiled(backend) {
+            assert_declined(
+                "OpParamBoxAction",
+                out.status.code(),
+                &v,
+                Decline::Generation("property def_arg capture 0:0 is a deferred Operator"),
+            );
+            continue;
+        }
         assert_eq!(
             out.status.code(),
             Some(13),
@@ -938,6 +969,12 @@ Prop == {prop}
     v
 }
 
+const INTERPRETED_WALK: Decline = Decline::Generation(
+    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
+);
+const NO_PLAN: Decline =
+    Decline::Generation("the temporal property Prop, which startup gave no liveness plan");
+
 #[test]
 fn temporal_startup_precedes_assumptions_in_both_modes() {
     // TLC rejects the label in liveness setup and the empty domain in the config
@@ -953,18 +990,18 @@ fn temporal_startup_precedes_assumptions_in_both_modes() {
                 ("L :: [][x' = 0]_x", "", 255, "temporal_evaluation"),
                 (r"\A i \in {} : x = i", "ASSUME FALSE", 77, "tautology"),
             ] {
-                let (exit, kind) = if backend == "interp" && code == 77 {
-                    (1, "generation")
-                } else {
-                    (code, kind)
-                };
-                let v = startup_case(backend, simulate, prop, startup, exit);
+                let v = startup_case(backend, simulate, prop, startup, code);
                 assert_eq!(v["error"]["kind"], kind, "{v}");
                 assert!(v["trace"].is_null() && v["lasso_trace"].is_null(), "{v}");
             }
             let v = startup_case(backend, simulate, "<>(x = 1)", "ASSUME FALSE", 10);
             assert_eq!(v["error"]["kind"], "assumption", "{v}");
             for prop in ["<>(x = 1)", r"(TRUE \/ <>(x = 1)) /\ <>(x = 1)"] {
+                if simulate && forces_compiled(backend) {
+                    let v = startup_case(backend, simulate, prop, "", 1);
+                    assert_declined(prop, Some(1), &v, INTERPRETED_WALK);
+                    continue;
+                }
                 let v = startup_case(backend, simulate, prop, "", 13);
                 assert_eq!(v["violation"]["property"], "Prop", "{v}");
                 assert_eq!(
@@ -996,22 +1033,23 @@ fn temporal_startup_with_no_solutions_keeps_simulation_checks() {
     let fold = r"TRUE \/ <>(x = 1)";
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for startup in ["ASSUME FALSE", ""] {
-            let (exit, kind) = if backend == "interp" {
-                (1, "generation")
-            } else {
-                (77, "tautology")
-            };
-            let v = startup_case(backend, false, fold, startup, exit);
-            assert_eq!(v["error"]["kind"], kind, "{v}");
+            let v = startup_case(backend, false, fold, startup, 77);
+            assert_eq!(v["error"]["kind"], "tautology", "{v}");
         }
         let v = startup_case(backend, true, fold, "ASSUME FALSE", 10);
         assert_eq!(v["error"]["kind"], "assumption", "{v}");
+        let mixed = format!(r"({fold}) /\ [][x' = 0]_x");
+        if forces_compiled(backend) {
+            for (prop, why) in [(fold, NO_PLAN), (&mixed, INTERPRETED_WALK)] {
+                let v = startup_case(backend, true, prop, "", 1);
+                assert_declined(prop, Some(1), &v, why);
+            }
+            continue;
+        }
         let v = startup_case(backend, true, fold, "", 0);
         assert_eq!(v["simulation"]["traces_completed"], 1, "{v}");
         assert_eq!(v["simulation"]["states_generated"], 4, "{v}");
         assert!(v["trace"].is_null() && v["violation"].is_null(), "{v}");
-
-        let mixed = format!(r"({fold}) /\ [][x' = 0]_x");
         let v = startup_case(backend, true, &mixed, "", 13);
         assert_eq!(v["violation"]["kind"], "action", "{v}");
         assert_eq!(v["simulation"]["states_generated"], 2, "{v}");
@@ -1028,18 +1066,15 @@ fn temporal_startup_runs_interpreter_effects_once_in_order() {
         let v = startup_case("interp", simulate, "L :: [][x' = 0]_x", write, 255);
         assert_eq!(v["error"]["kind"], "temporal_evaluation", "{v}");
         assert_eq!(v["prints"], json!([]), "{v}");
-        for (prop, reason) in [
-            (r"\A i \in {} : x = i", "empty domain"),
-            (r#"PrintT("probe") \/ <>(x = 1)"#, "PrintT"),
-        ] {
-            let v = startup_case("interp", simulate, prop, write, 1);
-            assert_eq!(v["result"], "stopped", "{v}");
-            assert!(
-                v["error"]["message"].as_str().unwrap().contains(reason),
-                "{v}"
-            );
-            assert_eq!(v["prints"], json!([]), "{v}");
-        }
+        let v = startup_case("interp", simulate, r"\A i \in {} : x = i", write, 77);
+        assert_eq!(v["error"]["kind"], "tautology", "{v}");
+        assert_eq!(v["prints"], json!([]), "{v}");
+        let printing = r#"PrintT("probe") \/ <>(x = 1)"#;
+        let v = startup_case("interp", simulate, printing, write, 1);
+        assert_eq!(v["result"], "stopped", "{v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("PrintT"), "{v}");
+        assert_eq!(v["prints"], json!([]), "{v}");
         let v = startup_case(
             "interp",
             simulate,
@@ -1051,10 +1086,9 @@ ASSUME Start /\ PrintT(TLCGet("diameter")) /\ FALSE"#,
         assert_eq!(v["error"]["kind"], "assumption", "{v}");
         let diameter = if simulate { "0" } else { "1" };
         assert_eq!(v["prints"], json!(["\"constant\"", diameter]), "{v}");
-        assert!(v["trace"].is_null(), "{v}");
-        if simulate {
-            assert_eq!(v["simulation"]["states_generated"], 0, "{v}");
-            assert_eq!(v["simulation"]["traces_completed"], 0, "{v}");
+        // TLC prints no totals where an ASSUME fails before the search starts
+        for part in ["trace", "simulation", "stats", "stopped_bfs"] {
+            assert!(v[part].is_null(), "{part}: {v}");
         }
     }
 }
@@ -1158,6 +1192,15 @@ fn recursive_temporal_cycles_exit_255_while_terminating_recursion_passes() {
             "--json",
         ]);
         let v = json(&out);
+        if forces_compiled(backend) {
+            assert_declined(
+                "RecTempTerm",
+                out.status.code(),
+                &v,
+                Decline::Generation("state predicate 0 capture 0:0 is a deferred Argument"),
+            );
+            continue;
+        }
         assert_eq!(out.status.code(), Some(0), "RecTempTerm [{backend}]: {v}");
         assert_eq!(v["stats"]["distinct"], 2, "RecTempTerm [{backend}]: {v}");
         assert_eq!(v["stats"]["generated"], 3, "RecTempTerm [{backend}]: {v}");
@@ -1375,6 +1418,15 @@ fn nonstandard_specification_shapes_and_tlcget_distinct_match_tlc() {
             "--json",
         ]);
         let v = json(&out);
+        if forces_compiled(backend) {
+            assert_declined(
+                "SpecEnabled",
+                out.status.code(),
+                &v,
+                Decline::Generation("an ENABLED outside a predicate over a stored state"),
+            );
+            continue;
+        }
         assert_eq!(out.status.code(), Some(11), "SpecEnabled [{backend}]: {v}");
         assert_eq!(v["result"], "deadlock", "SpecEnabled [{backend}]: {v}");
         let totals = crate::support::stop_totals(&v);
@@ -1567,6 +1619,15 @@ fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
             "--json",
         ]);
         let v = json(&out);
+        if forces_compiled(backend) {
+            assert_declined(
+                "BoxedParamName",
+                out.status.code(),
+                &v,
+                Decline::Generation("invariant p capture 0:0 is a deferred Argument"),
+            );
+            continue;
+        }
         assert_eq!(
             out.status.code(),
             Some(12),
@@ -1691,8 +1752,7 @@ fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
     // 31 strong-fairness conjuncts wrapped inside `IF TRUE` and a label overflow TLC's 32-bit
     // `LNN.toDNF` count (TLC 2026.11.28: exit 255, and 30 exhaust its heap), an artificial
     // limit. The copies are one SF_x(Next), which TLC checks with 3 conjuncts: exit 0, 2
-    // distinct, 3 generated. The interpreter checks fairness factored, so it gives that answer,
-    // and the compiled search, which does not check this property, refuses cleanly
+    // distinct, 3 generated. Every backend checks fairness factored, so each gives that answer
     let (sf_tla, sf_cfg) = write_spec(
         dir.path(),
         "SfIfLabelDnfLimit",
@@ -1712,18 +1772,6 @@ fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
             "--json",
         ]);
         let v = json(&out);
-        if backend == "jit" {
-            assert_eq!(
-                out.status.code(),
-                Some(1),
-                "SfIfLabelDnfLimit [{backend}]: {v}"
-            );
-            assert_eq!(
-                v["error"]["reason"], "unsupported",
-                "SfIfLabelDnfLimit [{backend}]: {v}"
-            );
-            continue;
-        }
         assert_eq!(
             out.status.code(),
             Some(0),

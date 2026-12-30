@@ -73,6 +73,18 @@ pub(super) struct PreparedPlan<'a> {
 /// One startup predicate and its frames, innermost last
 type Prepared<'a, T> = (&'a T, Vec<PreparedFrame<'a>>);
 
+/// `exprs` with the definitions `frames` binds around them
+fn framed<'a>(
+    exprs: Vec<&'a Expr>,
+    frames: &[PreparedFrame<'a>],
+) -> impl Iterator<Item = &'a Expr> {
+    let defs = frames.iter().flat_map(|frame| match frame {
+        PreparedFrame::Definitions(group) => group.defs.as_slice(),
+        PreparedFrame::Values { .. } => &[],
+    });
+    exprs.into_iter().chain(defs.map(|d| &d.body))
+}
+
 /// `roots` with the deferred bindings of each one's scope resolved
 fn resolved<'a, T>(
     input: &'a CompilerInput<'_>,
@@ -156,25 +168,24 @@ impl<'a> PreparedPlan<'a> {
             .iter()
             .chain(&self.step_atoms)
             .map(|(a, fs)| (tested(&a.test), fs));
-        for (exprs, frames) in self
-            .actions
-            .iter()
-            .map(|(a, fs)| (vec![a.expr], fs))
-            .chain(checks)
-            .chain(atoms)
-        {
-            roots.extend(exprs);
-            for frame in frames {
-                if let PreparedFrame::Definitions(group) = frame {
-                    roots.extend(group.defs.iter().map(|d| &d.body));
-                }
-            }
-        }
+        roots.extend(self.steps());
+        roots.extend(
+            checks
+                .chain(atoms)
+                .flat_map(|(exprs, frames)| framed(exprs, frames)),
+        );
         roots.extend(input.checks.constraints.iter().map(|c| c.expr));
         roots.extend(input.checks.action_constraints.iter().map(|c| c.expr));
         // startup supplies the evaluated group, only ordinary reads need the definition
         roots.extend(&plan.view);
         roots
+    }
+
+    /// The next-state actions, with the definitions their frames carry
+    pub fn steps(&self) -> Vec<&'a Expr> {
+        (self.actions.iter())
+            .flat_map(|(a, frames)| framed(vec![a.expr], frames))
+            .collect()
     }
 
     pub fn admit(self) -> Result<SearchPlan<'a>, DeclineReason> {

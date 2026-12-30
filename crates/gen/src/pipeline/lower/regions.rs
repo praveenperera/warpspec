@@ -641,7 +641,9 @@ impl Names<'_> {
                     self.val(x);
                     self.val(y);
                 }
-                SetSource::Flatten(x) | SetSource::Power(x) => self.val(x),
+                SetSource::Flatten(x) | SetSource::Power(x) | SetSource::Image { base: x, .. } => {
+                    self.val(x)
+                }
                 SetSource::Comprehension { plan, body, .. } => {
                     self.plan(plan);
                     self.block(body);
@@ -763,6 +765,7 @@ impl Size<'_> {
                 }
                 SetSource::Combine(_, x, _) => 16 + 8 * of(x).min(8),
                 SetSource::Flatten(_) | SetSource::Power(_) => 40,
+                SetSource::Image { graph, .. } => 8 + 2 * graph.len(),
                 SetSource::Comprehension { body, .. } => {
                     40 + 4 * leaves(sort).min(8) + self.block(body)?
                 }

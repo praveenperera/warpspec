@@ -215,6 +215,7 @@ fn declines_effects_and_non_generating_contexts() {
         (r"ENABLED (A \cdot B) /\ UNCHANGED x", ""),
         (r"A \cdot B", "ACTION_CONSTRAINT Step"),
         (r"A \cdot B", "PROPERTY Safe"),
+        (r"A", "PROPERTY Joined"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -229,6 +230,7 @@ A == x' = 1
 B == x' = 0
 Step == x' = x
 Safe == [][Step]_x
+Joined == [][A \cdot B]_x
 Next == {next}
 ====
 "

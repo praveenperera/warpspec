@@ -495,10 +495,7 @@ fn choose_over_nat_and_int_sets_matches_tlc() {
 #[test]
 fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let (ring_spec, ring_cfg) = crate::support::write_spec(
-        dir.path(),
-        "LazyUnionRingBuffer",
-        "---- MODULE LazyUnionRingBuffer ----\n\
+    let ring = "---- MODULE LazyUnionRingBuffer ----\n\
          EXTENDS Integers\n\
          CONSTANTS NULL, Readers, Writers\n\
          VARIABLE ringbuffer\n\
@@ -513,24 +510,37 @@ fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
              readers: UNION { [0..3 -> SUBSET Readers] },\n\
              writers: UNION { [0..3 -> SUBSET Writers] }\n\
          ]\n\
-         ====\n",
-        "INIT Init\nNEXT Next\nCONSTANTS NULL = NULL\nReaders = {r1, r2}\nWriters = {w1}\nINVARIANT TypeOk\nCHECK_DEADLOCK FALSE\n",
+         ====\n";
+    let ring_config = "INIT Init\nNEXT Next\nCONSTANTS NULL = NULL\nReaders = {r1, r2}\nWriters = {w1}\nINVARIANT TypeOk\nCHECK_DEADLOCK FALSE\n";
+    let (ring_spec, ring_cfg) =
+        crate::support::write_spec(dir.path(), "LazyUnionRingBuffer", ring, ring_config);
+    let (stray_spec, stray_cfg) = crate::support::write_spec(
+        dir.path(),
+        "RingBufferStray",
+        &ring.replace("LazyUnionRingBuffer", "RingBufferStray").replace(
+            "Next == ringbuffer' = [ringbuffer EXCEPT !.slots[0] = IF @ = NULL THEN 1 ELSE NULL]",
+            r"Next == \E i \in 0..3, r \in Readers \cup Writers : ringbuffer' = [ringbuffer EXCEPT !.readers[i] = @ \cup {r}]",
+        ),
+        ring_config,
     );
-    // no compiled search holds `Readers` in the form a member of `SUBSET Readers` takes
-    for b in ["jit", "rustc"] {
-        let (code, v) = crate::support::check(&ring_spec, &ring_cfg, b, &[]);
-        let at = format!("LazyUnionRingBuffer on {b}");
-        let why =
-            Decline::Generation("unsupported feature: the constant {r1, r2} in its use's form");
-        assert_compiled_declined(&at, code, &v, why);
-    }
-    for b in [AUTO_COLD, "interp"] {
+    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
         let (code, v) = crate::support::check(&ring_spec, &ring_cfg, b, &[]);
         assert_eq!(code, Some(0), "LazyUnionRingBuffer on {b}: {v}");
         assert_eq!(
             crate::harness::counts(&v),
             (2, 3, 2),
             "LazyUnionRingBuffer on {b}: {v}"
+        );
+        let (code, v) = crate::support::check(&stray_spec, &stray_cfg, b, &[]);
+        assert_eq!(code, Some(12), "RingBufferStray on {b}: {v}");
+        assert_eq!(
+            v["violation"]["property"], "TypeOk",
+            "RingBufferStray on {b}: {v}"
+        );
+        assert_eq!(
+            crate::harness::counts(&v),
+            (10, 10, 2),
+            "RingBufferStray on {b}: {v}"
         );
     }
 

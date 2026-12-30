@@ -1588,6 +1588,11 @@ Inv == x = 0
             assert_eq!(v["trace_rebuild"], "too_many_next_states", "{v}");
             assert_eq!(xs(&v), [0], "{v}");
             assert_eq!(v["trace"][0]["vars"]["q"], json!([{"a": 0}]), "{v}");
+        } else if !continued {
+            // TLC: 9,610,001 states generated, 2 distinct, depth 2
+            assert_eq!(out.status.code(), Some(0), "{v}");
+            assert_eq!(v["result"], "ok", "{v}");
+            assert_eq!(crate::harness::counts(&v), (2, 9_610_001, 2), "{v}");
         } else {
             assert_eq!(out.status.code(), Some(1), "{v}");
             assert_eq!(v["result"], "stopped", "{v}");

@@ -103,9 +103,9 @@ fn value_holds_model(v: &CanonValue) -> bool {
 fn holds_model(rep: &Rep, u: &Universes) -> bool {
     match rep {
         Rep::Handle
-        | Rep::Atom(Kind::Model)
-        | Rep::Set(Kind::Model)
-        | Rep::Fun(Keys::Scalar(Kind::Model), _) => true,
+        | Rep::Atom(Kind::Model | Kind::Symbol)
+        | Rep::Set(Kind::Model | Kind::Symbol)
+        | Rep::Fun(Keys::Scalar(Kind::Model | Kind::Symbol), _) => true,
         Rep::Fun(Keys::Compound(c), e) => Positions::compound(*c, u).is_some() || holds_model(e, u),
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => false,
         Rep::Mask(id) => holds_model(u.universe(*id).rep(), u),
@@ -368,9 +368,14 @@ pub(super) fn canon(
             positions.push((id, out.add_u32_table(&name, &table)?));
         }
         let models = l.u.values(Kind::Model);
-        let table = group.table(models, l.tree)?;
+        // a symbol's rank is its model value's, or follows every one of them for a string
+        let atoms = match l.u.values(Kind::Symbol) {
+            [] => models,
+            symbols => symbols,
+        };
+        let table = group.table(atoms, l.tree)?;
         let inv_table = if moving.iter().any(|&i| is_fixed_model_fun(l, group, i)) {
-            let inv = invert_table(&table, models.len());
+            let inv = invert_table(&group.table(models, l.tree)?, models.len());
             Some(out.add_u32_table(INV_IMAGES, &inv)?)
         } else {
             None
@@ -380,6 +385,7 @@ pub(super) fn canon(
             table: out.add_u32_table(IMAGES, &table)?,
             inv_table,
             models: models.len() as u64,
+            atoms: atoms.len() as u64,
             positions,
         })
     };
@@ -437,8 +443,10 @@ struct Images<'a> {
     table: ConstRef,
     /// Inverse of `table` when some moving variable is a fixed-domain model-keyed function
     inv_table: Option<ConstRef>,
-    /// The model values each member's row of the table has
+    /// The model values, the first entries of each member's row of the table
     models: u64,
+    /// The model values and strings each member's row of the table has
+    atoms: u64,
     /// The table of each listed universe whose values some member may move
     positions: Vec<(Positions, ConstRef)>,
 }
@@ -528,13 +536,11 @@ impl Images<'_> {
         })?)
     }
 
-    /// Where member `k` sends the model value at position `at`
+    /// Where member `k` sends the model value or symbol at position `at`
     fn atom(&self, k: &V, at: V) -> BuildResult<V> {
-        self.table.val().index(
-            k.clone()
-                .wrapping_mul(u64v(self.models))?
-                .wrapping_add(at)?,
-        )
+        self.table
+            .val()
+            .index(k.clone().wrapping_mul(u64v(self.atoms))?.wrapping_add(at)?)
     }
 
     /// The image of `x` under member `k`, in the same register form
@@ -549,10 +555,11 @@ impl Images<'_> {
                 vec![x.clone(), k.clone().cast(Int::U32)?],
             )?),
             Rep::Atom(_) => Ok(self.atom(k, x.clone().cast(Int::U64)?)?),
-            Rep::Set(_) => {
+            Rep::Set(kind) => {
+                let count = u64v(u.values(*kind).len() as u64);
                 let from = b.let_val("members", x.clone())?;
                 let to = b.let_val("moved", u64v(0))?;
-                b.for_range_val("model", u64v(0), u64v(self.models), |b, i| {
+                b.for_range_val("atom", u64v(0), count, |b, i| {
                     b.if_then(has(&from.get(), &i)?, |b| {
                         let j = self.atom(k, i)?.cast(Int::U64)?;
                         b.assign_local(&to, to.get().bit_or(u64v(1).shift_left(j)?)?)
@@ -561,23 +568,24 @@ impl Images<'_> {
                 Ok(to.get())
             }
             Rep::Fun(kind, r) => {
+                let count = u.keys(*kind).len() as u64;
                 let moved = match *kind {
-                    Keys::Scalar(Kind::Model) => Some(&self.table),
+                    Keys::Scalar(Kind::Model | Kind::Symbol) => Some((&self.table, self.atoms)),
                     Keys::Compound(c) => Positions::compound(c, u)
                         .map(|id| self.positions(id))
-                        .transpose()?,
-                    Keys::Scalar(_) => None,
+                        .transpose()?
+                        .map(|table| (table, count)),
+                    Keys::Scalar(Kind::Bool | Kind::Int | Kind::Str) => None,
                 };
                 let from = b.let_val("function", x.clone())?;
                 let to = b.let_val("moved", rep.zero(u)?)?;
-                let keys = u64v(u.keys(*kind).len() as u64);
                 carry(|held| {
-                    b.for_range_val("key", u64v(0), keys.clone(), |b, i| {
+                    b.for_range_val("key", u64v(0), u64v(count), |b, i| {
                         b.if_then(has(&from.get().field(0)?, &i)?, |b| {
                             let value = from.get().field(1)?.index(i.clone())?;
                             let value = held.hold(self.image(b, r, &value, k))?;
-                            let j = if let Some(table) = moved {
-                                let row = k.clone().wrapping_mul(keys.clone())?;
+                            let j = if let Some((table, stride)) = moved {
+                                let row = k.clone().wrapping_mul(u64v(stride))?;
                                 table.val().index(row.wrapping_add(i)?)?.cast(Int::U64)?
                             } else {
                                 i

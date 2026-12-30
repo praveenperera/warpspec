@@ -38,6 +38,8 @@ pub(crate) enum Decline {
     Effects,
     /// It shows the text of a value, which TLC builds from its Java class
     JavaText,
+    /// It calls TLCSet where the search evaluates no action
+    RegisterOutsideWalk,
     /// The compiler has no plan for the ToString operator
     ToString,
     /// It calls this operator (`Module!Name`), which TLC computes in Java, with no known order
@@ -56,6 +58,9 @@ impl Decline {
                     .to_string()
             }
             Self::Effects => "the compilation is granted no effects".to_string(),
+            Self::RegisterOutsideWalk => {
+                "TLCSet in an invariant, a PROPERTY or the VIEW".to_string()
+            }
             Self::ToString => "unsupported feature: the operator ToString".to_string(),
             Self::JavaText => "shows a set, sequence, record or function, whose text TLC builds \
                                from its Java class"

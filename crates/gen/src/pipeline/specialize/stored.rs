@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use warpspec_sema::hir::{BuiltinId, VarId};
 use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
 
-use super::Spec;
+use super::{Spec, sorts};
 use crate::pipeline::analysis::{
     BitCall, MAX_SET_BITS, RecursionPlan, Row, Shape, ShapeId, Shapes, Span, joined,
 };
@@ -329,17 +329,91 @@ impl Spec<'_> {
     /// Binds the node `expr` of `sort` with the shape its operands give it, or folds a pure
     /// non-failing node to the single value its shape has
     pub(super) fn bind(&mut self, expr: CoreExpr, sort: Sort) -> CoreVal {
+        let cheap = self.b.lifting() && self.is_cheap(&expr, &sort);
+        self.bind_at(expr, sort, cheap)
+    }
+
+    /// [`Self::bind`] for a cheap node whose operands were proven to give it a value
+    pub(super) fn bind_total(&mut self, expr: CoreExpr, sort: Sort) -> CoreVal {
+        self.bind_at(expr, sort, true)
+    }
+
+    fn bind_at(&mut self, expr: CoreExpr, sort: Sort, cheap: bool) -> CoreVal {
         let shape = self.computed_shape(&expr, &sort);
         if !may_fail_or_run(&expr)
             && let Some(v) = self.shapes.known(shape)
         {
             return CoreVal::Static(v.clone());
         }
-        let v = self.b.bind(expr, sort);
+        let v = self.b.bind(expr, sort, cheap);
         if let CoreVal::Dynamic(t, _) = v {
             self.holds(t, shape);
         }
         v
+    }
+
+    /// Whether `expr` is a few machine operations and gives a value whatever its operands are
+    fn is_cheap(&mut self, expr: &CoreExpr, sort: &Sort) -> bool {
+        match expr {
+            CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => true,
+            CoreExpr::Set(set) => match &set.source {
+                SetSource::Combine(_, x, y) => [x, y].into_iter().all(|v| {
+                    matches!(v, CoreVal::Static(_)) || sorts::of(v) == *sort && self.is_mask(v)
+                }),
+                SetSource::Image { .. } => true,
+                SetSource::Listed(_)
+                | SetSource::Flatten(_)
+                | SetSource::Power(_)
+                | SetSource::Comprehension { .. } => false,
+            },
+            CoreExpr::Insert { base, value, .. } => {
+                let known = matches!(base, CoreVal::Static(_));
+                matches!(
+                    sort,
+                    Sort::Function { range, .. }
+                        if (known || sorts::of(base) == *sort) && sorts::of(value) == **range
+                )
+            }
+            CoreExpr::Unary(CoreUnOp::Not, _)
+            | CoreExpr::Binary(CoreBinOp::And | CoreBinOp::Or, ..) => true,
+            CoreExpr::Unary(CoreUnOp::Card, x) => self.is_mask(x),
+            CoreExpr::Binary(CoreBinOp::Eq | CoreBinOp::Ne, x, y) => {
+                let sort = sorts::of(x);
+                sort == sorts::of(y)
+                    && (is_scalar(&sort)
+                        || [x, y].into_iter().all(|v| {
+                            matches!((v, &sort), (CoreVal::Static(_), Sort::Set(_)))
+                                || self.is_mask(v)
+                        }))
+            }
+            CoreExpr::Binary(CoreBinOp::Lt | CoreBinOp::Le | CoreBinOp::Gt | CoreBinOp::Ge, ..) => {
+                true
+            }
+            CoreExpr::Val(_)
+            | CoreExpr::Unary(..)
+            | CoreExpr::Binary(..)
+            | CoreExpr::Select { .. }
+            | CoreExpr::First(_)
+            | CoreExpr::MakeSeq(_)
+            | CoreExpr::MakeRecord(_)
+            | CoreExpr::Except { .. }
+            | CoreExpr::Convert { .. }
+            | CoreExpr::Arena { .. } => false,
+        }
+    }
+
+    /// Whether lowering is expected to hold `v` as a mask of a set: the layout gives its sort
+    /// one, or every member it may have is one of a few compound values
+    pub(super) fn is_mask(&mut self, v: &CoreVal) -> bool {
+        let Sort::Set(elem) = sorts::of(v) else {
+            return false;
+        };
+        if is_scalar(&elem) {
+            return *elem != Sort::Int && self.is_bitmask_set(&Sort::Set(elem));
+        }
+        let shape = self.shape(v);
+        let members = self.shapes.elem(shape);
+        self.shapes.list(members, MASKED).is_some() || self.is_bitmask_set(&Sort::Set(elem))
     }
 
     /// Whether every value described by `shape` is representable in `sort`
@@ -692,6 +766,16 @@ impl Spec<'_> {
                 let x = self.shape(x);
                 self.shapes.builtin(B::BigUnion, &[x])
             }
+            SetSource::Image { base, graph } => {
+                let images: HashSet<&CanonValue> = graph.iter().map(|(_, y)| y).collect();
+                let distinct = u32::try_from(images.len()).ok();
+                let ids: Vec<ShapeId> = (images.into_iter())
+                    .map(|y| self.shapes.value(y.clone()))
+                    .collect();
+                let elem = self.shapes.join_all(ids);
+                let most = self.most(base).into_iter().chain(distinct).min();
+                self.shapes.set(elem, most)
+            }
             SetSource::Combine(op, x, y) => {
                 let xs = [self.shape(x), self.shape(y)];
                 let op = match op {
@@ -728,6 +812,23 @@ impl Spec<'_> {
     }
 }
 
+/// The most compound members a set may have that is held as a mask though no layout lists them
+const MASKED: usize = 64;
+
+fn is_scalar(sort: &Sort) -> bool {
+    match sort {
+        Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model => true,
+        Sort::Bottom
+        | Sort::Set(_)
+        | Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. }
+        | Sort::Dynamic => false,
+    }
+}
+
 /// Whether `expr` may raise, trap, or run side effects at run time without a preceding
 /// `Stmt::Check` having already proved it succeeds
 fn may_fail_or_run(expr: &CoreExpr) -> bool {
@@ -738,6 +839,7 @@ fn may_fail_or_run(expr: &CoreExpr) -> bool {
             | SetSource::Power(_)
             | SetSource::Flatten(_)
             | SetSource::Combine(..)
+            | SetSource::Image { .. }
             | SetSource::Listed(_) => true,
         },
         CoreExpr::Val(_)

@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 
+use crate::evaluation_order::{self, assert_declined_after};
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -54,6 +55,17 @@ fn trace(v: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// A compiled search asked for by name is granted no register reads
+const REGISTER_READ: evaluation_order::Decline =
+    evaluation_order::Decline::Runner("the compilation is granted no effects");
+
+/// Asserts automatic selection declined a storage mode only a compiled search has, on a model
+/// whose effects no compiled search may run
+fn assert_storage_declined(at: &str, code: Option<i32>, v: &Value) {
+    let why = evaluation_order::Decline::Generation("require a compiled CPU search");
+    assert_declined_after(at, code, v, why, &[]);
+}
+
 /// The liveness cfgs, then the same checks with the safety search alone
 const WITH_LIVENESS: &str = "PROPERTY P\n";
 
@@ -80,6 +92,10 @@ fn an_invariant_prints_after_each_init_print_in_tlcs_order() {
             let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{live}");
             let (code, v) = check(dir.path(), "PrintInitOrder", PRINT_ORDER, &cfg, b, &[]);
             let at = format!("{live:?} {b}: {v}");
+            if forced(b) {
+                Decline::Effects.assert(&at, code, &v);
+                continue;
+            }
             assert_eq!(code, Some(12), "{at}");
             assert_eq!(v["violation"]["property"], "Inv", "{at}");
             assert_eq!(trace(&v), [json!({"x": 1})], "{at}");
@@ -124,6 +140,14 @@ fn init_prints_nothing_after_a_failed_invariant() {
                 let cfg = format!("INIT Init\nNEXT Next\n{keep}INVARIANT Check\n{live}");
                 let (code, v) = check(dir.path(), "InitAfterInv", INIT_AFTER, &cfg, b, extra);
                 let at = format!("{keep:?} {live:?} {b} {extra:?}: {v}");
+                if forced(b) {
+                    Decline::Effects.assert(&at, code, &v);
+                    continue;
+                }
+                if !extra.is_empty() {
+                    assert_storage_declined(&at, code, &v);
+                    continue;
+                }
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(v["violation"]["property"], "Check", "{at}");
                 assert_eq!(prints(&v), ["100"], "{at}");
@@ -196,14 +220,7 @@ fn a_printing_action_under_enabled_is_refused() {
                 assert_eq!(v["stats"]["depth"], 2, "{at}");
                 assert_eq!(prints(&v), ["991", "991", "991", "991"], "{at}");
             } else {
-                assert_eq!(code, Some(1), "{at}");
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert!(prints(&v).is_empty(), "{at}");
-                let m = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(
-                    m.contains("PrintT with liveness PROPERTIES is not supported"),
-                    "{at}"
-                );
+                Decline::Effects.assert(&at, code, &v);
             }
         }
     }
@@ -258,11 +275,7 @@ fn a_printing_state_predicate_replays_on_the_lasso() {
                 "{at}"
             );
         } else {
-            assert_eq!(code, Some(1), "{at}");
-            assert_eq!(v["result"], "stopped", "{at}");
-            assert!(prints(&v).is_empty(), "{at}");
-            let m = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(m.contains("calls Print, PrintT or TLCSet"), "{at}");
+            Decline::Effects.assert(&at, code, &v);
         }
     }
 }
@@ -299,6 +312,10 @@ fn init_effects_with_failing_initial_tableau_atom_are_refused() {
                     extra,
                 );
                 let at = format!("{inv:?} {b} {extra:?}: {v}");
+                if forced(b) {
+                    Decline::Effects.assert(&at, code, &v);
+                    continue;
+                }
                 assert_eq!(code, Some(1), "{at}");
                 assert_eq!(v["result"], "stopped", "{at}");
                 assert!(prints(&v).is_empty(), "{at}");
@@ -336,11 +353,21 @@ Goal == <>(x = 0)
     };
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nPROPERTY Goal\n";
     for b in BACKENDS {
-        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"][..]] {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+            let refused = |at: &str, code, v: &Value| {
+                let refused = forced(b) || !extra.is_empty();
+                if refused {
+                    assert_declined_after(at, code, v, REGISTER_READ, &["\"assumed\""]);
+                }
+                refused
+            };
             let _ = std::fs::remove_dir_all(spill);
             let name = "InitSpecAssumeReg";
             let (code, v) = check(dir.path(), name, &spec(name, 1), cfg, b, extra);
             let at = format!("{name} {b} {extra:?}: {v}");
+            if refused(&at, code, &v) {
+                continue;
+            }
             assert_eq!(code, Some(0), "{at}");
             assert_eq!(v["result"], "ok", "{at}");
             assert_eq!(v["stats"]["generated"], 2, "{at}");
@@ -351,6 +378,9 @@ Goal == <>(x = 0)
             let name = "InitSpecAssumeRegWrong";
             let (code, v) = check(dir.path(), name, &spec(name, 0), cfg, b, extra);
             let at = format!("{name} {b} {extra:?}: {v}");
+            if refused(&at, code, &v) {
+                continue;
+            }
             assert_eq!(code, Some(12), "{at}");
             assert_eq!(v["violation"]["property"], "Inv", "{at}");
             assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
@@ -693,15 +723,30 @@ Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
 
     // TLC prints 5 in each case. A compiled search is granted no register writes, so it
     // declines before the POSTCONDITION could print the startup value of 3
-    for (name, init, next, extra, cfg) in [
-        ("RegInit", r"x = 0 /\ Write", "UNCHANGED x", "", ""),
-        ("RegNext", "x = 0", r"Write /\ UNCHANGED x", "", ""),
+    for (name, init, next, extra, cfg, why) in [
+        (
+            "RegInit",
+            r"x = 0 /\ Write",
+            "UNCHANGED x",
+            "",
+            "",
+            Decline::Effects,
+        ),
+        (
+            "RegNext",
+            "x = 0",
+            r"Write /\ UNCHANGED x",
+            "",
+            "",
+            Decline::Effects,
+        ),
         (
             "RegInv",
             "x = 0",
             "UNCHANGED x",
             "Inv == Write",
             "INVARIANT Inv",
+            Decline::RegisterOutsideWalk,
         ),
         (
             "RegConstraint",
@@ -709,6 +754,7 @@ Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
             "UNCHANGED x",
             "Good == Write",
             "CONSTRAINT Good",
+            Decline::Effects,
         ),
     ] {
         let tla = format!(
@@ -728,7 +774,7 @@ Post == PrintT(TLCGet(1)) /\ TLCGet(1) = 5
             let (code, v) = check(dir.path(), name, &tla, &cfg, b, &["--threads", "1"]);
             let at = format!("{name} {b}: {v}");
             if forced(b) {
-                Decline::Effects.assert(&at, code, &v);
+                why.assert(&at, code, &v);
                 assert!(v["postcondition"].is_null(), "{at}");
             } else {
                 let answer = Answer::new(0, (1, 2, 1)).prints(&["5"]);
@@ -842,6 +888,10 @@ Next == UNCHANGED x
                 b,
                 &[],
             );
+            if forced(b) {
+                Decline::Effects.assert(&format!("{fault} {b}"), code, &v);
+                continue;
+            }
             assert_eq!(code, Some(75), "{b} {fault}: {v}");
             assert_eq!(v["error"]["kind"], "init_evaluation");
             assert_eq!(
@@ -872,6 +922,10 @@ Next == UNCHANGED x
             b,
             &[],
         );
+        if forced(b) {
+            Decline::Effects.assert(b, code, &v);
+            continue;
+        }
         assert_eq!(code, Some(75), "{b}: {v}");
         assert_eq!(prints(&v), ["0  TRUE", "1  TRUE"], "{b}: {v}");
         assert_eq!(v["stopped_bfs"]["generated"], 0);
@@ -925,15 +979,9 @@ Next == x # x /\ UNCHANGED x
         );
         for b in BACKENDS.into_iter().chain(["interp"]) {
             let (code, v) = check(dir.path(), "Power", &tla, cfg, b, &[]);
-            if matches!(b, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{b}: {v}");
-                assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
-                assert!(v["trace"].is_null());
-            } else {
-                assert_eq!(code, Some(11), "{b}: {v}");
-                assert_eq!(v["trace"][0]["tla"]["x"], expr);
-                assert_eq!(v["trace"].as_array().unwrap().len(), 1);
-            }
+            assert_eq!(code, Some(11), "{b}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["x"], expr);
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1);
         }
     }
     let nested = r"---- MODULE Nested ----
@@ -962,7 +1010,8 @@ Next == UNCHANGED x
         assert!(v["trace"].is_null());
     }
     let fail = pass.replace("====", "Inv == x # x\n====");
-    for b in ["jit", "rustc"] {
+    // TLC: Inv violated by the initial state, then 2 generated and 1 distinct
+    for b in EVERY_BACKEND {
         let (code, v) = check(
             dir.path(),
             "Power",
@@ -971,9 +1020,10 @@ Next == UNCHANGED x
             b,
             &["--continue"],
         );
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "generation");
-        assert!(v["trace"].is_null() && v["violations"].is_null());
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(crate::harness::counts(&v), (1, 2, 1), "{b}: {v}");
+        assert_eq!(v["trace"][0]["tla"]["x"], "SUBSET (1..7)", "{b}: {v}");
     }
 }
 

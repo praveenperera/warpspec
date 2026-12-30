@@ -419,7 +419,6 @@ Next == \E p \in P : /\ owner' = p
     )
     .compiles(End::Pass, (8, 73, 4));
     assert!(c.lir().intern.is_some());
-    // records of several fields share no packed form
     let variants = case(
         "SymVariants",
         r"EXTENDS TLC
@@ -434,7 +433,23 @@ Next == \E p, q \in P : /\ last' = q
         "",
     )
     .compiles(End::Pass, (5, 91, 2));
-    assert!(variants.lir().intern.is_some());
+    assert!(variants.lir().intern.is_none());
+    // records whose fields differ inside another record's field share no packed form
+    let nested = case(
+        "SymNested",
+        r"EXTENDS TLC
+CONSTANTS p1, p2, p3, n
+P == {p1, p2, p3}
+VARIABLES msg, last
+Sym == Permutations(P)
+Init == msg = [type |-> 0] /\ last = n
+Next == \E p, q \in P : /\ last' = q
+                        /\ \/ msg' = [type |-> 1, body |-> [to |-> p]]
+                           \/ msg' = [type |-> 2, body |-> [to |-> p, from |-> q]]",
+        "",
+    )
+    .compiles(End::Pass, (5, 91, 2));
+    assert!(nested.lir().intern.is_some());
 }
 
 /// Two states of one orbit have one pair of fingerprints, and two states of different orbits

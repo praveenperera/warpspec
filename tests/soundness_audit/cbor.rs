@@ -1,10 +1,12 @@
 //! CommunityModules CBOR decoding across CPU engines and storage modes
-use crate::gen_error_class::{Answer, Decline, assert_verdict_declined};
+use crate::gen_error_class::{Answer, Decline, assert_verdict_declined, forced_run};
 use crate::support::{
-    BACKENDS, Verdict, assert_verdict, check_all_modes_printing, tlc, write_spec,
+    BACKENDS, Verdict, assert_verdict_past, check_all_modes, check_modes, tlc, write_spec,
 };
+use serde_json::Value;
 
-/// TLC rejects the first incomparable pair while checking the initial invariant. The compiled
+/// TLC rejects the first incomparable pair while checking the initial invariant, and names no
+/// state for an error its CBOR decoder raises. The compiled
 /// search has no proven operand order for the Java decoder, so asked for by name it declines
 #[test]
 fn incomparable_elements_at_the_timsort_boundary() {
@@ -23,7 +25,7 @@ Inv == FromCBOR(<<217,1,2,152,32,0,1,245,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,1
         &[],
         Decline::JavaMethod("CBOR!FromCBOR"),
         Verdict::Error(75),
-        &Answer::new(75, (1, 1, 1)).trace(&["x = 0"]),
+        &Answer::new(75, (1, 1, 1)),
     );
 
     // the decoder fills a complete array even past TLC's ValueVec growth limit
@@ -94,11 +96,10 @@ Inv == x # 0 \/ {comparison}
             } else {
                 Verdict::Ok(2, 4)
             };
-            assert_verdict(
+            assert_interpreted(
                 &format!("{} keys, lookup {key}", tuples + 24),
                 &tla,
                 cfg,
-                &[],
                 expected,
             );
         }
@@ -199,7 +200,7 @@ Inv == x # 0 \/ {comparison}
             Verdict::Error(75),
         ),
     ] {
-        assert_verdict(case, &module(comparison), cfg, &[], verdict);
+        assert_interpreted(case, &module(comparison), cfg, verdict);
     }
     for (arg, status, prints) in [
         ("Bad @@ <<>>", 75, serde_json::json!([])),
@@ -211,9 +212,41 @@ Inv == x # 0 \/ {comparison}
     ] {
         let dir = tempfile::tempdir().unwrap();
         let tla = module(&format!(r"(PrintT({arg}) /\ FALSE)"));
-        check_all_modes_printing(dir.path(), "M", &tla, cfg, |at, code, v| {
+        check_all_modes(dir.path(), "M", &tla, cfg, |at, code, v| {
+            if forced_run(at) {
+                assert_no_answer(&format!("{arg} {at}"), code, v);
+                return;
+            }
             assert_eq!(code, Some(status), "{arg} {at}: {v}");
             assert_eq!(v["prints"], prints, "{arg} {at}: {v}");
         });
     }
+}
+
+/// Asserts checking module `M` gives `want` on the default cold check, and that a compiled
+/// search, which knows neither how the decoder orders its keys nor which key TLC's lookup asks
+/// first, stops with no part of an answer
+fn assert_interpreted(what: &str, tla: &str, cfg: &str, want: Verdict) {
+    assert_verdict_past(what, tla, cfg, &[], Verdict::Refused, want);
+    for backend in ["jit", "rustc"] {
+        for (at, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            assert_no_answer(&format!("{what} on {at}"), code, &v);
+        }
+    }
+}
+
+fn assert_no_answer(at: &str, code: Option<i32>, v: &Value) {
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert!(
+        matches!(
+            v["error"]["reason"].as_str(),
+            Some("unsupported" | "unsettled")
+        ),
+        "{at}: {v}"
+    );
+    for part in ["stats", "violation", "trace", "lasso_trace"] {
+        assert!(v[part].is_null(), "{at}: {part}: {v}");
+    }
+    assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
 }

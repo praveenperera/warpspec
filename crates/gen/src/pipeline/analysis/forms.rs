@@ -126,7 +126,15 @@ impl FuncKind {
         }
     }
 
-    fn join(self, other: Self) -> Self {
+    /// This where a later use of the value cannot change it: a lambda is converted in place
+    pub(crate) fn lasting(self) -> Self {
+        match self.is_built() || self == Self::NotFunction {
+            true => self,
+            false => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn join(self, other: Self) -> Self {
         if self == other || other == Self::NotFunction {
             return self;
         }
@@ -239,6 +247,18 @@ impl<'a, F> SetForm<'a, F> {
             }
             Self::Filter { base, .. } => base.tests_subsets(),
             Self::Value { class, .. } => class.reduces() != Some(true),
+        }
+    }
+
+    /// The expression this is the powerset of the value of
+    pub(crate) fn power_base(self) -> Option<(&'a Expr, F)> {
+        match self {
+            Self::Sourced(inner) => inner.power_base(),
+            Self::Subset(base) => match *base {
+                Self::Value { expr, frames, .. } => Some((expr, frames)),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -356,6 +376,25 @@ impl<'a> ExceptUpdate<'a> {
                 value,
             })
     }
+
+    /// Whether this clause leaves whatever `path` reaches as it is, since the two name
+    /// different fields of one function
+    fn misses(&self, path: &[PathEl]) -> bool {
+        self.path
+            .iter()
+            .zip(path)
+            .any(|(own, other)| match (own, other) {
+                (PathEl::Field(a), PathEl::Field(b)) => a != b,
+                (PathEl::Field(_) | PathEl::Idx(_), _) => false,
+            })
+    }
+}
+
+/// A function inside another, `depth` applications in, the first of them known to be at `path`
+#[derive(Clone, Copy)]
+struct Inside<'a> {
+    depth: usize,
+    path: &'a [PathEl],
 }
 
 /// The frames a set expression's names are read in, as one pass lays them out
@@ -384,6 +423,10 @@ pub(crate) trait ShapeFrames<'a>: Clone {
     fn origin(&self, slot: LocalSlot) -> Origin<'a, Self>;
     fn graph_origin(&self, slot: LocalSlot) -> Origin<'a, Self> {
         self.origin(slot)
+    }
+    /// How TLC represents the function `slot` was given, where evaluating it proved that
+    fn func_kind(&self, _slot: LocalSlot) -> Option<FuncKind> {
+        None
     }
     /// Bind `@` to the part selected before this update
     fn updated(&self, update: ExceptUpdate<'a>) -> Self;
@@ -813,7 +856,10 @@ pub(crate) fn func_kind_at<'a, F: ShapeFrames<'a>>(
         update.base,
         update.earlier,
         frames,
-        depth,
+        Inside {
+            depth,
+            path: &update.path[..depth],
+        },
         DEPTH,
     )
 }
@@ -1380,10 +1426,15 @@ impl<'a, 'v> Forms<'a, 'v> {
                 | B::Assert,
                 _,
             ) => FuncKind::NotFunction,
+            ExprKind::Local(slot) if let Some(kind) = frames.func_kind(*slot) => kind,
             ExprKind::Local(slot) => match frames.origin(*slot) {
                 Origin::MemberOf(set, at) => self.member_func_kind(set, &at, next),
                 Origin::PartOf(u, at) => {
-                    self.kind_after(u.base, u.earlier, &at, u.path.len(), next)
+                    let inside = Inside {
+                        depth: u.path.len(),
+                        path: u.path,
+                    };
+                    self.kind_after(u.base, u.earlier, &at, inside, next)
                 }
                 Origin::Settled
                 | Origin::Functionless
@@ -1450,30 +1501,40 @@ impl<'a, 'v> Forms<'a, 'v> {
                 )
                 .reduce(FuncKind::join)
                 .unwrap_or(FuncKind::Unknown),
-            ExprKind::Except(f, ups) => self.kind_after(f, ups, frames, path_depth, next),
+            ExprKind::Except(f, ups) => {
+                let inside = Inside {
+                    depth: path_depth,
+                    path: &[],
+                };
+                self.kind_after(f, ups, frames, inside, next)
+            }
             _ => self.fallback_func_kind(e, frames, next),
         }
     }
 
     /// An update can replace the selected function or an ancestor. Keep the original
-    /// possibility too, since the keys can differ or lie outside the domain
+    /// possibility too, since the keys can differ or lie outside the domain. One at another
+    /// field replaces neither
     fn kind_after<F: ShapeFrames<'a>>(
         &self,
         base: &'a Expr,
         updates: &'a [(Vec<PathEl>, Expr)],
         frames: &F,
-        path_depth: usize,
+        inside: Inside<'a>,
         depth: u32,
     ) -> FuncKind {
-        let mut kind = self.func_kind_at(base, frames, path_depth, depth);
-        if path_depth == 0 {
+        let mut kind = self.func_kind_at(base, frames, inside.depth, depth);
+        if inside.depth == 0 {
             return kind;
         }
         for u in ExceptUpdate::walk(base, updates) {
             if kind == FuncKind::Unknown {
                 break;
             }
-            if let Some(rest) = path_depth.checked_sub(u.path.len()) {
+            if u.misses(inside.path) {
+                continue;
+            }
+            if let Some(rest) = inside.depth.checked_sub(u.path.len()) {
                 kind = kind.join(self.func_kind_at(u.value, &frames.updated(u), rest, depth));
             }
         }

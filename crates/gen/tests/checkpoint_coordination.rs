@@ -72,7 +72,7 @@ Next == \E i,j \in Nodes : f' = [f EXCEPT ![i,j] = ~@]
 TypeOK == f \in [{factor} \X Nodes -> BOOLEAN]"
         ))
     };
-    case("Nat").refused(Decline::Feature);
+    case("Nat").declines(invariant_error("TypeOK"), (1, 1, 1), Decline::Feature);
     case("{1, TRUE}").declines(invariant_error("TypeOK"), (1, 1, 1), Decline::Identity);
 }
 

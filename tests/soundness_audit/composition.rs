@@ -18,7 +18,8 @@ use crate::support::{BACKENDS, arg, check_modes, write_spec};
 /// depth) and the trace's (x, y), y null where the successor left it unassigned
 struct Case {
     name: &'static str,
-    decline: Decline,
+    /// Why the compiled backends decline, where they do
+    decline: Option<Decline>,
     defs: &'static str,
     exit: i32,
     kind: &'static str,
@@ -26,15 +27,14 @@ struct Case {
     trace: &'static [(i64, Option<i64>)],
 }
 
-const ACTION: Decline = Decline::Generation("an unsupported action entry");
-const ACTION_VALUE: Decline = Decline::Generation("an action-level or temporal form as a value");
+const COMPOSED: Decline = Decline::Generation("effects during action composition");
 
 const CASES: [Case; 5] = [
     // A's second branch divides by zero after its first built x = 1: TLC's general error,
     // with A's x = 1 never counted
     Case {
         name: "CdotEarlyFail",
-        decline: ACTION,
+        decline: None,
         defs: r"A == (x' = 1 /\ y' = 0) \/ (x = 0 /\ x' = 1 \div y /\ y' = 0)
 B == x' = 0 /\ y' = 0
 Next == A \cdot B",
@@ -46,7 +46,7 @@ Next == A \cdot B",
     // A's third branch raises after the first two built their successors
     Case {
         name: "CdotLateFail",
-        decline: ACTION,
+        decline: None,
         defs: r"A == (x' = 1 /\ y' = 0) \/ (x' = 2 /\ y' = 0) \/ (x' = 3 /\ y' = 1 \div y)
 B == x' = 0 /\ y' = 0
 Next == A \cdot B",
@@ -58,7 +58,7 @@ Next == A \cdot B",
     // B leaves y unassigned: A's x = 1 counts, then B's successor counts and is rejected
     Case {
         name: "CdotPartialB",
-        decline: ACTION,
+        decline: Some(Decline::Runner("missing unassigned successor evidence")),
         defs: r"A == x' = 1 /\ y' = 0
 B == x' = 0
 Next == A \cdot B",
@@ -70,7 +70,7 @@ Next == A \cdot B",
     // the second branch leaves y unassigned from x = 1, after the first found it
     Case {
         name: "PartialNext",
-        decline: Decline::Runner("missing unassigned successor evidence"),
+        decline: Some(Decline::Runner("missing unassigned successor evidence")),
         defs: r"Next == (x = 0 /\ x' = 1 /\ y' = 0) \/ (x = 1 /\ x' = 2)",
         exit: 75,
         kind: "incomplete_successor",
@@ -80,7 +80,7 @@ Next == A \cdot B",
     // a false Assert in A is TLC's Assert error, in a composition too
     Case {
         name: "CdotAssert",
-        decline: ACTION,
+        decline: None,
         defs: r#"A == (x' = 1 /\ y' = 0) \/ (x' = 2 /\ Assert(FALSE, "no") /\ y' = 0)
 B == x' = 0 /\ y' = 0
 Next == A \cdot B"#,
@@ -169,8 +169,10 @@ fn a_composition_or_an_incomplete_successor_stops_as_tlc_does() {
                     let out = run(&args);
                     let v = json(&out);
                     let at = format!("{name} {b} {extra:?}: {v}");
-                    if forces_compiled(b) || storage {
-                        assert_declined(&at, out.status.code(), &v, c.decline);
+                    if (forces_compiled(b) || storage)
+                        && let Some(why) = c.decline
+                    {
+                        assert_declined(&at, out.status.code(), &v, why);
                         assert!(v["compiled_bfs"].is_null(), "{at}");
                         continue;
                     }
@@ -216,7 +218,7 @@ fn a_composition_keeps_tlc_register_and_print_order() {
         // A1 sets register 0 to 1, A2 reads it and emits x = 2, B takes x = 2 to 4 (violating Inv)
         RtCase {
             name: "ComposeSetGuard",
-            decline: Decline::Effects,
+            decline: COMPOSED,
             tla: r#"---- MODULE ComposeSetGuard ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -239,7 +241,7 @@ Inv == x < 4
         // A1 sets register 0 to 1, causing A2 to take the THEN branch and divide by zero in A
         RtCase {
             name: "ComposeSetError",
-            decline: Decline::Effects,
+            decline: COMPOSED,
             tla: r#"---- MODULE ComposeSetError ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -262,7 +264,7 @@ Inv == x < 5
         // A1 reads register 0 (= 0) before A2 sets it to 1, and B sees register 0 = 1
         RtCase {
             name: "ComposeGetBeforeSet",
-            decline: Decline::Effects,
+            decline: COMPOSED,
             tla: r#"---- MODULE ComposeGetBeforeSet ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -284,7 +286,7 @@ Inv == x < 4
         // A1 and A2 both print before B runs on either intermediate state
         RtCase {
             name: "ComposePrintOrder",
-            decline: ACTION,
+            decline: COMPOSED,
             tla: r#"---- MODULE ComposePrintOrder ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -306,7 +308,7 @@ Inv == x < 100
         // A pruned successor after TLCSet in A must still be traced accurately on both backends
         RtCase {
             name: "ComposeSetPrunedTrace",
-            decline: Decline::Effects,
+            decline: COMPOSED,
             tla: r#"---- MODULE ComposeSetPrunedTrace ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -329,7 +331,7 @@ Bound == x # 4
         // An error in A stops before any PrintT after it in the same branch runs
         RtCase {
             name: "ComposeErrThenPrint",
-            decline: ACTION,
+            decline: COMPOSED,
             tla: r#"---- MODULE ComposeErrThenPrint ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -440,7 +442,7 @@ Next == x' = 0 /\ (A \cdot B)
         let v = json(&out);
         let at = format!("{b}: {v}");
         if forces_compiled(b) {
-            assert_declined(&at, out.status.code(), &v, ACTION_VALUE);
+            assert_declined(&at, out.status.code(), &v, COMPOSED);
             continue;
         }
         assert_eq!(crate::harness::counts(&v), (1, 2, 1), "{at}");
@@ -478,7 +480,7 @@ fn a_composition_after_every_variable_is_assigned_runs_b_until_one_holds() {
         // A builds x = 0 then x = 1, and B holds on x = 0 so it sets register 0 once
         AssignedCase {
             name: "CdotReachesBOnce",
-            decline: ACTION_VALUE,
+            decline: COMPOSED,
             defs: r"B == TLCSet(0, TLCGet(0) + 1)
 Next == x' = 1 /\ (A \cdot B)",
             inv: "x = 0 \\/ TLCGet(0) = 2",
@@ -489,7 +491,7 @@ Next == x' = 1 /\ (A \cdot B)",
         },
         AssignedCase {
             name: "CdotRegRepeat",
-            decline: Decline::Effects,
+            decline: COMPOSED,
             defs: r"B == TLCSet(0, TLCGet(0) + 1) /\ (x = 0)
 Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
             inv: "x = 0 \\/ TLCGet(0) = 1",
@@ -500,7 +502,7 @@ Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
         },
         AssignedCase {
             name: "CdotRegRepeatPass",
-            decline: Decline::Effects,
+            decline: COMPOSED,
             defs: r"B == TLCSet(0, TLCGet(0) + 1) /\ (x = 0)
 Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
             inv: "x = 0 \\/ TLCGet(0) = 2",
@@ -511,7 +513,7 @@ Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
         },
         AssignedCase {
             name: "CdotRegRepeatClean",
-            decline: Decline::Effects,
+            decline: COMPOSED,
             defs: r"B == TLCSet(0, TLCGet(0) + 1)
 Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
             inv: "x = 0 \\/ TLCGet(0) = 2",
@@ -523,7 +525,7 @@ Next == x = 0 /\ x' = 1 /\ (A \cdot B)",
         // A builds x = 1 first, on which B already holds
         AssignedCase {
             name: "CdotRegRepeatReversed",
-            decline: Decline::Effects,
+            decline: COMPOSED,
             defs: r"AR == (x' = 1) \/ (x' = 0)
 B == TLCSet(0, TLCGet(0) + 1) /\ (x \in 0..1)
 Next == x = 0 /\ x' = 1 /\ (AR \cdot B)",
@@ -538,7 +540,7 @@ Next == x = 0 /\ x' = 1 /\ (AR \cdot B)",
         // the register again; the only path to x = 2 is Bad from the initial state
         AssignedCase {
             name: "CdotRegFalseStep",
-            decline: Decline::Effects,
+            decline: COMPOSED,
             defs: r"B == TLCSet(0, TLCGet(0) + 1) /\ (x = 0)
 Step == x = 0 /\ x' = 1 /\ (A \cdot B)
 Bad == x = 0 /\ x' = 2 /\ TLCGet(0) = 1
@@ -552,7 +554,7 @@ Next == Step \/ Bad",
         // both of A's prints run as TLC collects A, then B's once, as B holds on x = 0
         AssignedCase {
             name: "CdotShortPrint",
-            decline: ACTION_VALUE,
+            decline: COMPOSED,
             defs: r#"AP == (x' = 0 /\ PrintT("A first")) \/ (x' = 1 /\ PrintT("A later"))
 B == PrintT("B") /\ (x = 0)
 Next == x' = x /\ (AP \cdot B)"#,
@@ -566,7 +568,7 @@ Next == x' = x /\ (AP \cdot B)"#,
         // disjunction stops at the first print, as A has assigned x by then
         AssignedCase {
             name: "CdotPrimelessA",
-            decline: Decline::Runner("unsupported construct in compiled model"),
+            decline: COMPOSED,
             defs: r#"AP == (x' = 0) /\ (PrintT("A first") \/ PrintT("A later"))
 B == TRUE
 Next == x = 0 /\ x' = 1 /\ (AP \cdot B)"#,

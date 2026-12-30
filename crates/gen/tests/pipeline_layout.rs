@@ -805,18 +805,18 @@ Inv == r \in LET D == {<<k, k + 1>> : k \in s}
     .unwrap()
     .compile(VERDICT, Default::default())
     .unwrap();
-    let inlined = Fixture::load(
-        "MemberShapeInlined",
-        r#"---- MODULE MemberShapeInlined ----
+    let distinct = Fixture::load(
+        "MemberShapeDistinct",
+        r#"---- MODULE MemberShapeDistinct ----
 EXTENDS Naturals
 VARIABLES s, r
 Init == s \in SUBSET (1..4) /\ r = [a |-> <<1, 2>>, b |-> <<1, 2>>, c |-> <<1, 2>>, d |-> <<1, 2>>]
 Next == s' = s /\ r' = r
 Inv == r \in [
     a : {<<k, k + 1>> : k \in s} \cup {<<1, 2>>},
-    b : {<<k, k + 1>> : k \in s} \cup {<<2, 3>>},
-    c : {<<k, k + 1>> : k \in s} \cup {<<3, 4>>},
-    d : {<<k, k + 1>> : k \in s} \cup {<<4, 5>>}
+    b : {<<k, k + 2>> : k \in s} \cup {<<2, 3>>},
+    c : {<<k, k + 3>> : k \in s} \cup {<<3, 4>>},
+    d : {<<k, k + 4>> : k \in s} \cup {<<4, 5>>}
 ]
 ====
 "#,
@@ -826,10 +826,10 @@ Inv == r \in [
     .compile(VERDICT, Default::default())
     .unwrap();
     let shared_len = format!("{:?}", shared_let.lir().unwrap()).len();
-    let inlined_len = format!("{:?}", inlined.lir().unwrap()).len();
+    let distinct_len = format!("{:?}", distinct.lir().unwrap()).len();
     assert!(
-        shared_len < inlined_len,
-        "member_shape LET frame must cache D across record-set fields: shared={shared_len}, inlined={inlined_len}"
+        shared_len < distinct_len,
+        "member_shape LET frame must cache D across record-set fields: shared={shared_len}, distinct={distinct_len}"
     );
 }
 

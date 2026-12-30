@@ -22,7 +22,7 @@ const UNBUILT: Decline = Decline::Identity(
 );
 const SHARED: Decline =
     Decline::Identity("walking a constant definition whose set may repeat members");
-const RUNTIME: Decline = Decline::Runner("unsupported construct in compiled model");
+const RUNTIME: Decline = Decline::Runner("unsupported builtin in compiled model");
 
 const SHARED_S: Decline = Decline::Runner(
     "walking the constant definition S, an unbuilt union with a member on both sides",
@@ -30,18 +30,6 @@ const SHARED_S: Decline = Decline::Runner(
 const SHARED_R: Decline = Decline::Runner(
     "walking the constant definition R, an unbuilt union with a member on both sides",
 );
-const FILTER_READ: &str = "TlcGet in the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches";
-const FILTER_WRITE: &str = "TlcSet in the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches";
-const FILTER_PRINT: &str = "PrintT in the predicate of a filter TLC keeps lazy, which TLC tests only on the members a later use reaches";
-
-fn filter_effect(effect: &'static str, compiled: Decline) -> Refusals {
-    Refusals {
-        interp: Decline::Runner(effect),
-        cold: Decline::Generation(effect),
-        compiled,
-    }
-}
-
 /// An explicit storage mode forces compilation even on the default backend
 fn refused(tla: &std::path::Path, cfg: &std::path::Path, why: Refusals) {
     let name = tla.file_stem().unwrap().to_str().unwrap();
@@ -227,16 +215,8 @@ fn shared_unions_observe_when_their_members_are_listed() {
     for (name, tla, cfg_src) in cases {
         let (spec, cfg) = write_spec(dir.path(), name, &tla, cfg_src);
         let why = match name {
-            "CupCounted" => Refusals {
-                compiled: Decline::Generation(
-                    "startup definition S is not canonical: TLC holds this value in a form that matters: TLC keeps this SetCup unlisted or unbuilt",
-                ),
-                ..Refusals::same(SHARED_S)
-            },
             "RcdOverlapCounted" => Refusals {
-                compiled: Decline::Generation(
-                    "startup definition R is not canonical: TLC holds this value in a form that matters: TLC keeps this SetCup unlisted or unbuilt",
-                ),
+                compiled: Decline::SetOrder,
                 ..Refusals::same(SHARED_R)
             },
             "MixedIfOverlap" => {
@@ -247,7 +227,7 @@ fn shared_unions_observe_when_their_members_are_listed() {
                     compiled: SHARED,
                 }
             }
-            "CupSharedNested" => Refusals {
+            "CupCounted" | "CupSharedNested" => Refusals {
                 compiled: Decline::SetOrder,
                 ..Refusals::same(SHARED_S)
             },
@@ -903,7 +883,9 @@ fn enabled_uses_the_forms_assigned_on_its_own_path() {
         (
             "WitnessChained",
             r"s' = U /\ x' = s' \cup {<<9,9>>} /\ y' \in x'",
-            Some(UNBUILT),
+            Some(Decline::Generation(
+                "set size: no bound proves a set build stays within TLC's limit of 1000000",
+            )),
             error,
         ),
         (
@@ -978,15 +960,13 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    refused(
+    verify(
         &tla,
         &cfg,
-        filter_effect(
-            FILTER_READ,
-            Decline::Identity(
-                "an assignment from a union whose lazy left operand has effects that may interleave with enumerating the right operand",
-            ),
-        ),
+        Some(Decline::Identity(
+            "an assignment from a union whose lazy left operand has effects that may interleave with enumerating the right operand",
+        )),
+        Answer::violated_initially("Inv", &[json!({"x":"<<0, 0>>"})]),
     );
 
     // FilterInterleaves: continuation sets reg 0 to 1 after <<0,0>>, so <<1,1>> is rejected
@@ -1002,15 +982,13 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    refused(
+    verify(
         &tla,
         &cfg,
-        filter_effect(
-            FILTER_READ,
-            Decline::Generation(
-                "unsupported feature: a filter with effects TLC runs as it enumerates a lazy set",
-            ),
-        ),
+        Some(Decline::Generation(
+            "unsupported feature: a filter with effects TLC runs as it enumerates a lazy set",
+        )),
+        Answer::passed((1, 2, 1)),
     );
 }
 
@@ -1216,14 +1194,17 @@ fn a_universal_instance_runs_before_a_filter_tests_its_next_candidate() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let defs = "ASSUME TLCSet(1, 0)\nInit == /\\ \\A i \\in {1,2}:\n              IF i = 1\n              THEN x \\in {t \\in {1,2} \\X {0} : t = <<1,0>> \\/ TLCGet(1) = 1}\n              ELSE TLCSet(1, 1)\n        /\\ y = 0\nNext == UNCHANGED <<x,y>>\nInv == x # <<2,0>>";
     let tla = spec_tlc("ForallFilter", "x, y", defs);
-    for (name, cfg_src) in [
+    let second = [json!({"x":"<<2, 0>>","y":"0"})];
+    for (name, cfg_src, want) in [
         (
             "ForallFilterInv",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            Answer::violated_initially("Inv", &second),
         ),
         (
             "ForallFilter",
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            Answer::passed((2, 4, 1)),
         ),
     ] {
         let (tla, cfg) = write_spec(
@@ -1232,7 +1213,7 @@ fn a_universal_instance_runs_before_a_filter_tests_its_next_candidate() {
             &tla.replace("MODULE ForallFilter ", &format!("MODULE {name} ")),
             cfg_src,
         );
-        refused(&tla, &cfg, filter_effect(FILTER_READ, Decline::Effects));
+        verify(&tla, &cfg, Some(Decline::Effects), want);
     }
 }
 
@@ -1422,42 +1403,42 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
             "CapOrder",
             "ASSUME TLCSet(0, 0)\nInit == x \\in ({<<2,0>>, <<1,0>>} \\cap {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            FILTER_READ,
         ),
         (
             "DiffOrder",
             "ASSUME TLCSet(0, 0)\nInit == x \\in ({<<2,0>>, <<1,0>>} \\ {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN ~TLCSet(0, 1) ELSE TLCGet(0) = 0})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            FILTER_READ,
         ),
         (
             "CapRightBuilt",
             "ASSUME TLCSet(0, 0)\nInit == x \\in ({t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1} \\cap {<<2,0>>, <<1,0>>})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            FILTER_READ,
         ),
         (
             "CapDupOrder",
             "ASSUME TLCSet(0, 0)\nInit == x \\in ({<<1,0>>, <<1,0>>} \\cap {t \\in ((1..2) \\X {0}) : TLCSet(0, TLCGet(0) + 1) /\\ TLCGet(0) = 2})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            FILTER_WRITE,
         ),
         (
             "CapCupOrder",
             "ASSUME TLCSet(0, 0)\nInit == x \\in (({<<2,0>>, <<1,0>>} \\cup {<<3,0>>}) \\cap {t \\in ((1..3) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            FILTER_READ,
         ),
         (
             "CapOrderNext",
             "ASSUME TLCSet(0, 0)\nInit == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in ({<<2,0>>, <<1,0>>} \\cap {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nInv == x # <<1,0>>",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            FILTER_READ,
         ),
     ];
-    for (name, defs, cfg_src, effect) in violations {
+    let walked = [json!({"x":"<<0, 0>>"}), json!({"x":"<<1, 0>>"})];
+    for (name, defs, cfg_src) in violations {
         let (tla, cfg) = write_spec(dir.path(), name, &spec_tlc(name, "x", defs), cfg_src);
-        refused(&tla, &cfg, filter_effect(effect, Decline::Effects));
+        let want = if name == "CapOrderNext" {
+            Answer::violated("Inv", (2, 2, 2), &walked)
+        } else {
+            Answer::violated_initially("Inv", &walked[1..])
+        };
+        verify(&tla, &cfg, Some(Decline::Effects), want);
     }
 
     // `{t \in {<<2,0>>, <<1,0>>} : ...}` normalizes the built set first in TLC (`OPCODE_sso`),
@@ -1479,8 +1460,8 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
         Answer::passed((1, 2, 1)),
     );
 
-    // unknown built-set order (`SetMap` or named def) with an effectful lazy filter must refuse
-    // instead of guessing sorted order
+    // TLC lists `{p : p \in S}` in order before the cap enumerates it, so `<<1,0>>` is tested
+    // before `<<2,0>>` sets the register
     let (tla, cfg) = write_spec(
         dir.path(),
         "CapUnknownOrder",
@@ -1491,14 +1472,12 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in BACKENDS {
-        let (code, v) = check(&tla, &cfg, backend, &[]);
-        assert_eq!(code, Some(1), "CapUnknownOrder {backend}: {v}");
-        assert_eq!(
-            v["error"]["kind"], "generation",
-            "CapUnknownOrder {backend}: {v}"
-        );
-    }
+    verify(
+        &tla,
+        &cfg,
+        Some(Decline::Effects),
+        Answer::passed((1, 2, 1)),
+    );
 }
 
 /// TLC constructs `SetCapValue` (when neither operand is `Reducible`) and `SetDiffValue` (when
@@ -1801,6 +1780,7 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
     ];
     // tier 0 tracks in-place SetCupValue conversion across empty-union aliases and forks,
     // matching TLC's exact (distinct, generated, depth) = (3, 3, 2)
+    let listed = ["<<1, 0>>", "<<2, 0>>"];
     let tier0_lazy_aliases = [
         "EmptyCupLazyAlias",
         "LazyCupEmptyAlias",
@@ -1821,12 +1801,12 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
                 Answer::passed((3, 3, 2)),
             );
         } else {
-            let effect = if name == "UnionAliasVerdict" {
-                FILTER_WRITE
-            } else {
-                FILTER_PRINT
+            let want = match name {
+                "UnionAliasVerdict" => Answer::passed((3, 3, 2)),
+                "ForkFingerprintTouch" => Answer::passed((4, 4, 2)).printing(&listed),
+                _ => Answer::passed((3, 3, 2)).printing(&listed),
             };
-            refused(&tla, &cfg, filter_effect(effect, Decline::Effects));
+            verify(&tla, &cfg, Some(Decline::Effects), want);
         }
     }
 
@@ -1849,22 +1829,12 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
             &format!("---- MODULE {name} ----\nEXTENDS Integers, TLC, FiniteSets\n{body}\n====\n"),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        let why = filter_effect(FILTER_PRINT, Decline::Effects);
-        refused(&tla, &cfg, why);
-        for backend in BACKENDS {
-            for mut mode in modes(dir.path(), name) {
-                let compiled = !mode.is_empty() || forces_compiled(backend);
-                mode.extend(["--threads".into(), "1".into()]);
-                let (code, v) = check(&tla, &cfg, backend, &mode);
-                let at = format!("{name} {backend} {mode:?}");
-                assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    if compiled { why.compiled } else { why.cold },
-                );
-            }
-        }
+        verify(
+            &tla,
+            &cfg,
+            Some(Decline::Effects),
+            Answer::passed((3, 3, 2)).printing(&["<<2, 0>>", "<<1, 0>>", "<<2, 0>>"]),
+        );
     }
 }
 
@@ -2711,7 +2681,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = TLCEval({1, 1, 1, 1, 1, 1, 1, 1, 1, 1}) \\cup {2}".into(),
             "UNCHANGED x".into(),
             Answer::passed((1, 2, 1)),
-            None,
+            Some(Decline::Generation("set size: building 13 entries may pass TLC's limit of 10")),
         ),
         (
             "CachedMixed",
@@ -2864,6 +2834,13 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
     ];
     let dir = tempfile::tempdir().expect("a temp dir");
     let limit = ["--max-set-size".to_owned(), "10".to_owned()];
+    let init = "x = TLCEval({1, 1, 1, 1, 1, 1, 1, 1, 1, 1}) \\cup {2}";
+    let roomy = format!(
+        "---- MODULE Roomy ----\nEXTENDS Integers, TLC\nVARIABLES x, y\n\
+         Init == y = 2 /\\ {init}\nNext == UNCHANGED <<x, y>>\n====\n"
+    );
+    let (tla, cfg) = write_spec(dir.path(), "Roomy", &roomy, "INIT Init\nNEXT Next\n");
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
     for (name, init, next, answer, decline) in cases {
         let text = format!(
             "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLES x, y\n\
