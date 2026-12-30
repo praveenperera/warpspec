@@ -28,8 +28,7 @@
 
 use crate::fault::{FaultCause, RaisedKind};
 use crate::packed::{
-    DecodedPrunedCode, INV_EVAL_ERROR, INV_OVERFLOW, InvFailureKind, decode_inv_code,
-    decode_pruned_code,
+    DecodedPrunedCode, INV_EVAL_ERROR, INV_OVERFLOW, InvFailureKind, decode_pruned_code,
 };
 
 /// Which graph can establish a temporal verdict
@@ -54,48 +53,6 @@ impl TemporalGraph {
     }
 }
 
-/// One kind of failure accumulated under `--continue`
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ContinueFailure {
-    /// A state whose `invariants_hold` code is this nonzero code
-    Invariant(u32),
-    /// A state with a successor outside the state encoding or raising an evaluation error
-    Overflow,
-    /// A state with no successor when deadlock checking is enabled
-    Deadlock,
-}
-
-/// Whether TLC's `-continue` stops at a failure of this kind (any except a false invariant)
-#[inline(always)]
-pub fn is_continue_fatal(f: ContinueFailure) -> bool {
-    match f {
-        ContinueFailure::Invariant(code) => is_fatal_invariant(code),
-        ContinueFailure::Overflow | ContinueFailure::Deadlock => true,
-    }
-}
-
-/// Report and exit-code precedence rank for `--continue`:
-/// false invariants in cfg order < invariant eval errors < invariant encoding overflows <
-/// successor encoding overflow < deadlock
-#[inline(always)]
-pub fn rank_continue(f: ContinueFailure) -> (ReportRank, u32) {
-    match f {
-        ContinueFailure::Invariant(code) => {
-            let index = code & crate::INV_CODE_MASK;
-            let class = if code & crate::INV_OVERFLOW != 0 {
-                ReportRank::InvariantLimit
-            } else if code & crate::INV_EVAL_ERROR != 0 {
-                ReportRank::Evaluation
-            } else {
-                ReportRank::Violation
-            };
-            (class, index)
-        }
-        ContinueFailure::Overflow => (ReportRank::Generation, 0),
-        ContinueFailure::Deadlock => (ReportRank::Deadlock, 0),
-    }
-}
-
 /// The provisional cause carried by a level reduction, not proof of encounter order.
 /// Worker.run:165 tests deadlock after expansion; Worker.addElement:260 checks each
 /// invariant as its state arrives. Only ordered replay can compare different parents
@@ -112,128 +69,11 @@ pub const fn level_cause(errors: u64) -> Option<crate::CheckerCauseKind> {
     }
 }
 
-/// Whether reaching a CPU recount limit loses the first failure as well as its counts
-pub const fn recount_ambiguous(errors: u64, multiple_invariants: bool) -> bool {
-    (errors & crate::SPEC_ERRORS).count_ones() > 1
-        || errors & crate::ERR_TABLE_FULL != 0
-        || errors & crate::ERR_INVARIANT != 0 && multiple_invariants
-}
-
 /// A level's lowest invariant code proves the first failure only if no other code or
 /// pruned origin could change it. Worker.addElement:260 checks invariants in generation
 /// order, not in the order workers publish their results
 pub const fn invariant_needs_order(one_code: bool, checks_pruned: bool) -> bool {
     !one_code || checks_pruned
-}
-
-/// Who can establish the first failure of a parallel search
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Settlement {
-    /// The parallel result stands even if a trace cannot be recovered
-    Proven,
-    /// Only an ordered search can select among the failures
-    Ordered,
-    /// A trace can establish the first invariant, else an ordered search must
-    Trace,
-    /// Dropped successors can hide even the kind of failure
-    Incomplete,
-}
-
-/// What the ordered rerun found relative to the parallel reduction
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplayMatch {
-    /// The same failure, possibly with a more precise cause
-    Same,
-    /// A different failure the level also recorded
-    InLevel,
-    /// A different invariant than the minimum code
-    OtherInvariant,
-    /// A failure absent from the reduction
-    OtherFailure,
-    /// The rerun did not reach a failure
-    NoFailure,
-}
-
-/// Which run can supply a verdict after replay
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Resolution {
-    /// Take the ordered result and its trace
-    Ordered,
-    /// A different VIEW representative left the proven parallel result without a trace
-    Parallel,
-    /// A VIEW rerun cannot fill in the dropped successors
-    Capacity,
-    /// The rerun cannot account for the parallel result
-    Disagreement,
-}
-
-impl Settlement {
-    /// Whether tracing on the parallel engine alone cannot settle this stop
-    pub const fn requires_order(self) -> bool {
-        matches!(self, Self::Ordered | Self::Incomplete)
-    }
-
-    /// An incomplete level cannot constrain which failure an ordered search finds.
-    /// A different VIEW representative can preserve a proven stop, never prove one
-    pub const fn resolve(self, replay: ReplayMatch, view: bool) -> Resolution {
-        match (self, replay) {
-            (Self::Incomplete, ReplayMatch::NoFailure) if view => Resolution::Capacity,
-            (_, ReplayMatch::Same | ReplayMatch::InLevel | ReplayMatch::OtherInvariant)
-            | (Self::Incomplete, ReplayMatch::OtherFailure) => Resolution::Ordered,
-            (Self::Proven, _) if view => Resolution::Parallel,
-            _ => Resolution::Disagreement,
-        }
-    }
-}
-
-/// Evidence retained at the end of a parallel level
-#[derive(Clone, Copy, Debug)]
-pub struct LevelEvidence {
-    /// The level's accumulated error bits
-    pub errors: u64,
-    /// Init already placed the stop in generation order
-    pub initial: bool,
-    /// States share a representative under VIEW or SYMMETRY
-    pub reduced: bool,
-    /// An ordered search must determine the invariant code or origin
-    pub ambiguous_invariant: bool,
-}
-
-impl LevelEvidence {
-    /// Whether an incomplete level can have lost an earlier failure. Worker.addElement
-    /// checks successors before Worker.run tests for deadlock at 165
-    pub const fn incomplete(self) -> bool {
-        use crate::{
-            ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL,
-            ERR_TABLE_FULL,
-        };
-        !self.initial
-            && self.errors & (ERR_TABLE_FULL | ERR_FRONTIER_FULL | ERR_SET_FULL) != 0
-            && (self.errors & (ERR_DEADLOCK | ERR_ENCODING) != 0
-                || self.errors & ERR_INVARIANT != 0 && (self.reduced || self.ambiguous_invariant))
-    }
-
-    /// Whether the level needs an ordered search before even attempting a trace
-    pub const fn competing(self, multiple_invariants: bool) -> bool {
-        use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
-        self.incomplete()
-            || self.errors & ERR_DEADLOCK != 0 && self.errors & (ERR_INVARIANT | ERR_ENCODING) != 0
-            || self.errors & ERR_INVARIANT != 0 && multiple_invariants
-    }
-
-    /// Resolve the proof obligation before tracing. A missing trace cannot be used as
-    /// evidence that a competing stop did not occur
-    pub const fn settlement(self, multiple_invariants: bool, replay_required: bool) -> Settlement {
-        if self.incomplete() {
-            Settlement::Incomplete
-        } else if self.competing(multiple_invariants) || replay_required {
-            Settlement::Ordered
-        } else if self.ambiguous_invariant && self.errors & crate::ERR_INVARIANT != 0 {
-            Settlement::Trace
-        } else {
-            Settlement::Proven
-        }
-    }
 }
 
 /// Public report order for a search that continued, distinct from TLC's encounter order
@@ -249,29 +89,6 @@ pub enum ReportRank {
     Generation,
     /// A state without successors
     Deadlock,
-}
-
-/// The next event outside the kept successor stream
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OtherSuccessor {
-    /// A constraint discarded the successor, but TLC still checks its invariants
-    Pruned(u64, u32),
-    /// Generation stopped at this slot
-    Failed(u64),
-}
-
-impl OtherSuccessor {
-    /// Merge events before the next kept successor. A pruned code precedes a truncation
-    /// at the same slot (Worker.addElement:260 before the next generation attempt)
-    pub fn before(next: u64, pruned: Option<(u64, u32)>, failed: Option<u64>) -> Option<Self> {
-        match (pruned, failed) {
-            (Some((at, code)), f) if at < next && f.is_none_or(|f| at <= f) => {
-                Some(Self::Pruned(at, code))
-            }
-            (_, Some(f)) if f < next => Some(Self::Failed(f)),
-            _ => None,
-        }
-    }
 }
 
 /// A TLC search mode whose check order this module gives
@@ -575,22 +392,6 @@ impl CheckMode {
         }
         false
     }
-
-    /// Whether the mode checks a successor's CONSTRAINT, and after its invariants. False
-    /// where the CONSTRAINT is no step at all, as in conform
-    pub const fn invariants_before_constraint(self) -> bool {
-        let order = self.succ_order();
-        let (mut i, mut invariant) = (0, false);
-        while i < order.len() {
-            match order[i] {
-                SuccStep::Invariant => invariant = true,
-                SuccStep::Constraint | SuccStep::ActionConstraint => return invariant,
-                _ => {}
-            }
-            i += 1;
-        }
-        false
-    }
 }
 
 /// What became of a state once its checks ran
@@ -793,17 +594,6 @@ pub enum ReplayRule {
     },
 }
 
-impl ReplayRule {
-    /// Whether the exit the replay gives depends on the Java class of the error it threw,
-    /// which a run must then tell before it reports
-    pub const fn reads_class(self) -> bool {
-        match self {
-            Self::Override { .. } => true,
-            Self::Recorded | Self::Off => false,
-        }
-    }
-}
-
 /// What a false invariant or `[][A]_v` conjunct does to TLC's replay
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReplayFalse {
@@ -989,15 +779,6 @@ pub enum KeepCallStack {
 impl KeepCallStack {
     /// The name the runner's JSON gives a cleared flag; a kept one is left out
     pub const CLEARED_WIRE: &'static str = "cleared";
-
-    /// Parses the runner's `keep_call_stack` field, absent for a kept flag
-    pub fn from_wire(s: Option<&str>) -> Option<Self> {
-        match s {
-            None => Some(Self::Kept),
-            Some(Self::CLEARED_WIRE) => Some(Self::Cleared),
-            Some(_) => None,
-        }
-    }
 }
 
 /// What ended TLC's replay of the state an error stopped the search on
@@ -1173,14 +954,6 @@ pub const fn is_fatal_invariant(code: u32) -> bool {
     code != 0 && code & (INV_EVAL_ERROR | INV_OVERFLOW) != 0
 }
 
-/// Whether a nonzero `invariants_hold` code is a plain violation, decoding none other
-pub const fn is_violation(code: u32) -> bool {
-    matches!(
-        decode_inv_code(code),
-        Some(d) if matches!(d.kind, InvFailureKind::Violated)
-    )
-}
-
 /// Outcome of checking a state's initial-state `PROPERTY` conjuncts in cfg order against the
 /// `bits` and 1-based error code `err` returned by `live_state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1221,52 +994,6 @@ mod tests {
     use super::*;
     use crate::TrapReason;
     use crate::packed::{PRUNED_PROPERTY, PRUNED_TRUNCATED};
-
-    #[test]
-    fn a_level_reduction_is_not_an_ordered_stop() {
-        use crate::{ERR_DEADLOCK, ERR_INVARIANT, ERR_TABLE_FULL};
-        let level = LevelEvidence {
-            errors: ERR_INVARIANT,
-            initial: false,
-            reduced: false,
-            ambiguous_invariant: true,
-        };
-        assert_eq!(level.settlement(false, false), Settlement::Trace);
-        let mixed = LevelEvidence {
-            errors: ERR_INVARIANT | ERR_DEADLOCK,
-            ..level
-        };
-        assert_eq!(mixed.settlement(false, false), Settlement::Ordered);
-        let full = LevelEvidence {
-            errors: ERR_INVARIANT | ERR_TABLE_FULL,
-            ..level
-        };
-        assert_eq!(full.settlement(true, true), Settlement::Incomplete);
-        assert_eq!(
-            Settlement::Ordered.resolve(ReplayMatch::NoFailure, true),
-            Resolution::Disagreement
-        );
-        assert_eq!(
-            Settlement::Proven.resolve(ReplayMatch::NoFailure, true),
-            Resolution::Parallel
-        );
-        assert_eq!(
-            Settlement::Incomplete.resolve(ReplayMatch::OtherFailure, false),
-            Resolution::Ordered
-        );
-        assert_eq!(
-            OtherSuccessor::before(4, Some((2, 7)), Some(2)),
-            Some(OtherSuccessor::Pruned(2, 7))
-        );
-        assert_eq!(
-            OtherSuccessor::before(4, Some((2, 7)), Some(1)),
-            Some(OtherSuccessor::Failed(1))
-        );
-        assert_eq!(
-            DoNextError::Next.step_exit(CheckMode::Bfs, KeepCallStack::Kept, RaisedKind::Module),
-            Some(255)
-        );
-    }
 
     /// Which step failed, and how the scripted checks answer
     #[derive(Default)]
@@ -1380,16 +1107,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_mode_with_a_constraint_step_orders_it_against_the_invariants() {
+    fn only_the_exhaustive_searches_check_the_constraint_before_the_invariants() {
         for mode in CheckMode::ALL {
-            let (before, after) = match mode {
-                CheckMode::Bfs | CheckMode::Dfid | CheckMode::Continue => (true, false),
-                CheckMode::Simulate | CheckMode::Generate => (false, true),
+            let before = match mode {
+                CheckMode::Bfs | CheckMode::Dfid | CheckMode::Continue => true,
                 // conform filters candidates by the CONSTRAINT before any check
-                CheckMode::Conform => (false, false),
+                CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform => false,
             };
             assert_eq!(mode.constraint_before_invariants(), before, "{mode:?}");
-            assert_eq!(mode.invariants_before_constraint(), after, "{mode:?}");
         }
     }
 
@@ -1436,7 +1161,6 @@ mod tests {
                     "action_properties"
                 ]
             );
-            assert!(!mode.invariants_before_constraint());
 
             // the ACTION_CONSTRAINT runs only when the CONSTRAINT keeps the successor
             let mut s = Script {
@@ -1493,7 +1217,6 @@ mod tests {
                     "action_constraint"
                 ]
             );
-            assert!(mode.invariants_before_constraint());
 
             let mut s = Script {
                 fail: Some("action_properties"),
@@ -1608,7 +1331,6 @@ mod tests {
         }
         let unclassed = |check| ReplayOutcome::Raised { check, kind: None };
         assert_eq!(exit(CheckMode::Bfs, None, unclassed(Next)), None);
-        assert!(CheckMode::Bfs.replay_rule().reads_class());
         // an undefined name's exit in the replay is unknown, and the simulator replays
         // nothing, so its EC 2111 stands
         assert_eq!(
@@ -1655,7 +1377,6 @@ mod tests {
         use ReplayCheck::{ActionProperty, Invariant, Next, PrunedInvariant};
         let exit = |replay| later_invariant_error_exit(CheckMode::Dfid, None, replay);
         assert_eq!(CheckMode::Dfid.replay_rule(), ReplayRule::Recorded);
-        assert!(!CheckMode::Dfid.replay_rule().reads_class());
         // TLC 2026.11.28, `-workers 1 -dfid 3`: x = 0 steps to x = 1, whose invariant raises,
         // then the replay meets its sibling x = 2 or a later action
         assert_eq!(exit(ReplayOutcome::Quiet), Some(76));
@@ -1722,12 +1443,6 @@ mod tests {
             exit(CheckMode::Continue, Some(Assert), ReplayOutcome::Skipped),
             Some(14)
         );
-        assert_eq!(KeepCallStack::from_wire(None), Some(KeepCallStack::Kept));
-        assert_eq!(
-            KeepCallStack::from_wire(Some(KeepCallStack::CLEARED_WIRE)),
-            Some(KeepCallStack::Cleared)
-        );
-        assert_eq!(KeepCallStack::from_wire(Some("kept")), None);
     }
 
     #[test]
@@ -1793,7 +1508,5 @@ mod tests {
         );
         assert!(is_fatal_invariant(1 | INV_OVERFLOW));
         assert!(!is_fatal_invariant(3));
-        assert!(is_violation(3));
-        assert!(!is_violation(3 | INV_EVAL_ERROR));
     }
 }

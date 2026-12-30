@@ -68,10 +68,8 @@ fn raw_build() {
     assert!(decoded.fork_overflow == fork);
     assert!(packed::build_is_fork_overflow(raw) == fork);
     assert!(decoded.stops_search() == (overflow || fork));
-    assert!(packed::build_stops_search(raw) == decoded.stops_search());
     let site = if overflow { first_word } else { FORK_SITE };
     assert!(decoded.overflow_site(first_word) == site);
-    assert!(packed::build_overflow_site(raw, first_word) == site);
     kani::cover!(intermediate);
     kani::cover!(fork && !overflow);
 }
@@ -99,9 +97,6 @@ fn step_event() {
     };
     let event = StepEvent::from_u32(tag);
     assert!(event == expected);
-    if let Some(step) = event {
-        assert!(step.to_u32() == tag);
-    }
     kani::cover!(event.is_some());
     kani::cover!(event.is_none());
 }
@@ -365,7 +360,7 @@ fn visit_counts() {
 
 // decode the four wire flag positions and 4-bit trap field independently of the implementation masks
 fn check_pruned_code(code: u32) {
-    use crate::check_order::{PrunedCheck, is_fatal_invariant, is_violation};
+    use crate::check_order::{PrunedCheck, is_fatal_invariant};
     use crate::fault::{FaultCause, TrapReason};
     use crate::packed::{DecodedInvCode, DecodedPrunedCode, InvFailureKind, PrunedCodes};
 
@@ -379,10 +374,6 @@ fn check_pruned_code(code: u32) {
     let decoded = codes.decode_pruned(code);
     let check = PrunedCheck::from_code(code);
     assert!(is_fatal_invariant(code) == (flags != 0));
-    assert!(
-        is_violation(code)
-            == (!truncated && !property && trap_id == 0 && number != 0 && flags == 0)
-    );
     let detail = if trap_id == 0 || (property && flags == 2 && (13..=15).contains(&trap_id)) {
         Some(None)
     } else if flags == 1 {
@@ -513,7 +504,7 @@ fn fault_kind_trap_round_trip() {
     assert!(NextFault::Fork.code() == 129);
     assert!(NextFault::decode(129) == Some(NextFault::Fork));
     assert!(FaultKind::from_code(129).is_none());
-    kani::cover!(FaultKind::from_code(code).is_some_and(|k| k.is_trap()));
+    kani::cover!(FaultKind::from_code(code).is_some_and(|k| k.trap_reason().is_some()));
     kani::cover!(
         FaultKind::from_code(code).is_some_and(|k| k.cause() == FaultCause::EncodingLimit)
     );

@@ -27,6 +27,10 @@
 //!   `env!("CARGO_BIN_EXE_..")`, which Cargo builds first. A test that looks for one at run
 //!   time ([`OptionalBinary`]) passes without checking anything when it finds none, or checks a
 //!   stale build. Every file under `tests/` and `crates/*/tests/` is read, helpers included
+//! - reachable rules ([`REACHABLE_CRATES`]): every `pub fn` of a crate that states rules for the
+//!   others is reached from production code. One that only tests, proofs or other unreached
+//!   functions call is a second copy of a rule production decides elsewhere, and its tests
+//!   check nothing that runs. [`TEST_HELPERS`] names the few that exist for other crates' tests
 //!
 //! Source rules read Rust tokens and syntax trees, never raw text, so comments and doc
 //! comments never match, and only the slot-name and test-binary rules read string literals. A rule whose subject is missing (a crate that was renamed,
@@ -693,6 +697,49 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
     },
 ];
 
+/// The crates whose every `pub fn` production code must reach, by directory
+///
+/// The compiler reports an unused private function but not an unused public one
+pub const REACHABLE_CRATES: &[&str] = &["crates/abi"];
+
+/// A `pub fn` of a crate in [`REACHABLE_CRATES`] kept only for another crate's tests or proofs
+pub struct TestHelper {
+    /// The function as the rule names it, `name` or `Type::name`
+    pub function: &'static str,
+    /// A test or proof that uses it. The entry fails once this file stops naming the function,
+    /// production reaches the function, or the function is gone
+    pub used_by: &'static str,
+}
+
+/// The reference decoder of a packed `build` result, which backend tests and proofs compare
+/// generated code with, and a predicate a host test applies to reported records
+pub const TEST_HELPERS: &[TestHelper] = &[
+    TestHelper {
+        function: "decode_build",
+        used_by: "crates/ptx/src/tests/trace_sim.rs",
+    },
+    TestHelper {
+        function: "DecodedBuild::stops_search",
+        used_by: "crates/ptx/src/tests/trace_sim.rs",
+    },
+    TestHelper {
+        function: "DecodedBuild::overflow_site",
+        used_by: "crates/ptx/src/tests/trace_sim.rs",
+    },
+    TestHelper {
+        function: "saturating_copies_add",
+        used_by: "crates/ptx/src/tests/trace_sim.rs",
+    },
+    TestHelper {
+        function: "build_is_fork_overflow",
+        used_by: "crates/lir/tests/build_api.rs",
+    },
+    TestHelper {
+        function: "PropertyStatus::placed_failure",
+        used_by: "crates/host/src/generated.rs",
+    },
+];
+
 /// Which rule a violation breaks, with the rule's subject
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleKind {
@@ -751,6 +798,16 @@ pub enum RuleKind {
         /// The job
         job: &'static str,
     },
+    /// An entry of [`TEST_HELPERS`] excuses a function that needs no excuse or has none
+    StaleTestHelper {
+        /// The entry's function
+        function: &'static str,
+    },
+    /// Production code reaches no use of a `pub fn` in one of [`REACHABLE_CRATES`]
+    UnreachedFunction {
+        /// The function's crate directory
+        crate_dir: &'static str,
+    },
     /// An integration test can pass without the binary it is meant to run
     OptionalTestBinary(OptionalBinary),
     /// A source root or module file a rule reads is missing or unreadable
@@ -774,6 +831,8 @@ impl RuleKind {
             RuleKind::LegacyMechanism(_) => "legacy-mechanism",
             RuleKind::PipelineStageInversion { .. } => "pipeline-stage-inversion",
             RuleKind::SingleOwner { .. } => "single-owner",
+            RuleKind::StaleTestHelper { .. } => "stale-test-helper",
+            RuleKind::UnreachedFunction { .. } => "unreached-function",
             RuleKind::OptionalTestBinary(_) => "optional-test-binary",
             RuleKind::MissingSource => "missing-source",
             RuleKind::UnparsableSource => "unparsable-source",
@@ -1096,6 +1155,7 @@ pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
     check_backends(root, &mut found);
     check_gen(root, &mut found);
     check_single_owners(root, &mut found);
+    check_reachable(root, &mut found);
     check_test_binaries(root, &mut found);
     found.into_report()
 }
@@ -1491,27 +1551,42 @@ fn check_retired(root: &Path, found: &mut Found) {
     }
 }
 
-/// Whether a `#[cfg(..)]` among `attrs` compiles the item only for tests
-fn test_only(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path().is_ident("cfg") && a.parse_args::<Meta>().is_ok_and(|m| cfg_test_only(&m))
-    })
+/// The `cfg` flags whose items a walk leaves out as no part of production
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Omit {
+    /// Items built only for tests
+    Tests,
+    /// Items built only for tests or Kani proofs
+    TestsAndProofs,
 }
 
-fn cfg_test_only(meta: &Meta) -> bool {
-    let nested = |l: &MetaList| {
-        l.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            .ok()
-    };
-    match meta {
-        Meta::Path(p) => p.is_ident("test"),
-        Meta::List(l) if l.path.is_ident("all") => {
-            nested(l).is_some_and(|xs| xs.iter().any(cfg_test_only))
+impl Omit {
+    fn flag(self, path: &syn::Path) -> bool {
+        path.is_ident("test") || self == Omit::TestsAndProofs && path.is_ident("kani")
+    }
+
+    /// Whether a `#[cfg(..)]` among `attrs` compiles the item only under an omitted flag
+    fn omits(self, attrs: &[Attribute]) -> bool {
+        attrs
+            .iter()
+            .any(|a| a.path().is_ident("cfg") && a.parse_args::<Meta>().is_ok_and(|m| self.cfg(&m)))
+    }
+
+    fn cfg(self, meta: &Meta) -> bool {
+        let nested = |l: &MetaList| {
+            l.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .ok()
+        };
+        match meta {
+            Meta::Path(p) => self.flag(p),
+            Meta::List(l) if l.path.is_ident("all") => {
+                nested(l).is_some_and(|xs| xs.iter().any(|x| self.cfg(x)))
+            }
+            Meta::List(l) if l.path.is_ident("any") => {
+                nested(l).is_some_and(|xs| !xs.is_empty() && xs.iter().all(|x| self.cfg(x)))
+            }
+            _ => false,
         }
-        Meta::List(l) if l.path.is_ident("any") => {
-            nested(l).is_some_and(|xs| !xs.is_empty() && xs.iter().all(cfg_test_only))
-        }
-        _ => false,
     }
 }
 
@@ -1550,14 +1625,16 @@ fn child_dir_of(path: &Path, is_root: bool) -> PathBuf {
     }
 }
 
-/// The token streams of every non-test item reachable from a crate's roots, by file
+/// The token streams of every item reachable from a crate's roots that `omit` keeps, by file
 fn production_tokens(
     root: &Path,
     src: &Path,
+    omit: Omit,
     found: &mut Found,
 ) -> BTreeMap<PathBuf, Vec<TokenStream>> {
     let mut walker = Walker {
         root,
+        omit,
         seen: BTreeSet::new(),
         out: BTreeMap::new(),
         found,
@@ -1568,9 +1645,10 @@ fn production_tokens(
     walker.out
 }
 
-/// A walk of a crate's module tree that leaves out test-only items
+/// A walk of a crate's module tree that leaves out the items `omit` names
 struct Walker<'a> {
     root: &'a Path,
+    omit: Omit,
     seen: BTreeSet<PathBuf>,
     out: BTreeMap<PathBuf, Vec<TokenStream>>,
     found: &'a mut Found,
@@ -1588,7 +1666,7 @@ impl Walker<'_> {
         let Some((_, file)) = parse(self.root, path, self.found) else {
             return;
         };
-        if test_only(&file.attrs) {
+        if self.omit.omits(&file.attrs) {
             return;
         }
         let decl_dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -1601,7 +1679,7 @@ impl Walker<'_> {
     /// `decl_dir` (a `#[path]`) or `child_dir`
     fn items(&mut self, key: &Path, items: &[Item], decl_dir: &Path, child_dir: &Path) {
         for item in items {
-            if test_only(item_attrs(item)) {
+            if self.omit.omits(item_attrs(item)) {
                 continue;
             }
             match item {
@@ -1617,7 +1695,7 @@ impl Walker<'_> {
                 },
                 Item::Impl(imp) => {
                     let mut imp = imp.clone();
-                    imp.items.retain(|i| !test_only(impl_item_attrs(i)));
+                    imp.items.retain(|i| !self.omit.omits(impl_item_attrs(i)));
                     self.push(key, imp.to_token_stream());
                 }
                 _ => self.push(key, item.to_token_stream()),
@@ -1773,7 +1851,7 @@ fn check_backends(root: &Path, found: &mut Found) {
             continue;
         }
         let mut seen = BTreeSet::new();
-        for (path, streams) in production_tokens(root, &src, found) {
+        for (path, streams) in production_tokens(root, &src, Omit::Tests, found) {
             let mut toks = Vec::new();
             for ts in streams {
                 flatten(ts, &mut toks, true);
@@ -2301,7 +2379,7 @@ fn check_pipeline_stage_imports(path: &Path, module: &[String], items: &[Item], 
         )
     };
     for item in items {
-        if test_only(item_attrs(item)) {
+        if Omit::Tests.omits(item_attrs(item)) {
             continue;
         }
         match item {
@@ -2320,7 +2398,7 @@ fn check_pipeline_stage_imports(path: &Path, module: &[String], items: &[Item], 
             }
             Item::Impl(imp) => {
                 let mut imp = imp.clone();
-                imp.items.retain(|i| !test_only(impl_item_attrs(i)));
+                imp.items.retain(|i| !Omit::Tests.omits(impl_item_attrs(i)));
                 for (segs, line) in qualified_paths(imp.to_token_stream()) {
                     if resolves_to_pipeline_lower(module, &segs) {
                         found.at_path(rule, path, Some(line), reason());
@@ -2659,35 +2737,36 @@ fn scope_sources(root: &Path, rule: &SingleOwner, found: &mut Found) -> Vec<Path
             }
             vec![src]
         }
-        Scope::Workspace => {
-            let mut out = Vec::new();
-            let cli = root.join("src");
-            if !crate_roots(&cli).is_empty() {
-                out.push(cli);
-            }
-            let crates = root.join("crates");
-            match fs::read_dir(&crates) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        let src = entry.path().join("src");
-                        if !crate_roots(&src).is_empty() {
-                            out.push(src);
-                        }
-                    }
-                }
-                Err(e) => missing(
-                    found,
-                    &crates,
-                    format!(
-                        "cannot list the crates, so the {} rule reads none: {e}",
-                        rule.job
-                    ),
-                ),
-            }
-            out.sort();
-            out
-        }
+        Scope::Workspace => workspace_sources(root, rule.job, found),
     }
+}
+
+/// The `src` directories of the CLI and every crate, which the rule `job` reads
+fn workspace_sources(root: &Path, job: &str, found: &mut Found) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let cli = root.join("src");
+    if !crate_roots(&cli).is_empty() {
+        out.push(cli);
+    }
+    let crates = root.join("crates");
+    match fs::read_dir(&crates) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let src = entry.path().join("src");
+                if !crate_roots(&src).is_empty() {
+                    out.push(src);
+                }
+            }
+        }
+        Err(e) => found.at_path(
+            RuleKind::MissingSource,
+            &rel(root, &crates),
+            None,
+            format!("cannot list the crates, so the {job} rule reads none: {e}"),
+        ),
+    }
+    out.sort();
+    out
 }
 
 /// What `pattern` looks like, for the report
@@ -2811,7 +2890,7 @@ fn check_single_owners(root: &Path, found: &mut Found) {
         }
         for src in scope_sources(root, rule, found) {
             if !tokens.contains_key(&src) {
-                let files = production_tokens(root, &src, found)
+                let files = production_tokens(root, &src, Omit::Tests, found)
                     .into_iter()
                     .map(|(path, streams)| {
                         let mut toks = Vec::new();
@@ -2843,6 +2922,356 @@ fn check_single_owners(root: &Path, found: &mut Found) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// How production code can name a function
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FnUse {
+    /// `receiver.name(..)`
+    Method(String),
+    /// `Type::name`, with the type's own name in place of `Self`
+    OnType(String, String),
+    /// `name` or `module::name`
+    Free(String),
+    /// `name` through a qualifier the tokens do not settle, such as `<T>::name` or a macro's
+    /// `$t::name`
+    Unsettled(String),
+}
+
+/// A `pub fn` of a crate in [`REACHABLE_CRATES`]
+struct PublicFn {
+    crate_dir: &'static str,
+    path: PathBuf,
+    line: usize,
+    name: String,
+    owner: FnOwner,
+    /// The functions its signature and body name
+    uses: BTreeSet<FnUse>,
+}
+
+/// Where a function is defined
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FnOwner {
+    Module,
+    /// The inherent `impl` of the type of this name
+    Type(String),
+    /// A macro's body, which does not say what it expands into
+    Macro,
+}
+
+impl fmt::Display for PublicFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.owner {
+            FnOwner::Type(ty) => write!(f, "{ty}::{}", self.name),
+            FnOwner::Module | FnOwner::Macro => write!(f, "{}", self.name),
+        }
+    }
+}
+
+/// The types and renames that decide which function a qualified name can mean
+#[derive(Default)]
+struct TypeNames {
+    /// The types with a public function of their own in a crate the rule checks
+    owners: BTreeSet<String>,
+    /// Names `use .. as` and `type` introduce, which can stand for any type
+    renamed: BTreeSet<String>,
+}
+
+impl TypeNames {
+    /// Whether `used` can name `def`. A name shared with an unrelated function counts, so the
+    /// rule can miss an unreached function but never reports a reached one
+    fn can_name(&self, used: &FnUse, def: &PublicFn) -> bool {
+        match (used, &def.owner) {
+            (FnUse::Unsettled(name), _) => *name == def.name,
+            (FnUse::Method(name), FnOwner::Type(_) | FnOwner::Macro) => *name == def.name,
+            (FnUse::Free(name), FnOwner::Module | FnOwner::Macro) => *name == def.name,
+            (FnUse::OnType(ty, name), FnOwner::Type(owner)) => {
+                *name == def.name && (ty == owner || self.renamed.contains(ty))
+            }
+            (FnUse::OnType(ty, name), FnOwner::Macro) => {
+                *name == def.name && !self.owners.contains(ty)
+            }
+            (FnUse::Method(_) | FnUse::OnType(..), FnOwner::Module)
+            | (FnUse::Free(_), FnOwner::Type(_)) => false,
+        }
+    }
+}
+
+/// Past the `use` declaration at `toks[i]`, whose names are imports rather than uses
+fn past_import(toks: &[Tok], i: usize) -> Option<usize> {
+    ident_at(toks, i).filter(|(s, _)| *s == "use")?;
+    // `impl Trait + use<'a>` captures lifetimes
+    if punct_at(toks, i + 1, '<') {
+        return None;
+    }
+    at_level(toks, i, |j| punct_at(toks, j, ';'))
+}
+
+/// The functions `toks` can name, where `Self` is `this`
+fn fn_uses(toks: &[Tok], this: Option<&str>, out: &mut BTreeSet<FnUse>) {
+    let mut i = 0;
+    while i < toks.len() {
+        if let Some(end) = past_import(toks, i) {
+            // a renamed function is called by its new name
+            for j in i..end {
+                if ident_at(toks, j + 1).is_some_and(|(s, _)| s == "as")
+                    && let Some((name, _)) = ident_at(toks, j)
+                {
+                    out.insert(FnUse::Free(name.to_owned()));
+                }
+            }
+            i = end;
+            continue;
+        }
+        if let Some(found) = fn_use_at(toks, i, this) {
+            out.insert(found);
+        }
+        i += 1;
+    }
+}
+
+fn fn_use_at(toks: &[Tok], i: usize, this: Option<&str>) -> Option<FnUse> {
+    let (name, _) = ident_at(toks, i)?;
+    let name = name.to_owned();
+    let before = |n: usize| i.checked_sub(n);
+    if before(1).is_some_and(|j| ident_at(toks, j).is_some_and(|(s, _)| s == "fn")) {
+        return None;
+    }
+    let calls = paren_at(toks, i + 1) || path_sep_at(toks, i + 1);
+    if before(1).is_some_and(|j| punct_at(toks, j, '.')) {
+        // `..name` ends a range or a struct update
+        if !before(2).is_some_and(|j| punct_at(toks, j, '.')) {
+            return calls.then_some(FnUse::Method(name));
+        }
+    }
+    if before(2).is_some_and(|j| path_sep_at(toks, j)) {
+        let Some((qualifier, _)) = before(3).and_then(|j| ident_at(toks, j)) else {
+            return Some(FnUse::Unsettled(name));
+        };
+        if before(4).is_some_and(|j| punct_at(toks, j, '$')) {
+            return Some(FnUse::Unsettled(name));
+        }
+        return Some(match (qualifier, this) {
+            ("Self", Some(this)) => FnUse::OnType(this.to_owned(), name),
+            ("Self", None) => FnUse::Unsettled(name),
+            (q, _) if q.starts_with(char::is_uppercase) => FnUse::OnType(q.to_owned(), name),
+            _ => FnUse::Free(name),
+        });
+    }
+    // `name: T` declares a field, a parameter or a binding
+    let declares = punct_at(toks, i + 1, ':') && !path_sep_at(toks, i + 1);
+    (!declares).then_some(FnUse::Free(name))
+}
+
+/// The `pub fn`s `toks` defines: the tokens each spans and where its name is
+fn public_fns(toks: &[Tok]) -> Vec<(std::ops::Range<usize>, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let Some(at) = public_fn_name(toks, i) else {
+            i += 1;
+            continue;
+        };
+        let open = at_level(toks, at, |j| brace_at(toks, j) || punct_at(toks, j, ';'));
+        let end = match open {
+            Some(j) if brace_at(toks, j) => group_end(toks, j),
+            Some(j) => j + 1,
+            None => toks.len(),
+        };
+        out.push((i..end, at));
+        i = end;
+    }
+    out
+}
+
+/// The place of the name of the function that `pub` at `toks[i]` makes public everywhere
+fn public_fn_name(toks: &[Tok], i: usize) -> Option<usize> {
+    ident_at(toks, i).filter(|(s, _)| *s == "pub")?;
+    let mut at = i + 1;
+    while ident_at(toks, at)
+        .is_some_and(|(s, _)| matches!(s, "const" | "async" | "unsafe" | "extern"))
+        || matches!(toks.get(at), Some(Tok::Lit(..)))
+    {
+        at += 1;
+    }
+    ident_at(toks, at).filter(|(s, _)| *s == "fn")?;
+    ident_at(toks, at + 1).map(|_| at + 1)
+}
+
+/// What an item's functions belong to
+fn fn_owner(ts: &TokenStream) -> FnOwner {
+    let holds_fns = ts.clone().into_iter().any(
+        |t| matches!(t, proc_macro2::TokenTree::Ident(i) if i == "impl" || i == "macro_rules"),
+    );
+    if !holds_fns {
+        return FnOwner::Module;
+    }
+    match syn::parse2::<Item>(ts.clone()) {
+        Ok(Item::Impl(imp)) => match &*imp.self_ty {
+            syn::Type::Path(p) => p
+                .path
+                .segments
+                .last()
+                .map_or(FnOwner::Macro, |s| FnOwner::Type(s.ident.to_string())),
+            _ => FnOwner::Macro,
+        },
+        Ok(Item::Macro(_)) => FnOwner::Macro,
+        _ => FnOwner::Module,
+    }
+}
+
+/// Names `toks` gives to types and functions that have another name
+fn renames(toks: &[Tok], out: &mut BTreeSet<String>) {
+    for i in 0..toks.len() {
+        if let Some(end) = past_import(toks, i) {
+            out.extend((i..end).filter_map(|j| {
+                ident_at(toks, j).filter(|(s, _)| *s == "as")?;
+                ident_at(toks, j + 1).map(|(s, _)| s.to_owned())
+            }));
+        }
+        if ident_at(toks, i).is_some_and(|(s, _)| s == "type")
+            && let Some((name, _)) = ident_at(toks, i + 1)
+        {
+            out.insert(name.to_owned());
+        }
+    }
+}
+
+/// Whether the code of the file at `path` names `name`, tests included
+fn file_names(path: &Path, name: &str) -> bool {
+    let Some(ts) = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.parse::<TokenStream>().ok())
+    else {
+        return false;
+    };
+    let mut toks = Vec::new();
+    flatten(ts, &mut toks, true);
+    (0..toks.len()).any(|i| ident_at(&toks, i).is_some_and(|(s, _)| s == name))
+}
+
+/// Reports each `pub fn` of [`REACHABLE_CRATES`] that no production code reaches. A use inside
+/// a `pub fn` of those crates counts only once that function is itself reached
+fn check_reachable(root: &Path, found: &mut Found) {
+    let mut fns: Vec<PublicFn> = Vec::new();
+    let mut names = TypeNames::default();
+    let mut live = BTreeSet::new();
+    for crate_dir in REACHABLE_CRATES {
+        let src = root.join(crate_dir).join("src");
+        if crate_roots(&src).is_empty() {
+            found.at_path(
+                RuleKind::MissingSource,
+                &rel(root, &src),
+                None,
+                "has no lib.rs or main.rs, so the unreached-function rule reads nothing; update \
+                 REACHABLE_CRATES in xtask/src/arch.rs if the crate moved"
+                    .to_owned(),
+            );
+        }
+    }
+    for src in workspace_sources(root, "unreached-function", found) {
+        let dir = src.parent().map(|p| rel(root, p)).unwrap_or_default();
+        let checked = REACHABLE_CRATES.iter().find(|c| dir == Path::new(c));
+        for (path, streams) in production_tokens(root, &src, Omit::TestsAndProofs, found) {
+            for ts in streams {
+                let owner = fn_owner(&ts);
+                let this = match &owner {
+                    FnOwner::Type(ty) => Some(ty.as_str()),
+                    FnOwner::Module | FnOwner::Macro => None,
+                };
+                let mut toks = Vec::new();
+                flatten(ts, &mut toks, true);
+                renames(&toks, &mut names.renamed);
+                let mut from = 0;
+                for (span, at) in checked.map(|_| public_fns(&toks)).unwrap_or_default() {
+                    fn_uses(&toks[from..span.start], this, &mut live);
+                    from = span.end;
+                    let mut uses = BTreeSet::new();
+                    fn_uses(&toks[at + 1..span.end], this, &mut uses);
+                    if let (Some(crate_dir), Some((name, line))) = (checked, ident_at(&toks, at)) {
+                        fns.push(PublicFn {
+                            crate_dir,
+                            path: path.clone(),
+                            line,
+                            name: name.to_owned(),
+                            owner: owner.clone(),
+                            uses,
+                        });
+                    }
+                }
+                fn_uses(&toks[from..], this, &mut live);
+            }
+        }
+    }
+    names.owners = fns
+        .iter()
+        .filter_map(|f| match &f.owner {
+            FnOwner::Type(ty) => Some(ty.clone()),
+            FnOwner::Module | FnOwner::Macro => None,
+        })
+        .collect();
+
+    let mut reached_fns: Vec<PublicFn> = Vec::new();
+    let mut work: Vec<FnUse> = live.iter().cloned().collect();
+    while let Some(used) = work.pop() {
+        let (reached, rest): (Vec<_>, Vec<_>) =
+            fns.into_iter().partition(|f| names.can_name(&used, f));
+        fns = rest;
+        for next in reached.iter().flat_map(|f| &f.uses) {
+            if live.insert(next.clone()) {
+                work.push(next.clone());
+            }
+        }
+        reached_fns.extend(reached);
+    }
+    let mut unreached: BTreeMap<(&'static str, PathBuf), Vec<PublicFn>> = BTreeMap::new();
+    for helper in TEST_HELPERS {
+        let is_helper = |f: &PublicFn| f.to_string() == helper.function;
+        let stale = if reached_fns.iter().any(is_helper) {
+            "production code reaches it"
+        } else if let Some(at) = fns.iter().position(is_helper) {
+            let f = fns.remove(at);
+            if file_names(&root.join(helper.used_by), &f.name) {
+                continue;
+            }
+            "this file does not name it, so delete the function too"
+        } else {
+            "no checked crate defines it"
+        };
+        found.at_path(
+            RuleKind::StaleTestHelper {
+                function: helper.function,
+            },
+            Path::new(helper.used_by),
+            None,
+            format!(
+                "remove the entry for `{}` from TEST_HELPERS in xtask/src/arch.rs: {stale}",
+                helper.function
+            ),
+        );
+    }
+    for f in fns {
+        unreached
+            .entry((f.crate_dir, f.path.clone()))
+            .or_default()
+            .push(f);
+    }
+    for ((crate_dir, path), fns) in unreached {
+        let named: Vec<String> = fns.iter().map(|f| format!("`{f}`")).collect();
+        let reason = format!(
+            "no production code reaches {}; delete each with its tests and proofs, or make \
+             production call it instead of its own copy of the rule",
+            named.join(", ")
+        );
+        for f in fns {
+            found.at_path(
+                RuleKind::UnreachedFunction { crate_dir },
+                &path,
+                Some(f.line),
+                reason.clone(),
+            );
         }
     }
 }
@@ -3253,6 +3682,8 @@ mod tests {
         deps
     }
 
+    const ABI_ROOT: &str = "pub mod trace_recovery;\npub mod helpers;\n";
+
     /// A checkout with sources that break no rule
     struct Fixture {
         dir: TempDir,
@@ -3474,7 +3905,23 @@ mod tests {
                 "src/interp.rs",
                 "pub fn count(r: &crate::report::transcript::Report) -> usize { r.prints.len() }\n",
             );
-            f.write("crates/abi/src/lib.rs", "pub mod trace_recovery;");
+            f.write("crates/abi/src/lib.rs", ABI_ROOT);
+            let mut helpers = String::new();
+            let mut users: BTreeMap<&str, String> = BTreeMap::new();
+            for TestHelper { function, used_by } in TEST_HELPERS {
+                helpers.push_str(&match function.split_once("::") {
+                    Some((ty, name)) => format!("impl {ty} {{ pub fn {name}(&self) {{}} }}\n"),
+                    None => format!("pub fn {function}() {{}}\n"),
+                });
+                users
+                    .entry(used_by)
+                    .or_default()
+                    .push_str(&format!("fn t() {{ {function}(); }}\n"));
+            }
+            f.write("crates/abi/src/helpers.rs", &helpers);
+            for (path, text) in &users {
+                f.write(path, text);
+            }
             f.write(
                 "crates/abi/src/trace_recovery.rs",
                 "pub enum BuildOutcome {}",
@@ -3892,7 +4339,7 @@ mod tests {
     #[test]
     fn missing_backend_or_module_file_fails() {
         let f = Fixture::clean();
-        fs::remove_dir_all(f.root().join("crates/ptx")).unwrap();
+        fs::remove_dir_all(f.root().join("crates/cranelift")).unwrap();
         assert_eq!(f.kinds(), only(RuleKind::MissingSource));
 
         let f = Fixture::clean();
@@ -4810,6 +5257,155 @@ fn cli_matches_tlc() {
             "{report}"
         );
     }
+    fn unreached() -> RuleKind {
+        RuleKind::UnreachedFunction {
+            crate_dir: "crates/abi",
+        }
+    }
+
+    /// The functions the unreached-function rule names when `abi` holds the ABI's rules and
+    /// `cli` the only code outside it
+    fn unreached_fns(abi: &str, cli: &str) -> Vec<String> {
+        let f = Fixture::clean();
+        f.append(
+            "crates/abi/src/lib.rs",
+            "pub mod rules;\npub use rules::*;\n",
+        );
+        f.write("crates/abi/src/rules.rs", abi);
+        f.write("src/dispatch.rs", cli);
+        let report = f.check(&clean_deps());
+        let mut named: Vec<String> = Vec::new();
+        for v in &report.violations {
+            assert_eq!(v.rule, unreached(), "{report}");
+            named.extend(v.reason.split('`').skip(1).step_by(2).map(str::to_owned));
+        }
+        named
+    }
+
+    #[test]
+    fn a_public_rule_without_a_production_caller_fails() {
+        let dead = "pub const fn first_rank(x: u32) -> u32 { x }\n";
+        for (abi, cli) in [
+            (dead.to_owned(), "pub fn run() {}\n"),
+            (
+                format!(
+                    "{dead}#[cfg(test)]\nmod tests {{ #[test] fn t() {{ super::first_rank(1); }} }}\n"
+                ),
+                "pub fn run() {}\n",
+            ),
+            (
+                format!(
+                    "{dead}#[cfg(kani)]\n#[kani::proof]\nfn p() {{ first_rank(kani::any()); }}\n"
+                ),
+                "pub fn run() {}\n",
+            ),
+            (
+                format!("{dead}#[cfg(any(test, kani))]\nfn p() {{ first_rank(1); }}\n"),
+                "#[cfg(test)]\nmod tests { fn t() { warpspec_abi::first_rank(1); } }\n",
+            ),
+            (
+                dead.to_owned(),
+                "pub use warpspec_abi::first_rank;\n/// Calls `first_rank(1)`\npub fn run() {}\n",
+            ),
+            (
+                "pub fn first_rank(x: u32) -> u32 { first_rank(x) }\n".to_owned(),
+                "pub fn run() {}\n",
+            ),
+        ] {
+            assert_eq!(unreached_fns(&abi, cli), ["first_rank"], "{abi}{cli}");
+        }
+    }
+
+    #[test]
+    fn a_rule_only_dead_rules_call_fails_with_them() {
+        let abi = r#"
+            pub struct Level(u32);
+            impl Level {
+                pub fn new(x: u32) -> Self { Self(x) }
+                pub fn settles(self) -> bool { self.lowest() == rank(1) }
+                pub fn lowest(self) -> u32 { self.0 }
+            }
+            pub fn rank(x: u32) -> u32 { x }
+        "#;
+        assert_eq!(
+            unreached_fns(
+                abi,
+                "pub fn run() { let _ = warpspec_abi::Level::new(1); }\n"
+            ),
+            ["Level::settles", "Level::lowest", "rank"]
+        );
+        assert_eq!(
+            unreached_fns(
+                abi,
+                "pub fn run() -> bool { warpspec_abi::Level::new(1).settles() }\n"
+            ),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn a_rule_production_reaches_by_any_spelling_passes() {
+        let abi = "pub struct Rule;\nimpl Rule { pub fn of(x: u32) -> u32 { x } }\n\
+                   pub fn first_rank(x: u32) -> u32 { x }\n";
+        for cli in [
+            "pub fn run() { warpspec_abi::first_rank(1); warpspec_abi::Rule::of(1); }\n",
+            "use warpspec_abi::{Rule, first_rank};\npub fn run() { [1].map(first_rank); [1].map(Rule::of); }\n",
+            "use warpspec_abi::{Rule as R, first_rank as o};\npub fn run() { o(1); R::of(1); }\n",
+            "type R = warpspec_abi::Rule;\n\
+             pub fn run() { assert_eq!(warpspec_abi::first_rank(1), <R>::of(1)); }\n",
+        ] {
+            assert_eq!(unreached_fns(abi, cli), [""; 0], "{cli}");
+        }
+        assert_eq!(
+            unreached_fns(
+                abi,
+                "pub fn run() { warpspec_abi::first_rank(1); Other::of(1); }\n"
+            ),
+            ["Rule::of"]
+        );
+    }
+
+    #[test]
+    fn each_stale_test_helper_fails() {
+        for helper in TEST_HELPERS {
+            let stale = only(RuleKind::StaleTestHelper {
+                function: helper.function,
+            });
+            let name = helper.function.rsplit("::").next().unwrap();
+            let removed = |text: &str| -> String {
+                text.lines()
+                    .filter(|l| !l.contains(&format!("{name}(")))
+                    .map(|l| format!("{l}\n"))
+                    .collect()
+            };
+
+            let f = Fixture::clean();
+            let user = fs::read_to_string(f.root().join(helper.used_by)).unwrap();
+            f.write(helper.used_by, &format!("// {name}\n{}", removed(&user)));
+            assert_eq!(f.kinds(), stale, "{} unused", helper.function);
+
+            let f = Fixture::clean();
+            let helpers = "crates/abi/src/helpers.rs";
+            let defined = fs::read_to_string(f.root().join(helpers)).unwrap();
+            f.write(helpers, &removed(&defined));
+            assert_eq!(f.kinds(), stale, "{} gone", helper.function);
+
+            let f = Fixture::clean();
+            f.write(
+                "src/dispatch.rs",
+                &format!("pub fn run() {{ {}(); }}\n", helper.function),
+            );
+            assert_eq!(f.kinds(), stale, "{} reached", helper.function);
+        }
+    }
+
+    #[test]
+    fn a_reachable_crate_that_moved_fails() {
+        let f = Fixture::clean();
+        fs::remove_dir_all(f.root().join("crates/abi")).unwrap();
+        assert!(f.kinds().contains(&RuleKind::MissingSource));
+    }
+
     #[test]
     fn retired_module_rule_fails_when_its_crate_is_gone() {
         let f = Fixture::clean();
@@ -5035,6 +5631,11 @@ fn cli_matches_tlc() {
         ]);
         // the historical checkout predates the later cache and history types
         expected.insert(RuleKind::UnlistedDependency);
+        // and its ABI crate both keeps unreached rules and lacks a later test helper
+        expected.insert(unreached());
+        expected.insert(RuleKind::StaleTestHelper {
+            function: "PropertyStatus::placed_failure",
+        });
         expected.extend(
             [
                 "AssignedSet",
