@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use crate::evaluation_order::{
     Answer, Decline, assert_answer, assert_declined, check_all_modes_declined,
 };
+use crate::gen_error_class::{check_every_mode, forced_run};
 use crate::harness::{AUTO_COLD, counts};
+use crate::membership::MIXED;
 use crate::support::{
     BACKENDS, between, check, check_all_modes, modes, stopped_counts, tier0_on, tlc, write_module,
 };
@@ -26,27 +28,8 @@ fn module(name: &str, body: &str) -> String {
     )
 }
 
-/// The exit, result and error kind of a run where TLC raises an error the compiled check
-/// cannot tell from a value its encoding cannot hold: a stop on warpspec's own limit (exit 1),
-/// or TLC's error where tier 0 checks the spec past it (TLC 2026.11.28, -workers 1, raises it
-/// on the second state)
-fn unsure(at: &str) -> (i32, &'static str, &'static str) {
-    if tier0_on(at) {
-        (76, "error", "evaluation")
-    } else {
-        STOP
-    }
-}
-
-/// A stop on warpspec's own encoding limit, which is never TLC's verdict
-const STOP: (i32, &str, &str) = (1, "stopped", "encoding_overflow");
-
-/// TLC's error evaluating `Inv` on a successor
-const INV_ERROR: (i32, &str, &str) = (76, "error", "evaluation");
-
-/// A subset test whose operand holds a set TLC sorts as it converts it
-const POWERSET_TEST: Decline =
-    Decline::Identity("a powerset test of a value holding a set TLC lists in an order of its own");
+/// An EXCEPT whose key's test depends on how TLC holds the function's domain
+const UNBUILT: Decline = Decline::Runner("unsupported construct in compiled model");
 
 /// Asserts `v` reports no error with TLC's `(distinct, generated, depth)`
 fn holds(at: &str, code: Option<i32>, v: &Value, want: (u64, u64, u64)) {
@@ -65,16 +48,12 @@ fn a_write_through_a_local_operator_is_read_back() {
 Next == v < 1 /\ v' = 1 /\ (LET Put(p, e) == p' = e IN Put(f, {{2}}))
 Inv == IF v = 0 THEN TRUE ELSE {1} \in f";
     let name = "LocalSetterStale";
-    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        assert_eq!(code, Some(12), "{at}: {v}");
-        assert_eq!(v["result"], "violation", "{at}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-        let trace = v["trace"].as_array().expect("a trace");
-        assert_eq!(trace.len(), 2, "{at}: {v}");
-        assert_eq!(trace[0]["tla"]["f"], "{{}, {1}}", "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-        assert_eq!(trace[1]["tla"]["f"], "{{2}}", "{at}: {v}");
-    });
+    let trace = [
+        json!({"v": "0", "f": "{{}, {1}}"}),
+        json!({"v": "1", "f": "{{2}}"}),
+    ];
+    let want = Answer::violated("Inv", (2, 2, 2), &trace);
+    check_all_modes_declined(dir.path(), name, &module(name, body), CFG, MIXED, want);
 }
 
 /// TLC 2.19: no error, 2 distinct states, 2 generated, depth 2. `t.payload = cur` in the
@@ -126,7 +105,7 @@ Inv == IF v = 0 THEN TRUE ELSE ({1} \in f) /\ m \notin f",
             name,
             &module(name, body),
             CFG,
-            Decline::LazyMembership,
+            MIXED,
             Answer::passed((2, 2, 2)),
         );
     }
@@ -164,16 +143,12 @@ Inv == IF v = 0 THEN TRUE ELSE {1} \in f",
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES v, f\n{body}\n====\n"
         );
-        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            assert_eq!(code, Some(12), "{at}: {v}");
-            assert_eq!(v["result"], "violation", "{at}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("a trace");
-            assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[0]["tla"]["f"], "{{}, {1}}", "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["f"], "{{2}}", "{at}: {v}");
-        });
+        let trace = [
+            json!({"v": "0", "f": "{{}, {1}}"}),
+            json!({"v": "1", "f": "{{2}}"}),
+        ];
+        let want = Answer::violated("Inv", (2, 2, 2), &trace);
+        check_all_modes_declined(dir.path(), name, &tla, cfg, MIXED, want);
     }
 }
 
@@ -198,7 +173,7 @@ fn a_lazy_difference_is_listed_into_a_sparse_set() {
     ] {
         let tla = tla.replace("MODULE LazyDiffSparse", &format!("MODULE {name}"));
         let want = Answer::passed(want);
-        let v = check_all_modes_declined(dir.path(), name, &tla, &cfg, POWERSET_TEST, want);
+        let v = check_all_modes_declined(dir.path(), name, &tla, &cfg, MIXED, want);
         assert!(
             !v["notes"].to_string().contains("held as handles"),
             "{name}: {v}"
@@ -209,12 +184,9 @@ fn a_lazy_difference_is_listed_into_a_sparse_set() {
 /// TLC normalizes a stored filter (`SetPredValue`) when fingerprinting the state's `VIEW`
 /// unconditionally fingerprints that variable (`View == <<v, f>>` -> exit 0, 2/2/2), keeps
 /// it lazy when `VIEW` omits the variable (`View == v` -> exit 76 evaluation error on
-/// `m \notin f`), and refuses cleanly when `VIEW` conditionally fingerprints it
+/// `m \notin f`), and lists it in the states whose `VIEW` holds it (exit 0, 2/2/2)
 #[test]
 fn view_normalizes_filters_it_contains_and_keeps_others_lazy() {
-    use crate::harness::{json, run};
-    use crate::support::{arg, write_spec};
-
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg = format!("{CFG}VIEW View\n");
 
@@ -235,78 +207,51 @@ Next == v = 0 /\ v' = 1 /\ f' = f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f",
         ),
     ];
+    // a compact run stops at the VIEW before it reads the spec
+    let compact = Decline::Generation("--compact under the cfg's VIEW is not supported");
+    let check_view = |name: &str, body: &str, declined: Decline, want: Option<Answer>| {
+        check_every_mode(
+            dir.path(),
+            name,
+            &module(name, body),
+            &cfg,
+            |at, code, v| {
+                if forced_run(at) {
+                    let exact = at.ends_with("exact");
+                    assert_declined(at, code, v, if exact { declined } else { compact });
+                } else if let Some(want) = want {
+                    assert_answer(at, code, v, &want);
+                } else {
+                    let why = "which TLC answers by whether it has listed the filter";
+                    assert_declined(at, code, v, Decline::Runner(why));
+                }
+            },
+        );
+    };
+    let passed = Answer::passed((2, 2, 2));
     for (name, body) in normalized_cases {
-        let (spec, conf) = write_spec(dir.path(), name, &module(name, body), &cfg);
-        let out = run(&[
-            "check",
-            arg(&spec),
-            arg(&conf),
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--threads",
-            "1",
-            "--json",
-        ]);
-        let v = json(&out);
-        holds(name, out.status.code(), &v, (2, 2, 2));
+        check_view(name, body, MIXED, Some(passed));
     }
 
-    // control: VIEW does not contain `f`, so TLC leaves `f` lazy and fails evaluating `Inv`
+    // VIEW does not contain `f`, so TLC leaves it lazy and fails evaluating `Inv` (exit 76). No
+    // engine follows which reads listed the filter, so each stops without an answer
     let omit_body = r"View == v
 Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
 Next == v = 0 /\ v' = 1 /\ f' = f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f";
-    let (spec, conf) = write_spec(
-        dir.path(),
-        "FilterViewOmit",
-        &module("FilterViewOmit", omit_body),
-        &cfg,
-    );
-    let out = run(&[
-        "check",
-        arg(&spec),
-        arg(&conf),
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--threads",
-        "1",
-        "--json",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(76), "FilterViewOmit: {v}");
-    assert_eq!(v["result"], "error", "FilterViewOmit: {v}");
-    assert_eq!(v["error"]["kind"], "evaluation", "FilterViewOmit: {v}");
-    assert_eq!(v["error"]["invariant"], "Inv", "FilterViewOmit: {v}");
+    check_view("FilterViewOmit", omit_body, MIXED, None);
 
-    // conditional VIEW normalization of `f` stops cleanly rather than answering wrong
+    // the second state's view lists `f` before its invariant reads it
     let cond_body = r"View == IF v = 0 THEN v ELSE <<v, f>>
 Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
 Next == v = 0 /\ v' = 1 /\ f' = f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f";
-    let (spec, conf) = write_spec(
-        dir.path(),
+    let shapes = "a conditional whose arms have values of different shapes";
+    check_view(
         "FilterViewCond",
-        &module("FilterViewCond", cond_body),
-        &cfg,
-    );
-    let out = run(&[
-        "check",
-        arg(&spec),
-        arg(&conf),
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--threads",
-        "1",
-        "--json",
-    ]);
-    let v = json(&out);
-    assert_ne!(out.status.code(), Some(0), "FilterViewCond: {v}");
-    assert_eq!(
-        v["error"]["kind"], "encoding_overflow",
-        "FilterViewCond: {v}"
+        cond_body,
+        Decline::Generation(shapes),
+        Some(passed),
     );
 }
 
@@ -348,8 +293,8 @@ Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[i \in ((0..v) \cup Empty) |-> i] EXCEPT 
 /// where TLC's EXCEPT of a function over the interval `s` tests the model value `m` against
 /// it and errs. A variable whose states hold both an interval and a listed set (the members
 /// of `{1..2, {1, 2, 3}}`, or `1..2` from Init and a listed set from Next) has no one
-/// representation the run could read, so it stops where it reads one as an overflow rather
-/// than guess. TLC 2.19's answers, from `tla2tools.jar`
+/// representation the syntax tells. The compiled search declines an EXCEPT at `m` of a function
+/// over a stored `s` in every case but the listed one. TLC 2.19's answers, from `tla2tools.jar`
 #[test]
 fn a_member_a_variable_stores_keeps_tlc_set_representation() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -360,30 +305,37 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
     // the invariant errs at v = 1 with s = 1..2, TLC's first failing state
-    let errs_at_first_interval =
-        |at: &str, code: Option<i32>, v: &Value, want: (i32, &str, &str)| {
-            let (exit, result, kind) = want;
-            assert_eq!(code, Some(exit), "{at}: {v}");
-            assert_eq!(v["result"], result, "{at}: {v}");
-            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("trace");
-            assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[0]["vars"], json!({"v": 0, "s": [1, 2]}), "{at}: {v}");
-            assert_eq!(trace[1]["vars"], json!({"v": 1, "s": [1, 2]}), "{at}: {v}");
-        };
-    // TLC exits 76: every member is an interval
-    for (name, init, next) in [
-        ("MemberIntervals", r"s \in {1..2, 1..3}", "UNCHANGED s"),
-        ("NextMemberOneInterval", "s = 1..2", r"s' \in {1..2}"),
+    let trace = ["0", "1"].map(|v| json!({"v": v, "s": "1..2"}));
+    // TLC exits 76: the first state whose invariant fails holds an interval
+    for (name, init, next, totals) in [
+        (
+            "MemberIntervals",
+            r"s \in {1..2, 1..3}",
+            "UNCHANGED s",
+            (3, 3, 2),
+        ),
+        (
+            "NextMemberOneInterval",
+            "s = 1..2",
+            r"s' \in {1..2}",
+            (2, 2, 2),
+        ),
+        (
+            "MemberMixed",
+            r"s \in {1..2, {1, 2, 3}}",
+            "UNCHANGED s",
+            (3, 3, 2),
+        ),
+        (
+            "NextMemberMixed",
+            "s = 1..2",
+            r"s' \in {1..2, {1, 2, 3}}",
+            (3, 2, 2),
+        ),
     ] {
-        check_all_modes(
-            dir.path(),
-            name,
-            &module(name, init, next),
-            cfg,
-            |at, code, v| errs_at_first_interval(at, code, v, INV_ERROR),
-        );
+        let want = Answer::invariant_error(76, "Inv", totals, &trace);
+        let tla = module(name, init, next);
+        check_all_modes_declined(dir.path(), name, &tla, cfg, UNBUILT, want);
     }
     // TLC exits 0 (4 distinct, 4 generated, depth 2): every member is listed
     let name = "MemberEnums";
@@ -391,32 +343,18 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
     check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
         holds(at, code, v, (4, 4, 2))
     });
-    // TLC exits 76 on MemberMixed and NextMemberMixed and 0 on NextMemberEnums: `s` is an
-    // interval in one state and listed in another, so the run stops on its own limit where
-    // it reads it
-    for (name, init, next) in [
-        ("MemberMixed", r"s \in {1..2, {1, 2, 3}}", "UNCHANGED s"),
-        ("NextMemberMixed", "s = 1..2", r"s' \in {1..2, {1, 2, 3}}"),
-        ("NextMemberEnums", "s = 1..2", r"s' \in {{1, 2}, {1, 2, 3}}"),
-    ] {
-        check_all_modes(
-            dir.path(),
-            name,
-            &module(name, init, next),
-            cfg,
-            |at, code, v| errs_at_first_interval(at, code, v, STOP),
-        );
-    }
+    // TLC exits 0: Next lists each member it stores, where Init stored an interval
+    let name = "NextMemberEnums";
+    let tla = module(name, "s = 1..2", r"s' \in {{1, 2}, {1, 2, 3}}");
+    let passed = Answer::passed((3, 3, 2));
+    check_all_modes_declined(dir.path(), name, &tla, cfg, UNBUILT, passed);
     // both successors of the initial state fail the invariant: TLC reports the first, with
     // its trace, and exits 75 as its replay of the expansion raises the second one's error,
     // in an `s` that is the interval `1..3` though the run prints it listed
     let name = "NextMemberIntervals";
     let tla = module(name, "s = 1..2", r"s' \in {1..2, 1..3}");
-    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-        errs_at_first_interval(at, code, v, (75, "error", "evaluation"));
-        // TLC: 2 states generated, 3 distinct states found, depth 2
-        assert_eq!(stopped_counts(v), (3, 2, 2), "{at}: {v}");
-    });
+    let want = Answer::invariant_error(75, "Inv", (3, 2, 2), &trace);
+    check_all_modes_declined(dir.path(), name, &tla, cfg, UNBUILT, want);
 }
 
 /// The evaluations after a check rebuild a state from its printed text, which lists every
@@ -746,8 +684,8 @@ Next == (A \cdot B) \/ (v = 2 /\ v' = 3 /\ s' = [x \in {v} |-> SUBSET {1}])"#
 /// joined with an empty product `{} \X {}`, empty function set `[{1} -> {}]`, empty record
 /// set `[a : {}]`, or `{<<1, 1>>}` joined with `{1} \X {1}`) must never fall through to
 /// listed membership, including for set-valued queries (`{} \notin f`) and non-tuple queries
-/// (`[a |-> 1] \notin f`). TLC 2.19 exits 76 on each of these; warpspec stops with an
-/// encoding overflow rather than giving a false pass. A set returned by applying a function
+/// (`[a |-> 1] \notin f`). TLC 2.19 exits 76 on each of these; the compiled
+/// search declines them rather than giving a false pass. A set returned by applying a function
 /// constructor (`[i \in {0} |-> 1..2][0]`) keeps its `Interval` representation (exit 76)
 /// while `[i \in {0} |-> {1, 2}][0]` stays listed (exit 0)
 #[test]
@@ -760,43 +698,44 @@ fn unknown_stored_set_forms_refuse_and_function_stored_intervals_keep_rep() {
             "f = {}",
             r"f' = ({} \X {})",
             r"{} \notin f",
+            ["{}"; 2],
         ),
         (
             "EmptyProductMember",
             r"f \in {{}}",
             r"f' = ({} \X {})",
             r"{} \notin f",
+            ["{}"; 2],
         ),
         (
             "EmptyFuncSetStored",
             "f = {}",
             r"f' = [{1} -> {}]",
             r"{} \notin f",
+            ["{}"; 2],
         ),
         (
             "EmptyRecSetStored",
             "f = {}",
             r"f' = [a : {}]",
             r"{} \notin f",
+            ["{}"; 2],
         ),
         (
             "NonEmptyProdVsEnumRecQuery",
             "f = {<<1, 1>>}",
             r"f' = ({1} \X {1})",
             r"[a |-> 1] \notin f",
+            ["{<<1, 1>>}"; 2],
         ),
     ];
-    for (name, init_f, next_f, inv) in unknown_cases {
+    for (name, init_f, next_f, inv, [first, last]) in unknown_cases {
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC, FiniteSets\nVARIABLES v, f\nInit == v = 0 /\\ {init_f}\nNext == v = 0 /\\ v' = 1 /\\ {next_f}\nInv == IF v = 0 THEN TRUE ELSE {inv}\n====\n"
         );
-        check_all_modes(dir.path(), name, &tla, unknown_cfg, |at, code, v| {
-            let (exit, result, kind) = unsure(at);
-            assert_eq!(code, Some(exit), "{at}: {v}");
-            assert_eq!(v["result"], result, "{at}: {v}");
-            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        });
+        let trace = [json!({"v": "0", "f": first}), json!({"v": "1", "f": last})];
+        let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+        check_all_modes_declined(dir.path(), name, &tla, unknown_cfg, MIXED, want);
     }
 
     // function application returning an interval vs a listed set
@@ -806,17 +745,14 @@ fn unknown_stored_set_forms_refuse_and_function_stored_intervals_keep_rep() {
             "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANT m\nVARIABLES v, f\nInit == v = 0 /\\ f = {rhs}\nNext == v = 0 /\\ v' = 1 /\\ UNCHANGED f\nInv == IF v = 0 THEN TRUE ELSE LET G == [i \\in f |-> i] IN G = G /\\ [G EXCEPT ![m] = 0][1] = 1\n====\n"
         )
     };
-    check_all_modes(
+    let trace = ["0", "1"].map(|v| json!({"v": v, "f": "1..2"}));
+    check_all_modes_declined(
         dir.path(),
         "FunctionStoresInterval",
         &fn_tla("FunctionStoresInterval", r"[i \in {0} |-> 1..2][0]"),
         fn_cfg,
-        |at, code, v| {
-            assert_eq!(code, Some(76), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        },
+        UNBUILT,
+        Answer::invariant_error(76, "Inv", (2, 2, 2), &trace),
     );
     check_all_modes(
         dir.path(),
@@ -841,49 +777,36 @@ fn a_stored_interval_on_the_right_of_a_union_is_compared() {
             r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
+            Decline::SetOrder,
         ),
         (
             "StoredIntervalUnionLeft",
             r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE Cardinality(f \cup {TRUE}) = 3",
+            Decline::SetOrder,
         ),
         (
             "StoredIntervalUnionDynamic",
             r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = 1 /\ f' = 1..(v + 2)
 Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
+            Decline::RuntimeReceiver(r"\cup"),
         ),
     ];
-    for (name, body) in cases {
-        check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-            assert_eq!(code, Some(76), "{at}: {v}");
-            assert_eq!(v["result"], "error", "{at}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("a trace");
-            assert_eq!(trace.len(), 2, "{at}: {v}");
-            // tier 0, which reports an invariant's error on a successor itself, keeps the
-            // interval as TLC prints it; the compiled tiers list it
-            let f = if tier0_on(at) { "1..2" } else { "{1, 2}" };
-            assert_eq!(trace[0]["tla"]["f"], f, "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["f"], f, "{at}: {v}");
-        });
+    let trace = ["0", "1"].map(|v| json!({"v": v, "f": "1..2"}));
+    for (name, body, why) in cases {
+        let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+        check_all_modes_declined(dir.path(), name, &module(name, body), CFG, why, want);
     }
     let name = "StoredIntervalUnionNext";
     let body = r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = Cardinality({TRUE} \cup f) /\ UNCHANGED f
 Inv == TRUE";
-    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        assert_eq!(code, Some(75), "{at}: {v}");
-        assert_eq!(v["result"], "error", "{at}: {v}");
-        assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
-        let trace = v["trace"].as_array().expect("a trace");
-        assert_eq!(trace.len(), 1, "{at}: {v}");
-        assert_eq!(trace[0]["tla"]["v"], "0", "{at}: {v}");
-        assert_eq!(trace[0]["tla"]["f"], "{1, 2}", "{at}: {v}");
-    });
+    let trace = [json!({"v": "0", "f": "1..2"})];
+    let want = Answer::error(75, "next_evaluation", (1, 1, 1), &trace);
+    let tla = module(name, body);
+    check_all_modes_declined(dir.path(), name, &tla, CFG, Decline::SetOrder, want);
 }
 
 /// TLC 2026.11.28 keeps `SUBSET {1}` a `SubsetValue` wherever a state stores it, so testing
@@ -943,7 +866,7 @@ Inv == IF v = 0 THEN TRUE ELSE m \notin f.a",
             name,
             &module(name, body),
             CFG,
-            Decline::LazyMembership,
+            MIXED,
             Answer::invariant_error(76, "Inv", (2, 2, 2), &trace),
         );
     }
@@ -956,23 +879,22 @@ Inv == IF v = 0 THEN TRUE ELSE m \notin f[2]";
         name,
         &module(name, body),
         CFG,
-        Decline::LazyMembership,
+        MIXED,
         Answer::passed((2, 2, 2)),
     );
     let name = "NestedSubsetSetQuery";
     let body = r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE {1} \in f.a /\ {} \in f.a";
-    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        holds(at, code, v, (2, 2, 2));
-    });
+    let passed = Answer::passed((2, 2, 2));
+    check_all_modes_declined(dir.path(), name, &module(name, body), CFG, MIXED, passed);
     let name = "NestedSubsetRuntimeKey";
     let body = r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
 Next == v < 2 /\ v' = v + 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE m \notin f[v]";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
         if !tier0_on(at) {
-            return assert_declined(at, code, v, Decline::LazyMembership);
+            return assert_declined(at, code, v, MIXED);
         }
         let trace = ["0", "1"].map(|v| json!({"v": v, "f": "<<{{}, {1}}, {{}, {2}}>>"}));
         let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
@@ -997,33 +919,22 @@ fn a_listed_write_joins_the_lazy_set_it_replaces() {
     let diff = "Init == v = 0 /\\ f = [a |-> (SUBSET {1}) \\ {{1}}]\nNext == v = 0 /\\ v' = 1 /\\ f' = [a |-> {{2}}]\n";
     let name = "NestedListedOverDiff";
     let body = format!("{diff}Inv == IF v = 1 THEN {{2}} \\notin f.a ELSE TRUE");
-    check_all_modes(
+    let trace = [
+        json!({"v": "0", "f": "[a |-> {{}}]"}),
+        json!({"v": "1", "f": "[a |-> {{2}}]"}),
+    ];
+    check_all_modes_declined(
         dir.path(),
         name,
         &module(name, &body),
         CFG,
-        |at, code, v| {
-            assert_eq!(code, Some(12), "{at}: {v}");
-            assert_eq!(v["result"], "violation", "{at}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
-            let trace = v["trace"].as_array().expect("a trace");
-            assert_eq!(trace.len(), 2, "{at}: {v}");
-            assert_eq!(trace[0]["tla"]["f"], "[a |-> {{}}]", "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
-            assert_eq!(trace[1]["tla"]["f"], "[a |-> {{2}}]", "{at}: {v}");
-        },
+        MIXED,
+        Answer::violated("Inv", (2, 2, 2), &trace),
     );
     let name = "NestedListedOverDiffHolds";
     let body = format!("{diff}Inv == IF v = 1 THEN {{2}} \\in f.a ELSE TRUE");
-    check_all_modes(
-        dir.path(),
-        name,
-        &module(name, &body),
-        CFG,
-        |at, code, v| {
-            holds(at, code, v, (2, 2, 2));
-        },
-    );
+    let passed = Answer::passed((2, 2, 2));
+    check_all_modes_declined(dir.path(), name, &module(name, &body), CFG, MIXED, passed);
     let name = "NestedListedOverSubset";
     let body = r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
 Next == v = 0 /\ v' = 1 /\ f' = [a |-> {{2}}]
@@ -1033,7 +944,7 @@ Inv == IF v = 1 THEN m \notin f.a ELSE TRUE";
         if tier0_on(at) {
             return assert_answer(at, code, v, &Answer::passed((2, 2, 2)));
         }
-        assert_declined(at, code, v, Decline::LazyMembership);
+        assert_declined(at, code, v, MIXED);
     });
     let name = "NestedListedMember";
     let body = r"Init == v = 0 /\ f \in {[a |-> [{1} -> {1, 2}]], [a |-> {[x \in {1} |-> 3]}]}
@@ -1042,7 +953,7 @@ Inv == /\ f \in [a : SUBSET [{1} -> {1, 2, 3}]]
        /\ IF v = 1 THEN [x \in {1} |-> 3] \notin f.a ELSE TRUE";
     check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
         if !tier0_on(at) {
-            return assert_declined(at, code, v, POWERSET_TEST);
+            return assert_declined(at, code, v, MIXED);
         }
         // TLC 2026.11.28 (-workers 1) finds Inv violated on the second state, 3 distinct of
         // 3 generated

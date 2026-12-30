@@ -36,11 +36,7 @@ fn the_instances_of_a_forall_after_every_assignment_are_booleans() {
     let (spec, _) = write_spec(dir.path(), "CdotForall", FORALL, "");
     let cases = [
         ("NEXT Plain\n", (1, 2, 1), None),
-        (
-            "NEXT Next\n",
-            (2, 3, 2),
-            Some(Decline::Generation("an unsupported action entry")),
-        ),
+        ("NEXT Next\n", (2, 3, 2), None),
         (
             "NEXT Step\nPROPERTY Prop\n",
             (2, 2, 2),
@@ -208,7 +204,7 @@ fn a_composition_in_a_fairness_condition_takes_the_shortcut() {
                         &at,
                         out.status.code(),
                         &v,
-                        Decline::Generation("an unsupported action entry"),
+                        Decline::Generation("composition outside a successor walk"),
                     );
                     continue;
                 }

@@ -42,6 +42,8 @@ fn first(v: &Value) -> Value {
 }
 
 const UNBUILT: Stop = Stop::Runner("unsupported construct in compiled model");
+/// A runtime record asked about a `Permutations` the search builds
+const UNPLANNED: Stop = Stop::Runner("unsupported builtin in compiled model");
 pub(crate) const EMPTY_INTERVAL: Stop = Stop::Identity(
     "testing an empty function whose domain may be an interval against a record set",
 );
@@ -521,16 +523,19 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
     check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
         audit::assert_answer(at, code, v, &want)
     });
+    let name = "RecShapeVariant";
+    let (tla, cfg) = spec(
+        name,
+        "Unused == [a |-> 0, z |-> 0]",
+        r"v \in {[a |-> 0, z |-> 1], [b |-> 0]}",
+        r"~(v \in [a : {FALSE}, b : {1}])",
+    );
+    let trace = [json!({"v":"[a |-> 0, z |-> 1]"})];
+    let want = audit::Answer::invariant_error(75, "Inv", (2, 2, 1), &trace);
+    check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
+        audit::assert_answer(at, code, v, &want)
+    });
     for (name, defs, init, inv, state, why, totals) in [
-        (
-            "RecShapeVariant",
-            "Unused == [a |-> 0, z |-> 0]",
-            r"v \in {[a |-> 0, z |-> 1], [b |-> 0]}",
-            r"~(v \in [a : {FALSE}, b : {1}])",
-            "[a |-> 0, z |-> 1]",
-            UNBUILT,
-            (2, 2, 1),
-        ),
         (
             "RuntimeSubsetOrder",
             "",
@@ -1584,10 +1589,10 @@ fn a_set_as_built_is_searched_member_by_member() {
     declined_step(
         dir.path(),
         Step::new("PermRec", r"[a |-> 1] \notin Permutations(1..2)", holds),
-        UNBUILT,
+        UNPLANNED,
         &[],
     );
-    declined_step(dir.path(), stored_rec, UNBUILT, &[]);
+    declined_step(dir.path(), stored_rec, UNPLANNED, &[]);
     declined_step(
         dir.path(),
         Step::new("LitTupRec", r"[a |-> 1] \notin {<<1, 2>>, <<2, 1>>}", holds),
@@ -1609,7 +1614,7 @@ fn a_set_as_built_is_searched_member_by_member() {
     declined_step(
         dir.path(),
         def,
-        UNBUILT,
+        UNPLANNED,
         &[json!({"v":"0"}), json!({"v":"1"})],
     );
     declined_step(

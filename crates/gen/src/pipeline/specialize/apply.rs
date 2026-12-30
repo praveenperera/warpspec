@@ -15,7 +15,7 @@ use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 
 use super::env::{Bound, Callable, Env, lookup};
-use super::sets::SetVal;
+use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
 use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
@@ -25,7 +25,7 @@ use crate::pipeline::types::DeclineReason;
 enum TupleUse {
     SingleFormal,
     MultipleFormals,
-    Binding,
+    Binding(TupleWidth),
 }
 
 /// The constructor a function expression stands for
@@ -225,7 +225,7 @@ impl<'a> Spec<'a> {
                 parts.push(part);
             }
             for (b, part) in c.binds.iter().zip(parts) {
-                let slots = self.bind_member(b, part, id)?;
+                let slots = self.bind_member(b, part, TupleWidth::Exact, id)?;
                 inner = self.push_env(&inner, slots);
             }
         }
@@ -310,16 +310,34 @@ impl<'a> Spec<'a> {
             CoreVal::Dynamic(..) => return unsupported("a key of parts that is no tuple"),
         };
         let want = self.int(width)?;
-        if matches!(usage, TupleUse::MultipleFormals) {
+        let extra = match usage {
+            TupleUse::MultipleFormals => {
+                Some("a lazy function applied to a tuple with extra arguments")
+            }
+            TupleUse::Binding(TupleWidth::Unsettled) => {
+                Some("a tuple of names bound to more parts, which TLC reads or refuses by its form")
+            }
+            TupleUse::SingleFormal | TupleUse::Binding(TupleWidth::Exact | TupleWidth::AtLeast) => {
+                None
+            }
+        };
+        if let Some(why) = extra {
             let fits = self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?;
             self.trap_unless(
                 fits,
                 crate::pipeline::types::TrapReason::Unsupported,
-                "a lazy function applied to a tuple with extra arguments",
+                why,
                 id,
             )?;
         }
-        let valid = self.eq(len, want, id)?;
+        let valid = match usage {
+            TupleUse::Binding(TupleWidth::AtLeast) => self.compare(CoreBinOp::Ge, len, want, id)?,
+            TupleUse::SingleFormal
+            | TupleUse::MultipleFormals
+            | TupleUse::Binding(TupleWidth::Exact | TupleWidth::Unsettled) => {
+                self.eq(len, want, id)?
+            }
+        };
         match usage {
             TupleUse::SingleFormal => self.trap_unless(
                 valid,
@@ -327,7 +345,7 @@ impl<'a> Spec<'a> {
                 "a tuple member of the wrong width makes a lazy function return Java null",
                 id,
             ),
-            TupleUse::Binding | TupleUse::MultipleFormals => {
+            TupleUse::Binding(_) | TupleUse::MultipleFormals => {
                 self.check(valid, FaultCause::EvalError, wrong.into(), id)
             }
         }
@@ -353,12 +371,13 @@ impl<'a> Spec<'a> {
         &mut self,
         b: &Bind,
         x: CoreVal,
+        width: TupleWidth,
         id: Option<ExprId>,
     ) -> R<Vec<Bound<'a>>> {
         if !b.tuple {
             return Ok(vec![Bound::value(x)]);
         }
-        self.bind_tuple(&x, b.n as usize, TupleUse::Binding, id)
+        self.bind_tuple(&x, b.n as usize, TupleUse::Binding(width), id)
     }
 
     fn bind_tuple(

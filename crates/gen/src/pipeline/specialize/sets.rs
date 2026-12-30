@@ -34,6 +34,7 @@ use super::env::{
     Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
     push_untracked, push_untracked_from, track_env,
 };
+use super::folds::Values;
 use super::value::{Demand, comparable, mixed};
 use super::varying::varies;
 use super::{
@@ -63,8 +64,12 @@ const MASK_UNIVERSE_LIMIT: usize = 512;
 /// predicate never burns the enclosing compilation's `NODE_LIMIT`
 const FOLD_TRIAL_LIMIT: u64 = 8_192;
 
-/// Cumulative node cap across all speculative constant-mask probes in one specialization run
+/// Cumulative node cap across the speculative constant-mask probes of Init, of Next, of the
+/// invariants or of the properties
 const FOLD_TOTAL_LIMIT: u64 = 65_536;
+
+/// The most members a set may have for a map over it to become a relation between their bits
+const IMAGE_LIMIT: usize = 64;
 
 /// The members `x' \in S` assigns, in TLC's order
 pub(super) enum Stream {
@@ -136,6 +141,13 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
             Some((Bound::Op(Callable::Global(op)), _)) => Local::Global(op),
             Some((Bound::Op(Callable::Let(def, at)), _)) => Local::Let(def, at),
             Some((Bound::Op(Callable::Lambda(..)) | Bound::Val(_), _)) | None => Local::Value,
+        }
+    }
+
+    fn func_kind(&self, slot: LocalSlot) -> Option<FuncKind> {
+        match lookup(self, slot)? {
+            (Bound::Val(v), _) => (v.func != FuncKind::Unknown).then_some(v.func),
+            (Bound::Lazy(_) | Bound::Let(_) | Bound::Op(_), _) => None,
         }
     }
 
@@ -233,6 +245,38 @@ enum RecordNames {
     Any(Vec<RankedFields<()>>),
     /// The value has no record form known here
     Unknown,
+}
+
+/// How many parts a member bound by a tuple of names may have where TLC takes it apart
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TupleWidth {
+    /// One for each name: quantifiers, set maps, CHOOSE and an unlisted filter
+    Exact,
+    /// At least one for each name, the rest unread: filtering a listed set and building a
+    /// function's graph
+    AtLeast,
+    /// TLC takes it apart either way, so one with more parts stops the run
+    Unsettled,
+}
+
+impl TupleWidth {
+    /// The width a filter over a set TLC may list asks for
+    fn of_filter(base: SetClass) -> Self {
+        match base.reduces() {
+            Some(true) => Self::AtLeast,
+            Some(false) => Self::Exact,
+            None => Self::Unsettled,
+        }
+    }
+
+    /// The width a constructor asks for, whose unbuilt function takes a key apart exactly
+    pub(super) fn of_constructor(builds: bool) -> Self {
+        if builds {
+            Self::AtLeast
+        } else {
+            Self::Unsettled
+        }
+    }
 }
 
 /// What a lazy `\cap`, `\` or filter keeps of the members of the set it enumerates
@@ -398,9 +442,21 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         id: Option<ExprId>,
     ) -> R<Env<'a>> {
+        self.bind_walked(binds, ctx, TupleWidth::Exact, env, id)
+    }
+
+    /// [`Self::bind_context`] where TLC asks a tuple bound's member for `width`
+    pub(super) fn bind_walked(
+        &mut self,
+        binds: &'a [Bind],
+        ctx: &[CanonValue],
+        width: TupleWidth,
+        env: &Env<'a>,
+        id: Option<ExprId>,
+    ) -> R<Env<'a>> {
         let mut inner = env.clone();
         for (b, x) in binds.iter().zip(ctx) {
-            let slots = self.bind_slots(b, x, id)?;
+            let slots = self.bind_member(b, CoreVal::Static(x.clone()), width, id)?;
             inner = self.push_env_from(
                 &inner,
                 slots,
@@ -411,23 +467,6 @@ impl<'a> Spec<'a> {
             );
         }
         Ok(inner)
-    }
-
-    fn bind_slots(&mut self, b: &Bind, x: &CanonValue, id: Option<ExprId>) -> R<Vec<Bound<'a>>> {
-        if !b.tuple {
-            return Ok(vec![Bound::value(CoreVal::Static(x.clone()))]);
-        }
-        match super::tuple_parts(x) {
-            Some(xs) if xs.len() == b.n as usize => Ok(xs
-                .into_iter()
-                .map(|c| Bound::value(CoreVal::Static(c)))
-                .collect()),
-            Some(_) | None => self.fail(
-                FaultCause::EvalError,
-                format!("Attempted to bind a tuple of {} names to {x}", b.n),
-                id,
-            ),
-        }
     }
 
     /// One bound of a loop over `domain` and the member its body reads
@@ -456,9 +495,21 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         id: Option<ExprId>,
     ) -> R<Env<'a>> {
+        self.bind_loop(binds, members, TupleWidth::Exact, env, id)
+    }
+
+    /// [`Self::bind_members`] where TLC asks a tuple bound's member for `width`
+    pub(super) fn bind_loop(
+        &mut self,
+        binds: &'a [Bind],
+        members: Vec<CoreVal>,
+        width: TupleWidth,
+        env: &Env<'a>,
+        id: Option<ExprId>,
+    ) -> R<Env<'a>> {
         let mut inner = env.clone();
         for (b, x) in binds.iter().zip(members) {
-            let slots = self.bind_member(b, x, id)?;
+            let slots = self.bind_member(b, x, width, id)?;
             inner = self.push_env_from(
                 &inner,
                 slots,
@@ -1060,6 +1111,7 @@ impl<'a> Spec<'a> {
             SetSource::Power(_)
             | SetSource::Combine(..)
             | SetSource::Flatten(_)
+            | SetSource::Image { .. }
             | SetSource::Comprehension { .. } => {
                 let shape = self.set_shape(&source);
                 self.capacity(shape)
@@ -1081,7 +1133,7 @@ impl<'a> Spec<'a> {
     /// Evaluate the comprehension in a fresh scope for each live context
     pub(super) fn collect_set(
         &mut self,
-        kind: Collect,
+        (kind, width): (Collect, TupleWidth),
         domains: (&'a [Bind], Vec<CoreVal>),
         body: &'a Expr,
         env: &Env<'a>,
@@ -1089,19 +1141,21 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (binds, sets) = domains;
-        if kind == Collect::Filter
-            && binds.len() == 1
-            && sets.len() == 1
-            && self.regs.is_none()
-            && let Some(folded) =
-                self.try_static_filter_mask(&sets[0], &binds[0], body, env, st, id)?
-        {
-            return Ok(folded);
+        if let ([bind], [base], None) = (binds, sets.as_slice(), &self.regs) {
+            let folded = match kind {
+                Collect::Filter => {
+                    self.try_static_filter_mask(base, (bind, width, body), env, st, id)?
+                }
+                Collect::Map => self.static_image(base, bind, body, env, st, id)?,
+            };
+            if let Some(folded) = folded {
+                return Ok(folded);
+            }
         }
         let filtered = sets.first().cloned();
         let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
         let body_in = |s: &mut Self, members: Vec<CoreVal>| {
-            let inner = s.bind_members(binds, members, env, id)?;
+            let inner = s.bind_loop(binds, members, width, env, id)?;
             match kind {
                 Collect::Filter => s.truth(body, &inner, st, "a set filter's predicate"),
                 Collect::Map => {
@@ -1325,14 +1379,116 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// What `body` gives each member of `universe`, none where one of them has no constant. A
+    /// body that captures scalars alone and reads no state answers alike wherever it is met
+    /// again
+    fn values_at(
+        &mut self,
+        (kind, bind, width, body): (Collect, &'a Bind, TupleWidth, &'a Expr),
+        universe: &[CanonValue],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Values> {
+        // an intermediate state gives unprimed reads values of its own
+        let probe = match self.intermediate {
+            None => {
+                let (stage, raising) = (self.stage, self.raising);
+                self.probes
+                    .probe((kind, width, body), env, st, stage, raising)
+            }
+            Some(_) => None,
+        };
+        if let Some(values) = (probe.as_ref()).and_then(|p| self.probes.answer(p, universe)) {
+            self.charge(1)?;
+            return Ok(values);
+        }
+        let (values, reads) = self.track_primed_reads(|s| {
+            s.fold_trial(|s| {
+                let mut values = Vec::with_capacity(universe.len());
+                for x in universe {
+                    s.open();
+                    let res = s
+                        .bind_walked(
+                            std::slice::from_ref(bind),
+                            std::slice::from_ref(x),
+                            width,
+                            env,
+                            id,
+                        )
+                        .and_then(|inner| match kind {
+                            Collect::Filter => {
+                                s.truth(body, &inner, st, "a set filter's predicate")
+                            }
+                            Collect::Map => s.value(body, &inner, st),
+                        });
+                    let stmts = s.close();
+                    if !stmts.is_empty() {
+                        return Ok(None);
+                    }
+                    match res {
+                        Ok(CoreVal::Static(v)) => values.push(v),
+                        Err(Halt::Halted(h)) => return Err(Halt::Halted(h)),
+                        Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_) | Halt::Decline(_)) => {
+                            return Ok(None);
+                        }
+                    }
+                }
+                Ok(Some(values.into()))
+            })
+        });
+        let values: Values = values?;
+        if let Some(probe) = probe
+            && reads.is_empty()
+        {
+            self.probes.record(probe, universe.to_vec(), values.clone());
+        }
+        Ok(values)
+    }
+
+    /// `{body : x \in base}` as a constant relation between bits, where `base` lowers to a
+    /// bitmask over a small finite universe and `body` has a constant for each member of it
+    fn static_image(
+        &mut self,
+        base: &CoreVal,
+        bind: &'a Bind,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let CoreVal::Dynamic(_, Sort::Set(_)) = base else {
+            return Ok(None);
+        };
+        if !self.is_bitmask_set(&sorts::of(base)) {
+            return Ok(None);
+        }
+        let shape = self.shape(base);
+        let elem = self.shapes.elem(shape);
+        let Some(universe) = self.shapes.list(elem, IMAGE_LIMIT) else {
+            return Ok(None);
+        };
+        let map = (Collect::Map, bind, TupleWidth::Exact, body);
+        let Some(values) = self.values_at(map, &universe, env, st, id)? else {
+            return Ok(None);
+        };
+        let members: Vec<CoreVal> = values.iter().cloned().map(CoreVal::Static).collect();
+        let Ok(member) = self.member_sort(&members, id) else {
+            return Ok(None);
+        };
+        let graph = universe.into_iter().zip(values.iter().cloned()).collect();
+        let base = base.clone();
+        self.produce(SetSource::Image { base, graph }, sorts::set(member), id)
+            .map(Some)
+    }
+
     /// Precomputes a constant intersection mask for `{x \in base : body}` when `base` lowers to a
     /// bitmask over a small finite universe and `body` evaluates purely to a static Boolean for
     /// every possible member of `base`
     fn try_static_filter_mask(
         &mut self,
         base: &CoreVal,
-        bind: &'a Bind,
-        body: &'a Expr,
+        (bind, width, body): (&'a Bind, TupleWidth, &'a Expr),
         env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
@@ -1348,38 +1504,26 @@ impl<'a> Spec<'a> {
         let Some(universe) = self.shapes.list(elem_shape, MASK_UNIVERSE_LIMIT) else {
             return Ok(None);
         };
-        let kept = self.fold_trial(|s| {
-            let mut kept = Vec::with_capacity(universe.len());
-            for x in &universe {
-                s.open();
-                let res = s
-                    .bind_context(std::slice::from_ref(bind), std::slice::from_ref(x), env, id)
-                    .and_then(|inner| s.truth(body, &inner, st, "a set filter's predicate"));
-                let stmts = s.close();
-                if !stmts.is_empty() {
-                    return Ok(None);
-                }
-                match res {
-                    Ok(v) => match static_bool(&v) {
-                        Some(true) => kept.push(x.clone()),
-                        Some(false) => {}
-                        None => return Ok(None),
-                    },
-                    Err(Halt::Halted(h)) => return Err(Halt::Halted(h)),
-                    Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(None),
-                }
-            }
-            Ok(Some(kept))
-        })?;
-        let Some(kept) = kept else {
+        let filter = (Collect::Filter, bind, width, body);
+        let Some(values) = self.values_at(filter, &universe, env, st, id)? else {
             return Ok(None);
         };
+        let kept: Vec<CanonValue> = (universe.iter().zip(values.iter()))
+            .filter(|(_, keep)| matches!(keep.node(), Node::Bool(true)))
+            .map(|(x, _)| x.clone())
+            .collect();
         if kept.len() == universe.len() {
             return Ok(Some(base.clone()));
         }
+        self.among(base, kept, id).map(Some)
+    }
+
+    /// The members of the bitmask set `base` that are in `kept`
+    fn among(&mut self, base: &CoreVal, kept: Vec<CanonValue>, id: Option<ExprId>) -> R<CoreVal> {
+        let base_shape = self.shape(base);
         let mask_val = self.op(self.tree.set(kept.clone()), id)?;
         if kept.is_empty() {
-            return Ok(Some(CoreVal::Static(mask_val)));
+            return Ok(CoreVal::Static(mask_val));
         }
         // a literal can forget the common symbol sort proved by the base
         let mask = if sorts::of_value(&mask_val) == Sort::Dynamic {
@@ -1408,7 +1552,47 @@ impl<'a> Spec<'a> {
             let shape = self.shapes.set(elem, card);
             self.holds(*t, shape);
         }
-        Ok(Some(set))
+        Ok(set)
+    }
+
+    /// A quantifier over a bitmask set as one test of its bits, where its body has a constant
+    /// for each member the set may have
+    pub(super) fn static_quantifier(
+        &mut self,
+        forall: bool,
+        (base, bind, body): (&CoreVal, &'a Bind, &'a Expr),
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        if self.regs.is_some()
+            || !matches!(base, CoreVal::Dynamic(_, Sort::Set(_)))
+            || !self.is_mask(base)
+        {
+            return Ok(None);
+        }
+        let shape = self.shape(base);
+        let elem = self.shapes.elem(shape);
+        let Some(universe) = self.shapes.list(elem, MASK_UNIVERSE_LIMIT) else {
+            return Ok(None);
+        };
+        let filter = (Collect::Filter, bind, TupleWidth::Exact, body);
+        let Some(values) = self.values_at(filter, &universe, env, st, id)? else {
+            return Ok(None);
+        };
+        let deciding: Vec<CanonValue> = (universe.iter().zip(values.iter()))
+            .filter(|(_, v)| matches!(v.node(), Node::Bool(b) if b != forall))
+            .map(|(x, _)| x.clone())
+            .collect();
+        let hits = match deciding.len() == universe.len() {
+            true => base.clone(),
+            false => self.among(base, deciding, id)?,
+        };
+        let none = self.is_empty_set(&hits, id)?;
+        Ok(Some(match forall {
+            true => none,
+            false => self.not(none),
+        }))
     }
 
     /// Precomputes a constant membership decision for `left \subseteq target` when every
@@ -1481,7 +1665,7 @@ impl<'a> Spec<'a> {
 
     /// Whether a set of `sort` lowers to a bitmask (`Rep::Set` or `Rep::Mask`) rather than a
     /// capacity-bounded member array, reading the shared layout rules owned by `LayoutPlan`
-    fn is_bitmask_set(&mut self, sort: &Sort) -> bool {
+    pub(super) fn is_bitmask_set(&mut self, sort: &Sort) -> bool {
         let Sort::Set(elem) = sort else {
             return false;
         };
@@ -1686,18 +1870,47 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
-        let id = Some(s.id());
-        let form = inspect_set(
-            self.input,
-            self.form_scope(st),
-            &self.facts.effects,
-            self.active_frozen(),
-            s,
-            env,
-        );
-        form.for_each_frame(&mut |f| track_env(&mut self.frames, f));
-        let x_kind = self.func_kind(st, x, env);
         let xv = self.value(x, env, st)?;
+        self.value_member_of((x, xv), s, env, st)
+    }
+
+    /// The condition and branches of an `IF` between sets TLC holds in forms that differ in how
+    /// they test a member
+    pub(super) fn unsettled_choice(
+        &self,
+        s: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> Option<[&'a Expr; 3]> {
+        if let ExprKind::Label(x) = &s.kind {
+            return self.unsettled_choice(x, env, st);
+        }
+        let ExprKind::If(c, yes, no) = &s.kind else {
+            return None;
+        };
+        let settled = self.form(st, s, env).reduces().is_some();
+        (!settled).then_some([&**c, &**yes, &**no])
+    }
+
+    /// [`Self::member_of`] for the value `xv` of `x`
+    fn value_member_of(
+        &mut self,
+        (x, xv): (&'a Expr, CoreVal),
+        s: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<CoreVal> {
+        if let Some([c, yes, no]) = self.unsettled_choice(s, env, st) {
+            let c = self.truth(c, env, st, "an IF condition")?;
+            return self.cond(
+                c,
+                |sp| sp.value_member_of((x, xv.clone()), yes, env, st),
+                |sp| sp.value_member_of((x, xv.clone()), no, env, st),
+            );
+        }
+        let id = Some(s.id());
+        let form = self.inspected(s, env, st);
+        let x_kind = self.func_kind(st, x, env);
         // a fresh enumeration has not been normalized. TLC evaluates all
         // elements, then tests them left to right until the first hit
         if let ExprKind::SetEnum(items) = &s.kind
@@ -1739,6 +1952,17 @@ impl<'a> Spec<'a> {
 
     /// The set `e` denotes as membership tests it, decomposed by the single `SetForm` owner
     pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
+        let form = self.inspected(e, env, st);
+        self.form_val(form, st)
+    }
+
+    /// How TLC represents the set `e` denotes
+    pub(super) fn inspected(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> SetForm<'a, Env<'a>> {
         let form = inspect_set(
             self.input,
             self.form_scope(st),
@@ -1748,7 +1972,7 @@ impl<'a> Spec<'a> {
             env,
         );
         form.for_each_frame(&mut |f| track_env(&mut self.frames, f));
-        self.form_val(form, st)
+        form
     }
 
     fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
@@ -2915,7 +3139,7 @@ impl<'a> Spec<'a> {
                 return Ok(None);
             };
             let sort = sorts::of_value(first);
-            s.filter_initial(sort, members, bind, pred, env, st)
+            s.filter_initial(sort, members, (bind, TupleWidth::Exact), pred, env, st)
                 .map(Some)
         });
         match result {
@@ -2930,7 +3154,7 @@ impl<'a> Spec<'a> {
         &mut self,
         sort: Sort,
         members: impl Iterator<Item = Result<CanonValue, OpError>>,
-        bind: &'a Bind,
+        (bind, width): (&'a Bind, TupleWidth),
         pred: &'a Expr,
         env: &Env<'a>,
         st: &St,
@@ -2939,7 +3163,7 @@ impl<'a> Spec<'a> {
         let first = self.b.fresh_temp(sort.clone());
         let member = CoreVal::Dynamic(first, sort.clone());
         let test = self.block(|s| {
-            let inner = s.bind_members(std::slice::from_ref(bind), vec![member], env, id)?;
+            let inner = s.bind_loop(std::slice::from_ref(bind), vec![member], width, env, id)?;
             s.truth(pred, &inner, st, "a set filter's predicate")
         })?;
         let End::Yield(result) = test.end else {
@@ -3045,15 +3269,16 @@ impl<'a> Spec<'a> {
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
         let listed = self.listed_contexts(st, one, sets, env, id)?;
         let limit = self.vector_limit();
-        let count =
-            self.form(st, &b.set, env).reduces() == Some(true) && listed.is_none_or(|n| n > limit);
+        let class = self.form(st, &b.set, env);
+        let width = TupleWidth::of_filter(class);
+        let count = class.reduces() == Some(true) && listed.is_none_or(|n| n > limit);
         if !count {
             self.lists(listed, id)?;
         }
         let CoreVal::Static(set) = set else {
             let first_site = self.b.sites().len();
             let output = self.collect_set(
-                Collect::Filter,
+                (Collect::Filter, width),
                 (std::slice::from_ref(b), vec![set]),
                 p,
                 env,
@@ -3076,7 +3301,8 @@ impl<'a> Spec<'a> {
             // the probe discards its fault sites, so no failure can refer back to one
             let kept = match self.probe(|s| {
                 let sort = sorts::join_all(members.iter().map(sorts::of_value));
-                s.filter_initial(sort, members.iter().cloned().map(Ok), b, p, env, st)
+                let members = members.iter().cloned().map(Ok);
+                s.filter_initial(sort, members, (b, width), p, env, st)
                     .map(Trial::Folded)
             }) {
                 Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
@@ -3092,7 +3318,7 @@ impl<'a> Spec<'a> {
         let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
         let mut size = CoreVal::Static(self.tree.int(0));
         for ctx in ctxs {
-            let benv = self.bind_context(std::slice::from_ref(b), &ctx, env, id)?;
+            let benv = self.bind_walked(std::slice::from_ref(b), &ctx, width, env, id)?;
             let v = self.truth(p, &benv, st, "a set filter's predicate")?;
             if count {
                 // Check each append before evaluating the next predicate.

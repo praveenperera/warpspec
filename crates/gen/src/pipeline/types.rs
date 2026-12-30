@@ -866,6 +866,12 @@ pub enum SetSource {
     Flatten(CoreVal),
     /// All subsets in size and member order
     Power(CoreVal),
+    /// What a function known at compile time gives the members of `base`, one entry of `graph`
+    /// for each member it may have
+    Image {
+        base: CoreVal,
+        graph: Vec<(CanonValue, CanonValue)>,
+    },
     /// A scoped producer that evaluates its body only on live members
     Comprehension {
         kind: Collect,

@@ -200,6 +200,25 @@ pub fn has_dynamic(s: &Sort) -> bool {
     contains(s, &Sort::Dynamic)
 }
 
+/// Whether a sort is packed values or record alternatives of them, with no alternatives inside a
+/// field: comparing rows of rows costs a branch for every pair at every level
+pub fn plain_rows(s: &Sort) -> bool {
+    fn packed(s: &Sort) -> bool {
+        match s {
+            Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Symbol | Sort::Model => true,
+            Sort::Dynamic | Sort::Variants(_) => false,
+            Sort::Set(e) | Sort::Seq(e) => packed(e),
+            Sort::Tuple(xs) => xs.iter().all(packed),
+            Sort::Record(fs) => fs.values().all(packed),
+            Sort::Function { dom, range } => packed(dom) && packed(range),
+        }
+    }
+    match s {
+        Sort::Variants(rows) => rows.iter().all(|fs| fs.values().all(packed)),
+        s => packed(s),
+    }
+}
+
 /// Whether a sort includes the given leaf, including within a record alternative
 pub fn contains(s: &Sort, leaf: &Sort) -> bool {
     let has = |part: &Sort| contains(part, leaf);

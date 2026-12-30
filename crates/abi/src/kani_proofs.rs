@@ -108,14 +108,15 @@ fn step_event() {
 
 #[kani::proof]
 fn event_round_trip() {
-    let event = match kani::any::<u32>() % 4 {
+    let event = match kani::any::<u32>() % 5 {
         0 => Event::Kept,
         1 => Event::Pruned { code: kani::any() },
         2 => Event::Failed {
             fault: kani::any(),
             site: kani::any(),
         },
-        _ => Event::Fork,
+        3 => Event::Fork,
+        _ => Event::Intermediate,
     };
     let (tag, code, site) = event.operands();
     assert!(Event::of_event(tag, code, site) == Some(event));
@@ -131,6 +132,7 @@ fn raw_event() {
         (1, _, NO_SITE) => Some(Event::Pruned { code }),
         (2, _, _) => Some(Event::Failed { fault: code, site }),
         (3, 0, FORK_SITE) => Some(Event::Fork),
+        (4, 0, NO_SITE) => Some(Event::Intermediate),
         _ => None,
     };
     let event = Event::of_event(tag, code, site);
@@ -139,8 +141,8 @@ fn raw_event() {
         assert!(value.operands() == (tag, code, site));
     }
     kani::cover!(event.is_some());
-    kani::cover!(event.is_none() && tag <= 3);
-    kani::cover!(event.is_none() && tag > 3);
+    kani::cover!(event.is_none() && tag <= 4);
+    kani::cover!(event.is_none() && tag > 4);
 }
 
 #[kani::proof]

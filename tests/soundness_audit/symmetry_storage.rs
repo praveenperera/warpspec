@@ -323,6 +323,15 @@ fn lazy_action_guards_need_a_guaranteed_view_coordinate() {
     use crate::harness::AUTO_COLD;
     use crate::support::check;
 
+    enum Expected {
+        /// Distinct states, generated states and depth of a forced compiled search
+        Compiled((u64, u64, u64)),
+        /// The interpreter's, where a compiled search stops
+        Interpreted((u64, u64, u64)),
+        Unanswered,
+    }
+    use Expected::{Compiled, Interpreted, Unanswered};
+
     let dir = tempfile::tempdir().unwrap();
     let lazy = r"[p \in SUBSET {1} |-> TRUE \/ TRUE]";
     let single = r"[p \in SUBSET {1} |-> TRUE]";
@@ -338,51 +347,61 @@ fn lazy_action_guards_need_a_guaranteed_view_coordinate() {
             "LetField",
             "LET v == <<x, flag>> IN v",
             unchanged,
-            Some((4, 4, 4)),
+            Compiled((4, 4, 4)),
         ),
-        ("ArgField", "Id(<<x, flag>>)", unchanged, Some((4, 4, 4))),
+        (
+            "ArgField",
+            "Id(<<x, flag>>)",
+            unchanged,
+            Compiled((4, 4, 4)),
+        ),
         (
             "BothArms",
             "IF x > 1 THEN <<x, flag>> ELSE <<0, flag>>",
             unchanged,
-            Some((1, 2, 1)),
+            Compiled((1, 2, 1)),
         ),
         (
             "NamedField",
             "[n |-> x, f |-> flag]",
             unchanged,
-            Some((4, 4, 4)),
+            Compiled((4, 4, 4)),
         ),
         (
             "MappedField",
             r#"[k \in {"x","f"} |-> IF k = "x" THEN x ELSE flag]"#,
             unchanged,
-            Some((4, 4, 4)),
+            Compiled((4, 4, 4)),
         ),
         (
             "RangeField",
             r"[k \in 1..2 |-> IF k = 1 THEN x ELSE flag]",
             unchanged,
-            Some((4, 4, 4)),
+            Compiled((4, 4, 4)),
         ),
-        ("EmptyMap", r"<<x, [k \in {} |-> flag]>>", unchanged, None),
+        (
+            "EmptyMap",
+            r"<<x, [k \in {} |-> flag]>>",
+            unchanged,
+            Interpreted((4, 7, 4)),
+        ),
         (
             "OneArm",
             "IF x > 1 THEN <<x, flag>> ELSE <<x, 0>>",
             unchanged,
-            None,
+            Interpreted((4, 6, 4)),
         ),
         // TLC keeps pending updates on a lambda, giving 13 / 4 / 4 and 7 / 4 / 4
-        ("LazyUpdate", "x", (lazy, update), None),
-        ("SingleUpdate", "x", (single, update), None),
-        ("FunctionDomain", "x", functions, None),
-        // the primed assignment introduces a second path, giving 6 / 4 / 4
-        ("LaterLambda", "x", (single, later), None),
+        ("LazyUpdate", "x", (lazy, update), Unanswered),
+        ("SingleUpdate", "x", (single, update), Unanswered),
+        ("FunctionDomain", "x", functions, Unanswered),
+        // the primed assignment introduces a second path
+        ("LaterLambda", "x", (single, later), Interpreted((4, 6, 4))),
         (
             "InitiallyListed",
             "x",
             (r"[p \in {{}, {1}} |-> TRUE]", later),
-            None,
+            Interpreted((4, 6, 4)),
         ),
     ] {
         let tla = format!(
@@ -403,16 +422,21 @@ View == {view}
         );
         for backend in ["jit", "rustc", AUTO_COLD, "interp"] {
             let compiled = matches!(backend, "jit" | "rustc");
-            if expected.is_some() && !compiled {
+            if matches!(expected, Compiled(_)) && !compiled {
                 continue;
             }
             let (code, v) = check(&tla, &cfg, backend, &[]);
             let at = format!("{name} {backend}");
-            if let Some(totals) = expected {
-                Answer::new(0, totals).assert(&at, code, &v);
-                assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
-            } else {
-                assert_guard_stop(&at, backend, code, &v);
+            match expected {
+                Compiled(totals) => {
+                    Answer::new(0, totals).assert(&at, code, &v);
+                    assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+                }
+                Interpreted(totals) if !compiled => {
+                    Answer::new(0, totals).assert(&at, code, &v);
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                }
+                Interpreted(_) | Unanswered => assert_guard_stop(&at, backend, code, &v),
             }
         }
     }

@@ -20,7 +20,7 @@ fn a_function_set_with_an_empty_side_is_known_without_listing() {
             "FuncSubset",
             include_str!("../../crates/interp/tests/specs/FuncSubset.tla"),
             include_str!("../../crates/interp/tests/specs/FuncSubset.cfg"),
-            Decline::Runner("unsupported construct in compiled model"),
+            Decline::Runner("unsupported builtin in compiled model"),
         ),
         (
             "FuncSubsetMore",

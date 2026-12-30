@@ -36,6 +36,7 @@ mod bags;
 mod builtin;
 mod entries;
 mod env;
+mod folds;
 mod guard;
 mod kinds;
 mod lexical;
@@ -314,13 +315,16 @@ fn specialize_search<'i, 's>(
     s.freeze(&init)?;
     // with no possible projected key, Init can only prune every row or stop
     let can_expand = input.plan.view.is_none() || plan.view.is_some();
+    s.fold_spent = 0;
     let next = s.next(search, can_expand)?;
+    s.fold_spent = 0;
     let invariants = s.invariants(search)?;
     let view = if !can_expand && super::core_ir::all_pruned(&init, s.control)? {
         None
     } else {
         s.view()?
     };
+    s.fold_spent = 0;
     let live = s.live(search)?;
     let init_reads = s.init_reads;
     let budget = s.budget;
@@ -762,8 +766,11 @@ pub(crate) struct Spec<'a> {
     budget: NodeBudget,
     init_trials: InitTrials,
     init_expansion: InitExpansion,
-    /// Cumulative node cost spent across speculative constant-mask probes
+    /// Cumulative node cost spent across speculative constant-mask probes, counted apart for
+    /// Init, Next, the invariants and the properties, so none of them takes the masks of another
     fold_spent: u64,
+    /// The set filters and maps already probed
+    probes: folds::Probes,
     /// Whether `charge` is currently running inside a speculative constant-mask probe
     in_fold_trial: bool,
     /// The most contexts a quantifier over sets known at compile time is unrolled to
@@ -1084,6 +1091,7 @@ impl<'a> Spec<'a> {
             budget: NodeBudget::default(),
             init_trials: InitTrials::default(),
             fold_spent: 0,
+            probes: folds::Probes::default(),
             in_fold_trial: false,
             init_expansion,
             unroll: MAX_UNROLL,
@@ -1690,7 +1698,15 @@ impl<'a> Spec<'a> {
             mode,
             primed: vec![None; self.vars()],
         };
-        self.block(|s| f(s, &st)).map_err(refused)
+        let block = self.block(|s| {
+            let outer = s.b.lift_block();
+            let v = f(s, &st);
+            s.b.lift_to(outer);
+            v
+        });
+        let mut block = block.map_err(refused)?;
+        self.b.drop_unread(&mut block);
+        Ok(block)
     }
 
     fn view(&mut self) -> Result<Option<Block>, ControlledError> {

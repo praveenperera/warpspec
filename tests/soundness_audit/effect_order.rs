@@ -474,7 +474,7 @@ fn the_spill_tier_refuses_a_model_that_prints() {
             SYM_PRINT_TLA.to_string(),
             SYM_PRINT_CFG.to_string(),
             sym_print_tlc(),
-            Decline::SetOrder,
+            Decline::Effects,
         ),
     ];
     for (name, tla, cfg, want, why) in specs {
@@ -521,7 +521,7 @@ fn sym_print_tlc() -> Answer<'static> {
 /// `b` is a copy of the visited `a` under the SYMMETRY, so TLC 2026.11.28 never checks `Inv`
 /// on it and prints `<<"after", a>>` from the later action (exit 0, 2 distinct states). The
 /// default check must not stop the print at the copy, while a forced compiled backend
-/// declines the printed tuple under `--compact`
+/// declines the print under `--compact`
 #[test]
 fn a_symmetric_copy_stops_no_compact_print() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -541,7 +541,7 @@ fn a_symmetric_copy_stops_no_compact_print() {
             "--json",
         ]);
         let v = json(&out);
-        assert_declined_silently(backend, out.status.code(), &v, Decline::SetOrder);
+        assert_declined_silently(backend, out.status.code(), &v, Decline::Effects);
     }
     default_check("SymPrint", &tla, &cfg, &sym_print_tlc());
 }

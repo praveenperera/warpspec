@@ -42,6 +42,8 @@ mod weight;
 
 pub use self::stop::LowerError;
 
+use std::ops::Range;
+
 use warpspec_abi::InitEffect;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
@@ -68,7 +70,7 @@ use self::walk::{
 pub(super) use self::weight::Weight;
 use super::analysis::{temporal_plan, uncompiled_checks};
 use super::control::{ControlledError, PollState, Polling, Unbounded};
-use super::core_ir::emission::{Batch, ExecutableSlot, Prefix, executable_slots};
+use super::core_ir::emission::{Batch, ExecutableSlot, Prefix, Storage, executable_slots};
 use super::core_ir::{
     CoreProgram, Effect, InitAction, Stmt, VerifiedCore, each_search_stmt, invariant_needs_runtime,
     needs_runtime, prunes,
@@ -1006,6 +1008,11 @@ fn module(
             l.u.has_arena(),
         )
     };
+    let parts = slot_parts(
+        actions.len(),
+        l.codecs.pass() == Pass::Value,
+        input.request.target().is_gpu(),
+    );
     let decoder = decode::layout(l, &layout.schema, &actions)?;
     let pruned_checks = *pruned != PrunedChecks::None;
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
@@ -1127,27 +1134,10 @@ fn module(
         live::pruned_properties(&mut out, l, action_properties, true, words)?;
     }
     if let Batch::Measure(storage, _) = batch {
-        // the ordered walk restarts the slot at each ordinal. Check room
-        // before restarting, without retaining any candidates
-        carry(|held| {
-            out.func("batch_fits", Ty::Bool, false, |f| {
-                let s = f.param("s", words_ty(words), Pass::Value)?;
-                let mut b = f.body();
-                let meter = Meter::new(&mut b, storage)?;
-                for slot in &actions {
-                    b.block(|b| {
-                        let t = b.let_val("t", s.get())?;
-                        let mut cx = Ctx::new(l, Role::Measure, s.clone(), Some(t), None);
-                        cx.meter = Some(meter.clone());
-                        held.hold(cx.slot(b, &slot.prefix, &slot.body))
-                    })?;
-                }
-                b.ret(StagedVal::bool(true))
-            })
-        })?;
+        batch_fits(&mut out, l, &actions, &parts, words, storage)?;
     }
     let seek = rt.is_none() && !l.u.has_arena() && !input.request.target().is_gpu();
-    slot_fn(&mut out, l, &actions, words, batch, seek)?;
+    slot_fn(&mut out, l, &actions, &parts, words, batch, seek)?;
     if let PrunedChecks::Kept { init: failing } = pruned {
         let vals = failing
             .iter()
@@ -1201,23 +1191,83 @@ fn module(
     Ok((out.finish()?, decoder))
 }
 
+/// The slots each function of a walk that stops at one successor takes, where the program is
+/// `outlined`. The CPU's code generator takes memory that grows faster than a function, and only
+/// traces and replays run these walks there
+fn slot_parts(slots: usize, outlined: bool, gpu: bool) -> Vec<Range<usize>> {
+    const MOST: usize = 16;
+    let each = match (outlined, gpu) {
+        (false, _) => slots,
+        (true, true) => MOST,
+        (true, false) => slots.div_ceil(MOST).min(MOST),
+    };
+    (0..slots)
+        .step_by(each.max(1))
+        .map(|from| from..slots.min(from + each))
+        .collect()
+}
+
+/// Whether every candidate the row of `s` keeps fits `storage`. The ordered walk restarts the
+/// slot at each ordinal, so this checks room before it does, without retaining any candidates
+fn batch_fits(
+    out: &mut ModuleBuilder,
+    l: &Lowering<'_>,
+    slots: &[ExecutableSlot<'_>],
+    parts: &[Range<usize>],
+    words: u64,
+    storage: Storage,
+) -> LR<()> {
+    let name = |g: usize| format!("batch_fits_{g}");
+    for (g, part) in parts.iter().enumerate() {
+        carry(|held| {
+            out.func(name(g), Meter::measured_ty(), false, |f| {
+                let s = f.param("s", words_ty(words), Pass::Value)?;
+                let used = f.param_typed("retained", Pass::Value)?;
+                let meter = Meter::resume(storage, used);
+                let mut b = f.body();
+                for slot in &slots[part.clone()] {
+                    b.block(|b| {
+                        let t = b.let_val("t", s.get())?;
+                        let mut cx = Ctx::new(l, Role::Measure, s.clone(), Some(t), None);
+                        cx.meter = Some(meter.clone());
+                        held.hold(cx.slot(b, &slot.prefix, &slot.body))
+                    })?;
+                }
+                b.ret(meter.measured(false, true))
+            })
+        })?;
+    }
+    out.func("batch_fits", Ty::Bool, false, |f| {
+        let s = f.param("s", words_ty(words), Pass::Value)?;
+        let mut b = f.body();
+        let meter = Meter::new(&mut b, storage)?;
+        for g in 0..parts.len() {
+            let args = vec![StagedArg::local_ref(&s), StagedArg::value(meter.used.get())];
+            let row = b.let_val("row", b.call(&name(g), args)?)?;
+            b.if_then(row.get().field(0)?, |b| b.ret(row.get().field(1)?))?;
+            b.assign_typed(&meter.used, TypedVal::from_val(row.get().field(2)?)?)?;
+        }
+        b.ret(StagedVal::bool(true))
+    })?;
+    Ok(())
+}
+
 /// Slot `k`'s walk from `s` into `t`, returning at the emission the cursor `it` names: `build`
 /// answers how it ended and `fault` the code of the fault that ended it, 0 for none
 fn slot_fn(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
     slots: &[ExecutableSlot<'_>],
+    parts: &[Range<usize>],
     words: u64,
     batch: Batch,
     seek: bool,
 ) -> LR<()> {
-    const CHUNK: usize = 16;
     let u64s = Ty::Int(Int::U64);
     let build = "build";
     let by_value = l.codecs.pass() == Pass::Value;
     let emit_arms = |sw: &mut warpspec_lir::build::SwitchBuilder<'_, '_>,
-                     offset: usize,
-                     slice: &[ExecutableSlot<'_>],
+                     part: Range<usize>,
                      s: &StagedLocal,
                      t: &StagedLocal,
                      it: &StagedLocal,
@@ -1225,7 +1275,7 @@ fn slot_fn(
                      role: Role,
                      held: &stop::Carry|
      -> warpspec_lir::build::BuildResult<()> {
-        for (i, slot) in slice.iter().enumerate() {
+        for (i, slot) in part.clone().zip(&slots[part]) {
             let (s, t, it, mark, role) = (
                 s.clone(),
                 t.clone(),
@@ -1233,7 +1283,7 @@ fn slot_fn(
                 Some(mark.clone()),
                 role.clone(),
             );
-            sw.arm(&[(offset + i) as i128], |b| {
+            sw.arm(&[i as i128], |b| {
                 let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
                 let at = b.let_val("at", StagedVal::u64(0))?;
                 let cursor = Cursor {
@@ -1246,7 +1296,7 @@ fn slot_fn(
                 if let Batch::Inline(storage) = batch {
                     cx.meter = Some(Meter::new(b, storage)?);
                 }
-                if let Some(ordinal) = batch.check_at(offset + i) {
+                if let Some(ordinal) = batch.check_at(i) {
                     b.if_then(
                         it.get()
                             .index(StagedVal::u64(0))?
@@ -1283,43 +1333,36 @@ fn slot_fn(
     let walk = format!("{build}_walk");
     if by_value {
         let ret_ty = Ty::Tuple(vec![u64s.clone(), words_ty(words), words_ty(1)]);
-        if slots.len() > CHUNK {
-            for (g, chunk) in slots.chunks(CHUNK).enumerate() {
-                let cname = format!("{build}_chunk_{g}");
-                let offset = g * CHUNK;
-                carry(|held| {
-                    out.func(cname.as_str(), ret_ty.clone(), false, |f| {
-                        let s = f.param("s", words_ty(words), Pass::Value)?;
-                        let t_in = f.param("t", words_ty(words), Pass::Value)?;
-                        let k = f.param("k", U32, Pass::Value)?;
-                        let it_in = f.param("it", words_ty(1), Pass::Value)?;
-                        let mark = f.param("mark", Ty::Bool, Pass::Value)?;
-                        let mut b = f.body();
-                        let t = b.let_val("t_mut", t_in.get())?;
-                        let it = b.let_val("it_mut", it_in.get())?;
-                        b.switch(k.get(), |sw| {
-                            emit_arms(
-                                sw,
-                                offset,
-                                chunk,
-                                &s,
-                                &t,
-                                &it,
-                                &mark,
-                                Role::BuildValue,
-                                held,
-                            )?;
-                            sw.default(|b| {
-                                b.ret(StagedVal::tuple(vec![
-                                    stopped(warpspec_abi::FAULT_OVERFLOW),
-                                    t.get(),
-                                    it.get(),
-                                ]))
-                            })
+        let chunk = |g: usize| match parts {
+            [_] => walk.clone(),
+            _ => format!("{build}_chunk_{g}"),
+        };
+        for (g, part) in parts.iter().enumerate() {
+            let cname = chunk(g);
+            carry(|held| {
+                out.func(cname.as_str(), ret_ty.clone(), false, |f| {
+                    let s = f.param("s", words_ty(words), Pass::Value)?;
+                    let t_in = f.param("t", words_ty(words), Pass::Value)?;
+                    let k = f.param("k", U32, Pass::Value)?;
+                    let it_in = f.param("it", words_ty(1), Pass::Value)?;
+                    let mark = f.param("mark", Ty::Bool, Pass::Value)?;
+                    let mut b = f.body();
+                    let t = b.let_val("t_mut", t_in.get())?;
+                    let it = b.let_val("it_mut", it_in.get())?;
+                    b.switch(k.get(), |sw| {
+                        emit_arms(sw, part.clone(), &s, &t, &it, &mark, Role::BuildValue, held)?;
+                        sw.default(|b| {
+                            b.ret(StagedVal::tuple(vec![
+                                stopped(warpspec_abi::FAULT_OVERFLOW),
+                                t.get(),
+                                it.get(),
+                            ]))
                         })
                     })
-                })?;
-            }
+                })
+            })?;
+        }
+        if parts.len() > 1 {
             out.func(walk.as_str(), ret_ty.clone(), false, |f| {
                 let s = f.param("s", words_ty(words), Pass::Value)?;
                 let t = f.param("t", words_ty(words), Pass::Value)?;
@@ -1327,14 +1370,13 @@ fn slot_fn(
                 let it = f.param("it", words_ty(1), Pass::Value)?;
                 let mark = f.param("mark", Ty::Bool, Pass::Value)?;
                 let mut b = f.body();
-                let group = k.get().shift_right(StagedVal::u32(4))?;
-                b.switch(group, |sw| {
-                    let count = slots.len().div_ceil(CHUNK);
-                    for g in 0..count {
-                        let cname = format!("{build}_chunk_{g}");
+                b.switch(k.get(), |sw| {
+                    for (g, part) in parts.iter().enumerate() {
+                        let arms: Vec<_> = part.clone().map(|i| i as i128).collect();
+                        let cname = chunk(g);
                         let (s, t, k, it, mark) =
                             (s.clone(), t.clone(), k.clone(), it.clone(), mark.clone());
-                        sw.arm(&[g as i128], |b| {
+                        sw.arm(&arms, |b| {
                             let res = b.call(
                                 &cname,
                                 vec![
@@ -1357,29 +1399,6 @@ fn slot_fn(
                     })
                 })
             })?;
-        } else {
-            carry(|held| {
-                out.func(walk.as_str(), ret_ty.clone(), false, |f| {
-                    let s = f.param("s", words_ty(words), Pass::Value)?;
-                    let t_in = f.param("t", words_ty(words), Pass::Value)?;
-                    let k = f.param("k", U32, Pass::Value)?;
-                    let it_in = f.param("it", words_ty(1), Pass::Value)?;
-                    let mark = f.param("mark", Ty::Bool, Pass::Value)?;
-                    let mut b = f.body();
-                    let t = b.let_val("t_mut", t_in.get())?;
-                    let it = b.let_val("it_mut", it_in.get())?;
-                    b.switch(k.get(), |sw| {
-                        emit_arms(sw, 0, slots, &s, &t, &it, &mark, Role::BuildValue, held)?;
-                        sw.default(|b| {
-                            b.ret(StagedVal::tuple(vec![
-                                stopped(warpspec_abi::FAULT_OVERFLOW),
-                                t.get(),
-                                it.get(),
-                            ]))
-                        })
-                    })
-                })
-            })?;
         }
     } else {
         carry(|held| {
@@ -1390,7 +1409,7 @@ fn slot_fn(
                 let it = f.param("it", words_ty(1), Pass::RefMut)?;
                 let mark = f.param("mark", Ty::Bool, Pass::Value)?;
                 f.body().switch(k.get(), |sw| {
-                    emit_arms(sw, 0, slots, &s, &t, &it, &mark, Role::Build, held)?;
+                    emit_arms(sw, 0..slots.len(), &s, &t, &it, &mark, Role::Build, held)?;
                     sw.default(|b| b.ret(stopped(warpspec_abi::FAULT_OVERFLOW)))
                 })
             })
@@ -1964,6 +1983,55 @@ Next ==
     }
 
     #[test]
+    fn a_walk_split_across_functions_measures_and_builds_every_slot() {
+        let steps: Vec<_> = (1..=20).map(|v| format!("Step({v})")).collect();
+        let wide = r"/\ \E a \in 1..256 : TRUE /\ \E b \in 1..256 : TRUE /\ \E c \in 1..256 : TRUE";
+        for (last, fits) in [("", true), (wide, false)] {
+            let tla = format!(
+                r"---- MODULE SplitWalk ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Step(v) == x < v /\ \E i \in 1..(1 + x) : x' = v
+Next == {} \/ (x = 0 {last} /\ x' = 21)
+====",
+                steps.join(r" \/ ")
+            );
+            with_core("SplitWalk", &tla, |core, control| {
+                let (m, _, _) = optimized(core, Repeats::Called, control).unwrap();
+                for name in ["batch_fits_10", "build_chunk_10"] {
+                    assert!(m.funcs.iter().any(|f| f.name == name), "{name}");
+                }
+                let interp = Interp::new(&m).unwrap();
+                let word = |n: u64| Value::int(Int::U64, n.into());
+                let state = Value::Array(m.meta.init.iter().copied().map(word).collect());
+                let room = interp
+                    .call("batch_fits", &mut [state.clone()], None)
+                    .unwrap();
+                assert_eq!(room.bits(), Some(fits.into()));
+                for slot in 0..20 {
+                    let mut args = [
+                        state.clone(),
+                        state.clone(),
+                        Value::int(Int::U32, slot),
+                        Value::Array(vec![word(0)]),
+                    ];
+                    let built = interp.call("build", &mut args, None).unwrap();
+                    assert_eq!(built.bits(), Some(walk::one(warpspec_abi::BUILT).into()));
+                    assert_eq!(args[1], Value::Array(vec![word(slot as u64 + 1)]));
+                    let end = interp.call("build", &mut args, None).unwrap();
+                    // a row past the storage stops the replay before it restarts
+                    let row_ends = match fits {
+                        true => warpspec_abi::DISABLED,
+                        false => walk::one(warpspec_abi::OVERFLOW),
+                    };
+                    assert_eq!(end.bits(), Some(row_ends.into()), "{slot}");
+                }
+            });
+        }
+    }
+
+    #[test]
     fn product_axes_reject_gaps_across_the_integer_range() {
         use walk::dense_axis;
 
@@ -2022,8 +2090,8 @@ Next == x < 1 /\ \E i \in (-1)..(1 + x), j \in 1..3 : x' = (i+2) + 3*(j-1)
 EXTENDS Naturals, Sequences
 VARIABLES x, q
 Init == x = 0 /\ q = <<[a |-> 0]>>
-Next == x = 0 /\ q' = Append(q, [b |-> x, c |-> 1])
-              /\ \E i \in 1..(3 + x), j \in 1..3 : x' = 1
+Next == x < 2 /\ q' = Append(q, [b |-> IF x = 0 THEN [c |-> 1] ELSE [d |-> 1]])
+              /\ \E i \in 1..(3 + x), j \in 1..3 : x' = x + 1
 ====";
         with_core("MixTiny", tla, |core, control| {
             let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();

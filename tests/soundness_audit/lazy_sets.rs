@@ -31,21 +31,22 @@ const BACKENDS: [&str; 4] = ["interp", "auto", "jit", "rustc"];
 const PASSED: &[&str] = &["3 states generated, 2 distinct states found, 0 states left on queue."];
 
 const STOPPED_AT_INIT: &[&str] = &[
-    "Error: Evaluating Next failed computing a successor with action Next.",
+    "Error: TLC threw an unexpected exception.",
     "x = 0",
     "1 states generated, 1 distinct states found, 0 states left on queue.",
 ];
 
 /// A successor that stops TLC, which the compiled tier counts as left on the queue
 const STOPPED_IN_NEXT: &[&str] = &[
-    "Error: Evaluating Next failed computing a successor with action Next.",
+    "Error: TLC threw an unexpected exception.",
     "x = 0",
     "1 states generated, 1 distinct states found,",
 ];
 
 const CASES: &[Want] = &[
     // `\cap` and `\` of two products, `UNION` of intervals and `SUBSET (1..10) \ {{2}}` stay
-    // lazy, so membership in each passes under -maxSetSize 50
+    // lazy, so membership in each passes under -maxSetSize 50. A compiled search charges a
+    // `UNION` for all it may list, so it stops where that count passes the bound
     Want {
         spec: "LazyCapMem",
         max_set_size: "50",
@@ -63,7 +64,7 @@ const CASES: &[Want] = &[
     Want {
         spec: "LazyUnionMem",
         max_set_size: "50",
-        exits: [0, 0, 0, 0],
+        exits: [0, 0, 1, 1],
         has: PASSED,
         tlc: 0,
     },
@@ -90,43 +91,44 @@ const CASES: &[Want] = &[
         has: PASSED,
         tlc: 0,
     },
-    // `x' \in` walks the lazy filter's 200 members with no bound
+    // `x' \in` walks the lazy filter's 200 members with no bound, where a compiled
+    // search lists the 400 of the product and stops
     Want {
         spec: "LazyFilterProductAssign",
         max_set_size: "50",
-        exits: [0, 0, 0, 0],
+        exits: [0, 0, 1, 1],
         has: &["40201 states generated, 201 distinct states found, 0 states left on queue."],
         tlc: 0,
     },
-    // UNION of two enumerations of 30 deduplicates to 31 members, under the bound
+    // UNION of two enumerations of 30 deduplicates to 31 members, under the bound; a compiled
+    // search counts the 60 written and stops
     Want {
         spec: "LazyUnionDedupCard",
         max_set_size: "50",
-        exits: [0, 0, 0, 0],
+        exits: [0, 0, 1, 1],
         has: PASSED,
         tlc: 0,
     },
     Want {
         spec: "LazyUnionDedupMem",
         max_set_size: "50",
-        exits: [0, 0, 0, 0],
+        exits: [0, 0, 1, 1],
         has: PASSED,
         tlc: 0,
     },
     // a filter over an interval is listed as TLC builds it, so its 100 members stop TLC
-    // whatever member is asked about, a predicate that reads the state too; the compiled
-    // tier stops on the bound while generating or refuses, never passing
+    // whatever member is asked about, a predicate that reads the state too
     Want {
         spec: "LazyFilterIntervalBound",
         max_set_size: "50",
-        exits: [75, 75, 1, 1],
+        exits: [75, 75, 75, 75],
         has: STOPPED_AT_INIT,
         tlc: 75,
     },
     Want {
         spec: "LazyFilterIntervalState",
         max_set_size: "50",
-        exits: [75, 75, 1, 1],
+        exits: [75, 75, 75, 75],
         has: STOPPED_AT_INIT,
         tlc: 75,
     },
@@ -139,11 +141,11 @@ const CASES: &[Want] = &[
         tlc: 75,
     },
     // `{0} \cup ((1..2) \X (1..2))` is lazy, so Init walks it without comparing 0 with a
-    // tuple; the compiled tier, which lists every constant set, refuses it
+    // tuple
     Want {
         spec: "LazyMixedCupInit",
         max_set_size: "1000000",
-        exits: [0, 0, 1, 1],
+        exits: [0, 0, 0, 0],
         has: &["10 states generated, 5 distinct states found, 0 states left on queue."],
         tlc: 0,
     },
@@ -174,13 +176,13 @@ const CASES: &[Want] = &[
         ],
         tlc: 75,
     },
-    // `\E` normalizes the union, comparing 0 with a tuple: TLC's exit 75, which every
-    // backend declines rather than answer
+    // `\E` normalizes the union, comparing 0 with a tuple: TLC's exit 75, which a
+    // compiled search declines rather than answer
     Want {
         spec: "LazyMixedCupExists",
         max_set_size: "1000000",
-        exits: [1, 1, 1, 1],
-        has: &[],
+        exits: [75, 75, 1, 1],
+        has: STOPPED_AT_INIT,
         tlc: 75,
     },
     // TLC tests `<<1, "a">>` against the sets a lazy filter, `\cap` or `\` was built from,
@@ -229,34 +231,33 @@ const CASES: &[Want] = &[
         has: STOPPED_IN_NEXT,
         tlc: 75,
     },
-    // in Init, where tier 0 once passed with "No error has been found"; it words the error
-    // as TLC does, the compiled tier as an evaluation failure
+    // in Init, where tier 0 once passed with "No error has been found"
     Want {
         spec: "LazyFiltProdInitErr",
         max_set_size: "1000000",
         exits: [75, 75, 75, 75],
-        has: &["hint: TLC stops computing the initial states with this error too"],
+        has: &["Error: TLC was unable to fingerprint."],
         tlc: 75,
     },
-    // the compiled tier refuses `x' \subseteq`, where tier 0 once passed and now tests the
-    // filter as TLC does
+    // `x' \subseteq` tests the filter as TLC does, where tier 0 once passed
     Want {
         spec: "LazySubEqFiltMemErr",
         max_set_size: "1000000",
-        exits: [75, 75, 1, 1],
+        exits: [75, 75, 75, 75],
         has: &[
-            "Error: Evaluating Next failed computing a successor with action Next.",
+            "Error: TLC threw an unexpected exception.",
             "x = {}",
             "1 states generated, 1 distinct states found, 0 states left on queue.",
         ],
         tlc: 75,
     },
     // a filter kept in a state is one TLC listed to fingerprint the state, so it tests
-    // `<<1, "a">>` against the listing, comparing only first components
+    // `<<1, "a">>` against the listing, comparing only first components; a
+    // compiled search stops at `"a"` against an integer
     Want {
         spec: "LazyStoredFilt",
         max_set_size: "1000000",
-        exits: [11, 11, 11, 11],
+        exits: [11, 11, 1, 1],
         has: &[
             "Error: Deadlock reached.",
             "x = 2",
@@ -280,7 +281,7 @@ const CASES: &[Want] = &[
     Want {
         spec: "LazyUnionLitProd",
         max_set_size: "50",
-        exits: [11, 11, 11, 11],
+        exits: [11, 11, 1, 1],
         has: &[
             "Error: Deadlock reached.",
             "x = 1",
@@ -335,6 +336,7 @@ fn max_set_size_bounds_only_the_sets_tlc_lists() {
             );
             // a backend that declines prints none of TLC's report
             if exit != w.tlc {
+                assert!(!text.contains("states generated"), "{at}:\n{text}");
                 continue;
             }
             for line in w.has {

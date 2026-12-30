@@ -5,7 +5,7 @@ use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
     DeclineReason, EffectGrant, ProbePlatform, lower::LowerError,
 };
-use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+use warpspec_interp::{CompileDecline, Limits, Options, RunConfig, StartupOutcome, startup};
 use warpspec_lir::{Dialect, Lowered, ProbeModule, VerifiedModule};
 
 /// Compile all checks for the CPU
@@ -248,6 +248,30 @@ pub fn try_module(name: &str) -> Result<VerifiedModule, LowerError> {
         let package = try_compile(name, VERDICT)?;
         Ok(package.lir().expect("verdict artifact").clone())
     })
+}
+
+/// Why the startup of a fixture leaves no snapshot to compile for any target
+pub fn startup_decline(name: &str) -> CompileDecline {
+    let (dir, spec, cfg, _) = sources(name);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(dir);
+    let cfg = dir.join(format!("{cfg}.cfg"));
+    startup(
+        &dir.join(format!("{spec}.tla")),
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("{name}: startup settled the check");
+            };
+            match ready.snapshot() {
+                Ok(_) => panic!("{name}: startup left a snapshot"),
+                Err(why) => Ok(why.clone()),
+            }
+        },
+    )
+    .unwrap_or_else(|e| panic!("{name}: startup: {e:?}"))
 }
 
 /// Request probe code without converting a declined verdict to a probe

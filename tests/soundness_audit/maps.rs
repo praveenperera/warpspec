@@ -8,8 +8,18 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::harness::{AUTO_COLD, counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::evaluation_order::{Answer, Decline, assert_answer, check_all_modes_declined};
+use crate::harness::{counts, json, run};
+use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
+
+/// `@@` on keys the syntax tells, whose comparison depends on which key TLC asks
+const MERGE: Decline = Decline::Receiver("merge the domains of");
+/// [`MERGE`] on keys the run builds
+const RUNTIME_MERGE: Decline = Decline::RuntimeReceiver("merge the domains of");
+/// An equality whose answer or error depends on which value TLC asks
+const EQUALITY: Decline = Decline::Receiver("check equality of");
+/// [`EQUALITY`] of values the run builds
+const RUNTIME_EQUALITY: Decline = Decline::RuntimeReceiver("check equality of");
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`
 fn check(dir: &Path, name: &str, tla: &str, cfg: &str, backend: &str) -> (Option<i32>, Value) {
@@ -80,38 +90,43 @@ fn merging_keys_tlc_cannot_compare_is_its_error() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let flip = |name, inv| spec(name, "b", "b = FALSE", "b' = ~b", inv);
     let both = |name, inv| spec(name, "b", r"b \in BOOLEAN", r"b' \in BOOLEAN", inv);
-    for b in BACKENDS {
-        // constant keys: TLC's error computing the initial states
-        let tla = flip("ClashConst", "((TRUE :> 1) @@ (7 :> 2))[7] = 2");
-        let (code, v) = check(dir.path(), "ClashConst", &tla, cfg, b);
-        assert_eq!(code, Some(75), "{b}: {v}");
-        assert_eq!(v["result"], "error", "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
-
+    for (name, tla, why, totals, b) in [
+        // constant keys
+        (
+            "ClashConst",
+            flip("ClashConst", "((TRUE :> 1) @@ (7 :> 2))[7] = 2"),
+            MERGE,
+            (1, 1, 1),
+            "FALSE",
+        ),
         // a runtime Boolean key: every state builds the clash, the first one stops
-        let tla = flip("ClashRuntime", "((b :> 1) @@ (7 :> 2))[7] = 2");
-        let (code, v) = check(dir.path(), "ClashRuntime", &tla, cfg, b);
-        assert_eq!(code, Some(75), "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{b}: {v}");
-        assert_eq!(trace(&v), [json!({"b": false})], "{b}: {v}");
-
+        (
+            "ClashRuntime",
+            flip("ClashRuntime", "((b :> 1) @@ (7 :> 2))[7] = 2"),
+            RUNTIME_MERGE,
+            (1, 1, 1),
+            "FALSE",
+        ),
         // a key that is TRUE or 1: only the state where it is TRUE meets 1
-        let tla = both("ClashMixed", r"((K :> 4) @@ (1 :> 5))[1] \in {4, 5}");
-        let (code, v) = check(dir.path(), "ClashMixed", &tla, cfg, b);
-        assert_eq!(code, Some(75), "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
-        assert_eq!(trace(&v), [json!({"b": true})], "{b}: {v}");
-
-        // a LET TLC never evaluates builds nothing
-        let tla = flip(
-            "ClashUnused",
-            r"LET h == (TRUE :> 1) @@ (7 :> 2) IN b \/ ~b",
-        );
-        let (code, v) = check(dir.path(), "ClashUnused", &tla, cfg, b);
-        assert_eq!(code, Some(0), "{b}: {v}");
-        assert_eq!(counts(&v), (2, 3, 2), "{b}: {v}");
+        (
+            "ClashMixed",
+            both("ClashMixed", r"((K :> 4) @@ (1 :> 5))[1] \in {4, 5}"),
+            RUNTIME_MERGE,
+            (2, 2, 1),
+            "TRUE",
+        ),
+    ] {
+        let trace = [json!({"b": b})];
+        let want = Answer::invariant_error(75, "Inv", totals, &trace);
+        check_all_modes_declined(dir.path(), name, &tla, cfg, why, want);
     }
+    // a LET TLC never evaluates builds nothing
+    let name = "ClashUnused";
+    let tla = flip(name, r"LET h == (TRUE :> 1) @@ (7 :> 2) IN b \/ ~b");
+    let want = Answer::passed((2, 3, 2));
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_answer(at, code, v, &want)
+    });
 }
 
 /// TLC compares a described set such as `[1..1 -> 0..1]` by its members, so against
@@ -133,18 +148,30 @@ fn described_sets_tlc_cannot_compare_are_its_error() {
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let bare = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let trace = [json!({"x": "0"})];
+    let error = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+    for (name, inv) in [
+        ("SetKeyRuntime", r"DOMAIN ((K :> x) @@ (B :> x)) # {}"),
+        ("SetKeyConst", r"DOMAIN ((A :> x) @@ (B :> x)) # {}"),
+    ] {
+        check_all_modes_declined(
+            dir.path(),
+            name,
+            &spec(name, inv),
+            cfg,
+            RUNTIME_MERGE,
+            error,
+        );
+    }
+    let name = "SetEqRuntime";
+    check_all_modes(
+        dir.path(),
+        name,
+        &spec(name, "K # B"),
+        cfg,
+        |at, code, v| assert_answer(at, code, v, &error),
+    );
     for b in BACKENDS {
-        for (name, inv) in [
-            ("SetKeyRuntime", r"DOMAIN ((K :> x) @@ (B :> x)) # {}"),
-            ("SetKeyConst", r"DOMAIN ((A :> x) @@ (B :> x)) # {}"),
-            ("SetEqRuntime", "K # B"),
-        ] {
-            let (code, v) = check(dir.path(), name, &spec(name, inv), cfg, b);
-            assert_eq!(code, Some(75), "{name} {b}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{name} {b}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{name} {b}: {v}");
-            assert_eq!(trace(&v), [json!({"x": 0})], "{name} {b}: {v}");
-        }
         for (name, assumption, exit) in [
             ("FcnSets", r"[1..1 -> 0..1] # [1..1 -> BOOLEAN]", 10),
             ("RcdSets", r"[a: 0..1] # [a: BOOLEAN]", 10),
@@ -277,36 +304,28 @@ fn single_state(name: &str, inv: &str) -> String {
 enum Outcome {
     /// 1 distinct state, 2 generated, depth 1, no error
     Passes,
-    /// its error while computing the initial states, as a constant invariant raises it
-    StopsAtStartup,
     /// its error evaluating Inv on x = 0, with that state as the trace
     StopsOnState,
 }
 
-/// Checks each `(name, inv, outcome)` on the single state x = 0
-fn check_single_states(cases: &[(&str, &str, Outcome)]) {
+/// Checks each `(name, inv, declined, outcome)` on the single state x = 0, where the forced
+/// compiled backends decline for `declined`
+fn check_single_states(cases: &[(&str, &str, Option<Decline>, Outcome)]) {
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
-        for &(name, inv, outcome) in cases {
-            let (code, v) = check(dir.path(), name, &single_state(name, inv), cfg, b);
-            match outcome {
-                Outcome::Passes => {
-                    assert_eq!(code, Some(0), "{name} {b}: {v}");
-                    assert_eq!(v["result"], "ok", "{name} {b}: {v}");
-                    assert_eq!(counts(&v), (1, 2, 1), "{name} {b}: {v}");
-                }
-                Outcome::StopsAtStartup => {
-                    assert_eq!(code, Some(75), "{name} {b}: {v}");
-                    assert_eq!(v["error"]["kind"], "init_evaluation", "{name} {b}: {v}");
-                }
-                Outcome::StopsOnState => {
-                    assert_eq!(code, Some(75), "{name} {b}: {v}");
-                    assert_eq!(v["error"]["kind"], "evaluation", "{name} {b}: {v}");
-                    assert_eq!(v["error"]["invariant"], "Inv", "{name} {b}: {v}");
-                    assert_eq!(trace(&v), [json!({"x": 0})], "{name} {b}: {v}");
-                }
-            }
+    let trace = [json!({"x": "0"})];
+    for &(name, inv, declined, outcome) in cases {
+        let tla = single_state(name, inv);
+        let want = match outcome {
+            Outcome::Passes => Answer::passed((1, 2, 1)),
+            Outcome::StopsOnState => Answer::invariant_error(75, "Inv", (1, 1, 1), &trace),
+        };
+        if let Some(why) = declined {
+            check_all_modes_declined(dir.path(), name, &tla, cfg, why, want);
+        } else {
+            check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+                assert_answer(at, code, v, &want)
+            });
         }
     }
 }
@@ -314,30 +333,34 @@ fn check_single_states(cases: &[(&str, &str, Outcome)]) {
 /// TLC compares two sets of functions by their domains before their ranges, and two sets of
 /// records by their field names before their field sets, so a range it never reaches raises
 /// nothing; a set it must list compares member by member, and a set compared with itself
-/// still compares its members. These invariants are constant, so TLC stops while computing
-/// the initial states
+/// still compares its members. TLC stops on the initial
+/// state x = 0
 #[test]
 fn described_sets_compare_in_tlcs_order() {
     check_single_states(&[
         (
             "SetUnusedRange",
             r"[1..2 -> {TRUE, 0}] # [1..3 -> {FALSE}]",
+            None,
             Outcome::Passes,
         ),
         (
             "RecordUnusedRange",
             "[a: {TRUE, 0}] # [b: {0}]",
+            None,
             Outcome::Passes,
         ),
         (
             "SetDomainClash",
             "[1..2 -> {0}] # [BOOLEAN -> BOOLEAN]",
-            Outcome::StopsAtStartup,
+            Some(EQUALITY),
+            Outcome::StopsOnState,
         ),
         (
             "SetSameClash",
             "[a: {TRUE, 0}] = [a: {TRUE, 0}]",
-            Outcome::StopsAtStartup,
+            Some(Decline::Incomparable),
+            Outcome::StopsOnState,
         ),
     ]);
 }
@@ -352,66 +375,79 @@ fn merge_keys_compare_in_tlcs_direction() {
         (
             "EagerTupleRecord",
             "Len(<< (<<0, 0>> :> x) @@ ([a |-> 0] :> x) >>) = 1",
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "EagerRecordTuple",
             "Len(<< ([a |-> 0] :> x) @@ (<<0, 0>> :> x) >>) = 1",
+            Some(MERGE),
             Outcome::Passes,
         ),
         (
             "EagerFcnRecord",
             "Len(<< ((2 :> 0) :> x) @@ ([a |-> 0] :> x) >>) = 1",
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "EagerRecordFcn",
             "Len(<< ([a |-> 0] :> x) @@ ((2 :> 0) :> x) >>) = 1",
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "KeyRecordTuple",
             "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "KeyTupleRecord",
             "DOMAIN ((<<0, 0>> :> x) @@ ([a |-> 0] :> x)) # {}",
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "KeyFcnRecord",
             "DOMAIN (((1 :> 0) :> x) @@ ([a |-> 0] :> x)) # {}",
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "KeyRecordFcn",
             "DOMAIN (([a |-> 0] :> x) @@ ((1 :> 0) :> x)) # {}",
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "KeySetBad",
             "DOMAIN (({TRUE, 0} :> x) @@ ({TRUE, 0} :> x)) # {}",
+            Some(Decline::Incomparable),
             Outcome::StopsOnState,
         ),
         (
             "KeyNestedBad",
             "DOMAIN ((<<{TRUE, 0}>> :> x) @@ (<<{TRUE, 0}>> :> x)) # {}",
+            Some(Decline::Incomparable),
             Outcome::StopsOnState,
         ),
         (
             "KeySetRange",
             "DOMAIN (([1..2 -> {0}] :> x) @@ ([BOOLEAN -> BOOLEAN] :> x)) # {}",
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "EagerSetDomain",
             "Len(<< ([1..2 -> {0}] :> x) @@ ([BOOLEAN -> BOOLEAN] :> x) >>) = 1",
+            Some(MERGE),
             Outcome::StopsOnState,
         ),
         (
             "EagerSetSame",
             "Len(<< ({TRUE, 0} :> x) @@ ({TRUE, 0} :> x) >>) = 1",
+            Some(Decline::Incomparable),
             Outcome::StopsOnState,
         ),
     ]);
@@ -462,9 +498,8 @@ fn emptiness_stops_at_the_first_empty_set() {
 
 /// TLC's `f @@ g` is a function, so merging a record with `<<>>` compares as a function, with
 /// unequal domain sizes deciding (exit 0, 1 distinct state, 2 generated), and a value that is
-/// no function stops it. A variable holding one of 101 records or a model value is past what
-/// the generator tells apart: TLC stops on the model value (exit 75), and the generator
-/// stops as unsure (exit 76) rather than pass
+/// no function stops it (exit 75), as where a variable holds one of 101 records or a model
+/// value, which TLC visits first
 #[test]
 fn an_empty_merge_is_a_function() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -475,31 +510,22 @@ fn an_empty_merge_is_a_function() {
         )
     };
     let wide = "---- MODULE EmptyNullableWide ----\nEXTENDS Integers, Sequences, TLC\nCONSTANT Null\nVARIABLES x, r\nInv == (<<>> @@ r) = r\nInit == x = 0 /\\ r \\in ({[a |-> i] : i \\in 0..100} \\cup {Null})\nNext == UNCHANGED <<x, r>>\n====\n";
-    for b in BACKENDS {
-        for (name, inv) in [
-            ("EmptyVarRec", "(<<>> @@ r) # <<0, 0, 0>>"),
-            ("EmptyVarRecRight", "(r @@ <<>>) # <<0, 0, 0>>"),
-        ] {
-            let (code, v) = check(dir.path(), name, &rec(name, inv), cfg, b);
-            assert_eq!(code, Some(0), "{name} {b}: {v}");
-            assert_eq!(counts(&v), (1, 2, 1), "{name} {b}: {v}");
-        }
-        let cfg = format!("CONSTANT Null = Null\n{cfg}");
-        let (code, v) = check(dir.path(), "EmptyNullableWide", wide, &cfg, b);
-        if b == AUTO_COLD {
-            // a default check hands the overflow to tier 0, which stops on Null as TLC does
-            // (2026.11.28, -workers 1: exit 75, 1 state generated)
-            assert_eq!(code, Some(75), "{b}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
-            assert_eq!(v["trace"][0]["tla"]["r"], "Null", "{b}: {v}");
-            continue;
-        }
-        // the compiled check cannot tell TLC's error from its own limit, so it stops (exit 1)
-        // rather than answer with a code TLC does not give
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["result"], "stopped", "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");
+    let passed = Answer::passed((1, 2, 1));
+    for (name, inv) in [
+        ("EmptyVarRec", "(<<>> @@ r) # <<0, 0, 0>>"),
+        ("EmptyVarRecRight", "(r @@ <<>>) # <<0, 0, 0>>"),
+    ] {
+        check_all_modes_declined(dir.path(), name, &rec(name, inv), cfg, EQUALITY, passed);
     }
+    let cfg = format!("CONSTANT Null = Null\n{cfg}");
+    let error = Answer::invariant_error(75, "Inv", (1, 1, 1), &[]);
+    check_all_modes(
+        dir.path(),
+        "EmptyNullableWide",
+        wide,
+        &cfg,
+        |at, code, v| assert_answer(at, code, v, &error),
+    );
 }
 
 fn stop_counts(v: &Value) -> Value {
@@ -606,16 +632,18 @@ Inv == Len(q) = 2
 ";
     let plain = "INIT Init\nNEXT Next\n";
     let guarded = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    // the sort of a merge at a runtime key does not tell that its domain stays `1..n`
+    check_all_modes_declined(
+        dir.path(),
+        "Fixed",
+        fixed,
+        guarded,
+        Decline::Generation("Len of a value whose sort is no sequence"),
+        Answer::passed((3, 4, 3)),
+    );
     for b in BACKENDS.into_iter().chain(["interp"]) {
-        for (name, spec, cfg, expected) in [
-            ("Grow", grow, plain, (9, 15, 4)),
-            ("Fixed", fixed, guarded, (3, 4, 3)),
-        ] {
-            let (code, v) = check(dir.path(), name, spec, cfg, b);
-            assert_eq!(code, Some(0), "{b}: {v}");
-            assert_eq!(counts(&v), expected, "{b}: {v}");
-            assert!(v["trace"].is_null(), "{b}: {v}");
-        }
+        let (code, v) = check(dir.path(), "Grow", grow, plain, b);
+        assert_answer(b, code, &v, &Answer::passed((9, 15, 4)));
         let (spec, cfg) = write_spec(dir.path(), "Grow", grow, guarded);
         let out = run(&[
             "check",
@@ -645,81 +673,134 @@ Inv == Len(q) = 2
     }
 }
 
-/// Each compiled mode must keep the receiver and the point at which TLC sorts a domain
+/// TLC's answer to a spec whose cases build a function or a set from keys of several kinds
+enum Expected {
+    Passes((u64, u64, u64)),
+    /// Its error evaluating `Inv`, with the totals and trace it stops with
+    InvStops((u64, u64, u64), Value),
+    /// Its error computing a successor
+    NextStops((u64, u64, u64), Value),
+}
+use Expected::{InvStops, NextStops, Passes};
+
+/// Asserts TLC's `expected` answer on every CPU mode, except on the forced compiled backends
+/// where they decline for `declined`
+fn check_expected(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    declined: Option<Decline>,
+    expected: &Expected,
+) {
+    let states = |trace: &Value| trace.as_array().expect("a trace").clone();
+    let trace = match expected {
+        Passes(_) => Vec::new(),
+        InvStops(_, trace) | NextStops(_, trace) => states(trace),
+    };
+    let want = match expected {
+        Passes(totals) => Answer::passed(*totals),
+        InvStops(totals, _) => Answer::invariant_error(75, "Inv", *totals, &trace),
+        NextStops(totals, _) => Answer::error(75, "next_evaluation", *totals, &trace),
+    };
+    if let Some(why) = declined {
+        check_all_modes_declined(dir, name, tla, cfg, why, want);
+        return;
+    }
+    check_all_modes(dir, name, tla, cfg, |at, code, v| {
+        assert_answer(at, code, v, &want)
+    });
+    let (code, v) = check(dir, name, tla, cfg, "interp");
+    assert_answer(&format!("{name} interp"), code, &v, &want);
+}
+
+/// Each compiled mode keeps the receiver and the point at which TLC sorts a domain, or declines
 #[test]
 fn runtime_function_forms_and_domain_errors() {
-    enum Expected {
-        Pass,
-        Error,
-        ArenaPass,
-        ArenaError,
-    }
-    use Expected::{ArenaError, ArenaPass, Error, Pass};
     let dir = tempfile::tempdir().unwrap();
-    for (name, defs, predicate, expected) in [
+    for (name, arena, defs, predicate, declined, expected) in [
         (
             "SelectedTuple",
+            false,
             "",
             "~((IF x = 0 THEN <<0>> ELSE <<1>>) = (m :> 0))",
-            Error,
+            Some(RUNTIME_EQUALITY),
+            InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
             "SelectedInterval",
+            false,
             "",
             r"~((IF x = 0 THEN [i \in 2..2 |-> 0] ELSE [i \in 2..2 |-> 1]) = (m :> 0))",
-            Error,
+            Some(RUNTIME_EQUALITY),
+            InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         (
             "SelectedFields",
+            false,
             r#"F0 == CHOOSE f \in [{"a"} -> {0}] : TRUE
 F1 == CHOOSE f \in [{"a"} -> {1}] : TRUE"#,
             "~((IF x = 0 THEN F0 ELSE F1) = <<0, 1>>)",
-            Pass,
+            Some(RUNTIME_EQUALITY),
+            Passes((2, 4, 1)),
         ),
         (
             "UnusedDomain",
+            false,
             "",
             "Len(<< DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) >>) = 1",
-            Error,
+            Some(RUNTIME_MERGE),
+            InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
             "UnusedLongDomain",
+            false,
             "",
             "Len(<< DOMAIN (([a |-> 1, b |-> 2] :> x) @@ (<<1>> :> x)) >>) = 1",
-            Error,
+            Some(RUNTIME_MERGE),
+            InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
             "SelectedDomain",
+            false,
             "Bad == ([a |-> 0] :> 0) @@ (<<0, 0>> :> 0)",
             "Len(<< DOMAIN (IF x = 0 THEN Bad ELSE <<1>>) >>) = 1",
-            Error,
+            Some(Decline::SetOrder),
+            InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
             "ComparedDomain",
+            false,
             "",
             "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
-            Error,
+            Some(RUNTIME_MERGE),
+            InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
             "ArenaSet",
+            true,
             "",
             r#"x = 1 \/ (LET s == IF x = 0 THEN {1, "a"} ELSE {2} IN LET t == {s, h} IN Len(<<t>>) = 1)"#,
-            ArenaPass,
+            Some(Decline::SetOrder),
+            Passes((4, 6, 2)),
         ),
         (
             "ArenaInterval",
+            true,
             "",
             r"x = 1 \/ (LET f == [i \in 2..2 |-> 0] IN ~((IF x = 0 THEN f ELSE h) = (m :> 0)))",
-            ArenaError,
+            Some(RUNTIME_EQUALITY),
+            InvStops((1, 1, 1), json!([{"x":"0","h":"{}"}])),
         ),
         (
             "ArenaEmpty",
+            true,
             "",
             r"x = 1 \/ (LET f == [i \in 1..0 |-> i] IN ~([a |-> 0] = (IF x = 0 THEN f ELSE h)))",
-            ArenaError,
+            Some(RUNTIME_EQUALITY),
+            InvStops((1, 2, 1), json!([{"x":"0","h":"{}"}])),
         ),
     ] {
-        let arena = matches!(expected, ArenaPass | ArenaError);
         let state = if arena {
             r"VARIABLE x, h
 Init == x \in {0, 1} /\ h = {}
@@ -732,102 +813,17 @@ Next == UNCHANGED x"
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANT m\n{state}\n{defs}\nInv == {predicate}\n====\n"
         );
-        let (spec, cfg) = write_spec(
-            dir.path(),
-            name,
-            &tla,
-            "CONSTANT m = m\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
-        );
-        for (backend, compact) in [
-            (AUTO_COLD, false),
-            ("interp", false),
-            ("jit", false),
-            ("jit", true),
-            ("rustc", false),
-            ("rustc", true),
-        ] {
-            let mut args = vec![
-                "check",
-                arg(&spec),
-                arg(&cfg),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ];
-            if compact {
-                args.extend(["--compact", "1024"]);
-            }
-            let out = run(&args);
-            let v = json(&out);
-            let context = || format!("{name} {backend} compact={compact} {v}");
-            if arena && matches!(backend, "jit" | "rustc") {
-                assert_eq!(out.status.code(), Some(1), "{}", context());
-                assert_eq!(v["result"], "stopped", "{}", context());
-                assert_eq!(v["error"]["kind"], "generation", "{}", context());
-                assert!(
-                    v["trace"].is_null() && v["stats"].is_null(),
-                    "{}",
-                    context()
-                );
-            } else if matches!(expected, Pass | ArenaPass) {
-                assert_eq!(out.status.code(), Some(0), "{}", context());
-                assert_eq!(v["result"], "ok", "{}", context());
-                assert_eq!(
-                    counts(&v),
-                    if arena { (4, 6, 2) } else { (2, 4, 1) },
-                    "{}",
-                    context()
-                );
-                assert!(v["trace"].is_null(), "{}", context());
-            } else {
-                assert_eq!(out.status.code(), Some(75), "{}", context());
-                assert_eq!(v["error"]["kind"], "evaluation", "{}", context());
-                assert_eq!(v["error"]["invariant"], "Inv", "{}", context());
-                assert_eq!(
-                    trace(&v),
-                    [if arena {
-                        json!({"x":0,"h":[]})
-                    } else {
-                        json!({"x":0})
-                    }],
-                    "{}",
-                    context()
-                );
-            }
-        }
+        let cfg = "CONSTANT m = m\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+        check_expected(dir.path(), name, &tla, cfg, declined, &expected);
     }
 }
 
 /// Staging never mutates an insertion-order function whose normalization is observable: compiled
 /// backends refuse cleanly and cold auto falls back to the interpreter, while canonical small
-/// merges match TLC on all six CPU modes. No mode answers where TLC's record fails on an empty
-/// function over an interval, whose canonical form is also that of `<<>>`
+/// merges match TLC on all six CPU modes. A record fails against an empty function over an
+/// interval, whose canonical form is also that of `<<>>`, wherever TLC's does
 #[test]
 fn insertion_order_immutability_and_runtime_class_parity() {
-    enum Expected {
-        Pass((u64, u64, u64)),
-        /// Every backend stops with no answer: a compiled one cannot tell the values' Java
-        /// classes apart, and the interpreter does not know TLC's count of the initial states
-        /// after an error on a value whose source it does not track
-        Unanswered,
-        CompiledRefuses {
-            tlc_code: i32,
-            counts: Option<(u64, u64, u64)>,
-            error_kind: Option<&'static str>,
-        },
-    }
-    use Expected::{CompiledRefuses, Pass, Unanswered};
-    let refuse_pass = |counts: (u64, u64, u64)| CompiledRefuses {
-        tlc_code: 0,
-        counts: Some(counts),
-        error_kind: None,
-    };
-    let refuse_err = |kind: &'static str| CompiledRefuses {
-        tlc_code: 75,
-        counts: None,
-        error_kind: Some(kind),
-    };
     let dir = tempfile::tempdir().unwrap();
     let cfg_inv = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let cfg_const_inv = "CONSTANT m = m\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
@@ -837,7 +833,7 @@ fn insertion_order_immutability_and_runtime_class_parity() {
             "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == {init}\nNext == x' = x\nInv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)\n       IN {inv}\n====\n"
         )
     };
-    let cases: Vec<(&str, String, &str, Expected)> = vec![
+    let cases: Vec<(&str, String, &str, Option<Decline>, Expected)> = vec![
         // small canonical-order merge stages cleanly on every backend with zero mutation
         (
             "CanonicalMergeInBranch",
@@ -852,7 +848,8 @@ Inv == LET f == (1 :> "a") @@ (2 :> "b")
 "#
             .to_string(),
             cfg_inv,
-            Pass((2, 4, 1)),
+            None,
+            Passes((2, 4, 1)),
         ),
         // mixed-form empty function key: [i \in 1..0 |-> 0] vs <<>> in a runtime branch
         (
@@ -869,7 +866,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(MERGE),
+            InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         // SelectSeq and operator call memoization must distinguish structurally equal values
         // with different TLC runtime classes ([i \in {1} |-> 0] vs <<0>>). The first
@@ -890,7 +888,8 @@ Inv == SelectSeq(<< [i \in {1} |-> 0], <<0>> >>, Check)
 "
             .to_string(),
             cfg_const_inv,
-            refuse_err("evaluation"),
+            Some(EQUALITY),
+            InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         // runtime-image out-of-order merge compared for equality must refuse rather than skip norm
         (
@@ -906,7 +905,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((2, 4, 1)),
+            Some(RUNTIME_MERGE),
+            Passes((2, 4, 1)),
         ),
         (
             "IfDomainThenApply",
@@ -916,7 +916,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"IF x = 1 THEN DOMAIN f /= {} ELSE f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(Decline::SetOrder),
+            InvStops((2, 2, 1), json!([{"x":"2"}])),
         ),
         (
             "OrDomainThenApply",
@@ -926,7 +927,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"(x = 1 /\ DOMAIN f /= {}) \/ (x = 2 /\ f[[i \in 1..0 |-> 0]] = 2)",
             ),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(Decline::SetOrder),
+            InvStops((2, 2, 1), json!([{"x":"2"}])),
         ),
         (
             "IfEqThenApply",
@@ -936,7 +938,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"IF x = 1 THEN f = f ELSE f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(Decline::SetOrder),
+            InvStops((2, 2, 1), json!([{"x":"2"}])),
         ),
         (
             "SwappedIfApplyThenDomain",
@@ -946,7 +949,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"IF x = 1 THEN f[[i \in 1..0 |-> 0]] = 2 ELSE DOMAIN f /= {}",
             ),
             cfg_inv,
-            Unanswered,
+            Some(Decline::SetOrder),
+            InvStops((1, 2, 1), json!([{"x":"1"}])),
         ),
         (
             "BothArmsNormalize",
@@ -956,7 +960,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"(IF x = 1 THEN DOMAIN f /= {} ELSE DOMAIN f /= {}) /\ f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            refuse_pass((2, 4, 1)),
+            Some(Decline::SetOrder),
+            Passes((2, 4, 1)),
         ),
         (
             "LetMemoAcrossBranches",
@@ -966,7 +971,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"LET g == DOMAIN f /= {} IN (IF x = 1 THEN g ELSE TRUE) /\ (IF x = 1 THEN TRUE ELSE f[[i \in 1..0 |-> 0]] = 2)",
             ),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(Decline::SetOrder),
+            InvStops((2, 2, 1), json!([{"x":"2"}])),
         ),
         (
             "SeqConditionalNormPass",
@@ -976,7 +982,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"(IF x = 1 THEN DOMAIN f /= {} ELSE TRUE) /\ f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            refuse_pass((1, 2, 1)),
+            Some(MERGE),
+            Passes((1, 2, 1)),
         ),
         (
             "SeqConditionalNormError",
@@ -986,7 +993,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"(IF x = 1 THEN DOMAIN f /= {} ELSE TRUE) /\ f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(MERGE),
+            InvStops((2, 2, 1), json!([{"x":"2"}])),
         ),
         (
             "RuntimeLoopConditionalNorm",
@@ -996,7 +1004,8 @@ Inv == LET f == ([a |-> 1] :> x) @@ (<<>> :> x)
                 r"(\A y \in 1..x : DOMAIN f /= {}) /\ f[[i \in 1..0 |-> 0]] = 2",
             ),
             cfg_inv,
-            Unanswered,
+            Some(Decline::SetOrder),
+            InvStops((1, 2, 1), json!([{"x":"0"}])),
         ),
         (
             "NextBranchNorm",
@@ -1011,7 +1020,8 @@ Next == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_next,
-            refuse_err("next_evaluation"),
+            Some(Decline::SetOrder),
+            NextStops((2, 2, 2), json!([{"x":"1"},{"x":"2"}])),
         ),
         (
             "MemoOrderReadAfterBranchNorm",
@@ -1028,7 +1038,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(Decline::SetOrder),
+            InvStops((2, 2, 1), json!([{"y":"2"}])),
         ),
         (
             "MemoIdempotentNormAcrossBranches",
@@ -1045,7 +1056,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((2, 4, 1)),
+            Some(Decline::SetOrder),
+            Passes((2, 4, 1)),
         ),
         (
             "MemoConditionalNormInBranch",
@@ -1062,7 +1074,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((4, 8, 1)),
+            Some(Decline::SetOrder),
+            Passes((4, 8, 1)),
         ),
         (
             "QuantSetLoopNormProbe",
@@ -1077,7 +1090,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((2, 4, 1)),
+            Some(Decline::SetOrder),
+            Passes((2, 4, 1)),
         ),
         (
             "RecStepLoopNormProbe",
@@ -1095,7 +1109,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((2, 4, 1)),
+            Some(MERGE),
+            Passes((2, 4, 1)),
         ),
         (
             "SetStopsScopedNorm",
@@ -1111,7 +1126,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(Decline::SetOrder),
+            InvStops((2, 2, 1), json!([{"x":"1"}])),
         ),
         (
             "EnumConstEqScopedNorm",
@@ -1127,7 +1143,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(Decline::SetOrder),
+            InvStops((2, 2, 1), json!([{"x":"1"}])),
         ),
         (
             "EnumDomainScopedNorm",
@@ -1143,7 +1160,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((2, 4, 1)),
+            Some(Decline::SetOrder),
+            Passes((2, 4, 1)),
         ),
         (
             "ForceBranchAmbiguousRollback",
@@ -1158,7 +1176,8 @@ Next == TRUE /\ \E f \in { ([a |-> 1] :> 1) @@ (<<>> :> 2) } :
 "
             .to_string(),
             cfg_next,
-            refuse_pass((4, 8, 1)),
+            Some(MERGE),
+            Passes((4, 8, 1)),
         ),
         (
             "MemoForcesInsertionFunctionFirst",
@@ -1175,7 +1194,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((2, 4, 1)),
+            Some(Decline::SetOrder),
+            Passes((2, 4, 1)),
         ),
         (
             "OverlappingBranchOrderReadingLet",
@@ -1192,7 +1212,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            Unanswered,
+            Some(Decline::SetOrder),
+            InvStops((2, 4, 1), json!([{"x":"1","y":"2"}])),
         ),
         (
             "UncondNormAfterCondNorm",
@@ -1209,7 +1230,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((2, 4, 1)),
+            Some(MERGE),
+            Passes((2, 4, 1)),
         ),
         (
             "NestedDisjointBranchPromoteNorm",
@@ -1225,7 +1247,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((4, 8, 1)),
+            Some(Decline::SetOrder),
+            Passes((4, 8, 1)),
         ),
         (
             "MixedEmptyMapKeyOneInit",
@@ -1240,7 +1263,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(MERGE),
+            InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         (
             "MixedTupleMapKey",
@@ -1256,7 +1280,8 @@ Inv == LET f == ([a |-> 1] :> 1) @@ (<<>> :> 2)
 "
             .to_string(),
             cfg_inv,
-            refuse_pass((2, 4, 1)),
+            Some(MERGE),
+            Passes((2, 4, 1)),
         ),
         (
             "RecordAgainstEmptyInterval",
@@ -1270,7 +1295,8 @@ Inv == [a |-> 1] # [i \in 1..0 |-> 0]
 "
             .to_string(),
             cfg_inv,
-            refuse_err("evaluation"),
+            None,
+            InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         (
             "EmptyIntervalInMixedSet",
@@ -1284,7 +1310,8 @@ Inv == LET s == {[a |-> 1], <<>>} IN [i \in 1..0 |-> x] \in s
 "
             .to_string(),
             cfg_inv,
-            refuse_err("evaluation"),
+            Some(Decline::Incomparable),
+            InvStops((1, 1, 1), json!([{"x":"0"}])),
         ),
         (
             "EmptyIntervalAgainstTuple",
@@ -1298,75 +1325,11 @@ Inv == <<1>> # [i \in 1..0 |-> 0] /\ <<>> = [i \in 1..0 |-> 0]
 "
             .to_string(),
             cfg_inv,
-            Pass((2, 4, 1)),
+            None,
+            Passes((2, 4, 1)),
         ),
     ];
-    for (name, tla, cfg, expected) in cases {
-        let (spec, cfg_path) = write_spec(dir.path(), name, &tla, cfg);
-        for (backend, compact) in [
-            (AUTO_COLD, false),
-            ("interp", false),
-            ("jit", false),
-            ("jit", true),
-            ("rustc", false),
-            ("rustc", true),
-        ] {
-            let mut args = vec![
-                "check",
-                arg(&spec),
-                arg(&cfg_path),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ];
-            if compact {
-                args.extend(["--compact", "1024"]);
-            }
-            let out = run(&args);
-            let v = json(&out);
-            let ctx = || format!("{name} {backend} compact={compact} {v}");
-            match expected {
-                Pass(want) => {
-                    assert_eq!(out.status.code(), Some(0), "{}", ctx());
-                    assert_eq!(v["result"], "ok", "{}", ctx());
-                    assert_eq!(counts(&v), want, "{}", ctx());
-                    assert!(v["trace"].is_null(), "{}", ctx());
-                }
-                Unanswered => {
-                    assert_eq!(out.status.code(), Some(1), "{}", ctx());
-                    assert_eq!(v["result"], "stopped", "{}", ctx());
-                    assert_eq!(v["error"]["reason"], "unsupported", "{}", ctx());
-                    assert!(v["trace"].is_null() && v["stats"].is_null(), "{}", ctx());
-                }
-                CompiledRefuses {
-                    tlc_code,
-                    counts: want_counts,
-                    error_kind,
-                } => {
-                    if matches!(backend, "jit" | "rustc") {
-                        assert_eq!(out.status.code(), Some(1), "{}", ctx());
-                        assert_eq!(v["result"], "stopped", "{}", ctx());
-                        assert_eq!(v["error"]["reason"], "unsupported", "{}", ctx());
-                        assert!(v["trace"].is_null() && v["stats"].is_null(), "{}", ctx());
-                    } else {
-                        assert_eq!(out.status.code(), Some(tlc_code), "{}", ctx());
-                        if let Some(want) = want_counts {
-                            assert_eq!(v["result"], "ok", "{}", ctx());
-                            assert_eq!(counts(&v), want, "{}", ctx());
-                            assert!(v["trace"].is_null(), "{}", ctx());
-                        } else {
-                            assert_eq!(v["result"], "error", "{}", ctx());
-                            assert_eq!(
-                                v["error"]["kind"],
-                                error_kind.expect("error kind"),
-                                "{}",
-                                ctx()
-                            );
-                        }
-                    }
-                }
-            }
-        }
+    for (name, tla, cfg, declined, expected) in cases {
+        check_expected(dir.path(), name, &tla, cfg, declined, &expected);
     }
 }

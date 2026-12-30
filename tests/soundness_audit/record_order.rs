@@ -719,8 +719,8 @@ fn a_held_record_product_walks_its_fields_in_tlcs_order() {
                 .to_string(),
             inv,
             audit::Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"s":"0"})]),
-            Some(Stop::Generation(
-                "TLC keeps this SetOfRecords unlisted or unbuilt",
+            Some(Stop::Identity(
+                "membership in a set whose lazy TLC form the syntax does not tell",
             )),
         ),
         // Init tests the product it chose before TLC fingerprints the state

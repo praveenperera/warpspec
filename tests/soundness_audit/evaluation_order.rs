@@ -25,10 +25,10 @@ pub enum Decline {
     RuntimeSort,
     /// The runner cannot establish Java set enumeration order
     SetOrder,
-    /// A lazy set whose own `member` may answer unlike a search of its members
-    LazyMembership,
     /// This operation on two values whose comparison depends on which one is asked
     Receiver(&'static str),
+    /// [`Decline::Receiver`] met by values the run built
+    RuntimeReceiver(&'static str),
     /// Another dependence on how TLC's heap holds a value, by the start of its message
     Identity(&'static str),
     /// A set or domain whose sort fails or not by the pairs TLC happens to compare
@@ -54,11 +54,12 @@ impl Decline {
             }
             Decline::RuntimeSort => one("TLC's order cannot compare every pair of its members"),
             Decline::SetOrder => one("result depends on TLC's Java set enumeration order"),
-            Decline::LazyMembership => {
-                one("identity-sensitive: membership in a lazy set whose member test may differ")
-            }
             Decline::Receiver(op) => [
                 format!("identity-sensitive: cannot {op} "),
+                " as TLC does whichever is the receiver".into(),
+            ],
+            Decline::RuntimeReceiver(op) => [
+                format!("the value core declined an operation: cannot {op} "),
                 " as TLC does whichever is the receiver".into(),
             ],
             Decline::Identity(why) => one(&format!("identity-sensitive: {why}")),
@@ -260,7 +261,9 @@ pub(crate) fn assert_declined_after(
     assert_eq!(v["result"], "stopped", "{at}: {v}");
     let (kind, reason) = match why {
         Decline::Runner(_) => ("runner", "unsupported"),
-        Decline::RuntimeSort | Decline::SetOrder => ("runner", "unsettled"),
+        Decline::RuntimeSort | Decline::RuntimeReceiver(_) | Decline::SetOrder => {
+            ("runner", "unsettled")
+        }
         _ => ("generation", "unsupported"),
     };
     assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
@@ -1452,6 +1455,64 @@ fn unchanged_tuple_short_circuits_incomparable_dynamic_tail() {
                 &v,
                 &Answer::passed((2, 4, 2)),
             );
+        }
+    }
+}
+
+/// A filter TLC lists and a function graph it builds read the first parts of a longer tuple,
+/// where a quantifier and a set map refuse one
+#[test]
+fn a_tuple_of_names_takes_a_longer_member_only_where_tlc_builds_the_result() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let long = "<<1,2,3>>";
+    let mapped = [json!({"x": "0", "s": "{<<1, 2, 3>>}"})];
+    let short = [json!({"x": "0", "s": "{<<1>>}"})];
+    let failed = |trace| Answer::invariant_error(75, "Inv", (1, 1, 1), trace);
+    let passed = Answer::passed((3, 3, 2));
+    for (name, member, inv, want) in [
+        ("Filter", long, r"{<<a,b>> \in s : a = 1} = s", passed),
+        ("FilterOut", long, r"{<<a,b>> \in s : b = 3} = {}", passed),
+        (
+            "FilterFixed",
+            long,
+            r"{<<a,b>> \in {F} : a = 1} = {F}",
+            passed,
+        ),
+        (
+            "Graph",
+            long,
+            r"DOMAIN [<<a,b>> \in s |-> a + b] = s",
+            passed,
+        ),
+        (
+            "GraphFixed",
+            long,
+            r"[<<a,b>> \in {F} |-> a] = (F :> 1)",
+            passed,
+        ),
+        (
+            "FilterShort",
+            "<<1>>",
+            r"{<<a,b>> \in s : a = 1} = s",
+            failed(&short),
+        ),
+        (
+            "Quantifier",
+            long,
+            r"\A <<a,b>> \in s : a = 1",
+            failed(&mapped),
+        ),
+        ("Map", long, r"{a : <<a,b>> \in s} = {1}", failed(&mapped)),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES x, s\nF == {member}\n\
+             Init == x = 0 /\\ s = {{F}}\n\
+             Next == x = 0 /\\ x' = 1 /\\ s' \\in {{{{F}}, {{F, <<1,2>>}}}}\nInv == {inv}\n====\n"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (mode, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+                assert_answer(&format!("{name} {mode}"), code, &v, &want);
+            }
         }
     }
 }

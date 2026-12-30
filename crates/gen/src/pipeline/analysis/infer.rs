@@ -207,14 +207,17 @@ pub(super) fn infer<'a>(
             .collect();
     }
     let states = run.state(vars.clone());
-    let view = input.plan.view.as_ref().map(|view| {
-        let read = Cx {
-            env: ROOT,
-            now: states,
-            next: states,
-            init: false,
-        };
-        run.eval(view, read)
+    let exact_states = run.state(exact_vars.clone());
+    let [view, exact_view] = [states, exact_states].map(|states| {
+        input.plan.view.as_ref().map(|view| {
+            let read = Cx {
+                env: ROOT,
+                now: states,
+                next: states,
+                init: false,
+            };
+            run.eval(view, read)
+        })
     });
     match run.halted {
         Some(halt) => Err(halt),
@@ -223,6 +226,7 @@ pub(super) fn infer<'a>(
             vars,
             exact_vars,
             view,
+            exact_view,
         }),
     }
 }

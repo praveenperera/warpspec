@@ -10,7 +10,7 @@ use super::env::{Callable, Env};
 use super::sets::SetVal;
 use super::value::{Demand, all_static, comparable};
 use super::{R, Spec, St, sorts, static_bool, static_int};
-use crate::pipeline::analysis::{MAX_REPEATS, kept};
+use crate::pipeline::analysis::{FuncKind, MAX_REPEATS, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
 use crate::pipeline::types::{ArenaOp, DeclineReason, TrapReason};
 
@@ -21,6 +21,8 @@ pub(super) struct Evaluated {
     pub raw: RawEntries,
     /// Whether TLC certainly holds the set as a `Reducible`, which combines at once
     pub reduces: bool,
+    /// How TLC holds it where it is a function
+    pub func: FuncKind,
 }
 
 #[derive(Clone)]
@@ -50,6 +52,7 @@ impl Evaluated {
             value,
             raw,
             reduces: false,
+            func: FuncKind::Unknown,
         }
     }
 
@@ -62,6 +65,29 @@ impl Evaluated {
 
     pub(super) fn reducible(mut self, reduces: bool) -> Self {
         self.reduces = reduces;
+        self
+    }
+
+    pub(super) fn held_as(mut self, func: FuncKind) -> Self {
+        self.func = func;
+        self
+    }
+
+    /// The set enumeration TLC converts this value to, whose entries are the ones it has now
+    /// where it is one already and `as_listed`, and otherwise may have lost their repeats
+    pub(super) fn converted(mut self, as_listed: bool) -> Self {
+        if !self.reduces {
+            self.raw = RawEntries::Unknown;
+        } else if !as_listed {
+            self.raw = match self.repeats() {
+                Repeats::None => RawEntries::Distinct,
+                Repeats::Few => RawEntries::FewRepeats(self.listed()),
+                Repeats::Unknown => self
+                    .listed()
+                    .map_or(RawEntries::Unknown, RawEntries::Bounded),
+            };
+        }
+        self.func = FuncKind::Unknown;
         self
     }
 
@@ -260,10 +286,16 @@ impl<'a> Spec<'a> {
                 RawEntries::Exact(CoreVal::Dynamic(..), _) => RawEntries::Unknown,
                 other => other,
             };
-            Ok((v.value, (raw, repeats, most, v.reduces)))
+            Ok((v.value, (raw, repeats, most, v.reduces, v.func)))
         };
         // an arm that always fails gives the conditional nothing
-        let nothing = (RawEntries::Distinct, Repeats::None, Some(0), true);
+        let nothing = (
+            RawEntries::Distinct,
+            Repeats::None,
+            Some(0),
+            true,
+            FuncKind::NotFunction,
+        );
         let (mut a, mut b) = (nothing.clone(), nothing);
         let value = self.cond(
             cond.clone(),
@@ -280,7 +312,7 @@ impl<'a> Spec<'a> {
                 Ok(v)
             },
         )?;
-        let ((a, few_a, most_a, reduces_a), (b, few_b, most_b, reduces_b)) = (a, b);
+        let ((a, few_a, most_a, reduces_a, func_a), (b, few_b, most_b, reduces_b, func_b)) = (a, b);
         let most = most_a.zip(most_b).map(|(x, y)| x.max(y));
         let raw = match (a, b, few_a.max(few_b)) {
             (RawEntries::Distinct, RawEntries::Distinct, _) => RawEntries::Distinct,
@@ -294,6 +326,7 @@ impl<'a> Spec<'a> {
             value,
             raw,
             reduces: reduces_a && reduces_b,
+            func: func_a.join(func_b),
         })
     }
 
@@ -374,6 +407,9 @@ impl<'a> Spec<'a> {
             v.raw = self.part_repeats(expr, env, st).of(v.value.clone()).raw;
         }
         v.reduces |= self.form(st, expr, env).reduces() == Some(true);
+        if v.func == FuncKind::Unknown {
+            v.func = self.func_kind(st, expr, env).lasting();
+        }
         v
     }
 
@@ -396,8 +432,7 @@ impl<'a> Spec<'a> {
         let reduces = [ca, cb].map(|c| c == Some(true));
         if op != SetOp::Union && reduces[0] && !reduces[1] {
             let a = self.operand(left, env, st)?;
-            let target = self.set_val(right, env, st)?;
-            return self.narrow_receiver(a, target, (left, env, st), op, id);
+            return self.narrow_by(a, right, (left, env, st), op, id);
         }
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
             let target = self.set_val(left, env, st)?;
@@ -485,7 +520,11 @@ impl<'a> Spec<'a> {
                     .all(|s| matches!(s, Sort::Set(_) | Sort::Dynamic));
             if counted {
                 let added = (op == SetOp::Union).then_some((&b, reduces[1]));
-                self.check_room(&a, added, None, id)?;
+                let copies = self.shortcut(op, [&a.value, &b.value], reduces, id)?;
+                self.short(false, copies, |s| {
+                    s.check_room(&a, added, None, id)?;
+                    Ok(s.bool(true))
+                })?;
             }
             let value =
                 self.order_free(known, id, |s| s.set_op(op, a.value, b.value, reduces, id))?;
@@ -608,6 +647,52 @@ impl<'a> Spec<'a> {
             self.lists(None, id)?;
         }
         Ok(())
+    }
+
+    /// Whether an empty operand gives TLC the answer, which then lists neither operand
+    fn shortcut(
+        &mut self,
+        op: SetOp,
+        [a, b]: [&CoreVal; 2],
+        reduces: [bool; 2],
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let left = match reduces[0] {
+            true => self.is_empty_set(a, id)?,
+            false => self.bool(false),
+        };
+        let right = match op {
+            SetOp::Union | SetOp::Intersect => reduces[1],
+            SetOp::Difference => false,
+        };
+        self.short(false, left, |s| match right {
+            true => s.is_empty_set(b, id),
+            false => Ok(s.bool(false)),
+        })
+    }
+
+    /// The members of `base` that `op` keeps against the set `other` denotes. Each branch of an
+    /// `IF` between sets TLC holds in different forms is tested in its own
+    fn narrow_by(
+        &mut self,
+        base: Evaluated,
+        other: &'a Expr,
+        at: (&'a Expr, &Env<'a>, &St),
+        op: SetOp,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let (_, env, st) = at;
+        if let Some([c, yes, no]) = self.unsettled_choice(other, env, st) {
+            let c = self.truth(c, env, st, "an IF condition")?;
+            let kept = base.clone();
+            return self.conditional_value(
+                c,
+                |s| s.narrow_by(kept, yes, at, op, id),
+                |s| s.narrow_by(base, no, at, op, id),
+            );
+        }
+        let target = self.set_val(other, env, st)?;
+        self.narrow_receiver(base, target, at, op, id)
     }
 
     fn narrow_receiver(

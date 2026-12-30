@@ -370,6 +370,20 @@ impl Meter {
     pub(super) fn resume(storage: Storage, used: TypedLocal<u64>) -> Self {
         Self { storage, used }
     }
+
+    /// What measuring part of a row answers
+    pub(super) fn measured_ty() -> Ty {
+        Ty::Tuple(vec![Ty::Bool, Ty::Bool, Ty::Int(Int::U64)])
+    }
+
+    /// Whether the row has `ended`, whether it `fits` so far and the words it retains
+    pub(super) fn measured(&self, ended: bool, fits: bool) -> StagedVal {
+        StagedVal::tuple(vec![
+            StagedVal::bool(ended),
+            StagedVal::bool(fits),
+            self.used.get().into_val(),
+        ])
+    }
 }
 
 /// The checks TLC makes on a successor a CONSTRAINT prunes, in the order it makes them
@@ -1142,8 +1156,7 @@ impl<'m> Ctx<'m> {
         // all copies are kept. Reserve the family before allocating its first state
         self.charge(b, true, end.clone())?;
         if matches!(self.role, Role::Measure) {
-            b.if_then(wide.into_val(), |b| b.ret(StagedVal::bool(true)))?;
-            return Ok(());
+            return carry(|k| b.if_then(wide.into_val(), |b| k.hold(self.stop_measuring(b, true))));
         }
         carry(|k| {
             b.for_range("copy", TypedVal::lit(0u64), end, |b, _| {
@@ -1490,9 +1503,17 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    /// Ends the measured row, whose later candidates the search never reaches where it `fits`
+    fn stop_measuring(&self, b: &mut BlockBuilder<'_, '_>, fits: bool) -> LR<()> {
+        let Some(meter) = &self.meter else {
+            return bug("a measured row without a meter");
+        };
+        Ok(b.ret(meter.measured(true, fits))?)
+    }
+
     pub(super) fn batch_stop(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
         if matches!(self.role, Role::Measure) {
-            return Ok(b.ret(StagedVal::bool(false))?);
+            return self.stop_measuring(b, false);
         }
         self.fail_kind(
             b,
@@ -1628,7 +1649,7 @@ impl<'m> Ctx<'m> {
     /// stops on with its error
     fn incomplete(&mut self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
         match self.role {
-            Role::Measure => Ok(b.ret(StagedVal::bool(true))?),
+            Role::Measure => self.stop_measuring(b, true),
             Role::Search => {
                 self.count_generated(b)?;
                 b.sink_overflow()?;
@@ -1814,7 +1835,7 @@ impl<'m> Ctx<'m> {
     fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
         match &self.role {
             // leave faults to the real walk, in order with earlier candidates
-            Role::Measure => Ok(b.ret(StagedVal::bool(true))?),
+            Role::Measure => self.stop_measuring(b, true),
             // a successor generated before the stop was counted where it was generated
             Role::Search => {
                 b.sink_overflow()?;
@@ -2129,12 +2150,18 @@ impl<'m> Ctx<'m> {
                 let coerced = self.coerce_in(b, val, from, sort, &rows[i])?;
                 Ok(Rep::variant(rows, i, coerced, u)?)
             }
-            (Rep::Variants(rows), Rep::Variants(_)) => {
+            // a value of a form the target has no place for is one the state cannot hold
+            (Rep::Variants(rows), Rep::Variants(_) | Rep::Record(_)) => {
+                let targets = rep.forms();
                 let src = b.share("variant", val)?;
-                let out = b.let_val("widened", rep.zero(u)?)?;
+                let out = b.let_val("converted", rep.zero(u)?)?;
                 for (i, row) in rows.iter().enumerate() {
                     let tag = StagedVal::u32(super::rep::index(i)?);
                     let active = src.clone().field(0)?.eq(tag)?;
+                    if !targets.iter().any(|target| target.same_fields(row)) {
+                        carry(|held| b.if_then(active, |b| held.hold(self.fail(b, None))))?;
+                        continue;
+                    }
                     let value = src.clone().field(super::rep::index(i + 1)?)?;
                     carry(|held| {
                         b.if_then(active, |b| {
@@ -3217,14 +3244,71 @@ impl<'m> Ctx<'m> {
             return Ok((None, at));
         }
         let rep = self.rep_of(x)?;
-        let target = self.u().universe(id).rep().clone();
-        if rep != target
-            && !matches!(target, Rep::Variants(_))
-            && let Ok(coerced) = self.operand(x, &target)
-        {
-            return self.place_value(b, &target, coerced, set);
+        self.place_form(b, id, &rep, &sorts::of(x), self.operand(x, &rep)?, set)
+    }
+
+    /// [`Self::place`] in the universe `id` for the value `x` of form `rep`, taken first to
+    /// the form the universe holds such a value in
+    fn place_form(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        id: UniverseId,
+        rep: &Rep,
+        sort: &Sort,
+        x: StagedVal,
+        set: &Rep,
+    ) -> LR<(Option<StagedVal>, StagedVal)> {
+        let listed = self.u().universe(id).rep();
+        if rep == listed {
+            return self.place_value(b, rep, x, set);
         }
-        self.place_value(b, &rep, self.operand(x, &rep)?, set)
+        let target = match (listed, rep) {
+            (Rep::Variants(_) | Rep::Record(_), Rep::Variants(rows)) => {
+                return self.place_variant(b, id, (rows, sort), x, set);
+            }
+            (Rep::Variants(rows), _) => rows.iter().find(|row| row.same_fields(rep)),
+            _ => Some(listed),
+        };
+        if let Some(target) = target
+            && rep != target
+            && let Ok(coerced) = self.coerce(x.clone(), rep, sort, target)
+        {
+            return self.place_value(b, target, coerced, set);
+        }
+        self.place_value(b, rep, x, set)
+    }
+
+    /// [`Self::place_form`] for a record of any of the forms `rows`. A universe that holds no
+    /// record on the fields of one has no place for it
+    fn place_variant(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        id: UniverseId,
+        (rows, sort): (&[Rep], &Sort),
+        x: StagedVal,
+        set: &Rep,
+    ) -> LR<(Option<StagedVal>, StagedVal)> {
+        let x = b.share("sought", x)?;
+        let found = b.let_val("found", StagedVal::bool(false))?;
+        let at = b.let_val("at", u64v(0))?;
+        let held = self.u().universe(id).rep().forms();
+        for (i, row) in rows.iter().enumerate() {
+            if !held.iter().any(|h| h.same_fields(row)) {
+                continue;
+            }
+            let tag = StagedVal::u32(super::rep::index(i)?);
+            let active = x.clone().field(0)?.eq(tag)?;
+            let payload = x.clone().field(super::rep::index(i + 1)?)?;
+            carry(|held| {
+                b.if_then(active, |b| {
+                    let (hit, place) =
+                        held.hold(self.place_form(b, id, row, &row_sort(sort, row), payload, set))?;
+                    b.assign_local(&found, hit.unwrap_or_else(|| StagedVal::bool(true)))?;
+                    b.assign_local(&at, place)
+                })
+            })?;
+        }
+        Ok((Some(found.get()), at.get()))
     }
 
     /// [`Self::place`] for the register value `x` of form `rep`
@@ -3309,7 +3393,8 @@ impl<'m> Ctx<'m> {
         {
             return self.remap(b, self.operand(v, &held)?, *src, *dst);
         }
-        let (CoreVal::Dynamic(t, _), Rep::Members(elem, _), Rep::Mask(_)) = (v, &held, rep) else {
+        let (CoreVal::Dynamic(t, sort), Rep::Members(elem, _), Rep::Mask(id)) = (v, &held, rep)
+        else {
             return Ok((b.share("bits", self.operand(v, rep)?)?, None));
         };
         let out = b.let_val("bits", rep.zero(self.u())?)?;
@@ -3332,7 +3417,7 @@ impl<'m> Ctx<'m> {
                 }
             }
             None => self.each_value(b, &held, &self.operand(v, &held)?, &|b, x| {
-                let at = self.place_value(b, elem, x, rep)?;
+                let at = self.place_form(b, *id, elem, &sorts::elem(sort), x, rep)?;
                 add(b, at)
             })?,
         }
@@ -3442,6 +3527,7 @@ impl<'m> Ctx<'m> {
                 SetSource::Comprehension { kind, plan, body } => {
                     self.comprehend(b, (*kind, plan, body), &out, rep)?;
                 }
+                SetSource::Image { base, graph } => self.images(b, (base, graph), &out, rep)?,
                 SetSource::Combine(..) | SetSource::Flatten(_) | SetSource::Power(_) => {
                     return bug("an operation on sets held whole outside the arena");
                 }
@@ -3475,9 +3561,15 @@ impl<'m> Ctx<'m> {
             })?;
             return Ok(joined.held()?);
         }
+        if let SetSource::Image { base, graph } = source
+            && let Some(moved) = self.moved_image(b, base, graph, rep)?
+        {
+            return Ok(moved);
+        }
         let e = &elem;
         let out = b.let_val("set", rep.zero(u)?)?;
         match source {
+            SetSource::Image { base, graph } => self.images(b, (base, graph), &out, rep)?,
             SetSource::Listed(xs) => {
                 for x in xs {
                     self.collect(b, &out, rep, x)?;
@@ -3562,6 +3654,57 @@ impl<'m> Ctx<'m> {
             }
         }
         Ok(out.get())
+    }
+
+    /// The image of the bits of `base` under `graph` as the bits of a set of form `rep`, none
+    /// where either set is held otherwise or a value has no bit
+    fn moved_image(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        base: &CoreVal,
+        graph: &[(CanonValue, CanonValue)],
+        rep: &Rep,
+    ) -> LR<Option<StagedVal>> {
+        let u = self.u();
+        let held = self.rep_of(base)?;
+        let bit = |rep: &Rep, v: &CanonValue| match rep.as_set()? {
+            SetRep::Bits(k) => (Kind::of_value(v) == Some(k)).then(|| u.index(v)).flatten(),
+            SetRep::Mask(id) => u.universe(id).position(v),
+            SetRep::Members(_) => None,
+        };
+        let pairs = (graph.iter())
+            .map(|(x, y)| Some((bit(&held, x)?, bit(rep, y)?)))
+            .collect::<Option<Vec<_>>>();
+        let zero = rep.zero(u)?;
+        let (Some(mut pairs), Some(into)) = (pairs, Bits::of(rep, &zero, u)?) else {
+            return Ok(None);
+        };
+        pairs.sort_unstable();
+        let value = b.share("bits", self.operand(base, &held)?)?;
+        let Some(bits) = Bits::of(&held, &value, u)? else {
+            return Ok(None);
+        };
+        let words = mask::moved(bits.words(), pairs.into_iter(), into.words().len())?;
+        Ok(Some(into.replaced(words).held()?))
+    }
+
+    /// Puts what `graph` gives each member of `base` in the set `out`
+    fn images(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        (base, graph): (&CoreVal, &[(CanonValue, CanonValue)]),
+        out: &StagedLocal,
+        rep: &Rep,
+    ) -> LR<()> {
+        for (x, y) in graph {
+            let held = self.binary(b, CoreBinOp::In, &CoreVal::Static(x.clone()), base)?;
+            carry(|k| {
+                b.if_then(held, |b| {
+                    k.hold(self.collect(b, out, rep, &CoreVal::Static(y.clone())))
+                })
+            })?;
+        }
+        Ok(())
     }
 
     /// Puts every member a comprehension makes in the set `out`
@@ -4331,6 +4474,17 @@ impl Ctx<'_> {
         b.assign(out.place().field(0)?, total)?;
         Ok(out.get())
     }
+}
+
+/// The sort of the records of form `row` among the values of `sort`
+fn row_sort(sort: &Sort, row: &Rep) -> Sort {
+    let Rep::Record(fields) = row else {
+        return Sort::Dynamic;
+    };
+    sorts::rows(sort)
+        .iter()
+        .find(|named| named.keys().eq(fields.iter().map(|(n, _)| n)))
+        .map_or(Sort::Dynamic, |named| Sort::Record(named.clone()))
 }
 
 /// The position of the field a static string names among `fs`

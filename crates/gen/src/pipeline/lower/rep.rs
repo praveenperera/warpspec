@@ -2622,6 +2622,12 @@ fn seq_ops_stmts(
                                 ValInfo::Set(Box::new(val_info(v, infos).set_elem().set_elem()))
                             }
                             SetSource::Power(v) => ValInfo::Set(Box::new(val_info(v, infos))),
+                            SetSource::Image { graph, .. } => {
+                                let elem = graph.iter().fold(ValInfo::Bottom, |acc, (_, y)| {
+                                    acc.join(&val_info(&CoreVal::Static(y.clone()), infos))
+                                });
+                                ValInfo::Set(Box::new(elem))
+                            }
                             SetSource::Comprehension { kind, plan, body } => {
                                 bind_iter_plan(plan, infos);
                                 let body_info = seq_ops_block(body, vars, seq_rooms, joined, infos);
@@ -2901,6 +2907,7 @@ impl Universes {
             });
         }
         let mut domain_seq_sorts: Vec<Sort> = Vec::new();
+        let mut computes_whole = false;
         let mut static_sorts = Vec::new();
         let mut constant_functions = Vec::new();
         let mut constants = Vec::new();
@@ -2988,6 +2995,15 @@ impl Universes {
                             for x in xs {
                                 rooms.flow(&sorts::of(x), elem);
                                 seq_rooms.flow(&sorts::of(x), elem);
+                            }
+                        }
+                    }
+                    SetSource::Image { graph, .. } => {
+                        if let Sort::Set(elem) = sort {
+                            for (_, y) in graph {
+                                rooms.flow(&sorts::of_value(y), elem);
+                                seq_rooms.flow(&sorts::of_value(y), elem);
+                                seq_rooms.constant_as(elem, y);
                             }
                         }
                     }
@@ -3129,8 +3145,8 @@ impl Universes {
                 CoreExpr::ReadVar(_)
                 | CoreExpr::ReadPrime(_)
                 | CoreExpr::Unary(..)
-                | CoreExpr::Binary(..)
-                | CoreExpr::Arena { .. } => {}
+                | CoreExpr::Binary(..) => {}
+                CoreExpr::Arena { .. } => computes_whole = true,
             },
             Seen::State(..) => {}
         });
@@ -3175,6 +3191,7 @@ impl Universes {
             .any(|v| sorts::has_dynamic(&v.sort))
             || layout.schema.uses_intern
             || layout.view.as_ref().is_some_and(|v| v.uses_intern)
+            || computes_whole
             || program.temps.iter().any(sorts::has_dynamic);
         // resolved records can be compared as functions, whose keys use startup order
         if needs_arena {
@@ -4463,8 +4480,18 @@ fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
         CoreExpr::First(x) => f(Seen::Val(x, false)),
         CoreExpr::Set(set) => {
             super::super::core_ir::each_operand(e, &mut |x| f(Seen::Val(x, false)));
-            if let SetSource::Comprehension { body, .. } = &set.source {
-                visit_block(body, f);
+            match &set.source {
+                SetSource::Comprehension { body, .. } => visit_block(body, f),
+                SetSource::Image { graph, .. } => {
+                    for (x, y) in graph {
+                        f(Seen::Val(&CoreVal::Static(x.clone()), true));
+                        f(Seen::Val(&CoreVal::Static(y.clone()), false));
+                    }
+                }
+                SetSource::Listed(_)
+                | SetSource::Combine(..)
+                | SetSource::Flatten(_)
+                | SetSource::Power(_) => {}
             }
         }
         CoreExpr::MakeSeq(vs) => vs.iter().for_each(|v| f(Seen::Val(v, false))),
@@ -4525,6 +4552,23 @@ pub enum SetRep<'r> {
 }
 
 impl Rep {
+    /// Whether both forms are of records on the same fields
+    pub fn same_fields(&self, other: &Rep) -> bool {
+        let (Rep::Record(xs), Rep::Record(ys)) = (self, other) else {
+            return false;
+        };
+        xs.iter().map(|(n, _)| n).eq(ys.iter().map(|(n, _)| n))
+    }
+
+    /// The forms a value of this one may take: each record form where the fields differ, or itself
+    pub fn forms(&self) -> &[Rep] {
+        if let Rep::Variants(rows) = self {
+            rows
+        } else {
+            std::slice::from_ref(self)
+        }
+    }
+
     /// The form of a set, none for any other value
     pub fn as_set(&self) -> Option<SetRep<'_>> {
         match self {

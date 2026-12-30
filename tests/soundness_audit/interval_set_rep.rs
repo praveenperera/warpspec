@@ -1373,7 +1373,7 @@ Prune == x # 0
         b"3\n"
     };
     let serialize = Some(Decline::JavaMethod("Json!JsonSerialize"));
-    let write = Some(Decline::Runner("unsupported construct in compiled model"));
+    let write = Some(Decline::Runner("unsupported builtin in compiled model"));
     let exit_register = Some(Decline::Generation(r#"the named TLC register "exit""#));
     for (init, next, rest, expected, decline) in [
         (

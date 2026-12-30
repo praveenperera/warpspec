@@ -25,23 +25,28 @@
 //! Every effect carries its phase and, where the runtime counts it, its number in walk order
 //! ([`EffectSite`]), so lowering reads the numbering and never recounts it.
 //!
-//! Common subexpression elimination is exact and never moves code: a pure node is reused only
-//! when an equal node, compared structurally over `(CoreExpr, Sort)`, was bound in the current
-//! scope or one enclosing it. Every temporary is defined once and every node is pure, so an
+//! Common subexpression elimination is exact: a pure node is reused only when an equal node,
+//! compared structurally over `(CoreExpr, Sort)`, was bound in the current scope or one
+//! enclosing it. Every temporary is defined once and every node is pure, so an
 //! earlier equal binding that dominates the use is the same value, computed past the same
 //! checks; the verifier proves the dominance. A binding made inside an arm, branch or loop is
-//! forgotten when it closes.
+//! forgotten when it closes. So that the arms of a check share what they read, a block may
+//! lift its cheap total nodes ([`CoreBuilder::lift_block`]): each is bound in the outermost
+//! scope of the block that has its operands, and nothing that may stop, loop over a set or have
+//! an effect moves.
 //!
 //! [`verify_core`] is the only way to a [`VerifiedCore`], which is all lowering accepts
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub(crate) mod emission;
+mod unread;
 mod verify;
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
@@ -162,6 +167,16 @@ impl Seek {
 pub const MANY: i32 = 1 << 15;
 
 impl Stmt {
+    /// The temporary visible after the statement that it binds
+    fn binds(&self) -> Option<TempId> {
+        match self {
+            Self::Let { dst, .. } | Self::Witness { dst, .. } => Some(*dst),
+            Self::If { join, .. } => Some(*join),
+            Self::Fold { acc, .. } => Some(*acc),
+            Self::Check { .. } | Self::Effect { .. } => None,
+        }
+    }
+
     /// A Boolean fold over run-time domains, stopping on the first decisive result
     pub(crate) fn quantifier(acc: TempId, forall: bool, plan: IterPlan, body: Block) -> Self {
         Self::Fold {
@@ -881,6 +896,54 @@ struct Scope {
     cse: CseTable,
 }
 
+impl Scope {
+    /// Drops the nodes lifted here that bind temporary `first` or a later one
+    fn forget(&mut self, first: usize) {
+        while let Some(Stmt::Let {
+            dst,
+            def: Def::Expr(expr),
+            ..
+        }) = self.stmts.last()
+            && dst.0 as usize >= first
+        {
+            if let Some(entries) = self.cse.entries.get_mut(&digest(expr)) {
+                entries.retain(|(_, _, t)| (t.0 as usize) < first);
+            }
+            self.stmts.pop();
+        }
+    }
+}
+
+/// Where a temporary was bound and what it was bound to
+#[derive(Default)]
+struct Binding {
+    /// The scope it was bound in, none for one its statement has yet to bind
+    home: Option<usize>,
+    /// Whether it was bound to a cheap node that always gives a value
+    cheap: bool,
+    entry: Option<Rc<Entry>>,
+}
+
+/// A function that differs from `base` at `key`, a key of it, where it gives `value`
+pub struct Entry {
+    pub base: CoreVal,
+    pub key: CanonValue,
+    pub value: CoreVal,
+}
+
+/// Where a block's cheap nodes are lifted to
+#[derive(Clone, Copy, Debug)]
+pub struct Lift {
+    /// The scope of the block
+    scope: usize,
+    /// How many more nodes than reads of the state may leave the branch they were met in
+    spare: usize,
+}
+
+/// The most nodes other than reads of the state a block lifts, each of which then runs on paths
+/// that had no need of it
+const LIFTED: usize = 256;
+
 /// A place in a builder's work ([`CoreBuilder::mark`])
 #[derive(Clone, Copy, Debug)]
 pub struct Mark {
@@ -888,6 +951,7 @@ pub struct Mark {
     sites: usize,
     scopes: usize,
     effects: u64,
+    lift: Option<Lift>,
 }
 
 impl Mark {
@@ -905,6 +969,10 @@ pub struct CoreBuilder {
     scopes: Vec<Scope>,
     /// The number of the last successor effect written
     effects: u64,
+    /// How each temporary was bound, by id
+    bound: Vec<Binding>,
+    /// Where cheap nodes are lifted to, none to bind each where it is met
+    lift: Option<Lift>,
 }
 
 impl Default for CoreBuilder {
@@ -921,6 +989,8 @@ impl CoreBuilder {
             sites: Vec::new(),
             scopes: vec![Scope::default()],
             effects: 0,
+            bound: Vec::new(),
+            lift: None,
         }
     }
 
@@ -928,7 +998,67 @@ impl CoreBuilder {
     pub fn fresh_temp(&mut self, sort: Sort) -> TempId {
         let t = TempId(u32::try_from(self.temps.len()).unwrap_or(u32::MAX));
         self.temps.push(sort);
+        self.bound.push(Binding::default());
         t
+    }
+
+    /// Lifts the cheap nodes bound from here on to the innermost open scope, and gives what
+    /// [`Self::lift_to`] restores
+    pub fn lift_block(&mut self) -> Option<Lift> {
+        self.lift.replace(Lift {
+            scope: self.scopes.len() - 1,
+            spare: LIFTED,
+        })
+    }
+
+    /// Lifts cheap nodes to where `lift` says
+    pub fn lift_to(&mut self, lift: Option<Lift>) {
+        self.lift = lift;
+    }
+
+    /// Whether cheap nodes are lifted
+    pub fn lifting(&self) -> bool {
+        self.lift.is_some()
+    }
+
+    /// The entry the function `f` was made by setting last, where that is how it was made
+    pub fn entry(&self, f: &CoreVal) -> Option<Rc<Entry>> {
+        match f {
+            CoreVal::Static(_) => None,
+            CoreVal::Dynamic(t, _) => self.bound.get(t.0 as usize)?.entry.clone(),
+        }
+    }
+
+    /// Drops the cheap nodes of `b` nothing reads
+    pub fn drop_unread(&self, b: &mut Block) {
+        unread::drop_unread(b, &|t| {
+            self.bound.get(t.0 as usize).is_some_and(|b| b.cheap)
+        });
+    }
+
+    /// The outermost scope the cheap `expr` may be bound in
+    fn home(&mut self, expr: &CoreExpr) -> usize {
+        let top = self.scopes.len() - 1;
+        let Some(lift) = self.lift else {
+            return top;
+        };
+        let mut home = lift.scope;
+        each_operand(expr, &mut |v| {
+            if let CoreVal::Dynamic(t, _) = v {
+                let at = self.bound.get(t.0 as usize).and_then(|b| b.home);
+                home = home.max(at.unwrap_or(top));
+            }
+        });
+        if home >= top {
+            return top;
+        }
+        if !matches!(expr, CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_)) {
+            let Some(spare) = lift.spare.checked_sub(1) else {
+                return top;
+            };
+            self.lift = Some(Lift { spare, ..lift });
+        }
+        home
     }
 
     /// Records a fault site and gives its id
@@ -970,6 +1100,7 @@ impl CoreBuilder {
             sites: self.sites.len(),
             scopes: self.scopes.len(),
             effects: self.effects,
+            lift: self.lift,
         }
     }
 
@@ -977,9 +1108,14 @@ impl CoreBuilder {
     /// scopes the caller has closed and dropped
     pub fn rewind(&mut self, mark: Mark) {
         self.scopes.truncate(mark.scopes);
+        for scope in &mut self.scopes {
+            scope.forget(mark.temps);
+        }
         self.temps.truncate(mark.temps);
+        self.bound.truncate(mark.temps);
         self.sites.truncate(mark.sites);
         self.effects = mark.effects;
+        self.lift = mark.lift;
     }
 
     /// The site of an effect of `phase`, numbered when the runtime counts it: a successor
@@ -998,12 +1134,23 @@ impl CoreBuilder {
 
     /// Appends `stmt` to the innermost open scope
     pub fn push(&mut self, stmt: Stmt) {
+        let top = self.scopes.len() - 1;
+        self.settle(&stmt, top);
         self.top().stmts.push(stmt);
     }
 
+    /// Notes that what `stmt` binds is in the scope `home`
+    fn settle(&mut self, stmt: &Stmt, home: usize) {
+        if let Some(b) = (stmt.binds()).and_then(|t| self.bound.get_mut(t.0 as usize)) {
+            b.home = Some(home);
+        }
+    }
+
     /// Binds the pure node `expr` of `sort`, reusing a dominating binding of an equal node; a
-    /// [`CoreExpr::Val`] is returned as its operand with no binding
-    pub fn bind(&mut self, expr: CoreExpr, sort: Sort) -> CoreVal {
+    /// [`CoreExpr::Val`] is returned as its operand with no binding. One that is `cheap` costs
+    /// little and gives a value wherever its operands are bound, so it may be lifted past the
+    /// condition or check that guards its use
+    pub fn bind(&mut self, expr: CoreExpr, sort: Sort, cheap: bool) -> CoreVal {
         if let CoreExpr::Val(v) = expr {
             return v;
         }
@@ -1027,13 +1174,48 @@ impl CoreBuilder {
         {
             return CoreVal::Dynamic(t, sort);
         }
+        let home = match cheap {
+            true => self.home(&expr),
+            false => self.scopes.len() - 1,
+        };
+        let entry = match &expr {
+            CoreExpr::Insert { base, key, value }
+            | CoreExpr::Except {
+                base,
+                key: CoreVal::Static(key),
+                value,
+            } => Some(Rc::new(Entry {
+                base: base.clone(),
+                key: key.clone(),
+                value: value.clone(),
+            })),
+            CoreExpr::Val(_)
+            | CoreExpr::ReadVar(_)
+            | CoreExpr::ReadPrime(_)
+            | CoreExpr::Unary(..)
+            | CoreExpr::Binary(..)
+            | CoreExpr::Select { .. }
+            | CoreExpr::Set(_)
+            | CoreExpr::First(_)
+            | CoreExpr::MakeSeq(_)
+            | CoreExpr::MakeRecord(_)
+            | CoreExpr::Except { .. }
+            | CoreExpr::Convert { .. }
+            | CoreExpr::Arena { .. } => None,
+        };
         let dst = self.fresh_temp(sort.clone());
-        self.push(Stmt::Let {
+        if let Some(b) = self.bound.last_mut() {
+            (b.cheap, b.entry) = (cheap, entry);
+        }
+        let stmt = Stmt::Let {
             dst,
             sort: sort.clone(),
             def: Def::Expr(expr.clone()),
-        });
-        self.top().cse.insert(key, expr, sort.clone(), dst);
+        };
+        self.settle(&stmt, home);
+        let scope = &mut self.scopes[home];
+        scope.stmts.push(stmt);
+        scope.cse.insert(key, expr, sort.clone(), dst);
         CoreVal::Dynamic(dst, sort)
     }
 
@@ -1087,6 +1269,10 @@ impl CoreBuilder {
     pub fn merge_scope(&mut self) {
         assert!(self.scopes.len() > 1, "merging the root scope");
         let child = self.scopes.pop().expect("a nested scope");
+        let home = self.scopes.len() - 1;
+        for stmt in &child.stmts {
+            self.settle(stmt, home);
+        }
         let parent = self.top();
         parent.stmts.extend(child.stmts);
         for (key, entries) in child.cse.entries {
@@ -1145,7 +1331,7 @@ pub fn each_operand<'a>(expr: &'a CoreExpr, f: &mut dyn FnMut(&'a CoreVal)) {
                 f(x);
                 f(y);
             }
-            SetSource::Power(x) | SetSource::Flatten(x) => f(x),
+            SetSource::Power(x) | SetSource::Flatten(x) | SetSource::Image { base: x, .. } => f(x),
             SetSource::Comprehension { plan, .. } => {
                 (plan.bounds.iter().flat_map(|b| b.domain.operands())).for_each(f);
             }
@@ -1319,6 +1505,7 @@ impl Raises<'_> {
                     SetSource::Listed(_)
                     | SetSource::Combine(..)
                     | SetSource::Power(_)
+                    | SetSource::Image { .. }
                     | SetSource::Flatten(_) => false,
                 },
                 Stmt::Let {
@@ -1461,8 +1648,8 @@ mod tests {
     #[test]
     fn equal_pure_nodes_share_one_binding() {
         let mut b = CoreBuilder::new();
-        let a = b.bind(CoreExpr::Binary(CoreBinOp::Add, x(), x()), Sort::Int);
-        let c = b.bind(CoreExpr::Binary(CoreBinOp::Add, x(), x()), Sort::Int);
+        let a = b.bind(CoreExpr::Binary(CoreBinOp::Add, x(), x()), Sort::Int, false);
+        let c = b.bind(CoreExpr::Binary(CoreBinOp::Add, x(), x()), Sort::Int, false);
         assert_eq!(a, c);
         assert_eq!(root(&mut b).len(), 1);
     }
@@ -1471,8 +1658,8 @@ mod tests {
     #[test]
     fn sort_is_part_of_the_key() {
         let mut b = CoreBuilder::new();
-        let a = b.bind(CoreExpr::ReadVar(VarId::from_index(0)), Sort::Int);
-        let c = b.bind(CoreExpr::ReadVar(VarId::from_index(0)), Sort::Bool);
+        let a = b.bind(CoreExpr::ReadVar(VarId::from_index(0)), Sort::Int, false);
+        let c = b.bind(CoreExpr::ReadVar(VarId::from_index(0)), Sort::Bool, false);
         assert_ne!(a, c);
     }
 
@@ -1481,14 +1668,14 @@ mod tests {
     #[test]
     fn scoped_bindings_never_escape() {
         let mut b = CoreBuilder::new();
-        let outer = b.bind(CoreExpr::Unary(CoreUnOp::Neg, x()), Sort::Int);
+        let outer = b.bind(CoreExpr::Unary(CoreUnOp::Neg, x()), Sort::Int, false);
         b.open();
-        let reused = b.bind(CoreExpr::Unary(CoreUnOp::Neg, x()), Sort::Int);
-        let local = b.bind(CoreExpr::Binary(CoreBinOp::Mul, x(), x()), Sort::Int);
+        let reused = b.bind(CoreExpr::Unary(CoreUnOp::Neg, x()), Sort::Int, false);
+        let local = b.bind(CoreExpr::Binary(CoreBinOp::Mul, x(), x()), Sort::Int, false);
         let stmts = b.close();
         assert_eq!(reused, outer);
         assert_eq!(stmts.len(), 1, "only the new node binds in the scope");
-        let again = b.bind(CoreExpr::Binary(CoreBinOp::Mul, x(), x()), Sort::Int);
+        let again = b.bind(CoreExpr::Binary(CoreBinOp::Mul, x(), x()), Sort::Int, false);
         assert_ne!(again, local, "a scope's binding does not dominate after it");
     }
 

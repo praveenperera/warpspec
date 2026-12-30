@@ -47,6 +47,7 @@ fn check_conversion(dir: &Path, name: &str, tla: &str, cfg: &str, why: Decline, 
 }
 
 const UNBUILT: Decline = Decline::Runner("unsupported construct in compiled model");
+const UNPLANNED: Decline = Decline::Runner("unsupported builtin in compiled model");
 const SHARED_UPDATE: Decline =
     Decline::Generation("EXCEPT without a fresh, repeatable lazy function domain");
 const FAILING_ENTRY: Decline = Decline::Generation(
@@ -634,7 +635,7 @@ fn an_action_comparison_cannot_hide_a_successor() {
     let tla = shared_model("LetHidden", "", "x = 0", next, "x = 0");
     let trace = [json!({"x":"0"}), json!({"x":"1"})];
     let want = Answer::violated("Inv", (2, 2, 2), &trace);
-    check_conversion(dir.path(), "LetHidden", &tla, SHARED_CFG, UNBUILT, want);
+    check_conversion(dir.path(), "LetHidden", &tla, SHARED_CFG, UNPLANNED, want);
     let (spec, cfg) = write_spec(dir.path(), "LetHidden", &tla, SHARED_CFG);
     for flags in [["--threads", "4"], ["--dfid", "5"]] {
         let (code, v) = crate::support::check(&spec, &cfg, "interp", &flags.map(String::from));
@@ -749,13 +750,13 @@ fn printing_the_arguments_preserves_function_errors() {
             "x' = x",
             "TRUE",
         );
-        check_opaque_function(
-            dir.path(),
-            &name,
-            &tla,
-            SHARED_CFG,
-            Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
-        );
+        let want = Answer::error(75, "init_evaluation", (0, 0, 0), &[]);
+        // applying the function fails Init on every backend before any compilation
+        if op == "Apply" {
+            check_function(dir.path(), &name, &tla, want);
+        } else {
+            check_opaque_function(dir.path(), &name, &tla, SHARED_CFG, want);
+        }
         let name = format!("Shared{op}Next");
         let next = format!(r"x = 0 /\ x' = {value}");
         let tla = shared_model(&name, EMPTY_FUNCTION, "x = 0", &next, "TRUE");

@@ -5,9 +5,9 @@
 
 use serde_json::json;
 
-use crate::evaluation_order::{Answer, Decline, assert_verdict_declined};
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_verdict_declined};
 use crate::membership::{EMPTY_INTERVAL, MIXED};
-use crate::support::{Verdict, assert_verdict};
+use crate::support::{BACKENDS, Verdict, assert_verdict, check_modes};
 
 /// The module `M` checking `Inv == x = 0 /\ inv`, with the constants `a_A` and `u`
 fn spec(inv: &str) -> String {
@@ -257,8 +257,15 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
+    let inv = "[a |-> 0] # [i \\in 2..1 |-> x]";
+    let trace = [json!({"x":"0"})];
+    let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(&two(inv), cfg, &[], backend) {
+            assert_answer(&format!("{inv} on {mode}"), code, &v, &want);
+        }
+    }
     for inv in [
-        "[a |-> 0] # [i \\in 2..1 |-> x]",
         "[a |-> 0] # <<0, 1>>",
         "[i \\in 2..1 |-> x] \\notin {[a |-> 0]}",
         "{[a |-> 0]} # {[i \\in 2..1 |-> 0]}",

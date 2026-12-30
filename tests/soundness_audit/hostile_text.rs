@@ -241,25 +241,31 @@ fn external_records_keep_their_field_names() {
     }
 }
 
+/// TLC prints an environment name that is no identifier as a field like any other. The whole
+/// record is its text for exactly this environment, whose names decide the order
+#[cfg(unix)]
 #[test]
-fn an_invalid_environment_field_only_blocks_the_whole_record() {
+fn an_environment_name_may_be_no_identifier() {
     let dir = tempdir().unwrap();
-    for (expr, exit, prints) in [
-        ("IOEnv.WS_FIELD", 0, json!(["\"value\""])),
+    let [home, path] = ["HOME", "PATH"].map(|name| std::env::var(name).expect(name));
+    let record = format!(
+        r#"[WS_FIELD |-> "value", HOME |-> {home:?}, WARPSPEC_NO_GPU |-> "1", a b |-> "other", WARPSPEC_CODE_CACHE_MAX |-> "0", PATH |-> {path:?}, WS_N |-> "17", CUDA_VISIBLE_DEVICES |-> ""]"#
+    );
+    for (expr, print) in [
+        ("IOEnv.WS_FIELD", "\"value\""),
         (
             r#"IF "WS_N" \in DOMAIN IOEnv THEN atoi(IOEnv.WS_N) ELSE 3"#,
-            0,
-            json!(["17"]),
+            "17",
         ),
-        (r#""a b" \in DOMAIN IOEnv"#, 0, json!(["TRUE"])),
-        ("IOEnv", 1, json!([])),
+        (r#""a b" \in DOMAIN IOEnv"#, "TRUE"),
+        ("IOEnv", record.as_str()),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS IOUtils, TLC\nVARIABLE x\nEnv == IOEnv\nASSUME PrintT({expr})\nInit == x = 0\nNext == UNCHANGED x\n====\n"
         );
         let (spec, cfg) = write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
         for backend in BACKENDS.into_iter().chain(["interp"]) {
-            let out = crate::harness::warpspec(&[
+            let out = isolated_environment(&mut crate::harness::warpspec(&[
                 "check",
                 arg(&spec),
                 arg(&cfg),
@@ -267,23 +273,17 @@ fn an_invalid_environment_field_only_blocks_the_whole_record() {
                 "--cpu-backend",
                 backend,
                 "--json",
-            ])
+            ]))
             .env("a b", "other")
             .env("WS_FIELD", "value")
             .env("WS_N", "17")
             .output()
             .unwrap();
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(exit), "{expr} {backend}: {v}");
-            assert_eq!(v["prints"], prints, "{expr} {backend}: {v}");
-            if exit == 0 {
-                assert_eq!(v["stats"]["distinct"], 1, "{v}");
-                assert_eq!(v["stats"]["generated"], 2, "{v}");
-            } else {
-                assert_eq!(v["result"], "stopped", "{v}");
-                assert_eq!(v["stats"], json!(null), "{v}");
-                assert_eq!(v["trace"], json!(null), "{v}");
-            }
+            assert_eq!(out.status.code(), Some(0), "{expr} {backend}: {v}");
+            assert_eq!(v["prints"], json!([print]), "{expr} {backend}: {v}");
+            assert_eq!(v["stats"]["distinct"], 1, "{v}");
+            assert_eq!(v["stats"]["generated"], 2, "{v}");
         }
     }
 }
@@ -1024,6 +1024,11 @@ fn environment_names_precede_computed_strings() {
                 .output()
                 .unwrap();
             let v = json(&out);
+            if forced(b) && init.starts_with("SetToSeq") {
+                let why = SearchDecline::JavaMethod("SequencesExt!SetToSeq");
+                assert_declined(b, out.status.code(), &v, why);
+                continue;
+            }
             assert_eq!(v["prints"], prints, "{defs} {b}: {v}");
             assert_eq!(out.status.code(), Some(0), "{init} {b}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "{init} {b}: {v}");
@@ -1085,6 +1090,13 @@ fn unknown_environment_order_allows_independent_io_utils_calls() {
                 .output()
                 .unwrap();
             let v = json(&out);
+            if forced(b) && defs.ends_with(r#"IOEnv.WS_FIELD = "works""#) {
+                let why = SearchDecline::Generation(
+                    "startup interned strings in an order the interpreter cannot carry to another machine",
+                );
+                assert_declined(b, out.status.code(), &v, why);
+                continue;
+            }
             assert_eq!(out.status.code(), Some(exit), "{defs} {init} {b}: {v}");
             assert_eq!(v["prints"], json!([]), "{b}: {v}");
             if exit == 1 {
@@ -1669,13 +1681,15 @@ fn search_time_string_order_is_not_lexical() {
             .output()
             .unwrap();
             let v = json(&out);
-            if forced(b) && i != 3 {
-                let method = if i == 1 {
-                    "IOUtils!IOEnv"
-                } else {
-                    "IOUtils!atoi"
+            if forced(b) {
+                let why = match i {
+                    0 | 2 => SearchDecline::JavaMethod("IOUtils!atoi"),
+                    1 => SearchDecline::JavaMethod("IOUtils!IOEnv"),
+                    _ => SearchDecline::Identity(
+                        "TLC's order of names is not known here: compared strings first made during search",
+                    ),
                 };
-                Decline::JavaMethod(method).assert(b, out.status.code(), &v);
+                assert_declined(b, out.status.code(), &v, why);
                 continue;
             }
             assert_eq!(out.status.code(), Some(12), "{i} {b}: {v}");

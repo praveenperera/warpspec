@@ -338,6 +338,44 @@ fn conditional_lazy_sets_with_matching_member_kind_compile() {
     ]);
 }
 
+/// A membership test, `\cap` or `\` on an `IF` whose branches TLC holds differently works on
+/// the branch the state chooses, in that branch's form: a non-set tested against a powerset
+/// errs only where the powerset is chosen, and an operand that `\` never reaches raises nothing
+#[test]
+fn a_conditional_set_keeps_the_form_of_its_chosen_branch() {
+    check_pass_cases(&[
+        (
+            "InChosenPowerset",
+            "{1} \\in (IF x = 0 THEN {} ELSE SUBSET {1})",
+        ),
+        (
+            "NotInChosenEmpty",
+            "1 \\notin (IF x = 1 THEN {} ELSE SUBSET {1})",
+        ),
+        (
+            "DiffChosenEmpty",
+            "({1, 2} \\ (IF x = 0 THEN SUBSET {1} ELSE {})) = {1, 2}",
+        ),
+    ]);
+    check_next_error_cases(&[
+        (
+            "NotInChosenPowerset",
+            "1 \\notin (IF x = 0 THEN {} ELSE SUBSET {1})",
+            75,
+        ),
+        (
+            "DiffChosenPowerset",
+            "({1, 2} \\ (IF x = 1 THEN SUBSET {1} ELSE {})) # {}",
+            75,
+        ),
+        (
+            "DiffChosenNonSet",
+            "({1, 2} \\ (IF x = 0 THEN SUBSET {1} ELSE 3)) = {1, 2}",
+            75,
+        ),
+    ]);
+}
+
 /// A reducible-empty `\cap` or `\` against an unlisted/lazy set (`{} \cap B`, `B \cap {}`,
 /// `(1..0) \cap B`, `{} \ B`, `Blocked \cap Quorums(k)`) short-circuits to TLC's empty
 /// `SetEnumValue`, which is listed and has zero members: membership tests (`\in` / `\notin`)

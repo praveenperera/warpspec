@@ -6,8 +6,8 @@
 \* DOMAIN [[i \in ((0..v) \cup {}) |-> i] EXCEPT ![M] = 3] = 0..v succeeds.
 \* At v = 1, F = F normalizes F into (<<1, 1>> :> 0), so F[<<1, 1, 2>>] stops
 \* evaluating Inv with TLC exit 76.
-\* Both CPU and GPU compilation decline with IdentitySensitive: the EXCEPT
-\* on G depends on whether TLC has normalized its lazy domain.
+\* Startup keeps G lazily, so neither the CPU nor the GPU compiler gets a
+\* snapshot: the EXCEPT on G depends on whether TLC has normalized its domain.
 EXTENDS Integers
 CONSTANT M
 VARIABLE v

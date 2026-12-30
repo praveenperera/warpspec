@@ -926,6 +926,11 @@ impl Bits {
         &self.words
     }
 
+    /// A set of this one's form with the words `words`
+    pub fn replaced(self, words: Vec<StagedVal>) -> Self {
+        Bits { words, ..self }
+    }
+
     /// The set as its register holds it
     pub fn held(self) -> BuildResult<StagedVal> {
         match (self.wide, self.words) {

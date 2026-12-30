@@ -124,6 +124,31 @@ Inv == x # "aa_dropped""#,
     .compiles(End::Pass, (2, 5, 1));
 }
 
+/// `a` grows past what the layout can bound, yet its first values are known, and the key
+/// has to hold them
+#[test]
+fn a_view_holds_the_initial_values_of_a_growing_variable() {
+    let main = r"EXTENDS Integers
+VARIABLES a, b
+Init == a \in 1..60 /\ b = 0
+Next == b < 2 /\ b' = b + 1 /\ a' = IF b = 0 /\ a > 30 THEN a + 100 ELSE a
+Both == <<b, a>>
+Merged == IF b = 0 THEN <<0, a>> ELSE <<b, a % 5>>
+Inv == ~(b = 2 /\ a = 3)";
+    for (view, inv, end, counts) in [
+        ("Both", "", End::Pass, (180, 180, 3)),
+        ("Merged", "", End::Pass, (70, 125, 3)),
+        ("Merged", "\nINVARIANT Inv", violated("Inv"), (68, 123, 3)),
+    ] {
+        case(
+            &format!("ViewGrowing{view}"),
+            main,
+            &format!("CHECK_DEADLOCK FALSE\nVIEW {view}{inv}"),
+        )
+        .compiles(end, counts);
+    }
+}
+
 #[test]
 fn a_view_that_fails_stops_the_check() {
     case(
@@ -337,7 +362,7 @@ Second == x' = 1 \div x
 Next == First \cdot Second",
         "",
     )
-    .declines(End::NextError, (1, 2, 1), Decline::Feature);
+    .compiles(End::NextError, (1, 2, 1));
     case(
         "Composed",
         r"EXTENDS Naturals
@@ -348,7 +373,35 @@ Init == x = 0
 Next == x < 2 /\ (A \cdot A)",
         "CHECK_DEADLOCK FALSE",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
+}
+
+#[test]
+fn a_composition_in_a_property_alone_leaves_its_steps_checked() {
+    let steps = r"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Inc == x' = x + 1
+Dec == x' = x - 1
+";
+    case(
+        "ComposedUnread",
+        &format!(
+            r"{steps}Prop == [][x' > x \/ Inc \cdot Dec]_x
+Next == x < 2 /\ x' = x + 1"
+        ),
+        "CHECK_DEADLOCK FALSE PROPERTY Prop",
+    )
+    .compiles(End::Pass, (3, 3, 3));
+    case(
+        "ComposedStepChecked",
+        &format!(
+            r"{steps}Prop == [][x' > x]_x
+Next == x < 3 /\ (Inc \cdot Inc)"
+        ),
+        "CHECK_DEADLOCK FALSE PROPERTY Prop",
+    )
+    .declines(End::Pass, (3, 5, 3), Decline::Feature);
 }
 
 #[test]

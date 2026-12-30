@@ -12,9 +12,10 @@ use crate::pipeline::analysis::ShapeFrames;
 /// One visible read raises the level of the whole expression, even when
 /// another operand reads a variable through an override
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum StateRead {
+pub(super) enum StateRead {
     None,
     Hidden,
+    /// SANY levels the expression above a constant
     Visible,
 }
 
@@ -29,12 +30,7 @@ impl StateRead {
 }
 
 impl<'a> Spec<'a> {
-    /// Whether evaluating the operand without a state can lose a state read
-    pub(super) fn hidden_state(&mut self, operand: &'a Expr, env: &Env<'a>) -> R<bool> {
-        Ok(self.state_read(operand, env)? == StateRead::Hidden)
-    }
-
-    fn state_read(&mut self, e: &'a Expr, env: &Env<'a>) -> R<StateRead> {
+    pub(super) fn state_read(&mut self, e: &'a Expr, env: &Env<'a>) -> R<StateRead> {
         use ExprKind as E;
         self.charge(1)?;
         let read = match &e.kind {

@@ -101,6 +101,7 @@ impl<'t> Pinned<'t> {
         }
         match ran.outcome() {
             Outcome::Wrong(why) => Some(format!("{name}: {why}")),
+            Outcome::Agrees if !self.compiles && ran.reference.end == End::Refused => None,
             Outcome::Agrees => {
                 let counts = ran
                     .reference
@@ -336,17 +337,38 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
         (shown(values), *bits),
         (vec!["\"a\"".into(), "\"b\"".into()], Width::new(1))
     );
-    let hetero = Case::new(
-        "Hetero",
-        "VARIABLE m\nInit == m = [t |-> \"a\"]\n\
-         Next == m' = IF m.t = \"a\" THEN [t |-> \"b\", v |-> 1] ELSE [t |-> \"a\"]",
-        PLAIN,
-    );
+    let mixed = |name: &str, first: &str, second: &str| {
+        Case::new(
+            name,
+            &format!(
+                "VARIABLE m\nInit == m = [t |-> \"a\"]\n\
+                 Next == m' = IF m.t = \"a\" THEN [t |-> \"b\", v |-> {first}] \
+                              ELSE IF m.t = \"b\" THEN [t |-> \"c\", v |-> {second}] \
+                              ELSE [t |-> \"a\"]"
+            ),
+            PLAIN,
+        )
+    };
+    let rows = mixed("Rows", "1", "2");
+    assert_eq!(decline_for(&rows, GPU), None);
+    let plan = plan_with(rows);
+    let VarRepr::Enum { values, .. } = &var(&plan, "m").repr else {
+        panic!("{:?}", var(&plan, "m").repr);
+    };
     assert_eq!(
-        decline_for(&hetero, GPU).as_ref().map(Decline::from),
+        shown(values),
+        [
+            r#"[t |-> "a"]"#,
+            r#"[t |-> "b", v |-> 1]"#,
+            r#"[t |-> "c", v |-> 2]"#
+        ]
+    );
+    let nested = mixed("Nested", "[x |-> 1]", "[y |-> 1]");
+    assert_eq!(
+        decline_for(&nested, GPU).as_ref().map(Decline::from),
         Some(Decline::Interned)
     );
-    let plan = plan_with(hetero);
+    let plan = plan_with(nested);
     assert!(matches!(var(&plan, "m").repr, VarRepr::Interned));
 }
 

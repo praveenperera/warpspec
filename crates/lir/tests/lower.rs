@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fixtures::{gpu, gpu_module, gpu_probe, gpu_probe_module, module};
-use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
+use warpspec_gen::pipeline::DeclineReason;
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::{ChecksRefusal, Pruned};
 use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit};
@@ -317,39 +317,30 @@ fn assert_inv_error_at_two(report: warpspec_interp::Report) {
 
 /// Neither target can assume TLC normalized the lazy domain before the EXCEPT
 #[test]
-fn normalized_fn_declines_on_both_targets() {
-    use warpspec_interp::{Limits, Options, Stop, check};
+fn normalized_fn_declines_before_either_target() {
+    use warpspec_interp::{CompileDecline, Limits, Options, Verdict, check};
 
-    assert!(matches!(
-        fixtures::try_module("normalized_fn"),
-        Err(LowerError::Declined(
-            DeclineReason::IdentitySensitive { .. }
-        ))
-    ));
-    assert!(matches!(
-        gpu_module("normalized_fn"),
-        Err(DeclineReason::IdentitySensitive { .. })
-    ));
+    assert_eq!(
+        fixtures::startup_decline("normalized_fn"),
+        CompileDecline::OpaqueValue
+    );
 
     // with one worker TLC fails Inv at v = 1 (exit 76, 2 generated, 2 distinct,
-    // depth 2, v = 0 -> 1). The interpreter stops earlier at EXCEPT on M rather
-    // than guess whether TLC has normalized the function before the domain miss
+    // depth 2, v = 0 -> 1).
     let spec = root().join("crates/ptx/fixtures/NormalizedFn.tla");
-    let stop = check(
+    let report = check(
         &spec,
         &spec.with_extension("cfg"),
         &Options::default(),
         Limits::default(),
     )
-    .expect_err("normalization-dependent function application");
-    assert_eq!(
-        stop,
-        Stop::Unsupported(
-            "applying a function TLC may hold unbuilt at M, outside its domain, which \
-             TLC answers by whether it has normalized the function"
-                .into()
-        )
-    );
+    .unwrap();
+    let Verdict::InvariantError { invariant, .. } = &report.verdict else {
+        panic!("{:?}", report.verdict);
+    };
+    let stats = &report.stats;
+    assert_eq!(invariant, "Inv");
+    assert_eq!((stats.generated, stats.distinct, stats.depth), (2, 2, 2));
 }
 
 /// Only the fixed domain can report the invariant error through the GPU ABI

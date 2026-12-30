@@ -27,7 +27,7 @@ use super::entries::{Evaluated, RawEntries, Repeats};
 use super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, Source, lookup,
 };
-use super::sets::{member_frames, ranked_fields};
+use super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
 use super::{
@@ -53,6 +53,16 @@ pub(super) const INIT_LISTED: usize = 1 << 20;
 
 /// TLC's error where no member of a `CHOOSE`'s set satisfies its predicate, the empty set
 /// included
+/// The most keys an update of a function is compared with another at one by one
+const COMPARED_KEYS: usize = 16;
+
+/// What a function has at a key
+enum Made {
+    Value(CoreVal),
+    /// The entry of this function there
+    Entry(CoreVal),
+}
+
 const CHOOSE_NONE: &str = "Attempted to compute the value of an expression of form CHOOSE x \\in S: P, \
                            but no element of S satisfied P";
 
@@ -338,6 +348,9 @@ impl<'a> Spec<'a> {
             }
             Application::Builtin(b, args) if let Some(method) = FoldMethod::of(b) => {
                 self.fold(method, args, env, st, e.id())?
+            }
+            Application::Builtin(BuiltinId::TlcEval, [operand]) => {
+                self.tlc_eval(operand, env, st)?
             }
             // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
             Application::Builtin(b, args) if b.facts().replay() == Replay::ReadRegister => self
@@ -1202,6 +1215,19 @@ impl<'a> Spec<'a> {
         if x == y {
             return Ok(x);
         }
+        match (static_bool(&x), static_bool(&y)) {
+            (Some(true), _) if sorts::of(&y) == Sort::Bool => return Ok(self.connect(false, c, y)),
+            (_, Some(false)) if sorts::of(&x) == Sort::Bool => return Ok(self.connect(true, c, x)),
+            (Some(false), _) if sorts::of(&y) == Sort::Bool => {
+                let not = self.not(c);
+                return Ok(self.connect(true, not, y));
+            }
+            (_, Some(true)) if sorts::of(&x) == Sort::Bool => {
+                let not = self.not(c);
+                return Ok(self.connect(false, not, x));
+            }
+            _ => {}
+        }
         let sort = sorts::join(&sorts::of(&x), &sorts::of(&y));
         if sorts::has_dynamic(&sort) && !self.has_arena() {
             return unsupported("a conditional whose arms have values of different shapes");
@@ -1318,6 +1344,12 @@ impl<'a> Spec<'a> {
             let item = self.comparison_value(b, env, st)?;
             return self.compare_value(x, item, id);
         }
+        if let Some([x, y]) = self.power_bases([a, b], env, st) {
+            let x = self.value(x.0, &x.1, st)?;
+            let y = self.value(y.0, &y.1, st)?;
+            self.compared(&sorts::of(&x), &sorts::of(&y), id, |_| false)?;
+            return self.eq(x, y, id);
+        }
         // TLC evaluates both operands before equality forces a lazy function.
         // forcing happens outside the eager constructor's source wrapper
         let (x, y) = if let Some(c) = self.constructor(a, env)
@@ -1333,7 +1365,8 @@ impl<'a> Spec<'a> {
             let Some(keys) = all_static(&sets) else {
                 return unsupported("lazy function equality with varying domains");
             };
-            let x = self.function_entries(c.binds, c.body, &c.env, st, &keys, self.raising)?;
+            let entry = (TupleWidth::AtLeast, self.raising);
+            let x = self.function_entries(c.binds, c.body, &c.env, st, &keys, entry)?;
             (x, y)
         } else {
             let x = self.value(a, env, st)?;
@@ -1374,6 +1407,18 @@ impl<'a> Spec<'a> {
             s.may_be_unlisted(st, a, env, &x) || s.may_be_unlisted(st, b, env, &y)
         })?;
         self.eq(x, y, id)
+    }
+
+    /// What `SUBSET x` and `SUBSET y` are powersets of. TLC compares two powersets by these
+    /// alone, so neither has to be a set
+    fn power_bases(
+        &mut self,
+        sides: [&'a Expr; 2],
+        env: &Env<'a>,
+        st: &St,
+    ) -> Option<[(&'a Expr, Env<'a>); 2]> {
+        let [a, b] = sides.map(|e| self.inspected(e, env, st).power_base());
+        Some([a?, b?])
     }
 
     /// TLC's `a = b`
@@ -1418,7 +1463,63 @@ impl<'a> Spec<'a> {
                 }
             }
         }
+        if let Some(keys) = self.updated_keys(&a, &b) {
+            let mut same = self.bool(true);
+            for key in keys {
+                let x = self.apply(a.clone(), CoreVal::Static(key.clone()), id)?;
+                let y = self.apply(b.clone(), CoreVal::Static(key), id)?;
+                let here = self.eq(x, y, id)?;
+                same = self.connect(true, same, here);
+            }
+            return Ok(same);
+        }
         Ok(self.bind(CoreExpr::Binary(CoreBinOp::Eq, a, b), Sort::Bool))
+    }
+
+    /// The keys to compare the functions `a` and `b` at, where one of them is an update of a
+    /// function and both have the same few keys, so the entries it left alone need no copy
+    fn updated_keys(&mut self, a: &CoreVal, b: &CoreVal) -> Option<Vec<CanonValue>> {
+        let sort = sorts::of(a);
+        if sort != sorts::of(b)
+            || !matches!(sort, Sort::Function { .. })
+            || sorts::has_dynamic(&sort)
+            || [a, b].iter().all(|f| self.b.entry(f).is_none())
+        {
+            return None;
+        }
+        let keys = self.known_domain(a)?;
+        if self.known_domain(b)? != keys {
+            return None;
+        }
+        members(&keys).filter(|keys| keys.len() <= COMPARED_KEYS)
+    }
+
+    fn known_domain(&mut self, f: &CoreVal) -> Option<CanonValue> {
+        let shape = self.shape(f);
+        let keys = self.shapes.builtin(BuiltinId::Domain, &[shape]);
+        self.shapes.known(keys).cloned()
+    }
+
+    /// The entry of `f` at `key`, a key it has, read past the updates that made it
+    fn made_entry(&self, f: &CoreVal, key: &CanonValue) -> Made {
+        let sort = sorts::of(f);
+        let Sort::Function { range, .. } = &sort else {
+            return Made::Entry(f.clone());
+        };
+        let mut f = f.clone();
+        while let Some(entry) = self.b.entry(&f) {
+            if entry.key == *key {
+                return match sorts::of(&entry.value) == **range {
+                    true => Made::Value(entry.value.clone()),
+                    false => Made::Entry(f),
+                };
+            }
+            if sorts::of(&entry.base) != sort {
+                break;
+            }
+            f = entry.base.clone();
+        }
+        Made::Entry(f)
     }
 
     /// TLC's element-wise equality between a fixed-length tuple `a` and a tuple or sequence `b`,
@@ -1753,6 +1854,23 @@ impl<'a> Spec<'a> {
             }
             self.check_domain(k.clone(), dom, id)?;
         }
+        let total = match &k {
+            CoreVal::Static(key) => {
+                self.shapes.every_row_has(shape, key)
+                    || self
+                        .known_domain(&f)
+                        .and_then(|d| members(&d))
+                        .is_some_and(|d| d.contains(key))
+            }
+            CoreVal::Dynamic(..) => false,
+        };
+        if let (true, CoreVal::Static(key)) = (total, &k) {
+            match self.made_entry(&f, key) {
+                Made::Value(v) => return Ok(v),
+                Made::Entry(base) if base != f => return self.apply(base, k, id),
+                Made::Entry(_) => {}
+            }
+        }
         let sort = match (&fs, &k) {
             (Sort::Variants(rows), CoreVal::Static(n)) => {
                 let Some(name) = static_str(n) else {
@@ -1777,7 +1895,11 @@ impl<'a> Spec<'a> {
         if sorts::has_dynamic(&sort) && !self.has_arena() {
             return unsupported("an application whose value has different shapes");
         }
-        Ok(self.bind(CoreExpr::Binary(CoreBinOp::Apply, f, k), sort))
+        let entry = CoreExpr::Binary(CoreBinOp::Apply, f, k);
+        Ok(match total {
+            true => self.bind_total(entry, sort),
+            false => self.bind(entry, sort),
+        })
     }
 
     /// The target control extends through constructor bounds but ends before the key
@@ -2170,6 +2292,7 @@ impl<'a> Spec<'a> {
         };
         let f = if graph == Some(GraphKeys::Mixed)
             && matches!(sorts::of(&f), Sort::Function { .. })
+            && sorts::of(k) != Sort::Int
             && self.empty_function(&f).is_none()
         {
             let dom = self.domain(f.clone(), id)?;
@@ -2244,24 +2367,29 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
+        // no form of an empty function has an integer key, and none fails on one: a record has
+        // at least one field
+        if f_kind == GraphKeys::Mixed
+            && sorts::of(k) == Sort::Int
+            && self.empty_function(&f) == Some(true)
+        {
+            return Ok(f);
+        }
         if f_kind == GraphKeys::Mixed {
             let compatible = match sorts::of(&f) {
-                Sort::Seq(_) | Sort::Tuple(_) => {
-                    let empty = matches!(&f, CoreVal::Static(g) if matches!(g.node(), Node::Seq(xs) if xs.is_empty()));
-                    sorts::of(k) == Sort::Int && !empty
-                }
+                Sort::Seq(_) | Sort::Tuple(_) => sorts::of(k) == Sort::Int,
                 Sort::Record(_) | Sort::Variants(_) => sorts::of(k) == Sort::Str,
                 Sort::Function { dom, .. } => {
                     self.keyed_alike(k, &dom) && self.empty_function(&f) != Some(true)
                 }
+                Sort::Dynamic => sorts::of(k) == Sort::Int && self.has_arena(),
                 Sort::Bottom
                 | Sort::Bool
                 | Sort::Int
                 | Sort::Str
                 | Sort::Model
                 | Sort::Symbol
-                | Sort::Set(_)
-                | Sort::Dynamic => false,
+                | Sort::Set(_) => false,
             };
             if !compatible {
                 return mixed(
@@ -2648,6 +2776,11 @@ impl<'a> Spec<'a> {
             return Ok(self.bool(forall));
         }
         let Some(statics) = statics else {
+            if let ([bind], [Domain::Set(base)]) = (binds, domains.as_slice())
+                && let Some(v) = self.static_quantifier(forall, (base, bind, body), env, st, id)?
+            {
+                return Ok(v);
+            }
             return self.quant_loop(forall, (binds, domains), body, env, st, id);
         };
         let mut acc = self.bool(forall);
@@ -2751,7 +2884,8 @@ impl<'a> Spec<'a> {
                 // TLC tests the members only up to the first that holds, so a test of the
                 // others must do nothing it could show
                 self.order_free(false, id, |s| {
-                    s.collect_set(Collect::Filter, (binds, vec![domain]), body, env, st, id)
+                    let filter = (Collect::Filter, TupleWidth::Exact);
+                    s.collect_set(filter, (binds, vec![domain]), body, env, st, id)
                 })?
             };
             if let CoreVal::Static(c) = &chosen {
@@ -2829,6 +2963,7 @@ impl<'a> Spec<'a> {
         // TLC adds a member per context to a growing vector before it normalizes them,
         // which -maxSetSize bounds even where the normalized set is small
         let listed = self.listed_contexts(st, binds, &sets, env, id)?;
+        let map = (Collect::Map, TupleWidth::Exact);
         let exact = binds
             .iter()
             .all(|b| self.form(st, &b.set, env).lists_canonically());
@@ -2839,8 +2974,7 @@ impl<'a> Spec<'a> {
                 && !self.facts.effects.at(body.id()).any()
             {
                 let first = self.b.sites().len();
-                let result =
-                    self.collect_set(Collect::Map, (binds, sets.clone()), body, env, st, id)?;
+                let result = self.collect_set(map, (binds, sets.clone()), body, env, st, id)?;
                 if self.b.sites().len() == first {
                     // A total map appends once per input, including duplicates.
                     let n = self.set_count(domain, id)?;
@@ -2854,7 +2988,7 @@ impl<'a> Spec<'a> {
                 return Ok(Evaluated::bounded(result, listed));
             }
             self.lists(listed, id)?;
-            let result = self.collect_set(Collect::Map, (binds, sets), body, env, st, id)?;
+            let result = self.collect_set(map, (binds, sets), body, env, st, id)?;
             return Ok(Evaluated::bounded(result, listed));
         };
         let ctxs = self.contexts(&statics)?;
@@ -2894,7 +3028,9 @@ impl<'a> Spec<'a> {
             env,
             st,
         );
-        let raising = if constructor.builds(self.target) {
+        let builds = constructor.builds(self.target);
+        let width = TupleWidth::of_constructor(builds);
+        let raising = if builds {
             self.raising.source_demoted()
         } else {
             self.raising.entry()
@@ -2937,7 +3073,7 @@ impl<'a> Spec<'a> {
         // The canonical empty graph is a sequence. A multi-argument lambda
         // never is, even after conversion, and EXCEPT still checks its arity.
         if binds.len() > 1
-            && !constructor.builds(self.target)
+            && !builds
             && binds.iter().zip(&sets).any(|(b, set)| match set {
                 CoreVal::Static(s) => matches!(s.node(), Node::Set(xs) if xs.is_empty()),
                 CoreVal::Dynamic(..) => {
@@ -2949,11 +3085,11 @@ impl<'a> Spec<'a> {
         }
         let Some(statics) = all_static(&sets) else {
             let ([_], [domain]) = (binds, sets.as_slice()) else {
-                return self.merged_cons(binds, sets, body, env, st, e.id());
+                return self.merged_cons(binds, sets, body, env, st, (width, e.id()));
             };
-            return self.varying_cons(binds, domain.clone(), body, env, st, e.id());
+            return self.varying_cons(binds, domain.clone(), body, env, st, (width, e.id()));
         };
-        self.function_entries(binds, body, env, st, &statics, raising)
+        self.function_entries(binds, body, env, st, &statics, (width, raising))
     }
 
     fn function_entries(
@@ -2963,14 +3099,14 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         statics: &[CanonValue],
-        raising: super::Raising,
+        (width, raising): (TupleWidth, super::Raising),
     ) -> R<CoreVal> {
         let id = Some(body.id());
         let mut keyed: Vec<(CanonValue, CoreVal)> = Vec::new();
         let base = self.entries;
         let mut total = Some(0u64);
         for ctx in self.contexts(statics)? {
-            let benv = self.bind_context(binds, &ctx, env, id)?;
+            let benv = self.raising(raising, |s| s.bind_walked(binds, &ctx, width, env, id))?;
             let key = match <[CanonValue; 1]>::try_from(ctx) {
                 Ok([k]) => k,
                 // several bounds key the function by the tuple of their members
@@ -3004,7 +3140,7 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        at: ExprId,
+        (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
         if self.input.request.target().is_gpu() {
             return unsupported("a GPU target: a function built a key at a time");
@@ -3019,7 +3155,7 @@ impl<'a> Spec<'a> {
             .unwrap_or_default();
         let sort = (keys.iter().map(sorts::of_value)).fold(member, |s, k| sorts::join(&s, &k));
         if keys.is_empty() || !comparable(&sort, &sort, self.types) {
-            return self.merged_cons(binds, vec![domain], body, env, st, at);
+            return self.merged_cons(binds, vec![domain], body, env, st, (width, at));
         }
         self.charge(keys.len())?;
         let keys = self.op(self.tree.set(keys), id)?;
@@ -3034,7 +3170,9 @@ impl<'a> Spec<'a> {
             acc = self.cond(
                 has,
                 |s| {
-                    let benv = s.bind_context(binds, std::slice::from_ref(&key), env, id)?;
+                    let benv = s.raising(s.raising.entry(), |s| {
+                        s.bind_walked(binds, std::slice::from_ref(&key), width, env, id)
+                    })?;
                     let v = s.built_entry(body, &benv, st)?;
                     s.insert(acc, key, v, &sort)
                 },
@@ -3054,7 +3192,7 @@ impl<'a> Spec<'a> {
         body: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        at: ExprId,
+        (width, at): (TupleWidth, ExprId),
     ) -> R<CoreVal> {
         let id = Some(at);
         if !self.has_arena() {
@@ -3063,7 +3201,9 @@ impl<'a> Spec<'a> {
         let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
         let seed = self.make_seq(Vec::new(), id)?;
         self.fold_loop(seed, FoldSource::Members(plan), id, |s, acc| {
-            let inner = s.bind_members(binds, members.clone(), env, id)?;
+            let inner = s.raising(s.raising.entry(), |s| {
+                s.bind_loop(binds, members.clone(), width, env, id)
+            })?;
             let v = s.built_entry(body, &inner, st)?;
             let key = match members.as_slice() {
                 [k] => k.clone(),
