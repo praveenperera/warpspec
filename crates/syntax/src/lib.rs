@@ -23,14 +23,14 @@ mod ops;
 mod parser;
 pub mod resolved;
 mod sema;
+mod snapshot;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub use diag::{Diagnostic, Phase, Range};
-pub use sema::load::{
-    SourceFile, resolved_paths, searched_paths, searched_paths_with, standard_source,
-};
+pub use sema::load::{SourceFile, standard_source};
+pub use snapshot::{ReadError, ReadPolicy, Snapshot, is_rereadable};
 
 /// Parses the text of one module (and any modules nested in it) into a syntax tree
 ///
@@ -41,46 +41,23 @@ pub fn parse(module: &str, src: &str) -> Result<ast::Module, Diagnostic> {
         .map_err(|err| Diagnostic::new(err.phase, module.to_owned(), err.range, err.message))
 }
 
-/// The names TLC interns for the spec in `path`, in the order it interns them, which is the
-/// order it sorts strings and model values in, and so a record's fields. SANY's built-in
-/// operators' names come first, then the operator symbols its parser knows. Then come the
-/// tokens of each file, identifiers, keywords, operator symbols, numbers and punctuation
-/// alike, in the order SANY parses the files; TLC loads `_TLCTrace` and the modules it extends
-/// with every spec, as though the root module extended it last. Then comes the name SANY
-/// gives a LAMBDA as its semantic pass starts, and then the string values of each file as
-/// that pass creates them, dependencies first and the root module last. TLC's Java record
-/// keys follow, keeping any earlier ranks from the spec. Comments and text
-/// outside a file's modules are skipped, and a name is listed at each use; empty when the spec
-/// does not load
-pub fn tlc_interned_names(path: &Path, library: &Library) -> Vec<String> {
-    tlc_interned_names_with_spec_te(path, library, true)
+/// [`Snapshot::tlc_interned_names`] of the spec in `path`, read once for this list alone, with
+/// `_TLCTrace` loaded as TLC does by default
+pub fn tlc_interned_names(path: &Path, library: &Library) -> Result<Vec<String>, Vec<Diagnostic>> {
+    Snapshot::new(path, ReadPolicy::Any).tlc_interned_names(library, true)
 }
 
-/// The modules TLC loads for the spec in `path` as it processes the cfg, in the order SANY
-/// analyzes them: those the root module reaches and, with `generate_spec_te`, `_TLCTrace` and
-/// the modules it reaches, which TLC loads to write a trace (`-noGenerateSpecTE`, `-noTE`,
-/// `-tool` and `-continue` turn that off). A module loaded only beside the root, such as the
-/// generated `_POSSIBLE` module's, is not among them. A spec that does not load gives the
-/// loader's diagnostics
+/// [`Snapshot::tlc_loaded_modules`] of the spec in `path`, read once for this list alone
 pub fn tlc_loaded_modules(
     path: &Path,
     library: &Library,
     generate_spec_te: bool,
 ) -> Result<Vec<String>, Vec<Diagnostic>> {
-    let files = sema::load::load_for_tlc_with(path, library, generate_spec_te)?;
-    Ok(files.iter().map(|f| f.name.to_string()).collect())
+    Snapshot::new(path, ReadPolicy::Any).tlc_loaded_modules(library, generate_spec_te)
 }
 
-/// Like [`tlc_interned_names`], controlling whether TLC loads `_TLCTrace` and its extensions
-/// (`generate_spec_te = false` matches `-noGenerateSpecTE` / `-noTE` / `-tool` / `-continue`)
-pub fn tlc_interned_names_with_spec_te(
-    path: &Path,
-    library: &Library,
-    generate_spec_te: bool,
-) -> Vec<String> {
-    let Ok(files) = sema::load::load_for_tlc_with(path, library, generate_spec_te) else {
-        return Vec::new();
-    };
+/// The names TLC interns as it loads `files`, in the order it interns them
+fn interned_names(files: &[SourceFile]) -> Vec<String> {
     let lexed: Vec<(usize, Vec<String>, Vec<String>)> = files
         .iter()
         .map(|f| {
@@ -604,8 +581,6 @@ pub struct Checked {
     /// pay the exponential expansion cost of SANY's XML dump unless a caller asks for it
     dump: std::sync::OnceLock<Vec<String>>,
     sources: Vec<SourceFile>,
-    /// Candidate `.tla` paths probed and observed absent while resolving `sources`
-    absent_files: Vec<PathBuf>,
     /// The semantic graph and each file's module node in analysis order, when accepted
     resolved: Option<(sema::graph::Graph, Vec<sema::graph::NodeId>)>,
 }
@@ -653,15 +628,10 @@ impl Checked {
     pub fn sources(&self) -> &[SourceFile] {
         &self.sources
     }
-
-    /// Candidate `.tla` paths the loader probed in search directories and observed absent while
-    /// resolving [`Self::sources`]; empty when loading failed
-    pub fn absent_files(&self) -> &[PathBuf] {
-        &self.absent_files
-    }
 }
 
-/// Parses and checks the module in `path` and every module it extends or instantiates
+/// Parses and checks the module in `path` and every module it extends or instantiates, reading
+/// each file once
 pub fn check_file(path: &Path, library: &Library) -> Checked {
-    sema::check(path, library)
+    Snapshot::new(path, ReadPolicy::Any).check(library)
 }

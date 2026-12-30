@@ -14,10 +14,12 @@ use warpspec_sema::shadow::{
     JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, is_java_bundled,
     modified_java_bundled_in, source_only_copy,
 };
-use warpspec_sema::{LoadedModules, PlanError, SpecProcessor};
+use warpspec_sema::{LoadedModules, PlanError, SpecProcessor, TLC_TRACE_MODULE};
 use warpspec_syntax::cfg;
 use warpspec_syntax::lower::{self, Ast, Def, Module};
-use warpspec_syntax::{Library, SearchDir, check_file, same_module_text};
+use warpspec_syntax::{
+    Checked, Diagnostic, Library, ReadPolicy, SearchDir, Snapshot, same_module_text,
+};
 
 use super::apart::{Apart, record_apart};
 use super::let_instances::expand_let_instances;
@@ -58,23 +60,190 @@ impl Options {
     }
 }
 
-/// Loads the spec `spec` under the cfg `cfg` for `mode`
-pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
-    let cfg_name = cfg_path.display().to_string();
-    let cfg_text = std::fs::read_to_string(cfg_path).map_err(|e| {
-        Stop::ConfigFile(
-            cfg::ErrorKind::Unreadable,
-            format!("cannot read {cfg_name}: {e}"),
+/// Everything startup takes from the file system for one spec and cfg. Each file is read at
+/// most once, so all startup derives from the sources describes one text of each, and the
+/// snapshot knows every path that text depended on
+struct Inputs {
+    cfg: cfg::Config,
+    cfg_text: String,
+    snapshot: Snapshot,
+    /// The spec with every module startup loads for it
+    checked: Checked,
+    /// Where the spec's own imports resolve, `-postCondition` modules beside it
+    spec_library: Library,
+    /// `spec_library` with the module of the cfg's `_POSSIBLE` predicates, if it has any
+    library: Library,
+}
+
+impl Inputs {
+    fn read(spec: &Path, cfg_path: &Path, opts: &Options, policy: ReadPolicy) -> L<Self> {
+        let cfg_name = cfg_path.display().to_string();
+        let unreadable = |message| Stop::ConfigFile(cfg::ErrorKind::Unreadable, message);
+        let cfg_bytes = policy
+            .read(cfg_path)
+            .map_err(|e| unreadable(e.to_string()))?;
+        let cfg_text = String::from_utf8(cfg_bytes).map_err(|_| {
+            unreadable(format!(
+                "cannot read {cfg_name}: stream did not contain valid UTF-8"
+            ))
+        })?;
+        let cfg =
+            cfg::parse_with_range(&cfg_name, &cfg_text, opts.integers.range()).map_err(|d| {
+                match cfg::out_of_range_numeral(&d.diagnostic) {
+                    Some(n) => numeral_error(opts.integers, n, crate::NumeralSite::Cfg),
+                    None => Stop::ConfigFile(d.kind, d.to_string()),
+                }
+            })?;
+        let spec_library = opts.library();
+        // TLC parses the module it builds for the cfg's _POSSIBLE predicates after the spec,
+        // extending the root module and `_Possible`, whose operators wrap them
+        let library = match cfg.possible.is_empty() {
+            true => spec_library.clone(),
+            false => spec_library.clone().beside(POSSIBLE_MODULE),
+        };
+        // load the trace dependency in the same graph, but do not extend it into the root
+        let graph = if opts.generate_spec_te {
+            library.clone().beside(TLC_TRACE_MODULE)
+        } else {
+            library.clone()
+        };
+        let snapshot = Snapshot::new(spec, policy);
+        let checked = snapshot.check(&graph);
+        Ok(Self {
+            cfg,
+            cfg_text,
+            snapshot,
+            checked,
+            spec_library,
+            library,
+        })
+    }
+
+    fn rejected(errors: &[Diagnostic]) -> Stop {
+        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        Stop::Spec(SpecError::Written(errors.join("\n")))
+    }
+
+    /// Refuses a local Java class or trace module that TLC would load in place of the operators
+    /// the interpreter computes, and gives the paths where a class would have been found
+    fn absent_overrides(&self, opts: &Options) -> L<Vec<PathBuf>> {
+        let mut search_dirs: Vec<PathBuf> = opts.lib_first.clone();
+        if let Some(dir) = self.snapshot.root().parent() {
+            search_dirs.push(dir.to_path_buf());
+        }
+        search_dirs.extend(opts.libs.iter().cloned());
+        let absent = warpspec_sema::check_user_module_overrides(
+            self.checked.sources(),
+            &search_dirs,
         )
-    })?;
-    load_inner(spec, &cfg_name, &cfg_text, opts, mode)
+        .map_err(|(module, class_path)| {
+            unsupported(format!(
+                "local Java module override {} overrides module {module}, which the interpreter does not execute",
+                class_path.display()
+            ))
+        })?;
+        if opts.generate_spec_te
+            && let Some(path) = warpspec_sema::shadowed_tlc_trace(self.checked.sources())
+        {
+            return Err(unsupported(format!(
+                "local copy {} shadows built-in {TLC_TRACE_MODULE}, which TLC loads implicitly at startup; remove it, keep it unmodified, or pass -noGenerateSpecTE",
+                path.display()
+            )));
+        }
+        Ok(absent)
+    }
+
+    /// The modules TLC processes the cfg against, those it loads to write a trace included
+    fn load_order(&self, library: &Library, opts: &Options) -> L<Vec<String>> {
+        self.snapshot
+            .tlc_loaded_modules(library, opts.generate_spec_te)
+            .map_err(|errors| Self::rejected(&errors))
+    }
+
+    /// The modules of the spec, and those only a `-postCondition` loads, which the spec cannot
+    /// name
+    fn loaded_modules(&self, opts: &Options) -> L<(Vec<String>, HashSet<String>)> {
+        let loaded = self.load_order(&self.spec_library, opts)?;
+        if self.spec_library.beside_root().is_empty() {
+            return Ok((loaded, HashSet::new()));
+        }
+        let of_spec = self.load_order(&opts.base_library(), opts)?;
+        let option_only = loaded
+            .iter()
+            .filter(|m| !of_spec.contains(m) && !STANDARD.contains(&m.as_str()))
+            .cloned()
+            .collect();
+        Ok((loaded, option_only))
+    }
+
+    /// The spec's names in the order TLC interns them
+    fn interned_names(&self, opts: &Options) -> L<Vec<String>> {
+        let of = |library| {
+            self.snapshot
+                .tlc_interned_names(library, opts.generate_spec_te)
+                .map_err(|errors| Self::rejected(&errors))
+        };
+        // TLC parses and interns the spec's tokens and string literals before
+        // `SpecProcessor.processConfigPossible` loads `_Possible`, so `_Possible`'s names must
+        // come after the spec's own interned strings
+        let mut names = of(&self.spec_library)?;
+        if !self.cfg.possible.is_empty() {
+            names.extend(of(&self.library)?);
+        }
+        Ok(names)
+    }
+
+    /// What startup has depended on so far, with `absent_overrides` where it looked for classes
+    fn source_deps(&self, absent_overrides: Vec<PathBuf>) -> super::SourceDeps {
+        let (mut root_bytes, mut files) = (Vec::new(), Vec::new());
+        for (path, bytes) in self.snapshot.files() {
+            if path == self.snapshot.root() {
+                root_bytes = bytes;
+            } else {
+                files.push((path, bytes));
+            }
+        }
+        let mut absent_paths = self.snapshot.absent();
+        absent_paths.extend(absent_overrides);
+        absent_paths.sort();
+        absent_paths.dedup();
+        super::SourceDeps {
+            root_bytes,
+            cfg_bytes: self.cfg_text.as_bytes().to_vec(),
+            files,
+            absent_paths,
+        }
+    }
+}
+
+impl super::SourceDeps {
+    /// What startup of `spec` under `cfg` with `opts` would depend on, reading only the files
+    /// `policy` allows. It resolves modules as startup itself does, so two equal answers mean
+    /// two startups that load the same text
+    pub fn read(spec: &Path, cfg: &Path, opts: &Options, policy: ReadPolicy) -> L<Self> {
+        let inputs = Inputs::read(spec, cfg, opts, policy)?;
+        if !inputs.checked.accepted() {
+            return Err(Inputs::rejected(inputs.checked.errors()));
+        }
+        let absent_overrides = inputs.absent_overrides(opts)?;
+        inputs.loaded_modules(opts)?;
+        inputs.interned_names(opts)?;
+        Ok(inputs.source_deps(absent_overrides))
+    }
+
+    /// The recorded files as a snapshot of `spec`, which reads nothing
+    pub fn snapshot(&self, spec: &Path) -> Snapshot {
+        let files = self.files.iter().map(|(p, b)| (p.as_path(), b.as_slice()));
+        Snapshot::recorded(
+            spec,
+            files.chain(std::iter::once((spec, self.root_bytes.as_slice()))),
+        )
+    }
 }
 
 /// The parsed syntax trees of the modules `checked` loaded beyond the standard ones, and of
 /// the modules nested in them, by name
-fn parsed_modules(
-    checked: &warpspec_syntax::Checked,
-) -> HashMap<String, Rc<warpspec_syntax::ast::Module>> {
+fn parsed_modules(checked: &Checked) -> HashMap<String, Rc<warpspec_syntax::ast::Module>> {
     fn add(
         m: &Rc<warpspec_syntax::ast::Module>,
         out: &mut HashMap<String, Rc<warpspec_syntax::ast::Module>>,
@@ -93,37 +262,13 @@ fn parsed_modules(
     out
 }
 
-fn load_inner(
-    spec: &Path,
-    cfg_name: &str,
-    cfg_text: &str,
-    opts: &Options,
-    mode: LoadMode,
-) -> L<Program> {
-    let cfg = cfg::parse_with_range(cfg_name, cfg_text, opts.integers.range()).map_err(|d| {
-        match cfg::out_of_range_numeral(&d.diagnostic) {
-            Some(n) => numeral_error(opts.integers, n, crate::NumeralSite::Cfg),
-            None => Stop::ConfigFile(d.kind, d.to_string()),
-        }
-    })?;
-    let spec_library = opts.library();
-    let option_modules = spec_library.beside_root();
-    // TLC parses the module it builds for the cfg's _POSSIBLE predicates after the spec,
-    // extending the root module and `_Possible`, whose operators wrap them
-    let library = match cfg.possible.is_empty() {
-        true => spec_library.clone(),
-        false => spec_library.clone().beside(POSSIBLE_MODULE),
-    };
-    // load the trace dependency in the same graph, but do not extend it into the root
-    let graph = if opts.generate_spec_te {
-        library.clone().beside("_TLCTrace")
-    } else {
-        library.clone()
-    };
-    let checked = check_file(spec, &graph);
+/// Loads the spec `spec` under the cfg `cfg_path` for `mode`
+pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
+    let inputs = Inputs::read(spec, cfg_path, opts, ReadPolicy::Any)?;
+    let (cfg, checked) = (&inputs.cfg, &inputs.checked);
+    let option_modules = inputs.spec_library.beside_root();
     if !checked.accepted() {
-        let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
-        return Err(Stop::Spec(SpecError::Written(errors.join("\n"))));
+        return Err(Inputs::rejected(checked.errors()));
     }
     // standard and proof modules follow the same shared rule as `warpspec-gen` (`Loaded::of`):
     // unmodified copies (per `same_module_text`) are built-in, local proof modules holding only
@@ -169,39 +314,7 @@ fn load_inner(
             warpspec_sema::OVERRIDES_PROPERTY,
         )));
     }
-    let (absent_overrides, tlc_trace_probed) = {
-        let mut search_dirs: Vec<PathBuf> = opts.lib_first.clone();
-        if let Some(dir) = spec.parent() {
-            search_dirs.push(dir.to_path_buf());
-        }
-        search_dirs.extend(opts.libs.iter().cloned());
-        let absent_overrides = match warpspec_sema::check_user_module_overrides(
-            checked.sources(),
-            &search_dirs,
-        ) {
-            Ok(paths) => paths,
-            Err((module, class_path)) => {
-                return Err(unsupported(format!(
-                    "local Java module override {} overrides module {module}, which the interpreter does not execute",
-                    class_path.display()
-                )));
-            }
-        };
-        let tlc_trace_probed = if opts.generate_spec_te {
-            match warpspec_sema::check_tlc_trace_shadows(checked.sources(), &search_dirs) {
-                Ok(probed) => probed,
-                Err((module, path)) => {
-                    return Err(unsupported(format!(
-                        "local copy {} shadows built-in {module}, which TLC loads implicitly at startup; remove it, keep it unmodified, or pass -noGenerateSpecTE",
-                        path.display()
-                    )));
-                }
-            }
-        } else {
-            warpspec_sema::ProbedPaths::default()
-        };
-        (absent_overrides, tlc_trace_probed)
-    };
+    let absent_overrides = inputs.absent_overrides(opts)?;
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
     let mut selections = lower::Selections::default();
@@ -267,28 +380,7 @@ fn load_inner(
         PlanError::Config(m) => config(ConfigFault::General, m),
         PlanError::Refusal(m) => unsupported(m.to_string()),
     };
-    // the modules TLC processes the cfg against, those it loads to write a trace included
-    let load_order = |library: &Library| {
-        warpspec_syntax::tlc_loaded_modules(spec, library, opts.generate_spec_te).map_err(
-            |errors| {
-                let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
-                Stop::Spec(SpecError::Written(errors.join("\n")))
-            },
-        )
-    };
-    let loaded = load_order(&spec_library)?;
-    // the modules only a `-postCondition` loads, which the spec cannot name
-    let option_only: HashSet<String> = match option_modules.is_empty() {
-        true => HashSet::new(),
-        false => {
-            let of_spec = load_order(&opts.base_library())?;
-            loaded
-                .iter()
-                .filter(|m| !of_spec.contains(m) && !STANDARD.contains(&m.as_str()))
-                .cloned()
-                .collect()
-        }
-    };
+    let (loaded, option_only) = inputs.loaded_modules(opts)?;
     let clashes = locals::Clashes::of(&sources, checked.root(), &option_only);
     let resolved = checked
         .spec()
@@ -296,7 +388,7 @@ fn load_inner(
     let sany = LoadedModules::of(&resolved, &loaded).map_err(plan_error)?;
     let plan =
         SpecProcessor::plan(sany, &lowered.base, &lowered.scoped_values).map_err(plan_error)?;
-    let parsed = parsed_modules(&checked);
+    let parsed = parsed_modules(checked);
     let bindings = bindings::Bindings::new(&scopes, &plan, &option_only);
     let mut scope = LoadScope {
         bindings: &bindings,
@@ -359,32 +451,11 @@ fn load_inner(
     let substitutions = scope.substitutions;
     let locals = local_names(&sources, checked.root());
 
-    let interner = {
-        // TLC parses and interns the spec's tokens and string literals before
-        // `SpecProcessor.processConfigPossible` loads `_Possible`, so `_Possible`'s
-        // names must come after the spec's own interned strings
-        let spec_names = warpspec_syntax::tlc_interned_names_with_spec_te(
-            spec,
-            &spec_library,
-            opts.generate_spec_te,
-        );
-        let possible_names = (!cfg.possible.is_empty())
-            .then(|| {
-                warpspec_syntax::tlc_interned_names_with_spec_te(
-                    spec,
-                    &library,
-                    opts.generate_spec_te,
-                )
-            })
+    let interner = Interner::with_order(
+        cfg_names(cfg)
             .into_iter()
-            .flatten();
-        Interner::with_order(
-            cfg_names(&cfg)
-                .into_iter()
-                .chain(spec_names)
-                .chain(possible_names),
-        )
-    };
+            .chain(inputs.interned_names(opts)?),
+    );
     let fresh = unkept_modules(&sources);
     let standard = StandardScope {
         library: checked
@@ -415,65 +486,20 @@ fn load_inner(
     )?;
     let mut limit = Budget::outside_eval(opts.integers);
     limit.max_set_size = opts.max_set_size;
-    loader.cfg_faults.oversized = super::CfgFaults::oversized(&cfg, limit);
+    loader.cfg_faults.oversized = super::CfgFaults::oversized(cfg, limit);
     loader.bind_scopes(&apart);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
-    loader.sany_levels = sany_levels(&checked);
+    loader.sany_levels = sany_levels(checked);
     loader.substitutions = substitutions;
     loader.parsed = parsed;
-    let mut program = loader.finish(&cfg, opts, mode, &fresh, &bindings)?;
+    let mut program = loader.finish(cfg, opts, mode, &fresh, &bindings)?;
     program.modules = checked
         .sources()
         .iter()
         .filter_map(|f| f.path.clone())
         .collect();
-    program.source_deps = collect_source_deps(
-        spec,
-        cfg_text.as_bytes(),
-        &checked,
-        absent_overrides,
-        tlc_trace_probed,
-    );
+    program.source_deps = inputs.source_deps(absent_overrides);
     Ok(program)
-}
-
-/// Builds the exact filesystem dependency set from the files and probed paths recorded by the
-/// loader and shadowing checks
-fn collect_source_deps(
-    spec: &Path,
-    cfg_bytes: &[u8],
-    checked: &warpspec_syntax::Checked,
-    absent_overrides: Vec<PathBuf>,
-    tlc_trace_probed: warpspec_sema::ProbedPaths,
-) -> super::SourceDeps {
-    let mut root_bytes = Vec::new();
-    let mut files = std::collections::BTreeMap::new();
-    for source in checked.sources() {
-        if source.parsed == 0 {
-            root_bytes = source.text.as_bytes().to_vec();
-        } else if let Some(path) = &source.path
-            && path != spec
-        {
-            files
-                .entry(path.clone())
-                .or_insert_with(|| source.text.as_bytes().to_vec());
-        }
-    }
-    for (path, bytes) in tlc_trace_probed.read_files {
-        if path != spec {
-            files.entry(path).or_insert(bytes);
-        }
-    }
-    let mut absent_paths = BTreeSet::new();
-    absent_paths.extend(checked.absent_files().iter().cloned());
-    absent_paths.extend(absent_overrides);
-    absent_paths.extend(tlc_trace_probed.absent_paths);
-    super::SourceDeps {
-        root_bytes,
-        cfg_bytes: cfg_bytes.to_vec(),
-        files: files.into_iter().collect(),
-        absent_paths: absent_paths.into_iter().collect(),
-    }
 }
 
 fn numeral_error(policy: crate::IntegerPolicy, numeral: &str, site: crate::NumeralSite) -> Stop {
@@ -775,4 +801,76 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
     expand_let_instances(scope, &mut m);
     out.push(m);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::SourceDeps;
+    use super::*;
+
+    #[test]
+    fn reading_apart_from_startup_finds_what_startup_depends_on() {
+        let dir = std::env::temp_dir().join(format!("warpspec-source-deps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (spec, cfg) = (dir.join("M.tla"), dir.join("M.cfg"));
+        let write = |name: &str, body: &str| {
+            let text = format!("---- MODULE {name} ----\n{body}\n====\n");
+            std::fs::write(dir.join(format!("{name}.tla")), &text).unwrap();
+            text
+        };
+        let root = write(
+            "M",
+            "EXTENDS Dep\nVARIABLE x\nInit == x = K\nNext == x' = x\nP == x = K",
+        );
+        let dep = write("Dep", "K == 0");
+        let post = write("Post", "Passed == TRUE");
+        for (possible, generate_spec_te, post_condition) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let case = format!("{possible} {generate_spec_te} {post_condition}");
+            let cfg_text = match possible {
+                true => "INIT Init\nNEXT Next\n_POSSIBLE P\n",
+                false => "INIT Init\nNEXT Next\n",
+            };
+            std::fs::write(&cfg, cfg_text).unwrap();
+            let mut opts = Options {
+                generate_spec_te,
+                ..Options::default()
+            };
+            if post_condition {
+                opts.command_checks
+                    .push(crate::diag::CommandCheck::Postcondition {
+                        module: "Post".into(),
+                        operator: "Passed".into(),
+                    });
+            }
+            let program = load(&spec, &cfg, &opts, LoadMode::Bfs).unwrap();
+            let deps = &program.source_deps;
+            assert_eq!(
+                &SourceDeps::read(&spec, &cfg, &opts, ReadPolicy::RereadableOnly).unwrap(),
+                deps,
+                "{case}"
+            );
+            assert_eq!(deps.root_bytes, root.as_bytes(), "{case}");
+            assert_eq!(deps.cfg_bytes, cfg_text.as_bytes(), "{case}");
+            let mut files = vec![(dir.join("Dep.tla"), dep.clone().into_bytes())];
+            if post_condition {
+                files.push((dir.join("Post.tla"), post.clone().into_bytes()));
+            }
+            assert_eq!(deps.files, files, "{case}");
+            let absent = |name: &str| deps.absent_paths.contains(&dir.join(name));
+            assert_eq!(absent("_Possible.tla"), possible, "{case}");
+            assert_eq!(absent("_TLCTrace.tla"), generate_spec_te, "{case}");
+            assert_eq!(absent("Post.class"), post_condition, "{case}");
+            assert!(absent("M.class") && absent("Dep.class"), "{case}");
+            // the recorded text loads again with no file read
+            let again = deps.snapshot(&spec).check(&opts.library());
+            assert!(again.accepted(), "{case}: {:?}", again.errors());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

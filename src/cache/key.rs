@@ -1,9 +1,9 @@
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Result, eyre};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::path::Path;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, CompiledPackage};
-use warpspec_interp::{CompilerInput, Options, PackedModel};
-use warpspec_syntax::{Library, check_file};
+use warpspec_interp::{CompilerInput, Options, PackedModel, SourceDeps};
+use warpspec_syntax::ReadPolicy;
 
 include!(concat!(env!("OUT_DIR"), "/code_build.rs"));
 
@@ -12,11 +12,9 @@ pub(crate) fn code_build() -> &'static str {
     CODE_BUILD
 }
 
-pub(crate) struct Sources {
-    hash: Sha256,
-    spec_digest: [u8; 32],
-    cfg_digest: [u8; 32],
-}
+/// Everything a startup of one check reads, hashed: the spec, the cfg, every module they load,
+/// every path that must stay absent for the same modules to load, and the options
+pub(crate) struct Sources(Sha256);
 
 #[derive(Clone)]
 pub(crate) struct Key(String);
@@ -53,90 +51,49 @@ fn feed_source_options(hash: &mut Sha256, opts: &Options) {
     field(hash, format!("{projected:?}"));
 }
 
-/// Where a check run with `opts` looks for the modules its spec names
-pub(crate) fn library(opts: &Options) -> Library {
-    opts.library()
-}
-
-/// Whether `path` names a regular file that can be read more than once without draining a
-/// pipe or advancing a process-shared file descriptor such as `/dev/stdin`
-pub(crate) fn is_rereadable(path: &Path) -> bool {
-    if path == Path::new("/dev/stdin")
-        || path.starts_with("/dev/fd")
-        || path.starts_with("/proc/self/fd")
-    {
-        return false;
-    }
-    fs::metadata(path).is_ok_and(|m| m.is_file())
-}
-
 impl Sources {
-    /// Reads `spec`, `cfg` and every module they reach once, accepting non-regular inputs such
-    /// as `/dev/stdin` for single-pass callers like `warpspec gen`
-    pub(crate) fn read(spec: &Path, cfg: &Path, opts: &Options) -> Result<Self> {
+    /// The sources of `spec` that `deps` lists, read under `opts`
+    pub(crate) fn of(spec: &Path, deps: &SourceDeps, opts: &Options) -> Self {
         let mut hash = Sha256::new();
-        let checked = check_file(spec, &library(opts));
-        // a failed load has no sources, not even the root. Hashing only the spec and cfg
-        // would let distinct INSTANCE implementations share compiled code
-        ensure!(
-            !checked.sources().is_empty(),
-            "cannot resolve source dependencies for {}: {}",
-            spec.display(),
-            checked
-                .errors()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        for source in checked.sources() {
-            field(&mut hash, source.name.as_bytes());
-            if let Some(path) = &source.path {
-                field(&mut hash, path.as_os_str().as_encoded_bytes());
-            }
-            field(&mut hash, source.text.as_bytes());
+        field(&mut hash, spec.as_os_str().as_encoded_bytes());
+        field(&mut hash, &deps.root_bytes);
+        field(&mut hash, &deps.cfg_bytes);
+        field(&mut hash, (deps.files.len() as u64).to_le_bytes());
+        for (path, bytes) in &deps.files {
+            field(&mut hash, path.as_os_str().as_encoded_bytes());
+            field(&mut hash, bytes);
         }
-        let spec_bytes = fs::read(spec)?;
-        let cfg_bytes = fs::read(cfg)?;
-        let spec_digest: [u8; 32] = Sha256::digest(&spec_bytes).into();
-        let cfg_digest: [u8; 32] = Sha256::digest(&cfg_bytes).into();
-        field(&mut hash, &spec_bytes);
-        field(&mut hash, &cfg_bytes);
+        field(&mut hash, (deps.absent_paths.len() as u64).to_le_bytes());
+        for path in &deps.absent_paths {
+            field(&mut hash, path.as_os_str().as_encoded_bytes());
+        }
         feed_source_options(&mut hash, opts);
-        Ok(Self {
-            hash,
-            spec_digest,
-            cfg_digest,
-        })
+        Self(hash)
     }
 
-    /// Reads `spec` and `cfg` only when both are rereadable regular files, so multi-read cache
-    /// and probe callers never drain a pipe or advance `/dev/stdin` before startup reads it
+    /// Reads what a startup of `spec` and `cfg` would, for a caller that reads apart from that
+    /// startup. It opens only regular files, so it never drains a pipe or advances
+    /// `/dev/stdin` before startup reads it, and fails where startup needs any other
     pub(crate) fn read_rereadable(spec: &Path, cfg: &Path, opts: &Options) -> Result<Self> {
-        if !is_rereadable(spec) || !is_rereadable(cfg) {
-            return Err(eyre!("source path is not a rereadable regular file"));
-        }
-        Self::read(spec, cfg, opts)
+        let deps =
+            SourceDeps::read(spec, cfg, opts, ReadPolicy::RereadableOnly).map_err(|stop| {
+                eyre!(
+                    "cannot read the sources of {}: {}",
+                    spec.display(),
+                    stop.message()
+                )
+            })?;
+        Ok(Self::of(spec, &deps, opts))
     }
 
     /// The digest of every source read, which two reads of the same input share
     pub(crate) fn digest(&self) -> [u8; 32] {
-        self.hash.clone().finalize().into()
-    }
-
-    /// SHA-256 of the root spec bytes read when constructing this snapshot
-    pub(crate) fn spec_digest(&self) -> [u8; 32] {
-        self.spec_digest
-    }
-
-    /// SHA-256 of the cfg bytes read when constructing this snapshot
-    pub(crate) fn cfg_digest(&self) -> [u8; 32] {
-        self.cfg_digest
+        self.0.clone().finalize().into()
     }
 
     /// Pre-compile cache key computed from sources, startup inputs, options and compiler build
     pub(crate) fn input_key(&self, input: &CompilerInput<'_>, plan: CompilePlan) -> Result<Key> {
-        let mut hash = self.hash.clone();
+        let mut hash = self.0.clone();
         warpspec_gen::pipeline::types::feed_compiler_input(input, plan, &mut |bytes| {
             hash.update(bytes)
         });
@@ -188,11 +145,8 @@ pub(crate) fn pre_startup_key(
     opts: &Options,
     flags: CompileOptions,
 ) -> Result<Key> {
-    if !is_rereadable(spec) || !is_rereadable(cfg) {
-        return Err(eyre!("source path is not a rereadable regular file"));
-    }
-    let spec_bytes = fs::read(spec)?;
-    let cfg_bytes = fs::read(cfg)?;
+    let spec_bytes = ReadPolicy::RereadableOnly.read(spec)?;
+    let cfg_bytes = ReadPolicy::RereadableOnly.read(cfg)?;
     pre_startup_key_from_bytes(spec, &spec_bytes, cfg, &cfg_bytes, opts, flags)
 }
 
@@ -224,6 +178,7 @@ fn finish(mut hash: Sha256, compiler: &str) -> Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
     use warpspec_interp::{EffectGrant, RunConfig, StartupOutcome, startup};
 
@@ -327,7 +282,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_accepts_non_regular_files_while_read_rereadable_declines_them() {
+    fn a_read_apart_from_startup_declines_a_file_that_is_not_regular() {
         let dir = tempfile::tempdir().unwrap();
         let tla = dir.path().join("M.tla");
         let cfg = dir.path().join("M.cfg");
@@ -342,9 +297,16 @@ mod tests {
         assert!(
             Sources::read_rereadable(&tla, Path::new("/dev/stdin"), &Options::default()).is_err()
         );
-        // /dev/null is a character device: single-pass Sources::read accepts it while
-        // multi-read Sources::read_rereadable declines it
-        assert!(Sources::read(&tla, Path::new("/dev/null"), &Options::default()).is_ok());
+        // /dev/null is a character device, which startup itself reads
+        assert!(
+            SourceDeps::read(
+                &tla,
+                Path::new("/dev/null"),
+                &Options::default(),
+                ReadPolicy::Any,
+            )
+            .is_ok()
+        );
         assert!(
             Sources::read_rereadable(&tla, Path::new("/dev/null"), &Options::default()).is_err()
         );

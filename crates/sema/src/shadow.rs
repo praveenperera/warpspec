@@ -161,94 +161,26 @@ pub fn is_te_spec_file(path: &Path) -> bool {
         .is_some_and(|name| name.contains("_TTrace"))
 }
 
-/// Built-in modules TLC loads implicitly when trace-exploration spec generation is active:
-/// `_TLCTrace` and its transitive `LOCAL INSTANCE` / `EXTENDS` dependencies.
-const TLC_TRACE_MODULES: &[&str] = &[
-    "_TLCTrace",
-    "TLC",
-    "TLCExt",
-    "Sequences",
-    "FiniteSets",
-    "Naturals",
-    "Integers",
-];
+/// The module TLC loads with every spec to write a trace, unless trace-exploration spec
+/// generation is off
+pub const TLC_TRACE_MODULE: &str = "_TLCTrace";
 
-/// Filesystem paths inspected by a shadowing or override check that passed cleanly
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProbedPaths {
-    /// On-disk files read during the check, paired with the exact bytes verified
-    pub read_files: Vec<(PathBuf, Vec<u8>)>,
-    /// Candidate paths probed and observed absent; if any appears, cached state is stale
-    pub absent_paths: Vec<PathBuf>,
-}
-
-/// Checks whether a local file in `search_dirs` shadows `_TLCTrace.tla` (or any built-in module
-/// `_TLCTrace` transitively loads that is not already in `loaded`) with text differing from the
-/// built-in module per [`same_module_text`]. Returns `Ok(probed)` with every on-disk file read
-/// and every candidate path observed absent, or `Err((module_name, path))` for the first
-/// shadowing file found.
-pub fn check_tlc_trace_shadows(
-    loaded: &[SourceFile],
-    search_dirs: &[PathBuf],
-) -> Result<ProbedPaths, (&'static str, PathBuf)> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for dir in search_dirs {
-        let candidate = if dir.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            dir.to_path_buf()
-        };
-        if !dirs.contains(&candidate) {
-            dirs.push(candidate);
-        }
-    }
-    let mut probed = ProbedPaths::default();
-    for &name in TLC_TRACE_MODULES {
-        // Modules already loaded by the spec (other than `_TLCTrace` itself) are checked by
-        // `Loaded::of` / `modified_java_bundled_in` with their own diagnostics.
-        if name != "_TLCTrace" && loaded.iter().any(|f| &*f.name == name) {
-            continue;
-        }
-        let filename = format!("{name}.tla");
-        let mut found = None;
-        for dir in &dirs {
-            let candidate = dir.join(&filename);
-            if std::fs::symlink_metadata(&candidate).is_ok() {
-                found = Some(candidate);
-                break;
-            }
-            probed.absent_paths.push(candidate);
-        }
-        let Some(candidate) = found else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(&candidate) else {
-            return Err((name, candidate));
-        };
-        let matches = [
-            warpspec_syntax::standard_source(name),
-            warpspec_modules::source(name),
-        ]
+/// The file of a local `_TLCTrace` among `loaded` whose text differs from the built-in module
+/// per [`same_module_text`], which no engine may stand in for. `loaded` holds every file the
+/// check loaded, so what is compared is what was loaded. The modules `_TLCTrace` reaches are
+/// there too, and `Loaded::of` and [`modified_java_bundled_in`] judge them
+pub fn shadowed_tlc_trace(loaded: &[SourceFile]) -> Option<&Path> {
+    let trace = loaded.iter().find(|f| &*f.name == TLC_TRACE_MODULE)?;
+    let path = trace.path.as_deref()?;
+    let built_in = [
+        warpspec_syntax::standard_source(TLC_TRACE_MODULE),
+        warpspec_modules::source(TLC_TRACE_MODULE),
+    ];
+    let matches = built_in
         .into_iter()
         .flatten()
-        .any(|b| same_module_text(b, &text));
-        if !matches {
-            return Err((name, candidate));
-        }
-        probed.read_files.push((candidate, text.into_bytes()));
-    }
-    Ok(probed)
-}
-
-/// Checks whether a local file in `search_dirs` shadows `_TLCTrace.tla` (or any built-in module
-/// `_TLCTrace` transitively loads that is not already in `loaded`) with text differing from the
-/// built-in module per [`same_module_text`]. Returns `Some((module_name, path))` for the first
-/// shadowing file found.
-pub fn shadowed_tlc_trace(
-    loaded: &[SourceFile],
-    search_dirs: &[PathBuf],
-) -> Option<(&'static str, PathBuf)> {
-    check_tlc_trace_shadows(loaded, search_dirs).err()
+        .any(|src| same_module_text(src, &trace.text));
+    (!matches).then_some(path)
 }
 
 /// Whether `name` is a non-standard bundled module with Java overrides in TLC/CommunityModules.
@@ -751,32 +683,23 @@ mod tests {
     }
 
     #[test]
-    fn tlc_trace_modules_covers_transitive_closure() {
-        use std::collections::HashSet;
-
-        let dir = std::env::temp_dir().join(format!(
-            "warpspec-sema-tlctrace-closure-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let dummy = dir.join("EmptySpec.tla");
-        std::fs::write(
-            &dummy,
-            "---- MODULE EmptySpec ----\nEXTENDS _TLCTrace\n====\n",
-        )
-        .unwrap();
-        let checked = check_file(&dummy, &Library::default());
-        assert!(checked.accepted(), "{:?}", checked.errors());
-        let loaded: HashSet<&str> = checked
-            .sources()
-            .iter()
-            .map(|f| f.name.as_ref())
-            .filter(|&n| n != "EmptySpec")
-            .collect();
-        let expected: HashSet<&str> = TLC_TRACE_MODULES.iter().copied().collect();
-        assert_eq!(loaded, expected);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_local_tlc_trace_is_judged_by_the_text_that_was_loaded() {
+        let builtin = warpspec_syntax::standard_source(TLC_TRACE_MODULE).unwrap();
+        // `checked_file` removes the file, so only the loaded text can answer
+        let same = checked_file(TLC_TRACE_MODULE, &format!("\\* a comment\n{builtin}"));
+        assert_eq!(shadowed_tlc_trace(std::slice::from_ref(&same)), None);
+        let other = checked_file(
+            TLC_TRACE_MODULE,
+            "---- MODULE _TLCTrace ----\nExtra == 1\n====\n",
+        );
+        assert!(!other.path.as_ref().unwrap().exists());
+        assert_eq!(
+            shadowed_tlc_trace(std::slice::from_ref(&other)),
+            other.path.as_deref()
+        );
+        // the built-in module has no file to shadow it
+        let user = checked_file("User", "---- MODULE User ----\nEXTENDS _TLCTrace\n====\n");
+        assert_eq!(shadowed_tlc_trace(&[user]), None);
     }
 
     #[test]

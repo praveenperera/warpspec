@@ -10,15 +10,14 @@
 //! trace-explorer files carry several modules after the root one. The files come back in
 //! the order SANY analyzes them in, dependencies first
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::ast::{self, DefKind, Unit};
 use crate::diag::{Diagnostic, Phase};
+use crate::snapshot::{FileText, Probe, ReadError, Snapshot};
 use crate::{Library, SearchDir, parser};
 
 /// The standard modules of `tla2tools.jar`, which SANY finds when no directory has them
@@ -89,161 +88,90 @@ pub struct SourceFile {
 /// The module TLC loads with every spec, as though the root module extended it last
 const TLC_TRACE: &str = "_TLCTrace";
 
-/// Reads and parses the module in `path` and every file it depends on, returning them in the
-/// order SANY analyzes them (dependencies first, the root last) alongside every candidate `.tla`
-/// path probed and found absent, or the error that stopped loading
+/// Parses the snapshot's root module and every file it depends on, returning them in the order
+/// SANY analyzes them (dependencies first, the root last), or the error that stopped loading
 ///
 /// This ports SANY's `SpecObj.loadSpec`: every module of every file gets a context of the
 /// module names it can see, and the loop loads the next EXTENDS name no context resolves,
 /// anywhere in the spec, before any INSTANCE name, binding the inner modules of each
 /// extended file into the contexts of the modules that extend it
-pub fn load(
-    path: &Path,
+pub(crate) fn load(
+    snapshot: &Snapshot,
     library: &Library,
-) -> Result<(Vec<SourceFile>, Vec<PathBuf>), Vec<Diagnostic>> {
-    load_with(path, library, None)
+) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
+    load_with(snapshot, library, None)
 }
 
-/// `load` as TLC loads a spec, optionally with `_TLCTrace` and the modules it extends when
+/// `load` as TLC loads a spec, with `_TLCTrace` and the modules it extends when
 /// `generate_spec_te` is true
-pub(crate) fn load_for_tlc_with(
-    path: &Path,
+pub(crate) fn load_for_tlc(
+    snapshot: &Snapshot,
     library: &Library,
     generate_spec_te: bool,
 ) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
-    load_with(path, library, generate_spec_te.then_some(TLC_TRACE)).map(|(files, _)| files)
-}
-
-/// All on-disk module file paths the spec at `path` imports with `library`: a module that is
-/// missing, fails to parse or imports itself is skipped, so the files the spec's other
-/// imports resolve to are still listed
-pub fn resolved_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
-    probe_paths(path, library, None).0
-}
-
-/// Every on-disk path the loader probes while resolving the imports of `path` with `library`
-/// (including `_TLCTrace` and its extensions when `generate_spec_te` is true, and empty
-/// search-path slots where creating a new file would shadow a later directory or a built-in
-/// module)
-pub fn searched_paths_with(path: &Path, library: &Library, generate_spec_te: bool) -> Vec<PathBuf> {
-    let (mut paths, searched) = probe_paths(path, library, generate_spec_te.then_some(TLC_TRACE));
-    paths.extend(searched);
-    paths
-}
-
-/// Every on-disk path the loader probes while resolving the imports of `path` with `library`
-/// (including `_TLCTrace` and its extensions, and empty search-path slots where creating a
-/// new file would shadow a later directory or a built-in module)
-pub fn searched_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
-    searched_paths_with(path, library, true)
-}
-
-fn probe_paths(
-    path: &Path,
-    library: &Library,
-    extra: Option<&str>,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let Some(root_src) = read_source(path) else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut spec = Spec {
-        dirs: library
-            .path()
-            .iter()
-            .map(|dir| match dir {
-                SearchDir::RootDir => root_dir.clone(),
-                SearchDir::Dir(d) => d.clone(),
-            })
-            .collect(),
-        root_src: root_src.clone(),
-        root_path: path.to_path_buf(),
-        modules: library
-            .modules()
-            .map(|(name, src)| (name.to_owned(), src.to_owned()))
-            .collect(),
-        units: Vec::new(),
-        by_name: HashMap::new(),
-        mods: Vec::new(),
-        resolved_files: Vec::new(),
-        searched_files: Vec::new(),
-        absent_files: Vec::new(),
-        skipped: Some(HashSet::new()),
-        validated_units: HashSet::new(),
-        validation_errors: Vec::new(),
-    };
-    let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
-    let extra: Vec<&str> = extra.into_iter().collect();
-    let _ = spec.load(&stem, path, root_src, &extra, &beside);
-    (spec.resolved_files, spec.searched_files)
+    load_with(snapshot, library, generate_spec_te.then_some(TLC_TRACE))
 }
 
 /// `load`, with the root module extending the library's root extensions and then `extra`
 /// after the modules it lists
 fn load_with(
-    path: &Path,
+    snapshot: &Snapshot,
     library: &Library,
     extra: Option<&str>,
-) -> Result<(Vec<SourceFile>, Vec<PathBuf>), Vec<Diagnostic>> {
+) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
+    let path = snapshot.root();
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let Some(root_src) = read_source(path) else {
-        return Err(vec![
-            Diagnostic::new(
-                Phase::Load,
-                stem,
-                None,
-                format!("cannot read {}", path.display()),
-            )
-            .in_file(Some(path.to_path_buf())),
-        ]);
+    let unread = |message| {
+        vec![
+            Diagnostic::new(Phase::Load, stem.clone(), None, message)
+                .in_file(Some(path.to_path_buf())),
+        ]
     };
+    let root = match snapshot.probe(path) {
+        Probe::File(file) => file,
+        Probe::Unreadable(err) if matches!(*err, ReadError::NotRereadable(_)) => {
+            return Err(unread(err.to_string()));
+        }
+        Probe::Absent | Probe::Unreadable(_) => {
+            return Err(unread(format!("cannot read {}", path.display())));
+        }
+    };
+    let root_dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
     let mut spec = Spec {
+        snapshot,
+        library,
         dirs: library
             .path()
             .iter()
             .map(|dir| match dir {
-                SearchDir::RootDir => root_dir.clone(),
+                SearchDir::RootDir => root_dir.to_path_buf(),
                 SearchDir::Dir(d) => d.clone(),
             })
             .collect(),
-        root_src: root_src.clone(),
-        root_path: path.to_path_buf(),
-        modules: library
-            .modules()
-            .map(|(name, src)| (name.to_owned(), src.to_owned()))
-            .collect(),
+        root: root.clone(),
         units: Vec::new(),
         by_name: HashMap::new(),
         mods: Vec::new(),
-        resolved_files: Vec::new(),
-        searched_files: Vec::new(),
-        absent_files: Vec::new(),
-        skipped: None,
         validated_units: HashSet::new(),
         validation_errors: Vec::new(),
     };
-    let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
-    let extra: Vec<&str> = extra.into_iter().collect();
-    let files = spec.load(&stem, path, root_src, &extra, &beside)?;
-    Ok((files, spec.absent_files))
+    spec.load(&stem, extra)
 }
 
-/// Reads a module file as SANY's reader does, decoding malformed UTF-8 to U+FFFD, which no
-/// token takes, so a bad byte is a lexical error rather than a missing file
-fn read_source(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    Some(match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    })
+/// Where the text of a module came from
+enum Found {
+    /// A file, whose parse the snapshot keeps
+    File { path: PathBuf, file: Rc<FileText> },
+    /// A standard module built into this crate
+    Standard(&'static str),
+    /// One of the library's in-memory modules, or with a path a module copied out of that file
+    Text {
+        text: Rc<str>,
+        path: Option<PathBuf>,
+    },
 }
 
 /// A parsed file, SANY's `ParseUnit`
@@ -280,26 +208,15 @@ struct ModPtr {
 }
 
 /// SANY's `SpecObj` while it loads a spec
-struct Spec {
+struct Spec<'a> {
+    snapshot: &'a Snapshot,
+    library: &'a Library,
+    /// The directories of the library's search path
     dirs: Vec<PathBuf>,
-    root_src: String,
-    root_path: PathBuf,
-    /// The library's in-memory modules
-    modules: Vec<(String, String)>,
+    root: Rc<FileText>,
     units: Vec<ParseUnit>,
     by_name: HashMap<Rc<str>, usize>,
     mods: Vec<ModPtr>,
-    /// On-disk files resolved during loading, recorded before parsing so broken modules stay listed
-    resolved_files: Vec<PathBuf>,
-    /// Every search-path candidate probed before resolving an imported module, including empty
-    /// slots where creating a file would shadow a later directory or a standard module
-    searched_files: Vec<PathBuf>,
-    /// Candidate `.tla` paths probed and found absent while resolving modules
-    absent_files: Vec<PathBuf>,
-    /// None loads as SANY does, stopping at the first module it cannot load; Some looks on
-    /// past such a module for every file the spec's other imports resolve to, holding the
-    /// names it could not load, which no context binds
-    skipped: Option<HashSet<Rc<str>>>,
     /// Units already passed through `validate_pcal_unit`
     validated_units: HashSet<usize>,
     /// Non-aborting parse-phase errors from `SpecObj.validateParseUnit`, checked after `loadSpec`
@@ -312,36 +229,32 @@ enum Next {
     Instantiation,
 }
 
-impl Spec {
+impl Spec<'_> {
     fn load(
         &mut self,
         root: &str,
-        path: &Path,
-        root_src: String,
-        extra: &[&str],
-        beside: &[&str],
+        extra: Option<&str>,
     ) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
-        let root_unit = self
-            .parse_unit(root, Cow::Owned(root_src), false, Some(path.into()))
-            .map_err(|e| vec![e])?;
-        if self.skipped.is_none() {
-            self.validate_pcal_unit(root_unit);
-        }
+        let found = Found::File {
+            path: self.snapshot.root().to_path_buf(),
+            file: self.root.clone(),
+        };
+        let root_unit = self.parse_unit(root, found).map_err(|e| vec![e])?;
+        self.validate_pcal_unit(root_unit);
         let root_mod = self.units[root_unit].root;
         // a module loaded beside the root is a dependency, so it loads first and a cycle
         // through it is refused, the root module itself named so included, as TLC refuses
         // them, while the root module does not extend it
-        for &name in beside {
-            if !self.mods[root_mod].extends.iter().any(|e| **e == *name) {
-                self.mods[root_mod].extends.push(Rc::from(name));
+        for name in self.library.beside_root() {
+            if !self.mods[root_mod].extends.iter().any(|e| **e == **name) {
+                self.mods[root_mod].extends.push(Rc::from(name.as_str()));
             }
         }
-        for &extra in extra {
-            // the root module named again extends itself, which the circularity test refuses
-            // as SANY does
-            if self.mods[root_mod].extends.iter().any(|e| **e == *extra) {
-                continue;
-            }
+        // the root module named again extends itself, which the circularity test refuses as SANY
+        // does
+        if let Some(extra) = extra
+            && !self.mods[root_mod].extends.iter().any(|e| **e == *extra)
+        {
             self.mods[root_mod].extends.push(Rc::from(extra));
             // the semantic pass and the lowering read the EXTENDS from the module itself, which
             // names the extension where it names the module
@@ -366,36 +279,17 @@ impl Spec {
             };
             let unit = match self.by_name.get(&name) {
                 Some(&unit) => unit,
-                None => match self.find_unit(&name, extender) {
-                    Ok(unit) => unit,
-                    Err(e) => match &mut self.skipped {
-                        Some(skipped) => {
-                            skipped.insert(name);
-                            continue;
-                        }
-                        None => return Err(vec![e]),
-                    },
-                },
+                None => self.find_unit(&name, extender).map_err(|e| vec![e])?,
             };
             let referrer = self.mods[extender].unit;
             match next {
                 Next::Extension => {
-                    if self.skipped.is_none() {
-                        self.validate_pcal_unit(unit);
-                    }
+                    self.validate_pcal_unit(unit);
                     self.units[referrer].extendees.push(unit);
                 }
                 Next::Instantiation => self.units[referrer].instancees.push(unit),
             }
-            if let Err(e) = self.non_circularity(unit) {
-                match &mut self.skipped {
-                    Some(skipped) => {
-                        skipped.insert(name);
-                        continue;
-                    }
-                    None => return Err(vec![e]),
-                }
-            }
+            self.non_circularity(unit).map_err(|e| vec![e])?;
             let unit_root = self.units[unit].root;
             let unit_name = self.units[unit].file.name.clone();
             match next {
@@ -410,7 +304,7 @@ impl Spec {
                 }
             }
         }
-        if self.skipped.is_none() && !self.validation_errors.is_empty() {
+        if !self.validation_errors.is_empty() {
             return Err(std::mem::take(&mut self.validation_errors));
         }
         let order = self.dependencies(root_unit);
@@ -459,58 +353,69 @@ impl Spec {
         let mut local = None;
         for dir in &self.dirs {
             let candidate = dir.join(format!("{name}.tla"));
-            self.searched_files.push(candidate.clone());
-            if candidate.exists() {
-                local = Some(candidate);
-                break;
+            match self.snapshot.probe(&candidate) {
+                Probe::Absent => {}
+                probe @ (Probe::Unreadable(_) | Probe::File(_)) => {
+                    local = Some((candidate, probe));
+                    break;
+                }
             }
-            self.absent_files.push(candidate);
         }
+        let mut refused = None;
         let found = match local {
-            Some(path) => read_source(&path).map(|src| (Cow::Owned(src), false, Some(path))),
-            None => self
-                .modules
-                .iter()
-                .find(|(module, _)| module == name)
-                .map(|(_, src)| (Cow::Owned(src.clone()), false, None))
-                .or_else(|| standard_source(name).map(|src| (Cow::Borrowed(src), true, None)))
+            Some((path, Probe::File(file))) => Some(Found::File { path, file }),
+            Some((_, Probe::Unreadable(err))) => {
+                if matches!(*err, ReadError::NotRereadable(_)) {
+                    refused = Some(err);
+                }
+                None
+            }
+            Some((_, Probe::Absent)) | None => self
+                .library
+                .modules()
+                .find(|(module, _)| *module == name)
+                .map(|(_, src)| Found::Text {
+                    text: Rc::from(src),
+                    path: None,
+                })
+                .or_else(|| standard_source(name).map(Found::Standard))
                 .or_else(|| {
-                    extract_module(&self.root_src, name)
-                        .map(|src| (Cow::Owned(src), false, Some(self.root_path.clone())))
+                    extract_module(&self.root.text, name).map(|src| Found::Text {
+                        text: Rc::from(src),
+                        path: Some(self.snapshot.root().to_path_buf()),
+                    })
                 }),
         };
-        let importer_name = self.mods[importer].name.clone();
-        let Some((src, standard, path)) = found else {
-            let importer_file = self.units[self.mods[importer].unit].file.path.clone();
-            return Err(Diagnostic::new(
-                Phase::Load,
-                importer_name.to_string(),
-                None,
-                format!(
-                    "cannot find source file for module {name} imported in module {importer_name}"
-                ),
-            )
-            .in_file(importer_file));
+        let Some(found) = found else {
+            let importer = &self.mods[importer];
+            let mut message = format!(
+                "cannot find source file for module {name} imported in module {}",
+                importer.name
+            );
+            if let Some(err) = refused {
+                message = format!(
+                    "cannot load module {name} imported in module {}: {err}",
+                    importer.name
+                );
+            }
+            return Err(
+                Diagnostic::new(Phase::Load, importer.name.to_string(), None, message)
+                    .in_file(self.units[importer.unit].file.path.clone()),
+            );
         };
-        self.parse_unit(name, src, standard, path)
+        self.parse_unit(name, found)
     }
 
     /// Parses a file and builds its modules' pointers and contexts
-    fn parse_unit(
-        &mut self,
-        name: &str,
-        src: Cow<'_, str>,
-        standard: bool,
-        path: Option<PathBuf>,
-    ) -> Result<usize, Diagnostic> {
-        if let Some(p) = &path {
-            self.resolved_files.push(p.clone());
-        }
+    fn parse_unit(&mut self, name: &str, found: Found) -> Result<usize, Diagnostic> {
         let name: Rc<str> = Rc::from(name);
-        let parsed = if standard {
-            parse_standard(&name, &src)
-        } else {
-            parser::parse_tree(&src).map(|parsed| Rc::new(parsed.module))
+        let (parsed, text, standard, path) = match found {
+            Found::File { path, file } => (file.parse(), file.text.clone(), false, Some(path)),
+            Found::Standard(src) => (parse_standard(&name, src), Rc::from(src), true, None),
+            Found::Text { text, path } => {
+                let parsed = parser::parse_tree(&text).map(|parsed| Rc::new(parsed.module));
+                (parsed, text, false, path)
+            }
         };
         let module = parsed.map_err(|err| {
             Diagnostic::new(err.phase, name.to_string(), err.range, err.message)
@@ -537,7 +442,7 @@ impl Spec {
                 module: module.clone(),
                 standard,
                 path,
-                text: Rc::from(&*src),
+                text,
                 parsed: unit,
             },
             root,
@@ -625,7 +530,7 @@ impl Spec {
         if let Some(name) = module
             .extends
             .iter()
-            .find(|name| !module.context.contains_key(*name) && !self.was_skipped(name))
+            .find(|name| !module.context.contains_key(*name))
         {
             return Some((name.clone(), current));
         }
@@ -654,7 +559,6 @@ impl Spec {
         let module = &self.mods[current];
         if let Some(name) = module.instances.iter().find(|name| {
             !module.context.contains_key(*name)
-                && !self.was_skipped(name)
                 && !module
                     .internal_instances
                     .iter()
@@ -672,11 +576,6 @@ impl Spec {
             .collect();
         next.into_iter()
             .find_map(|next| self.unresolved_instantiation(next, visited))
-    }
-
-    /// Whether a look past unloadable modules skipped `name`
-    fn was_skipped(&self, name: &str) -> bool {
-        self.skipped.as_ref().is_some_and(|s| s.contains(name))
     }
 
     /// `getModulesIndirectlyExtending`: `module` and every module that extends it, directly or

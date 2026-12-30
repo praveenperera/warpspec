@@ -38,7 +38,7 @@ fn tokens_in_parse_order_then_strings_in_analysis_order() {
             ("Leaf", "leafName == \"leafString\"\n(* commentName *)"),
         ],
     );
-    let names = tlc_interned_names(&root, &Library::new(Vec::new()));
+    let names = tlc_interned_names(&root, &Library::new(Vec::new())).unwrap();
     let at = |n: &str| rank(&names, n);
     // SANY's built-ins come before any spec
     assert_eq!(names[0], "STRING");
@@ -70,7 +70,7 @@ fn tokens_in_parse_order_then_strings_in_analysis_order() {
     // every token of a file is read alike: numbers, punctuation and a module's closing line,
     // but the begin line's `MODULE` only as part of its token
     let nums = spec("tokens", &[("Tokens", "a == <<1, 2>>\nb == 0")]);
-    let names = tlc_interned_names(&nums, &Library::new(Vec::new()));
+    let names = tlc_interned_names(&nums, &Library::new(Vec::new())).unwrap();
     let at = |n: &str| rank(&names, n);
     assert!(at("Tokens") < at("a"));
     assert!(at("a") < at("<<"));
@@ -81,6 +81,6 @@ fn tokens_in_parse_order_then_strings_in_analysis_order() {
     assert!(!names.iter().any(|n| n == "MODULE"));
     // a string value that is also an identifier keeps the identifier's place
     let both = spec("both", &[("Both", "x == \"late\"\nlate == 0")]);
-    let names = tlc_interned_names(&both, &Library::new(Vec::new()));
+    let names = tlc_interned_names(&both, &Library::new(Vec::new())).unwrap();
     assert!(rank(&names, "late") < rank(&names, "LAMBDA"));
 }
