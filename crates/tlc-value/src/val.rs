@@ -5918,7 +5918,9 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
             }
             Ok(())
         }
-        Lazy::FunSet(..) | Lazy::RecSet(_) | Lazy::Product(_) => open_odometer(v, budget).map(drop),
+        Lazy::FunSet(..) | Lazy::RecSet(_) | Lazy::Product(_) => {
+            Odometer::open(v, budget).map(drop)
+        }
         // `SetCapValue$Enumerator.<init>` initializes `set1.elements()` if enumerable, else
         // `set2.elements()`, without touching the other side
         Lazy::Cap(a, b) => {
@@ -5955,79 +5957,196 @@ fn funset_domain_len(dom: &Value, budget: Budget<'_>) -> R<u64> {
     Ok(dom.normalized_members(budget)?.len() as u64)
 }
 
-/// Only these enumerators can advance without running more comparisons or user code
-fn read_ahead_is_pure(set: &Value) -> bool {
-    let simple = |s: &Value| {
-        matches!(s, Value::Set(_))
-            || matches!(s, Value::Lazy(l) if matches!(**l, Lazy::Interval(..)))
+/// Whether no later `nextElement()` or `reset()` of `set`'s open enumerator can raise an error
+/// or run a predicate. `SetEnumValue`, `IntervalValue` and `SubsetValue` enumerators step over
+/// members their constructor already normalized, and an odometer or union only steps the
+/// enumerators of its parts. The interpreter has met every member an [`Lazy::Unreduced`] set
+/// stands for, and keeps a filter whose predicate has effects as [`Lazy::Filter`]
+fn steps_cannot_fail(set: &Value, budget: Budget<'_>) -> R<bool> {
+    let l = match set {
+        Value::Set(_) => return Ok(true),
+        Value::Lazy(l) => l,
+        _ => return Ok(false),
     };
-    match set {
-        Value::Lazy(l) if let Lazy::Subset(base) = &**l => simple(base),
-        _ => simple(set),
+    budget.tick()?;
+    match &**l {
+        Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Perms(_) | Lazy::Unreduced(..) => Ok(true),
+        Lazy::Held(_, held) => steps_cannot_fail(held, budget),
+        Lazy::Product(factors) => all_of(factors, |s| steps_cannot_fail(s, budget)),
+        Lazy::RecSet(fields) => all_of(fields.iter().map(|(_, s)| s), |s| {
+            steps_cannot_fail(s, budget)
+        }),
+        Lazy::FunSet(_, range) => steps_cannot_fail(range, budget),
+        Lazy::Cup(a, b, _) => all_of([a, b], |s| steps_cannot_fail(s, budget)),
+        Lazy::Union(sets) => {
+            Ok(steps_cannot_fail(sets, budget)? && members_open_cleanly(sets, budget)?)
+        }
+        Lazy::Any
+        | Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Seq(_)
+        | Lazy::Cap(..)
+        | Lazy::Diff(..)
+        | Lazy::Filter(_)
+        | Lazy::FailedFilter(..) => Ok(false),
     }
 }
 
-/// TLC checks isEmpty before opening the enumerator. Its constructor pulls one
-/// member per component in order. Only nextElement advances the odometer, so a
-/// union can open its right operand without ever reaching an uncertain step
-fn open_odometer(v: &Value, budget: Budget<'_>) -> R<FirstStep> {
-    if tlc_is_empty(v, budget)? {
-        return Ok(FirstStep::Empty);
+/// Whether `UnionValue$Enumerator` can open and step every member of `sets` without an error
+fn members_open_cleanly(sets: &Value, budget: Budget<'_>) -> R<bool> {
+    let opens = |m: &Value| -> R<bool> {
+        if !steps_cannot_fail(m, budget)? {
+            return Ok(false);
+        }
+        match has_element_after_init(m, budget) {
+            Ok(_) => Ok(true),
+            Err(f) if TlcError::of(&f).is_some() || matches!(f, Fault::MaybeEval(_)) => Ok(false),
+            Err(f) => Err(f),
+        }
+    };
+    match sets {
+        Value::Set(xs) => all_of(xs.iter(), opens),
+        Value::Lazy(l) => match &**l {
+            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => all_of(xs.iter(), opens),
+            // every member is a normalized set enumeration
+            Lazy::Subset(_) => Ok(true),
+            Lazy::Cup(a, b, _) => all_of([a, b], |s| members_open_cleanly(s, budget)),
+            Lazy::Union(inner) if let Some(xs) = set_enum_items(inner) => {
+                all_of(xs.iter(), |s| members_open_cleanly(s, budget))
+            }
+            _ => Ok(false),
+        },
+        _ => Ok(false),
     }
-    let Value::Lazy(l) = v else { unreachable!() };
-    match &**l {
-        Lazy::Product(factors) => {
-            for s in factors {
-                if !has_element_after_init(s, budget)? {
-                    return Ok(FirstStep::Empty);
+}
+
+fn all_of<'a>(
+    sets: impl IntoIterator<Item = &'a Value>,
+    holds: impl Fn(&Value) -> R<bool>,
+) -> R<bool> {
+    for s in sets {
+        if !holds(s)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `set`'s enumerator is known to have a second member, whether or not TLC has
+/// converted the set to its listing
+fn has_second_member(set: &Value, budget: Budget<'_>) -> R<bool> {
+    match set {
+        Value::Set(xs) => Ok(xs.len() > 1),
+        Value::Lazy(l) => match &**l {
+            Lazy::Interval(lo, hi) => Ok(lo < hi),
+            Lazy::Subset(base) => Ok(!base.normalized_members(budget)?.is_empty()),
+            Lazy::Unreduced(xs, Walk::Sorted, _) => Ok(xs.len() > 1),
+            Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => {
+                Ok(set.members_for_enum(budget)?.len() > 1)
+            }
+            _ => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
+/// The enumerators a product, record set or function set steps in turn, in TLC's order
+struct Odometer<'a> {
+    parts: Vec<&'a Value>,
+    unsettled: &'static str,
+}
+
+impl<'a> Odometer<'a> {
+    fn of(set: &'a Value, budget: Budget<'_>) -> R<Option<Self>> {
+        let Value::Lazy(l) = set else {
+            return Ok(None);
+        };
+        Ok(Some(match &**l {
+            Lazy::Product(factors) => Odometer {
+                parts: factors.iter().collect(),
+                unsettled: "lazy product enumerator read-ahead",
+            },
+            Lazy::RecSet(fields) => {
+                let mut ordered: Vec<_> = fields.iter().collect();
+                ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+                Odometer {
+                    parts: ordered.into_iter().map(|(_, s)| s).collect(),
+                    unsettled: "lazy record-set enumerator read-ahead",
                 }
             }
-            if !factors.iter().all(read_ahead_is_pure) {
-                return Ok(FirstStep::Unsettled("lazy product enumerator read-ahead"));
-            }
-        }
-        Lazy::RecSet(fields) => {
-            let mut ordered: Vec<_> = fields.iter().collect();
-            ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
-            for (_, s) in ordered {
-                if !has_element_after_init(s, budget)? {
-                    return Ok(FirstStep::Empty);
-                }
-            }
-            if !fields.iter().all(|(_, s)| read_ahead_is_pure(s)) {
-                return Ok(FirstStep::Unsettled(
-                    "lazy record-set enumerator read-ahead",
-                ));
-            }
-        }
-        Lazy::FunSet(dom, range) => {
             // both enumerators yield the empty function without opening the range
-            if funset_domain_len(dom, budget)? == 0 {
-                return Ok(FirstStep::Ready);
-            }
-            if !has_element_after_init(range, budget)? {
+            Lazy::FunSet(dom, range) => Odometer {
+                parts: match funset_domain_len(dom, budget)? {
+                    0 => Vec::new(),
+                    _ => vec![range],
+                },
+                unsettled: "lazy function-set enumerator read-ahead",
+            },
+            _ => return Ok(None),
+        }))
+    }
+
+    /// TLC checks isEmpty before opening the enumerator. Its constructor pulls one member per
+    /// component in order. Only nextElement advances the odometer, so a union can open its
+    /// right operand without ever reaching an uncertain step
+    fn open(set: &'a Value, budget: Budget<'_>) -> R<FirstStep> {
+        if tlc_is_empty(set, budget)? {
+            return Ok(FirstStep::Empty);
+        }
+        let Some(odometer) = Self::of(set, budget)? else {
+            unreachable!("only tuples, records and functions advance an odometer")
+        };
+        for s in &odometer.parts {
+            if !has_element_after_init(s, budget)? {
                 return Ok(FirstStep::Empty);
             }
-            if !read_ahead_is_pure(range) {
-                return Ok(FirstStep::Unsettled(
-                    "lazy function-set enumerator read-ahead",
-                ));
+        }
+        if odometer.first_step_is_settled(budget)? {
+            Ok(FirstStep::Ready)
+        } else {
+            Ok(FirstStep::Unsettled(odometer.unsettled))
+        }
+    }
+
+    /// Whether it can return its first member. `nextElement()` steps the last part before it
+    /// returns, and reaches an earlier part only once every later one is exhausted, so no part
+    /// before one with a second member matters
+    fn first_step_is_settled(&self, budget: Budget<'_>) -> R<bool> {
+        for s in self.parts.iter().rev() {
+            if !steps_cannot_fail(s, budget)? {
+                return Ok(false);
+            }
+            if has_second_member(s, budget)? {
+                return Ok(true);
             }
         }
-        _ => unreachable!("only tuples, records and functions advance an odometer"),
+        Ok(true)
     }
-    Ok(FirstStep::Ready)
+
+    /// Whether it can return every member
+    fn every_step_is_settled(&self, budget: Budget<'_>) -> R<bool> {
+        all_of(self.parts.iter().copied(), |s| steps_cannot_fail(s, budget))
+    }
 }
 
 /// A union, intersection or difference pulls its input before testing membership.
 /// Check that step before a full listing can run past the first match
 fn check_walk_start(v: &Value, budget: Budget<'_>) -> R<()> {
-    if let Value::Lazy(l) = v
-        && matches!(**l, Lazy::Product(_) | Lazy::RecSet(_) | Lazy::FunSet(..))
-    {
-        return has_element_after_init(v, budget).map(drop);
+    if !is_odometer(v) {
+        return check_enumerator_init(v, budget);
     }
-    check_enumerator_init(v, budget)
+    if has_element_after_init(v, budget)?
+        && let Some(odometer) = Odometer::of(v, budget)?
+        && !odometer.every_step_is_settled(budget)?
+    {
+        return Err(Fault::maybe_eval(odometer.unsettled));
+    }
+    Ok(())
+}
+
+fn is_odometer(v: &Value) -> bool {
+    matches!(v, Value::Lazy(l) if matches!(**l, Lazy::Product(_) | Lazy::RecSet(_) | Lazy::FunSet(..)))
 }
 
 /// Whether `((Enumerable)v).elements().nextElement()` produces a value without constructing
@@ -6101,7 +6220,7 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
                 })
             }
             Lazy::FunSet(..) | Lazy::RecSet(..) | Lazy::Product(..) => {
-                match open_odometer(v, budget)? {
+                match Odometer::open(v, budget)? {
                     FirstStep::Empty => Ok(false),
                     FirstStep::Ready => Ok(true),
                     FirstStep::Unsettled(why) => Err(Fault::maybe_eval(why)),
@@ -6364,7 +6483,18 @@ fn union_walk(
     }
     let sorted = walks_sorted(sets);
     let (mut held, mut fault) = (false, None);
-    let ms = union_outer_members(sets, budget)?;
+    let ms = match union_outer_members(sets, budget) {
+        Ok(ms) => ms,
+        // TLC steps an odometer member by member, so a hit can come before an error that its
+        // constructor does not raise
+        Err(f) if is_odometer(sets) && TlcError::of(&f).is_some() => {
+            has_element_after_init(sets, budget)?;
+            return Err(Fault::maybe_eval(format!(
+                "{what} over {sets}, whose listing fails past the members TLC may stop at"
+            )));
+        }
+        Err(f) => return Err(f),
+    };
     for m in ms.iter() {
         budget.tick()?;
         match hit(m) {
@@ -7654,8 +7784,12 @@ mod tests {
     fn a_set_operation_cannot_skip_its_inputs_read_ahead() {
         let lazy = |set| Value::Lazy(LazySet::new(set));
         let one = Value::enumeration(vec![Value::Int(1)], B).unwrap();
-        let factor = lazy(Lazy::cup(one.clone(), one.clone()));
-        let product = lazy(Lazy::Product(vec![one, factor]));
+        let fails_second = lazy(Lazy::FailedFilter(
+            Value::set(vec![Value::Int(1), Value::Int(2)], B, false).unwrap(),
+            B.items(vec![Value::Int(1)]).unwrap(),
+            FilterFailure::new(TlcError::Eval("second member".into())),
+        ));
+        let product = lazy(Lazy::Product(vec![one.clone(), fails_second.clone()]));
         for set in [
             Lazy::Cap(product.clone(), Value::empty_set()),
             Lazy::Diff(product.clone(), Value::empty_set()),
@@ -7668,6 +7802,60 @@ mod tests {
                 Err(Fault::MaybeEval(_))
             ));
         }
+
+        let repeats = lazy(Lazy::cup(one.clone(), one.clone()));
+        let settled = lazy(Lazy::Product(vec![one, repeats]));
+        let pair = Value::seq(vec![Value::Int(1), Value::Int(1)], B).unwrap();
+        let cap = lazy(Lazy::Cap(settled.clone(), Value::empty_set()));
+        assert_eq!(tlc_is_empty(&cap, B), Ok(true));
+        assert_eq!(first_element_of(&cap, B), Ok(None));
+        let diff = lazy(Lazy::Diff(settled, Value::empty_set()));
+        assert_eq!(tlc_is_empty(&diff, B), Ok(false));
+        assert_eq!(first_element_of(&diff, B), Ok(Some(pair)));
+
+        // a last factor with a second member keeps the read-ahead off the first factor, but
+        // only a walk that stops at the first member stays clear of it
+        let two = Value::set(vec![Value::Int(1), Value::Int(2)], B, false).unwrap();
+        let shielded = lazy(Lazy::Product(vec![fails_second.clone(), two.clone()]));
+        let reached = lazy(Lazy::Product(vec![two, fails_second]));
+        let cup = |set: &Value| lazy(Lazy::cup(set.clone(), Value::empty_set()));
+        let diff = |set: Value| lazy(Lazy::Diff(set, Value::empty_set()));
+        assert_eq!(tlc_is_empty(&cup(&shielded), B), Ok(false));
+        for unsettled in [
+            cup(&reached),
+            diff(shielded.clone()),
+            diff(reached),
+            diff(cup(&shielded)),
+        ] {
+            assert!(matches!(
+                tlc_is_empty(&unsettled, B),
+                Err(Fault::MaybeEval(_))
+            ));
+        }
+
+        // TLC steps the last factor to a member that no sort can place beside the first
+        let interner = Interner::default();
+        let mixed = lazy(Lazy::cup(
+            Value::enumeration(vec![Value::Int(1)], B).unwrap(),
+            Value::enumeration(vec![Value::Str(interner.atom("a"))], B).unwrap(),
+        ));
+        assert!(matches!(
+            tlc_is_empty(&diff(lazy(Lazy::Product(vec![mixed]))), B),
+            Err(Fault::MaybeEval(_))
+        ));
+
+        // the constructor of an empty product already normalizes a powerset's mixed base
+        let mixed_base =
+            Value::enumeration(vec![Value::Int(0), Value::Str(interner.atom("a"))], B).unwrap();
+        let fails_to_open = lazy(Lazy::Product(vec![
+            lazy(Lazy::cup(
+                lazy(Lazy::Subset(mixed_base)),
+                Value::empty_set(),
+            )),
+            Value::empty_set(),
+        ]));
+        let raised = subseteq(&fails_to_open, &Value::empty_set(), B).unwrap_err();
+        assert!(TlcError::of(&raised).is_some(), "{raised:?}");
     }
 
     #[test]

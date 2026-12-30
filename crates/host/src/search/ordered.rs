@@ -8,7 +8,7 @@ use color_eyre::eyre::{Result, ensure, eyre};
 use warpspec_abi::check_order::{CheckMode, Fate};
 use warpspec_abi::search_counts::{BfsFrontier, ExpansionDelta, InitPrefix, VisitEnd, WorkerStop};
 use warpspec_abi::wire::claim::{
-    self, Admission, BfsExit, Checkpoint, ContinueExit, DfidExit, Emission, EngineStop, Expansion, ExpansionExit,
+    self, BfsExit, Checkpoint, ContinueExit, DfidExit, Emission, EngineStop, Expansion, ExpansionExit,
     ExpansionFault, ExpansionStop, FatalEvent, FiniteTemporalExit, FiniteTemporalStop, FinishedCounts, History,
     LassoExit, LassoStop, Passed, Progress, Request, SearchExit, Stop, StopPath, StoppedStep, SuccessorCheck,
     TemporalNextExit, TemporalNextStop, TemporalStatus, Visit,
@@ -790,15 +790,8 @@ impl<P: Spec> Search<'_, P> {
             lineage.len() == saved.tot.distinct && lineage.roots() == saved.tot.init,
             "checkpoint lineage differs from totals"
         );
-        let mut init_ordinals = self
-            .history
-            .roots
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.admission == Admission::New)
-            .map(|(at, _)| at as u64);
         for id in 0..lineage.roots() {
-            ensure!(lineage.root_ordinal(id) == init_ordinals.next(), "checkpoint Init roots differ");
+            ensure!(lineage.root_ordinal(id) == self.lineage.root_ordinal(id), "checkpoint Init roots differ");
         }
         self.lineage = lineage;
 

@@ -12,6 +12,7 @@ use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{Occurrence, PathStep};
 use warpspec_store::spill::{Config, Pages};
 
+use super::roots::{Root, RootRuns};
 use super::row::{ACTIONS_OUT_OF_ORDER, check_ordered_walk, occurrence};
 use super::visited::Visited;
 use crate::checkpoint::{Loaded, Out};
@@ -25,15 +26,6 @@ const FAST_DELTA: u64 = 3;
 const FAST_KEPT: u64 = 31;
 /// High bit marking a multi-byte LEB128 entry
 const EXTENDED: u8 = 0x80;
-
-/// Metadata for one initial-state discovery
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RootEntry {
-    /// Zero-based Init occurrence
-    ordinal: u64,
-    /// Index into `Spec::init()`
-    init_index: u32,
-}
 
 /// Index entry for one sealed block of [`BLOCK_ENTRIES`] non-root discoveries
 #[derive(Clone, Copy, Debug)]
@@ -114,7 +106,7 @@ impl Bytes {
 
 /// Parent-row and kept-ordinal log for every discovery of a breadth-first search
 pub(crate) struct Lineage {
-    roots: Vec<RootEntry>,
+    roots: RootRuns,
     blocks: Vec<BlockIndex>,
     bytes: Bytes,
     cur: Vec<u8>,
@@ -224,7 +216,7 @@ fn decode_at(bytes: &[u8], first_parent: u64, count: u16, want: u16) -> Result<(
 impl Lineage {
     pub(crate) fn new(spill: Option<&Config>) -> Result<Self> {
         Ok(Self {
-            roots: Vec::new(),
+            roots: RootRuns::default(),
             blocks: Vec::new(),
             bytes: Bytes::new(spill)?,
             cur: Vec::with_capacity(BLOCK_ENTRIES as usize * 2),
@@ -237,12 +229,12 @@ impl Lineage {
 
     /// Total discoveries recorded (roots plus non-roots)
     pub(crate) fn len(&self) -> u64 {
-        self.roots.len() as u64 + self.non_roots
+        self.roots.len() + self.non_roots
     }
 
     /// Drops all stored roots, blocks, and spill files when the lineage log is no longer needed
     pub(crate) fn release(&mut self) {
-        self.roots = Vec::new();
+        self.roots = RootRuns::default();
         self.blocks = Vec::new();
         self.bytes = Bytes::Ram(Vec::new());
         self.cur = Vec::new();
@@ -252,23 +244,23 @@ impl Lineage {
 
     /// Distinct initial-state roots recorded
     pub(crate) fn roots(&self) -> u64 {
-        self.roots.len() as u64
+        self.roots.len()
     }
 
     /// Zero-based Init occurrence of root discovery `id`, or None if `id` is not a root
     pub(crate) fn root_ordinal(&self, id: u64) -> Option<u64> {
-        usize::try_from(id).ok().and_then(|i| self.roots.get(i)).map(|r| r.ordinal)
+        self.roots.get(id).map(|r| r.ordinal)
     }
 
     /// Index into `Spec::init()` of root discovery `id`, or None if `id` is not a root
     pub(crate) fn root_init_index(&self, id: u64) -> Option<u32> {
-        usize::try_from(id).ok().and_then(|i| self.roots.get(i)).map(|r| r.init_index)
+        self.roots.get(id).map(|r| r.init_index)
     }
 
     /// Parent discovery and kept-successor ordinal of `id`, or None if `id` is a root
     pub(crate) fn step_of(&self, id: u64, scratch: &mut Vec<u8>) -> Result<Option<(u64, u64)>> {
         ensure!(id < self.len(), "lineage discovery {id} out of range 0..{}", self.len());
-        if id < self.roots.len() as u64 {
+        if id < self.roots.len() {
             Ok(None)
         } else {
             self.entry(id, scratch).map(Some)
@@ -281,7 +273,7 @@ impl Lineage {
         if let Some(prev) = self.roots.last() {
             ensure!(ordinal > prev.ordinal, "out-of-order root ordinal {ordinal} after {}", prev.ordinal);
         }
-        self.roots.push(RootEntry { ordinal, init_index });
+        self.roots.push(Root { ordinal, init_index });
         Ok(())
     }
 
@@ -328,7 +320,7 @@ impl Lineage {
 
     /// Looks up `(parent, kept_ordinal)` for non-root discovery `id`
     fn entry(&self, id: u64, scratch: &mut Vec<u8>) -> Result<(u64, u64)> {
-        let roots = self.roots.len() as u64;
+        let roots = self.roots.len();
         ensure!(id >= roots && id < self.len(), "non-root discovery {id} out of range {roots}..{}", self.len());
         let rel = id - roots;
         let block_idx = usize::try_from(rel / u64::from(BLOCK_ENTRIES))?;
@@ -345,7 +337,7 @@ impl Lineage {
     /// Recovers the root-to-`id` chain of kept-successor ordinals with no depth ceiling
     pub(crate) fn path(&self, id: u64) -> Result<LineagePath> {
         ensure!(id < self.len(), "lineage discovery {id} out of range 0..{}", self.len());
-        let roots = self.roots.len() as u64;
+        let roots = self.roots.len();
         let mut steps = Vec::new();
         let mut scratch = Vec::new();
         let mut cur = id;
@@ -356,14 +348,14 @@ impl Lineage {
             cur = parent;
         }
         steps.reverse();
-        let root = self.roots[cur as usize];
+        let root = self.roots.get(cur).ok_or_else(|| eyre!("missing lineage root {cur}"))?;
         Ok(LineagePath { root: root.ordinal, init_index: root.init_index, root_id: cur, steps })
     }
 
     /// Serializes the lineage log into a checkpoint stream of little-endian 64-bit words
     pub(crate) fn save(&self, out: &mut Out) -> Result<()> {
-        out.put(&[self.roots.len() as u64])?;
-        for r in &self.roots {
+        out.put(&[self.roots.len()])?;
+        for r in self.roots.iter() {
             out.put(&[r.ordinal, u64::from(r.init_index)])?;
         }
         let total_blocks = self.blocks.len() as u64 + u64::from(self.cur_count > 0);
@@ -396,9 +388,8 @@ impl Lineage {
             *pos += 1;
             Ok(w)
         };
-        let root_count = usize::try_from(next(&mut pos)?)?;
+        let root_count = next(&mut pos)?;
         let mut lineage = Self::new(spill)?;
-        lineage.roots.reserve(root_count);
         for _ in 0..root_count {
             let ordinal = next(&mut pos)?;
             let init_index = u32::try_from(next(&mut pos)?)?;
@@ -441,7 +432,7 @@ impl Lineage {
                 } else {
                     parent = parent.checked_add(delta).ok_or_else(|| eyre!("checkpoint lineage parent overflow"))?;
                 }
-                let discovery = root_count as u64 + decoded;
+                let discovery = root_count + decoded;
                 ensure!(parent < discovery, "checkpoint lineage parent {parent} >= discovery {discovery}");
                 last_parent = parent;
                 decoded += 1;
@@ -773,8 +764,8 @@ mod tests {
         }
         let words = {
             let mut buf = Vec::new();
-            buf.push(log.roots.len() as u64);
-            for r in &log.roots {
+            buf.push(log.roots.len());
+            for r in log.roots.iter() {
                 buf.push(r.ordinal);
                 buf.push(u64::from(r.init_index));
             }

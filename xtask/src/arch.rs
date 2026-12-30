@@ -23,9 +23,13 @@
 //!   order, settling kept states, calling the finalizers, reaching the host, or starting a
 //!   compiled CPU model's search and reading its runner's answer, matched by token shape in
 //!   the production code of the crates a rule reads, so a second owner fails
+//! - test binaries ([`TEST_BINARIES`]): an integration test takes the binary it runs from
+//!   `env!("CARGO_BIN_EXE_..")`, which Cargo builds first. A test that looks for one at run
+//!   time ([`OptionalBinary`]) passes without checking anything when it finds none, or checks a
+//!   stale build. Every file under `tests/` and `crates/*/tests/` is read, helpers included
 //!
 //! Source rules read Rust tokens and syntax trees, never raw text, so comments and doc
-//! comments never match, and only the slot-name rule reads string literals. A rule whose subject is missing (a crate that was renamed,
+//! comments never match, and only the slot-name and test-binary rules read string literals. A rule whose subject is missing (a crate that was renamed,
 //! a source root that is gone, a file that does not parse) is a violation, never a silent pass
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -359,6 +363,47 @@ impl Legacy {
             Legacy::ThreadLocal => "ambient state; pass its owner explicitly",
             Legacy::ContextInModel => {
                 "a staging context inside a compiled model; lowering reads typed IR only"
+            }
+        }
+    }
+}
+
+/// The binaries of this checkout that integration tests run
+pub const TEST_BINARIES: &[&str] = &["warpspec", "warpspec-host"];
+
+/// A way an integration test goes on without the binary it is meant to run
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OptionalBinary {
+    /// `CARGO_BIN_EXE_*` read by anything but `env!`
+    RuntimeVariable,
+    /// One of [`TEST_BINARIES`] looked up in a `release` or `debug` build directory
+    BuildDirectory,
+    /// A helper that names one of [`TEST_BINARIES`] and returns an `Option`
+    OptionalHelper,
+    /// A test that returns when one of [`TEST_BINARIES`] is missing
+    SkippedTest,
+}
+
+impl OptionalBinary {
+    /// What the lookup is and what replaces it
+    fn why(self) -> &'static str {
+        match self {
+            OptionalBinary::RuntimeVariable => {
+                "reads the binary's path at run time, where it can be unset; name it with \
+                 `env!(\"CARGO_BIN_EXE_..\")` in a test of the package that builds it"
+            }
+            OptionalBinary::BuildDirectory => {
+                "looks for the binary in a build directory, which can hold none or a stale \
+                 one; name it with `env!(\"CARGO_BIN_EXE_..\")` in a test of the package that \
+                 builds it"
+            }
+            OptionalBinary::OptionalHelper => {
+                "returns the binary as an `Option`, so a caller can skip its checks; return \
+                 the path `env!(\"CARGO_BIN_EXE_..\")` names"
+            }
+            OptionalBinary::SkippedTest => {
+                "returns early without the binary, so the test passes having checked nothing; \
+                 run the path `env!(\"CARGO_BIN_EXE_..\")` names and fail if it does not start"
             }
         }
     }
@@ -706,6 +751,8 @@ pub enum RuleKind {
         /// The job
         job: &'static str,
     },
+    /// An integration test can pass without the binary it is meant to run
+    OptionalTestBinary(OptionalBinary),
     /// A source root or module file a rule reads is missing or unreadable
     MissingSource,
     /// A source file a rule reads does not parse as Rust
@@ -727,6 +774,7 @@ impl RuleKind {
             RuleKind::LegacyMechanism(_) => "legacy-mechanism",
             RuleKind::PipelineStageInversion { .. } => "pipeline-stage-inversion",
             RuleKind::SingleOwner { .. } => "single-owner",
+            RuleKind::OptionalTestBinary(_) => "optional-test-binary",
             RuleKind::MissingSource => "missing-source",
             RuleKind::UnparsableSource => "unparsable-source",
         }
@@ -1048,6 +1096,7 @@ pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
     check_backends(root, &mut found);
     check_gen(root, &mut found);
     check_single_owners(root, &mut found);
+    check_test_binaries(root, &mut found);
     found.into_report()
 }
 
@@ -2798,6 +2847,363 @@ fn check_single_owners(root: &Path, found: &mut Found) {
     }
 }
 
+/// The integration tests' source roots: the CLI's, then each crate's that has one
+fn test_sources(root: &Path, found: &mut Found) -> Vec<PathBuf> {
+    let mut dirs = vec![root.join("tests")];
+    match fs::read_dir(root.join("crates")) {
+        Ok(entries) => dirs.extend(
+            entries
+                .flatten()
+                .map(|entry| entry.path().join("tests"))
+                .filter(|tests| tests.is_dir()),
+        ),
+        Err(e) => found.at_path(
+            RuleKind::MissingSource,
+            Path::new("crates"),
+            None,
+            format!("cannot list the crates, so the test-binary rule reads none: {e}"),
+        ),
+    }
+    let mut files = Vec::new();
+    for dir in dirs {
+        if let Err(e) = rust_files(&dir, &mut files) {
+            found.at_path(
+                RuleKind::MissingSource,
+                &rel(root, &dir),
+                None,
+                format!("cannot list it, so the test-binary rule reads no test there: {e}"),
+            );
+        }
+    }
+    files.sort();
+    files
+}
+
+/// One function of a test file, by its tokens
+struct TestFn<'a> {
+    name: &'a str,
+    line: usize,
+    returns: &'a [Tok],
+    body: &'a [Tok],
+}
+
+impl TestFn<'_> {
+    fn returns_option(&self) -> bool {
+        has_ident(self.returns, &["Option"])
+    }
+
+    /// Whether it returns a path or command, rather than what running one gave
+    fn returns_optional_path(&self) -> bool {
+        let paths = ["PathBuf", "Path", "OsString", "OsStr", "Command"];
+        self.returns_option() && has_ident(self.returns, &paths)
+    }
+}
+
+/// Past the group that opens at `toks[open]`
+fn group_end(toks: &[Tok], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(open) {
+        match t {
+            Tok::Open(_) => depth += 1,
+            Tok::Close => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    toks.len()
+}
+
+/// The first place at or after `from`, outside any nested group, where `stop` holds
+fn at_level(toks: &[Tok], from: usize, stop: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut i = from;
+    while i < toks.len() {
+        if stop(i) {
+            return Some(i);
+        }
+        match toks[i] {
+            Tok::Open(_) => i = group_end(toks, i),
+            Tok::Close => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn brace_at(toks: &[Tok], i: usize) -> bool {
+    matches!(toks.get(i), Some(Tok::Open(Delimiter::Brace)))
+}
+
+fn has_ident(toks: &[Tok], names: &[&str]) -> bool {
+    toks.iter()
+        .any(|t| matches!(t, Tok::Ident(s, _) if names.contains(&s.as_str())))
+}
+
+/// Every function with a body, nested ones included
+fn test_fns(toks: &[Tok]) -> Vec<TestFn<'_>> {
+    (0..toks.len())
+        .filter_map(|i| {
+            ident_at(toks, i).filter(|(s, _)| *s == "fn")?;
+            let (name, line) = ident_at(toks, i + 1)?;
+            let open = at_level(toks, i + 2, |j| brace_at(toks, j) || punct_at(toks, j, ';'))
+                .filter(|&j| brace_at(toks, j))?;
+            let arrow = at_level(toks, i + 2, |j| {
+                j >= open || (punct_at(toks, j, '-') && punct_at(toks, j + 1, '>'))
+            })?;
+            let returns = at_level(toks, arrow, |j| {
+                j >= open || ident_at(toks, j).is_some_and(|(s, _)| s == "where")
+            })?;
+            Some(TestFn {
+                name,
+                line,
+                returns: &toks[arrow..returns],
+                body: &toks[open..group_end(toks, open)],
+            })
+        })
+        .collect()
+}
+
+/// The `/`-separated components of a string literal
+fn components(lit: &str) -> Vec<String> {
+    literal_text(lit)
+        .map(|text| text.split(['/', '\\']).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Whether `component` is one of [`TEST_BINARIES`], with or without an executable suffix
+fn is_test_binary(component: &str) -> bool {
+    let name = component
+        .strip_suffix(".exe")
+        .or_else(|| component.strip_suffix("{}"))
+        .unwrap_or(component);
+    TEST_BINARIES.contains(&name)
+}
+
+/// The lines where `CARGO_BIN_EXE_*` is named, with whether `env!` names it
+fn bin_exe_lines(toks: &[Tok]) -> Vec<(usize, bool)> {
+    toks.iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let Tok::Lit(lit, line) = t else { return None };
+            if !literal_text(lit)?.starts_with("CARGO_BIN_EXE_") {
+                return None;
+            }
+            let by_env = i >= 3
+                && ident_at(toks, i - 3).is_some_and(|(s, _)| s == "env")
+                && punct_at(toks, i - 2, '!')
+                && matches!(toks[i - 1], Tok::Open(_));
+            Some((*line, by_env))
+        })
+        .collect()
+}
+
+/// The line where `body` names a test binary in a build directory, in one path or across the
+/// parts it joins
+fn build_directory_line(body: &[Tok]) -> Option<usize> {
+    let mut profile = false;
+    let mut binary = None;
+    for t in body {
+        let Tok::Lit(lit, line) = t else { continue };
+        let parts = components(lit);
+        profile |= parts.iter().any(|p| p == "release" || p == "debug")
+            || parts.iter().any(|p| p == "target") && parts.iter().any(|p| p.starts_with('{'));
+        if binary.is_none() && parts.last().is_some_and(|p| is_test_binary(p)) {
+            binary = Some(*line);
+        }
+    }
+    binary.filter(|_| profile)
+}
+
+/// Whether `toks` name a test binary: its Cargo variable, a helper that finds it, or a
+/// variable bound to either
+fn names_binary(toks: &[Tok], helpers: &BTreeSet<String>, locals: &BTreeSet<&str>) -> bool {
+    !bin_exe_lines(toks).is_empty()
+        || (0..toks.len()).any(|i| {
+            ident_at(toks, i).is_some_and(|(s, _)| {
+                locals.contains(s) || (helpers.contains(s) && paren_at(toks, i + 1))
+            })
+        })
+}
+
+/// What tells whether a path or a lookup has a binary
+const PRESENCE_TESTS: &[&str] = &[
+    "exists",
+    "try_exists",
+    "is_file",
+    "metadata",
+    "is_some",
+    "is_none",
+    "is_ok",
+    "is_err",
+];
+
+/// Whether `toks` start a process, whose result says more than whether its binary exists
+fn runs_process(toks: &[Tok]) -> bool {
+    has_ident(toks, &["Command", "output", "status", "spawn"])
+}
+
+/// Whether `toks` are a started process's own `Result`, which fails when its binary is missing
+fn is_start_result(toks: &[Tok]) -> bool {
+    matches!(
+        toks,
+        [.., Tok::Punct('.', _), Tok::Ident(start, _), Tok::Open(Delimiter::Parenthesis), Tok::Close]
+            if matches!(start.as_str(), "output" | "status" | "spawn")
+    )
+}
+
+/// The lines where `body` returns because a test binary is missing
+fn skip_lines(body: &[Tok], helpers: &BTreeSet<String>) -> Vec<usize> {
+    let returns = |open: usize| has_ident(&body[open..group_end(body, open)], &["return"]);
+    let mut locals = BTreeSet::new();
+    let mut lines = Vec::new();
+    for i in 0..body.len() {
+        let Some((keyword, line)) = ident_at(body, i) else {
+            continue;
+        };
+        match keyword {
+            // `if let` and `while let` bind in their condition, read below
+            "let" if !matches!(&body[i - 1], Tok::Ident(s, _) if s == "if" || s == "while") => {
+                let Some(assign) = at_level(body, i + 1, |j| {
+                    punct_at(body, j, '=') || punct_at(body, j, ';')
+                })
+                .filter(|&j| punct_at(body, j, '=')) else {
+                    continue;
+                };
+                let end = at_level(body, assign, |j| punct_at(body, j, ';')).unwrap_or(body.len());
+                let otherwise = at_level(body, assign, |j| {
+                    j >= end
+                        || (ident_at(body, j).is_some_and(|(s, _)| s == "else")
+                            && brace_at(body, j + 1)
+                            && group_end(body, j + 1) == end)
+                })
+                .filter(|&j| j < end);
+                let value = &body[assign..otherwise.unwrap_or(end)];
+                if !names_binary(value, helpers, &locals) {
+                    continue;
+                }
+                let runs = runs_process(value);
+                if let Some(at) = otherwise
+                    && (!runs || is_start_result(value))
+                    && returns(at + 1)
+                {
+                    lines.push(line);
+                }
+                if runs {
+                    continue;
+                }
+                let named = body[i + 1..assign].iter().filter_map(|t| match t {
+                    Tok::Ident(s, _) => Some(s.as_str()),
+                    _ => None,
+                });
+                locals.extend(named.filter(|s| {
+                    s.starts_with(|c: char| c.is_ascii_lowercase()) && *s != "mut" && *s != "ref"
+                }));
+            }
+            "if" | "match" => {
+                let Some(open) = at_level(body, i + 1, |j| brace_at(body, j)) else {
+                    continue;
+                };
+                let subject = &body[i + 1..open];
+                let looked_up = (0..subject.len()).any(|j| {
+                    ident_at(subject, j).is_some_and(|(s, _)| helpers.contains(s))
+                        && paren_at(subject, j + 1)
+                });
+                let tested = has_ident(subject, PRESENCE_TESTS) || is_start_result(subject);
+                if !looked_up && !(tested && names_binary(subject, helpers, &locals)) {
+                    continue;
+                }
+                let end = group_end(body, open);
+                let otherwise = ident_at(body, end).is_some_and(|(s, _)| s == "else")
+                    && brace_at(body, end + 1)
+                    && returns(end + 1);
+                if returns(open) || otherwise {
+                    lines.push(line);
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
+fn check_test_binaries(root: &Path, found: &mut Found) {
+    let files: Vec<(PathBuf, Vec<Tok>)> = test_sources(root, found)
+        .into_iter()
+        .filter_map(|path| {
+            let (_, file) = parse(root, &path, found)?;
+            let mut toks = Vec::new();
+            flatten(file.into_token_stream(), &mut toks, true);
+            Some((rel(root, &path), toks))
+        })
+        .collect();
+    if files.is_empty() {
+        found.at_path(
+            RuleKind::MissingSource,
+            Path::new("tests"),
+            None,
+            "has no test, so the test-binary rule reads nothing; update test_sources in \
+             xtask/src/arch.rs if the tests moved"
+                .to_owned(),
+        );
+    }
+
+    let mut hit = |how: OptionalBinary, path: &Path, line: usize| {
+        found.at_path(
+            RuleKind::OptionalTestBinary(how),
+            path,
+            Some(line),
+            how.why().to_owned(),
+        );
+    };
+    let mut helpers = BTreeSet::new();
+    for (path, toks) in &files {
+        for (line, by_env) in bin_exe_lines(toks) {
+            if !by_env {
+                hit(OptionalBinary::RuntimeVariable, path, line);
+            }
+        }
+        for f in test_fns(toks) {
+            let directory = build_directory_line(f.body);
+            if let Some(line) = directory {
+                hit(OptionalBinary::BuildDirectory, path, line);
+            }
+            let at_run_time = bin_exe_lines(f.body).iter().any(|(_, by_env)| !by_env);
+            if f.returns_option() && (directory.is_some() || at_run_time) {
+                helpers.insert(f.name.to_owned());
+            }
+        }
+    }
+    // a helper can wrap another
+    loop {
+        let known = helpers.len();
+        for f in files.iter().flat_map(|(_, toks)| test_fns(toks)) {
+            if f.returns_optional_path() && names_binary(f.body, &helpers, &BTreeSet::new()) {
+                helpers.insert(f.name.to_owned());
+            }
+        }
+        if helpers.len() == known {
+            break;
+        }
+    }
+    for (path, toks) in &files {
+        for f in test_fns(toks) {
+            if f.returns_option() && helpers.contains(f.name) {
+                hit(OptionalBinary::OptionalHelper, path, f.line);
+            }
+        }
+    }
+    for (path, toks) in &files {
+        for f in test_fns(toks) {
+            for line in skip_lines(f.body, &helpers) {
+                hit(OptionalBinary::SkippedTest, path, line);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3074,6 +3480,16 @@ mod tests {
                 "pub enum BuildOutcome {}",
             );
             f.write("src/dispatch.rs", "pub fn run() {}\n");
+            f.write(
+                "tests/check.rs",
+                r#"
+                #[test]
+                fn runs() {
+                    let out = Command::new(env!("CARGO_BIN_EXE_warpspec")).output().unwrap();
+                    assert!(out.status.success());
+                }
+                "#,
+            );
             f
         }
 
@@ -3692,6 +4108,184 @@ mod tests {
         let f = Fixture::clean();
         fs::remove_dir_all(f.root().join("crates/gen")).unwrap();
         assert_eq!(f.kinds(), only(RuleKind::MissingSource));
+    }
+
+    fn optional(ways: &[OptionalBinary]) -> BTreeSet<RuleKind> {
+        ways.iter()
+            .map(|&how| RuleKind::OptionalTestBinary(how))
+            .collect()
+    }
+
+    #[test]
+    fn a_test_that_skips_without_the_binary_fails() {
+        let test = r#"
+fn warpspec_bin() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_warpspec") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    for rel in ["target/release/warpspec", "target/debug/warpspec"] {
+        let pb = repo_root().join(rel);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+#[test]
+fn cli_matches_tlc() {
+    let Some(bin) = warpspec_bin() else {
+        eprintln!("skipped: warpspec binary not built");
+        return;
+    };
+    assert!(Command::new(bin).status().unwrap().success());
+}
+"#;
+        for path in ["tests/parity.rs", "crates/gen/tests/support/parity.rs"] {
+            let f = Fixture::clean();
+            f.write(path, test);
+            let report = f.check(&clean_deps());
+            assert_eq!(
+                report.kinds(),
+                optional(&[
+                    OptionalBinary::RuntimeVariable,
+                    OptionalBinary::BuildDirectory,
+                    OptionalBinary::OptionalHelper,
+                    OptionalBinary::SkippedTest,
+                ]),
+                "{report}"
+            );
+            let lines: Vec<_> = report
+                .violations()
+                .iter()
+                .map(|v| (&v.at, v.lines.as_slice()))
+                .collect();
+            let at = Location::Path(PathBuf::from(path));
+            assert_eq!(
+                lines,
+                [(&at, &[3][..]), (&at, &[9]), (&at, &[2]), (&at, &[20])]
+            );
+        }
+    }
+
+    #[test]
+    fn each_optional_binary_lookup_fails() {
+        use OptionalBinary::*;
+        for (text, ways) in [
+            (
+                r#"fn t() { let bin = option_env!("CARGO_BIN_EXE_warpspec").unwrap(); run(bin); }"#,
+                &[RuntimeVariable][..],
+            ),
+            (
+                r#"fn bin() -> PathBuf { root().join("target").join("release").join("warpspec") }"#,
+                &[BuildDirectory],
+            ),
+            (
+                r#"fn bin(p: &str) -> String { format!("target/{p}/warpspec{}", EXE_SUFFIX) }"#,
+                &[BuildDirectory],
+            ),
+            (
+                r#"fn host() -> PathBuf { root().join("target/debug/warpspec-host.exe") }"#,
+                &[BuildDirectory],
+            ),
+            (
+                r#"fn bin() -> Option<PathBuf> {
+                    let bin = PathBuf::from(env!("CARGO_BIN_EXE_warpspec"));
+                    bin.is_file().then_some(bin)
+                }
+                fn wrapped() -> Option<Command> { bin().map(Command::new) }
+                fn t() { if let Some(mut c) = wrapped() { c.status().unwrap(); } else { return; } }"#,
+                &[OptionalHelper, SkippedTest],
+            ),
+            (
+                r#"fn t() {
+                    let bin = Path::new(env!("CARGO_BIN_EXE_warpspec"));
+                    if !bin.exists() { return; }
+                    run(bin);
+                }"#,
+                &[SkippedTest],
+            ),
+            (
+                r#"fn t() {
+                    let Ok(out) = Command::new(env!("CARGO_BIN_EXE_warpspec")).output() else {
+                        return;
+                    };
+                    check(out);
+                }"#,
+                &[SkippedTest],
+            ),
+            (
+                r#"fn t() {
+                    let out = match Command::new(env!("CARGO_BIN_EXE_warpspec")).output() {
+                        Ok(out) => out,
+                        Err(_) => return,
+                    };
+                    check(out);
+                }"#,
+                &[SkippedTest],
+            ),
+        ] {
+            let f = Fixture::clean();
+            f.write("tests/optional.rs", text);
+            let report = f.check(&clean_deps());
+            assert_eq!(report.kinds(), optional(ways), "{text}\n{report}");
+        }
+    }
+
+    #[test]
+    fn required_binaries_and_other_optional_tools_pass() {
+        for text in [
+            // the path Cargo built, moved to another directory
+            r#"fn t() {
+                let bin = dir().join(format!("warpspec{}", EXE_SUFFIX));
+                fs::copy(env!("CARGO_BIN_EXE_warpspec"), &bin).unwrap();
+                assert!(bin.is_file());
+            }"#,
+            // what a run gave can be missing though its binary is not
+            r#"fn first_line(args: &[&str]) -> Option<String> {
+                let out = Command::new(env!("CARGO_BIN_EXE_warpspec")).args(args).output().unwrap();
+                let Some(line) = text(&out).lines().next() else { return None };
+                Some(line.to_owned())
+            }"#,
+            r#"fn tlc_jar() -> Option<PathBuf> {
+                let jar = repo().join("tools/tla2tools.jar");
+                jar.is_file().then_some(jar)
+            }
+            fn t() {
+                let Some(jar) = tlc_jar() else { return };
+                compare(jar, env!("CARGO_BIN_EXE_warpspec"));
+            }"#,
+            r#"#[ignore = "needs a GPU"]
+            fn t() {
+                if std::env::var_os("WARPSPEC_NO_GPU").is_some() { return; }
+                let Some(ptxas) = ptxas() else { return };
+                run(env!("CARGO_BIN_EXE_warpspec"), ptxas);
+            }"#,
+            r#"fn t() {
+                // target/release/warpspec
+                let runner = cache.join("target").join("release").join("runner");
+                assert!(runner.is_file(), "run warpspec");
+            }"#,
+        ] {
+            let f = Fixture::clean();
+            f.write("tests/required.rs", text);
+            let report = f.check(&clean_deps());
+            assert!(report.is_clean(), "{text}\n{report}");
+        }
+    }
+
+    #[test]
+    fn missing_or_unparsable_tests_fail() {
+        let f = Fixture::clean();
+        fs::remove_dir_all(f.root().join("tests")).unwrap();
+        assert_eq!(f.kinds(), only(RuleKind::MissingSource));
+
+        let f = Fixture::clean();
+        f.write("crates/gen/tests/broken.rs", "fn t( {");
+        assert_eq!(f.kinds(), only(RuleKind::UnparsableSource));
     }
 
     #[test]

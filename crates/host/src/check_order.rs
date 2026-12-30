@@ -710,20 +710,30 @@ pub enum Item {
 /// initial states Init generated before it. A model that gives no places lists its kept
 /// states first.
 pub fn init_items<P: Spec>() -> Vec<(u32, Item)> {
+    let mut v = listed_init_items::<P>().collect::<Vec<_>>();
+    // stable, so a kept state repeating an earlier one's place keeps its order
+    v.sort_by_key(|&(at, _)| at);
+    v
+}
+
+/// [`init_items`] one at a time, held in a list only where the model lists them out of order
+pub(crate) fn init_items_in_turn<P: Spec>() -> impl Iterator<Item = (u32, Item)> {
+    let in_order = listed_init_items::<P>().is_sorted_by_key(|(at, _)| at);
+    let sorted = if in_order { Vec::new() } else { init_items::<P>() };
+    in_order.then(listed_init_items::<P>).into_iter().flatten().chain(sorted)
+}
+
+/// The kept states and then the pruned failures, each with its place in Init's order
+fn listed_init_items<P: Spec>() -> impl Iterator<Item = (u32, Item)> {
     let (kept, pruned) = (P::init().len(), P::meta().init_pruned.len());
     let replay = P::meta().init_replay;
     debug_assert!(match replay {
         crate::generated::InitReplay::Indexed(at) => at.is_empty() || at.len() == kept + pruned,
         crate::generated::InitReplay::AllBeforeFirstCheck => true,
     });
-    let place = |k: usize| replay.place(k);
-    let mut v: Vec<(u32, Item)> = (0..kept)
-        .map(|i| (place(i), Item::Kept(i)))
-        .chain((0..pruned).map(|j| (place(kept + j), Item::Pruned(j))))
-        .collect();
-    // stable, so a kept state repeating an earlier one's place keeps its order
-    v.sort_by_key(|&(at, _)| at);
-    v
+    (0..kept)
+        .map(move |i| (replay.place(i), Item::Kept(i)))
+        .chain((0..pruned).map(move |j| (replay.place(kept + j), Item::Pruned(j))))
 }
 
 /// Number of distinct fingerprints among `P::init()`.
