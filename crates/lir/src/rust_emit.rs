@@ -13,6 +13,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
+use crate::analysis::{index_below, safe_divisor};
 use crate::build::{
     const_val_matches_ty, func_has_sink_pruned, is_reserved_meta_item, is_rust_keyword,
     is_valid_ident, reachable_stmts, validate_meta_consts, visit_reachable,
@@ -1917,11 +1918,7 @@ impl<'a> FnEmitter<'a> {
                     BindingKind::Ref | BindingKind::RefMut => format!("*{name}"),
                 })
             }
-            Place::Index(base, idx) => {
-                let b = self.place_base(base)?;
-                let i = self.expr_atom(idx)?;
-                Ok(format!("{b}[{i} as usize]"))
-            }
+            Place::Index(base, idx) => self.place_index(base, idx),
             Place::Field(base, j) => {
                 let b = self.place_field_base(base)?;
                 Ok(format!("{b}.{j}"))
@@ -1929,15 +1926,40 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn place_index(&mut self, base: &Place, idx: &Expr) -> R<String> {
+        let b = self.place_base(base)?;
+        let (_, n) = self
+            .f
+            .place_ty(base)
+            .and_then(Ty::array)
+            .ok_or("an index into a non-array")?;
+        let i = self.index(idx, n)?;
+        Ok(format!("{b}[{i}]"))
+    }
+
+    /// Formats `i` as a `usize` index into an array of `n`, which panics unless `0 <= i < n`.
+    ///
+    /// An index too wide for `usize` becomes `usize::MAX`, past the end of every array. The
+    /// conversion is a call, which rustc's `unconditional_panic` lint does not see through, so
+    /// code that always panics, or never runs, still compiles
+    fn index(&mut self, i: &Expr, n: u64) -> R<String> {
+        if index_below(i, n) {
+            let c = self.expr_atom(i)?;
+            return Ok(format!("{c} as usize"));
+        }
+        let it = i.ty.int().ok_or("an index that is not an integer")?;
+        let c = self.expr(i)?;
+        Ok(match it {
+            Int::U8 | Int::U16 => format!("usize::from({c})"),
+            _ => format!("usize::try_from({c}).unwrap_or(usize::MAX)"),
+        })
+    }
+
     /// Formats `p` as the base of an index projection (Rust auto-derefs `&`/`&mut` locals).
     fn place_base(&mut self, p: &Place) -> R<String> {
         match p {
             Place::Local(l) => Ok(self.local_name(*l)?.to_string()),
-            Place::Index(base, idx) => {
-                let b = self.place_base(base)?;
-                let i = self.expr_atom(idx)?;
-                Ok(format!("{b}[{i} as usize]"))
-            }
+            Place::Index(base, idx) => self.place_index(base, idx),
             Place::Field(base, j) => {
                 let b = self.place_field_base(base)?;
                 Ok(format!("{b}.{j}"))
@@ -2062,8 +2084,9 @@ impl<'a> FnEmitter<'a> {
                     ExprKind::Local(l) => self.local_name(*l)?.to_string(),
                     _ => self.expr_atom(a)?,
                 };
-                let idx = self.expr_atom(i)?;
-                (format!("{base}[{idx} as usize]"), true)
+                let (_, n) = a.ty.array().ok_or("an index into a non-array")?;
+                let idx = self.index(i, n)?;
+                (format!("{base}[{idx}]"), true)
             }
             ExprKind::Field(base, j) => {
                 let b = match &base.kind {
@@ -2271,6 +2294,18 @@ impl<'a> FnEmitter<'a> {
             return self.wide_tuple_cmp(op, l, r);
         }
         match op {
+            // the operator would be refused by rustc's lints where it sees that the division
+            // always panics, even in code that never runs
+            BinOp::Div | BinOp::Rem if !safe_divisor(r, l.ty.int()) => {
+                let lc = self.expr(l)?;
+                let rc = self.expr(r)?;
+                let f = if op == BinOp::Div {
+                    "Div::div"
+                } else {
+                    "Rem::rem"
+                };
+                Ok((format!("::core::ops::{f}({lc}, {rc})"), true))
+            }
             BinOp::Add => {
                 let lc = self.expr_atom(l)?;
                 let rc = self.expr(r)?;

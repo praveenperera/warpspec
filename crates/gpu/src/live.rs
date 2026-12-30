@@ -11,8 +11,8 @@ use std::fmt;
 use std::time::Instant;
 
 use warpspec_lir::meta::{
-    AtomError, AtomPhase, Check, Fair, InitCutoff, InitItem, InitPropCheck, LiveMeta, ModelMeta,
-    PrunedFail, Stop,
+    AtomError, AtomPhase, Check, Fair, InitCutoff, InitItem, InitPropCheck, LIVE_TRAPPED, LiveMeta,
+    ModelMeta, PrunedFail, Stop,
 };
 use warpspec_trace::Lasso;
 
@@ -676,6 +676,14 @@ fn failures(c: &RecCtl, kind: usize) -> Option<(u64, u64)> {
     (hi != 0).then_some((lo, hi))
 }
 
+/// Refuses the recording when an atom trapped, before any of its codes is read as an atom's error
+fn refuse_trap(codes: impl IntoIterator<Item = u64>) -> Result<(), LiveError> {
+    if codes.into_iter().any(|c| c == u64::from(LIVE_TRAPPED)) {
+        return Err(checker("evaluating a liveness atom trapped on the device"));
+    }
+    Ok(())
+}
+
 fn record<D: LiveDevice>(
     run: &mut State<D>,
     tot: &mut Totals,
@@ -717,6 +725,12 @@ fn record<D: LiveDevice>(
     tot.init = c.states;
     tot.distinct = tot.init;
     let init_err = run.dev.read_init_err(n_init)?;
+    refuse_trap(
+        init_err
+            .chunks(3)
+            .flat_map(|e| e.iter().take(2))
+            .map(|&c| c.into()),
+    )?;
     let sw = live.state_words();
     let init_bits = if !live.init.is_empty() && n_init > 0 {
         run.dev.read_init_sbits(n_init, sw)?
@@ -878,6 +892,13 @@ fn record<D: LiveDevice>(
         };
         let step_err = failures(&c, 1);
         let state_err = failures(&c, 2);
+        // a level's greatest code, which no atom's code can hide
+        refuse_trap(
+            [step_err, state_err]
+                .into_iter()
+                .flatten()
+                .map(|(_, hi)| hi),
+        )?;
         // TLC evaluates an atom no tableau reads on a state only as it expands the state, an
         // order the recording keeps no record of.
         if let Some((a, b)) = state_err
@@ -1546,6 +1567,172 @@ mod tests {
         failed(
             Tableau::try_of(&succ),
             "checker error: the liveness tableau's successors name node 7 of 3",
+        );
+    }
+
+    /// Records one initial state and one level, whose atom codes and error bits are given
+    struct Recorded {
+        init_err: [u32; 3],
+        level: RecCtl,
+        expanded: bool,
+    }
+
+    impl LiveDevice for Recorded {
+        fn device_name(&self) -> String {
+            "recorded".into()
+        }
+        fn backend_label(&self) -> &'static str {
+            "Recorded"
+        }
+        fn slots(&self) -> u64 {
+            16
+        }
+        fn reset_act_mins(&mut self) -> Result<(), LiveError> {
+            Ok(())
+        }
+        fn seed(&mut self, _: u64) -> Result<(), LiveError> {
+            Ok(())
+        }
+        fn expand(&mut self, _: u64, _: u64, _: bool) -> Result<(), LiveError> {
+            self.expanded = true;
+            Ok(())
+        }
+        fn resolve(&mut self, _: u32, _: u32) -> Result<(), LiveError> {
+            Ok(())
+        }
+        fn read_rec_ctl(&self) -> Result<RecCtl, LiveError> {
+            let seeded = RecCtl {
+                states: 1,
+                act_minmax: [(u64::from(u32::MAX), 0); 3],
+                ..RecCtl::default()
+            };
+            Ok(if self.expanded { self.level } else { seeded })
+        }
+        fn read_init_err(&self, _: u64) -> Result<Cow<'_, [u32]>, LiveError> {
+            Ok(Cow::Borrowed(&self.init_err))
+        }
+        fn read_init_sbits(&self, _: u64, _: usize) -> Result<Cow<'_, [u64]>, LiveError> {
+            unreachable!("no PROPERTY has an initial predicate")
+        }
+        fn prepare_check(&mut self, _: usize, _: &Check) -> Result<(), LiveError> {
+            unreachable!("no check")
+        }
+        fn clear_flags(&mut self) -> Result<(), LiveError> {
+            unreachable!("no check")
+        }
+        fn read_pctl(&self, _: usize) -> Result<u32, LiveError> {
+            unreachable!("no check")
+        }
+        fn write_pctl(&mut self, _: usize, _: u32) -> Result<(), LiveError> {
+            unreachable!("no check")
+        }
+        fn run_sweeps(&mut self, _: usize, _: &[(Sweep, SweepArgs)]) -> Result<(), LiveError> {
+            unreachable!("no check")
+        }
+        fn read_reach(&self, _: u32) -> Result<u32, LiveError> {
+            unreachable!("no check")
+        }
+        fn read_par(&self, _: u32) -> Result<u32, LiveError> {
+            unreachable!("no check")
+        }
+        fn read_col(&self, _: u32) -> Result<u32, LiveError> {
+            unreachable!("no check")
+        }
+        fn read_flags(&self, _: u32, _: u32) -> Result<Vec<u32>, LiveError> {
+            unreachable!("no check")
+        }
+        fn read_state_words(&self, _: u32, _: usize) -> Result<Vec<u64>, LiveError> {
+            unreachable!("no check")
+        }
+        fn read_state_bits(&self, _: u32, _: usize) -> Result<Cow<'_, [u64]>, LiveError> {
+            unreachable!("no check")
+        }
+        fn read_step_bits(&self, _: u64, _: usize) -> Result<Cow<'_, [u64]>, LiveError> {
+            unreachable!("no check")
+        }
+        fn scan_edges(
+            &self,
+            _: u64,
+            _: u64,
+            _: &mut dyn FnMut(u64, u32, u32) -> Result<(), LiveError>,
+        ) -> Result<(), LiveError> {
+            unreachable!("no check")
+        }
+    }
+
+    /// `init_err`'s temporal and state codes, then a level's error bits and its least and
+    /// greatest step and state codes
+    fn recorded(
+        init: [u32; 2],
+        err: u64,
+        step: (u64, u64),
+        state: (u64, u64),
+    ) -> Result<Verdict, LiveError> {
+        let live = LiveMeta {
+            state_atoms: 1,
+            step_atoms: 1,
+            atom_names: vec!["P".into(), "A".into()],
+            ..live(vec![])
+        };
+        let mut dev = Recorded {
+            init_err: [init[0], init[1], 0],
+            level: RecCtl {
+                states: 1,
+                edges: 1,
+                err,
+                act_minmax: [CLEAN, step, state],
+                ..RecCtl::default()
+            },
+            expanded: false,
+        };
+        let params = RunParams {
+            cap_states: 1,
+            cap_edges: 1,
+            n_init: 1,
+            kept_id: vec![0],
+            deadlock: true,
+            setup_s: 0.0,
+        };
+        let meta = crate::mock::base_meta(vec![0], vec![]);
+        run(&mut dev, &meta, &live, params).map(|out| out.verdict)
+    }
+
+    /// The pair no failure touched, whose least is every bit set
+    const CLEAN: (u64, u64) = (u32::MAX as u64, 0);
+
+    #[test]
+    fn a_trapped_atom_is_no_answer() {
+        const TRAP: u64 = LIVE_TRAPPED as u64;
+        for (init, err, step, state) in [
+            ([LIVE_TRAPPED, 0], 0, CLEAN, CLEAN),
+            ([0, LIVE_TRAPPED], 0, CLEAN, CLEAN),
+            ([1, LIVE_TRAPPED], 0, CLEAN, CLEAN),
+            ([0, 0], 0, (TRAP, TRAP), CLEAN),
+            ([0, 0], 0, CLEAN, (TRAP, TRAP)),
+            // beside an atom's own error, and beside a stop of the search
+            ([0, 0], 0, (1, TRAP), CLEAN),
+            ([0, 0], ERR_DEADLOCK, CLEAN, (1, TRAP)),
+        ] {
+            failed(
+                recorded(init, err, step, state),
+                "checker error: evaluating a liveness atom trapped on the device",
+            );
+        }
+
+        assert_eq!(recorded([0, 0], 0, CLEAN, CLEAN).unwrap(), Verdict::Holds);
+        let atom = |name: &str, phase| {
+            Verdict::AtomError(AtomError {
+                atom: name.into(),
+                phase,
+            })
+        };
+        assert_eq!(
+            recorded([1, 0], 0, CLEAN, CLEAN).unwrap(),
+            atom("P", AtomPhase::Initial)
+        );
+        assert_eq!(
+            recorded([0, 0], 0, (1, 1), CLEAN).unwrap(),
+            atom("A", AtomPhase::Search)
         );
     }
 }

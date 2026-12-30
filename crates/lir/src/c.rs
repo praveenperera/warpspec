@@ -16,18 +16,30 @@
 //! control flow (`do { ... } while (false);` plus an exit flag when an exit leaves a nested
 //! loop or switch) with no lambdas, GNU statement expressions, or `goto`, so both CUDA/NVRTC
 //! and Apple Metal MSL compile them identically
+//!
+//! What traps in the other backends (an index out of range, a zero divisor, `MIN / -1`, code
+//! that cannot be reached) is undefined in C++, so it goes through a checked helper
+//! ([`Guard`]) unless a literal operand rules it out. The helper traps the kernel in CUDA and
+//! the process in a host build. MSL has no trap, so there every function takes the flag
+//! `ws_trap`, which a failed check sets. From then on no loop goes round again and nothing
+//! reaches the sink, and the exported functions return codes no host takes for an answer:
+//! `successors` reports an encoding overflow, the trace walks a saturated count,
+//! `invariants_hold` a code that names no check, the liveness atoms [`LIVE_TRAPPED`].
+//! `fingerprint` has no code to return, so it gives a key of its own and `invariants_hold`,
+//! which the kernels call on every state with a new key, reports its trap
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::ModelMeta;
-use crate::build::{reachable_stmts, visit_reachable};
+use crate::analysis::{index_below, safe_divisor};
+use crate::build::{block_diverges, reachable_stmts, visit_reachable};
 use crate::gpu::{self, Blocker, Capabilities, EntryPoint, IntegerLimit, PrunedCoverage, Reducer};
 use crate::ir::{
     Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Label, Liveness,
     Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
 };
-use crate::meta::Pruned;
+use crate::meta::{LIVE_TRAPPED, Pruned};
 use crate::verify::{CPU_ONLY_FNS, GpuModule, Purpose};
 
 type R<T> = Result<T, String>;
@@ -145,6 +157,48 @@ impl Cxx {
         }
     }
 
+    /// `c`, an integer of type `from`, cast to another integer type `to`. MSL's 128-bit struct
+    /// widens through a 64-bit value of the source's signedness, which the prelude zero- or
+    /// sign-extends, and narrows by its low half, which C++'s own conversion truncates
+    fn int_cast(self, from: Int, to: Int, c: &str) -> R<String> {
+        let name = self.int(to)?;
+        if self == Cxx::Cuda || (from.bits() < 128 && to.bits() < 128) {
+            return Ok(self.cast(name, c));
+        }
+        Ok(if to.bits() < 128 {
+            self.cast(name, &format!("ws_lo({c})"))
+        } else if from.bits() == 128 {
+            format!("{name}_of({c})")
+        } else {
+            let via = if from.signed() { "long" } else { "ulong" };
+            format!("{name}_of({})", self.cast(via, c))
+        })
+    }
+
+    /// The parameter by which every function takes the trap flag, in MSL alone
+    fn trap_param(self) -> Option<String> {
+        match self {
+            Cxx::Msl => Some(format!("thread uint& {TRAP}")),
+            Cxx::Cuda => None,
+        }
+    }
+
+    /// The argument that passes the trap flag on
+    fn trap_arg(self) -> Option<String> {
+        match self {
+            Cxx::Msl => Some(TRAP.into()),
+            Cxx::Cuda => None,
+        }
+    }
+
+    /// The statement that traps. MSL's only marks the trap, so a return follows it
+    fn trap(self) -> String {
+        match self {
+            Cxx::Msl => format!("{TRAP} = 1u;"),
+            Cxx::Cuda => format!("{TRAP}();"),
+        }
+    }
+
     fn min_max(self, max: bool) -> &'static str {
         match (self, max) {
             (Cxx::Msl, false) => "min",
@@ -252,6 +306,8 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
         d,
         tuples: Vec::new(),
         emits_pruned: false,
+        guards: BTreeSet::new(),
+        trapping: HashSet::new(),
     };
     let mut consts = String::new();
     for c in &m.consts {
@@ -319,6 +375,18 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
     }
     out.push_str(&consts);
     out.push('\n');
+    if d == Cxx::Cuda && !e.trapping.is_empty() {
+        // __trap stops the kernel as PTX's `trap` does, and the driver call that waits for it
+        // fails
+        writeln!(
+            out,
+            "WS_FN void {TRAP}() {{\n#ifdef __CUDACC__\n    __trap();\n#else\n    __builtin_trap();\n#endif\n}}"
+        )
+        .unwrap();
+    }
+    for g in &e.guards {
+        out.push_str(&g.define(d)?);
+    }
     out.push_str(&protos);
     out.push('\n');
     out.push_str(&fns);
@@ -342,11 +410,44 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
         warpspec_abi::TracedBuild::Intermediate.as_wire()
     )
     .unwrap();
+    let trapping = std::mem::take(&mut e.trapping);
+    // MSL reports a trap in the key along with the invariants, which run on each new key
+    let key_traps = d == Cxx::Msl && reaches(&by_name, FINGERPRINT_FN, &trapping);
+    if d == Cxx::Msl {
+        out.push_str(TRAP_KEY);
+    }
+    let live_trapped = format!("return {LIVE_TRAPPED:#x}u;");
     for &entry in entries {
         let name = entry.name();
+        // MSL's wrappers own the trap flag and turn it into the entry point's own refusal
+        let wrap = |out: &mut String, ret: &str, params: &str, args: &str, trapped: &str| match d {
+            Cxx::Cuda => writeln!(
+                out,
+                "{f} {ret} {name}({params}) {{ return m_{name}({args}); }}"
+            ),
+            Cxx::Msl => {
+                let key = if entry == EntryPoint::Invariants && key_traps {
+                    format!("    m_{FINGERPRINT_FN}(s, {TRAP});\n")
+                } else {
+                    String::new()
+                };
+                writeln!(
+                    out,
+                    "{f} {ret} {name}({params}) {{\n    uint {TRAP} = 0u;\n    {ret} ws_ret = m_{name}({args}, {TRAP});\n{key}    if ({TRAP} != 0u) {{ {trapped} }}\n    return ws_ret;\n}}"
+                )
+            }
+        };
         match entry {
             EntryPoint::Successors | EntryPoint::Trace | EntryPoint::Ordered => {
-                writeln!(out, "template <typename S> {f} {u32_} {name}({t}const State& s, {t}S& sink) {{ return m_{name}(s, sink); }}").unwrap();
+                out.push_str("template <typename S> ");
+                let trapped = if entry == EntryPoint::Successors {
+                    // a state that trapped has no count, so it is no deadlock either
+                    "sink.overflow(); return 1u;".into()
+                } else {
+                    format!("return {}u;", warpspec_abi::SATURATED)
+                };
+                let params = format!("{t}const State& s, {t}S& sink");
+                wrap(&mut out, u32_, &params, "s, sink", &trapped).unwrap();
             }
             EntryPoint::Invariants | EntryPoint::Fingerprint => {
                 let ret = if entry == EntryPoint::Fingerprint {
@@ -354,11 +455,13 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
                 } else {
                     u32_
                 };
-                writeln!(
-                    out,
-                    "{f} {ret} {name}({t}const State& s) {{ return m_{name}(s); }}"
-                )
-                .unwrap();
+                let trapped = if entry == EntryPoint::Fingerprint {
+                    "return ws_trap_key(s);".into()
+                } else {
+                    // names no invariant, which every host refuses
+                    format!("return {}u;", warpspec_abi::INV_OVERFLOW)
+                };
+                wrap(&mut out, ret, &format!("{t}const State& s"), "s", &trapped).unwrap();
             }
             EntryPoint::LiveState | EntryPoint::LiveStep => {
                 let Liveness::Lowered(l) = &m.live else {
@@ -368,17 +471,56 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
                     let sw = l.state_words();
                     let sa = d.array(u64_, sw);
                     writeln!(out, "{k} {u32_} LIVE_SW = {sw};").unwrap();
-                    writeln!(out, "{f} {u32_} {name}({t}const State& s, bool init, {t}{sa}& out) {{ return m_{name}(s, init, out); }}").unwrap();
+                    let params = format!("{t}const State& s, bool init, {t}{sa}& out");
+                    wrap(&mut out, u32_, &params, "s, init, out", &live_trapped).unwrap();
                 } else {
                     let ew = l.step_words();
                     let ea = d.array(u64_, ew);
                     writeln!(out, "{k} {u32_} LIVE_EW = {ew};").unwrap();
-                    writeln!(out, "{f} {u32_} {name}({t}const State& s, {t}const State& t, bool real, {t}{ea}& out) {{ return m_{name}(s, t, real, out); }}").unwrap();
+                    let params =
+                        format!("{t}const State& s, {t}const State& t, bool real, {t}{ea}& out");
+                    wrap(&mut out, u32_, &params, "s, t, real, out", &live_trapped).unwrap();
                 }
             }
         }
     }
     Ok((out, checks_pruned))
+}
+
+/// The key's function, as the kernels name it
+const FINGERPRINT_FN: &str = EntryPoint::Fingerprint.name();
+
+/// A key for a state whose fingerprint trapped, mixed from its words so that it is new to the
+/// visited set and the kernel goes on to call `invariants_hold`
+const TRAP_KEY: &str = "\
+inline ulong ws_trap_key(thread const State& s) {
+    ulong h = 0x9e3779b97f4a7c15ul;
+    for (uint i = 0u; i < WS_W; i++) {
+        h = (h ^ s[i]) * 0xff51afd7ed558ccdul;
+        h ^= h >> 32;
+    }
+    return h;
+}
+";
+
+/// Whether a call of `root` can reach one of `targets`
+fn reaches(by_name: &HashMap<&str, &Func>, root: &str, targets: &HashSet<String>) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(name) = stack.pop() {
+        if targets.contains(name) {
+            return true;
+        }
+        let Some(f) = by_name.get(name).filter(|_| seen.insert(name)) else {
+            continue;
+        };
+        visit_reachable(&f.body, &mut |e| {
+            if let ExprKind::Call { func, .. } = &e.kind {
+                stack.push(func);
+            }
+        });
+    }
+    false
 }
 
 /// Checks that the functions the kernels call have the signatures the wrappers assume
@@ -462,6 +604,115 @@ struct Emitter {
     emits_pruned: bool,
     /// The tuple types met so far, each one's own fields before it
     tuples: Vec<Vec<Ty>>,
+    /// The checked helpers the bodies call
+    guards: BTreeSet<Guard>,
+    /// The functions whose own body can trap
+    trapping: HashSet<String>,
+}
+
+/// MSL's trap flag, and CUDA's function that traps
+const TRAP: &str = "ws_trap";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Division {
+    Div,
+    Rem,
+    DivEuclid,
+    RemEuclid,
+}
+
+/// An operation undefined in C++ for some operands, emitted as a helper function that traps on
+/// those and does the operation on the rest
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Guard {
+    /// `i` as a 64-bit index into an array of `n`, for `i` of this type
+    Index(Int),
+    Divide(Division, Int),
+}
+
+impl Guard {
+    fn name(self) -> String {
+        match self {
+            Self::Index(i) => format!("ws_index_{}", i.rust_name()),
+            Self::Divide(op, i) => {
+                let op = match op {
+                    Division::Div => "div",
+                    Division::Rem => "rem",
+                    Division::DivEuclid => "div_euclid",
+                    Division::RemEuclid => "rem_euclid",
+                };
+                format!("ws_checked_{op}_{}", i.rust_name())
+            }
+        }
+    }
+
+    fn call(self, d: Cxx, args: &[&str]) -> String {
+        let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        args.extend(d.trap_arg());
+        format!("{}({})", self.name(), args.join(", "))
+    }
+
+    fn define(self, d: Cxx) -> R<String> {
+        let u64_ = d.int(Int::U64)?;
+        let (ret, params, bad, value) = match self {
+            Self::Index(i) => {
+                // sign extension puts a negative index past every length
+                let wide = if i.bits() == 128 { Int::U128 } else { Int::U64 };
+                let (at, len) = (
+                    if i == wide {
+                        "i".into()
+                    } else {
+                        d.int_cast(i, wide, "i")?
+                    },
+                    if wide == Int::U64 {
+                        "n".into()
+                    } else {
+                        d.int_cast(Int::U64, wide, "n")?
+                    },
+                );
+                let value = if i == Int::U64 {
+                    "i".into()
+                } else {
+                    d.int_cast(i, Int::U64, "i")?
+                };
+                let params = format!("{} i, {u64_} n", d.int(i)?);
+                (Int::U64, params, format!("{at} >= {len}"), value)
+            }
+            Self::Divide(op, i) => {
+                let t = d.int(i)?;
+                let mut bad = format!("b == {}", d.lit(i, 0)?);
+                if i.signed() {
+                    let (min, m1) = (d.lit(i, i.min())?, d.lit(i, -1)?);
+                    bad = format!("{bad} || (b == {m1} && a == {min})");
+                }
+                let value = match op {
+                    Division::Div => "a / b",
+                    Division::Rem => "a % b",
+                    Division::DivEuclid => "ws_div_euclid(a, b)",
+                    Division::RemEuclid => "ws_rem_euclid(a, b)",
+                };
+                // C++ promotes an 8- or 16-bit operand to int
+                let value = if i.bits() < 32 {
+                    d.cast(t, value)
+                } else {
+                    value.into()
+                };
+                (i, format!("{t} a, {t} b"), bad, value)
+            }
+        };
+        let params = std::iter::once(params)
+            .chain(d.trap_param())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!(
+            "{} {} {}({params}) {{\n    if ({bad}) {{ {} return {}; }}\n    return {value};\n}}\n",
+            d.func(),
+            d.int(ret)?,
+            self.name(),
+            d.trap(),
+            d.lit(ret, 0)?,
+        ))
+    }
 }
 
 impl Emitter {
@@ -557,6 +808,7 @@ impl Emitter {
         if f.sink {
             ps.push(format!("{th}S& {SINK}"));
         }
+        ps.extend(self.d.trap_param());
         let tmpl = if f.sink { "template <typename S> " } else { "" };
         Ok(format!(
             "{tmpl}{} {} m_{}({})",
@@ -736,7 +988,96 @@ impl<'a> FnEmitter<'a> {
 
     fn run(mut self) -> R<String> {
         self.block(&self.f.body)?;
+        if self.f.ret != Ty::Unit && !block_diverges(&self.f.body) {
+            self.trap()?;
+        }
         Ok(self.out)
+    }
+
+    /// Traps where control cannot go on, as it would fall off a function, a switch or a block
+    /// that owes a value
+    fn trap(&mut self) -> R<()> {
+        self.e.trapping.insert(self.f.name.clone());
+        self.line(&self.d.trap());
+        self.return_nothing()
+    }
+
+    /// Leaves the function after a trap, with a value nothing reads
+    fn return_nothing(&mut self) -> R<()> {
+        let ret = match &self.f.ret {
+            Ty::Unit => "return;".into(),
+            t => format!("return {}{{}};", self.e.ty(t)?),
+        };
+        self.line(&ret);
+        Ok(())
+    }
+
+    /// A call of the checked helper `g`
+    fn guarded(&mut self, g: Guard, args: &[&str]) -> String {
+        self.e.guards.insert(g);
+        self.e.trapping.insert(self.f.name.clone());
+        g.call(self.d, args)
+    }
+
+    /// Index `i` into an array of `n`, checked unless it is a literal in range, and kept in a
+    /// local when `need_temp`
+    fn index(&mut self, i: &Expr, n: u64, need_temp: bool) -> R<String> {
+        if index_below(i, n) {
+            // MSL cannot subscript with its 128-bit struct
+            return match i.kind {
+                ExprKind::Int(k) if wide(&i.ty) => self.d.lit(Int::U64, k),
+                _ => self.expr(i),
+            };
+        }
+        let int = i.ty.int().ok_or("an index that is not an integer")?;
+        let c = self.expr(i)?;
+        let n = self.d.lit(Int::U64, n.into())?;
+        let at = self.guarded(Guard::Index(int), &[&c, &n]);
+        if !need_temp {
+            return Ok(at);
+        }
+        let tmp = self.fresh("ws_op");
+        self.line(&format!("{} {tmp} = {at};", self.d.int(Int::U64)?));
+        Ok(tmp)
+    }
+
+    /// The condition for another turn of a loop, `c` or none: after a trap in MSL nothing it
+    /// tests can be trusted to end it
+    fn turn(&self, c: Option<&str>) -> String {
+        match (self.d, c) {
+            (Cxx::Msl, None) => format!("{TRAP} == 0u"),
+            (Cxx::Msl, Some(c)) => format!("{TRAP} == 0u && ({c})"),
+            (Cxx::Cuda, c) => c.unwrap_or("true").into(),
+        }
+    }
+
+    /// A call of the sink that gives nothing back. In MSL a trap before it suppresses it
+    fn sink_stmt(&mut self, s: &SinkCall) -> R<()> {
+        let arg = match s {
+            SinkCall::Emit(x) | SinkCall::Pruned(x) => {
+                let local = matches!(x.kind, ExprKind::Local(_));
+                Some(self.expr_maybe_temp(x, self.d == Cxx::Msl && !local)?)
+            }
+            _ => None,
+        };
+        if matches!(s, SinkCall::Pruned(_)) {
+            self.e.emits_pruned = true;
+        }
+        let method = match s {
+            SinkCall::Generated => "generated",
+            SinkCall::Overflow => "overflow",
+            SinkCall::Emit(_) => "emit",
+            SinkCall::Pruned(_) => "pruned",
+            SinkCall::ChecksPruned | SinkCall::Trace(_) => {
+                return Err("a sink call that gives a value back, as a unit".into());
+            }
+        };
+        let call = format!("{SINK}.{method}({})", arg.unwrap_or_default());
+        self.line(&match self.d {
+            Cxx::Msl => format!("if ({TRAP} == 0u) {{ {call}; }}"),
+            Cxx::Cuda => format!("{call};"),
+        });
+        Ok(())
     }
 
     fn line(&mut self, s: &str) {
@@ -794,9 +1135,18 @@ impl<'a> FnEmitter<'a> {
             break_depth: 0,
             loop_depth: 0,
         });
-        let res = self.nested("do {", body, "} while (false);");
+        let owes_value =
+            matches!(self.labels.last(), Some(f) if matches!(f.result, BlockResult::Value(_)));
+        self.line("do {");
+        self.ind += 1;
+        self.block(body)?;
+        if owes_value && !block_diverges(body) {
+            self.trap()?;
+        }
+        self.ind -= 1;
+        self.line("} while (false);");
         self.labels.pop();
-        res
+        Ok(())
     }
 
     /// If inside a labeled block with an exit flag and `body_exits` is true, propagates the
@@ -826,7 +1176,8 @@ impl<'a> FnEmitter<'a> {
                 self.line("}");
                 Ok(())
             }
-            ExprKind::Call { .. } | ExprKind::Sink(_) => {
+            ExprKind::Sink(s) => self.sink_stmt(s),
+            ExprKind::Call { .. } => {
                 let c = self.expr(e)?;
                 self.line(&format!("{c};"));
                 Ok(())
@@ -870,7 +1221,7 @@ impl<'a> FnEmitter<'a> {
                     self.unit_expr_stmt(e)?;
                 } else {
                     let c = self.expr(e)?;
-                    if matches!(e.kind, ExprKind::Call { .. } | ExprKind::Sink(_)) {
+                    if matches!(e.kind, ExprKind::Call { .. }) {
                         self.line(&format!("{c};"));
                     } else {
                         self.line(&format!("(void)({c});"));
@@ -896,7 +1247,7 @@ impl<'a> FnEmitter<'a> {
                     .last()
                     .is_some_and(|f| block_exits_label(f.label, body));
                 if staged(cond) {
-                    self.line("while (true) {");
+                    self.line(&format!("while ({}) {{", self.turn(None)));
                     self.ind += 1;
                     let c = self.expr(cond)?;
                     self.line(&format!("if (!({c})) {{ break; }}"));
@@ -918,7 +1269,8 @@ impl<'a> FnEmitter<'a> {
                         f.break_depth += 1;
                         f.loop_depth += 1;
                     }
-                    let res = self.nested(&format!("while ({c}) {{"), body, "}");
+                    let turn = self.turn(Some(&c));
+                    let res = self.nested(&format!("while ({turn}) {{"), body, "}");
                     if let Some(f) = self.labels.last_mut() {
                         f.break_depth -= 1;
                         f.loop_depth -= 1;
@@ -936,12 +1288,20 @@ impl<'a> FnEmitter<'a> {
                     f.break_depth += 1;
                     f.loop_depth += 1;
                 }
-                let res = self.nested("while (true) {", body, "}");
+                let res = self.nested(&format!("while ({}) {{", self.turn(None)), body, "}");
                 if let Some(f) = self.labels.last_mut() {
                     f.break_depth -= 1;
                     f.loop_depth -= 1;
                 }
                 res?;
+                if self.d == Cxx::Msl {
+                    // what follows may count on the loop having no other way out
+                    self.line(&format!("if ({TRAP} != 0u) {{"));
+                    self.ind += 1;
+                    self.return_nothing()?;
+                    self.ind -= 1;
+                    self.line("}");
+                }
                 self.maybe_propagate_exit(exits);
             }
             Stmt::Break => {
@@ -1036,6 +1396,12 @@ impl<'a> FnEmitter<'a> {
                         self.nested("{", &arm.body, "}")?;
                         self.ind -= 1;
                     }
+                    if !arms.iter().any(|a| a.default) {
+                        self.line("default:");
+                        self.ind += 1;
+                        self.trap()?;
+                        self.ind -= 1;
+                    }
                     self.line("}");
                     Ok(())
                 })();
@@ -1080,6 +1446,12 @@ impl<'a> FnEmitter<'a> {
             } else {
                 self.nested("else {", &arm.body, "}")?;
             }
+        } else {
+            self.line(if open == "if" { "{" } else { "else {" });
+            self.ind += 1;
+            self.trap()?;
+            self.ind -= 1;
+            self.line("}");
         }
         self.ind -= 1;
         self.line("}");
@@ -1119,7 +1491,12 @@ impl<'a> FnEmitter<'a> {
             Place::Local(l) => self.name(*l)?.to_string(),
             Place::Index(b, i) => {
                 let base = self.place_with(b, materialize_indices || staged(i))?;
-                let idx = self.expr_maybe_temp(i, materialize_indices || i.has_call())?;
+                let (_, n) = self
+                    .f
+                    .place_ty(b)
+                    .and_then(Ty::array)
+                    .ok_or("an index into a non-array")?;
+                let idx = self.index(i, n, materialize_indices || i.has_call())?;
                 format!("{base}[{idx}]")
             }
             Place::Field(b, j) => format!("{}.f{j}", self.place_with(b, materialize_indices)?),
@@ -1219,7 +1596,8 @@ impl<'a> FnEmitter<'a> {
             }
             ExprKind::Index(a, i) => {
                 let base = self.indexed_with(a, staged(i))?;
-                format!("{base}[{}]", self.expr(i)?)
+                let (_, n) = a.ty.array().ok_or("an index into a non-array")?;
+                format!("{base}[{}]", self.index(i, n, false)?)
             }
             ExprKind::Field(b, j) => format!("{}.f{j}", self.expr(b)?),
             ExprKind::Call { func, args, sink } => {
@@ -1258,6 +1636,7 @@ impl<'a> FnEmitter<'a> {
                     }
                     cs.push(SINK.into());
                 }
+                cs.extend(self.d.trap_arg());
                 format!("m_{func}({})", cs.join(", "))
             }
             // the generator refuses such a model with an InternedHandle blocker before lowering
@@ -1279,13 +1658,10 @@ impl<'a> FnEmitter<'a> {
                     return Err("a sink call from a function without one".into());
                 }
                 match s {
-                    SinkCall::Generated => format!("{SINK}.generated()"),
-                    SinkCall::Overflow => format!("{SINK}.overflow()"),
-                    SinkCall::Emit(x) => format!("{SINK}.emit({})", self.expr(x)?),
-                    SinkCall::Pruned(x) => {
-                        self.e.emits_pruned = true;
-                        format!("{SINK}.pruned({})", self.expr(x)?)
-                    }
+                    SinkCall::Generated
+                    | SinkCall::Overflow
+                    | SinkCall::Emit(_)
+                    | SinkCall::Pruned(_) => return Err("a unit value".into()),
                     // these kernels always check pruned successors
                     SinkCall::ChecksPruned => "true".to_string(),
                     SinkCall::Trace(ev) => {
@@ -1294,7 +1670,11 @@ impl<'a> FnEmitter<'a> {
                             .into_iter()
                             .map(|x| self.expr(x))
                             .collect::<R<Vec<_>>>()?;
-                        format!("{SINK}.{}({})", ev.name(), xs.join(", "))
+                        let call = format!("{SINK}.{}({})", ev.name(), xs.join(", "));
+                        match self.d {
+                            Cxx::Msl => format!("({TRAP} == 0u && {call})"),
+                            Cxx::Cuda => call,
+                        }
                     }
                 }
             }
@@ -1359,22 +1739,10 @@ impl<'a> FnEmitter<'a> {
         })
     }
 
-    /// `c`, of type `from`, cast to `to` where one is MSL's 128-bit struct: widening goes
-    /// through a 64-bit value of the source's signedness, which the prelude zero- or
-    /// sign-extends, and narrowing keeps the low half, then C++'s own conversion truncates it
+    /// `c`, an integer or bool of type `from`, cast to the integer type `to`
     fn wide_cast(&self, from: &Ty, to: &Ty, c: String) -> R<String> {
-        let to_int = to.int().ok_or("a cast to a non-integer")?;
-        Ok(match (from, to_int.bits()) {
-            (Ty::Int(f), 128) if f.bits() == 128 => format!("{}_of({c})", self.d.int(to_int)?),
-            (_, 128) => {
-                let via = match from {
-                    Ty::Int(f) if f.signed() => "long",
-                    _ => "ulong",
-                };
-                format!("{}_of({})", self.d.int(to_int)?, self.d.cast(via, &c))
-            }
-            _ => self.d.cast(self.d.int(to_int)?, &format!("ws_lo({c})")),
-        })
+        let to = to.int().ok_or("a cast to a non-integer")?;
+        self.d.int_cast(from.int().unwrap_or(Int::U64), to, &c)
     }
 
     /// `a` as the base of an index: an element of an array constant is read from its C array
@@ -1385,7 +1753,8 @@ impl<'a> FnEmitter<'a> {
             ExprKind::Const(n) => Ok(format!("m_{n}")),
             ExprKind::Index(b, i) => {
                 let base = self.indexed_with(b, materialize_indices || staged(i))?;
-                let idx = self.expr_maybe_temp(i, materialize_indices || i.has_call())?;
+                let (_, n) = b.ty.array().ok_or("an index into a non-array")?;
+                let idx = self.index(i, n, materialize_indices || i.has_call())?;
                 Ok(format!("{base}[{idx}]"))
             }
             ExprKind::Local(_) => self.expr(a),
@@ -1489,6 +1858,16 @@ impl<'a> FnEmitter<'a> {
                 BinOp::Le => format!("(!ws_lt({rc}, {lc}))"),
                 _ => format!("(!ws_lt({lc}, {rc}))"),
             });
+        }
+        if let (BinOp::Div | BinOp::Rem, Some(i)) = (op, int)
+            && !safe_divisor(r, int)
+        {
+            let op = if op == BinOp::Div {
+                Division::Div
+            } else {
+                Division::Rem
+            };
+            return Ok(self.guarded(Guard::Divide(op, i), &[&lc, &rc]));
         }
         let signed = int.is_some_and(Int::signed);
         let sym = match op {
@@ -1599,6 +1978,16 @@ impl<'a> FnEmitter<'a> {
             _ => {}
         }
         let cs = self.expr_list(args)?;
+        if let Intrinsic::DivEuclid | Intrinsic::RemEuclid = k
+            && !safe_divisor(&args[1], int)
+        {
+            let op = if k == Intrinsic::DivEuclid {
+                Division::DivEuclid
+            } else {
+                Division::RemEuclid
+            };
+            return Ok(self.guarded(Guard::Divide(op, arg_int), &[&cs[0], &cs[1]]));
+        }
         let call = |h: &str| format!("{h}({})", cs.join(", "));
         match k {
             Intrinsic::DivEuclid => self.narrow(int, call("ws_div_euclid")),

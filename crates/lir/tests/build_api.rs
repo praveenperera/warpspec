@@ -2100,9 +2100,10 @@ fn main() {{
         let tu = format!(
             "#include <cstdio>\n#include \"{shim}\"\n#define WS_W 1\n{prelude}\n{msl}\n\
              int main() {{\n\
+                 uint ws_trap = 0u;\n\
                  for (ulong x = 0; x < 10; x++) {{\n\
                      if (x > 0) std::printf(\",\");\n\
-                     std::printf(\"%llu\", (unsigned long long)m_nested_blocks(x));\n\
+                     std::printf(\"%llu\", (unsigned long long)m_nested_blocks(x, ws_trap));\n\
                  }}\n\
                  std::printf(\"\\n\");\n\
                  return 0;\n\
@@ -2456,10 +2457,11 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
     for d in [Dialect::Msl, Dialect::Cuda] {
         let code = emit(&harness::gpu(&ok_mod), d).expect("emit succeeds");
         assert!(!code.contains("[&]"), "{d:?} emitted lambda:\n{code}");
-        assert!(
-            code.contains("m_bump(acc);"),
-            "{d:?} missed unit exit call:\n{code}"
-        );
+        let call = match d {
+            Dialect::Msl => "m_bump(acc, ws_trap);",
+            Dialect::Cuda => "m_bump(acc);",
+        };
+        assert!(code.contains(call), "{d:?} missed unit exit call:\n{code}");
     }
 }
 

@@ -2059,7 +2059,7 @@ fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<(
         }
         rust.push_str(&format!("println!(\"{{}}\",m::{name}());\n"));
         cpp.push_str(&format!(
-            "printf(\"%llu\\n\",(unsigned long long)m_{name}());\n"
+            "printf(\"%llu\\n\",(unsigned long long)m_{name}(TRAP));\n"
         ));
         want.push(expected.to_string());
     }
@@ -2073,7 +2073,13 @@ fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<(
     );
     #[cfg(unix)]
     for (dialect, tag) in [(Dialect::Cuda, "cuda"), (Dialect::Msl, "msl")] {
-        let src = format!("{}\n{cpp}}}", harness::host_source(&m, dialect));
+        // MSL's functions take the flag a failed check sets
+        let trap = match dialect {
+            Dialect::Msl => "static uint ws_trap = 0u;\n#define TRAP ws_trap\n",
+            Dialect::Cuda => "#define TRAP\n",
+        };
+        let head = harness::host_source(&m, dialect);
+        let src = format!("{head}\n{trap}{cpp}return TRAP + 0;\n}}");
         assert_eq!(harness::compile_and_run_cpp(&dir, tag, &src), want, "{tag}");
     }
     let _ = std::fs::remove_dir_all(dir);
