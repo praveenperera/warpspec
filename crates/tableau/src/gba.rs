@@ -65,7 +65,10 @@ pub fn tableau_with(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
 }
 
 /// The expansion of Gerth, Peled, Vardi and Wolper, comparing each finished node with every
-/// earlier one
+/// earlier one. A `\/` or `<>` splits a node only where the node does not already require one
+/// of its operands, as TLC's beta expansion does (`TBPar.particleClosureBeta`): the split's
+/// other half would only add obligations to a node that satisfies the formula, and nested
+/// `~>` and `[]<>` make the number of such halves exponential in the nesting
 fn expansion(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
     #[derive(Clone)]
     struct P {
@@ -73,6 +76,12 @@ fn expansion(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
         new: BTreeSet<Tf>,
         old: BTreeSet<Tf>,
         next: BTreeSet<Tf>,
+    }
+    impl P {
+        /// Whether every behavior of the node satisfies `f` at the node's position
+        fn requires(&self, f: &Tf) -> bool {
+            self.old.contains(f) || self.new.contains(f)
+        }
     }
     // node i of `done` has id i + 1; id 0 stands for the start
     let mut done: Vec<P> = Vec::new();
@@ -141,12 +150,18 @@ fn expansion(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
                 q.old.insert(eta);
                 stack.push(q);
             }
+            Tf::Or(xs) if xs.iter().any(|x| q.requires(x)) => {
+                q.old.insert(eta);
+                stack.push(q);
+            }
+            Tf::Eventually(x) if q.requires(x) => {
+                q.old.insert(eta);
+                stack.push(q);
+            }
             Tf::Or(xs) => {
                 for x in xs {
                     let mut q1 = q.clone();
-                    if !q1.old.contains(x) {
-                        q1.new.insert(x.clone());
-                    }
+                    q1.new.insert(x.clone());
                     q1.old.insert(eta.clone());
                     stack.push(q1);
                 }
@@ -154,9 +169,7 @@ fn expansion(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
             Tf::Eventually(x) => {
                 // x now, or <>x from the next position on
                 let mut q1 = q.clone();
-                if !q1.old.contains(&**x) {
-                    q1.new.insert((**x).clone());
-                }
+                q1.new.insert((**x).clone());
                 q1.old.insert(eta.clone());
                 stack.push(q1);
                 q.next.insert(eta.clone());
@@ -546,6 +559,100 @@ mod tests {
             let t = tableau(f).unwrap();
             assert_eq!(accepts(&t, stem, cycle), *want, "case {k}: {f:?}");
         }
+    }
+
+    /// `P ~> Q`
+    fn leads(p: Tf, q: Tf) -> Tf {
+        Tf::always(Tf::or(vec![p.neg(), Tf::eventually(q)]))
+    }
+
+    /// `~a ~> ([](<>((([](<>([](<>([]([]b) ~> c) ~> FALSE))) ~> d) => FALSE) ~> e)) ~> FALSE)`
+    fn nested_leads_to([a, b, c, d, e]: [Tf; 5]) -> Tf {
+        let ends = |x: Tf| leads(x, Tf::Bool(false));
+        let inner = Tf::always(ends(Tf::eventually(leads(Tf::always(b), c))));
+        let implied = leads(Tf::always(Tf::eventually(inner)), d).neg();
+        let outer = Tf::always(Tf::eventually(leads(implied, e)));
+        leads(a.neg(), ends(outer))
+    }
+
+    /// Whether `f` holds at position `i` of the lasso `pos`, whose last position steps to
+    /// `loop_to`, by the meaning of each operator
+    fn holds_at(f: &Tf, pos: &[Pos], loop_to: usize, i: usize) -> bool {
+        let mut later = i.min(loop_to)..pos.len();
+        match f {
+            Tf::Bool(b) => *b,
+            Tf::State(_, p) => pos[i].0 == *p,
+            Tf::Step(_, p) => pos[i].1 == *p,
+            Tf::And(xs) => xs.iter().all(|x| holds_at(x, pos, loop_to, i)),
+            Tf::Or(xs) => xs.iter().any(|x| holds_at(x, pos, loop_to, i)),
+            Tf::Always(x) => later.all(|j| holds_at(x, pos, loop_to, j)),
+            Tf::Eventually(x) => later.any(|j| holds_at(x, pos, loop_to, j)),
+        }
+    }
+
+    #[test]
+    fn an_expansion_accepts_the_lassos_its_nested_formula_holds_on() {
+        let (p, a) = (Tf::State(0, true), Tf::Step(0, true));
+        let formulas = [
+            nested_leads_to([p.clone(), p.clone(), a.clone(), p.neg(), a.clone()]),
+            nested_leads_to([a.clone(), a.neg(), p.clone(), a.clone(), p.clone()]),
+            leads(leads(leads(p.clone(), a.clone()), p.neg()), a.neg()),
+            Tf::always(Tf::and(vec![
+                Tf::or(vec![p.clone(), Tf::eventually(a.clone())]),
+                Tf::eventually(Tf::or(vec![a.clone(), Tf::always(p.clone())])),
+            ])),
+            // `p \/ a` and `<>p` beside `p`, which each node holding p satisfies already
+            Tf::always(Tf::and(vec![
+                p.clone(),
+                Tf::or(vec![p.clone(), Tf::always(a.clone())]),
+                Tf::eventually(p.clone()),
+            ])),
+        ];
+        let all: [Pos; 4] = [(false, false), (false, true), (true, false), (true, true)];
+        let mut lassos: Vec<(Vec<Pos>, Vec<Pos>)> = Vec::new();
+        let stems = std::iter::once(Vec::new()).chain(all.map(|x| vec![x]));
+        for stem in stems {
+            for x in all {
+                lassos.push((stem.clone(), vec![x]));
+                lassos.extend(all.map(|y| (stem.clone(), vec![x, y])));
+            }
+        }
+        for f in formulas.iter().flat_map(|f| [f.clone(), f.neg()]) {
+            let t = expansion(&f, &mut || Ok(())).unwrap();
+            let mut holding = 0;
+            for (stem, cycle) in &lassos {
+                let pos: Vec<Pos> = stem.iter().chain(cycle).copied().collect();
+                let holds = holds_at(&f, &pos, stem.len(), 0);
+                holding += usize::from(holds);
+                assert_eq!(
+                    accepts(&t, stem, cycle),
+                    holds,
+                    "{f:?} on {stem:?} then {cycle:?}"
+                );
+            }
+            assert!(
+                (1..lassos.len()).contains(&holding),
+                "{f:?} decides nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deeply_nested_leads_to_expands_within_a_small_budget() {
+        // splitting nodes that satisfy a `\/` or `<>` already took over 10^8 steps here
+        let f = nested_leads_to(std::array::from_fn(|i| Tf::State(i, true))).neg();
+        let mut ticks = 0usize;
+        let t = tableau_with(&f, &mut || {
+            ticks += 1;
+            if ticks > 1_000_000 {
+                Err("past the budget".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!((t.nodes.len(), t.accept.len()), (117, 10));
+        assert_eq!(t.safety_sink, None);
     }
 
     #[test]
