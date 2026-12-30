@@ -371,7 +371,9 @@ fn parse_buckets(s: &str) -> Result<BucketCount, String> {
 fn parse_dfid(value: &str) -> Result<NonZeroU32, String> {
     value
         .parse()
-        .map_err(|_| "expected a depth of 2 or more states".into())
+        .ok()
+        .filter(|depth: &NonZeroU32| depth.get() >= 2)
+        .ok_or_else(|| "expected a depth of 2 or more states".into())
 }
 
 fn parse_slots(s: &str) -> Result<u64, String> {

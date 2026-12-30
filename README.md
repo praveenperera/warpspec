@@ -18,7 +18,7 @@ For a temporal property, warpspec checks specification assumptions before it che
 
 A `VIEW` lets the checker keep one state for each distinct view. If the view merges states with different successors, the search can miss a violation. See [counterexamples, VIEW and SYMMETRY](docs/cli.md#counterexamples-view-and-symmetry).
 
-Use `warpspec check --dfid N` or `warpspec tlc -dfid N` to check safety along paths of up to N states each on one CPU worker. The [CPU storage options](docs/cli.md#the-interpreter-and-the-cpu-backends) let a breadth-first search use compact buckets, wider fingerprints or a visited index that spills to disk.
+Use `warpspec check --dfid N` or `warpspec tlc -dfid N` to check safety along paths of up to N states (at least 2) on one CPU worker. The [CPU storage options](docs/cli.md#the-interpreter-and-the-cpu-backends) let a breadth-first search use compact buckets, wider fingerprints or a visited index that spills to disk.
 
 With [depth-first search](docs/architecture.md#depth-first-iterative-deepening), TLC can select a different initial state on each run. If two paths fail for different reasons, the exit code depends on which path fails first. warpspec visits initial states in the order that `Init` generates them.
 

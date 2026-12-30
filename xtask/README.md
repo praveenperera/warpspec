@@ -273,10 +273,10 @@ Fuzz and conformance checks classify WarpSpec stops by tag or JSON error kind, r
 FuzzTLA: it generates its own specs (records, variant records, sequences, functions with
 `EXCEPT`, `CHOOSE`, `LOCAL` definitions, quantifiers, `\div` and `%` on negative values,
 CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversarial family
-(`override`, `module-overrides`, `symmetry`, `hostile-text`, `multiplicity`, `runtime-set-tuple`, `set-quantifier`,
-`lazy-function`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
+(`override`, `module-overrides`, `symmetry`, `hostile-text`, `multiplicity`, `runtime-set-tuple`,
+`lazy-function`, `stored-function`, `made-strings`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
 `runtime-class-set`, `continued-deadlock`, `community-io`, `statement-cache`, `mixed-failures`,
-`simulation-order`, `bitwise`, `bag-queries`, `query-overflow`, `init-order`, `pruned-action`,
+`simulation-order`, `set-quantifier`, `bitwise`, `bag-queries`, `query-overflow`, `init-order`, `pruned-action`,
 `filter-fault`, and `community` for sequence folds and nested SVG traces using
 `CommunityModules-deps.jar`). The checks compare the interpreter, cold
 default, Cranelift and rustc searches, continuation, DFID and seeded walks with pinned TLC.
@@ -481,9 +481,9 @@ inputs=_scratch/release-inputs
 mkdir -p "$inputs/fuzz"
 cargo xtask release-evidence "$inputs" --run tlc-suite
 for family in random override module-overrides symmetry hostile-text multiplicity runtime-set-tuple \
-  lazy-function infinite-compare subseq temporal tlcget-key set-quantifier runtime-class-set \
-  continued-deadlock community-io statement-cache mixed-failures simulation-order \
-  bitwise bag-queries query-overflow init-order pruned-action filter-fault
+  lazy-function stored-function made-strings infinite-compare subseq temporal tlcget-key \
+  runtime-class-set continued-deadlock community-io statement-cache mixed-failures \
+  simulation-order set-quantifier bitwise bag-queries query-overflow init-order pruned-action filter-fault
 do
   cargo xtask release-evidence "$inputs/fuzz" --run "$family"
 done

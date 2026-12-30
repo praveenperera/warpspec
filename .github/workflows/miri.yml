@@ -48,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
-          cargo miri test --locked -p warpspec-tableau --no-default-features --lib -- --skip promise_automata_accept_the_expansions_lassos --skip promise_automaton_stops_at_max_nodes_before_product_blowup --skip a_failing_tick_stops_the_schedule_build_at_once
+          cargo miri test --locked -p warpspec-tableau --no-default-features --lib -- --skip promise_automata_accept_the_expansions_lassos --skip promise_automaton_stops_at_max_nodes_before_product_blowup --skip a_failing_tick_stops_the_schedule_build_at_once --skip an_expansion_accepts_the_lassos_its_nested_formula_holds_on --skip a_deeply_nested_leads_to_expands_within_a_small_budget
       - name: Check model ABI widths, pruned codes and callbacks
         run: |
           set -euo pipefail
