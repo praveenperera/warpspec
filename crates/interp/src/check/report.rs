@@ -447,17 +447,6 @@ impl Printing {
         log.cut_marks(n);
         entries.into_iter().map(|e| e.values).collect()
     }
-
-    /// Drops the prints in `range`, none of which a trace names
-    pub(crate) fn drain(&self, range: Range<usize>) {
-        let mut log = self.log.borrow_mut();
-        let start = range.start;
-        let removed_end = range.end.min(log.entries.len());
-        log.entries.drain(range);
-        for at in log.marks().filter(|at| at.0 > start) {
-            at.0 = start + at.0.saturating_sub(removed_end);
-        }
-    }
 }
 
 /// `_POSSIBLE`'s register as `m`'s search left it, and as Init's states did, which a search
@@ -577,7 +566,7 @@ mod tests {
         let log = printing.take();
         assert_eq!(log.initial_end().index(), 2);
 
-        // truncate, split_off and drain keep the recorded boundary valid
+        // truncate and split_off keep the recorded boundary valid
         let printing = Printing::default();
         printing.enter(PrintPhase::Initial);
         printing.record(vec!["i0".into()]);
@@ -585,11 +574,9 @@ mod tests {
         printing.within(PrintPhase::Recovery, || printing.record(vec!["ir".into()]));
         printing.enter(PrintPhase::Search);
         printing.record(vec!["s0".into()]);
-        printing.drain(0..1);
-        assert_eq!(printing.log().initial_end().index(), 2);
-        let tail = printing.split_off(2);
+        let tail = printing.split_off(3);
         assert_eq!(tail, vec![vec!["s0"]]);
-        assert_eq!(printing.log().initial_end().index(), 2);
+        assert_eq!(printing.log().initial_end().index(), 3);
         printing.truncate(1);
         assert_eq!(printing.log().initial_end().index(), 1);
     }
@@ -608,10 +595,7 @@ mod tests {
         let starts = |p: &Printing| [2, 3, 4].map(|d| p.log().level_start(d).map(PrintAt::index));
         assert_eq!(starts(&printing), [Some(2), Some(3), None]);
 
-        // dropping prints moves the starts after them and keeps none past the log's end
-        printing.drain(0..1);
-        assert_eq!(starts(&printing), [Some(1), Some(2), None]);
-        assert_eq!(printing.log().values(), [["i1"], ["s2"], ["s3"]]);
+        // dropping prints keeps no start past the log's end
         printing.truncate(1);
         assert_eq!(starts(&printing), [Some(1), Some(1), None]);
     }

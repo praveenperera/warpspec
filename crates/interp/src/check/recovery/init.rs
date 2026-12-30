@@ -1,6 +1,5 @@
 //! TLC's second pass over Init, which places the error the first one met
 
-use std::ops::Range;
 use std::rc::Rc;
 
 use warpspec_abi::RaisedKind;
@@ -21,7 +20,7 @@ use crate::check::failure::recovery;
 use crate::check::initial::{InitAtomError, InitialSite};
 use crate::check::judge::{Breach, Checks, InModel, scan_invariants};
 use crate::check::recovery::render::Head;
-use crate::check::report::Trace;
+use crate::check::report::{PrintPhase, Trace};
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{
@@ -40,11 +39,7 @@ pub(in crate::check) enum InitReplay {
         fault: CheckError,
         context: Box<InitialContext>,
     },
-    Live {
-        error: InitAtomError,
-        first: usize,
-        tableau_prints: Vec<Range<usize>>,
-    },
+    Live(InitAtomError),
 }
 
 /// How TLC's second pass over Init raises an error, as far as the interpreter can tell
@@ -343,14 +338,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             InitReplay::Evaluation(fault) => {
                 return self.settle_evaluation(&pass, res, fault, caught);
             }
-            InitReplay::Live {
-                error,
-                first,
-                tableau_prints,
-            } => {
-                self.drop_repeated_prints(pass.prints_before, first, tableau_prints)?;
-                Some(error)
-            }
+            InitReplay::Live(error) => Some(error),
         };
         self.stats.queue(if batch { 0 } else { level.len() as u64 });
         if let Some(stop) = pass.stop.take() {
@@ -365,6 +353,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // initial state, including duplicates and CONSTRAINT-pruned states
         self.stats.generated(pass.generated);
         let error = live.ok_or_else(|| recovery("initial check did not repeat"))?;
+        // TLC reports the atom's error between the prints of the two passes
+        let replayed = m.output.prints.split_off(pass.prints_before);
+        m.output.prints.within(PrintPhase::Replay, || {
+            replayed.into_iter().for_each(|v| m.output.prints.record(v));
+        });
         self.live_verdict(error, pass.reported)
     }
 
@@ -703,37 +696,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             },
             None,
         ))
-    }
-
-    /// Drops what the second pass printed again of the lines from `first` to `before`. Only new
-    /// states enter the tableau, so its original lines never repeat
-    fn drop_repeated_prints(
-        &self,
-        before: usize,
-        first: usize,
-        tableau_prints: Vec<Range<usize>>,
-    ) -> R<()> {
-        let log = self.m.output.prints.log();
-        let prints = log.entries();
-        let mut repeated = 0;
-        let mut start = first;
-        for span in tableau_prints
-            .into_iter()
-            .chain(std::iter::once(before..before))
-        {
-            let at = before + repeated;
-            let count = span.start - start;
-            if prints.get(at..at + count) != Some(&prints[start..span.start]) {
-                return Err(Fault::unsupported(
-                    "a retry of Init that printed otherwise than its first pass",
-                ));
-            }
-            repeated += count;
-            start = span.end;
-        }
-        drop(log);
-        self.m.output.prints.drain(before..before + repeated);
-        Ok(())
     }
 
     /// The verdict of the error `stop` the second pass raised after `generated` states, where

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use warpspec_interp::{
-    IntegerPolicy, InvariantErrorAt, Limits, Options, PropertyKind, RunConfig, Stop, Verdict, check,
+    IntegerPolicy, InvariantErrorAt, Limits, Options, PrintPhase, PropertyKind, RunConfig, Stop,
+    Verdict, check,
 };
 
 fn repo() -> PathBuf {
@@ -4737,6 +4738,138 @@ Prop == <>(Head(<<>>) = x)
         (r.stats.distinct, r.stats.generated, r.stats.queue),
         (1, 3, 1)
     );
+}
+
+/// A temporal atom divides by zero on the first initial state. TLC reports it, then computes
+/// Init again and prints again: Init, the CONSTRAINT and the invariants run on every state, a
+/// tableau atom on each new one alone, and a register keeps what the first pass wrote. The
+/// second pass's own error, where it meets one, follows its prints
+#[test]
+fn liveness_init_atom_error_prints_both_passes_over_init() {
+    let model = |name: &str, assume: &str, init: &str, inv: &str, prop: &str, c: &str| {
+        format!(
+            r"---- MODULE {name} ----
+EXTENDS Integers, TLC
+VARIABLE x
+ASSUME {assume}
+Init == {init}
+Next == x' = x
+Inv == {inv}
+Prop == <>({prop})
+C == {c}
+====
+"
+        )
+    };
+    let div = r"(1 \div x) = 0";
+    let init = r"x \in 0..2 /\ PrintT(100 + x)";
+    let atom_error = |v: &Verdict| matches!(v, Verdict::InitTemporalError { reported: None, .. });
+    for (name, tla, verdict, counts, first, second) in [
+        (
+            "InitAgain",
+            model("InitAgain", "TRUE", init, "TRUE", div, "TRUE"),
+            &atom_error as &dyn Fn(&Verdict) -> bool,
+            (3, 3, 3),
+            &["100"][..],
+            &["100", "101", "102"][..],
+        ),
+        (
+            "InitAgainInv",
+            model("InitAgainInv", "TRUE", init, "x # 0", div, "TRUE"),
+            &|v| {
+                matches!(
+                    v,
+                    Verdict::InitTemporalError {
+                        reported: Some(_),
+                        ..
+                    }
+                )
+            },
+            (1, 1, 1),
+            &["100"],
+            &["100"],
+        ),
+        (
+            "InitAgainChecks",
+            model(
+                "InitAgainChecks",
+                "TRUE",
+                init,
+                "PrintT(110 + x)",
+                div,
+                "PrintT(120 + x)",
+            ),
+            &atom_error,
+            (3, 3, 3),
+            &["100", "120"],
+            &[
+                "100", "120", "110", "101", "121", "111", "102", "122", "112",
+            ],
+        ),
+        (
+            "InitAgainAtom",
+            model(
+                "InitAgainAtom",
+                "TRUE",
+                init,
+                "TRUE",
+                r"PrintT(130 + x) /\ (1 \div x) = 0",
+                "TRUE",
+            ),
+            &atom_error,
+            (3, 3, 3),
+            &["100", "130"],
+            &["100", "101", "131", "102", "132"],
+        ),
+        (
+            "InitAgainRegister",
+            model(
+                "InitAgainRegister",
+                "TLCSet(1, 5)",
+                r"x \in 0..1 /\ PrintT(TLCGet(1)) /\ TLCSet(1, TLCGet(1) + 1)",
+                "TRUE",
+                div,
+                "TRUE",
+            ),
+            &atom_error,
+            (2, 2, 2),
+            &["5"],
+            &["6", "7"],
+        ),
+        (
+            "InitAgainInvRaises",
+            model(
+                "InitAgainInvRaises",
+                "TRUE",
+                init,
+                r"1 \div (x - 1) # 7",
+                div,
+                "TRUE",
+            ),
+            &|v| matches!(v, Verdict::InvariantError { .. }),
+            (2, 2, 2),
+            &["100", "100", "101"],
+            &[],
+        ),
+    ] {
+        let r = check_temp(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\nCONSTRAINT C\n",
+            &Options::default(),
+            Limits::default(),
+        )
+        .unwrap_or_else(|stop| panic!("{name}: {stop:?}"));
+        assert!(verdict(&r.verdict), "{name}: {:?}", r.verdict);
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            counts,
+            "{name}"
+        );
+        let printed = |at| r.prints.in_phase(at).concat();
+        assert_eq!(printed(PrintPhase::Initial), first, "{name}");
+        assert_eq!(printed(PrintPhase::Replay), second, "{name}");
+    }
 }
 
 #[test]

@@ -13,7 +13,7 @@ mod harness;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use harness::{counts, json, tier0, warpspec};
 
@@ -301,10 +301,71 @@ Inv == ~(b = 2 /\ a = 3)
         );
     }
 
-    // --continue under VIEW refuses consistently across worker counts.
-    for w in ["1", "4", "8"] {
-        let (cc, cv) = run_w(w, &["--continue"]);
-        assert_eq!(cc, Some(1), "--continue under VIEW must stop w={w}: {cv}");
+    // TLC's `-continue` generates 125 states, keeps 70 and reports Inv once. It exits 0 there, as
+    // `warpspec tlc` does, where `check --continue` exits 12
+    let step = |action: &str, b: &str| (json!(action), json!({"a": "3", "b": b}));
+    let path = [
+        step("Initial predicate", "0"),
+        step("Step", "1"),
+        step("Step", "2"),
+    ];
+    let walk = |trace: &Value| -> Vec<(Value, Value)> {
+        (trace.as_array().expect("a trace").iter())
+            .map(|state| (state["action"].clone(), state["tla"].clone()))
+            .collect()
+    };
+    for backend in ["jit", "rustc", "interp"] {
+        for w in ["1", "4", "8"] {
+            let out = warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&cfg_path),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                w,
+                "--json",
+                "--continue",
+            ])
+            .output()
+            .expect("run view continue");
+            let v = json(&out);
+            let at = format!("--continue on {backend} w={w}: {v}");
+            assert_eq!(out.status.code(), Some(12), "{at}");
+            assert_eq!(v["result"], "violation", "{at}");
+            assert_eq!(v["cpu_backend"], backend, "{at}");
+            assert_eq!(counts(&v), (70, 125, 3), "{at}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            assert_eq!(walk(&v["trace"]), path, "{at}");
+            let violations = v["violations"].as_array().expect("the violations");
+            assert_eq!(violations.len(), 1, "{at}");
+            assert_eq!(violations[0]["name"], "Inv", "{at}");
+            assert_eq!(violations[0]["states"], 1, "{at}");
+            assert_eq!(walk(&violations[0]["trace"]), path, "{at}");
+        }
+        let out = warpspec(&[
+            "tlc",
+            "-continue",
+            "--cpu-backend",
+            backend,
+            "-config",
+            arg(&cfg_path),
+            arg(&spec),
+        ])
+        .output()
+        .expect("run tlc view continue");
+        let text = harness::stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert_eq!(
+            text.matches("Error: Invariant Inv is violated.").count(),
+            1,
+            "{backend}: {text}"
+        );
+        assert!(
+            text.contains("125 states generated, 70 distinct states found, 0 states left on queue"),
+            "{backend}: {text}"
+        );
     }
 }
 

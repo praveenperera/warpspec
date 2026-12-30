@@ -209,8 +209,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // TLCGet("level") is 0 computing Init and 1 checking an initial state
         let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.hir.vars.len()];
-        let before = m.output.prints.len();
-        let mut tableau_prints = Vec::new();
         let mut replay_check = None;
         // Init's first choice may be walked on the workers, its states taken here in order;
         // the pool it starts searches Next too unless a worker gave a member up
@@ -268,7 +266,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 if !batch {
                     this.stats.credit(1)?;
                 }
-                let checked = match this.initial(t.to_list(), level, hold, &mut tableau_prints) {
+                let checked = match this.initial(t.to_list(), level, hold) {
                     Ok(c) => c,
                     Err(f) => match Raised::of(&f) {
                         Some(raised) => Initial::Raised(CheckError::raised(f)?, raised),
@@ -428,14 +426,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         if let Some(error) = live_init_err {
             E::initial_atom(self, &error)?;
-            return self.replay_init(
-                InitReplay::Live {
-                    error,
-                    first: before,
-                    tableau_prints,
-                },
-                &mut level,
-            );
+            return self.replay_init(InitReplay::Live(error), &mut level);
         }
         if let Some(f) = found {
             return self.failed(f);
@@ -464,13 +455,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         t: List<Value>,
         level: &mut BudgetedVec<u32>,
         invariants_hold: bool,
-        tableau_prints: &mut Vec<std::ops::Range<usize>>,
     ) -> R<Initial> {
         if self.prog.uses_trace {
             let rec = self.m.state_record(&t)?;
             *self.m.search.trace_prefix.borrow_mut() = Some(vec![rec]);
         }
-        let r = self.initial_inner(t, level, invariants_hold, tableau_prints);
+        let r = self.initial_inner(t, level, invariants_hold);
         if self.prog.uses_trace {
             *self.m.search.trace_prefix.borrow_mut() = None;
         }
@@ -482,7 +472,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         t: List<Value>,
         level: &mut BudgetedVec<u32>,
         invariants_hold: bool,
-        tableau_prints: &mut Vec<std::ops::Range<usize>>,
     ) -> R<Initial> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does; an unsorted set in a state variable fails both
@@ -567,13 +556,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
                     let _level = self.m.at_level(1);
-                    let start = self.m.output.prints.len();
-                    let result = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
-                    let end = self.m.output.prints.len();
-                    if end > start {
-                        tableau_prints.push(start..end);
-                    }
-                    if let Some((atom, err)) = result {
+                    let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
+                    if let Some((atom, err)) = failed {
                         let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
                         return Ok(Initial::LiveError(InitAtomError {
                             state: id,

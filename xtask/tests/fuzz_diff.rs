@@ -568,7 +568,6 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 (Template::Bitwise, 1) | (Template::FilterFault, 0) | (Template::InitOrder, _) => {
                     Some(75)
                 }
-                (Template::PrunedAction, 1) => Some(14),
                 _ => None,
             };
             if let Some(code) = error {
@@ -594,6 +593,24 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     || {
                         format!(
                             "Override {seed}: expected exit 76 and {stats:?}, TLC gave {reference:?}"
+                        )
+                    },
+                );
+            }
+            if (t, seed) == (Template::PrunedAction, 1) {
+                let stats = Some(Stats {
+                    generated: 9,
+                    distinct: 8,
+                    depth: Some(8),
+                });
+                expect(
+                    &mut failures,
+                    reference.outcome == Outcome::Temporal("Prop".into())
+                        && reference.stats == stats
+                        && reference.trace == Some(9),
+                    || {
+                        format!(
+                            "PrunedAction {seed}: expected Prop to fail with {stats:?}, TLC gave {reference:?}"
                         )
                     },
                 );
@@ -660,10 +677,11 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                         | Template::ContinuedDeadlock
                         | Template::HostileText
                         | Template::Override
-                        | Template::RuntimeSetTuple,
+                        | Template::RuntimeSetTuple
+                        | Template::Symmetry,
                         _,
                     )
-                    | (_, Template::InfiniteCompare | Template::Symmetry, 0)
+                    | (_, Template::InfiniteCompare | Template::StoredFunction, 0)
                     | (
                         _,
                         Template::Multiplicity
@@ -672,9 +690,7 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                         | Template::Subseq,
                         1,
                     ) => result == CheckResult::Agree,
-                    (_, Template::LazyFunction | Template::RuntimeClassSet, 1) => {
-                        result.terminal() == Terminal::Refused
-                    }
+                    (_, Template::LazyFunction, 1) => result.terminal() == Terminal::Refused,
                     _ => result.terminal() == Terminal::Unsupported,
                 };
                 expect(&mut failures, expected, || {
@@ -723,10 +739,11 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     tally.record(result.terminal());
                 }
             }
-            // these runs reach a trap in a function entry or on an infinite set value
-            let outcome = match (t, seed) {
-                (Template::LazyFunction, 0) => Outcome::EvalError(Some(75)),
-                (Template::InfiniteCompare, 1) => Outcome::Pass,
+            // startup keeps the lazy function, which no backend can load; the infinite set
+            // value traps inside the backend's own run
+            let (outcome, loads) = match (t, seed) {
+                (Template::LazyFunction, 0) => (Outcome::EvalError(Some(75)), false),
+                (Template::InfiniteCompare, 1) => (Outcome::Pass, true),
                 _ => continue,
             };
             expect(&mut failures, reference.outcome == outcome, || {
@@ -738,11 +755,16 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 (Check::Jit, CpuBackend::Jit),
             ] {
                 let run = own_run(&s, check);
+                let stopped_in = loads.then(|| backend.name());
                 expect(
                     &mut failures,
-                    run.backend.as_deref() == Some(backend.name())
+                    run.backend.as_deref() == stopped_in
                         && stopped_empty(&run, Unanswered::Backend),
-                    || format!("{t:?} {seed} {check:?}: expected a {backend:?} stop: {run:?}"),
+                    || {
+                        format!(
+                            "{t:?} {seed} {check:?}: expected a stop in {stopped_in:?}: {run:?}"
+                        )
+                    },
                 );
             }
             let auto = s.check(Check::ColdAuto).unwrap();
