@@ -1529,81 +1529,27 @@ impl SeqRooms {
     }
 
     fn constant_as(&mut self, sort: &Sort, c: &CanonValue) {
-        match (sort, c.node()) {
-            (Sort::Seq(elem), Node::Seq(xs)) => {
+        held_parts(sort, c, &mut |sort, v| {
+            if let (Sort::Seq(_), Node::Seq(xs)) = (sort, v.node()) {
                 self.reserve(sort, u32::try_from(xs.len()).unwrap_or(u32::MAX));
-                for x in xs {
-                    self.widen_elem_const(sort, x);
-                    self.constant_as(elem, x);
-                }
+                xs.iter().for_each(|x| self.widen_elem_const(sort, x));
             }
-            (Sort::Tuple(ts), Node::Seq(xs)) if ts.len() == xs.len() => {
-                ts.iter().zip(xs).for_each(|(t, x)| self.constant_as(t, x));
-            }
-            (Sort::Set(elem), Node::Set(xs)) => {
-                xs.iter().for_each(|x| self.constant_as(elem, x));
-            }
-            (Sort::Record(fs), Node::Rec(xs)) => {
-                for (n, x) in xs {
-                    if let Some(t) = fs.get(n.as_str()) {
-                        self.constant_as(t, x);
-                    }
-                }
-            }
-            (Sort::Function { dom, range }, Node::Fun(kvs)) => {
-                for (k, v) in kvs {
-                    self.constant_as(dom, k);
-                    self.constant_as(range, v);
-                }
-            }
-            (_, Node::Set(xs) | Node::Seq(xs)) => xs.iter().for_each(|x| self.constant(x)),
-            (_, Node::Rec(fs)) => fs.iter().for_each(|(_, x)| self.constant(x)),
-            (_, Node::Fun(kvs)) => kvs.iter().for_each(|(k, x)| {
-                self.constant(k);
-                self.constant(x);
-            }),
-            (_, Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_)) => {}
-        }
+        });
     }
 
     fn layout(&mut self, s: &Sort, r: &VarRepr) {
-        match (s, r) {
-            (Sort::Seq(e), VarRepr::Seq { max_len, elem, .. }) => {
-                self.reserve_layout(s, *max_len);
-                if *max_len > 0 && **e != Sort::Bottom {
-                    self.record_bounds(s, ElemBounds::from_repr(e, elem));
-                    self.layout(e, elem);
+        stored_parts(s, r, &mut |sort, part| match part {
+            Stored::Value(v) => self.constant_as(sort, v),
+            Stored::Elements { max_len, elem } => {
+                self.reserve_layout(sort, max_len);
+                if let Sort::Seq(e) = sort
+                    && max_len > 0
+                {
+                    self.record_bounds(sort, ElemBounds::from_repr(e, elem));
                 }
             }
-            (Sort::Set(e), VarRepr::SparseSet { elem, .. })
-            | (
-                Sort::Function { range: e, .. },
-                VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
-            ) => self.layout(e, elem),
-            (
-                Sort::Tuple(xs),
-                VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
-            ) => {
-                xs.iter().for_each(|e| self.layout(e, elem));
-            }
-            (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
-                xs.iter().zip(rs).for_each(|(s, r)| self.layout(s, r));
-            }
-            (Sort::Function { range: e, .. }, VarRepr::Tuple(rs)) => {
-                rs.iter().for_each(|r| self.layout(e, r));
-            }
-            (Sort::Record(fs), VarRepr::Record(rs)) => {
-                for (n, r) in rs {
-                    if let Some(s) = fs.get(n) {
-                        self.layout(s, r);
-                    }
-                }
-            }
-            (_, VarRepr::Enum { values, .. }) => {
-                values.iter().for_each(|v| self.constant_as(s, v));
-            }
-            _ => {}
-        }
+            Stored::Members(_) => {}
+        });
     }
 }
 
@@ -2925,6 +2871,7 @@ impl Universes {
         let mut fields = std::collections::BTreeSet::new();
         let mut rooms = SetRooms::default();
         let mut seq_rooms = SeqRooms::default();
+        let mut set_members = Vec::new();
         let mut fun_keys = Vec::new();
         for var in layout
             .schema
@@ -2943,6 +2890,15 @@ impl Universes {
             repr_keys(&var.repr, &mut fun_keys);
             rooms.layout(&var.sort, &var.repr);
             seq_rooms.layout(&var.sort, &var.repr);
+            stored_parts(&var.sort, &var.repr, &mut |sort, part| {
+                if let Stored::Value(v) = part {
+                    held_parts(sort, v, &mut |sort, v| {
+                        if let (Sort::Set(elem), Node::Set(xs)) = (sort, v.node()) {
+                            set_members.extend(xs.iter().map(|x| ((**elem).clone(), x.clone())));
+                        }
+                    });
+                }
+            });
         }
         let mut domain_seq_sorts: Vec<Sort> = Vec::new();
         let mut static_sorts = Vec::new();
@@ -3355,6 +3311,7 @@ impl Universes {
         u.list_sets(
             layout,
             constants,
+            &set_members,
             registers.set_integers.as_ref(),
             bounds,
             tree,
@@ -3434,11 +3391,13 @@ impl Universes {
         }
     }
 
-    /// Build one ordered universe per member sort, including compatible constants.
+    /// Build one ordered universe per member sort, including compatible constants and every
+    /// member, in `held`, of a set inside a value the layout lists
     fn list_sets(
         &mut self,
         layout: &LayoutPlan,
         constants: Vec<CanonValue>,
+        held: &[(Sort, CanonValue)],
         integers: Option<&BTreeSet<i32>>,
         bounds: Vec<(Sort, ValInfo)>,
         tree: &Tree,
@@ -3495,7 +3454,12 @@ impl Universes {
                 None => values.extend(
                     (parts.iter())
                         .filter(|(s, _)| sorts::join(&sort, s) == sort)
-                        .map(|(_, v)| (*v).clone()),
+                        .map(|(_, v)| (*v).clone())
+                        .chain(
+                            held.iter()
+                                .filter(|(s, _)| *s == sort)
+                                .map(|(_, v)| v.clone()),
+                        ),
                 ),
             }
             // An inferred product can contain incomparable values that never occur together.
@@ -3932,50 +3896,137 @@ impl SetRooms {
     }
 
     fn constant(&mut self, c: &CanonValue) {
-        match c.node() {
-            Node::Set(xs) => {
-                self.reserve(
-                    &sorts::of_value(c),
-                    u32::try_from(xs.len()).unwrap_or(u32::MAX),
-                );
-                xs.iter().for_each(|v| self.constant(v));
+        self.constant_as(&sorts::of_value(c), c);
+    }
+
+    fn constant_as(&mut self, sort: &Sort, c: &CanonValue) {
+        held_parts(sort, c, &mut |sort, v| {
+            if let (Sort::Set(_), Node::Set(xs)) = (sort, v.node()) {
+                self.reserve(sort, u32::try_from(xs.len()).unwrap_or(u32::MAX));
             }
-            Node::Seq(xs) => xs.iter().for_each(|v| self.constant(v)),
-            Node::Rec(fs) => fs.iter().for_each(|(_, v)| self.constant(v)),
-            Node::Fun(kvs) => kvs.iter().for_each(|(k, v)| {
-                self.constant(k);
-                self.constant(v);
-            }),
-            Node::Int(_) | Node::Bool(_) | Node::Model(_) | Node::Str(_) => {}
-        }
+        });
     }
 
     fn layout(&mut self, s: &Sort, r: &VarRepr) {
-        match (s, r) {
-            (Sort::Set(e), VarRepr::SparseSet { cap, elem }) => {
-                self.reserve(s, *cap);
-                self.layout(e, elem);
+        stored_parts(s, r, &mut |sort, part| match part {
+            Stored::Value(v) => self.constant_as(sort, v),
+            Stored::Members(cap) => self.reserve(sort, cap),
+            Stored::Elements { .. } => {}
+        });
+    }
+}
+
+/// Calls `f` on `v`, held in the register form of `sort`, and on every part of it with the
+/// sort whose form [`Rep::konst`] holds that part in. That is the sort at the part's place in
+/// `sort`, which joins every value there and may be wider than the part's own
+fn held_parts(sort: &Sort, v: &CanonValue, f: &mut dyn FnMut(&Sort, &CanonValue)) {
+    f(sort, v);
+    match (sort, v.node()) {
+        (_, Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_)) => {}
+        (Sort::Set(e), Node::Set(xs)) | (Sort::Seq(e), Node::Seq(xs)) => {
+            xs.iter().for_each(|x| held_parts(e, x, f));
+        }
+        (Sort::Tuple(ts), Node::Seq(xs)) if ts.len() == xs.len() => {
+            ts.iter().zip(xs).for_each(|(t, x)| held_parts(t, x, f));
+        }
+        (Sort::Record(_) | Sort::Variants(_), Node::Rec(xs)) => {
+            let row = sorts::rows(sort).iter().find(|row| {
+                row.len() == xs.len() && xs.iter().all(|(n, _)| row.contains_key(n.as_str()))
+            });
+            for (n, x) in xs {
+                match row.and_then(|row| row.get(n.as_str())) {
+                    Some(t) => held_parts(t, x, f),
+                    None => held_parts(&sorts::of_value(x), x, f),
+                }
             }
-            (Sort::Set(_), VarRepr::BitSet { universe, .. }) => {
-                self.reserve(s, universe.len().try_into().unwrap_or(u32::MAX))
+        }
+        (Sort::Function { dom, range }, Node::Fun(kvs)) => {
+            for (k, x) in kvs {
+                held_parts(dom, k, f);
+                held_parts(range, x, f);
             }
-            (Sort::Seq(e), VarRepr::Seq { elem, .. })
-            | (
-                Sort::Function { range: e, .. },
-                VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
-            ) => self.layout(e, elem),
-            (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
-                xs.iter().zip(rs).for_each(|(s, r)| self.layout(s, r))
+        }
+        // a value of another shape than its sort is held whole, and its parts in their own forms
+        (_, Node::Set(xs) | Node::Seq(xs)) => {
+            (xs.iter()).for_each(|x| held_parts(&sorts::of_value(x), x, f));
+        }
+        (_, Node::Rec(fs)) => {
+            (fs.iter()).for_each(|(_, x)| held_parts(&sorts::of_value(x), x, f));
+        }
+        (_, Node::Fun(kvs)) => {
+            for (k, x) in kvs {
+                held_parts(&sorts::of_value(k), k, f);
+                held_parts(&sorts::of_value(x), x, f);
             }
-            (Sort::Record(fs), VarRepr::Record(rs)) => {
+        }
+    }
+}
+
+/// What a layout stores at one place, whose register form must hold all of it
+enum Stored<'r> {
+    /// A value the layout lists: an enumeration's, a bit set's possible member or a function's key
+    Value(&'r CanonValue),
+    /// A set of at most this many members
+    Members(u32),
+    /// A sequence of at most `max_len` elements stored as `elem`
+    Elements { max_len: u32, elem: &'r VarRepr },
+}
+
+/// Calls `f` on everything a variable of sort `sort` stored as `repr` holds, with the sort at
+/// its place, for which [`super::state::Field::fits_rep`] requires a register form
+fn stored_parts(sort: &Sort, repr: &VarRepr, f: &mut dyn FnMut(&Sort, Stored<'_>)) {
+    match repr {
+        VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Interned => {}
+        VarRepr::Enum { values, .. } => values.iter().for_each(|v| f(sort, Stored::Value(v))),
+        VarRepr::BitSet { universe, .. } => {
+            if let Sort::Set(e) = sort {
+                let members = universe.len().try_into().unwrap_or(u32::MAX);
+                f(sort, Stored::Members(members));
+                universe.iter().for_each(|v| f(e, Stored::Value(v)));
+            }
+        }
+        VarRepr::SparseSet { cap, elem } => {
+            if let Sort::Set(e) = sort {
+                f(sort, Stored::Members(*cap));
+                stored_parts(e, elem, f);
+            }
+        }
+        VarRepr::Seq { max_len, elem, .. } => {
+            if let Sort::Seq(e) = sort {
+                let max_len = *max_len;
+                f(sort, Stored::Elements { max_len, elem });
+                if max_len > 0 && **e != Sort::Bottom {
+                    stored_parts(e, elem, f);
+                }
+            }
+        }
+        VarRepr::Function { keys, range }
+        | VarRepr::Map {
+            universe: keys,
+            range,
+        } => {
+            if let Sort::Function { dom, range: e } = sort {
+                keys.iter().for_each(|k| f(dom, Stored::Value(k)));
+                stored_parts(e, range, f);
+            } else if let Sort::Tuple(xs) = sort {
+                xs.iter().for_each(|x| stored_parts(x, range, f));
+            }
+        }
+        VarRepr::Tuple(rs) => {
+            if let Sort::Tuple(xs) = sort {
+                xs.iter().zip(rs).for_each(|(x, r)| stored_parts(x, r, f));
+            } else if let Sort::Function { range, .. } = sort {
+                rs.iter().for_each(|r| stored_parts(range, r, f));
+            }
+        }
+        VarRepr::Record(rs) => {
+            if let Sort::Record(fs) = sort {
                 for (n, r) in rs {
-                    if let Some(s) = fs.get(n) {
-                        self.layout(s, r);
+                    if let Some(x) = fs.get(n) {
+                        stored_parts(x, r, f);
                     }
                 }
             }
-            (_, VarRepr::Enum { values, .. }) => values.iter().for_each(|v| self.constant(v)),
-            _ => {}
         }
     }
 }
@@ -4835,6 +4886,42 @@ mod tests {
         assert_eq!(rooms.get(&set_seq), 7);
         assert_eq!(rooms.get(&set_dyn), 7);
         assert_eq!(rooms.get(&unrelated), 0);
+    }
+
+    #[test]
+    fn layout_rooms_follow_the_joined_sort_of_a_listed_value() {
+        use crate::pipeline::types::Width;
+
+        let tree = Tree::new(NameTable::new(["a", "b"]));
+        let record = |name: &str, n: i32| {
+            let name = tree.names().get(name).expect("a ranked name");
+            tree.record(vec![(name, tree.int(n))]).expect("a record")
+        };
+        let seq = |xs: Vec<CanonValue>| tree.seq(xs).expect("a sequence");
+        let set = |xs: Vec<CanonValue>| tree.set(xs).expect("a set");
+        let layout = |elem: &Sort, universe: Vec<CanonValue>| {
+            let sort = Sort::Set(Box::new(elem.clone()));
+            let bits = Width::new(universe.len() as u32);
+            let repr = VarRepr::BitSet { universe, bits };
+            let (mut sets, mut seqs) = (SetRooms::default(), SeqRooms::default());
+            sets.layout(&sort, &repr);
+            seqs.layout(&sort, &repr);
+            (sets.get(&sort), sets.get(elem), seqs.get(elem))
+        };
+        let row = |name: &str| BTreeMap::from([(name.to_owned(), Sort::Int)]);
+        let joined = Box::new(Sort::Variants(vec![row("a"), row("b")]));
+
+        let seqs = vec![
+            seq(vec![record("a", 1)]),
+            seq(vec![record("b", 1), record("b", 2)]),
+        ];
+        assert_eq!(layout(&Sort::Seq(joined.clone()), seqs), (2, 0, 2));
+
+        let sets = vec![
+            set(vec![record("a", 1)]),
+            set(vec![record("b", 1), record("b", 2), record("b", 3)]),
+        ];
+        assert_eq!(layout(&Sort::Set(joined), sets), (2, 3, 0));
     }
 
     #[test]

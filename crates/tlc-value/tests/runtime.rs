@@ -2,7 +2,7 @@
 use warpspec_tlc_value::order::settle_listed;
 use warpspec_tlc_value::{
     Budget, Dom, FilterFailure, Interner, Items, Lazy, Normalization, Origin,
-    RuntimeClass as Class, SetSource, Value, Value::Int, bags, cmp, eq, formats, member,
+    RuntimeClass as Class, SetSource, Value, Value::Int, Walk, bags, cmp, eq, formats, member,
     module_argument, stdlib, tlc_ext,
 };
 use warpspec_value::{Fault, FaultClass};
@@ -740,6 +740,9 @@ impl LazyEval for Functions {
             .cloned()
             .ok_or_else(|| Fault::eval("infinite domain"))
     }
+    fn fun_graph_copy(&self, id: LazyFunId) -> R<Value> {
+        self.fun_materialize(id)
+    }
     fn fun_source(&self, id: LazyFunId) -> Option<String> {
         (id.0 == 4).then(|| {
             r"[n \in Nat |-> <expression line 5, col 52 to line 5, col 52 of module Probe>]"
@@ -770,6 +773,43 @@ impl LazyEval for Functions {
     fn filter_elements(&self, _: LazyFilterId) -> R<Items<Value>> {
         unreachable!()
     }
+}
+
+#[test]
+fn graph_copy_converts_the_functions_a_lazy_set_shows() {
+    let functions = Functions(vec![graph(&[(1, 5)]), graph(&[(2, 6)])]);
+    let b = B.with_eval(&functions);
+    let f = |id| Value::LazyFun(LazyFunId(id));
+    let literal = |xs| {
+        lazy(Lazy::Unreduced(
+            Items::small(xs),
+            Walk::Elements,
+            Origin::Enum,
+        ))
+    };
+    let shown = |v: &Value| {
+        let copy = v.graph_copy(b).unwrap();
+        assert!(v.has_opaque_lazy() && !copy.has_opaque_lazy(), "{copy}");
+        copy.to_string()
+    };
+    let one = literal(vec![tuple(vec![f(0)])]);
+    assert_eq!(shown(&one), "{<<<<5>>>>}");
+    assert_eq!(shown(&tuple(vec![one.clone()])), "<<{<<<<5>>>>}>>");
+    let single = || literal(vec![f(0)]);
+    assert_eq!(shown(&lazy(Lazy::Subset(single()))), "{{}, {<<5>>}}");
+    assert_eq!(
+        shown(&lazy(Lazy::cup(single(), literal(vec![f(1)])))),
+        "{<<5>>, (2 :> 6)}"
+    );
+    assert_eq!(
+        shown(&lazy(Lazy::Product(vec![single(), set(vec![Int(1)])]))),
+        "{<<<<5>>, 1>>}"
+    );
+
+    // a literal TLC has not sorted keeps its functions, and a failed conversion is an error
+    let unsorted = literal(vec![f(1), f(0)]);
+    assert!(unsorted.graph_copy(b).unwrap().has_opaque_lazy());
+    assert!(literal(vec![f(9)]).graph_copy(b).is_err());
 }
 
 #[test]
