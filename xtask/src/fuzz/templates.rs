@@ -77,6 +77,9 @@
 //!   steps pruned by a state or action constraint
 //! - `filter-fault`: nested filters forced by set operations and sequence callbacks,
 //!   including a fault on a member other than the one queried
+//! - `model-or-set`: a value that is a model value in some states and a set in others, under
+//!   `\cup`, `\cap`, `\` and `UNION`, tested by `=`, `#`, `\in` and `\subseteq` in an invariant, a
+//!   guard or an update
 //!
 //! Each case is one module named [`MODULE`] and its cfg; a seed names one case on every platform
 
@@ -1170,6 +1173,8 @@ pub enum Template {
     PrunedAction,
     /// Faults forced by lazy sets and sequence callbacks
     FilterFault,
+    /// Set operators and tests on a value that is a model value in some states
+    ModelOrSet,
 }
 
 /// Why a template skips a check before running it
@@ -1184,7 +1189,7 @@ const WIDE_KEY: u64 = 1 << 63;
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 26] = [
+    pub const ADVERSARIAL: [Template; 27] = [
         Template::Override,
         Template::ModuleOverrides,
         Template::Symmetry,
@@ -1211,6 +1216,7 @@ impl Template {
         Template::InitOrder,
         Template::PrunedAction,
         Template::FilterFault,
+        Template::ModelOrSet,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1243,6 +1249,7 @@ impl Template {
             Template::InitOrder => "init-order",
             Template::PrunedAction => "pruned-action",
             Template::FilterFault => "filter-fault",
+            Template::ModelOrSet => "model-or-set",
         }
     }
 
@@ -1280,6 +1287,7 @@ impl Template {
             | Template::InitOrder
             | Template::PrunedAction
             | Template::FilterFault
+            | Template::ModelOrSet
             | Template::RuntimeClassSet => &[],
         }
     }
@@ -1438,6 +1446,7 @@ impl Template {
             Template::InitOrder => init_order(&mut rng),
             Template::PrunedAction => pruned_action(&mut rng),
             Template::FilterFault => filter_fault(&mut rng),
+            Template::ModelOrSet => model_or_set(&mut rng),
         })
     }
 }
@@ -1948,6 +1957,82 @@ Next == ({force}) /\ UNCHANGED x"
         feature,
     );
     spec.features.extend([*cause, source]);
+    spec
+}
+
+fn model_or_set(rng: &mut Rng) -> TextSpec {
+    let top = rng.range(2, 4);
+    let (a, b, c) = (rng.range(1, 3), rng.range(1, 4), rng.range(2, 5));
+    let set = rng.pick(&[
+        "IF x = 0 THEN None ELSE {x}",
+        "IF x = 0 THEN None ELSE {x, x + 1}",
+        "IF x = 0 THEN None ELSE 1..x",
+        "IF x = 0 THEN None ELSE {x, None}",
+        r"CASE x = 0 -> None [] x = 1 -> {1, 2} [] OTHER -> {3}",
+    ]);
+    let (made, value) = *rng.pick(&[
+        ("mixed_cup", r"W \cup C"),
+        ("mixed_cup_right", r"C \cup W"),
+        ("mixed_cap", r"W \cap (C \cup {1})"),
+        ("mixed_minus", r"W \ C"),
+        ("mixed_flatten", "UNION {W, C}"),
+        ("mixed_plain", "W"),
+    ]);
+    let (tested, test) = *rng.pick(&[
+        ("mixed_eq", "V = T"),
+        ("mixed_ne", "V # T"),
+        ("mixed_in", "One \\in V"),
+        ("mixed_among", r"V \in {T, {}, None}"),
+        ("mixed_subseteq", r"V \subseteq T"),
+        ("mixed_superset", r"T \subseteq V"),
+    ]);
+    // a set operator fails on the model value, which most cases leave to the guard
+    let (guarded, guard) = match rng.chance(1, 8) {
+        true => ("mixed_unguarded", "TRUE"),
+        false => ("mixed_guarded", "x # 0"),
+    };
+    let (used, next, inv, deadlock) = *rng.pick(&[
+        (
+            "mixed_invariant",
+            r"k < 3 /\ k' = k + 1 /\ x' \in 0..Top /\ UNCHANGED m",
+            "Held => k # 2",
+            false,
+        ),
+        (
+            "mixed_deadlock",
+            r"\/ k < 3 /\ k' = k + 1 /\ x' \in 0..Top /\ UNCHANGED m
+        \/ k = 3 /\ (x = 0 \/ Held) /\ UNCHANGED <<x, k, m>>",
+            "TRUE",
+            true,
+        ),
+        (
+            "mixed_update",
+            r"k < 3 /\ k' = k + 1 /\ x' \in 0..Top /\ m' = IF Held THEN m + 1 ELSE m",
+            "TRUE",
+            false,
+        ),
+    ]);
+    let mut spec = small_case(
+        "",
+        format!(
+            r"CONSTANT None
+VARIABLES k, m
+Top == {top}
+One == {a}
+C == {{{c}}}
+T == {{{b}, {c}}}
+W == {set}
+V == {value}
+Held == {guard} /\ ({test})
+Init == x \in 0..Top /\ k = 0 /\ m = 0
+Next == {next}
+Inv == {inv}"
+        ),
+        "CONSTANT None = None\nINVARIANT Inv\n",
+        deadlock,
+        made,
+    );
+    spec.features.extend([tested, guarded, used]);
     spec
 }
 
@@ -6712,6 +6797,28 @@ mod tests {
                     "nested_filter",
                     "other_member_fault",
                     "filter_short_circuit",
+                ][..],
+            ),
+            (
+                Template::ModelOrSet,
+                &[
+                    "mixed_cup",
+                    "mixed_cup_right",
+                    "mixed_cap",
+                    "mixed_minus",
+                    "mixed_flatten",
+                    "mixed_plain",
+                    "mixed_eq",
+                    "mixed_ne",
+                    "mixed_in",
+                    "mixed_among",
+                    "mixed_subseteq",
+                    "mixed_superset",
+                    "mixed_guarded",
+                    "mixed_unguarded",
+                    "mixed_invariant",
+                    "mixed_deadlock",
+                    "mixed_update",
                 ][..],
             ),
             (

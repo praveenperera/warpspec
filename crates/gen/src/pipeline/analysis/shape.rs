@@ -1,16 +1,29 @@
-//! The guesses the state layout is chosen from: for each state variable, a [`Shape`] that
-//! should hold every value the search gives it
+//! What the values of an expression may look like, as [`Shape`]s over canonical values
 //!
 //! Shapes live in one arena ([`Shapes`]) that interns them, so two equal shapes have one
-//! [`ShapeId`] and inference compares and hashes ids, never trees. A shape too small only
-//! makes a store stop the run, and one too large only wastes bits, so nothing here has to be
-//! proven and nothing after the layout may read it
+//! [`ShapeId`] and code compares and hashes ids, never trees. Every operator here
+//! over-approximates: where its operands' shapes hold the operands, the shape it gives holds
+//! the result. What that says of a run depends on where the first shapes came from, so an
+//! arena and its ids carry a [`Claim`] and an id of one claim is no operand of the other:
+//!
+//! - [`Guessed`] shapes start from an abstract run whose growing ranges may be cut short
+//!   ([`Shapes::cover`]). They choose the state layout and nothing else. A wrong one makes a
+//!   store stop the run, or wastes bits
+//! - [`Proven`] shapes start from the layout, which every store checks its value against, so
+//!   they hold of every run. Only they may fold a test, size a register or prove an operation
+//!   total
+//!
+//! A shape is a set of canonical values and says nothing of the form TLC holds one in, such as
+//! whether a function's domain is listed or an interval
 
 mod ops;
 mod orbit;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::hash::Hash;
+use std::marker::PhantomData;
 use std::rc::Rc;
 
 use warpspec_value::canon::{CanonValue, CheckedSet, Node, OpError, Tree, ops as canon};
@@ -52,9 +65,40 @@ enum JoinMode {
     KeepFinite,
 }
 
-/// The place of a shape in its arena
+/// What the shapes of an arena may be relied on for
+pub(crate) trait Claim: Copy + Ord + Hash + fmt::Debug {
+    /// The integers a TLC register is taken to hold, none where it may hold any value
+    const REGISTER: Option<Span>;
+}
+
+/// Shapes a run may leave, fit only to choose a layout
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct ShapeId(u32);
+pub(crate) enum Guessed {}
+
+/// Shapes every value of every run belongs to
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Proven {}
+
+impl Claim for Guessed {
+    const REGISTER: Option<Span> = Some(Span::OPEN);
+}
+
+impl Claim for Proven {
+    const REGISTER: Option<Span> = None;
+}
+
+/// The place of a shape in its arena, whose claim it carries
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ShapeId<C = Guessed>(u32, PhantomData<C>);
+
+/// A shape a layout may be chosen from
+pub(crate) type GuessedShape = ShapeId<Guessed>;
+
+/// A shape that holds every value its expression takes in any run
+pub(crate) type ProvenShape = ShapeId<Proven>;
+
+/// The arena of the shapes that hold of every run
+pub(crate) type ProvenShapes<'t> = Shapes<'t, Proven>;
 
 /// An integer range, each side none where nothing bounds it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -122,21 +166,21 @@ impl Span {
 
 /// The fields of one form of record, in lexical name order
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Row(pub Rc<[(Rc<str>, ShapeId)]>);
+pub(crate) struct Row<C = Guessed>(pub Rc<[(Rc<str>, ShapeId<C>)]>);
 
-impl Row {
-    pub fn field(&self, name: &str) -> Option<ShapeId> {
+impl<C: Claim> Row<C> {
+    pub fn field(&self, name: &str) -> Option<ShapeId<C>> {
         self.0.iter().find(|(n, _)| &**n == name).map(|(_, s)| *s)
     }
 
-    fn same_names(&self, o: &Row) -> bool {
+    fn same_names(&self, o: &Row<C>) -> bool {
         self.0.len() == o.0.len() && self.0.iter().zip(o.0.iter()).all(|((a, _), (b, _))| a == b)
     }
 }
 
 /// What the values of one expression may look like
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Shape {
+pub(crate) enum Shape<C = Guessed> {
     /// No value
     Bottom,
     /// This value
@@ -146,36 +190,36 @@ pub(crate) enum Shape {
     Int(Span),
     /// Sets of members of `elem`, at most `card` where that is known
     Set {
-        elem: ShapeId,
+        elem: ShapeId<C>,
         card: Option<u32>,
     },
     /// Sequences of several lengths
     Seq {
-        elem: ShapeId,
+        elem: ShapeId<C>,
         len: Option<u32>,
     },
     /// Sequences of one length
-    Tuple(Rc<[ShapeId]>),
+    Tuple(Rc<[ShapeId<C>]>),
     /// Records of any of these forms
-    Records(Rc<[Row]>),
+    Records(Rc<[Row<C>]>),
     /// Functions on exactly these keys, in TLC's order
     Fun {
         keys: Rc<[CanonValue]>,
-        range: ShapeId,
+        range: ShapeId<C>,
     },
     /// Functions, sequences and records on any of these keys
     Map {
         keys: Rc<[CanonValue]>,
-        range: ShapeId,
+        range: ShapeId<C>,
     },
     /// Values with no common form
     Dynamic,
 }
 
 /// Values read as functions
-pub(crate) struct Graph {
+pub(crate) struct Graph<C = Guessed> {
     pub keys: Vec<CanonValue>,
-    pub range: ShapeId,
+    pub range: ShapeId<C>,
     /// Whether every one has all of the keys
     pub exact: bool,
 }
@@ -188,18 +232,18 @@ pub(crate) fn joined(mut keys: Vec<CanonValue>, more: &[CanonValue]) -> Vec<Cano
 }
 
 /// Every shape one inference made
-pub(crate) struct Shapes<'t> {
+pub(crate) struct Shapes<'t, C = Guessed> {
     pub(super) symbols: bool,
     pub tree: &'t Tree,
-    all: Vec<Shape>,
-    ids: HashMap<Shape, ShapeId>,
-    opened: HashMap<ShapeId, ShapeId>,
-    joined: HashMap<(ShapeId, ShapeId), ShapeId>,
+    all: Vec<Shape<C>>,
+    ids: HashMap<Shape<C>, ShapeId<C>>,
+    opened: HashMap<ShapeId<C>, ShapeId<C>>,
+    joined: HashMap<(ShapeId<C>, ShapeId<C>), ShapeId<C>>,
 }
 
-impl<'t> Shapes<'t> {
+impl<'t, C: Claim> Shapes<'t, C> {
     /// The same shapes over an equal `tree` borrowed for longer
-    pub fn over(self, tree: &Tree) -> Shapes<'_> {
+    pub fn over(self, tree: &Tree) -> Shapes<'_, C> {
         Shapes {
             tree,
             symbols: self.symbols,
@@ -210,8 +254,8 @@ impl<'t> Shapes<'t> {
         }
     }
 
-    pub const BOTTOM: ShapeId = ShapeId(0);
-    pub const DYNAMIC: ShapeId = ShapeId(1);
+    pub const BOTTOM: ShapeId<C> = ShapeId(0, PhantomData);
+    pub const DYNAMIC: ShapeId<C> = ShapeId(1, PhantomData);
 
     pub fn new(tree: &'t Tree) -> Self {
         let mut s = Shapes {
@@ -227,36 +271,39 @@ impl<'t> Shapes<'t> {
         s
     }
 
-    pub fn add(&mut self, shape: Shape) -> ShapeId {
+    pub fn add(&mut self, shape: Shape<C>) -> ShapeId<C> {
         if let Some(id) = self.ids.get(&shape) {
             return *id;
         }
         // an arena past `u32` ids would hold more shapes than a compilation has memory for
-        let id = ShapeId(u32::try_from(self.all.len()).unwrap_or(Self::DYNAMIC.0));
+        let id = ShapeId(
+            u32::try_from(self.all.len()).unwrap_or(Self::DYNAMIC.0),
+            PhantomData,
+        );
         self.all.push(shape.clone());
         self.ids.insert(shape, id);
         id
     }
 
-    pub fn get(&self, id: ShapeId) -> &Shape {
+    pub fn get(&self, id: ShapeId<C>) -> &Shape<C> {
         &self.all[id.0 as usize]
     }
 
-    pub fn value(&mut self, v: CanonValue) -> ShapeId {
+    pub fn value(&mut self, v: CanonValue) -> ShapeId<C> {
         self.add(Shape::Value(v))
     }
 
-    pub fn bool(&mut self, b: bool) -> ShapeId {
+    pub fn bool(&mut self, b: bool) -> ShapeId<C> {
         let v = self.tree.bool(b);
         self.value(v)
     }
 
-    pub fn booleans(&mut self) -> ShapeId {
+    pub fn booleans(&mut self) -> ShapeId<C> {
         let both = [self.tree.bool(false), self.tree.bool(true)];
         self.add(Shape::Atoms(both.into()))
     }
 
-    pub fn int(&mut self, span: Span) -> ShapeId {
+    pub fn int(&mut self, span: Span) -> ShapeId<C> {
         let span = span.admitted();
         match (span.lo, span.hi) {
             (Some(l), Some(h)) if l > h => Self::BOTTOM,
@@ -271,11 +318,11 @@ impl<'t> Shapes<'t> {
         }
     }
 
-    pub fn set(&mut self, elem: ShapeId, card: Option<u32>) -> ShapeId {
+    pub fn set(&mut self, elem: ShapeId<C>, card: Option<u32>) -> ShapeId<C> {
         self.add(Shape::Set { elem, card })
     }
 
-    pub fn known(&self, id: ShapeId) -> Option<&CanonValue> {
+    pub fn known(&self, id: ShapeId<C>) -> Option<&CanonValue> {
         match self.get(id) {
             Shape::Value(v) => Some(v),
             _ => None,
@@ -283,7 +330,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// The most members a set of shape `id` has, where its shape bounds them
-    pub fn most(&mut self, id: ShapeId) -> Option<u32> {
+    pub fn most(&mut self, id: ShapeId<C>) -> Option<u32> {
         let id = self.open(id);
         match *self.get(id) {
             Shape::Set { elem, card } => {
@@ -299,7 +346,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// The Boolean every value of `id` is, if one
-    pub fn truth(&self, id: ShapeId) -> Option<bool> {
+    pub fn truth(&self, id: ShapeId<C>) -> Option<bool> {
         match self.known(id)?.node() {
             Node::Bool(b) => Some(b),
             _ => None,
@@ -307,7 +354,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// Whether `id` may take a Boolean value
-    pub fn may_be_bool(&self, id: ShapeId) -> bool {
+    pub fn may_be_bool(&self, id: ShapeId<C>) -> bool {
         match self.get(id) {
             Shape::Dynamic => true,
             Shape::Value(v) => matches!(v.node(), Node::Bool(_)),
@@ -316,14 +363,14 @@ impl<'t> Shapes<'t> {
         }
     }
 
-    pub fn every_row_has(&self, id: ShapeId, name: &CanonValue) -> bool {
+    pub fn every_row_has(&self, id: ShapeId<C>, name: &CanonValue) -> bool {
         let (Shape::Records(rows), Node::Str(name)) = (self.get(id), name.node()) else {
             return false;
         };
         rows.iter().all(|r| r.field(name.as_str()).is_some())
     }
 
-    pub fn span(&self, id: ShapeId) -> Option<Span> {
+    pub fn span(&self, id: ShapeId<C>) -> Option<Span> {
         match self.get(id) {
             Shape::Int(s) => Some(*s),
             Shape::Value(v) => match v.node() {
@@ -335,7 +382,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// `id` as a structure, a known value no longer one
-    pub fn open(&mut self, id: ShapeId) -> ShapeId {
+    pub fn open(&mut self, id: ShapeId<C>) -> ShapeId<C> {
         let Shape::Value(v) = self.get(id) else {
             return id;
         };
@@ -359,7 +406,7 @@ impl<'t> Shapes<'t> {
             },
             Node::Seq(xs) => Shape::Tuple(xs.iter().map(|x| self.value(x.clone())).collect()),
             Node::Rec(fs) => {
-                let mut row: Vec<(Rc<str>, ShapeId)> = fs
+                let mut row: Vec<(Rc<str>, ShapeId<C>)> = fs
                     .iter()
                     .map(|(n, x)| (Rc::from(n.as_str()), self.value(x.clone())))
                     .collect();
@@ -379,28 +426,23 @@ impl<'t> Shapes<'t> {
         out
     }
 
-    fn join_values(&mut self, xs: &[CanonValue]) -> ShapeId {
-        let ids: Vec<ShapeId> = xs.iter().map(|x| self.value(x.clone())).collect();
+    fn join_values(&mut self, xs: &[CanonValue]) -> ShapeId<C> {
+        let ids: Vec<ShapeId<C>> = xs.iter().map(|x| self.value(x.clone())).collect();
         self.join_all(ids)
     }
 
-    pub fn join_all(&mut self, ids: impl IntoIterator<Item = ShapeId>) -> ShapeId {
+    pub fn join_all(&mut self, ids: impl IntoIterator<Item = ShapeId<C>>) -> ShapeId<C> {
         ids.into_iter()
             .fold(Self::BOTTOM, |acc, id| self.join(acc, id))
     }
 
     /// The least shape known here that holds every value of `a` and `b`; `a` itself where it
     /// already does
-    pub fn join(&mut self, a: ShapeId, b: ShapeId) -> ShapeId {
+    pub fn join(&mut self, a: ShapeId<C>, b: ShapeId<C>) -> ShapeId<C> {
         self.join_with(a, b, JoinMode::Standard)
     }
 
-    /// Like [`Self::join`], but preserves finite integer endpoints when the other side is open
-    pub fn cover(&mut self, a: ShapeId, b: ShapeId) -> ShapeId {
-        self.join_with(a, b, JoinMode::KeepFinite)
-    }
-
-    fn join_with(&mut self, a: ShapeId, b: ShapeId, mode: JoinMode) -> ShapeId {
+    fn join_with(&mut self, a: ShapeId<C>, b: ShapeId<C>, mode: JoinMode) -> ShapeId<C> {
         if a == b || b == Self::BOTTOM {
             return a;
         }
@@ -424,7 +466,7 @@ impl<'t> Shapes<'t> {
         out
     }
 
-    fn join_open(&mut self, a: ShapeId, b: ShapeId, mode: JoinMode) -> ShapeId {
+    fn join_open(&mut self, a: ShapeId<C>, b: ShapeId<C>, mode: JoinMode) -> ShapeId<C> {
         if a == b {
             return a;
         }
@@ -460,7 +502,7 @@ impl<'t> Shapes<'t> {
                 card: n.zip(m).map(|(n, m)| n.max(m)),
             },
             (Shape::Tuple(xs), Shape::Tuple(ys)) if xs.len() == ys.len() => {
-                let cols: Rc<[ShapeId]> = (xs.iter().zip(ys.iter()))
+                let cols: Rc<[ShapeId<C>]> = (xs.iter().zip(ys.iter()))
                     .map(|(x, y)| self.join_with(*x, *y, mode))
                     .collect();
                 let col_gap = xs
@@ -537,7 +579,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// Whether every value of `id` is a sequence
-    pub(super) fn is_seq_like(&self, id: ShapeId) -> bool {
+    pub(super) fn is_seq_like(&self, id: ShapeId<C>) -> bool {
         match self.get(id) {
             Shape::Tuple(_) | Shape::Seq { .. } => true,
             Shape::Atoms(vs) => {
@@ -548,7 +590,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// Column shapes when every value of `id` is a non-empty sequence of the same length
-    fn uniform_tuple(&mut self, id: ShapeId) -> Option<Rc<[ShapeId]>> {
+    fn uniform_tuple(&mut self, id: ShapeId<C>) -> Option<Rc<[ShapeId<C>]>> {
         match self.get(id).clone() {
             Shape::Tuple(xs) if !xs.is_empty() => Some(xs),
             Shape::Atoms(vs) if !vs.is_empty() => {
@@ -578,7 +620,7 @@ impl<'t> Shapes<'t> {
 
     /// The listed values of `a` and `b` in canonical order, when at least one is a sequence and
     /// few enough to keep enumerated as packed codes
-    fn mixed_lists(&self, a: ShapeId, b: ShapeId) -> Option<Vec<CanonValue>> {
+    fn mixed_lists(&self, a: ShapeId<C>, b: ShapeId<C>) -> Option<Vec<CanonValue>> {
         let (mut xs, ys) = (self.list(a, 64)?, self.list(b, 64)?);
         let seq = |v: &CanonValue| matches!(v.node(), Node::Seq(_));
         if !xs.iter().chain(&ys).any(seq) {
@@ -590,7 +632,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// The functions on some of `keys` with their values in `range`
-    pub fn map(&mut self, keys: Vec<CanonValue>, range: ShapeId) -> ShapeId {
+    pub fn map(&mut self, keys: Vec<CanonValue>, range: ShapeId<C>) -> ShapeId<C> {
         let keys = canonical_values(keys);
         match keys.len() {
             0 => self.empty_seq(),
@@ -603,7 +645,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// The values of `id` as functions, where the shape names every key they may have
-    pub fn graph(&mut self, id: ShapeId) -> Option<Graph> {
+    pub fn graph(&mut self, id: ShapeId<C>) -> Option<Graph<C>> {
         let id = self.open(id);
         let positions = |n: usize| {
             let keys = (1i32..).take(n).map(|i| self.tree.int(i));
@@ -699,7 +741,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// Adds `row` to `rows`, joined with the row of its names no string field tells it from
-    fn join_row(&mut self, rows: &mut Vec<Row>, row: &Row, mode: JoinMode) {
+    fn join_row(&mut self, rows: &mut Vec<Row<C>>, row: &Row<C>, mode: JoinMode) {
         let tagged = rows.len() < MAX_ROWS;
         let at = (0..rows.len())
             .find(|&i| rows[i].same_names(row) && !(tagged && self.told_apart(&rows[i], row)));
@@ -714,7 +756,7 @@ impl<'t> Shapes<'t> {
         }
     }
 
-    fn told_apart(&self, a: &Row, b: &Row) -> bool {
+    fn told_apart(&self, a: &Row<C>, b: &Row<C>) -> bool {
         let text = |id| match self.known(id).map(CanonValue::node) {
             Some(Node::Str(n)) => Some(n.rank()),
             _ => None,
@@ -727,7 +769,7 @@ impl<'t> Shapes<'t> {
 
     /// Collapses rows that no longer stay distinct and sorts them canonically so record joins
     /// do not depend on traversal order
-    fn canonicalize_rows(&mut self, rows: &mut Vec<Row>, mode: JoinMode) {
+    fn canonicalize_rows(&mut self, rows: &mut Vec<Row<C>>, mode: JoinMode) {
         let mut changed = true;
         while changed {
             changed = false;
@@ -752,7 +794,7 @@ impl<'t> Shapes<'t> {
         rows.dedup();
     }
 
-    fn cmp_row(&self, a: &Row, b: &Row) -> Ordering {
+    fn cmp_row(&self, a: &Row<C>, b: &Row<C>) -> Ordering {
         let names =
             a.0.iter()
                 .map(|(n, _)| n.as_ref())
@@ -776,7 +818,7 @@ impl<'t> Shapes<'t> {
 
     /// The values of `a` that `b` may hold too, as far as shapes tell: none where they share
     /// nothing
-    pub fn meet(&mut self, a: ShapeId, b: ShapeId) -> ShapeId {
+    pub fn meet(&mut self, a: ShapeId<C>, b: ShapeId<C>) -> ShapeId<C> {
         if a == b || b == Self::DYNAMIC || a == Self::BOTTOM {
             return a;
         }
@@ -973,7 +1015,7 @@ impl<'t> Shapes<'t> {
         }
     }
 
-    pub fn atoms(&mut self, vs: Vec<CanonValue>) -> ShapeId {
+    pub fn atoms(&mut self, vs: Vec<CanonValue>) -> ShapeId<C> {
         let mut vs = canonical_values(vs);
         match vs.len() {
             0 => Self::BOTTOM,
@@ -987,7 +1029,7 @@ impl<'t> Shapes<'t> {
 
     /// `old` grown to hold `new`, each integer side and size that grew moved out to the next of
     /// `steps` so that a count that goes up one at a time settles
-    pub fn widen(&mut self, old: ShapeId, new: ShapeId, steps: &[i64]) -> ShapeId {
+    pub fn widen(&mut self, old: ShapeId<C>, new: ShapeId<C>, steps: &[i64]) -> ShapeId<C> {
         let new = self.join(old, new);
         if old == new || old == Self::BOTTOM {
             return new;
@@ -1038,10 +1080,10 @@ impl<'t> Shapes<'t> {
                 )
             }
             (Shape::Records(xs), Shape::Records(ys)) => {
-                let mut rows: Vec<Row> = ys
+                let mut rows: Vec<Row<C>> = ys
                     .iter()
                     .map(|y| {
-                        let matching: Vec<&Row> = xs
+                        let matching: Vec<&Row<C>> = xs
                             .iter()
                             .filter(|x| x.same_names(y) && !self.told_apart(x, y))
                             .collect();
@@ -1095,7 +1137,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// The members of the sets `id` holds
-    pub fn elem(&mut self, id: ShapeId) -> ShapeId {
+    pub fn elem(&mut self, id: ShapeId<C>) -> ShapeId<C> {
         let id = self.open(id);
         match self.get(id) {
             Shape::Set { elem, .. } => *elem,
@@ -1105,7 +1147,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// The values of the functions of `f` at `key`
-    pub fn apply(&mut self, f: ShapeId, key: ShapeId) -> ShapeId {
+    pub fn apply(&mut self, f: ShapeId<C>, key: ShapeId<C>) -> ShapeId<C> {
         if let (Some(g), Some(k)) = (self.known(f), self.known(key)) {
             let at = canon::apply::<_, OpError>(self.tree, g, k);
             return match at {
@@ -1187,7 +1229,7 @@ impl<'t> Shapes<'t> {
 
     /// The functions whose value at each of `keys` is the shape beside it, in the form TLC
     /// gives their domain
-    pub fn function(&mut self, keys: Vec<CanonValue>, vals: Vec<ShapeId>) -> ShapeId {
+    pub fn function(&mut self, keys: Vec<CanonValue>, vals: Vec<ShapeId<C>>) -> ShapeId<C> {
         if keys.is_empty() {
             return self.empty_seq();
         }
@@ -1219,14 +1261,14 @@ impl<'t> Shapes<'t> {
         })
     }
 
-    pub fn empty_seq(&mut self) -> ShapeId {
+    pub fn empty_seq(&mut self) -> ShapeId<C> {
         match self.tree.seq(Vec::new()) {
             Ok(v) => self.value(v),
             Err(_) => Self::DYNAMIC,
         }
     }
 
-    pub fn record(&mut self, mut fields: Vec<(Rc<str>, ShapeId)>) -> ShapeId {
+    pub fn record(&mut self, mut fields: Vec<(Rc<str>, ShapeId<C>)>) -> ShapeId<C> {
         if fields.iter().any(|(_, s)| *s == Self::BOTTOM) {
             return Self::BOTTOM;
         }
@@ -1235,7 +1277,7 @@ impl<'t> Shapes<'t> {
     }
 
     /// How many values `id` holds, none past what a `u64` counts or where nothing bounds them
-    pub fn count(&self, id: ShapeId) -> Option<u64> {
+    pub fn count(&self, id: ShapeId<C>) -> Option<u64> {
         match self.get(id) {
             Shape::Bottom => Some(0),
             Shape::Value(_) => Some(1),
@@ -1264,18 +1306,18 @@ impl<'t> Shapes<'t> {
         }
     }
 
-    fn product(&self, parts: impl Iterator<Item = ShapeId>) -> Option<u64> {
+    fn product(&self, parts: impl Iterator<Item = ShapeId<C>>) -> Option<u64> {
         parts
             .into_iter()
             .try_fold(1u64, |n, p| n.checked_mul(self.count(p)?))
     }
 
     /// Every value of `id`, none past `limit` of them
-    pub fn list(&self, id: ShapeId, limit: usize) -> Option<Vec<CanonValue>> {
+    pub fn list(&self, id: ShapeId<C>, limit: usize) -> Option<Vec<CanonValue>> {
         if self.count(id)? > limit as u64 {
             return None;
         }
-        let rows = |parts: &[ShapeId]| -> Option<Vec<Vec<CanonValue>>> {
+        let rows = |parts: &[ShapeId<C>]| -> Option<Vec<Vec<CanonValue>>> {
             let mut rows: Vec<Vec<CanonValue>> = vec![Vec::new()];
             for p in parts {
                 let vs = self.list(*p, limit)?;
@@ -1317,7 +1359,7 @@ impl<'t> Shapes<'t> {
             Shape::Records(forms) => {
                 let mut out = Vec::new();
                 for form in forms.iter() {
-                    let parts: Vec<ShapeId> = form.0.iter().map(|(_, s)| *s).collect();
+                    let parts: Vec<ShapeId<C>> = form.0.iter().map(|(_, s)| *s).collect();
                     let keys = form
                         .0
                         .iter()
@@ -1371,6 +1413,14 @@ impl<'t> Shapes<'t> {
         CheckedSet::new(self.tree, vs)
             .ok()
             .map(|s| s.members().to_vec())
+    }
+}
+
+/// What only choosing a layout may do: give up values a run may take, for a narrower store
+impl Shapes<'_, Guessed> {
+    /// Like [`Self::join`], but preserves finite integer endpoints when the other side is open
+    pub fn cover(&mut self, a: ShapeId, b: ShapeId) -> ShapeId {
+        self.join_with(a, b, JoinMode::KeepFinite)
     }
 
     /// The sort and bounds a layout stores the values of `id` by, functions on several domains
@@ -1880,7 +1930,7 @@ mod tests {
     #[test]
     fn join_is_commutative_across_tuples_sequences_records_maps_and_atoms() {
         let tree = test_tree();
-        let mut s = Shapes::new(&tree);
+        let mut s: Shapes<'_> = Shapes::new(&tree);
 
         let nil = model(&tree, "NIL");
         let k1 = model(&tree, "k1");
@@ -1980,7 +2030,7 @@ mod tests {
     #[test]
     fn mixed_length_tuples_join_identically_in_every_permutation() {
         let tree = test_tree();
-        let mut s = Shapes::new(&tree);
+        let mut s: Shapes<'_> = Shapes::new(&tree);
 
         let nil = model(&tree, "NIL");
         let k1 = model(&tree, "k1");
@@ -2050,7 +2100,7 @@ mod tests {
     #[test]
     fn atoms_apply_update_and_builtins_preserve_compact_shapes() {
         let tree = test_tree();
-        let mut s = Shapes::new(&tree);
+        let mut s: Shapes<'_> = Shapes::new(&tree);
 
         let nil = model(&tree, "NIL");
         let k1 = model(&tree, "k1");
@@ -2103,7 +2153,7 @@ mod tests {
     #[test]
     fn same_length_wide_tuples_and_short_tuple_join_order_independently() {
         let tree = test_tree();
-        let mut s = Shapes::new(&tree);
+        let mut s: Shapes<'_> = Shapes::new(&tree);
 
         let nil = model(&tree, "NIL");
         let k1 = model(&tree, "k1");
@@ -2169,7 +2219,7 @@ mod tests {
     #[test]
     fn updated_on_atoms_preserves_absent_key_receivers() {
         let tree = test_tree();
-        let mut s = Shapes::new(&tree);
+        let mut s: Shapes<'_> = Shapes::new(&tree);
 
         let t1 = tree.seq(vec![tree.int(1)]).unwrap();
         let t2 = tree.seq(vec![tree.int(1), tree.int(2)]).unwrap();
@@ -2196,7 +2246,7 @@ mod tests {
     #[test]
     fn domain_of_large_tuple_atoms_uses_interval_without_quadratic_scan() {
         let tree = test_tree();
-        let mut s = Shapes::new(&tree);
+        let mut s: Shapes<'_> = Shapes::new(&tree);
 
         let empty = tree.seq(vec![]).unwrap();
         let big = tree.seq(vec![tree.int(0); 16_000]).unwrap();
@@ -2233,7 +2283,7 @@ mod tests {
     #[test]
     fn run_and_seq_ops_on_mixed_str_seq_atoms_stay_dynamic() {
         let tree = Tree::new(NameTable::new(["abc", "de", "NIL"]));
-        let mut s = Shapes::new(&tree);
+        let mut s: Shapes<'_> = Shapes::new(&tree);
 
         let str_abc = text(&tree, "abc");
         let str_de = text(&tree, "de");
@@ -2267,7 +2317,7 @@ mod tests {
     #[test]
     fn widen_records_matches_by_tag_not_position() {
         let tree = Tree::new(NameTable::new(["type", "v", "z", "y", "m", "a"]));
-        let mut s = Shapes::new(&tree);
+        let mut s: Shapes<'_> = Shapes::new(&tree);
 
         let row = |s: &mut Shapes<'_>, tag: &str, lo: i64, hi: i64| {
             let t = s.value(text(&tree, tag));
@@ -2299,7 +2349,7 @@ mod tests {
     #[test]
     fn widen_atoms_promotes_growing_lists_once_steps_are_exhausted() {
         let tree = Tree::new(NameTable::new(["NIL", "ts", "a", "b", "c", "p1"]));
-        let mut s = Shapes::new(&tree);
+        let mut s: Shapes<'_> = Shapes::new(&tree);
 
         let nil = model(&tree, "NIL");
         let p1 = model(&tree, "p1");
