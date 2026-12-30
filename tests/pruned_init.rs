@@ -37,6 +37,15 @@ enum Key {
     View,
 }
 
+/// The initial state a failure's trace ends on
+#[derive(Clone, Copy)]
+enum Witness {
+    /// A constraint pruned it
+    Pruned(i64),
+    /// The error arose while checking it, before any constraint
+    Working(i64),
+}
+
 /// Cold and warm searches give the same answer and the same single-state witness as TLC
 fn compare(
     spec: &Path,
@@ -44,7 +53,7 @@ fn compare(
     key: Key,
     exit: i32,
     counts: Option<(u64, u64, u64)>,
-    witness: Option<i64>,
+    witness: Option<Witness>,
     prints: &[&str],
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -73,10 +82,14 @@ fn compare(
         } else {
             assert!(r["stats"].is_null(), "{r}");
         }
-        if let Some(x) = witness {
+        if let Some(witness) = witness {
+            let (x, pruned) = match witness {
+                Witness::Pruned(x) => (x, json!(true)),
+                Witness::Working(x) => (x, Value::Null),
+            };
             assert_eq!(r["trace"].as_array().unwrap().len(), 1, "{r}");
             assert_eq!(r["trace"][0]["vars"], json!({"x":x}), "{r}");
-            assert_eq!(r["trace"][0]["pruned"], true, "{r}");
+            assert_eq!(r["trace"][0]["pruned"], pruned, "{r}");
         } else {
             assert!(r["trace"].is_null(), "{r}");
         }
@@ -281,16 +294,34 @@ fn unrepresentable_initial_depth_uses_the_interpreter() {
 
 #[test]
 fn failures_on_pruned_rows_keep_their_property_and_fault_counts() {
-    for (spec, cfg, exit, counts, x) in [
-        ("PrunedStart", "PrunedStartInv", 12, None, 3),
-        ("PrunedStart", "PrunedStartProp", 13, None, 3),
-        ("SpillAllPruned", "SpillAllPruned", 12, None, 1),
+    for (spec, cfg, exit, counts, witness) in [
+        (
+            "PrunedStart",
+            "PrunedStartInv",
+            12,
+            None,
+            Witness::Pruned(3),
+        ),
+        (
+            "PrunedStart",
+            "PrunedStartProp",
+            13,
+            None,
+            Witness::Pruned(3),
+        ),
+        (
+            "SpillAllPruned",
+            "SpillAllPruned",
+            12,
+            None,
+            Witness::Pruned(1),
+        ),
         (
             "InitPrunedInvError",
             "InitPrunedInvError",
             75,
             Some((2, 0, 1)),
-            0,
+            Witness::Working(0),
         ),
     ] {
         compare(
@@ -299,7 +330,7 @@ fn failures_on_pruned_rows_keep_their_property_and_fault_counts() {
             Key::State,
             exit,
             counts,
-            Some(x),
+            Some(witness),
             &[],
         );
     }
@@ -619,7 +650,9 @@ V == <<x, y, {operand}>>
             Outcome::InitError => {
                 assert_eq!(reference["error"]["kind"], "init_evaluation");
                 assert_eq!(harness::counts(&reference), (0, 1, 1));
-                assert!(reference["trace"].is_null());
+                let trace = reference["trace"].as_array().unwrap();
+                assert_eq!(trace.len(), 1);
+                assert_eq!(trace[0]["vars"], json!({"x":1, "y":0}));
             }
             Outcome::NextCore | Outcome::NextModule => {
                 assert_eq!(reference["error"]["kind"], "next_evaluation");
@@ -685,7 +718,14 @@ fn empty_pruned_and_interrupted_prefixes_are_distinct() {
         (r"x \in {}", "x < 0", "x < 5", 0, Some((0, 0, 0)), None),
         (r"x \in 0..3", "x < 0", "x < 5", 0, Some((4, 0, 1)), None),
         (fault, "x % 2 = 0", "x < 5", 75, Some((3, 2, 1)), None),
-        (fault, "x % 2 = 0", "x # 1", 12, None, Some(1)),
+        (
+            fault,
+            "x % 2 = 0",
+            "x # 1",
+            12,
+            None,
+            Some(Witness::Pruned(1)),
+        ),
     ] {
         std::fs::write(&spec, format!("---- MODULE Prefix ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == {init}\nNext == x' = 0\nKeep == {keep}\nInv == {inv}\nPost == PrintT(TLCGet(\"distinct\"))\n====\n")).unwrap();
         let post = if exit == 0 { "POSTCONDITION Post" } else { "" };

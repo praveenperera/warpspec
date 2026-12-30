@@ -14,7 +14,7 @@ use crate::fingerprint::State;
 use crate::list::List;
 use crate::live::{AtomFault, Expansion, StepRow};
 use crate::memory::BudgetedVec;
-use crate::par::{self, Carried, ParPool};
+use crate::par::{self, Carried, Judging, ParPool};
 use crate::value::Value;
 
 use crate::check::failure::{At, Broken, Failure};
@@ -52,9 +52,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut buf = vec![None; self.prog.hir.vars.len()];
         let mut depth = 0;
         let mut par_eligible = self.parallel();
-        let check_invs_on_kept = self.prog.plan.view.is_none()
-            && self.perms.is_empty()
-            && !par::inv_uses_level(self.prog);
+        let judging = match self.checks {
+            Checks::Temporal => Judging::Temporal,
+            Checks::All
+                if self.prog.plan.view.is_none()
+                    && self.perms.is_empty()
+                    && !par::inv_uses_level(self.prog) =>
+            {
+                Judging::All
+            }
+            Checks::All => Judging::KeptInvariantsLater,
+        };
         // a pool whose workers interned nothing past the coordinator's atoms searches Next
         let mut pool: Option<ParPool> =
             init_pool.filter(|p| par_eligible && p.base_ranked == self.prog.interner.ranked());
@@ -91,7 +99,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         start: win_start,
                         end: win_end,
                         depth,
-                        check_invs_on_kept,
+                        judging,
                     };
                     match self.expand_window_par(window, &mut next_level, &mut buf)? {
                         ParStep::Continue => {}

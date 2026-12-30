@@ -646,14 +646,17 @@ impl JavaNative {
     }
 
     /// Whether TLC's Java may intern a string that is not among its arguments' and that `read`
-    /// does not know from the parsed spec. An operator not shown here to make none may make one
+    /// does not know from the parsed spec. An operator not shown here to make none may make one,
+    /// and the first call of any IOUtils method interns the whole environment
     pub fn may_make_string(self, read: impl Fn(&str) -> bool) -> bool {
         use JavaNative::*;
+        if self.id().environment_init().is_some() {
+            return true;
+        }
         match self {
-            Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | AllSubSeqs | AntiFunction
-            | Contains | RemoveFirst | Suffixes | IsPrefix | IsABag | IsInjective | BagIn
-            | CopiesIn | BagCardinality | BagCup | And | Or | Xor | BitNot | BitShiftR
-            | KSubset => false,
+            ToCbor | ChiSquare | SetToSeq | SetToSeqs | AllSubSeqs | AntiFunction | Contains
+            | RemoveFirst | Suffixes | IsPrefix | IsABag | IsInjective | BagIn | CopiesIn
+            | BagCardinality | BagCup | And | Or | Xor | BitNot | BitShiftR | KSubset => false,
             // their Java names record fields the text of their own module states too
             NodeOfRingNetwork
             | PointOnLine

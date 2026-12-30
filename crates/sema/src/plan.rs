@@ -315,6 +315,8 @@ pub enum StartupError {
     ConstantCheck(String),
     /// SANY rejects the module TLC generates, with its message
     GeneratedModule(String),
+    /// A TLC error raised by a value the cfg writes, which ends the run
+    Raised(String),
     /// A construct with no supported execution
     Unsupported(String),
 }

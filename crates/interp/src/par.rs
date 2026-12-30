@@ -25,12 +25,13 @@ use crate::check::{Breach, CheckError, Checks, InModel, Limits, NextCause, Permu
 use crate::constraints::ActiveConstraints;
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Machine, RootEntry, St, Stage};
+use crate::eval::{Machine, St, Stage};
 use crate::fingerprint::{self, State};
 use crate::list::List;
 use crate::live::{ReadAhead, ReadPlan, Reader, Recorder, StepRow};
-use crate::load::{FrozenProgram, Program};
-use crate::snapshot::{FrozenPermutation, FrozenSemanticStore};
+use crate::load::{FrozenProgram, Program, PropPart};
+use crate::reach::{Reached, searched_exprs};
+use crate::snapshot::{FrozenPermutation, FrozenSemanticStore, Holding};
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
     holds_unsorted,
@@ -66,7 +67,7 @@ pub(crate) fn can_parallelize(
     // the coordinator runs TLC's liveness step on each parent as it commits it, so a step sees
     // what the steps before it did, but the workers' copies do not. A graph of views keeps the
     // state each step reached, and a constant TLC may still normalize would change under both
-    if live.is_some_and(|g| g.view || !constants_settled(prog)) {
+    if live.is_some_and(|g| g.view || !Reached::by_search(m).settled(prog)) {
         return false;
     }
     if limits
@@ -81,20 +82,6 @@ pub(crate) fn can_parallelize(
     !search_uses_impure(m)
 }
 
-/// Whether every constant startup evaluated has the order TLC keeps it in for good. A lazy
-/// one is made from settled parts, which each machine lists alike
-fn constants_settled(prog: &Program) -> bool {
-    let settled = |v: &Value| order::stamp(v).pending() == 0;
-    prog.consts.iter().all(settled)
-        && prog.caches.iter().all(|op| {
-            op.memo.borrow().value().is_none_or(settled)
-                && match &*op.root.borrow() {
-                    RootEntry::Value(v) => settled(v),
-                    RootEntry::Definition | RootEntry::Function => true,
-                }
-        })
-}
-
 /// Whether any invariant expression reaches `TLCGet("level")`.
 pub(crate) fn inv_uses_level(prog: &Program) -> bool {
     let op_hit = ops_reaching_pred(prog.hir.ops.defs(), &|e| {
@@ -107,13 +94,8 @@ pub(crate) fn inv_uses_level(prog: &Program) -> bool {
         .chain(
             prog.prop_parts
                 .iter()
-                .filter(|p| {
-                    matches!(
-                        p,
-                        crate::load::PropPart::Always { .. } | crate::load::PropPart::Opaque { .. }
-                    )
-                })
-                .map(crate::load::PropPart::expr),
+                .filter(|p| matches!(p, PropPart::Always { .. } | PropPart::Opaque { .. }))
+                .map(PropPart::expr),
         )
         .any(|e| {
             expr_reaches_pred(e, &op_hit, &|e| {
@@ -150,7 +132,7 @@ fn search_reaches(m: &Machine<'_>, pred: &impl Fn(&Expr) -> bool) -> bool {
     let prog = m.prog;
     let op_hit = ops_reaching_pred(prog.hir.ops.defs(), pred);
     let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, pred);
-    m.checked_exprs().any(check_expr) || prog.prop_parts.iter().any(|p| check_expr(p.expr()))
+    searched_exprs(m).any(check_expr)
 }
 
 pub(crate) fn ops_reaching_pred(
@@ -1459,6 +1441,23 @@ impl ParentResult {
             hand_back: false,
         }
     }
+
+    /// Whether the search stops at this parent, so it reaches no later one
+    pub(crate) fn stops(&self, prog: &Program, checks: Checks) -> bool {
+        let deadlock = self.count == 0 && prog.check_deadlock && checks == Checks::All;
+        deadlock
+            || self.next_error.is_some()
+            || self.fault.is_some()
+            || self.out.entries.iter().any(|e| match e {
+                SuccEntry::Kept { act_prop, .. } => !matches!(act_prop, Ok(None)),
+                SuccEntry::Pruned {
+                    inv_breach,
+                    act_prop,
+                    ..
+                } => inv_breach.is_some() || !matches!(act_prop, Ok(None)),
+                SuccEntry::ConstraintBroken { .. } => true,
+            })
+    }
 }
 
 /// States as the workers read them: the bytes, and where each state is in them
@@ -1594,10 +1593,31 @@ enum Parent {
     Expanded(ParentResult),
 }
 
+/// What the workers check of each successor
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Judging {
+    /// Everything the cfg asks
+    All,
+    /// Everything but the invariants of a successor the CONSTRAINT keeps, which are checked
+    /// once the coordinator knows it is new
+    KeptInvariantsLater,
+    /// The CONSTRAINTs alone, for a search of the temporal PROPERTIES
+    Temporal,
+}
+
+impl Judging {
+    pub(crate) fn checks(self) -> Checks {
+        match self {
+            Self::All | Self::KeptInvariantsLater => Checks::All,
+            Self::Temporal => Checks::Temporal,
+        }
+    }
+}
+
 struct ExpandJob {
     parents: Encoded,
     depth: u64,
-    check_invs_on_kept: bool,
+    judging: Judging,
     cursor: AtomicUsize,
     earliest_stop: AtomicUsize,
     results: Vec<Mutex<Parent>>,
@@ -1684,7 +1704,8 @@ impl ParPool {
         }
         // values holding a lazy closure live in the coordinator's arena and cannot move to a
         // worker
-        let store = FrozenSemanticStore::freeze(m).ok()?;
+        let store =
+            FrozenSemanticStore::freeze(m, Holding::Reached(&Reached::by_search(m))).ok()?;
         let permutations = perms
             .moves()
             .map(|p| FrozenPermutation::freeze(&p, store.names()))
@@ -1831,14 +1852,14 @@ impl ParPool {
         &self,
         parents: Encoded,
         depth: u64,
-        check_invs_on_kept: bool,
+        judging: Judging,
     ) -> R<Vec<Option<ParentResult>>> {
         let waiting = || Mutex::new(Parent::Waiting(self.successors()));
         let results = parents.ranges.iter().map(|_| waiting()).collect();
         let Job::Expand(job) = self.finish(Job::Expand(ExpandJob {
             parents,
             depth,
-            check_invs_on_kept,
+            judging,
             cursor: AtomicUsize::new(0),
             earliest_stop: AtomicUsize::new(usize::MAX),
             results,
@@ -2215,26 +2236,13 @@ fn run_expand_job(w: Worker<'_, '_>, buf: &mut Vec<Option<Value>>, job: &ExpandJ
                 buf,
                 &job.parents.buf[job.parents.ranges[idx].clone()],
                 job.depth,
-                job.check_invs_on_kept,
+                job.judging,
                 write_to(idx),
             );
             // Only update `earliest_stop` on unskippable stops (not on an un-deduplicated
             // `Kept` invariant failure, which may turn out to be a `Seen` duplicate whose
             // domain-form difference does not fail on the kept state).
-            let stopped = pr.next_error.is_some()
-                || pr.fault.is_some()
-                || pr.hand_back
-                || (pr.count == 0 && prog.check_deadlock)
-                || pr.out.entries.iter().any(|e| match e {
-                    SuccEntry::Kept { act_prop, .. } => !matches!(act_prop, Ok(None)),
-                    SuccEntry::Pruned {
-                        inv_breach,
-                        act_prop,
-                        ..
-                    } => inv_breach.is_some() || !matches!(act_prop, Ok(None)),
-                    SuccEntry::ConstraintBroken { .. } => true,
-                });
-            if stopped {
+            if pr.hand_back || pr.stops(prog, job.judging.checks()) {
                 job.earliest_stop.fetch_min(idx, Ordering::Relaxed);
             }
             finish(idx, pr);
@@ -2248,7 +2256,7 @@ fn expand_one_parent(
     buf: &mut Vec<Option<Value>>,
     parent_wire: &[u8],
     depth: u64,
-    check_invs_on_kept: bool,
+    judging: Judging,
     out: Successors,
 ) -> ParentResult {
     let Worker {
@@ -2326,7 +2334,7 @@ fn expand_one_parent(
                 next_admit_entries = entries.len().saturating_add(4096);
             }
             let action = ActionId::of(act.split());
-            let kept = match m.judge(Some(&s), t.st(), depth + 1, known, Checks::All) {
+            let kept = match m.judge(Some(&s), t.st(), depth + 1, known, judging.checks()) {
                 Ok(InModel::Kept) => true,
                 Ok(InModel::Pruned) => false,
                 Ok(InModel::NotBoolean(by, why)) => {
@@ -2382,17 +2390,19 @@ fn expand_one_parent(
                     fresh = true;
                     return Ok(false);
                 }
-                let inv_breach = if check_invs_on_kept {
-                    eval_invariants(m, props, eff_st, depth + 1)?
-                } else {
-                    None
+                let inv_breach = match judging {
+                    Judging::All => eval_invariants(m, props, eff_st, depth + 1)?,
+                    Judging::KeptInvariantsLater | Judging::Temporal => None,
                 };
                 // Action properties run on every generated step (Seen or New), but an error
                 // evaluating an action property must not discard an earlier `inv_breach` on a
                 // newly discovered state, so store the `Result` and resolve order at commit.
-                let act_prop = m
-                    .action_properties(props, &s, eff_st, depth)
-                    .map_err(|f| fault_to_send(m, f));
+                let act_prop = match judging.checks() {
+                    Checks::All => m
+                        .action_properties(props, &s, eff_st, depth)
+                        .map_err(|f| fault_to_send(m, f)),
+                    Checks::Temporal => Ok(None),
+                };
                 if !matches!(act_prop, Ok(None)) {
                     stop_now = true;
                 }
@@ -2427,12 +2437,15 @@ fn expand_one_parent(
                     ahead,
                 });
             } else {
-                let inv_breach = eval_invariants(m, props, t.st(), depth + 1)?;
-                let act_prop = if inv_breach.is_none() {
-                    m.action_properties(props, &s, t.st(), depth)
-                        .map_err(|f| fault_to_send(m, f))
-                } else {
-                    Ok(None)
+                let inv_breach = match judging.checks() {
+                    Checks::All => eval_invariants(m, props, t.st(), depth + 1)?,
+                    Checks::Temporal => None,
+                };
+                let act_prop = match judging.checks() {
+                    Checks::All if inv_breach.is_none() => m
+                        .action_properties(props, &s, t.st(), depth)
+                        .map_err(|f| fault_to_send(m, f)),
+                    Checks::All | Checks::Temporal => Ok(None),
                 };
                 if inv_breach.is_some() || !matches!(act_prop, Ok(None)) {
                     stop_now = true;

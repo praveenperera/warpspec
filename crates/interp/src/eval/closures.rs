@@ -679,6 +679,7 @@ mod tests {
                 body: &body,
                 env: captured,
                 ctx: SnapCtx::from_ctx(&Ctx::CONSTANT),
+                listed: std::cell::Cell::new(false),
             })?;
             assert_eq!(weak.strong_count(), 2);
             assert_eq!(live_slots(&m.lazy.funs.borrow()), 1);

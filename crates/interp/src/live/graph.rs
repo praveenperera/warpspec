@@ -46,6 +46,7 @@ use warpspec_tlc_value::order::OrderStamp;
 
 use super::ahead::{ReadAhead, ReadPlan, StepRow};
 use super::formula::{Atom, AtomKind, Plan};
+use super::labels::EdgeLabels;
 use super::order::{OrderRefusal, Row, commit};
 
 /// How TLC's liveness step on one state ended: every check complete, the safety-temporal
@@ -358,7 +359,7 @@ pub(crate) struct Recorder<'p> {
     pub dst: BudgetedVec<u32>,
     pub ebits: BudgetedVec<u64>,
     pub ew: usize,
-    pub labels: BudgetedVec<Option<Label>>,
+    pub labels: EdgeLabels,
     /// Whether the graph is one of views
     pub view: bool,
     pub(super) agreement: warpspec_tableau::product::ViewAgreement,
@@ -791,7 +792,7 @@ impl<'p> Recorder<'p> {
             dst: BudgetedVec::new(),
             ebits: BudgetedVec::new(),
             ew,
-            labels: BudgetedVec::new(),
+            labels: EdgeLabels::default(),
             view,
             agreement: Default::default(),
             dbits: BudgetedVec::new(),
@@ -1380,7 +1381,7 @@ impl<'p> Recorder<'p> {
             )?;
             self.dst.push_within_capacity(t);
             self.labels
-                .push_within_capacity(self.pending[i].label.take());
+                .push(self.pending[i].label.take(), Some(&m.limits.memory))?;
         }
         self.pending.clear();
         self.ahead.clear();
@@ -1621,7 +1622,7 @@ impl<'p> Recorder<'p> {
                 }
             }
             self.dst.push_within_capacity(t);
-            self.labels.push_within_capacity(label);
+            self.labels.push(label, Some(&m.limits.memory))?;
         }
         self.pending.clear();
         self.ahead.clear();

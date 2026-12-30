@@ -54,7 +54,7 @@ pub use runtime::{Normalization, RuntimeClass, SetSource, module_argument};
 pub use val::{
     Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Kind, Lazy, LazyEval, LazyFilterId,
     LazyFunId, LazySet, Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk,
-    check_diagnostic, cmp, contains_failed_filter, definitely_non_enumerable, eq,
+    any_lazy_filter, check_diagnostic, cmp, contains_failed_filter, definitely_non_enumerable, eq,
     failed_filter_error, filter_failure, finite, finite_val, fun_sorted, holds_unlisted_union,
     holds_unsorted, is_empty_reducible, is_reducible, is_set_enum, is_unlisted, lazy_len,
     materialize, member, model_type, same, search_set, set_enum_items, set_len, sort_dedup_with,

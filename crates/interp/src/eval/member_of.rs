@@ -380,8 +380,10 @@ impl<'p> Machine<'p> {
                 if !self.may_keep(*id) {
                     return Some(Written::Members(xs, None, *cx, None));
                 }
-                if let Some(v) = cache.memo.borrow().value() {
-                    return Some(Written::Kept(v.clone()));
+                match &*cache.memo.borrow() {
+                    Fold::Folded(v) => return Some(Written::Kept(v.clone())),
+                    Fold::Withheld => return None,
+                    Fold::Pending | Fold::Unfolded => {}
                 }
                 Some(Written::Members(
                     xs,

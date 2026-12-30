@@ -56,6 +56,7 @@ mod live;
 mod load;
 mod memory;
 mod par;
+mod reach;
 mod render;
 mod run;
 mod simulate;

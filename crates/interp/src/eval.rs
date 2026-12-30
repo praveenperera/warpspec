@@ -5,6 +5,7 @@ mod call;
 mod closures;
 mod context;
 mod effects;
+mod elements;
 mod env;
 mod filter;
 mod function;
@@ -15,6 +16,7 @@ mod members;
 mod memo;
 mod node;
 mod op_cache;
+mod passed;
 mod recursion;
 mod registers;
 mod rehearsal;
@@ -43,13 +45,14 @@ pub(crate) use call::{ActionApplication, undefined_java_operand};
 pub(crate) use closures::Handle;
 pub(crate) use context::{Control, Ctx, St};
 pub use effects::{Deferral, Effects};
+pub(crate) use elements::Elements;
 pub(crate) use env::{
     Binding, Closure, Env, Frame, LetFrom, bind_slots, let_frame, lookup, push, reentered,
 };
 pub(crate) use function::{apply, concrete_function};
 pub(crate) use lazy::MemberSources;
 pub(crate) use levels::Callback;
-pub(crate) use members::Members;
+pub(crate) use members::{AssignmentWalk, Members};
 pub(crate) use memo::Memo;
 pub(crate) use node::temporal_formula_error;
 pub(crate) use op_cache::{CachePlan, Fold, OpCache, RootEntry};
@@ -154,7 +157,7 @@ impl<'p> Machine<'p> {
 
     /// Time, set-size and memory limits for this machine, with its lazy-value evaluator attached
     pub(crate) fn budget(&self) -> value::Budget<'_> {
-        value::Budget::new(
+        let budget = value::Budget::new(
             self.prog.integers,
             &self.limits.cutoff,
             &self.limits.ticks,
@@ -163,7 +166,12 @@ impl<'p> Machine<'p> {
             &self.limits.memory,
         )
         .with_eval(self)
-        .with_sources(self.value_sources())
+        .with_sources(self.value_sources());
+        if self.startup.rereads_written.get() {
+            budget.speculative()
+        } else {
+            budget
+        }
     }
 
     /// Whether evaluation gave up at the deadline, rather than for what the spec needs

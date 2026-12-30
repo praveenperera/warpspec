@@ -743,8 +743,10 @@ impl Loader<'_> {
                     return Ok(());
                 }
                 Meaning::Table(t) => {
-                    out.checks
-                        .push(SpecConstant::Equals(n.to_string(), self.table_shown(t)?));
+                    out.checks.push(SpecConstant::Equals(
+                        n.to_string(),
+                        self.table_shown(t).map_err(super::value_err)?,
+                    ));
                     return Ok(());
                 }
                 Meaning::Written(_) => b.rebound,

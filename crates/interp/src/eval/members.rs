@@ -6,6 +6,8 @@ use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
+use crate::eval::effects::Deferral;
+use crate::eval::elements::Elements;
 use crate::eval::env::{Env, bind_slots, enumeration_slots, push};
 use crate::eval::state_memo::{MemoKey, StateMemo};
 use crate::value::{self, Atom, Dom, Items, Lazy, LazySet, Origin, Value};
@@ -55,6 +57,13 @@ pub(crate) enum Members {
     PrefixFault(value::FilterPrefix),
 }
 
+/// The set of a membership assignment, opened
+pub(crate) enum AssignmentWalk<'p> {
+    /// Members no predicate has yet to choose, which workers may share
+    Members(Members),
+    OnDemand(Elements<'p>),
+}
+
 /// The result of walking a set, which keeps a union's walk order apart from other faults
 pub(super) type Walked<T> = Result<T, WalkFault>;
 
@@ -62,7 +71,7 @@ pub(super) type Walked<T> = Result<T, WalkFault>;
 /// leaf sets to [`value::tlc_is_empty`] so interval bounds, unreduced sets, and failed
 /// filters stay owned in one place, while checking `Cup` via `Members::walk_in` + element `0`
 /// (matching `SetCupValue$Enumerator.<init>()` + `nextElement() == null`).
-fn value_is_empty(
+pub(super) fn value_is_empty(
     v: &Value,
     budget: value::Budget<'_>,
     machine: Option<&Machine<'_>>,
@@ -96,6 +105,7 @@ fn value_is_empty(
             }
             Lazy::Filter(id) => {
                 if let Some(m) = machine {
+                    let _deferred = m.defer(Deferral::FilterPredicate);
                     let out = m.walk_filter(*id, true)?;
                     let Value::Set(xs) = Value::set_unsized(out, budget, false)? else {
                         unreachable!("set_unsized returns a Set");
@@ -611,19 +621,49 @@ impl<'p> Machine<'p> {
     /// Assignment walks a fresh UNION before TLC can convert it to a set enumeration. The
     /// `elements()` call on the set, built at `source`, wraps what opening the walk raises, but
     /// nothing wraps what a later member raises
-    pub(crate) fn assignment_members(
+    pub(crate) fn assignment_walk(
         &self,
         expr: &Expr,
         set: &Value,
         source: ValueSource,
-    ) -> R<Members> {
+    ) -> R<AssignmentWalk<'p>> {
         self.walk_shared(set)?;
-        Members::walk_in(set, self.budget(), self.fresh_unions(expr, 32), Some(self))
-            .map_err(WalkFault::into_fault)
+        let fresh_unions = self.fresh_unions(expr, 32);
+        let walk = if value::any_lazy_filter(set, &mut |_| true) {
+            Elements::open(self, set, fresh_unions).map(AssignmentWalk::OnDemand)
+        } else {
+            Members::walk_in(set, self.budget(), fresh_unions, Some(self))
+                .map(AssignmentWalk::Members)
+        };
+        walk.map_err(WalkFault::into_fault)
             .inspect_err(|f| self.raised_on(source, &[], f))
     }
 
-    /// Member `i` of the walk [`Self::assignment_members`] opened
+    /// The next member of an assignment's walk on demand
+    pub(crate) fn next_element(&self, elements: &mut Elements<'p>) -> R<Option<Value>> {
+        elements
+            .next(self)
+            .inspect_err(|f| self.leaves_enumerator(f))
+    }
+
+    /// The members of `set` as `Ordering.NORMALIZED` lists them, or none where no predicate
+    /// with an effect says which they are
+    fn listed_on_demand(&self, set: &Value) -> R<Option<Members>> {
+        if !self.holds_filter_effect(set) {
+            return Ok(None);
+        }
+        let budget = self.budget();
+        let mut elements = Elements::open(self, set, false).map_err(WalkFault::into_fault)?;
+        let mut out = Vec::new();
+        while let Some(x) = elements.next(self)? {
+            budget.push(&mut out, x)?;
+            budget.check_set_size(out.len() as u64)?;
+        }
+        let listed = Value::set_unsized(out, budget, false)?;
+        Ok(Some(Members::Listed(listed.members(budget)?)))
+    }
+
+    /// Member `i` of the walk [`Self::assignment_walk`] opened
     pub(crate) fn next_member(&self, members: &Members, i: u128) -> R<Value> {
         members
             .get(i, self.budget())
@@ -700,8 +740,12 @@ impl<'p> Machine<'p> {
             Bound::Set { set, keep } => (set, keep),
         };
         // a set lists its own members, `elements()`, so its failure is raised through it
-        let members = Members::normalized(&set, self.budget())
-            .inspect_err(|f| self.raised_on(self.source_of(&set), &[], f))?;
+        let members = match self.listed_on_demand(&set) {
+            Ok(Some(members)) => return Ok(members),
+            Ok(None) => Members::normalized(&set, self.budget()),
+            Err(f) => Err(f),
+        };
+        let members = members.inspect_err(|f| self.raised_on(self.source_of(&set), &[], f))?;
         if let (Some((memo, key)), Members::Listed(xs)) = (keep, &members) {
             memo.keep_walk(key, xs);
         }

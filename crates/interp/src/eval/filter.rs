@@ -1,5 +1,7 @@
 //! Set filters, listed or kept lazy as TLC keeps them
 
+use std::cell::Cell;
+
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot, PathEl};
 use warpspec_value::error::TlcException;
 
@@ -10,6 +12,7 @@ use crate::eval::context::{Ctx, SnapCtx};
 use crate::eval::effects::Deferral;
 use crate::eval::env::{Binding, Env, bind_slots, enumeration_slots, push};
 use crate::eval::members::{Members, Walked};
+use crate::eval::op_cache::Fold;
 use crate::eval::startup::Folding;
 use crate::eval::state_memo::{MemoScope, StateResult};
 use crate::formats;
@@ -23,13 +26,28 @@ pub(crate) struct LazyFilterEntry<'p> {
     pub body: &'p Expr,
     pub env: Env<'p>,
     pub ctx: SnapCtx,
+    /// Whether an operation listed the filter. TLC may hold the listing in its place from then
+    /// on, so the predicate can have no more effects
+    pub listed: Cell<bool>,
 }
 
 impl<'p> LazyFilterEntry<'p> {
     /// Both membership and enumeration use the predicate's captured control
     pub(super) fn test(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
         let env = push(&self.env, m.converted_slots(self.bind, x)?);
+        let _deferred = (self.listed.get()).then(|| m.defer(Deferral::FilterPredicate));
         m.bool(self.body, &env, &self.ctx.as_ctx())
+    }
+
+    /// Whether the filter's set is one `SetPredValue$Enumerator` opens, which raises otherwise
+    pub(super) fn enumerable(&self) -> R<()> {
+        if value::walkable(&self.set) {
+            return Ok(());
+        }
+        Err(Fault::eval(format!(
+            "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
+            self.set
+        )))
     }
 
     /// `SetPredValue.member`, which tests `x \in S` and then `P(x)`
@@ -73,6 +91,7 @@ impl<'p> FilterSite<'_, 'p> {
             body: self.body,
             env: self.env.clone(),
             ctx: SnapCtx::from_ctx(self.cx),
+            listed: Cell::new(false),
         })
     }
 
@@ -491,7 +510,8 @@ impl<'p> Machine<'p> {
                 let cache = self.prog.cache(*id);
                 match &op.body.kind {
                     ExprKind::SetFilter(bind, body)
-                        if op.params.is_empty() && cache.memo.borrow().value().is_none() =>
+                        if op.params.is_empty()
+                            && matches!(*cache.memo.borrow(), Fold::Pending | Fold::Unfolded) =>
                     {
                         Some(FilterSite {
                             bind,
@@ -524,6 +544,21 @@ impl<'p> Machine<'p> {
         })
     }
 
+    /// The lazy filter `id` as it is now
+    pub(super) fn lazy_filter(&self, id: value::LazyFilterId) -> LazyFilterEntry<'p> {
+        self.lazy.filters.borrow()[id.0 as usize].clone()
+    }
+
+    /// Whether evaluating a predicate of the lazy filters `set` holds may do or read more than
+    /// the states it is evaluated in
+    pub(crate) fn holds_filter_effect(&self, set: &Value) -> bool {
+        value::any_lazy_filter(set, &mut |id| {
+            let entry = self.lazy_filter(id);
+            let uses = (self.prog.uses.expr(entry.body)).with(self.prog.uses.env(&entry.env));
+            !uses.is_pure() || self.holds_filter_effect(&entry.set)
+        })
+    }
+
     /// The set the lazy filter `id` filters
     pub(super) fn filter_set(&self, id: value::LazyFilterId) -> Value {
         self.lazy.filters.borrow()[id.0 as usize].set.clone()
@@ -531,20 +566,9 @@ impl<'p> Machine<'p> {
 
     fn walk_entry(&self, id: value::LazyFilterId, into_vector: bool) -> Walked<Vec<Value>> {
         let _g = self.enter()?;
-        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
+        let entry = self.lazy_filter(id);
         let budget = self.budget();
-        let non_enum = match &entry.set {
-            Value::Set(_) => false,
-            Value::Lazy(l) => matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
-            _ => true,
-        };
-        if non_enum {
-            return Err(Fault::eval(format!(
-                "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
-                entry.set
-            ))
-            .into());
-        }
+        entry.enumerable()?;
         let members = Members::walk_in(&entry.set, budget, false, Some(self))?;
         let mut out = Vec::new();
         for i in 0..members.len() {

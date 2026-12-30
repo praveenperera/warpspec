@@ -3,13 +3,24 @@
 use std::{collections::HashMap, fmt};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_syntax::{
-    ast::Module,
+    Range,
+    ast::{DefKind, Module, Unit},
     lower::{self, Ast, AstStep},
 };
 
 use super::SpecLoc;
 
 impl SpecLoc {
+    fn of(module: &Module, range: Range) -> Self {
+        Self {
+            module: module.name.name.to_string(),
+            begin_line: range.begin_line,
+            begin_col: range.begin_col,
+            end_line: range.end_line,
+            end_col: range.end_col,
+        }
+    }
+
     /// The range as TLC prints a source location (`Location.toString`), as in a fingerprint
     /// trace raised outside its call-stack tool, or an expression that is no literal
     pub fn location(&self) -> String {
@@ -37,6 +48,15 @@ pub(crate) struct Locations {
     /// The range of the variable a primed variable's node primes: TLC evaluates `x'` as the
     /// prime of `x`, so reading `x` is a frame of its own, and its errors name `x` there
     primed: HashMap<ExprId, SpecLoc>,
+    /// Where each function constructor and filter is written, by its body
+    constructors: HashMap<ExprId, ConstructorSource>,
+}
+
+/// What TLC writes of a function constructor or filter it cannot list
+pub(crate) struct ConstructorSource {
+    /// The names each bound binds
+    pub(crate) names: Vec<String>,
+    pub(crate) body: SpecLoc,
 }
 
 impl Locations {
@@ -73,16 +93,27 @@ impl Locations {
     pub(crate) fn primed(&self, id: &ExprId) -> Option<&SpecLoc> {
         self.primed.get(id)
     }
+
+    /// The source of the constructor over the body `id`
+    pub(crate) fn constructor(&self, id: &ExprId) -> Option<&ConstructorSource> {
+        self.constructors.get(id)
+    }
 }
 
 fn spec_loc(module: &Module, name: &str, path: &[AstStep]) -> Option<SpecLoc> {
-    lower::expr_range(module, name, path).map(|r| SpecLoc {
-        module: module.name.name.to_string(),
-        begin_line: r.begin_line,
-        begin_col: r.begin_col,
-        end_line: r.end_line,
-        end_col: r.end_col,
-    })
+    lower::expr_range(module, name, path).map(|r| SpecLoc::of(module, r))
+}
+
+/// The range of e in the module's definition `name[x \in S] == e`
+fn function_body(module: &Module, name: &str) -> Option<SpecLoc> {
+    let body = module.units.iter().rev().find_map(|unit| match unit {
+        Unit::Def(d) if *d.name.name == *name => match &d.kind {
+            DefKind::Fcn { body, .. } => Some(body),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    Some(SpecLoc::of(module, body.range))
 }
 
 pub(super) fn record(
@@ -135,6 +166,32 @@ pub(super) fn record(
         });
         record(module, name, a, e, path, out);
         path.pop();
+    }
+    // `FcnParams.toString` brackets the names of a tuple, `SetPredValue.toString` does not
+    let (names, body) = match (ast, &expr.kind) {
+        (Ast::FuncCons(bounds, _), ExprKind::FuncCons(_, body)) => {
+            let shown = bounds.iter().map(|b| match b.tuple {
+                true => format!("<<{}>>", b.names.join(", ")),
+                false => b.names.join(", "),
+            });
+            (shown.collect(), body)
+        }
+        (Ast::SetFilter(bound, _), ExprKind::SetFilter(_, body)) => {
+            (vec![bound.names.join(", ")], body)
+        }
+        _ => return,
+    };
+    let at = out.at.get(&body.id()).cloned();
+    // lowering `f[x \in S] == e` moves e to an operator the constructor applies
+    let function = || path.is_empty().then(|| function_body(module, name))?;
+    if let Some(body_at) = at.or_else(function) {
+        out.constructors.insert(
+            body.id(),
+            ConstructorSource {
+                names,
+                body: body_at,
+            },
+        );
     }
 }
 

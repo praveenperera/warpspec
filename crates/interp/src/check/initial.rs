@@ -224,7 +224,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 perms: self.perms.clone(),
                 limits: self.limits.clone(),
                 carried: Carried::of(self.live.as_ref()),
-                check_invs: !par::inv_uses_level(prog),
+                check_invs: self.checks == Checks::All && !par::inv_uses_level(prog),
                 started: None,
                 pool: &mut init_pool,
                 hint: &invariants_hold,

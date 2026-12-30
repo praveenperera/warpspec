@@ -1290,7 +1290,7 @@ mod tests {
             g.off = BudgetedVec::from_vec(vec![0, 1, 2]);
             g.dst = BudgetedVec::from_vec(vec![1, 1]);
             g.ebits = BudgetedVec::from_vec(vec![0, 0]);
-            g.labels = BudgetedVec::from_vec(vec![None, None]);
+            g.labels = [None, None].into_iter().collect();
             g.own = BudgetedVec::from_vec(vec![true, true]);
             g.dbits = BudgetedVec::from_vec(vec![reached, 0b10]);
             g.dbits_set = BudgetedVec::from_vec(vec![set, 0b11]);
@@ -1355,7 +1355,7 @@ mod tests {
             g.off = BudgetedVec::from_vec(vec![0, 1, 2]);
             g.dst = BudgetedVec::from_vec(vec![1, 1]);
             g.ebits = BudgetedVec::from_vec(vec![0, 0]);
-            g.labels = BudgetedVec::from_vec(vec![None, None]);
+            g.labels = [None, None].into_iter().collect();
             g.own = BudgetedVec::from_vec(vec![true, true]);
             g.dbits = BudgetedVec::from_vec(vec![reached, 0b01]);
             g.dbits_set = BudgetedVec::from_vec(vec![reached_set, 0b01]);
@@ -1423,7 +1423,7 @@ mod tests {
         g.off = BudgetedVec::from_vec(vec![0, 2, 3]);
         g.dst = BudgetedVec::from_vec(vec![1, 1, 0]);
         g.ebits = BudgetedVec::from_vec(vec![0b01, 0b10, 0b00]);
-        g.labels = BudgetedVec::from_vec(vec![None, None, None]);
+        g.labels = [None, None, None].into_iter().collect();
         g.own = BudgetedVec::from_vec(vec![true, true, true]);
         let out = check(&m, &g, "P", &tableau, &fair)
             .expect("check succeeds")
@@ -1440,7 +1440,7 @@ mod tests {
         g_self.off = BudgetedVec::from_vec(vec![0, 2]);
         g_self.dst = BudgetedVec::from_vec(vec![0, 0]);
         g_self.ebits = BudgetedVec::from_vec(vec![0b01, 0b10]);
-        g_self.labels = BudgetedVec::from_vec(vec![None, None]);
+        g_self.labels = [None, None].into_iter().collect();
         g_self.own = BudgetedVec::from_vec(vec![true, true]);
         let out_self = check(&m, &g_self, "P", &tableau, &fair)
             .expect("check succeeds")
@@ -1459,7 +1459,7 @@ mod tests {
         g_untested.off = BudgetedVec::from_vec(vec![0, 2, 3]);
         g_untested.dst = BudgetedVec::from_vec(vec![1, 1, 0]);
         g_untested.ebits = BudgetedVec::from_vec(vec![0b01, 0b10, 0b00]);
-        g_untested.labels = BudgetedVec::from_vec(vec![None, None, None]);
+        g_untested.labels = [None, None, None].into_iter().collect();
         g_untested.own = BudgetedVec::from_vec(vec![true, true, true]);
         assert_eq!(g_untested.tested_bit(1, 0), Some(true));
         assert_eq!(g_untested.tested_bit(1, 1), None);

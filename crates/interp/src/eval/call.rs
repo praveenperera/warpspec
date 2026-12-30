@@ -10,6 +10,7 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Closure, Env, lookup, push};
+use crate::eval::function::{Applying, Constructor};
 use crate::eval::lazy::Callable;
 use crate::eval::memo::Memo;
 use crate::eval::recursion::{EntryState, RecursiveFunction};
@@ -343,8 +344,13 @@ impl<'p> Machine<'p> {
         let use_cx = cx;
         let cx = state.context(cx);
         let _domain = self.early_domain(body, &sets);
-        let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, |k| {
-            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)
+        let of = Constructor {
+            binds,
+            sets: &sets,
+            body,
+        };
+        let (key, inner) = self.bind_lambda_key(of, &fenv, &key, Applying::Value, || {
+            self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
         if let Some(mode) = result_mode {
@@ -587,6 +593,14 @@ impl<'p> Machine<'p> {
             }
             let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
             match pending.view()? {
+                FunctionView::Graph(_)
+                    if pending.built_by_order() && !is_one_step(pending.entry().body) =>
+                {
+                    return Err(Fault::unsupported(
+                        "an action through a stored function beside a permuted variable, where \
+                         whether TLC built it depends on SANY's internal variable order",
+                    ));
+                }
                 FunctionView::Graph(_) => Callable::Val(Value::LazyFun(id), source),
                 FunctionView::Lambda(entry) => {
                     // TLC walks the underlying body of an unconverted function.
@@ -636,11 +650,40 @@ impl<'p> Machine<'p> {
         };
         walk.begin()?;
         let arg = self.function_key(args, env, cx)?;
-        let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
-            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)
+        let of = Constructor {
+            binds,
+            sets: &sets,
+            body,
+        };
+        let (arg, out) = self.bind_lambda_key(of, &fenv, &arg, Applying::Action(f), || {
+            self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))
+    }
+}
+
+/// Whether an action through `e` takes one step where `e` is true, as testing its value does
+fn is_one_step(e: &Expr) -> bool {
+    use ExprKind::*;
+    match &e.kind {
+        Lit(_) | Const(_) | Var(_) => true,
+        Not(_) | Neq(..) | NotIn(..) => true,
+        Eq(left, _) | In(left, _) => !may_name_primed(left),
+        And(parts) => parts.iter().all(is_one_step),
+        Label(inner) => is_one_step(inner),
+        _ => false,
+    }
+}
+
+/// Whether `e` may stand for a primed variable, which an action assigns
+fn may_name_primed(e: &Expr) -> bool {
+    use ExprKind::*;
+    match &e.kind {
+        Primed(_) | Prime(_) | Call(..) | CallLocal(..) | OpRef(_) | Label(_) => true,
+        // the entry's own bound holds a value
+        Local(slot) => slot.depth > 0,
+        _ => false,
     }
 }
 

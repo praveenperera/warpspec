@@ -129,6 +129,49 @@ struct WrittenOp {
     invocation: OpId,
 }
 
+/// The TLC errors raised by the values a cfg writes
+#[derive(Debug, Default)]
+struct CfgFaults {
+    /// `ModelConfig` refusing a set with more entries than `-maxSetSize`, as it reads the cfg
+    oversized: Option<String>,
+    /// SpecProcessor failing to sort a declared constant's value, by its installed constant
+    constants: HashMap<ConstId, String>,
+}
+
+impl CfgFaults {
+    /// The error TLC's parser raises for the first oversized set of `cfg`. It counts every
+    /// written entry, repeats included, whether or not the spec declares the name
+    fn oversized(cfg: &cfg::Config, budget: Budget<'_>) -> Option<String> {
+        fn check(v: &cfg::Value, budget: Budget<'_>) -> R<()> {
+            match v {
+                cfg::Value::Int(_)
+                | cfg::Value::Str(_)
+                | cfg::Value::Bool(_)
+                | cfg::Value::Model(_) => Ok(()),
+                cfg::Value::Tuple(xs) => xs.iter().try_for_each(|x| check(x, budget)),
+                cfg::Value::Set(xs) => {
+                    xs.iter().try_for_each(|x| check(x, budget))?;
+                    budget.check_set_size(xs.len() as u64)
+                }
+            }
+        }
+        cfg.constants
+            .iter()
+            .find_map(|constant| {
+                match constant {
+                    cfg::Constant::Value { value, .. } => check(value, budget),
+                    cfg::Constant::Point { args, value, .. } => args
+                        .iter()
+                        .chain([value])
+                        .try_for_each(|v| check(v, budget)),
+                    cfg::Constant::Replace { .. } => Ok(()),
+                }
+                .err()
+            })
+            .map(|fault| fault.message().to_string())
+    }
+}
+
 /// The definitions of every loaded module in one namespace, and the cfg's bindings
 struct Loader<'a> {
     modules: &'a [Module],
@@ -178,6 +221,8 @@ struct Loader<'a> {
     substitutions: HashSet<String>,
     standard: StandardScope,
     cfg_budget: Budget<'static>,
+    /// The TLC errors the cfg's own values raise, scheduled in [`Self::startup`]
+    cfg_faults: CfgFaults,
     interner: Interner,
     /// The strings the resolved program states, named as the resolver meets them
     names: NameTable,
@@ -225,6 +270,9 @@ impl<'a> Loader<'a> {
             ..
         } = scoping;
         let cfg_overrides = bindings.let_overrides();
+        // [`CfgFaults::oversized`] owns the bound on what the cfg writes
+        let mut cfg_budget = Budget::outside_eval(integers);
+        cfg_budget.max_set_size = u64::MAX;
         let mut l = Loader {
             modules,
             option_only,
@@ -250,7 +298,8 @@ impl<'a> Loader<'a> {
             substitutions: HashSet::new(),
             standard,
             interner,
-            cfg_budget: Budget::outside_eval(integers),
+            cfg_budget,
+            cfg_faults: CfgFaults::default(),
             names: NameTable::default(),
             rebound: HashMap::new(),
             sany_levels: HashMap::new(),
@@ -351,11 +400,11 @@ impl<'a> Loader<'a> {
     }
 
     /// The value `v` writes, as TLC keeps it for `holder`
-    fn cfg_value(&self, v: &cfg::Value, holder: DeclKind) -> L<Value> {
+    fn cfg_value(&self, v: &cfg::Value, holder: DeclKind) -> R<Value> {
         let parts = |xs: &[cfg::Value]| {
             xs.iter()
                 .map(|x| self.cfg_value(x, holder))
-                .collect::<L<Vec<_>>>()
+                .collect::<R<Vec<_>>>()
         };
         Ok(match v {
             cfg::Value::Int(n) => Value::Int(*n),
@@ -363,11 +412,10 @@ impl<'a> Loader<'a> {
             cfg::Value::Bool(b) => Value::Bool(*b),
             cfg::Value::Model(m) => Value::Model(self.interner.atom(m)),
             cfg::Value::Set(xs) => match holder {
-                DeclKind::Constant => Value::set(parts(xs)?, self.cfg_budget, false),
+                DeclKind::Constant => Value::set(parts(xs)?, self.cfg_budget, true),
                 DeclKind::Definition => self.written_set(parts(xs)?),
-            }
-            .map_err(value_err)?,
-            cfg::Value::Tuple(xs) => Value::seq(parts(xs)?, self.cfg_budget).map_err(value_err)?,
+            }?,
+            cfg::Value::Tuple(xs) => Value::seq(parts(xs)?, self.cfg_budget)?,
         })
     }
 
@@ -410,7 +458,7 @@ impl<'a> Loader<'a> {
             }),
             Meaning::Table(t) => RootName::Value(Held {
                 is_true: false,
-                shown: self.table_shown(t)?,
+                shown: self.table_shown(t).map_err(value_err)?,
             }),
             Meaning::Variable(_) | Meaning::Absent => RootName::Undefined,
         })

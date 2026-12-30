@@ -52,7 +52,8 @@ pub(crate) struct Prepared<'p> {
 pub(crate) enum StartupFail {
     Stop(Stop),
     SubscriptCycle,
-    ActionSplit(String),
+    /// A TLC error outside any search
+    SpecError(String),
     Temporal {
         property: String,
         error: TableauError,
@@ -79,7 +80,7 @@ impl StartupFail {
     pub(crate) fn into_verdict(self) -> Result<Verdict, Stop> {
         match self {
             Self::Stop(s) => Err(s),
-            Self::ActionSplit(message) => Ok(Verdict::SpecError { message }),
+            Self::SpecError(message) => Ok(Verdict::SpecError { message }),
             Self::SubscriptCycle => Err(Stop::Unsupported(
                 "cyclic action subscript in the specification".into(),
             )),
@@ -102,10 +103,19 @@ fn predicate(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<bool, 
             shown
         }
         RootEntry::Function => "a function".to_owned(),
+        RootEntry::Withheld => return Err(withheld(r)),
     };
     Err(Stop::ConstantCheck {
         message: format!("The {field} of {} is equal to {shown}", r.name),
     })
+}
+
+/// Startup runs on the machine that computed the root table, so it is given every entry
+fn withheld(r: &ConfigReference) -> Stop {
+    stop(Fault::Internal(format!(
+        "startup read {} on a search worker",
+        r.name
+    )))
 }
 
 fn record_once(names: &mut Vec<String>, name: &String) {
@@ -124,16 +134,18 @@ fn require_definition(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Resu
     Ok(())
 }
 
-/// The stop a loading error schedules at its place in startup
-fn scheduled(e: &StartupError) -> Stop {
-    match e {
+/// The failure a loading error schedules at its place in startup
+fn scheduled(e: &StartupError) -> StartupFail {
+    let stop = match e {
         StartupError::Config(s) => Stop::Config(s.clone()),
         StartupError::ConstantCheck(message) => Stop::ConstantCheck {
             message: message.clone(),
         },
         StartupError::GeneratedModule(s) => Stop::Spec(SpecError::Generated(s.clone())),
+        StartupError::Raised(message) => return StartupFail::SpecError(message.clone()),
         StartupError::Unsupported(s) => Stop::Unsupported(s.clone()),
-    }
+    };
+    StartupFail::Stop(stop)
 }
 
 #[derive(Clone, Copy)]
@@ -231,6 +243,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                         RootEntry::Definition => None,
                         RootEntry::Value(v) => Some(v.to_string()),
                         RootEntry::Function => Some("a function".to_owned()),
+                        RootEntry::Withheld => return Err(withheld(r).into()),
                     };
                     if let Some(value) = value {
                         return Err(Stop::Config(ConfigError::new(
@@ -302,7 +315,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 // TLC evaluates the original expression even if startup already stored its value
                 perms = permutations(m, &prog.hir.ops[r.op]).map_err(stop)?;
             }
-            StartupStep::Fail(e) => return Err(scheduled(e).into()),
+            StartupStep::Fail(e) => return Err(scheduled(e)),
         }
     }
     m.activate_constraints(Arc::new(ActiveConstraints::new(
@@ -359,7 +372,7 @@ fn split_actions(m: &Machine<'_>) -> Result<(), StartupFail> {
             }
         }
     }
-    failed.map_or(Ok(()), |message| Err(StartupFail::ActionSplit(message)))
+    failed.map_or(Ok(()), |message| Err(StartupFail::SpecError(message)))
 }
 
 /// The conjunct or definition `name` that TLC finds FALSE

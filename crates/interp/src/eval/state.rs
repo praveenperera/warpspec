@@ -183,6 +183,10 @@ pub(crate) struct StartupState {
     /// by definition: TLC shares one such value and builds it in place on the first
     /// operation that needs it built, such as `Cardinality`, after which it walks no repeat
     pub(super) shared_cups: RefCell<Vec<(LazySet, String)>>,
+    /// Whether one use of an instantiated definition can read twice a substitution whose value
+    /// keeps written repeats. TLC drops the repeats for the second read if the first one sorts
+    /// the set, so exceeding `-maxSetSize` there does not show that TLC would
+    pub(crate) rereads_written: Cell<bool>,
     pub(super) environment_loaded: Cell<bool>,
     /// Whether startup observed the run's worker count or walk parameters via `TLCGet("config")`
     pub(crate) observed_run_config: Cell<bool>,

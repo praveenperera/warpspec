@@ -50,7 +50,7 @@ pub(super) fn scan_invariants<'p>(
 ) -> R<Option<(usize, Breach)>> {
     let cx = Ctx::succ(None, t);
     for (k, inv) in props.invariants.iter().enumerate() {
-        let breach = match m.eval(inv.expr, &inv.env, &cx) {
+        let breach = match m.invariant(inv.expr, &inv.env, &cx) {
             Ok(Value::Bool(true)) => continue,
             Ok(Value::Bool(false)) if pass_over(&inv.name)? => continue,
             Ok(Value::Bool(false)) => Breach::False,

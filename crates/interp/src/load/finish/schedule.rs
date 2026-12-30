@@ -5,9 +5,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use warpspec_sema::binding::{Meaning, Source};
+use warpspec_sema::binding::{LookupSite, Meaning, Source};
 use warpspec_sema::evaluation::{Constructor, DefinitionSlot};
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, OpDef, OpId};
+use warpspec_sema::hir::{BuiltinId, ConstId, Expr, ExprId, ExprKind, OpDef, OpId};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::plan::{
     CfgOp, ConfigError, ConfigFault, ConstantSubstitution, DefinitionSite, Destination, ModuleWalk,
@@ -425,6 +425,11 @@ impl Loader<'_> {
             copies,
             uses,
         } = definitions;
+        // TLC reads the whole cfg before it computes anything
+        if let Some(message) = &self.cfg_faults.oversized {
+            walk.fail(StartupError::Raised(message.clone()));
+            return Ok(walk.finish(self.plan.clone()));
+        }
         let effects = op_effects(ops);
         let makes_strings = op_makes_strings(ops, &self.interner);
         let repeat_shows = op_repeat_shows(ops, assumes, seeded, &makes_strings);
@@ -480,6 +485,22 @@ impl Loader<'_> {
                 return Err(unsupported(
                     "seeded RandomElement in a parameter-free INSTANCE needs TLC’s module-table startup order",
                 ));
+            }
+            let failed = m.constants.iter().find_map(|name| {
+                let site = LookupSite::Occurrence {
+                    module: &m.name,
+                    name,
+                };
+                let id = match self.plan.lookup(site).meaning {
+                    Meaning::Value(c) => ConstId::from_index(c.index()),
+                    Meaning::Table(t) => *self.table_values.get(&t)?,
+                    _ => return None,
+                };
+                self.cfg_faults.constants.get(&id)
+            });
+            if let Some(message) = failed {
+                walk.fail(StartupError::Raised(message.clone()));
+                return Ok(walk.finish(self.plan.clone()));
             }
             let subs: Vec<&Substitution> = copies.iter().filter(|c| c.module == m.name).collect();
             if let [a, b, ..] = subs
@@ -595,6 +616,11 @@ impl Loader<'_> {
                 }
                 at += 1;
             }
+        }
+        if let Some(message) = self.cfg_faults.constants.values().next() {
+            return Err(unsupported(format!(
+                "a cfg value of a constant no loaded module declares: {message}"
+            )));
         }
         Ok(walk.finish(self.plan.clone()))
     }

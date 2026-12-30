@@ -25,6 +25,7 @@ enum End {
 /// A model beside the local modules it extends
 struct Model {
     dir: PathBuf,
+    environment: Vec<(String, String)>,
 }
 
 impl Model {
@@ -41,7 +42,15 @@ impl Model {
             format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{cfg}\n"),
         )
         .unwrap();
-        Self { dir }
+        Self {
+            dir,
+            environment: vec![("a_key".into(), "1".into())],
+        }
+    }
+
+    fn in_environment(mut self, environment: Vec<(String, String)>) -> Self {
+        self.environment = environment;
+        self
     }
 
     fn beside(self, module: &str, body: &str) -> Self {
@@ -54,7 +63,7 @@ impl Model {
     }
 
     fn run(&self) -> Result<Report, Stop> {
-        let inputs = CapturedInputs::with_environment(vec![("a_key".into(), "1".into())]);
+        let inputs = CapturedInputs::with_environment(self.environment.clone());
         let mut config = RunConfig::recorded(Options::default(), Limits::default());
         config.grant = Recorded::with_inputs(inputs);
         let report = check_with(&self.dir.join("M.tla"), &self.dir.join("M.cfg"), config);
@@ -341,6 +350,127 @@ fn a_local_copy_without_java_operators_is_read_as_written() {
     let_override("H!Use(0) # 10").ends(End::Violated, 1, 1);
 }
 
+/// TLC's Java methods replace the operators of a local copy that defines them, whatever the copy
+/// says of them
+#[test]
+fn a_local_copy_of_java_operators_keeps_the_java() {
+    for (name, inv, end, generated) in [
+        ("java_extends", "IsABag([a |-> 1])", End::Pass, 2),
+        ("java_extends_not", "~IsABag([a |-> 1])", End::Violated, 1),
+        ("java_count", "~IsABag([a |-> 0])", End::Pass, 2),
+    ] {
+        let model = Model::new(
+            name,
+            "Integers, Bags",
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0 /\\ {inv}"),
+            "INVARIANT Inv",
+        );
+        fs::write(
+            model.dir.join("Bags.tla"),
+            "---- MODULE Bags ----\nIsABag(B) == FALSE\n====\n",
+        )
+        .unwrap();
+        model.ends(end, generated, 1);
+    }
+}
+
+/// The first call of an IOUtils method interns the environment's names, so a constant
+/// definition nothing uses orders the strings a later one makes. TLC runs it at startup all
+/// the same, and one whose method it never enters interns nothing
+#[test]
+#[cfg(unix)]
+fn an_unused_definition_that_calls_io_utils_interns_the_environment() {
+    let environment = || {
+        (0..40)
+            .map(|i| (format!("WS_TEST_{i}"), "1".to_string()))
+            .chain([("z_key".into(), "1".into()), ("a_key".into(), "2".into())])
+            .collect()
+    };
+    let names = r#"A1 == "z" \o "_key" A2 == "a" \o "_key""#;
+    let model = |name: &str, body: String| {
+        Model::new(
+            name,
+            "Naturals, TLC, IOUtils, Sequences, SequencesExt",
+            &format!(
+                "{body}\nASSUME PrintT(SetToSeq({{A1, A2}}))\nVARIABLE x\nInit == x = 0\nNext == x' = x"
+            ),
+            "",
+        )
+    };
+    let environment_first = r#"<<"a_key", "z_key">>"#;
+    let made_first = r#"<<"z_key", "a_key">>"#;
+    for (name, definition, want) in [
+        ("env_call", r#"N == atoi("1")"#, environment_first),
+        (
+            "env_let",
+            r#"N == LET k == atoi("1") IN k + 1"#,
+            environment_first,
+        ),
+        (
+            "env_operator",
+            r#"P(s) == atoi(s) N == P("3")"#,
+            environment_first,
+        ),
+        (
+            "env_function",
+            r#"N == [i \in {1} |-> atoi("1")]"#,
+            environment_first,
+        ),
+        ("env_error", r#"N == atoi("bad")"#, environment_first),
+        ("env_argument_error", r#"N == atoi(1 + "a")"#, made_first),
+        (
+            "env_branch",
+            r#"N == IF 1 = 2 THEN atoi("1") ELSE 0"#,
+            made_first,
+        ),
+        ("env_parameter", "N(s) == atoi(s)", made_first),
+        ("env_none", "N == 1", made_first),
+    ] {
+        let report = model(name, format!("{definition}\n{names}"))
+            .in_environment(environment())
+            .ends(End::Pass, 2, 1);
+        assert_eq!(report.prints.values().concat(), [want], "{name}");
+    }
+    let report = model("env_after", format!("{names}\nN == atoi(\"1\")"))
+        .in_environment(environment())
+        .ends(End::Pass, 2, 1);
+    assert_eq!(report.prints.values().concat(), [made_first]);
+}
+
+/// Names whose hashes collide in Java leave the environment's order unknown, which refuses the
+/// two strings it would order and nothing else
+#[test]
+#[cfg(unix)]
+fn an_unknown_environment_order_refuses_only_what_it_orders() {
+    let environment = || {
+        (0..16)
+            .map(|i| {
+                let name = (0..4).map(|bit| if i & (1 << bit) == 0 { "Aa" } else { "BB" });
+                (name.collect(), "1".to_string())
+            })
+            .chain([("z_key".into(), "1".into()), ("a_key".into(), "2".into())])
+            .chain((0..40).map(|i| (format!("WS_TEST_{i}"), "1".to_string())))
+            .collect()
+    };
+    let model = |name: &str, assume: &str| {
+        Model::new(
+            name,
+            "Naturals, TLC, IOUtils, Sequences, SequencesExt",
+            &format!(
+                "N == atoi(\"1\")\nASSUME {assume}\nVARIABLE x\nInit == x = 0\nNext == x' = x"
+            ),
+            "",
+        )
+        .in_environment(environment())
+    };
+    model(
+        "env_unknown_order",
+        r#"PrintT(SetToSeq({"z" \o "_key", "a" \o "_key"}))"#,
+    )
+    .refuses();
+    model("env_unknown_unread", "N = 1").ends(End::Pass, 2, 1);
+}
+
 /// `SetCupValue.isEmpty()` opens both enumerators before short-circuiting on the left side,
 /// and `SetCapValue`/`SetDiffValue`/`UnionValue` check `elements().nextElement() == null`
 #[test]
@@ -437,7 +567,8 @@ fn lazy_cup_cap_diff_and_union_emptiness_match_tlc() {
 }
 
 /// TLC can fault while advancing before returning the first tuple, record or function.
-/// A lazy component makes that step uncertain even when TLC happens to pass
+/// A lazy component whose filter can raise makes that step uncertain even when TLC happens to
+/// pass
 #[test]
 fn lazy_enumerator_read_ahead_stops_only_when_advanced() {
     let model = |name, next: &str| {
@@ -466,15 +597,19 @@ fn lazy_enumerator_read_ahead_stops_only_when_advanced() {
         ("lazy_interval_function", "[1..1 -> F]"),
         ("nested_product", r"{0} \X ({1} \X F)"),
         ("union_product", r"UNION {({0} \X F)}"),
-        ("lazy_left", r"F \X {0, 1}"),
-        ("passing_filter", r"{0} \X {s \in SUBSET {x} : TRUE}"),
+        // the one member of the last factor is its last, so TLC steps the filter
+        ("lazy_left_exhausted", r"F \X {0}"),
     ] {
         compound(name, set).refuses_maybe_eval();
     }
     for (name, set) in [
+        ("passing_filter", r"{0} \X {s \in SUBSET {x} : TRUE}"),
         ("empty_domain", "[{} -> F]"),
         ("empty_interval", "[1..0 -> F]"),
         ("empty_product", r"F \X {}"),
+        // TLC steps the last factor alone until it is exhausted
+        ("lazy_left", r"F \X {0, 1}"),
+        ("lazy_left_nested", r"F \X ({0, 1} \X {2})"),
         ("simple_product", r"{0} \X (SUBSET {x})"),
         ("simple_record", "[a : SUBSET (x..1)]"),
         ("simple_function", "[1..2 -> {x}]"),

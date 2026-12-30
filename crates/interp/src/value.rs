@@ -1,17 +1,17 @@
 //! Canonical TLC value representation, ordering, equality, membership, and lazy sets
 //! re-exported from [`warpspec_value`] and [`warpspec_sema`].
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 
 pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
     Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Lazy, LazyEval, LazyFilterId, LazyFunId,
-    LazySet, Listed, Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, check_diagnostic, cmp,
-    definitely_non_enumerable, eq, failed_filter_error, filter_failure, fingerprinted, fun_sorted,
-    holds_unlisted_union, holds_unsorted, is_empty_reducible, is_reducible, is_unlisted, lazy_len,
-    member, model_type, same, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_prints,
-    tlc_size, to_set_enum, union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error,
-    walkable,
+    LazySet, Listed, Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, any_lazy_filter,
+    check_diagnostic, cmp, definitely_non_enumerable, eq, failed_filter_error, filter_failure,
+    fingerprinted, fun_sorted, holds_unlisted_union, holds_unsorted, is_empty_reducible,
+    is_reducible, is_unlisted, lazy_len, member, model_type, same, strictly_sorted, subset_at,
+    subseteq, tlc_is_empty, tlc_prints, tlc_size, to_set_enum, union_walk_refused,
+    unprintable_initial, unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_value::LIST_LIMIT;
 
@@ -166,6 +166,20 @@ fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
     }
 }
 
+/// The functions `v` holds unbuilt or built from their entries
+pub(crate) fn lazy_functions(v: &Value) -> Vec<LazyFunId> {
+    let mut ids = Vec::new();
+    // every value holding one is flagged as if it held a model value
+    if v.has_model() {
+        visit_values(v, &mut |v| {
+            if let Value::LazyFun(id) = v {
+                ids.push(*id);
+            }
+        });
+    }
+    ids
+}
+
 /// Clear sources in a value with no handles into the closure arenas
 pub(crate) fn clear_inline_sources(v: &Value) {
     // the cached flag includes every lazy set except integer intervals
@@ -183,6 +197,8 @@ pub(crate) struct PendingFunction<T> {
     site: Site,
     entry: Carried<T>,
     conversion: OnceCell<Conversion>,
+    /// Whether TLC built the function depends on the order SYMMETRY compares variables in
+    built_by_order: Cell<bool>,
 }
 
 /// A whole-function comparison does not prove that normalization preserved the key walk
@@ -213,7 +229,17 @@ impl<T> PendingFunction<T> {
             entry: Carried::new(entry, ObligationSet::one(Obligation::Forced(site.clone()))),
             site,
             conversion: OnceCell::new(),
+            built_by_order: Cell::new(false),
         }
+    }
+
+    pub(crate) fn may_stay_unbuilt(&self) {
+        self.built_by_order.set(true);
+    }
+
+    /// Whether TLC may still hold the function unbuilt though this one has its graph
+    pub(crate) fn built_by_order(&self) -> bool {
+        self.built_by_order.get()
     }
 
     pub(crate) fn view(&self) -> R<FunctionView<'_, T>> {
@@ -247,6 +273,7 @@ impl<T> PendingFunction<T> {
         Ok(Self {
             site: self.site,
             conversion: OnceCell::new(),
+            built_by_order: self.built_by_order,
             entry: self.entry.map(|mut entry| {
                 f(&mut entry);
                 entry

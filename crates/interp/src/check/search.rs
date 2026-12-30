@@ -374,7 +374,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(super) fn parallel(&self) -> bool {
         E::LIVE
             && !self.deepens()
-            && self.checks == Checks::All
             && self.graph.is_none()
             && self.cont.is_none()
             && par::can_parallelize(self.m, &self.limits, self.live.as_ref())

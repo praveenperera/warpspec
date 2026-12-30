@@ -518,7 +518,7 @@ fn dfid_refuses_what_it_cannot_run() {
         let msg = v["error"]["message"].as_str().expect("a message");
         assert!(msg.contains(want), "{args:?}: {msg}");
     };
-    usage(&["--dfid", "0"], "1 or more");
+    usage(&["--dfid", "0"], "2 or more");
     usage(&["--dfid", "3", "--compact", "1024"], "--compact");
     usage(&["--dfid=3", "--compact", "1024"], "--compact");
     usage(&["--dfid", "3", "--slots", "2^10"], "--slots");

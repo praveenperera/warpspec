@@ -12,7 +12,8 @@ use warpspec_sema::cfg::cfg_names;
 use warpspec_sema::hir::{BuiltinId, JavaNative};
 use warpspec_sema::scopes::{Scopes, local_names, parameterized_with, sany_levels, unkept_modules};
 use warpspec_sema::shadow::{
-    JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
+    JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, is_java_bundled,
+    modified_java_bundled_in, source_only_copy,
 };
 use warpspec_sema::{LoadedModules, PlanError, SpecProcessor};
 use warpspec_syntax::cfg;
@@ -28,7 +29,7 @@ use super::{
 };
 use crate::bundled;
 use crate::check::{SpecError, Stop};
-use crate::value::Interner;
+use crate::value::{Budget, Interner};
 
 impl Options {
     fn base_library(&self) -> Library {
@@ -415,7 +416,11 @@ fn load_inner(
                 !STANDARD.contains(&name)
                     && !PROOF.contains(&name)
                     && (name == POSSIBLE_MODULE
-                        || bundled::source(name).is_some_and(|src| same_module_text(src, &f.text)))
+                        || bundled::source(name).is_some_and(|src| {
+                            // TLC binds its Java methods to a rewritten copy that defines them
+                            same_module_text(src, &f.text)
+                                || is_java_bundled(name) && !source_only_copy(f, bundled::source)
+                        }))
             })
             .map(|f| f.name.to_string())
             .collect(),
@@ -429,6 +434,9 @@ fn load_inner(
         interner,
         opts.integers,
     )?;
+    let mut limit = Budget::outside_eval(opts.integers);
+    limit.max_set_size = opts.max_set_size;
+    loader.cfg_faults.oversized = super::CfgFaults::oversized(&cfg, limit);
     loader.bind_scopes(&apart);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);

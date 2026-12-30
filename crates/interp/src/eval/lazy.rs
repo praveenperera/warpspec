@@ -10,12 +10,14 @@ use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
+use crate::eval::effects::Deferral;
 use crate::eval::env::{Binding, Closure, Env, Frame, lookup};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
 use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
+use crate::fingerprint::State;
 use crate::value::{self, Conversion, Dom, FunctionView, Items, Lazy, LazySet, Value};
 
 /// Forwarding a lazy argument shares the original partial state, even
@@ -707,7 +709,9 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn filter_materialize(&self, id: value::LazyFilterId) -> R<Value> {
-        let out = self.filter_walk(id, true)?;
+        let out = self.filter_walk(id, true);
+        self.lazy.filters.borrow()[id.0 as usize].listed.set(true);
+        let out = out?;
         Value::set_unsized(out, self.budget(), false)
     }
 
@@ -719,21 +723,10 @@ impl<'p> value::LazyEval for Machine<'p> {
     fn filter_is_empty(&self, id: value::LazyFilterId) -> R<bool> {
         let holds_none = || {
             let _g = self.enter()?;
-            let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
+            let entry = self.lazy_filter(id);
             let budget = self.budget();
-            let non_enum = match &entry.set {
-                Value::Set(_) => false,
-                Value::Lazy(l) => {
-                    matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_))
-                }
-                _ => true,
-            };
-            if non_enum {
-                return Err(Fault::eval(format!(
-                    "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
-                    entry.set
-                )));
-            }
+            entry.enumerable()?;
+            let _deferred = self.defer(Deferral::FilterPredicate);
             let members = Members::of(&entry.set, budget)?;
             for i in 0..members.len() {
                 budget.tick()?;
@@ -745,6 +738,24 @@ impl<'p> value::LazyEval for Machine<'p> {
             Ok(true)
         };
         holds_none().inspect_err(|f| self.leaves_filter(id, &self.filter_set(id), f))
+    }
+
+    fn filter_source(&self, id: value::LazyFilterId) -> R<Option<String>> {
+        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
+        let Some(source) = self.prog.locations.constructor(&entry.body.id()) else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "{{{} \\in {} : <expression {}> }}",
+            source.names.join(", "),
+            entry.set.argument_text(self.budget())?,
+            source.body.location()
+        )))
+    }
+
+    fn fun_source(&self, id: value::LazyFunId) -> R<Option<String>> {
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        self.constructor_text(pending.entry().constructor())
     }
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
@@ -834,6 +845,22 @@ fn short_key_walk(set: &Value) -> Option<usize> {
 }
 
 impl<'p> Machine<'p> {
+    /// The functions `state` holds unbuilt, each with the index of the variable holding it
+    pub(crate) fn unbuilt_functions(&self, state: State<'_>) -> Vec<(usize, value::LazyFunId)> {
+        let funs = self.lazy.funs.borrow();
+        let held = |(i, v)| value::lazy_functions(v).into_iter().map(move |id| (i, id));
+        let values = state.values().enumerate();
+        values
+            .flat_map(held)
+            .filter(|(_, id)| funs[id.0 as usize].graph().is_none())
+            .collect()
+    }
+
+    /// Records that TLC builds function `id` in only some orders of the variables
+    pub(crate) fn may_stay_unbuilt(&self, id: value::LazyFunId) {
+        self.lazy.funs.borrow()[id.0 as usize].may_stay_unbuilt();
+    }
+
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();

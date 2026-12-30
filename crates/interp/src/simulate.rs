@@ -1527,7 +1527,7 @@ fn check_invariants<'a>(
 ) -> Result<Option<(usize, SimBreach)>, Fault> {
     let _level = m.at_level(level);
     for (idx, inv) in props.invariants.iter().enumerate() {
-        match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
+        match m.invariant(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(Some((idx, SimBreach::False))),
             Ok(v) => {

@@ -160,9 +160,15 @@ pub trait LazyEval {
     fn filter_is_empty(&self, id: LazyFilterId) -> R<bool>;
     /// `DOMAIN f` for a lazy function (TLC's `FcnLambdaValue.getDomain`)
     fn fun_domain(&self, id: LazyFunId) -> R<Value>;
-    /// TLC source rendering for an opaque function that cannot be listed
-    fn fun_source(&self, _id: LazyFunId) -> Option<String> {
-        None
+    /// A filter TLC cannot list as `SetPredValue.toString` writes it, none where the
+    /// evaluator does not know the constructor's source
+    fn filter_source(&self, _id: LazyFilterId) -> R<Option<String>> {
+        Ok(None)
+    }
+    /// A function TLC cannot list as `FcnLambdaValue.toString` writes it, none where the
+    /// evaluator does not know the constructor's source
+    fn fun_source(&self, _id: LazyFunId) -> R<Option<String>> {
+        Ok(None)
     }
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
     fn fun_select(&self, id: LazyFunId, k: &Value) -> R<Option<Value>>;
@@ -1959,7 +1965,7 @@ impl Value {
                     match eval.fun_for_message(*id)? {
                         Some(graph) => graph.write_as(out, mode)?,
                         None => {
-                            out.push_str(&eval.fun_source(*id).unwrap_or_else(|| self.to_string()))
+                            out.push_str(&eval.fun_source(*id)?.unwrap_or_else(|| self.to_string()))
                         }
                     }
                 }
@@ -3406,6 +3412,57 @@ pub fn is_unlisted(l: &Lazy) -> bool {
     }
 }
 
+/// Whether `found` holds of a filter the evaluator keeps lazy that enumerating `set` walks, or
+/// that its walk asks about members
+pub fn any_lazy_filter(set: &Value, found: &mut dyn FnMut(LazyFilterId) -> bool) -> bool {
+    let Value::Lazy(l) = set else { return false };
+    match &**l {
+        Lazy::Filter(id) => found(*id),
+        Lazy::Subset(s) => any_lazy_filter(s, found),
+        Lazy::Cup(_, _, listed) if listed.known() => false,
+        Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+            any_lazy_filter(a, found) || any_lazy_filter(b, found)
+        }
+        Lazy::RecSet(fs) => fs.iter().any(|(_, s)| any_lazy_filter(s, found)),
+        Lazy::Product(ss) => ss.iter().any(|s| any_lazy_filter(s, found)),
+        Lazy::Union(sets) => {
+            let written = match sets {
+                Value::Set(xs) => Some(xs),
+                Value::Lazy(l) => match &**l {
+                    Lazy::Unreduced(xs, ..) => Some(xs),
+                    _ => None,
+                },
+                _ => None,
+            };
+            any_lazy_filter(sets, found)
+                || written.is_some_and(|xs| xs.iter().any(|s| any_lazy_filter(s, found)))
+        }
+        Lazy::Any
+        | Lazy::Perms(_)
+        | Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Seq(_)
+        | Lazy::Interval(..)
+        | Lazy::Unreduced(..)
+        | Lazy::Held(..)
+        | Lazy::FailedFilter(..) => false,
+    }
+}
+
+/// `error`, which TLC raises listing the unlisted `set`, or a refusal where TLC may list it: a
+/// set over a filter the evaluator keeps lazy is listed only by the evaluator
+fn unlisted_error(set: &Value, error: Fault, budget: Budget<'_>) -> Fault {
+    if !any_lazy_filter(set, &mut |_| true) {
+        return error;
+    }
+    match definitely_non_enumerable(set, budget) {
+        Ok(true) => error,
+        Ok(false) => Fault::unsupported(format!("listing {set}, which holds a lazy filter")),
+        Err(f) => f,
+    }
+}
+
 /// Whether `UNION s` is non-enumerable (either `s` is not enumerable, or `s` holds a non-set
 /// or non-enumerable set)
 fn union_is_unlisted(s: &Value) -> bool {
@@ -3657,6 +3714,24 @@ fn write_strict_lazy(
         v.write_as(out, mode)?;
         budget.reserve_str(out, WRITE_SLACK)
     };
+    // whether the set was written listed, where `small` says TLC tries to. An argument swallows
+    // the failure to size or list the set, not an evaluator resource stop
+    let expanded = |out: &mut String, small: R<bool>| {
+        let start = out.len();
+        let written = small.and_then(|small| {
+            if small {
+                listed(out)?;
+            }
+            Ok(small)
+        });
+        match (mode, written) {
+            (Writing::Argument(_), Err(f)) if f.is_tlc_error() => {
+                out.truncate(start);
+                Ok(false)
+            }
+            (_, written) => written,
+        }
+    };
     match l {
         // TLC normalizes the set to write it, which -maxSetSize bounds; `UnionValue.toString`
         // lists the set without falling back to an expression, so an unlisted union fails
@@ -3721,13 +3796,26 @@ fn write_strict_lazy(
         Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(*id) {
             Ok(v) => v.write_as(out, mode),
             Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => Err(f),
-            Err(_) => Err(Fault::unsupported(
-                "ToString of an infinite lazy filter, which TLC writes in its AST form",
-            )),
+            Err(f) => {
+                let source = match mode {
+                    Writing::Argument(_) if f.is_tlc_error() => {
+                        budget.lazy_eval()?.filter_source(*id)?
+                    }
+                    _ => None,
+                };
+                let source = source.ok_or_else(|| {
+                    Fault::unsupported(
+                        "ToString of an infinite lazy filter, which TLC writes in its AST form",
+                    )
+                })?;
+                budget.reserve_str(out, WRITE_SLACK.saturating_add(source.len()))?;
+                out.push_str(&source);
+                Ok(())
+            }
         },
         Lazy::Subset(s) => {
-            if tlc_size(s, budget)? < TLC_LISTED_SUBSET_BASE {
-                return listed(out);
+            if expanded(out, tlc_size(s, budget).map(|n| n < TLC_LISTED_SUBSET_BASE))? {
+                return Ok(());
             }
             match s {
                 Value::Lazy(b) if b.parenthesized_base() => {
@@ -3752,25 +3840,25 @@ fn write_strict_lazy(
         }
         Lazy::FunSet(d, r) => {
             // only the decision to list the set depends on this count
-            let n = if tlc_is_empty(d, budget)? {
-                1
-            } else {
+            let count = || {
+                if tlc_is_empty(d, budget)? {
+                    return Ok(1);
+                }
                 let (dn, rn) = (tlc_size(d, budget)?, tlc_size(r, budget)?);
                 if rn <= 1 {
-                    rn
-                } else {
-                    let mut n = 1u64;
-                    for _ in 0..dn {
-                        if n >= TLC_ENUM_BOUND {
-                            break;
-                        }
-                        n = n.saturating_mul(rn);
-                    }
-                    n
+                    return Ok(rn);
                 }
+                let mut n = 1u64;
+                for _ in 0..dn {
+                    if n >= TLC_ENUM_BOUND {
+                        break;
+                    }
+                    n = n.saturating_mul(rn);
+                }
+                Ok(n)
             };
-            if n < TLC_ENUM_BOUND {
-                return listed(out);
+            if expanded(out, count().map(|n| n < TLC_ENUM_BOUND))? {
+                return Ok(());
             }
             out.push('[');
             written(d, out)?;
@@ -3780,8 +3868,9 @@ fn write_strict_lazy(
             Ok(())
         }
         Lazy::RecSet(fs) => {
-            if strict_product_len(fs.iter().map(|(_, s)| s), budget)? < TLC_ENUM_BOUND {
-                return listed(out);
+            let n = strict_product_len(fs.iter().map(|(_, s)| s), budget);
+            if expanded(out, n.map(|n| n < TLC_ENUM_BOUND))? {
+                return Ok(());
             }
             out.push('[');
             for (i, (n, s)) in fs.iter().enumerate() {
@@ -3797,8 +3886,9 @@ fn write_strict_lazy(
             Ok(())
         }
         Lazy::Product(ss) => {
-            if strict_product_len(ss.iter(), budget)? < TLC_ENUM_BOUND {
-                return listed(out);
+            let n = strict_product_len(ss.iter(), budget);
+            if expanded(out, n.map(|n| n < TLC_ENUM_BOUND))? {
+                return Ok(());
             }
             out.push('(');
             for (i, s) in ss.iter().enumerate() {
@@ -3889,9 +3979,10 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         Lazy::Cup(..) => {
             if is_unlisted(l) {
-                Err(Fault::eval(format!(
+                let error = Fault::eval(format!(
                     "Attempted to compute the number of elements in {v}, which TLC cannot list"
-                )))
+                ));
+                Err(unlisted_error(v, error, budget))
             } else {
                 let len = materialize(l, budget)?.members(budget)?.len() as u64;
                 budget.cache_union(v);
@@ -3936,9 +4027,10 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         Lazy::Union(_) => {
             if definitely_non_enumerable(v, budget)? {
-                Err(Fault::eval(format!(
+                let error = Fault::eval(format!(
                     "Attempted to compute the number of elements in {v}, which TLC cannot list"
-                )))
+                ));
+                Err(unlisted_error(v, error, budget))
             } else {
                 let n = materialize(l, budget)?.members(budget)?.len() as u64;
                 budget.cache_union(v);
@@ -3947,9 +4039,10 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         Lazy::Cap(..) | Lazy::Diff(..) => {
             if is_unlisted(l) {
-                Err(Fault::eval(format!(
+                let error = Fault::eval(format!(
                     "Attempted to compute the number of elements in {v}, which TLC cannot list"
-                )))
+                ));
+                Err(unlisted_error(v, error, budget))
             } else {
                 Ok(materialize(l, budget)?.members(budget)?.len() as u64)
             }
@@ -5323,9 +5416,13 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         if is_unlisted(l) {
             let mut s = String::new();
             l.write_unlisted(&mut s);
-            return Err(Fault::Sourced(format!(
-                "Attempted to enumerate the non-enumerable set {s}"
-            )));
+            let error =
+                Fault::Sourced(format!("Attempted to enumerate the non-enumerable set {s}"));
+            return Err(unlisted_error(
+                &Value::Lazy(LazySet::new(l.clone())),
+                error,
+                budget,
+            ));
         }
         // SetCupValue.toSetEnum adds every entry each side's walk meets, a nested union's
         // repeats included
@@ -5433,9 +5530,13 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 )));
             }
             if is_unlisted(l) {
-                return Err(Fault::Sourced(format!(
-                    "Attempted to enumerate the non-enumerable set {s}"
-                )));
+                let error =
+                    Fault::Sourced(format!("Attempted to enumerate the non-enumerable set {s}"));
+                return Err(unlisted_error(
+                    &Value::Lazy(LazySet::new(l.clone())),
+                    error,
+                    budget,
+                ));
             }
             return Err(Fault::unsupported(format!(
                 "listing the non-enumerable or very large set {s}"
@@ -6045,7 +6146,10 @@ fn has_second_member(set: &Value, budget: Budget<'_>) -> R<bool> {
             Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => {
                 Ok(set.members_for_enum(budget)?.len() > 1)
             }
-            _ => Ok(false),
+            _ => match Odometer::of(set, budget)? {
+                Some(odometer) => odometer.has_second_member(budget),
+                None => Ok(false),
+            },
         },
         _ => Ok(false),
     }
@@ -6122,6 +6226,18 @@ impl<'a> Odometer<'a> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether it is known to return a second member, by [`has_second_member`]'s rule
+    fn has_second_member(&self, budget: Budget<'_>) -> R<bool> {
+        let mut second = false;
+        for s in &self.parts {
+            if !has_element_after_init(s, budget)? {
+                return Ok(false);
+            }
+            second = second || has_second_member(s, budget)?;
+        }
+        Ok(second)
     }
 
     /// Whether it can return every member

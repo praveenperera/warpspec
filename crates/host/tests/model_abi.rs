@@ -215,8 +215,8 @@ fn c_model_checkpoints_resume_under_the_same_library() {
     assert_eq!(counts(&v), (16, 97, 8));
     assert_eq!(v["init"].as_u64(), Some(1), "{v}");
 
-    // a v1 checkpoint created before `totals.init` was saved must recover the seed count from
-    // the loaded model instead of reporting 0
+    // a manifest without `totals.init` is corrupt, even with a checksum that matches it: the
+    // seed count is never guessed
     let manifest_path = d.join("manifest.json");
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     manifest["totals"].as_object_mut().unwrap().remove("init");
@@ -236,10 +236,8 @@ fn c_model_checkpoints_resume_under_the_same_library() {
     let sum = canonical(&manifest).as_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     manifest["checksum"] = Value::String(format!("{sum:016x}"));
     std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
-    let (ok, v, stderr) = recover(&plain, &d);
-    assert!(ok, "legacy v1 recover: {stderr}");
-    assert_eq!(counts(&v), (16, 97, 8));
-    assert_eq!(v["init"].as_u64(), Some(1), "legacy v1 recover must restore init count: {v}");
+    let (ok, _, stderr) = recover(&plain, &d);
+    assert!(!ok && stderr.contains("manifest.json is corrupt: a field is missing or malformed"), "{stderr}");
 
     let d = dir("notsolved");
     pause(&solved, &d);
