@@ -309,6 +309,7 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
     );
     assert_eq!(report["tier0"]["outcome"], "fallback", "{report}");
     assert_eq!(report["tier0"]["compile_deadline"], "fallback", "{report}");
+    assert_eq!(report["tier0"]["fallback_kind"], "limit", "{report}");
     assert_eq!(
         report["prints"],
         serde_json::json!(["\"step\""]),
@@ -743,6 +744,32 @@ fn warm_jit_entry_from_raised_max_temps_falls_back_under_tighter_automatic_budge
         panic!("expected interpreter fallback answer under tighter Automatic cap");
     };
     assert_eq!(auto_ans.verdict(), cold_ans.verdict());
+}
+
+#[test]
+fn every_retry_names_its_own_fallback_kind() {
+    use report::FallbackKind;
+    use warpspec_abi::TrapReason;
+
+    let why = || "why".to_owned();
+    let encoding = |reason| Retry::Encoding {
+        message: why(),
+        reason,
+    };
+    for (reason, kind) in [
+        (Retry::Declined(why()), FallbackKind::Declined),
+        (Retry::Unsupported(why()), FallbackKind::Unsupported),
+        (Retry::Unsettled(why()), FallbackKind::Unsettled),
+        (encoding(None), FallbackKind::Encoding(None)),
+        (
+            encoding(Some(TrapReason::Capacity)),
+            FallbackKind::Encoding(Some(TrapReason::Capacity)),
+        ),
+        (Retry::Limit(why()), FallbackKind::Limit),
+    ] {
+        let fallback = report::Fallback::from(reason);
+        assert_eq!(fallback, report::Fallback { kind, why: why() });
+    }
 }
 
 #[test]

@@ -133,18 +133,11 @@ fn execute(
         if cpu != Cpu::Auto {
             return reason.into_forced();
         }
-        let (why, uncompiled) = match reason {
-            Retry::Declined(why) => (why, true),
-            Retry::Unsupported(why)
-            | Retry::Unsettled(why)
-            | Retry::Encoding { message: why, .. }
-            | Retry::Limit(why) => (why, false),
-        };
-        output.start(Path::Fallback(why.clone()));
+        let fallback = report::Fallback::from(reason);
+        output.start(Path::Fallback(fallback.clone()));
         match ready.walk() {
             Ok(done) => Ok(report::Completion::finished(done)),
-            Err(stop) if uncompiled => super::neither(why, stop),
-            Err(stop) => Err(stop),
+            Err(stop) => super::took_over(fallback, stop),
         }
     };
     let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {

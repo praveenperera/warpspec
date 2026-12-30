@@ -17,10 +17,11 @@ use tempfile::TempDir;
 use warpspec_abi::wire::{StopDisposition, StopTag};
 use xtask::bench::cli::{
     BaselineArgs, BusyPhase, Bytes, CaseSet, CheckReport, CliBenchArgs, CliRun, Comparison,
-    Coverage, CpuEngine, EngineOutcome, Exited, GateFailure, HostIdleDecision, Limits, Metric,
-    Observed, Pair, ProcessSample, Ratios, RunGroup, RunLoadTracker, SearchTotals, Spread, Stop,
-    Suite, Totals, TraceDigest, Verdict, Violation, Waited, WalkTotals, check_host_idle, coverage,
-    finish_after_run, judge, measure, run_with_idle_gate, settle,
+    Coverage, CpuEngine, EngineClass, EngineOutcome, EngineTotals, Exited, FallbackKind,
+    GateFailure, HostIdleDecision, InterpRole, Limits, Metric, Observed, Pair, ProcessSample,
+    Ratios, RunGroup, RunLoadTracker, SearchTotals, Spread, Stop, Suite, Totals, TraceDigest,
+    Verdict, Violation, Waited, WalkTotals, check_host_idle, coverage, finish_after_run, judge,
+    measure, run_with_idle_gate, settle,
 };
 use xtask::bench::host::{IdleGate, LoadAvg, RepoRoot};
 
@@ -181,16 +182,19 @@ fn a_missing_field_is_an_error_and_never_a_zero() {
 fn other_engines_and_stops_are_not_jit_runs() {
     assert_eq!(
         ran(&fixture("v0.4.0-interp.json")).engine,
-        CpuEngine::Interp
+        CpuEngine::Interp(InterpRole::Chosen)
     );
     assert_eq!(
         ran(&fixture("master-interp.json")).engine,
-        CpuEngine::Interp
+        CpuEngine::Interp(InterpRole::Chosen)
     );
     // an adopted interpreter probe answered, whatever backend the report names
     let mut probe = fixture("master-pass.json");
     probe["speculative"] = json!("tier0");
-    assert_eq!(ran(&probe).engine, CpuEngine::Interp);
+    assert_eq!(
+        ran(&probe).engine,
+        CpuEngine::Interp(InterpRole::RaceWinner)
+    );
 
     let mut settled = fixture("master-pass.json");
     settled["cpu_backend"] = Value::Null;
@@ -205,6 +209,84 @@ fn other_engines_and_stops_are_not_jit_runs() {
         }
         other => panic!("not a stop: {other:?}"),
     }
+}
+
+#[test]
+fn takeovers_are_classed_by_the_typed_field_alone() {
+    let schema: Value = serde_json::from_str(
+        &fs::read_to_string(repo().join("docs/schema/check-v1.json")).unwrap(),
+    )
+    .unwrap();
+    let kinds = [
+        ("declined", FallbackKind::Declined),
+        ("unsupported", FallbackKind::Unsupported),
+        ("unsettled", FallbackKind::Unsettled),
+        ("encoding", FallbackKind::Encoding),
+        ("limit", FallbackKind::Limit),
+    ];
+    assert_eq!(
+        schema["properties"]["tier0"]["properties"]["fallback_kind"]["enum"],
+        json!(kinds.map(|(wire, _)| wire))
+    );
+    let mut report = fixture("master-interp.json");
+    for (wire, kind) in kinds {
+        report["tier0"] = json!({
+            "outcome":"fallback","reason":"limit encoding","fallback_kind":wire,"seconds":0.1
+        });
+        let engine = CpuEngine::Interp(InterpRole::Fallback(Some(kind)));
+        assert_eq!(ran(&report).engine, engine);
+        // the check took the probe's answer in place of a declined compiled search
+        report["speculative"] = json!("tier0");
+        assert_eq!(ran(&report).engine, engine);
+        report.as_object_mut().unwrap().remove("speculative");
+    }
+
+    // a report from before the field has the outcome and no class
+    report["tier0"] = json!({"outcome":"fallback","reason":"encoding","seconds":0.1});
+    assert_eq!(
+        ran(&report).engine,
+        CpuEngine::Interp(InterpRole::Fallback(None))
+    );
+    report["cpu_backend"] = json!("jit");
+    assert!(CheckReport::parse(&exited(&report)).is_err());
+    report["cpu_backend"] = json!("interp");
+    report["tier0"]["fallback_kind"] = json!("guessed");
+    assert!(CheckReport::parse(&exited(&report)).is_err());
+}
+
+#[test]
+fn engine_totals_count_every_model_once() {
+    let interp = |role| EngineOutcome::Ran(CpuEngine::Interp(role));
+    let encoding = InterpRole::Fallback(Some(FallbackKind::Encoding));
+    let refusal = |tag| EngineOutcome::Stopped(Stop { tag, ..stop_data() });
+    let totals: EngineTotals = [
+        EngineOutcome::Ran(CpuEngine::Jit),
+        EngineOutcome::Ran(CpuEngine::Rustc),
+        interp(InterpRole::Chosen),
+        interp(InterpRole::RaceWinner),
+        interp(encoding),
+        interp(encoding),
+        interp(InterpRole::Fallback(None)),
+        EngineOutcome::Settled,
+        refusal(StopTag::Declined),
+        refusal(StopTag::Reason(StopDisposition::Unsettled)),
+        refusal(StopTag::Reason(StopDisposition::Fault)),
+        EngineOutcome::TimedOut,
+        EngineOutcome::Faulted("crash".into()),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(totals.models(), 13);
+    assert_eq!(totals.of(EngineClass::Compiled), 2);
+    assert_eq!(
+        totals.of(EngineClass::Fallback(Some(FallbackKind::Limit))),
+        0
+    );
+    assert_eq!(
+        totals.to_string(),
+        "13 models: 2 compiled, 1 interp, 1 race_winner, 1 fallback:unreported, \
+         2 fallback:encoding, 1 settled, 2 refused, 1 stopped, 1 timed_out, 1 faulted"
+    );
 }
 
 /// The one behavior of DeepFailure that ends at `last`, from the spec's own rule: `lane` moves
@@ -326,7 +408,7 @@ fn jit(report: &Value) -> Observed {
 
 fn interp(report: &Value) -> Observed {
     Observed::OtherEngine {
-        engine: CpuEngine::Interp,
+        engine: CpuEngine::Interp(InterpRole::Chosen),
         answer: Box::new(ran(report).answer),
     }
 }
@@ -380,7 +462,7 @@ fn a_round_is_timed_only_when_both_give_the_expected_answer_on_the_jit() {
         ControlFlow::Break(Comparison::AnswerDiffers { .. })
     ));
 
-    let interp_outcome = EngineOutcome::Ran(CpuEngine::Interp);
+    let interp_outcome = EngineOutcome::Ran(CpuEngine::Interp(InterpRole::Chosen));
     match settle(&expect, round(interp(&new))).unwrap() {
         ControlFlow::Break(Comparison::EngineLost { was, now }) => {
             assert_eq!((was, now), (CpuEngine::Jit, interp_outcome));
@@ -560,7 +642,7 @@ fn an_exception_covers_a_refusal_but_no_crash_timeout_or_wrong_answer() {
         was: CpuEngine::Jit,
         now,
     };
-    let interp = EngineOutcome::Ran(CpuEngine::Interp);
+    let interp = EngineOutcome::Ran(CpuEngine::Interp(InterpRole::Chosen));
     assert_eq!(judge(&case, &lost(interp.clone()), &LIMITS).len(), 1);
     assert_eq!(judge(&case, &lost(stop()), &LIMITS).len(), 1);
 
@@ -656,7 +738,7 @@ fn coverage_checks_engines_answers_and_newly_answered_models() {
         of(stopped(), interp_pass(), None),
         Coverage::NewlyAnswered {
             was: stop_data(),
-            engine: EngineOutcome::Ran(CpuEngine::Interp),
+            engine: EngineOutcome::Ran(CpuEngine::Interp(InterpRole::Chosen)),
             answer: Box::new(expected_summary.clone()),
         }
     );
@@ -681,7 +763,7 @@ fn coverage_checks_engines_answers_and_newly_answered_models() {
         Coverage::AnswerMismatch {
             baseline_engine: EngineOutcome::Ran(CpuEngine::Jit),
             baseline: Box::new(expected_summary.clone()),
-            candidate_engine: EngineOutcome::Ran(CpuEngine::Interp),
+            candidate_engine: EngineOutcome::Ran(CpuEngine::Interp(InterpRole::Chosen)),
             candidate: Box::new(ran(&viol).answer.summary()),
         }
     );
@@ -704,7 +786,7 @@ fn coverage_checks_engines_answers_and_newly_answered_models() {
     assert_eq!(
         of(interp_pass(), stopped(), Some("known")),
         Coverage::AnswerLost {
-            baseline_engine: EngineOutcome::Ran(CpuEngine::Interp),
+            baseline_engine: EngineOutcome::Ran(CpuEngine::Interp(InterpRole::Chosen)),
             baseline: Box::new(expected_summary.clone()),
             now: stop(),
         }
@@ -712,7 +794,7 @@ fn coverage_checks_engines_answers_and_newly_answered_models() {
     assert_eq!(
         of(interp_pass(), Observed::TimedOut, Some("known")),
         Coverage::AnswerLost {
-            baseline_engine: EngineOutcome::Ran(CpuEngine::Interp),
+            baseline_engine: EngineOutcome::Ran(CpuEngine::Interp(InterpRole::Chosen)),
             baseline: Box::new(expected_summary.clone()),
             now: EngineOutcome::TimedOut,
         }
@@ -1207,7 +1289,7 @@ fn release_judges_cold_wall_and_excludes_priming() {
 #[test]
 fn release_compares_effective_cores_with_the_paired_baseline() {
     let sample = |cpu_ms, wall_ms, parallel_batches| ProcessSample {
-        engine: CpuEngine::Interp,
+        engine: CpuEngine::Interp(InterpRole::Chosen),
         cache_hit: None,
         inputs_hit: None,
         search: Duration::ZERO,
@@ -1616,7 +1698,7 @@ fn the_gate_fails_an_interpreter_run() {
     let new = bench.binary("new", &interp, &runs);
     let out = bench.run(&old, &new, &["--gate"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(text(&out).contains("the baseline ran on Jit, but the candidate gave Interp"));
+    assert!(text(&out).contains("the baseline ran on jit, but the candidate gave interp"));
     // nothing else of the case runs once its engine is lost
     let calls = fs::read_to_string(bench.dir.path().join("new.calls")).unwrap();
     assert_eq!(calls.lines().count(), 1);
@@ -1813,6 +1895,13 @@ exit "$(cat "$0.$name.exit")"
     );
     assert!(
         shown.contains("7 models: 1 kept the JIT, 0 gained it, 1 newly answered, 0 agreed off JIT, 0 both stopped, 1 allowed off it, 1 mismatched, 1 answer lost, 1 faulted, 1 lost, 0 unknown"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "ENGINE_TOTALS baseline: 7 models: 4 compiled, 1 interp, 2 refused\n\
+             ENGINE_TOTALS candidate: 7 models: 3 compiled, 3 refused, 1 faulted\n"
+        ),
         "{shown}"
     );
     assert!(

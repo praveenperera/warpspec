@@ -5,9 +5,11 @@ mod dfid;
 mod diagnostics;
 mod draft;
 mod dump;
+mod fallback;
 mod model;
 pub(crate) use dfid::Dfid;
 pub(crate) use dump::Staged;
+pub(crate) use fallback::{Fallback, FallbackKind};
 mod render;
 mod simulate;
 mod stop;
@@ -113,6 +115,14 @@ struct Started {
     path: Path,
     at: Instant,
     by: Answerer,
+}
+
+/// What `tier0` says beside its outcome
+enum Cause<'a> {
+    /// The interpreter answered in place of the compiled pipeline, with a typed class
+    TookOver(&'a Fallback),
+    /// Why its probe or its own run gave no answer
+    Unanswered(&'a str),
 }
 
 /// Who answered the check
@@ -252,7 +262,7 @@ impl Output {
     /// why a check that gives no answer stopped. Where the interpreter's own run stopped it, only
     /// a refusal or the probe before that run is named
     fn tier0(&self, stopped: Option<Halt<'_>>) -> Option<Value> {
-        let (outcome, reason, seconds) = match (&self.path, stopped) {
+        let (outcome, cause, seconds) = match (&self.path, stopped) {
             (
                 Some(Started {
                     path: Path::Interpreter,
@@ -263,12 +273,16 @@ impl Output {
             ) => ("checked", None, at.elapsed().as_secs_f64()),
             (
                 Some(Started {
-                    path: Path::Fallback(why),
+                    path: Path::Fallback(fallback),
                     at,
                     ..
                 }),
                 None,
-            ) => ("fallback", Some(why.as_str()), at.elapsed().as_secs_f64()),
+            ) => (
+                "fallback",
+                Some(Cause::TookOver(fallback)),
+                at.elapsed().as_secs_f64(),
+            ),
             (
                 Some(Started {
                     path: Path::Fallback(_),
@@ -276,7 +290,7 @@ impl Output {
                     ..
                 }),
                 Some(Halt::Unsupported(stop)),
-            ) => ("refused", Some(stop), at.elapsed().as_secs_f64()),
+            ) => ("refused", Some(Cause::Unanswered(stop)), at.elapsed().as_secs_f64()),
             (
                 Some(Started {
                     path: Path::Interpreter,
@@ -293,7 +307,7 @@ impl Output {
                     by: Answerer::Tier0Probe,
                 }),
                 Some(Halt::Other(stop)),
-            ) => ("declined", Some(stop), at.elapsed().as_secs_f64()),
+            ) => ("declined", Some(Cause::Unanswered(stop)), at.elapsed().as_secs_f64()),
             // the interpreter's own run stopped the check, so the stop's reason is its own
             (
                 Some(Started {
@@ -320,13 +334,15 @@ impl Output {
                 | None,
                 _,
             ) => match self.outrun.as_ref()? {
-                (Outrun::Promoted(why), s) => ("promoted", Some(why.as_str()), *s),
-                (Outrun::Declined(why), s) => ("declined", Some(why.as_str()), *s),
+                (Outrun::Promoted(why), s) => ("promoted", Some(Cause::Unanswered(why)), *s),
+                (Outrun::Declined(why), s) => ("declined", Some(Cause::Unanswered(why)), *s),
             },
         };
         let mut tier0 = json!({"outcome":outcome,"seconds":seconds});
-        if let Some(reason) = reason {
-            tier0["reason"] = json!(reason);
+        match cause {
+            Some(Cause::TookOver(fallback)) => fallback.describe(&mut tier0),
+            Some(Cause::Unanswered(why)) => tier0["reason"] = json!(why),
+            None => {}
         }
         if let Some(deadline) = self.compile_deadline {
             tier0["compile_deadline"] = json!(deadline);
@@ -341,7 +357,7 @@ impl Output {
             Path::Compiled(Engine::Jit) => (Some("Cranelift JIT"), None),
             Path::Compiled(Engine::Rustc) => (Some("rustc runner"), None),
             Path::Interpreter => (Some("interpreter"), None),
-            Path::Fallback(why) => (Some("interpreter"), Some(why.clone())),
+            Path::Fallback(fallback) => (Some("interpreter"), Some(fallback.why.clone())),
         };
         if let Some(engine) = engine {
             progress::search_starts(Search { engine, reason });
@@ -775,7 +791,10 @@ mod tests {
                 let why = "the probe passed its limit".into();
                 output.outrun(Outrun::Promoted(why), Instant::now());
             }
-            let path = Path::Fallback("no compiler".into());
+            let path = Path::Fallback(Fallback {
+                kind: FallbackKind::Declined,
+                why: "no compiler".into(),
+            });
             if name == "adopted" {
                 // stands until the check adopts the probe's answer, and must not outlive that
                 let why = "the check could not adopt the probe's answer".into();

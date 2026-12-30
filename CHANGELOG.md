@@ -31,6 +31,7 @@
 - An unwitnessed `_POSSIBLE` predicate has TLC's message and its code 2780 under `warpspec tlc -tool`, instead of the text of a false `POSTCONDITION`.
 - `warpspec tlc -userFile` clears the log before the model first writes to it or starts a process at startup, even if the check is later refused. A refusal before any startup write, print or process leaves the log untouched. Later prints overwrite bytes from the start without cutting off the rest.
 - Live progress shows the interpreter's counts soon after the compiler declines a spec. The search could run to its end with no progress before.
+- `check --json` gives `tier0.fallback_kind` when the interpreter answers in place of the compiled pipeline: `declined`, `unsupported`, `unsettled`, `encoding` or `limit`. An `encoding` fallback can also name its trap in `tier0.fallback_trap`. `tier0.reason` still says why in words.
 - `check --json` names in `trace_rebuild` the error TLC meets when it rebuilds the last step, also under `--no-trace`.
 - When Init fails, `prints` and `warpspec tlc` include what Init prints as TLC evaluates it again to place the error.
 - `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`, and left out the effects of evaluating it again.

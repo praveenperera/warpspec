@@ -475,17 +475,21 @@ impl Race {
         None
     }
 
-    /// The compiled pipeline declined the spec for `why`, which the interpreter answers: what
+    /// The interpreter answers in the compiled pipeline's place for `reason`: what
     /// the probe found once it ends, none where it found nothing. A check that shows progress
     /// waits no longer than its first report takes, since only its own run gives counts
-    pub(crate) fn fallback(&mut self, why: &str, output: &mut report::Output) -> Option<Settled> {
+    pub(crate) fn fallback(
+        &mut self,
+        reason: &report::Fallback,
+        output: &mut report::Output,
+    ) -> Option<Settled> {
         let running = self.running()?;
         let ended = match output.first_report() {
             Some(first) => running.answer.recv_timeout(first),
             None => (running.answer.recv()).map_err(|_| RecvTimeoutError::Disconnected),
         };
         match ended {
-            Ok(result) => self.settle(result, Path::Fallback(why.to_owned()), output),
+            Ok(result) => self.settle(result, Path::Fallback(reason.clone()), output),
             Err(RecvTimeoutError::Timeout) => {
                 self.give_up();
                 None
@@ -494,19 +498,19 @@ impl Race {
         }
     }
 
-    /// Automatic compilation exceeded an explicit `WARPSPEC_COMPILE_MAX_MS` ceiling for `why`
+    /// Automatic compilation exceeded an explicit `WARPSPEC_COMPILE_MAX_MS` ceiling for `reason`
     /// while the probe was still running: wait for the already-running probe to finish without
     /// cancelling it at the first progress report, and classify the outcome
     pub(crate) fn wait_after_deadline(
         &mut self,
-        why: &str,
+        reason: &report::Fallback,
         output: &mut report::Output,
     ) -> DeadlineOutcome {
         let Some(running) = self.running() else {
             return DeadlineOutcome::RetryCompiled;
         };
         let settled = match running.answer.recv() {
-            Ok(result) => self.settle(result, Path::Fallback(why.to_owned()), output),
+            Ok(result) => self.settle(result, Path::Fallback(reason.clone()), output),
             Err(_) => self.lost(output),
         };
         if let Some(settled) = settled {
@@ -953,6 +957,13 @@ mod tests {
         report::Output::new(&req)
     }
 
+    fn ceiling() -> report::Fallback {
+        report::Fallback {
+            kind: report::FallbackKind::Limit,
+            why: "ceiling".into(),
+        }
+    }
+
     fn write_simple_spec(dir: &std::path::Path, body: &str) -> (PathBuf, PathBuf) {
         let spec = dir.join("M.tla");
         let cfg = dir.join("M.cfg");
@@ -1176,7 +1187,7 @@ mod tests {
             "more than 100 distinct states".into(),
         ))))
         .unwrap();
-        let outcome = race.wait_after_deadline("ceiling", &mut output);
+        let outcome = race.wait_after_deadline(&ceiling(), &mut output);
         assert!(matches!(outcome, DeadlineOutcome::RetryCompiled));
         assert_eq!(race.ended(), Some(Ended::OutOfReach));
         assert!(!race.is_running());
@@ -1255,7 +1266,7 @@ mod tests {
             let _ = tx.send(Probe::run(ledger, &spec_bg, &cfg_bg, config));
         });
 
-        let outcome = race.wait_after_deadline("ceiling", &mut output);
+        let outcome = race.wait_after_deadline(&ceiling(), &mut output);
         handle.join().unwrap();
         assert!(matches!(
             outcome,
@@ -1282,7 +1293,7 @@ mod tests {
             let (mut race, tx) = race_with_channel(&effects, &spec, &cfg);
             let mut output = test_output(&spec);
             tx.send(Err(ProbeFailure::Stopped(stop))).unwrap();
-            let outcome = race.wait_after_deadline("ceiling", &mut output);
+            let outcome = race.wait_after_deadline(&ceiling(), &mut output);
             assert!(matches!(outcome, DeadlineOutcome::RetryCompiled));
             assert_eq!(race.ended(), Some(Ended::OutOfReach));
         }
@@ -1293,14 +1304,14 @@ mod tests {
         let mut output = test_output(&spec);
         drop(tx);
         assert!(matches!(
-            race.wait_after_deadline("ceiling", &mut output),
+            race.wait_after_deadline(&ceiling(), &mut output),
             DeadlineOutcome::RetryCompiled
         ));
         assert_eq!(race.ended(), Some(Ended::OutOfReach));
 
         let mut idle = Race::without_probe(&effects);
         assert!(matches!(
-            idle.wait_after_deadline("ceiling", &mut output),
+            idle.wait_after_deadline(&ceiling(), &mut output),
             DeadlineOutcome::RetryCompiled
         ));
     }
@@ -1329,7 +1340,7 @@ mod tests {
         assert!(matches!(result, Err(ProbeFailure::Reuse(_))));
         tx.send(result).unwrap();
         assert!(matches!(
-            race.wait_after_deadline("ceiling", &mut output),
+            race.wait_after_deadline(&ceiling(), &mut output),
             DeadlineOutcome::FallbackToInterp
         ));
         assert_eq!(race.ended(), Some(Ended::HadEffects));
@@ -1361,7 +1372,7 @@ mod tests {
         .unwrap();
         tx2.send(Ok(probe)).unwrap();
         assert!(matches!(
-            race2.wait_after_deadline("ceiling", &mut output2),
+            race2.wait_after_deadline(&ceiling(), &mut output2),
             DeadlineOutcome::FallbackToInterp
         ));
         assert_eq!(race2.ended(), Some(Ended::SourcesChanged));

@@ -2078,6 +2078,7 @@ Next ==
     assert!(r["error"].is_null(), "{r}");
     assert_eq!(r["tier0"]["outcome"], "fallback", "{r}");
     assert_eq!(r["tier0"]["compile_deadline"], "fallback", "{r}");
+    assert_eq!(r["tier0"]["fallback_kind"], "limit", "{r}");
 }
 
 #[cfg(unix)]

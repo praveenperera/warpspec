@@ -77,6 +77,7 @@ fn tier0_fallback_supports_coverage_dumps_simulate_continue_and_conform() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
+    assert_eq!(v["tier0"]["fallback_kind"], "declined", "{v}");
     assert_eq!(counts(&v), (4, 5, 4), "{v}");
     let cov = v["coverage"].as_array().expect("coverage array");
     assert_eq!(cov[0]["action"], "Init");
@@ -102,6 +103,7 @@ fn tier0_fallback_supports_coverage_dumps_simulate_continue_and_conform() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
+    assert_eq!(v["tier0"]["fallback_kind"], "declined", "{v}");
     let dump_text = fs::read_to_string(&states_path).expect("states dump written");
     assert!(dump_text.contains("State 1:\nx = 0"), "{dump_text}");
     assert!(dump_text.contains("State 4:\nx = 3"), "{dump_text}");

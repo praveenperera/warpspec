@@ -12,7 +12,7 @@ mod harness;
 
 use serde_json::Value;
 
-use harness::{json, repo, run, target, tier0};
+use harness::{json, repo, run, target, tier0, warpspec};
 
 /// The published schema
 fn schema() -> Value {
@@ -779,6 +779,171 @@ Post == PrintT(<<"POST", Pick>>)
         assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
         assert!(report["compiled_bfs"].is_null(), "{report:#}");
     }
+}
+
+/// Writes a module `name` with `body` and `cfg` beside each other in `dir`
+fn write_model(dir: &std::path::Path, name: &str, body: &str, cfg: &str) -> [String; 2] {
+    let spec = dir.join(format!("{name}.tla"));
+    std::fs::write(&spec, format!("---- MODULE {name} ----\n{body}\n====\n")).unwrap();
+    std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
+    [spec.clone(), spec.with_extension("cfg")].map(|path| path.to_str().unwrap().to_owned())
+}
+
+/// `tier0.fallback_kind` classes each takeover by the interpreter, and no other report has one
+#[test]
+fn a_takeover_names_its_kind_and_no_other_check_does() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let model = |name, body| write_model(dir.path(), name, body, cfg);
+    let encoding = model(
+        "Encoding",
+        "EXTENDS Integers\nVARIABLE x\nInit == x = 1\n\
+         Next == x' = IF x = 1 THEN x + 2147483647 ELSE 1",
+    );
+    let unsupported = model(
+        "Unsupported",
+        "EXTENDS Integers\nVARIABLES x, s\nInit == x = 0 /\\ s = {1}\n\
+         Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} \
+         /\\ (x < 5 \\/ \\E f \\in [s -> s] : f[1] = 1)",
+    );
+    let unsettled = model(
+        "Unsettled",
+        "EXTENDS Integers, FiniteSets\nVARIABLES x, s\nInit == x = 0 /\\ s = {}\n\
+         Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} \
+         /\\ (x < 5 \\/ Cardinality(SUBSET s) > 1)",
+    );
+    let simple = model(
+        "Simple",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1",
+    );
+    let dot = dir.path().join("graph.dot");
+    let graph = ["--dump-dot", dot.to_str().unwrap()];
+    let off = &[("WARPSPEC_TIER0", "off")][..];
+    let check = |[spec, cfg]: &[String; 2], backend, extra: &[&str], env, exit, result| {
+        let args = [
+            &[spec.as_str(), cfg, "--cpu", "--cpu-backend", backend][..],
+            extra,
+        ]
+        .concat();
+        check_tier0(&v, &args, env, exit, result)
+    };
+
+    let set_size = &["--max-set-size", "16"][..];
+    for (model, extra, distinct, kind, trap) in [
+        (&encoding, &[][..], 2, "encoding", Some("capacity")),
+        (&unsupported, &[], 7, "unsupported", None),
+        (&unsettled, set_size, 7, "unsettled", None),
+        (&simple, &graph, 4, "declined", None),
+    ] {
+        let report = check(model, "auto", extra, off, 0, "ok");
+        assert_eq!(report["cpu_backend"], "interp", "{report:#}");
+        assert_eq!(report["stats"]["distinct"], distinct, "{report:#}");
+        let tier0 = &report["tier0"];
+        assert_eq!(tier0["outcome"], "fallback", "{report:#}");
+        assert_eq!(tier0["fallback_kind"], kind, "{report:#}");
+        let trap = trap.map(Value::from);
+        assert_eq!(tier0.get("fallback_trap"), trap.as_ref(), "{report:#}");
+        assert!(tier0["reason"].is_string(), "{report:#}");
+    }
+
+    let forced = check(&encoding, "jit", &[], &[], 1, "stopped");
+    assert_closed_stop(&forced, 0);
+    assert_eq!(forced["error"]["kind"], "encoding_overflow", "{forced:#}");
+    assert!(forced["compiled_bfs"].is_null(), "{forced:#}");
+    assert!(forced["tier0"].is_null(), "{forced:#}");
+
+    for backend in ["jit", "auto"] {
+        let compiled = check(&simple, backend, &[], off, 0, "ok");
+        assert_eq!(compiled["cpu_backend"], "jit", "{compiled:#}");
+        assert_eq!(harness::counts(&compiled), (4, 4, 4));
+        assert!(compiled["tier0"].is_null(), "{compiled:#}");
+    }
+
+    let chosen = check(&simple, "interp", &[], &[], 0, "ok");
+    assert!(chosen["speculative"].is_null(), "{chosen:#}");
+    // a bounded probe with a long head start answers before the compiled search begins
+    let bounded = &[
+        ("WARPSPEC_TIER0_RACE", "off"),
+        ("WARPSPEC_TIER0_MAX_MS", "60000"),
+    ][..];
+    let raced = check(&simple, "auto", &[], bounded, 0, "ok");
+    assert_eq!(raced["speculative"], "tier0", "{raced:#}");
+    for report in [chosen, raced] {
+        assert_eq!(report["cpu_backend"], "interp", "{report:#}");
+        assert_eq!(harness::counts(&report), (4, 4, 4));
+        assert_eq!(report["tier0"]["outcome"], "checked", "{report:#}");
+        assert!(report["tier0"]["fallback_kind"].is_null(), "{report:#}");
+    }
+}
+
+/// The interpreter takes this check over and then refuses it, which leaves no answer to class
+#[test]
+fn a_stop_after_a_takeover_names_no_fallback_kind() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let [spec, cfg] = write_model(
+        dir.path(),
+        "Redraw",
+        "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\n\
+         Next == x < RandomElement(3..5) /\\ x' = x + 1",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let args = [&spec, &cfg, "--cpu", "--cpu-backend", "auto"];
+    let report = check_tier0(&v, &args, &[("WARPSPEC_TIER0", "off")], 1, "stopped");
+    assert_closed_stop(&report, 0);
+    assert_eq!(report["tier0"]["outcome"], "refused", "{report:#}");
+    assert!(report["tier0"]["fallback_kind"].is_null(), "{report:#}");
+    assert!(report["compiled_bfs"].is_null(), "{report:#}");
+}
+
+/// TLC's message stream has no place for how the check ran
+#[test]
+fn tlc_output_names_no_fallback_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let [spec, cfg] = write_model(
+        dir.path(),
+        "Unsupported",
+        "EXTENDS Integers\nVARIABLES x, s\nInit == x = 0 /\\ s = {1}\n\
+         Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} \
+         /\\ (x < 5 \\/ \\E f \\in [s -> s] : f[1] = 1)",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let off = ("WARPSPEC_TIER0", "off");
+    let checked = check_tier0(
+        &validator(),
+        &[&spec, &cfg, "--cpu", "--tlc-ints"],
+        &[off],
+        0,
+        "ok",
+    );
+    assert_eq!(
+        checked["tier0"]["fallback_kind"], "unsupported",
+        "{checked:#}"
+    );
+    for tool in [&[][..], &["-tool"]] {
+        let out = warpspec(&[&["tlc"], tool, &["-config", &cfg, &spec]].concat())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env(off.0, off.1)
+            .output()
+            .expect("run warpspec tlc");
+        let shown = harness::stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{shown}");
+        assert!(shown.contains("7 distinct states found"), "{shown}");
+        for field in ["fallback_kind", "fallback_trap", "tier0"] {
+            assert!(!shown.contains(field), "{field}: {shown}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains(field), "{field}: {stderr}");
+        }
+    }
+}
+
+/// The schema lists every trap a takeover can name
+#[test]
+fn the_schema_lists_every_fallback_trap() {
+    let tier0 = &schema()["properties"]["tier0"]["properties"];
+    let traps = warpspec_abi::TrapReason::ALL.map(|trap| trap.as_wire());
+    assert_eq!(tier0["fallback_trap"]["enum"], serde_json::json!(traps));
 }
 
 /// A continued search stops on a deadlock after a Next error. The postcondition TLC runs there
