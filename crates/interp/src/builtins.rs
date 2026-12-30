@@ -14,9 +14,9 @@ use warpspec_value::integer::Division;
 
 use crate::check::POSSIBLE_REGISTER;
 use crate::diagnostic::ValueSource;
-use crate::error::{Fault, R};
+use crate::error::{Fault, R, WalkFault};
 use crate::eval::{
-    Binding, Closure, Ctx, Deferral, Effects, Env, Machine, Members, Register, lookup,
+    Binding, Closure, Ctx, Deferral, Effects, Elements, Env, Machine, Members, Register, lookup,
     undefined_java_operand,
 };
 use crate::execution::Context;
@@ -2017,7 +2017,12 @@ impl<'p> Machine<'p> {
 
     fn list_intersect(&self, a: Value, b: Value, [sa, sb]: [ValueSource; 2]) -> R<Value> {
         let reducible = is_reducible(&a) || is_reducible(&b);
-        if !reducible && (listed_when_asked(&a) || listed_when_asked(&b)) {
+        if !reducible
+            && (listed_when_asked(&a)
+                || listed_when_asked(&b)
+                || self.holds_filter_effect(&a)
+                || self.holds_filter_effect(&b))
+        {
             return Ok(Value::Lazy(LazySet::new(Lazy::Cap(a, b))));
         }
         let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
@@ -2076,11 +2081,11 @@ impl<'p> Machine<'p> {
     }
 
     fn list_minus(&self, a: Value, b: Value, receiver: ValueSource) -> R<Value> {
-        if listed_when_asked(&a) {
+        let reducible = is_reducible(&a);
+        if listed_when_asked(&a) || !reducible && self.holds_filter_effect(&b) {
             return Ok(Value::Lazy(LazySet::new(Lazy::Diff(a, b))));
         }
         let written = value::unsorted_enum(&a).cloned();
-        let reducible = is_reducible(&a);
         let budget = self.budget();
         let ma = match &written {
             Some(xs) => Members::Walk(xs.clone()),
@@ -2124,6 +2129,11 @@ impl<'p> Machine<'p> {
         };
         let filter = matches!(b, Value::Lazy(l) if matches!(**l, Lazy::Filter(_)));
         let budget = self.budget();
+        if self.holds_filter_effect(a) {
+            return self
+                .subseteq_on_demand(a, b)
+                .inspect_err(|f| self.raised_on(source(), &[], f));
+        }
         if !(listed && filter) {
             return value::subseteq(a, b, budget).inspect_err(|f| self.raised_on(source(), &[], f));
         }
@@ -2144,6 +2154,18 @@ impl<'p> Machine<'p> {
                 _ => budget.on_source(Fault::wrapped)(f),
             })
             .inspect_err(|f| self.raised_on(source(), &[], f))
+    }
+
+    /// `a \subseteq b` where a predicate with an effect says what `a` holds: TLC asks `a` for
+    /// its members up to the first outside `b`
+    fn subseteq_on_demand(&self, a: &Value, b: &Value) -> R<bool> {
+        let mut elements = Elements::open(self, a, false).map_err(WalkFault::into_fault)?;
+        while let Some(x) = elements.next(self)? {
+            if !self.member_in(&x, b, ValueSource::Unknown)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// `UNION S` for the operand `s`

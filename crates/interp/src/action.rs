@@ -17,8 +17,8 @@ use crate::diagnostic::ValueSource;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
-    ActionApplication, Binding, Callback, Closure, Control, Ctx, Defer, Env, LetFrom, Machine,
-    MemberSources, Members, St, let_frame, lookup, push,
+    ActionApplication, AssignmentWalk, Binding, Callback, Closure, Control, Ctx, Defer, Elements,
+    Env, LetFrom, Machine, MemberSources, Members, St, let_frame, lookup, push,
 };
 use crate::list::List;
 use crate::load::InitNode;
@@ -684,11 +684,17 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     fn assign_each(
         &mut self,
         i: u32,
-        ms: Members,
+        walk: AssignmentWalk<'p>,
         sources: &MemberSources,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
+        let ms = match walk {
+            AssignmentWalk::Members(ms) => ms,
+            AssignmentWalk::OnDemand(elements) => {
+                return self.assign_on_demand(i, elements, sources, k, act);
+            }
+        };
         // only Init's first choice is split, which every thread reaches the same way
         match self.fork.take() {
             None => self.assign_from(i, (&ms, sources), 0, k, act),
@@ -697,6 +703,30 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 "a worker evaluated the set of Init's first choice".into(),
             )),
         }
+    }
+
+    /// Assigns variable `i` each member `elements` gives, asking for one only once the rest of
+    /// the action has run on the member before, until it asks to stop
+    fn assign_on_demand(
+        &mut self,
+        i: u32,
+        mut elements: Elements<'p>,
+        sources: &MemberSources,
+        k: Option<&Cont<'_, 'p>>,
+        act: &Act,
+    ) -> R<bool> {
+        if let Some(Fork::Take(_)) = self.fork.take() {
+            return Err(Fault::Internal(
+                "a worker evaluated the set of Init's first choice".into(),
+            ));
+        }
+        while let Some(x) = self.m.next_element(&mut elements)? {
+            let source = self.m.member_source(sources, &x);
+            if !self.assign(i, x, source, k, act)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Assigns variable `i` each member of Init's first choice a worker is handed, when this
@@ -1316,7 +1346,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let source = self.m.receiver(set, &s, env, &cx);
                         (s, source, self.m.member_sources(set, env, &cx))
                     };
-                    let members = self.m.assignment_members(set, &s, source)?;
+                    let members = self.m.assignment_walk(set, &s, source)?;
                     return self.assign_each(i, members, &sources, k, act);
                 }
                 self.guard(e, env, k, act)
@@ -1338,7 +1368,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 let source = self.m.built_at(set);
                 match self.next[i as usize].clone() {
                     None => {
-                        let members = self.m.assignment_members(e, &subsets, source)?;
+                        let members = self.m.assignment_walk(e, &subsets, source)?;
                         // `SubsetValue` makes each subset as it lists it
                         let sources = MemberSources::All(ValueSource::Unsourced);
                         self.assign_each(i, members, &sources, k, act)

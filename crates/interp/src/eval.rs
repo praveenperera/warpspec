@@ -5,6 +5,7 @@ mod call;
 mod closures;
 mod context;
 mod effects;
+mod elements;
 mod env;
 mod filter;
 mod function;
@@ -44,13 +45,14 @@ pub(crate) use call::{ActionApplication, undefined_java_operand};
 pub(crate) use closures::Handle;
 pub(crate) use context::{Control, Ctx, St};
 pub use effects::{Deferral, Effects};
+pub(crate) use elements::Elements;
 pub(crate) use env::{
     Binding, Closure, Env, Frame, LetFrom, bind_slots, let_frame, lookup, push, reentered,
 };
 pub(crate) use function::{apply, concrete_function};
 pub(crate) use lazy::MemberSources;
 pub(crate) use levels::Callback;
-pub(crate) use members::Members;
+pub(crate) use members::{AssignmentWalk, Members};
 pub(crate) use memo::Memo;
 pub(crate) use node::temporal_formula_error;
 pub(crate) use op_cache::{CachePlan, Fold, OpCache, RootEntry};

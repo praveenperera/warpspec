@@ -10,6 +10,7 @@ use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx, SnapSt};
+use crate::eval::effects::Deferral;
 use crate::eval::env::{Binding, Closure, Env, Frame, lookup};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
@@ -707,7 +708,9 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn filter_materialize(&self, id: value::LazyFilterId) -> R<Value> {
-        let out = self.filter_walk(id, true)?;
+        let out = self.filter_walk(id, true);
+        self.lazy.filters.borrow()[id.0 as usize].listed.set(true);
+        let out = out?;
         Value::set_unsized(out, self.budget(), false)
     }
 
@@ -719,21 +722,10 @@ impl<'p> value::LazyEval for Machine<'p> {
     fn filter_is_empty(&self, id: value::LazyFilterId) -> R<bool> {
         let holds_none = || {
             let _g = self.enter()?;
-            let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
+            let entry = self.lazy_filter(id);
             let budget = self.budget();
-            let non_enum = match &entry.set {
-                Value::Set(_) => false,
-                Value::Lazy(l) => {
-                    matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_))
-                }
-                _ => true,
-            };
-            if non_enum {
-                return Err(Fault::eval(format!(
-                    "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
-                    entry.set
-                )));
-            }
+            entry.enumerable()?;
+            let _deferred = self.defer(Deferral::FilterPredicate);
             let members = Members::of(&entry.set, budget)?;
             for i in 0..members.len() {
                 budget.tick()?;

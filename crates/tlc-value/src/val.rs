@@ -3412,6 +3412,57 @@ pub fn is_unlisted(l: &Lazy) -> bool {
     }
 }
 
+/// Whether `found` holds of a filter the evaluator keeps lazy that enumerating `set` walks, or
+/// that its walk asks about members
+pub fn any_lazy_filter(set: &Value, found: &mut dyn FnMut(LazyFilterId) -> bool) -> bool {
+    let Value::Lazy(l) = set else { return false };
+    match &**l {
+        Lazy::Filter(id) => found(*id),
+        Lazy::Subset(s) => any_lazy_filter(s, found),
+        Lazy::Cup(_, _, listed) if listed.known() => false,
+        Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+            any_lazy_filter(a, found) || any_lazy_filter(b, found)
+        }
+        Lazy::RecSet(fs) => fs.iter().any(|(_, s)| any_lazy_filter(s, found)),
+        Lazy::Product(ss) => ss.iter().any(|s| any_lazy_filter(s, found)),
+        Lazy::Union(sets) => {
+            let written = match sets {
+                Value::Set(xs) => Some(xs),
+                Value::Lazy(l) => match &**l {
+                    Lazy::Unreduced(xs, ..) => Some(xs),
+                    _ => None,
+                },
+                _ => None,
+            };
+            any_lazy_filter(sets, found)
+                || written.is_some_and(|xs| xs.iter().any(|s| any_lazy_filter(s, found)))
+        }
+        Lazy::Any
+        | Lazy::Perms(_)
+        | Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Seq(_)
+        | Lazy::Interval(..)
+        | Lazy::Unreduced(..)
+        | Lazy::Held(..)
+        | Lazy::FailedFilter(..) => false,
+    }
+}
+
+/// `error`, which TLC raises listing the unlisted `set`, or a refusal where TLC may list it: a
+/// set over a filter the evaluator keeps lazy is listed only by the evaluator
+fn unlisted_error(set: &Value, error: Fault, budget: Budget<'_>) -> Fault {
+    if !any_lazy_filter(set, &mut |_| true) {
+        return error;
+    }
+    match definitely_non_enumerable(set, budget) {
+        Ok(true) => error,
+        Ok(false) => Fault::unsupported(format!("listing {set}, which holds a lazy filter")),
+        Err(f) => f,
+    }
+}
+
 /// Whether `UNION s` is non-enumerable (either `s` is not enumerable, or `s` holds a non-set
 /// or non-enumerable set)
 fn union_is_unlisted(s: &Value) -> bool {
@@ -3928,9 +3979,10 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         Lazy::Cup(..) => {
             if is_unlisted(l) {
-                Err(Fault::eval(format!(
+                let error = Fault::eval(format!(
                     "Attempted to compute the number of elements in {v}, which TLC cannot list"
-                )))
+                ));
+                Err(unlisted_error(v, error, budget))
             } else {
                 let len = materialize(l, budget)?.members(budget)?.len() as u64;
                 budget.cache_union(v);
@@ -3975,9 +4027,10 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         Lazy::Union(_) => {
             if definitely_non_enumerable(v, budget)? {
-                Err(Fault::eval(format!(
+                let error = Fault::eval(format!(
                     "Attempted to compute the number of elements in {v}, which TLC cannot list"
-                )))
+                ));
+                Err(unlisted_error(v, error, budget))
             } else {
                 let n = materialize(l, budget)?.members(budget)?.len() as u64;
                 budget.cache_union(v);
@@ -3986,9 +4039,10 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         Lazy::Cap(..) | Lazy::Diff(..) => {
             if is_unlisted(l) {
-                Err(Fault::eval(format!(
+                let error = Fault::eval(format!(
                     "Attempted to compute the number of elements in {v}, which TLC cannot list"
-                )))
+                ));
+                Err(unlisted_error(v, error, budget))
             } else {
                 Ok(materialize(l, budget)?.members(budget)?.len() as u64)
             }
@@ -5362,9 +5416,13 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         if is_unlisted(l) {
             let mut s = String::new();
             l.write_unlisted(&mut s);
-            return Err(Fault::Sourced(format!(
-                "Attempted to enumerate the non-enumerable set {s}"
-            )));
+            let error =
+                Fault::Sourced(format!("Attempted to enumerate the non-enumerable set {s}"));
+            return Err(unlisted_error(
+                &Value::Lazy(LazySet::new(l.clone())),
+                error,
+                budget,
+            ));
         }
         // SetCupValue.toSetEnum adds every entry each side's walk meets, a nested union's
         // repeats included
@@ -5472,9 +5530,13 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 )));
             }
             if is_unlisted(l) {
-                return Err(Fault::Sourced(format!(
-                    "Attempted to enumerate the non-enumerable set {s}"
-                )));
+                let error =
+                    Fault::Sourced(format!("Attempted to enumerate the non-enumerable set {s}"));
+                return Err(unlisted_error(
+                    &Value::Lazy(LazySet::new(l.clone())),
+                    error,
+                    budget,
+                ));
             }
             return Err(Fault::unsupported(format!(
                 "listing the non-enumerable or very large set {s}"
