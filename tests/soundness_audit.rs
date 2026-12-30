@@ -440,3 +440,9 @@ mod op_error_class;
 
 #[path = "soundness_audit/lazy_set_ops.rs"]
 mod lazy_set_ops;
+
+#[path = "soundness_audit/layout_register_forms.rs"]
+mod layout_register_forms;
+
+#[path = "soundness_audit/lazy_state_text.rs"]
+mod lazy_state_text;

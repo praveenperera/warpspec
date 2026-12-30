@@ -1,6 +1,8 @@
 //! TLC runtime identity and observable order, independent of the canonical graph
 use crate::order::{Normalizer, Order, OrderLog, Slots};
-use crate::{Budget, Dom, Lazy, Origin, RecordForm, Value, fun_sorted, try_sort_by};
+use crate::{
+    Budget, Dom, Items, Lazy, LazySet, Origin, RecordForm, Value, fun_sorted, try_sort_by,
+};
 use warpspec_value::{Fault, R};
 
 /// Source attachment on a TLC set object
@@ -70,6 +72,43 @@ impl<T> crate::Items<(Value, T)> {
             self.len(),
             self.iter().map(|(k, _)| k.clone()),
         )?))
+    }
+}
+
+/// The values whose functions TLC converts when it prints a lazy set
+enum Shown<'v> {
+    /// The members of a set TLC has listed, in the order it prints them
+    Members(&'v Items<Value>),
+    /// The sets it is built from
+    Operands(Vec<&'v Value>),
+    /// None, or members only a predicate or a listing TLC has not made can name
+    Opaque,
+}
+
+fn shown_set(l: &LazySet) -> Shown<'_> {
+    match &**l {
+        // SetEnumValue.toString sorts the set first, which a set of one member does not need
+        Lazy::Unreduced(xs, _, Origin::Enum) => match l.sorted_literal() {
+            Some(sorted) => Shown::Members(sorted),
+            None if xs.len() <= 1 => Shown::Members(xs),
+            None => Shown::Opaque,
+        },
+        Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => Shown::Members(xs),
+        Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => {
+            Shown::Operands(vec![s])
+        }
+        Lazy::FunSet(x, y) | Lazy::Cup(x, y, _) | Lazy::Cap(x, y) | Lazy::Diff(x, y) => {
+            Shown::Operands(vec![x, y])
+        }
+        Lazy::RecSet(fs) => Shown::Operands(fs.iter().map(|(_, s)| s).collect()),
+        Lazy::Product(ss) => Shown::Operands(ss.iter().collect()),
+        Lazy::Any
+        | Lazy::Interval(..)
+        | Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Filter(_)
+        | Lazy::FailedFilter(..) => Shown::Opaque,
     }
 }
 
@@ -436,9 +475,62 @@ impl Value {
                 visit(k)?;
                 visit(v)
             })?,
-            _ => {}
+            Self::Lazy(l) => match shown_set(l) {
+                Shown::Members(xs) => xs.iter().try_for_each(visit)?,
+                Shown::Operands(operands) => operands.into_iter().try_for_each(visit)?,
+                Shown::Opaque => {}
+            },
+            Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) => {}
         }
         Ok(changed)
+    }
+
+    fn graph_items(xs: &Items<Self>, b: Budget<'_>) -> R<Items<Self>> {
+        xs.updated(b.try_collect(xs.iter().map(|v| v.graph_copy(b)))?, b)
+    }
+
+    /// The lazy set `l` over converted functions, or `l` itself where TLC would have to list
+    /// it again to show its members
+    fn graph_set(l: &LazySet, b: Budget<'_>) -> R<Self> {
+        let copy = |v: &Self| v.graph_copy(b);
+        let set = match &**l {
+            Lazy::Unreduced(_, _, Origin::Enum) => {
+                return Ok(match shown_set(l) {
+                    Shown::Members(xs) => Self::Set(Self::graph_items(xs, b)?),
+                    Shown::Operands(_) | Shown::Opaque => Self::Lazy(l.clone()),
+                });
+            }
+            Lazy::Unreduced(xs, walk, origin) => {
+                let origin = match origin {
+                    Origin::Filter(s, listed) => Origin::Filter(copy(s)?, listed.clone()),
+                    Origin::Cap(x, y) => Origin::Cap(copy(x)?, copy(y)?),
+                    Origin::Diff(x, y) => Origin::Diff(copy(x)?, copy(y)?),
+                    Origin::Enum => Origin::Enum,
+                };
+                Lazy::Unreduced(Self::graph_items(xs, b)?, *walk, origin)
+            }
+            Lazy::Held(xs, base) => Lazy::Held(Self::graph_items(xs, b)?, copy(base)?),
+            Lazy::Perms(s) => Lazy::Perms(copy(s)?),
+            Lazy::Subset(s) => Lazy::Subset(copy(s)?),
+            Lazy::Seq(s) => Lazy::Seq(copy(s)?),
+            Lazy::Union(s) => Lazy::Union(copy(s)?),
+            Lazy::FunSet(x, y) => Lazy::FunSet(copy(x)?, copy(y)?),
+            Lazy::Cup(x, y, listed) => Lazy::Cup(copy(x)?, copy(y)?, listed.clone()),
+            Lazy::Cap(x, y) => Lazy::Cap(copy(x)?, copy(y)?),
+            Lazy::Diff(x, y) => Lazy::Diff(copy(x)?, copy(y)?),
+            Lazy::RecSet(fs) => {
+                Lazy::RecSet(b.try_collect(fs.iter().map(|(n, s)| Ok((n.clone(), copy(s)?))))?)
+            }
+            Lazy::Product(ss) => Lazy::Product(b.try_collect(ss.iter().map(copy))?),
+            Lazy::Any
+            | Lazy::Interval(..)
+            | Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Filter(_)
+            | Lazy::FailedFilter(..) => return Ok(Self::Lazy(l.clone())),
+        };
+        Ok(Self::Lazy(LazySet::new(set)))
     }
 
     // the same function can occur as both a key and an image
@@ -457,9 +549,8 @@ impl Value {
                     CopyMode::Graph => lazy.fun_graph_copy(*id)?.graph_copy(b)?,
                 }
             }
-            Self::Set(xs) if mode == CopyMode::Graph => {
-                Self::Set(xs.updated(b.try_collect(xs.iter().map(|v| v.graph_copy(b)))?, b)?)
-            }
+            Self::Set(xs) if mode == CopyMode::Graph => Self::Set(Self::graph_items(xs, b)?),
+            Self::Lazy(l) if mode == CopyMode::Graph => Self::graph_set(l, b)?,
             Self::Seq(xs, dom) => Self::Seq(
                 xs.updated(b.try_collect(xs.iter().map(|v| v.copy_for(mode, b)))?, b)?,
                 *dom,
