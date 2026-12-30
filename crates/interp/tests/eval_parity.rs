@@ -25,6 +25,7 @@ enum End {
 /// A model beside the local modules it extends
 struct Model {
     dir: PathBuf,
+    environment: Vec<(String, String)>,
 }
 
 impl Model {
@@ -41,7 +42,15 @@ impl Model {
             format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{cfg}\n"),
         )
         .unwrap();
-        Self { dir }
+        Self {
+            dir,
+            environment: vec![("a_key".into(), "1".into())],
+        }
+    }
+
+    fn in_environment(mut self, environment: Vec<(String, String)>) -> Self {
+        self.environment = environment;
+        self
     }
 
     fn beside(self, module: &str, body: &str) -> Self {
@@ -54,7 +63,7 @@ impl Model {
     }
 
     fn run(&self) -> Result<Report, Stop> {
-        let inputs = CapturedInputs::with_environment(vec![("a_key".into(), "1".into())]);
+        let inputs = CapturedInputs::with_environment(self.environment.clone());
         let mut config = RunConfig::recorded(Options::default(), Limits::default());
         config.grant = Recorded::with_inputs(inputs);
         let report = check_with(&self.dir.join("M.tla"), &self.dir.join("M.cfg"), config);
@@ -363,6 +372,103 @@ fn a_local_copy_of_java_operators_keeps_the_java() {
         .unwrap();
         model.ends(end, generated, 1);
     }
+}
+
+/// The first call of an IOUtils method interns the environment's names, so a constant
+/// definition nothing uses orders the strings a later one makes. TLC runs it at startup all
+/// the same, and one whose method it never enters interns nothing
+#[test]
+#[cfg(unix)]
+fn an_unused_definition_that_calls_io_utils_interns_the_environment() {
+    let environment = || {
+        (0..40)
+            .map(|i| (format!("WS_TEST_{i}"), "1".to_string()))
+            .chain([("z_key".into(), "1".into()), ("a_key".into(), "2".into())])
+            .collect()
+    };
+    let names = r#"A1 == "z" \o "_key" A2 == "a" \o "_key""#;
+    let model = |name: &str, body: String| {
+        Model::new(
+            name,
+            "Naturals, TLC, IOUtils, Sequences, SequencesExt",
+            &format!(
+                "{body}\nASSUME PrintT(SetToSeq({{A1, A2}}))\nVARIABLE x\nInit == x = 0\nNext == x' = x"
+            ),
+            "",
+        )
+    };
+    let environment_first = r#"<<"a_key", "z_key">>"#;
+    let made_first = r#"<<"z_key", "a_key">>"#;
+    for (name, definition, want) in [
+        ("env_call", r#"N == atoi("1")"#, environment_first),
+        (
+            "env_let",
+            r#"N == LET k == atoi("1") IN k + 1"#,
+            environment_first,
+        ),
+        (
+            "env_operator",
+            r#"P(s) == atoi(s) N == P("3")"#,
+            environment_first,
+        ),
+        (
+            "env_function",
+            r#"N == [i \in {1} |-> atoi("1")]"#,
+            environment_first,
+        ),
+        ("env_error", r#"N == atoi("bad")"#, environment_first),
+        ("env_argument_error", r#"N == atoi(1 + "a")"#, made_first),
+        (
+            "env_branch",
+            r#"N == IF 1 = 2 THEN atoi("1") ELSE 0"#,
+            made_first,
+        ),
+        ("env_parameter", "N(s) == atoi(s)", made_first),
+        ("env_none", "N == 1", made_first),
+    ] {
+        let report = model(name, format!("{definition}\n{names}"))
+            .in_environment(environment())
+            .ends(End::Pass, 2, 1);
+        assert_eq!(report.prints.values().concat(), [want], "{name}");
+    }
+    let report = model("env_after", format!("{names}\nN == atoi(\"1\")"))
+        .in_environment(environment())
+        .ends(End::Pass, 2, 1);
+    assert_eq!(report.prints.values().concat(), [made_first]);
+}
+
+/// Names whose hashes collide in Java leave the environment's order unknown, which refuses the
+/// two strings it would order and nothing else
+#[test]
+#[cfg(unix)]
+fn an_unknown_environment_order_refuses_only_what_it_orders() {
+    let environment = || {
+        (0..16)
+            .map(|i| {
+                let name = (0..4).map(|bit| if i & (1 << bit) == 0 { "Aa" } else { "BB" });
+                (name.collect(), "1".to_string())
+            })
+            .chain([("z_key".into(), "1".into()), ("a_key".into(), "2".into())])
+            .chain((0..40).map(|i| (format!("WS_TEST_{i}"), "1".to_string())))
+            .collect()
+    };
+    let model = |name: &str, assume: &str| {
+        Model::new(
+            name,
+            "Naturals, TLC, IOUtils, Sequences, SequencesExt",
+            &format!(
+                "N == atoi(\"1\")\nASSUME {assume}\nVARIABLE x\nInit == x = 0\nNext == x' = x"
+            ),
+            "",
+        )
+        .in_environment(environment())
+    };
+    model(
+        "env_unknown_order",
+        r#"PrintT(SetToSeq({"z" \o "_key", "a" \o "_key"}))"#,
+    )
+    .refuses();
+    model("env_unknown_unread", "N = 1").ends(End::Pass, 2, 1);
 }
 
 /// `SetCupValue.isEmpty()` opens both enumerators before short-circuiting on the left side,
