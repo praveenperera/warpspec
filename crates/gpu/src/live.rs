@@ -157,6 +157,96 @@ pub struct RecCtl {
     pub act_minmax: [(u64, u64); 3],
 }
 
+/// Narrows a length or offset into a flattened tableau array to the kernels' 32-bit indices.
+fn tableau_index(n: impl TryInto<u32>, what: &str) -> Result<u32, LiveError> {
+    n.try_into().map_err(|_| {
+        LiveError::TooLarge(format!(
+            "the liveness tableau's {what} exceed the kernels' 32-bit indices"
+        ))
+    })
+}
+
+/// The length of a flattened tableau array that joins lists of these lengths.
+fn tableau_total(lens: impl IntoIterator<Item = usize>, what: &str) -> Result<u32, LiveError> {
+    let sum = lens
+        .into_iter()
+        .try_fold(0u64, |sum, n| sum.checked_add(n as u64));
+    tableau_index(sum.unwrap_or(u64::MAX), what)
+}
+
+/// The array lengths of a check's flattened [`Tableau`], computed without allocating it. Every
+/// length fits in 32 bits, so no kernel index into the arrays wraps, and every node id is in
+/// range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableauLayout {
+    k: u32,
+    n_acc: u32,
+    accw: u32,
+    acc: u32,
+    lits: u32,
+    succ: u32,
+}
+
+impl TableauLayout {
+    pub fn of(c: &Check) -> Result<Self, LiveError> {
+        let layout = Self::of_lens(
+            c.nodes.len(),
+            c.accept.len(),
+            c.nodes.iter().map(|n| n.lits.len()),
+            c.nodes.iter().map(|n| n.succ.len()),
+        )?;
+        let k = layout.k;
+        let in_range = |what: &str, ids: &[u32]| match ids.iter().find(|&&q| q >= k) {
+            Some(q) => Err(checker(format!(
+                "the liveness tableau's {what} name node {q} of {k}"
+            ))),
+            None => Ok(()),
+        };
+        for n in &c.nodes {
+            in_range("successors", &n.succ)?;
+        }
+        for set in &c.accept {
+            in_range("acceptance sets", set)?;
+        }
+        Ok(layout)
+    }
+
+    fn of_lens(
+        nodes: usize,
+        accept: usize,
+        lits: impl IntoIterator<Item = usize>,
+        succ: impl IntoIterator<Item = usize>,
+    ) -> Result<Self, LiveError> {
+        let k = tableau_index(nodes, "nodes")?;
+        let n_acc = tableau_index(accept, "acceptance sets")?;
+        let accw = n_acc.div_ceil(32).max(1);
+        Ok(Self {
+            k,
+            n_acc,
+            accw,
+            acc: tableau_index(u64::from(k) * u64::from(accw), "acceptance words")?,
+            lits: tableau_total(lits, "literals")?,
+            succ: tableau_total(succ, "successors")?,
+        })
+    }
+
+    /// Each flattened array and its length in 32-bit words.
+    fn words(&self) -> TableauWords {
+        let offsets = u64::from(self.k) + 1;
+        [
+            ("tableau initial nodes", u64::from(self.k)),
+            ("tableau literal offsets", offsets),
+            ("tableau literals", u64::from(self.lits)),
+            ("tableau successor offsets", offsets),
+            ("tableau successors", u64::from(self.succ)),
+            ("tableau acceptance words", u64::from(self.acc)),
+        ]
+    }
+}
+
+/// A name and a length in 32-bit words for each array of a flattened [`Tableau`].
+pub type TableauWords = [(&'static str, u64); 6];
+
 /// Flattened tableau arrays as consumed by MSL/generic product kernels.
 #[derive(Clone, Debug)]
 pub struct Tableau {
@@ -172,33 +262,37 @@ pub struct Tableau {
 }
 
 impl Tableau {
-    pub fn of(c: &Check) -> Self {
-        let k = c.nodes.len() as u32;
-        let n_acc = c.accept.len() as u32;
-        let accw = n_acc.div_ceil(32).max(1);
+    pub fn try_of(c: &Check) -> Result<Self, LiveError> {
+        let layout = TableauLayout::of(c)?;
+        let offsets = || {
+            let mut v = Vec::with_capacity(c.nodes.len() + 1);
+            v.push(0);
+            v
+        };
+        let accw = layout.accw as usize;
         let mut t = Tableau {
-            k,
+            k: layout.k,
             init: c.nodes.iter().map(|n| u32::from(n.init)).collect(),
-            lo: vec![0],
-            lits: Vec::new(),
-            so: vec![0],
-            succ: Vec::new(),
-            acc: vec![0; (k * accw) as usize],
-            accw,
-            n_acc,
+            lo: offsets(),
+            lits: Vec::with_capacity(layout.lits as usize),
+            so: offsets(),
+            succ: Vec::with_capacity(layout.succ as usize),
+            acc: vec![0; layout.acc as usize],
+            accw: layout.accw,
+            n_acc: layout.n_acc,
         };
         for n in &c.nodes {
             t.lits.extend_from_slice(&n.lits);
-            t.lo.push(t.lits.len() as u32);
+            t.lo.push(tableau_index(t.lits.len(), "literals")?);
             t.succ.extend_from_slice(&n.succ);
-            t.so.push(t.succ.len() as u32);
+            t.so.push(tableau_index(t.succ.len(), "successors")?);
         }
         for (i, set) in c.accept.iter().enumerate() {
             for &q in set {
-                t.acc[(q * accw) as usize + i / 32] |= 1 << (i % 32);
+                t.acc[q as usize * accw + i / 32] |= 1 << (i % 32);
             }
         }
-        t
+        Ok(t)
     }
 }
 
@@ -211,9 +305,11 @@ pub struct GraphSizes {
     pub k_max: u64,
     pub fw_max: u64,
     pub cells: u64,
+    /// The most words any check needs for each flattened tableau array.
+    pub tableau: TableauWords,
 }
 
-/// Computes and validates 32-bit id bounds for the liveness graph and products.
+/// Computes and validates 32-bit id bounds for the liveness graph, products and tableaux.
 pub fn graph_sizes(
     live: &LiveMeta,
     n_init: u64,
@@ -229,7 +325,11 @@ pub fn graph_sizes(
         .max()
         .unwrap_or(0);
     let mut fw_max = 1;
+    let mut tableau = TableauLayout::of_lens(0, 0, [], [])?.words();
     for check in &live.checks {
+        for (most, (_, words)) in tableau.iter_mut().zip(TableauLayout::of(check)?.words()) {
+            most.1 = most.1.max(words);
+        }
         let words = component_words(check.accept.len(), live.fair.len()).ok_or_else(|| {
             LiveError::TooLarge("component flags exceed the device bit index range".into())
         })?;
@@ -255,6 +355,7 @@ pub fn graph_sizes(
         k_max,
         fw_max,
         cells,
+        tableau,
     })
 }
 
@@ -1289,4 +1390,162 @@ fn validate_lasso<D: LiveDevice>(
         }
     }
     Ok(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use warpspec_lir::meta::Node;
+
+    use super::*;
+
+    fn node(init: bool, lits: &[u32], succ: &[u32]) -> Node {
+        Node {
+            init,
+            lits: lits.to_vec(),
+            succ: succ.to_vec(),
+        }
+    }
+
+    /// `k` nodes with no literal or successor, and `n_acc` acceptance sets of which only the
+    /// first holds a node
+    fn sparse(k: usize, n_acc: usize) -> Check {
+        let mut accept = vec![Vec::new(); n_acc];
+        accept[0].push(0);
+        Check {
+            property: "Sparse".into(),
+            nodes: vec![node(false, &[], &[]); k],
+            accept,
+        }
+    }
+
+    fn small() -> Check {
+        let mut accept = vec![Vec::new(); 33];
+        accept[0] = vec![0, 2];
+        accept[31] = vec![1];
+        accept[32] = vec![2];
+        Check {
+            property: "Small".into(),
+            nodes: vec![
+                node(true, &[1, 6], &[1]),
+                node(false, &[], &[0, 1, 2]),
+                node(true, &[4], &[]),
+            ],
+            accept,
+        }
+    }
+
+    fn live(checks: Vec<Check>) -> LiveMeta {
+        LiveMeta {
+            state_atoms: 0,
+            step_atoms: 0,
+            atom_names: vec![],
+            init: vec![],
+            action: vec![],
+            fair: vec![],
+            checks,
+            solutions: vec![],
+            tableau_atoms: vec![],
+            safety_sinks: vec![],
+        }
+    }
+
+    fn too_large<T: fmt::Debug>(r: Result<T, LiveError>, what: &str) {
+        match r {
+            Err(LiveError::TooLarge(m)) => assert!(m.contains(what), "{m}"),
+            r => panic!("expected a too-large {what}, got {r:?}"),
+        }
+    }
+
+    fn failed<T: fmt::Debug>(r: Result<T, LiveError>, message: &str) {
+        match r {
+            Err(LiveError::Failed(m)) => assert_eq!(m, message),
+            r => panic!("expected {message:?}, got {r:?}"),
+        }
+    }
+
+    #[test]
+    fn acceptance_words_stop_at_32_bit_indices() {
+        // 65537 nodes of 65535 words are 2^32 - 1 words
+        let layout = TableauLayout::of(&sparse(65537, 65535 * 32)).unwrap();
+        assert_eq!((layout.k, layout.accw), (65537, 65535));
+        assert_eq!(layout.acc, u32::MAX);
+        assert_eq!(
+            layout.words()[5],
+            ("tableau acceptance words", u64::from(u32::MAX))
+        );
+
+        // 2^17 nodes of 2^15 words are 2^32 words
+        let wraps = sparse(131072, 1048576);
+        too_large(TableauLayout::of(&wraps), "acceptance words");
+        too_large(Tableau::try_of(&wraps), "acceptance words");
+        too_large(
+            graph_sizes(&live(vec![small(), wraps]), 1, 1, 0, "test"),
+            "acceptance words",
+        );
+    }
+
+    #[test]
+    fn cumulative_lengths_stop_at_32_bit_offsets() {
+        const MAX: usize = u32::MAX as usize;
+        let half = 1 << 31;
+        let layout = TableauLayout::of_lens(2, 0, [half, half - 1], [MAX, 0]).unwrap();
+        assert_eq!((layout.lits, layout.succ), (u32::MAX, u32::MAX));
+        too_large(
+            TableauLayout::of_lens(2, 0, [half, half], [0, 0]),
+            "literals",
+        );
+        too_large(TableauLayout::of_lens(2, 0, [0, 0], [MAX, 1]), "successors");
+        too_large(
+            TableauLayout::of_lens(3, 0, [usize::MAX; 3], [0; 3]),
+            "literals",
+        );
+        too_large(TableauLayout::of_lens(MAX + 1, 0, [], []), "nodes");
+        too_large(
+            TableauLayout::of_lens(1, MAX + 1, [0], [0]),
+            "acceptance sets",
+        );
+    }
+
+    #[test]
+    fn small_tableau_is_flattened_exactly() {
+        let t = Tableau::try_of(&small()).unwrap();
+        assert_eq!((t.k, t.n_acc, t.accw), (3, 33, 2));
+        assert_eq!(t.init, [1, 0, 1]);
+        assert_eq!(t.lo, [0, 2, 2, 3]);
+        assert_eq!(t.lits, [1, 6, 4]);
+        assert_eq!(t.so, [0, 1, 4, 4]);
+        assert_eq!(t.succ, [1, 0, 1, 2]);
+        assert_eq!(t.acc, [1, 0, 1 << 31, 0, 1, 1]);
+
+        let none = Check {
+            accept: vec![],
+            ..small()
+        };
+        let t = Tableau::try_of(&none).unwrap();
+        assert_eq!((t.n_acc, t.accw), (0, 1));
+        assert_eq!(t.acc, [0, 0, 0]);
+    }
+
+    #[test]
+    fn graph_sizes_hold_the_longest_tableau_arrays() {
+        let sz = graph_sizes(&live(vec![small(), sparse(5, 1)]), 1, 4, 6, "test").unwrap();
+        assert_eq!((sz.cells, sz.total_edges), (20, 10));
+        assert_eq!(sz.tableau.map(|(_, words)| words), [5, 6, 3, 6, 4, 6]);
+    }
+
+    #[test]
+    fn node_ids_out_of_range_are_refused() {
+        let mut accept = small();
+        accept.accept[32] = vec![3];
+        let message = "checker error: the liveness tableau's acceptance sets name node 3 of 3";
+        failed(Tableau::try_of(&accept), message);
+        failed(graph_sizes(&live(vec![accept]), 1, 1, 0, "test"), message);
+
+        let mut succ = small();
+        succ.nodes[2].succ = vec![7];
+        failed(
+            Tableau::try_of(&succ),
+            "checker error: the liveness tableau's successors name node 7 of 3",
+        );
+    }
 }

@@ -184,6 +184,33 @@ fn bytes(n: u64, words: u64, size: u64) -> Option<u64> {
         .checked_next_multiple_of(16)
 }
 
+/// Checks the byte size of each named buffer (`None` where it overflowed) against the largest
+/// buffer the GPU allows, and their sum against its working set
+fn check_budget(
+    sizes: impl IntoIterator<Item = (&'static str, Option<u64>)>,
+    max_buffer: u64,
+    working_set: u64,
+) -> Result<(), TooLarge> {
+    let mut sum = 0u64;
+    for (what, b) in sizes {
+        let b = b.ok_or_else(|| TooLarge(format!("the liveness {what} overflow")))?;
+        if b > max_buffer {
+            return Err(TooLarge(format!(
+                "the liveness {what} need {b} bytes, over Metal's {max_buffer}-byte buffer limit"
+            )));
+        }
+        sum = sum.saturating_add(b);
+    }
+    if sum > working_set {
+        return Err(TooLarge(format!(
+            "the liveness graph and products need {} MiB, over the GPU's {} MiB working set",
+            sum >> 20,
+            working_set >> 20
+        )));
+    }
+    Ok(())
+}
+
 fn live_err(e: eyre::Report) -> LiveError {
     LiveError::Failed(format!("{e:#}"))
 }
@@ -427,7 +454,8 @@ impl LiveDevice for MetalLive {
     }
 
     fn prepare_check(&mut self, _c: usize, chk: &Check) -> Result<(), LiveError> {
-        let t = Tableau::of(chk);
+        let t = Tableau::try_of(chk)?;
+        self.tb = None;
         let tb = [
             self.small_u32(&t.init, "tableau")?,
             self.small_u32(&t.lo, "tableau")?,
@@ -630,6 +658,9 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         "product components",
     ]
     .map(|what| (what, bytes(sz.cells, 1, 4)));
+    let tableau = sz
+        .tableau
+        .map(|(what, words)| (what, bytes(words.max(1), 1, 4)));
     let sizes = [
         ("visited set", bytes(1 << opts.slots_log2, 1, 8)),
         ("state ids", bytes(1 << opts.slots_log2, 1, 4)),
@@ -641,26 +672,11 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         ("component flags", bytes(sz.cells, sz.fw_max, 4)),
     ];
     let gpu = Gpu::new()?;
-    let mut sum = 0u64;
-    for (what, b) in sizes.into_iter().chain(cell_arrays) {
-        let b = b.ok_or_else(|| TooLarge(format!("the liveness {what} overflow")))?;
-        if b > gpu.max_buffer() as u64 {
-            return Err(TooLarge(format!(
-                "the liveness {what} need {b} bytes, over Metal's {}-byte buffer limit",
-                gpu.max_buffer()
-            ))
-            .into());
-        }
-        sum = sum.saturating_add(b);
-    }
-    if sum > gpu.working_set() {
-        return Err(TooLarge(format!(
-            "the liveness graph and products need {} MiB, over the GPU's {} MiB working set",
-            sum >> 20,
-            gpu.working_set() >> 20
-        ))
-        .into());
-    }
+    check_budget(
+        sizes.into_iter().chain(cell_arrays).chain(tableau),
+        gpu.max_buffer() as u64,
+        gpu.working_set(),
+    )?;
 
     let t_compile = Instant::now();
     let lib = gpu.compile_cached(&model.live_source(), model.pipeline_cache())?;
@@ -790,4 +806,39 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         product_nodes: out.product_nodes,
         dispatches: out.launches,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffers_over_the_gpu_limits_are_refused() {
+        let need = |words| {
+            [
+                ("states", Some(64)),
+                ("tableau acceptance words", bytes(words, 1, 4)),
+            ]
+        };
+        check_budget(need(16), 64, 128).unwrap();
+        assert_eq!(
+            check_budget(need(17), 64, 1 << 20).unwrap_err().0,
+            "the liveness tableau acceptance words need 80 bytes, over Metal's 64-byte buffer limit"
+        );
+        // 2^32 - 1 words, the longest array the kernels can index
+        assert_eq!(
+            check_budget(need(u64::from(u32::MAX)), 1 << 33, 1 << 40)
+                .unwrap_err()
+                .0,
+            "the liveness tableau acceptance words need 17179869184 bytes, over Metal's 8589934592-byte buffer limit"
+        );
+        assert_eq!(
+            check_budget(need(16), 64, 127).unwrap_err().0,
+            "the liveness graph and products need 0 MiB, over the GPU's 0 MiB working set"
+        );
+        assert_eq!(
+            check_budget([("states", None)], 64, 128).unwrap_err().0,
+            "the liveness states overflow"
+        );
+    }
 }

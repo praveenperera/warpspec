@@ -198,7 +198,57 @@ pub const fn words(n: usize) -> usize {
     if n == 0 { 1 } else { n.div_ceil(64) }
 }
 
+/// Narrows a length or offset into a flattened tableau array to the steps' 32-bit indices
+fn tableau_index(n: impl TryInto<u32>, what: &str) -> Result<u32> {
+    n.try_into()
+        .map_err(|_| eyre!("checker error: the liveness tableau's {what} exceed 32-bit indices"))
+}
+
+/// The length of a flattened tableau array that joins lists of these lengths
+fn tableau_total(lens: impl IntoIterator<Item = usize>, what: &str) -> Result<u32> {
+    let sum = lens
+        .into_iter()
+        .try_fold(0u64, |sum, n| sum.checked_add(n as u64));
+    tableau_index(sum.unwrap_or(u64::MAX), what)
+}
+
+/// The array lengths of a check's flattened [`Tableau`], computed without allocating it: every
+/// node, acceptance set and offset fits in 32 bits, and every node id is in range
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableauLayout {
+    k: u32,
+    n_acc: u32,
+    accw: u64,
+    lits: u32,
+    succ: u32,
+}
+
+impl TableauLayout {
+    fn of(&(_, nodes, accept): &LiveCheck) -> Result<Self> {
+        let k = tableau_index(nodes.len(), "nodes")?;
+        let layout = Self {
+            k,
+            n_acc: tableau_index(accept.len(), "acceptance sets")?,
+            accw: words(accept.len()) as u64,
+            lits: tableau_total(nodes.iter().map(|n| n.1.len()), "literals")?,
+            succ: tableau_total(nodes.iter().map(|n| n.2.len()), "successors")?,
+        };
+        let in_range = |what: &str, ids: &[u32]| match ids.iter().find(|&&q| q >= k) {
+            Some(q) => Err(eyre!("checker error: the liveness tableau's {what} name node {q} of {k}")),
+            None => Ok(()),
+        };
+        for n in nodes {
+            in_range("successors", n.2)?;
+        }
+        for set in accept {
+            in_range("acceptance sets", set)?;
+        }
+        Ok(layout)
+    }
+}
+
 /// One liveness check's tableau, flattened as the steps read it
+#[derive(Clone, Debug)]
 pub struct Tableau {
     pub k: u64,
     pub init: Vec<u32>,
@@ -212,33 +262,38 @@ pub struct Tableau {
 }
 
 impl Tableau {
-    pub fn of(c: &LiveCheck) -> Self {
+    pub fn try_of(c: &LiveCheck) -> Result<Self> {
+        let layout = TableauLayout::of(c)?;
         let (_, nodes, accept) = *c;
-        let k = nodes.len();
-        let accw = words(accept.len()) as u64;
+        let offsets = || {
+            let mut v = Vec::with_capacity(nodes.len() + 1);
+            v.push(0);
+            v
+        };
+        let accw = layout.accw as usize;
         let mut t = Tableau {
-            k: k as u64,
-            init: nodes.iter().map(|n| n.0 as u32).collect(),
-            lo: vec![0],
-            lits: Vec::new(),
-            so: vec![0],
-            succ: Vec::new(),
-            acc: vec![0; k * accw as usize],
-            accw,
-            n_acc: accept.len() as u64,
+            k: u64::from(layout.k),
+            init: nodes.iter().map(|n| u32::from(n.0)).collect(),
+            lo: offsets(),
+            lits: Vec::with_capacity(layout.lits as usize),
+            so: offsets(),
+            succ: Vec::with_capacity(layout.succ as usize),
+            acc: zeroed(u64::from(layout.k), layout.accw, "liveness tableau acceptance sets")?,
+            accw: layout.accw,
+            n_acc: u64::from(layout.n_acc),
         };
         for n in nodes {
             t.lits.extend_from_slice(n.1);
-            t.lo.push(t.lits.len() as u32);
+            t.lo.push(tableau_index(t.lits.len(), "literals")?);
             t.succ.extend_from_slice(n.2);
-            t.so.push(t.succ.len() as u32);
+            t.so.push(tableau_index(t.succ.len(), "successors")?);
         }
         for (i, set) in accept.iter().enumerate() {
             for &q in *set {
-                t.acc[q as usize * accw as usize + i / 64] |= 1 << (i % 64);
+                t.acc[q as usize * accw + i / 64] |= 1 << (i % 64);
             }
         }
-        t
+        Ok(t)
     }
 
     fn state_ok(&self, g: &GraphView, q: usize, s: usize) -> bool {
@@ -689,7 +744,7 @@ pub fn run<P: Spec, D: Dev>(
     let mut nodes = 0u64;
     let mut steps = Vec::new();
     for (k, chk) in P::meta().live.checks.iter().enumerate() {
-        let t = Tableau::of(chk);
+        let t = Tableau::try_of(chk)?;
         let before = dev.launches();
         let (lasso, cells) = check_one(dev, &t, P::meta().live.fair, n, m, ni)?;
         steps.push(dev.launches() - before);
@@ -1268,17 +1323,7 @@ impl<P: Spec<Fp = u64>> Dev for CpuDev<P> {
         }
         let fw = Flags::words(t.n_acc, P::meta().live.fair.len() as u64);
         self.flags = zeroed(cells, fw, "product flags")?;
-        self.tab = Some(Tableau {
-            k: t.k,
-            init: t.init.clone(),
-            lo: t.lo.clone(),
-            lits: t.lits.clone(),
-            so: t.so.clone(),
-            succ: t.succ.clone(),
-            acc: t.acc.clone(),
-            accw: t.accw,
-            n_acc: t.n_acc,
-        });
+        self.tab = Some(t.clone());
         self.d.k = t.k;
         self.d.accw = t.accw;
         self.d.n_acc = t.n_acc;
@@ -1734,13 +1779,71 @@ mod tests {
         assert!(buf_len::<u64>(1 << 32, 1 << 32, "x").is_err());
     }
 
+    #[test]
+    fn small_tableau_is_flattened_exactly() {
+        const NODES: &[(bool, &[u32], &[u32])] =
+            &[(true, &[1, 6], &[1]), (false, &[], &[0, 1, 2]), (true, &[4], &[])];
+        let mut accept: Vec<&'static [u32]> = vec![&[]; 65];
+        accept[0] = &[0, 2];
+        accept[63] = &[1];
+        accept[64] = &[2];
+        let t = Tableau::try_of(&("Small", NODES, accept.leak())).unwrap();
+        assert_eq!((t.k, t.n_acc, t.accw), (3, 65, 2));
+        assert_eq!(t.init, [1, 0, 1]);
+        assert_eq!(t.lo, [0, 2, 2, 3]);
+        assert_eq!(t.lits, [1, 6, 4]);
+        assert_eq!(t.so, [0, 1, 4, 4]);
+        assert_eq!(t.succ, [1, 0, 1, 2]);
+        assert_eq!(t.acc, [1, 0, 1 << 63, 0, 1, 1]);
+    }
+
+    #[test]
+    fn tableau_offsets_past_32_bits_are_refused() {
+        // the nodes share one slice, so 2^32 literals take 4 MiB
+        let ids: &'static [u32] = vec![0; 1 << 20].leak();
+        let nodes = |lits: &'static [u32], succ: &'static [u32], first: usize| {
+            let mut nodes = vec![(false, lits, succ); 1 << 12];
+            nodes[0] = (false, &lits[..first.min(lits.len())], &succ[..first.min(succ.len())]);
+            &*nodes.leak()
+        };
+        let full = ids.len();
+        let layout = TableauLayout::of(&("Fits", nodes(ids, ids, full - 1), &[])).unwrap();
+        assert_eq!((layout.lits, layout.succ), (u32::MAX, u32::MAX));
+
+        let e = Tableau::try_of(&("Literals", nodes(ids, &[], full), &[])).unwrap_err();
+        assert_eq!(e.to_string(), "checker error: the liveness tableau's literals exceed 32-bit indices");
+        let e = Tableau::try_of(&("Successors", nodes(&[], ids, full), &[])).unwrap_err();
+        assert_eq!(e.to_string(), "checker error: the liveness tableau's successors exceed 32-bit indices");
+    }
+
+    #[test]
+    fn wide_acceptance_sets_keep_64_bit_indices() {
+        // 2^17 nodes of 2^14 words: the steps index these with 64 bits, so 2^31 words fit
+        let mut accept: Vec<&'static [u32]> = vec![&[]; 1 << 20];
+        accept[0] = &[0];
+        let nodes: Vec<(bool, &'static [u32], &'static [u32])> = vec![(false, &[], &[]); 1 << 17];
+        let layout = TableauLayout::of(&("Wide", nodes.leak(), accept.leak())).unwrap();
+        assert_eq!(
+            layout,
+            TableauLayout { k: 1 << 17, n_acc: 1 << 20, accw: 1 << 14, lits: 0, succ: 0 }
+        );
+    }
+
+    #[test]
+    fn tableau_node_ids_out_of_range_are_refused() {
+        let e = Tableau::try_of(&("Accept", &[(true, &[], &[0])], &[&[0], &[1]])).unwrap_err();
+        assert_eq!(e.to_string(), "checker error: the liveness tableau's acceptance sets name node 1 of 1");
+        let e = Tableau::try_of(&("Successor", &[(true, &[], &[2])], &[&[0]])).unwrap_err();
+        assert_eq!(e.to_string(), "checker error: the liveness tableau's successors name node 2 of 1");
+    }
+
     /// The coloring pass's lasso for check 0 of a model it finds violated, with the dev
     /// that holds the graph
     fn lasso_of<P: Spec<Fp = u64>>() -> (CpuDev<P>, Tableau, Lasso) {
         let mut dev = CpuDev::<P>::new(1, false, 1 << 16, &CAPS).unwrap();
         let v = run::<P, _>(&mut dev, "test", &CAPS, 1 << 16, false, true, json!("cpu")).unwrap();
         assert_eq!(v["status"], json!("liveness_violated"));
-        let t = Tableau::of(&P::meta().live.checks[0]);
+        let t = Tableau::try_of(&P::meta().live.checks[0]).unwrap();
         let (n, m, ni) = (dev.d.n_states, dev.d.n_edges, dev.d.n_init);
         let (l, _) = check_one(&mut dev, &t, P::meta().live.fair, n, m, ni).unwrap();
         (dev, t, l.unwrap())
