@@ -1,12 +1,15 @@
 //! TLC applies Java overrides only to matching declarations
 
 use crate::gen_error_class::{Answer as Whole, assert_answers};
-use crate::harness::AUTO_COLD;
+use crate::harness::{AUTO_COLD, counts};
 use crate::startup_checks::{
     Answer, NO_LAYOUT, NO_VALUES, Shown, assert_refused_everywhere, assert_tlc_or_stop,
     assert_tlc_or_stop_showing,
 };
-use crate::support::{Verdict, assert_startup_verdict as assert_verdict, check_modes};
+use crate::support::{
+    BACKENDS, Verdict, assert_startup_verdict as assert_verdict, check_modes,
+    check_modes_with_args, stopped_counts,
+};
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
@@ -1644,4 +1647,128 @@ fn a_constant_named_like_a_loaded_java_method_takes_its_cfg_value() {
         "INIT Init\nNEXT Next\n",
         &a,
     );
+}
+
+/// TLC sorts a declared constant's cfg value, dropping its repeats, before the search. It keeps
+/// the repeats a cfg value for a definition writes until something reads the set's order, and
+/// `\cup` copies them until then, so ten entries of one member pass a limit of ten with one
+/// member more. What sorts it first decides the answer, so a forced compiler stops on either.
+/// Exits and counts are those of TLC 2026.11.28 with `-maxSetSize 10`
+#[test]
+fn a_definition_keeps_the_repeats_its_cfg_value_writes() {
+    const TEN: &str = "{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}";
+    const LOW: &str = "---- MODULE Low ----\nD == {5}\nLowCup == D \\cup {2, 3}\n====\n";
+
+    enum Repeats {
+        /// Dropped before the search, by every backend
+        Dropped,
+        /// Dropped by the first definition TLC computes at startup
+        DroppedByAReader,
+        /// Counted
+        Kept,
+    }
+    use Repeats::{Dropped, DroppedByAReader, Kept};
+
+    let nested = format!("C = {{{TEN}}}");
+    let kept_nested = format!("D = {{{TEN}}}");
+    let cases = [
+        ("declared", "CONSTANT C", "C", format!("C = {TEN}"), Dropped),
+        (
+            "declared, nested",
+            "CONSTANT C",
+            r"(CHOOSE s \in C : TRUE)",
+            nested,
+            Dropped,
+        ),
+        (
+            "declared table",
+            "CONSTANT F(_)",
+            "F(1)",
+            format!("F(1) = {TEN}"),
+            Dropped,
+        ),
+        (
+            "declared, shared with a definition",
+            "CONSTANT C\nD == {5}",
+            "D",
+            format!("C = {TEN}\nCONSTANT D <- C"),
+            Dropped,
+        ),
+        ("definition", "D == {5}", "D", format!("D = {TEN}"), Kept),
+        (
+            "definition, nested",
+            "D == {5}",
+            r"(CHOOSE s \in D : TRUE)",
+            kept_nested,
+            Kept,
+        ),
+        (
+            "definition table",
+            "F(x) == {5}",
+            "F(1)",
+            format!("F(1) = {TEN}"),
+            Kept,
+        ),
+        ("Nat", "", "Nat", format!("Nat = {TEN}"), Kept),
+        (
+            "definition of one module",
+            "INSTANCE Low",
+            "LowCup",
+            format!("D = [Low] {TEN}"),
+            Kept,
+        ),
+        (
+            "definition an unused definition reads",
+            "D == {5}\nE == D",
+            "D",
+            format!("D = {TEN}"),
+            DroppedByAReader,
+        ),
+        (
+            "definition an unused tuple reads",
+            "D == {5}\nE == <<D, 1>>",
+            "D",
+            format!("D = {TEN}"),
+            DroppedByAReader,
+        ),
+    ];
+    for (name, defs, set, value, repeats) in cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals\n{defs}\nVARIABLE t\nInit == t = {{}}\n\
+             Next == t = {{}} /\\ t' = {set} \\cup {{2, 3}}\n====\n"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT {value}\n");
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let compiler = matches!(backend, "jit" | "rustc");
+            for (mode, (code, v)) in check_modes_with_args(
+                &tla,
+                &cfg,
+                &[("Low", LOW)],
+                backend,
+                &["--max-set-size", "10"],
+            ) {
+                let at = format!("{name} on {mode}: {v}");
+                match repeats {
+                    Kept | DroppedByAReader if compiler => {
+                        assert_eq!(code, Some(1), "{at}");
+                        assert_eq!(v["result"], "stopped", "{at}");
+                        let kind = match repeats {
+                            DroppedByAReader => "runner",
+                            Dropped | Kept => "generation",
+                        };
+                        assert_eq!(v["error"]["kind"], kind, "{at}");
+                        assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+                    }
+                    Dropped | DroppedByAReader => {
+                        assert_eq!(code, Some(0), "{at}");
+                        assert_eq!(counts(&v), (2, 2, 2), "{at}");
+                    }
+                    Kept => {
+                        assert_eq!(code, Some(75), "{at}");
+                        assert_eq!(stopped_counts(&v), (1, 1, 1), "{at}");
+                    }
+                }
+            }
+        }
+    }
 }

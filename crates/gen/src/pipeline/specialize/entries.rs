@@ -2,22 +2,25 @@
 //! Keep those facts with the evaluated value, including through local caches and joins.
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{Node, OpError, ops};
 use warpspec_value::entries::{self, Allocation};
 
-use super::env::Env;
+use super::env::{Callable, Env};
 use super::sets::SetVal;
 use super::value::{Demand, all_static, comparable};
 use super::{R, Spec, St, sorts, static_bool, static_int};
+use crate::pipeline::analysis::{MAX_REPEATS, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
-use crate::pipeline::types::{DeclineReason, TrapReason};
+use crate::pipeline::types::{ArenaOp, DeclineReason, TrapReason};
 
 /// The canonical value and what a Reducible operation can copy before normalization.
 #[derive(Clone)]
 pub(super) struct Evaluated {
     pub value: CoreVal,
     pub raw: RawEntries,
+    /// Whether TLC certainly holds the set as a `Reducible`, which combines at once
+    pub reduces: bool,
 }
 
 #[derive(Clone)]
@@ -25,7 +28,11 @@ pub(super) enum RawEntries {
     Distinct,
     /// Membership may retain only some of these copies.
     Listed(std::rc::Rc<[CoreVal]>),
-    Exact(CoreVal),
+    /// This many entries, and what bounds the repeats among them.
+    Exact(CoreVal, Repeats),
+    /// At most [`MAX_REPEATS`] entries repeat a member, wherever they are, and no more than
+    /// this many are listed where that is known.
+    FewRepeats(Option<u64>),
     /// An upper bound, not evidence that any particular entry survives.
     Bounded(u64),
     Unknown,
@@ -33,27 +40,37 @@ pub(super) enum RawEntries {
 
 impl From<CoreVal> for Evaluated {
     fn from(value: CoreVal) -> Self {
-        Self {
-            value,
-            raw: RawEntries::Unknown,
-        }
+        Self::new(value, RawEntries::Unknown)
     }
 }
 
 impl Evaluated {
-    pub(super) fn bounded(value: CoreVal, bound: Option<u64>) -> Self {
+    pub(super) fn new(value: CoreVal, raw: RawEntries) -> Self {
         Self {
             value,
-            raw: bound.map_or(RawEntries::Unknown, RawEntries::Bounded),
+            raw,
+            reduces: false,
         }
+    }
+
+    pub(super) fn bounded(value: CoreVal, bound: Option<u64>) -> Self {
+        Self::new(
+            value,
+            bound.map_or(RawEntries::Unknown, RawEntries::Bounded),
+        )
+    }
+
+    pub(super) fn reducible(mut self, reduces: bool) -> Self {
+        self.reduces = reduces;
+        self
     }
 
     fn exact(&self, spec: &mut Spec, id: Option<ExprId>) -> R<Option<CoreVal>> {
         match &self.raw {
             RawEntries::Distinct => spec.set_count(&self.value, id).map(Some),
             RawEntries::Listed(items) => spec.int(items.len()).map(Some),
-            RawEntries::Exact(n) => Ok(Some(n.clone())),
-            RawEntries::Bounded(_) | RawEntries::Unknown => Ok(None),
+            RawEntries::Exact(n, _) => Ok(Some(n.clone())),
+            RawEntries::FewRepeats(_) | RawEntries::Bounded(_) | RawEntries::Unknown => Ok(None),
         }
     }
 
@@ -61,10 +78,89 @@ impl Evaluated {
         match &self.raw {
             RawEntries::Distinct => spec.most(&self.value).map(u64::from),
             RawEntries::Listed(items) => Some(items.len() as u64),
-            RawEntries::Exact(v) => static_int(v).and_then(|n| u64::try_from(n).ok()),
+            RawEntries::Exact(v, _) => static_int(v).and_then(|n| u64::try_from(n).ok()),
+            RawEntries::FewRepeats(most) => spec
+                .most(&self.value)
+                .map(|n| u64::from(n) + u64::from(MAX_REPEATS))
+                .into_iter()
+                .chain(*most)
+                .min(),
             RawEntries::Bounded(n) => Some(*n),
             RawEntries::Unknown => None,
         }
+    }
+
+    /// A run-time bound on the entries, none where nothing bounds them
+    fn room(&self, spec: &mut Spec, id: Option<ExprId>) -> R<Option<CoreVal>> {
+        match &self.raw {
+            RawEntries::FewRepeats(_) => {
+                let members = spec.set_count(&self.value, id)?;
+                let repeats = spec.int(MAX_REPEATS as usize)?;
+                spec.arith(CoreBinOp::Add, members, repeats, id).map(Some)
+            }
+            RawEntries::Bounded(n) => match usize::try_from(*n) {
+                Ok(n) if n <= i32::MAX as usize => spec.int(n).map(Some),
+                _ => Ok(None),
+            },
+            RawEntries::Distinct
+            | RawEntries::Listed(_)
+            | RawEntries::Exact(..)
+            | RawEntries::Unknown => self.exact(spec, id),
+        }
+    }
+
+    /// The most entries the form alone tells of, whatever the value holds
+    fn listed(&self) -> Option<u64> {
+        match &self.raw {
+            RawEntries::Listed(items) => Some(items.len() as u64),
+            RawEntries::Exact(v, _) => static_int(v).and_then(|n| u64::try_from(n).ok()),
+            RawEntries::Bounded(n) => Some(*n),
+            RawEntries::FewRepeats(most) => *most,
+            RawEntries::Distinct | RawEntries::Unknown => None,
+        }
+    }
+
+    fn distinct(&self) -> bool {
+        matches!(self.raw, RawEntries::Distinct) || self.listed().is_some_and(|n| n <= 1)
+    }
+
+    fn few_repeats(&self) -> bool {
+        self.distinct()
+            || matches!(
+                self.raw,
+                RawEntries::FewRepeats(_) | RawEntries::Exact(_, Repeats::None | Repeats::Few)
+            )
+            || self.listed().is_some_and(|n| n <= u64::from(MAX_REPEATS))
+    }
+
+    pub(super) fn repeats(&self) -> Repeats {
+        if self.distinct() {
+            Repeats::None
+        } else if self.few_repeats() {
+            Repeats::Few
+        } else {
+            Repeats::Unknown
+        }
+    }
+}
+
+/// How many entries of a set repeat a member, in a form that holds across a fold's steps
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Repeats {
+    None,
+    /// At most [`MAX_REPEATS`]
+    Few,
+    Unknown,
+}
+
+impl Repeats {
+    pub(super) fn of(self, value: CoreVal) -> Evaluated {
+        let raw = match self {
+            Self::None => RawEntries::Distinct,
+            Self::Few => RawEntries::FewRepeats(None),
+            Self::Unknown => RawEntries::Unknown,
+        };
+        Evaluated::new(value, raw)
     }
 }
 
@@ -157,15 +253,18 @@ impl<'a> Spec<'a> {
             None => {}
         }
         // Only constants can leave an arm without their own join temporary.
-        let outside = |s: &Self, v: Evaluated| -> R<_> {
+        let outside = |s: &mut Self, v: Evaluated| -> R<_> {
+            let (repeats, most) = (v.repeats(), v.upper(s));
             let raw = match v.raw {
-                RawEntries::Listed(items) => RawEntries::Exact(s.int(items.len())?),
-                RawEntries::Exact(CoreVal::Dynamic(..)) => RawEntries::Unknown,
+                RawEntries::Listed(items) => RawEntries::Exact(s.int(items.len())?, repeats),
+                RawEntries::Exact(CoreVal::Dynamic(..), _) => RawEntries::Unknown,
                 other => other,
             };
-            Ok((v.value, raw))
+            Ok((v.value, (raw, repeats, most, v.reduces)))
         };
-        let (mut a, mut b) = (RawEntries::Unknown, RawEntries::Unknown);
+        // an arm that always fails gives the conditional nothing
+        let nothing = (RawEntries::Distinct, Repeats::None, Some(0), true);
+        let (mut a, mut b) = (nothing.clone(), nothing);
         let value = self.cond(
             cond.clone(),
             |s| {
@@ -181,15 +280,21 @@ impl<'a> Spec<'a> {
                 Ok(v)
             },
         )?;
-        let raw = match (a, b) {
-            (RawEntries::Distinct, RawEntries::Distinct) => RawEntries::Distinct,
-            (RawEntries::Exact(x), RawEntries::Exact(y)) => {
-                RawEntries::Exact(self.select(cond, x, y)?)
+        let ((a, few_a, most_a, reduces_a), (b, few_b, most_b, reduces_b)) = (a, b);
+        let most = most_a.zip(most_b).map(|(x, y)| x.max(y));
+        let raw = match (a, b, few_a.max(few_b)) {
+            (RawEntries::Distinct, RawEntries::Distinct, _) => RawEntries::Distinct,
+            (RawEntries::Exact(x, _), RawEntries::Exact(y, _), repeats) => {
+                RawEntries::Exact(self.select(cond, x, y)?, repeats)
             }
-            (RawEntries::Bounded(x), RawEntries::Bounded(y)) => RawEntries::Bounded(x.max(y)),
-            _ => RawEntries::Unknown,
+            (_, _, Repeats::None | Repeats::Few) => RawEntries::FewRepeats(most),
+            (_, _, Repeats::Unknown) => most.map_or(RawEntries::Unknown, RawEntries::Bounded),
         };
-        Ok(Evaluated { value, raw })
+        Ok(Evaluated {
+            value,
+            raw,
+            reduces: reduces_a && reduces_b,
+        })
     }
 
     pub(super) fn bound_key(
@@ -205,12 +310,57 @@ impl<'a> Spec<'a> {
         // Domain membership can normalize a set key before its body runs.
         let key = self.with_entry_facts(key, expr, env, st);
         let bound = key.upper(self);
+        if key.few_repeats() {
+            return Evaluated::new(key.value, RawEntries::FewRepeats(bound));
+        }
         Evaluated::bounded(key.value, bound)
     }
 
-    fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
+    /// What the syntax of `expr` tells of the repeats in each set its value holds
+    pub(super) fn part_repeats(&self, expr: &'a Expr, env: &Env<'a>, st: &St) -> Repeats {
+        let forms = self.form_scope(st);
+        if forms.unique_entries(self.input, expr, env) {
+            Repeats::None
+        } else if forms.few_repeats(self.input, expr, env) {
+            Repeats::Few
+        } else {
+            Repeats::Unknown
+        }
+    }
+
+    pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
         let v = self.evaluated(expr, env, st, Demand::Value)?;
-        Ok(self.with_entry_facts(v, expr, env, st))
+        let mut v = self.with_entry_facts(v, expr, env, st);
+        if matches!(v.raw, RawEntries::Unknown)
+            && let Some(bound) = self.kept_entries(expr, env, st)
+        {
+            v.raw = RawEntries::Bounded(bound);
+        }
+        Ok(v)
+    }
+
+    /// The most entries of the set combination startup kept for the definition `expr` names
+    fn kept_entries(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> Option<u64> {
+        let ExprKind::Call(op, args) = &expr.kind else {
+            return None;
+        };
+        let combined = matches!(
+            self.input.program.ops[*op].body.kind,
+            ExprKind::Builtin(
+                BuiltinId::BigUnion | BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus,
+                _
+            )
+        );
+        if !combined || !kept(self.input, *op) {
+            return None;
+        }
+        let bound = self.trial(|s| {
+            s.called(&Callable::Global(*op), args, env, st, |s, body, env| {
+                let v = s.operand(body, env, st)?;
+                Ok(v.upper(s))
+            })
+        });
+        bound.ok().flatten()
     }
 
     fn with_entry_facts(
@@ -220,11 +370,10 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> Evaluated {
-        if matches!(v.raw, RawEntries::Unknown)
-            && self.form_scope(st).unique_entries(self.input, expr, env)
-        {
-            v.raw = RawEntries::Distinct;
+        if matches!(v.raw, RawEntries::Unknown) {
+            v.raw = self.part_repeats(expr, env, st).of(v.value.clone()).raw;
         }
+        v.reduces |= self.form(st, expr, env).reduces() == Some(true);
         v
     }
 
@@ -262,6 +411,9 @@ impl<'a> Spec<'a> {
         }
         let a = self.operand(left, env, st)?;
         let b = self.operand(right, env, st)?;
+        let ca = ca.or(a.reduces.then_some(true));
+        let cb = cb.or(b.reduces.then_some(true));
+        let reduces = [ca, cb].map(|c| c == Some(true));
         let known = self.computed_val(st, left, env, &a.value)
             && self.computed_val(st, right, env, &b.value);
         let (sa, sb) = (sorts::of(&a.value), sorts::of(&b.value));
@@ -309,8 +461,11 @@ impl<'a> Spec<'a> {
             return Ok(a);
         }
         let countable = eager
-            && !matches!(a.raw, RawEntries::Bounded(_) | RawEntries::Unknown)
-            && !matches!(b.raw, RawEntries::Bounded(_))
+            && !matches!(
+                a.raw,
+                RawEntries::FewRepeats(_) | RawEntries::Bounded(_) | RawEntries::Unknown
+            )
+            && !matches!(b.raw, RawEntries::FewRepeats(_) | RawEntries::Bounded(_))
             && matches!((&sa, &sb), (Sort::Set(_), Sort::Set(_)))
             && (empty_set(&b.value)
                 || comparable(&sorts::elem(&sa), &sorts::elem(&sb), self.types));
@@ -320,12 +475,28 @@ impl<'a> Spec<'a> {
             } else {
                 most
             };
+            let few = eager && a.few_repeats() && b.few_repeats();
+            // a run-time stop comes before any error the operation raises, and counting an
+            // operand that is no set raises the operation's own
+            let counted = needs_count
+                && most.is_none()
+                && [&sa, &sb]
+                    .iter()
+                    .all(|s| matches!(s, Sort::Set(_) | Sort::Dynamic));
+            if counted {
+                let added = (op == SetOp::Union).then_some((&b, reduces[1]));
+                self.check_room(&a, added, None, id)?;
+            }
             let value =
                 self.order_free(known, id, |s| s.set_op(op, a.value, b.value, reduces, id))?;
-            if needs_count {
+            if needs_count && !counted {
                 self.lists(most, id)?;
             }
-            return Ok(Evaluated::bounded(value, bound));
+            let value = match few {
+                true => Evaluated::new(value, RawEntries::FewRepeats(bound)),
+                false => Evaluated::bounded(value, bound),
+            };
+            return Ok(value.reducible(eager));
         }
 
         if needs_count
@@ -357,13 +528,10 @@ impl<'a> Spec<'a> {
                     let raw = if out.is_empty() {
                         RawEntries::Distinct
                     } else {
-                        RawEntries::Exact(self.int(out.len())?)
+                        RawEntries::Exact(self.int(out.len())?, a.repeats().max(b.repeats()))
                     };
                     let value = self.op(self.tree.set(out), id)?;
-                    return Ok(Evaluated {
-                        value: CoreVal::Static(value),
-                        raw,
-                    });
+                    return Ok(Evaluated::new(CoreVal::Static(value), raw).reducible(true));
                 }
                 Err(CopyError::Membership(e)) => return self.op(Err(e), id),
                 Err(CopyError::Growth) => {
@@ -382,10 +550,51 @@ impl<'a> Spec<'a> {
         } else {
             self.canonical_set_op(op, a.value.clone(), b.value.clone(), reduces, id)?
         };
-        match op {
+        let built = match op {
             SetOp::Union => self.union_entries(a, b, result, needs_count, id),
             SetOp::Intersect | SetOp::Difference => self.survivors(a, result, id),
+        }?;
+        Ok(built.reducible(true))
+    }
+
+    /// Stops the run where listing `receiver` and the operand added to it might pass
+    /// `-maxSetSize`, or declines where nothing bounds their entries. TLC walks an `added`
+    /// operand that implements Reducible in normalized order, without its repeats
+    fn check_room(
+        &mut self,
+        receiver: &Evaluated,
+        added: Option<(&Evaluated, bool)>,
+        most: Option<u64>,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let max = match i32::try_from(self.vector_limit()) {
+            Ok(max) if most.is_none() => CoreVal::Static(self.tree.int(max)),
+            Ok(_) | Err(_) => return self.lists(most, id),
+        };
+        let Some(mut entries) = receiver.room(self, id)? else {
+            return self.lists(most, id);
+        };
+        if let Some((operand, normalized)) = added {
+            let more = if normalized {
+                self.set_count(&operand.value, id)?
+            } else {
+                match operand.room(self, id)? {
+                    Some(n) => n,
+                    None => return self.lists(most, id),
+                }
+            };
+            entries = self.arith(CoreBinOp::Add, entries, more, id)?;
         }
+        let fits = self.compare(CoreBinOp::Le, entries, max, id)?;
+        if static_bool(&fits) == Some(false) {
+            return self.lists(None, id);
+        }
+        self.trap_unless(
+            fits,
+            TrapReason::SetCharge,
+            "a set whose repeated entries TLC counts",
+            id,
+        )
     }
 
     fn require_distinct(
@@ -423,16 +632,13 @@ impl<'a> Spec<'a> {
             )
         });
         self.unlisted = outer;
-        self.survivors(base, result?, id)
+        Ok(self.survivors(base, result?, id)?.reducible(true))
     }
 
     fn survivors(&mut self, base: Evaluated, value: CoreVal, id: Option<ExprId>) -> R<Evaluated> {
         if empty_set(&value) || matches!(base.raw, RawEntries::Distinct) {
             self.check_materialized(&value, id)?;
-            return Ok(Evaluated {
-                value,
-                raw: RawEntries::Distinct,
-            });
+            return Ok(Evaluated::new(value, RawEntries::Distinct));
         }
         if value == base.value {
             self.check_receiver(&base, id)?;
@@ -446,12 +652,12 @@ impl<'a> Spec<'a> {
                 count = self.arith(CoreBinOp::Add, count, add, id)?;
             }
             self.check_count(count.clone(), id)?;
-            return Ok(Evaluated {
+            return Ok(Evaluated::new(
                 value,
-                raw: RawEntries::Exact(count),
-            });
+                RawEntries::Exact(count, base.repeats()),
+            ));
         }
-        if let RawEntries::Exact(n) = &base.raw {
+        if let RawEntries::Exact(n, _) = &base.raw {
             let empty = self.is_empty_set(&value, id)?;
             let before = self.set_count(&base.value, id)?;
             let after = self.set_count(&value, id)?;
@@ -468,13 +674,16 @@ impl<'a> Spec<'a> {
             let retained = self.select(empty, self.int(0)?, n.clone())?;
             let count = self.select(distinct, after, retained)?;
             self.check_count(count.clone(), id)?;
-            return Ok(Evaluated {
+            return Ok(Evaluated::new(
                 value,
-                raw: RawEntries::Exact(count),
-            });
+                RawEntries::Exact(count, base.repeats()),
+            ));
         }
         let bound = base.upper(self);
-        self.lists(bound, id)?;
+        self.check_room(&base, None, bound, id)?;
+        if base.few_repeats() {
+            return Ok(Evaluated::new(value, RawEntries::FewRepeats(bound)));
+        }
         Ok(Evaluated::bounded(value, bound))
     }
 
@@ -488,7 +697,7 @@ impl<'a> Spec<'a> {
             return self.check_count(n, id);
         }
         let bound = a.upper(self);
-        self.lists(bound, id)
+        self.check_room(a, None, bound, id)
     }
 
     /// A nonempty receiver grows by exactly the change in cardinality. An empty
@@ -502,12 +711,9 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let empty = self.is_empty_set(&a.value, id)?;
-        let distinct = matches!(a.raw, RawEntries::Distinct);
-        if distinct && !needs_count && matches!(b.raw, RawEntries::Distinct) {
-            return Ok(Evaluated {
-                value,
-                raw: RawEntries::Distinct,
-            });
+        let distinct = a.distinct();
+        if distinct && !needs_count && b.distinct() {
+            return Ok(Evaluated::new(value, RawEntries::Distinct));
         }
         let after = self.set_count(&value, id)?;
         let count = if distinct {
@@ -517,11 +723,8 @@ impl<'a> Spec<'a> {
                     Ok(s.bool(true))
                 })?;
             }
-            if static_bool(&empty) == Some(false) || matches!(b.raw, RawEntries::Distinct) {
-                return Ok(Evaluated {
-                    value,
-                    raw: RawEntries::Distinct,
-                });
+            if static_bool(&empty) == Some(false) || b.distinct() {
+                return Ok(Evaluated::new(value, RawEntries::Distinct));
             }
             after
         } else {
@@ -543,23 +746,27 @@ impl<'a> Spec<'a> {
             }
             self.arith(CoreBinOp::Add, raw, added, id)?
         };
+        let repeats = a.repeats().max(b.repeats());
         let raw = if static_bool(&empty) == Some(false) {
-            RawEntries::Exact(count)
+            RawEntries::Exact(count, repeats)
         } else if let Some(other) = b.exact(self, id)? {
-            RawEntries::Exact(self.select(empty, other, count)?)
+            RawEntries::Exact(self.select(empty, other, count)?, repeats)
         } else {
             RawEntries::Unknown
         };
-        Ok(Evaluated { value, raw })
+        Ok(Evaluated::new(value, raw))
     }
 
+    /// The members TLC lists for `set` to build another, which fails as a set operation does
+    /// where `set` is no set
     pub(super) fn set_count(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         match set {
             CoreVal::Static(c) => {
                 let n = self.set_members(c, id)?.len();
                 self.int(n)
             }
-            CoreVal::Dynamic(..) => self.cardinality(set.clone(), id),
+            CoreVal::Dynamic(_, Sort::Set(_)) => self.cardinality(set.clone(), id),
+            CoreVal::Dynamic(..) => self.on_arena(ArenaOp::SetSize, [set.clone()], id),
         }
     }
 

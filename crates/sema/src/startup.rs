@@ -55,8 +55,10 @@ impl<'a> IntoIterator for &'a StartupRegisters {
 pub enum ConstantForm {
     /// A Boolean, integer, string or model value
     Scalar,
-    /// A listed set of scalars, not an interval or a lazy set
+    /// A listed set of scalars, not an interval or a lazy set, with no repeated entry
     ScalarSet,
+    /// Every set in the value, at any depth, is listed with no repeated entry
+    Listed,
     /// No evidence about the form of the value or its parts
     Unknown,
 }

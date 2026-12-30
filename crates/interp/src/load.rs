@@ -17,7 +17,8 @@ use std::sync::Arc;
 use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_sema::PlanRefusal;
 use warpspec_sema::binding::{
-    BodySource, InitialBindings, LookupSite, Meaning, Resolution, Source, TableId, WrittenOpId,
+    BodySource, DeclKind, InitialBindings, LookupSite, Meaning, Resolution, Source, TableId,
+    WrittenOpId,
 };
 use warpspec_sema::hir::{BuiltinId, ConstId, NameTable, OpId};
 use warpspec_sema::overrides::JavaOverride;
@@ -28,8 +29,8 @@ use warpspec_syntax::lower::{self, Ast, Def, Module, QualifiedName};
 use warpspec_syntax::resolved::DeclKey;
 
 use crate::check::Stop;
-use crate::error::Fault;
-use crate::value::{Budget, Interner, Value};
+use crate::error::{Fault, R};
+use crate::value::{Budget, Interner, Value, holds_unsorted};
 
 mod action_split;
 mod apart;
@@ -349,28 +350,38 @@ impl<'a> Loader<'a> {
         Ok(l)
     }
 
-    fn cfg_value(&self, v: &cfg::Value) -> L<Value> {
+    /// The value `v` writes, as TLC keeps it for `holder`
+    fn cfg_value(&self, v: &cfg::Value, holder: DeclKind) -> L<Value> {
+        let parts = |xs: &[cfg::Value]| {
+            xs.iter()
+                .map(|x| self.cfg_value(x, holder))
+                .collect::<L<Vec<_>>>()
+        };
         Ok(match v {
             cfg::Value::Int(n) => Value::Int(*n),
             cfg::Value::Str(s) => Value::Str(self.interner.atom(s)),
             cfg::Value::Bool(b) => Value::Bool(*b),
             cfg::Value::Model(m) => Value::Model(self.interner.atom(m)),
-            cfg::Value::Set(xs) => Value::set(
-                xs.iter()
-                    .map(|x| self.cfg_value(x))
-                    .collect::<L<Vec<_>>>()?,
-                self.cfg_budget,
-                false,
-            )
+            cfg::Value::Set(xs) => match holder {
+                DeclKind::Constant => Value::set(parts(xs)?, self.cfg_budget, false),
+                DeclKind::Definition => self.written_set(parts(xs)?),
+            }
             .map_err(value_err)?,
-            cfg::Value::Tuple(xs) => Value::seq(
-                xs.iter()
-                    .map(|x| self.cfg_value(x))
-                    .collect::<L<Vec<_>>>()?,
-                self.cfg_budget,
-            )
-            .map_err(value_err)?,
+            cfg::Value::Tuple(xs) => Value::seq(parts(xs)?, self.cfg_budget).map_err(value_err)?,
         })
+    }
+
+    /// The set a cfg gives a definition: listed where its entries are distinct, and otherwise
+    /// every entry as written, which TLC sorts only where something first reads their order
+    fn written_set(&self, entries: Vec<Value>) -> R<Value> {
+        // comparing an entry would normalize the sets in it
+        if !entries.iter().any(holds_unsorted)
+            && let Ok(Value::Set(listed)) = Value::set(entries.clone(), self.cfg_budget, false)
+            && listed.len() == entries.len()
+        {
+            return Ok(Value::Set(listed));
+        }
+        Value::enumeration(entries, self.cfg_budget)
     }
 
     /// What TLC's root table (`defns`) holds for the name `n` a cfg field gives: the plan's

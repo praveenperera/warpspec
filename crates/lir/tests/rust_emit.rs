@@ -11,7 +11,6 @@ use std::process::Command;
 #[path = "../../../tests/support/pipeline.rs"]
 mod pipeline;
 use fixtures::{module, probe};
-use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
 use warpspec_lir::build::{ModuleBuilder, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
@@ -247,13 +246,6 @@ fn every_checked_in_model_emits_warning_free_rust() {
                                     "{name}: verify must refuse pruned_checks=true, pruned_lowered=false"
                                 ));
                             }
-                            fixtures::try_module(name).map(Into::into)
-                        }
-                        // with no bound from its invariants this probe's layout passes the size
-                        // limit, so only its verdict is emitted
-                        Err(LowerError::Declined(DeclineReason::UnsupportedFeature { .. }))
-                            if name == "lm_n4c3" =>
-                        {
                             fixtures::try_module(name).map(Into::into)
                         }
                         probe => probe,

@@ -33,6 +33,7 @@ use crate::load::{FrozenProgram, Program};
 use crate::snapshot::{FrozenPermutation, FrozenSemanticStore};
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
+    holds_unsorted,
 };
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, IdSpace};
 use warpspec_tlc_value::order::{self, Order};
@@ -55,6 +56,11 @@ pub(crate) fn can_parallelize(
 ) -> bool {
     let prog = m.prog;
     if prog.workers <= 1 || prog.possible || prog.uses_trace || prog.uses_pick_successor {
+        return false;
+    }
+    // TLC sorts such a constant in place where the search first reads its order, and every
+    // later state meets it sorted
+    if prog.consts.iter().any(holds_unsorted) {
         return false;
     }
     // every liveness graph needs ordered expansion, including safety tableaux

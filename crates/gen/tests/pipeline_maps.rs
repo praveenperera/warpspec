@@ -348,7 +348,35 @@ fn bag_sum_doubles_the_count_and_difference_removes_the_key() {
     }
 }
 
-/// An unplanned Bags operator or recursive SubBag stops the step that reaches it by name
+/// `SubBag` recurses once per key, so a bag of few possible values bounds it
+#[test]
+fn sub_bags_of_a_bounded_bag_match_tlc() {
+    let body = format!(
+        "{}\nInv == SubBag(b) = {{<<>>, <<1>>}}",
+        bag_step("(IF SubBag(b) # {} THEN b ELSE b)")
+    );
+    let package = compile(&body, "INVARIANT Inv\n", CPU).unwrap();
+    let model = package.lir().unwrap();
+    let jit = CompiledModel::compile(model).unwrap();
+    assert_eq!(jit.invariants_hold(&model.meta.init), 0);
+    let mut out = StateBuf::new(jit.words());
+    assert_eq!(jit.successors(&model.meta.init, &mut out), 1);
+    let successor = out.states().next().unwrap();
+    assert_eq!(
+        package.layout().try_decode_var(successor, 1),
+        Ok(Val::Int(1))
+    );
+    assert_eq!(jit.invariants_hold(successor), 0);
+}
+
+/// Lets the step of [`bag_step`] run forever, so nothing bounds what it builds
+fn open_ended(body: &str) -> String {
+    body.replace("n < 1", "TRUE")
+        .replace("n' = 1", "n' = n + 1")
+}
+
+/// An unplanned Bags operator or an unbounded recursion stops the step that reaches it by name,
+/// and `SubBag` of a bag nothing bounds declines the model
 #[test]
 fn bag_operators_without_a_plan_stop_by_name() {
     for (e, op) in [
@@ -359,8 +387,20 @@ fn bag_operators_without_a_plan_stop_by_name() {
         let traps = trapped(&bag_step(e));
         assert!(traps.contains(op), "{e}: {traps}");
     }
-    let traps = trapped(&bag_step("(IF SubBag(b) # {} THEN b ELSE b)"));
+    let counted = format!(
+        "RECURSIVE Down(_)\nDown(k) == IF k = 0 THEN 0 ELSE Down(k - 1)\n{}",
+        bag_step("(IF Down(n) = 0 THEN b ELSE b)")
+    );
+    let traps = trapped(&open_ended(&counted));
     assert!(traps.contains("unbounded recursion"), "{traps}");
+    let growing = open_ended(&bag_step(
+        "(IF SubBag(b) # {} THEN b (+) SetToBag({n}) ELSE b)",
+    ));
+    let reason = declined(&growing, "", CPU);
+    assert!(
+        matches!(&reason, DeclineReason::UnsupportedFeature { .. }),
+        "{reason:?}"
+    );
     compile(&bag_step("(IF BagToSet(b) = {1} THEN b ELSE b)"), "", CPU).unwrap();
 }
 

@@ -2392,6 +2392,16 @@ impl<'m> Ctx<'m> {
         match (&left, &right) {
             (Rep::Mask(_), Rep::Members(..)) if fits(b, &left)? => Ok(left),
             (Rep::Members(..), Rep::Mask(_)) if fits(a, &right)? => Ok(right),
+            _ => self.common_rep((&sorts::of(a), left), (&sorts::of(b), right)),
+        }
+    }
+
+    /// A register form that holds both values. One of no sort, such as a member of the empty
+    /// sequence, never exists, so its padding takes the form of the other
+    fn common_rep(&self, (a, left): (&Sort, Rep), (b, right): (&Sort, Rep)) -> LR<Rep> {
+        match (a, b) {
+            (Sort::Bottom, _) => Ok(right),
+            (_, Sort::Bottom) => Ok(left),
             _ => meet_rep(self.u(), self.l.tree, left, right),
         }
     }
@@ -2841,7 +2851,7 @@ impl<'m> Ctx<'m> {
                         }
                         Rep::Seq(e, spec) => {
                             if spec.cap == 0 {
-                                return self.l.no("Head of a sequence that holds no element");
+                                return self.no_part(b, rep);
                             }
                             // the check before it rules out the empty sequence
                             let sv = self.operand_in(b, v, &vrep)?;
@@ -2935,7 +2945,7 @@ impl<'m> Ctx<'m> {
                         }
                         Rep::Seq(e, spec) => {
                             if spec.cap == 0 {
-                                return self.l.no("Tail of a sequence that holds no element");
+                                return self.no_part(b, rep);
                             }
                             let sv = self.operand_in(b, v, &vrep)?;
                             let tailed = if let Some(id) = spec.pack {
@@ -3770,18 +3780,19 @@ impl<'m> Ctx<'m> {
                     return Ok(mask::has(&r, self.operand(y, &r)?, &at)?);
                 }
                 if let Rep::Members(e, _) = &r {
-                    let cmp = meet_rep(self.u(), self.l.tree, self.rep_of(x)?, (**e).clone())?;
+                    let elem_sort = if let Sort::Set(es) = sorts::of(y) {
+                        *es
+                    } else {
+                        Sort::Dynamic
+                    };
+                    let held = (&elem_sort, (**e).clone());
+                    let cmp = self.common_rep((&sorts::of(x), self.rep_of(x)?), held)?;
                     let item = self.operand_in(b, x, &cmp)?;
                     let sv = self.operand_in(b, y, &r)?;
                     let set = b.let_val("haystack", sv)?;
                     if cmp == **e {
                         return self.contains(b, &set, &item, e);
                     }
-                    let elem_sort = if let Sort::Set(es) = sorts::of(y) {
-                        *es
-                    } else {
-                        Sort::Dynamic
-                    };
                     let found = b.let_val("found", StagedVal::bool(false))?;
                     carry(|held| {
                         b.for_range_val("j", u64v(0), set.get().field(0)?, |b, j| {
@@ -3943,11 +3954,7 @@ impl<'m> Ctx<'m> {
                     return self.l.no("a function's value in another form");
                 }
                 if self.u().keys(*kind).is_empty() {
-                    // verify_core precedes every Apply with a domain check that always fails
-                    // for an empty domain; emit an evaluation fault here too so this dead
-                    // branch can never fabricate a zero if reached directly
-                    self.fail_kind(b, FaultKind::new(FaultCause::EvalError, FaultStage::Next))?;
-                    return Ok(rep.zero(u)?);
+                    return self.no_part(b, rep);
                 }
                 let (_, idx) = self.key_position(b, k, *kind)?;
                 Ok(fv.field(1)?.index(idx)?)
@@ -3983,7 +3990,7 @@ impl<'m> Ctx<'m> {
             },
             Rep::Seq(e, spec) => {
                 if spec.cap == 0 {
-                    return self.l.no("indexing a sequence that holds no element");
+                    return self.no_part(b, rep);
                 }
                 if **e != *rep {
                     return self.l.no("a sequence's element in another form");
@@ -4062,6 +4069,14 @@ impl<'m> Ctx<'m> {
                 .l
                 .no("an application of a value that is no represented function"),
         }
+    }
+
+    /// Reads a part of a function or sequence whose form holds none. The specializer checks
+    /// the domain or the length before every such read, and that check always fails here, so
+    /// this dead branch stops the walk rather than give a zero for a part that does not exist
+    fn no_part(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep) -> LR<StagedVal> {
+        self.fail(b, None)?;
+        Ok(rep.zero(self.u())?)
     }
 
     /// The string universe's rank of a record field's name, which a key held as a string

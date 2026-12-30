@@ -193,19 +193,27 @@ pub(crate) struct FrozenSemanticStore {
     had_effects: bool,
 }
 
-/// The loader installs enumerations in value slots, but operator replacements are
-/// calls whose memos can canonicalize to the same set without having its form
+/// The form of a cfg value, whose repeated entries the loader keeps apart from a listed set
 fn constant_form(value: &Value) -> ConstantForm {
-    let scalar = |v: &Value| {
-        matches!(
-            v,
-            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
-        )
-    };
     match value {
-        v if scalar(v) => ConstantForm::Scalar,
-        Value::Set(xs) if xs.iter().all(scalar) => ConstantForm::ScalarSet,
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => ConstantForm::Scalar,
+        Value::Set(xs) if xs.iter().all(|x| constant_form(x) == ConstantForm::Scalar) => {
+            ConstantForm::ScalarSet
+        }
+        _ if lists_every_set(value) => ConstantForm::Listed,
         _ => ConstantForm::Unknown,
+    }
+}
+
+fn lists_every_set(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(lists_every_set),
+        Value::Rec(fs, _) => fs.iter().all(|(_, x)| lists_every_set(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .all(|(k, x)| lists_every_set(k) && lists_every_set(x)),
+        Value::Lazy(_) | Value::LazyFun(_) => false,
     }
 }
 

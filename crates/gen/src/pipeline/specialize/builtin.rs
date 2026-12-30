@@ -20,6 +20,7 @@ use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
 use super::bags::Combine;
+use super::entries::{Evaluated, Repeats};
 use super::env::{Bound, Env};
 use super::value::{Demand, SEQ_ROOM, all_static, comparable};
 use super::varying::ModelTypes;
@@ -49,6 +50,25 @@ struct FoldBody<'a> {
     body: &'a Expr,
     outer: Env<'a>,
     id: ExprId,
+    /// The repeats in each set the fold hands `body`
+    items: Repeats,
+    /// Whether TLC enumerates each of them
+    enumerated: bool,
+}
+
+/// What every value of a fold's accumulator is
+struct Held {
+    sort: Sort,
+    shape: ShapeId,
+    repeats: Repeats,
+    reduces: bool,
+}
+
+impl Held {
+    /// The accumulator `value` as a step reads it
+    fn entries(&self, value: CoreVal) -> Evaluated {
+        self.repeats.of(value).reducible(self.reduces)
+    }
 }
 
 impl<'a> Spec<'a> {
@@ -70,8 +90,7 @@ impl<'a> Spec<'a> {
             } else if let B::BagMethod(check) = b {
                 unplanned(bag_method(check))
             } else {
-                let forms: Vec<_> = args.iter().map(|a| operand_form(&a.kind)).collect();
-                format!("{b:?} at {:?} in {:?} ({forms:?})", e.id(), st.mode)
+                format!("the operator {b:?}")
             };
             Halt::Decline(super::Doubt {
                 trap: Some((TrapReason::UnsupportedBuiltin, id)),
@@ -79,7 +98,9 @@ impl<'a> Spec<'a> {
             })
         };
         if let Some(method) = FoldMethod::of(b) {
-            return self.fold(method, args, env, st, e.id());
+            return self
+                .fold(method, args, env, st, e.id())
+                .map(|folded| folded.value);
         }
         if let (B::SelectSeq, [seq, test]) = (b, args) {
             return self.select_sequence(seq, test, env, st, id);
@@ -217,31 +238,7 @@ impl<'a> Spec<'a> {
                 v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
                 CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
             },
-            B::BigUnion => match arg(0) {
-                CoreVal::Static(s) => {
-                    let listed = members(&s).and_then(|sets| {
-                        sets.iter()
-                            .try_fold(0u64, |n, x| Some(n + members(x)?.len() as u64))
-                    });
-                    self.lists(listed.map(|n| n.max(self.entries)), id)?;
-                    let r = ops::big_union::<_, OpError>(self.tree, &s);
-                    self.op(r, id).map(CoreVal::Static)
-                }
-                v @ CoreVal::Dynamic(_, Sort::Set(_))
-                    if matches!(sorts::elem(&sorts::of(&v)), Sort::Set(_)) =>
-                {
-                    let shape = self.shape(&v);
-                    let member = self.shapes.elem(shape);
-                    let listed = (self.capacity(shape))
-                        .zip(self.capacity(member))
-                        .and_then(|(n, m)| u64::from(n).checked_mul(u64::from(m)));
-                    self.lists(listed.map(|n| n.max(self.entries)), id)?;
-                    let sort = sorts::elem(&sorts::of(&v));
-                    self.produce(SetSource::Flatten(v), sort, id)
-                }
-                v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_union(v, id),
-                CoreVal::Dynamic(..) => unsupported("UNION of a value other than a set of sets"),
-            },
+            B::BigUnion => self.big_union(arg(0), id).map(|(v, _)| v),
             B::Domain => self.domain(arg(0), id),
             B::Cardinality => match arg(0) {
                 CoreVal::Static(s) => {
@@ -920,26 +917,74 @@ impl<'a> Spec<'a> {
         )
     }
 
+    /// `UNION sets`, which lists every member of each set in `sets`
+    pub(super) fn union_of(
+        &mut self,
+        sets: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let v = self.union_operand(sets, env, st)?;
+        let enumerated = self.form_scope(st).enumerated(self.input, sets, env);
+        let (value, listed) = self.big_union(v, id)?;
+        // TLC normalizes an enumerated set before it walks it, and a lazy one repeats members
+        Ok(Evaluated::bounded(value, listed.filter(|_| enumerated)).reducible(enumerated))
+    }
+
+    /// `UNION v`, with the most entries TLC lists for it where it normalized `v` and each set
+    /// in it
+    fn big_union(&mut self, v: CoreVal, id: Option<ExprId>) -> R<(CoreVal, Option<u64>)> {
+        match v {
+            CoreVal::Static(s) => {
+                let listed = members(&s).and_then(|sets| {
+                    sets.iter()
+                        .try_fold(0u64, |n, x| Some(n + members(x)?.len() as u64))
+                });
+                self.lists(listed.map(|n| n.max(self.entries)), id)?;
+                let r = ops::big_union::<_, OpError>(self.tree, &s);
+                Ok((CoreVal::Static(self.op(r, id)?), listed))
+            }
+            v @ CoreVal::Dynamic(_, Sort::Set(_))
+                if matches!(sorts::elem(&sorts::of(&v)), Sort::Set(_)) =>
+            {
+                let shape = self.shape(&v);
+                let member = self.shapes.elem(shape);
+                let listed = (self.capacity(shape))
+                    .zip(self.capacity(member))
+                    .and_then(|(n, m)| u64::from(n).checked_mul(u64::from(m)));
+                self.lists(listed.map(|n| n.max(self.entries)), id)?;
+                let sort = sorts::elem(&sorts::of(&v));
+                Ok((self.produce(SetSource::Flatten(v), sort, id)?, listed))
+            }
+            v @ CoreVal::Dynamic(_, Sort::Dynamic) => Ok((self.whole_union(v, id)?, None)),
+            CoreVal::Dynamic(..) => unsupported("UNION of a value other than a set of sets"),
+        }
+    }
+
     /// Bind the Java operands exactly once, including arguments the body never reads
-    fn fold(
+    pub(super) fn fold(
         &mut self,
         method: FoldMethod,
         args: &'a [Expr],
         env: &Env<'a>,
         st: &St,
         site: ExprId,
-    ) -> R<CoreVal> {
+    ) -> R<Evaluated> {
         let id = Some(site);
         let [op, rest @ ..] = args else {
             return unsupported("a fold without an operator");
         };
         let values = rest
             .iter()
-            .map(|a| self.value(a, env, st))
+            .map(|a| self.operand(a, env, st))
             .collect::<R<Vec<_>>>()?;
-        let Some((seed, input, keys)) = method.operands(&values) else {
+        let (Some((base, input, keys)), Some((_, source, _))) =
+            (method.operands(&values), method.operands(rest))
+        else {
             return unsupported("invalid fold arity");
         };
+        let (seed, input, keys) = (&base.value, &input.value, keys.map(|k| &k.value));
         let c = self.callable(op, env)?;
         let (body, outer, literal) = self.method_operand(c);
         if literal {
@@ -1008,7 +1053,7 @@ impl<'a> Spec<'a> {
             (_, None) => self.domain(input.clone(), id)?,
         };
         if self.most(&domain) == Some(0) {
-            return Ok(seed.clone());
+            return Ok(base.clone());
         }
         if let (FoldMethod::Bag, [_, bag]) = (method, rest)
             && !over_interval(
@@ -1031,6 +1076,10 @@ impl<'a> Spec<'a> {
             body,
             outer,
             id: site,
+            items: self.part_repeats(source, env, st),
+            // the keys of a function are not part of what its enumerated form tells of
+            enumerated: method != FoldMethod::Bag
+                && self.form_scope(st).enumerated(self.input, source, env),
         };
         // Init has no run-time locals. Static keys also let numbered effects and
         // heterogeneous record fields use their ordinary straight-line paths
@@ -1044,7 +1093,7 @@ impl<'a> Spec<'a> {
             if method.reverse() {
                 keys.reverse();
             }
-            let mut acc = seed.clone();
+            let mut acc = base.clone();
             for k in keys {
                 let k = CoreVal::Static(k);
                 if method == FoldMethod::Bag {
@@ -1073,7 +1122,7 @@ impl<'a> Spec<'a> {
         let plan = FoldSource::Members(IterPlan {
             bounds: vec![bound],
         });
-        self.fold_loop(seed.clone(), plan, id, |s, acc| {
+        self.fold_steps(base.clone(), plan, id, |s, acc| {
             let mut k = key.clone();
             if method.reverse() {
                 let len = s.length(input, id)?;
@@ -1087,7 +1136,7 @@ impl<'a> Spec<'a> {
                     "Invalid FoldBag multiplicity".into(),
                     id,
                 );
-                s.fold_loop(acc, FoldSource::Copies { count, invalid }, id, |s, acc| {
+                s.fold_steps(acc, FoldSource::Copies { count, invalid }, id, |s, acc| {
                     s.fold_call(&step, st, acc, k.clone())
                 })
             } else {
@@ -1195,18 +1244,18 @@ impl<'a> Spec<'a> {
         &mut self,
         step: &FoldBody<'a>,
         st: &St,
-        acc: CoreVal,
+        acc: Evaluated,
         item: CoreVal,
-    ) -> R<CoreVal> {
+    ) -> R<Evaluated> {
+        let item = step.items.of(item).reducible(step.enumerated);
         let inner = self.push_env(
             &step.outer,
-            step.method.arguments(Bound::value(acc), Bound::value(item)),
+            step.method.arguments(Bound::Val(acc), Bound::Val(item)),
         );
-        self.callback(|s| s.unfold(|s| s.value(step.body, &inner, st)))
+        self.callback(|s| s.unfold(|s| s.operand(step.body, &inner, st)))
     }
 
-    /// A fold whose body `f` runs per member of `source`. The body is specialized on wider
-    /// accumulators until it gives back no more than it took
+    /// [`Spec::fold_steps`] of an accumulator whose entries no reader counts
     pub(super) fn fold_loop(
         &mut self,
         seed: CoreVal,
@@ -1214,34 +1263,68 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         f: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
-        let mut held = self.shape(&seed);
-        let mut sort = sorts::of(&seed);
-        for round in 0..FOLD_ROUNDS {
+        let folded = self.fold_steps(seed.into(), source, id, |s, acc| {
+            f(s, acc.value).map(Evaluated::from)
+        })?;
+        Ok(folded.value)
+    }
+
+    /// A fold whose body `f` runs per member of `source`. The body is specialized on wider
+    /// accumulators, and on ones that may repeat more entries, until it gives back no more than
+    /// it took
+    fn fold_steps(
+        &mut self,
+        seed: Evaluated,
+        source: FoldSource,
+        id: Option<ExprId>,
+        f: impl Fn(&mut Self, Evaluated) -> R<Evaluated>,
+    ) -> R<Evaluated> {
+        let mut held = Held {
+            repeats: seed.repeats(),
+            reduces: seed.reduces,
+            sort: sorts::of(&seed.value),
+            shape: self.shape(&seed.value),
+        };
+        let mut round = 0;
+        while round < FOLD_ROUNDS {
             let next = self.trial(|s| {
-                let acc = CoreVal::Dynamic(s.temp(sort.clone(), held), sort.clone());
-                let v = s.looped(|s| f(s, acc))?;
-                Ok((s.shape(&v), sorts::of(&v)))
+                let acc =
+                    CoreVal::Dynamic(s.temp(held.sort.clone(), held.shape), held.sort.clone());
+                let v = s.looped(|s| f(s, held.entries(acc)))?;
+                Ok((
+                    s.shape(&v.value),
+                    sorts::of(&v.value),
+                    v.repeats(),
+                    v.reduces,
+                ))
             });
-            let (shape, given): (ShapeId, Sort) = match next {
+            let (shape, given, repeats, reduces): (ShapeId, Sort, Repeats, bool) = match next {
                 Ok(next) => next,
                 // a body that always fails gives the accumulator nothing
-                Err(Halt::Fails(_)) => (Shapes::BOTTOM, Sort::Bottom),
+                Err(Halt::Fails(_)) => (Shapes::BOTTOM, Sort::Bottom, Repeats::None, true),
                 Err(h) => return Err(h),
             };
-            let wider = sorts::join(&sort, &given);
+            let wider = sorts::join(&held.sort, &given);
             if sorts::has_dynamic(&wider) && !self.has_arena() {
                 return unsupported("a fold whose accumulator has values of different shapes");
             }
-            let joined = self.shapes.join(held, shape);
-            if joined == held && wider == sort {
-                return self.settled_fold(seed, (sort, held), source, f);
+            let joined = self.shapes.join(held.shape, shape);
+            let grown = joined != held.shape || wider != held.sort;
+            if !grown && repeats <= held.repeats && reduces >= held.reduces {
+                return self.settled_fold(seed.value, held, source, f);
             }
-            sort = wider;
+            held.repeats = held.repeats.max(repeats);
+            held.reduces &= reduces;
+            if !grown {
+                continue;
+            }
+            held.sort = wider;
             // an accumulator that keeps growing is bounded only by its register
-            held = match round + 2 < FOLD_ROUNDS {
+            held.shape = match round + 2 < FOLD_ROUNDS {
                 true => joined,
-                false => self.shapes.widen(held, joined, &[]),
+                false => self.shapes.widen(held.shape, joined, &[]),
             };
+            round += 1;
         }
         super::too_large("a fold's accumulator", None, id)
     }
@@ -1249,21 +1332,24 @@ impl<'a> Spec<'a> {
     fn settled_fold(
         &mut self,
         seed: CoreVal,
-        (sort, shape): (Sort, ShapeId),
+        held: Held,
         source: FoldSource,
-        f: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
-    ) -> R<CoreVal> {
+        f: impl Fn(&mut Self, Evaluated) -> R<Evaluated>,
+    ) -> R<Evaluated> {
+        let sort = held.sort.clone();
         let seed = self.convert(seed, &sort, None);
-        let acc = self.temp(sort.clone(), shape);
+        let acc = self.temp(sort.clone(), held.shape);
         let value = CoreVal::Dynamic(acc, sort.clone());
+        let mut kept = true;
         let body = self.looped(|s| {
             s.block(|s| {
-                let v = f(s, value.clone())?;
-                Ok(s.convert(v, &sort, None))
+                let v = f(s, held.entries(value.clone()))?;
+                kept = v.repeats() <= held.repeats && v.reduces >= held.reduces;
+                Ok(s.convert(v.value, &sort, None))
             })
         })?;
         if let End::Yield(v) = &body.end
-            && sorts::join(&sorts::of(v), &sort) != sort
+            && (sorts::join(&sorts::of(v), &sort) != sort || !kept)
         {
             return unsupported("a fold body wider than its accumulator");
         }
@@ -1272,7 +1358,7 @@ impl<'a> Spec<'a> {
             plan: FoldPlan::Value { sort, seed, source },
             body,
         });
-        Ok(value)
+        Ok(held.entries(value))
     }
 
     /// Declines printing a value holding a set: TLC prints a set in the form its Java value
@@ -2067,52 +2153,6 @@ impl<'a> Spec<'a> {
                 }
             },
         }
-    }
-}
-
-fn operand_form(kind: &ExprKind) -> &'static str {
-    match kind {
-        ExprKind::Lit(_) => "literal",
-        ExprKind::Const(_) => "constant",
-        ExprKind::Var(_) => "variable",
-        ExprKind::Prime(_) | ExprKind::Primed(_) => "primed",
-        ExprKind::Local(_) => "local",
-        ExprKind::Tuple(_) => "tuple",
-        ExprKind::Record(_) => "record",
-        ExprKind::SetEnum(_)
-        | ExprKind::SetMap(..)
-        | ExprKind::SetFilter(..)
-        | ExprKind::Product(_)
-        | ExprKind::RecordSet(_)
-        | ExprKind::FuncSet(..) => "set",
-        ExprKind::Lambda(_) | ExprKind::OpRef(_) => "operator",
-        ExprKind::FuncCons(..) => "function",
-        ExprKind::App(..) => "application",
-        ExprKind::Builtin(..) | ExprKind::Call(..) | ExprKind::CallLocal(..) => "call",
-        ExprKind::Field(..) => "field",
-        ExprKind::Except(..) => "update",
-        ExprKind::If(..) | ExprKind::Case(..) => "conditional",
-        ExprKind::Let(..) => "let",
-        ExprKind::Quant(..) | ExprKind::Choose(..) => "binder",
-        ExprKind::EvalError(_)
-        | ExprKind::Unsupported(_)
-        | ExprKind::Label(_)
-        | ExprKind::Fresh(_)
-        | ExprKind::And(_)
-        | ExprKind::Or(_)
-        | ExprKind::Not(_)
-        | ExprKind::Implies(..)
-        | ExprKind::Equiv(..)
-        | ExprKind::Eq(..)
-        | ExprKind::Neq(..)
-        | ExprKind::In(..)
-        | ExprKind::NotIn(..)
-        | ExprKind::Unchanged(_)
-        | ExprKind::SquareAct(..)
-        | ExprKind::AngleAct(..)
-        | ExprKind::Compose(..)
-        | ExprKind::Enabled(_)
-        | ExprKind::Temporal(..) => "expression",
     }
 }
 

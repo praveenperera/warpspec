@@ -17,13 +17,13 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::builtin::Replay;
 use warpspec_sema::evaluation::{Constructor, Entry, FunctionTarget, OperatorSource};
 use warpspec_sema::hir::{
-    Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
+    Bind, BuiltinId, ConstId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
 };
 use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
 
 use super::apply::Constructor as Lambda;
-use super::entries::{Evaluated, RawEntries};
+use super::entries::{Evaluated, RawEntries, Repeats};
 use super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, Source, lookup,
 };
@@ -35,8 +35,8 @@ use super::{
     model_member, sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::analysis::{
-    Application, ExceptUpdate, FuncKind, GraphKeys, LazyForm, OperatorCall, SetClass, ShapeId,
-    application,
+    Application, ExceptUpdate, FoldMethod, FuncKind, GraphKeys, LazyForm, OperatorCall, SetClass,
+    ShapeId, application,
 };
 use crate::pipeline::core_ir::{
     Action, ArenaOp, Block, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, EffectPhase,
@@ -172,7 +172,6 @@ impl<'a> Spec<'a> {
         d: Demand,
     ) -> R<Evaluated> {
         self.charge(1)?;
-        let id = Some(e.id());
         // a conditional or local call can hide a set that enumerates repeats until after the
         // stream has requested a single value, where its repeats can no longer be represented
         if matches!(d, Demand::Assignment)
@@ -190,8 +189,8 @@ impl<'a> Spec<'a> {
         {
             return unsupported("a lazy set that may repeat members inside an assignment value");
         }
-        let mut raw = RawEntries::Unknown;
-        let v = match &e.kind {
+        let id = Some(e.id());
+        let made = match &e.kind {
             // forms whose arms or body take the demand
             ExprKind::Label(x) => return self.evaluated(x, env, st, d),
             ExprKind::Let(g, body) => {
@@ -210,212 +209,274 @@ impl<'a> Spec<'a> {
                 return self.case(arms, other.as_deref(), env, st, e, d);
             }
             ExprKind::Local(slot) => return self.local(*slot, env, st, d),
-            ExprKind::Call(..)
-            | ExprKind::CallLocal(..)
-            | ExprKind::App(..)
-            | ExprKind::Builtin(..) => match application(self.input, e, Entry::Value)? {
-                Application::Kept(v) => CoreVal::Static(v.clone()),
-                Application::Function(f, args) => match self.selected_constructor(f, env, st)? {
-                    Some(c) => {
-                        let entry =
-                            self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
-                        return self
-                            .entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d));
-                    }
-                    None => self.applied(f, args, env, st, id)?,
-                },
-                Application::KeptDomain {
-                    op,
-                    owner,
-                    key,
-                    body,
-                } => {
-                    let entry = self.kept_entry((op, owner), key, body, env, st, id)?;
-                    return self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d));
-                }
-                Application::Operator(OperatorCall::Global(op, args)) => {
-                    return self.call(&Callable::Global(op), args, env, st, d);
-                }
-                Application::Operator(OperatorCall::Local(slot, args)) => {
-                    return self.call_local(slot, args, env, st, d);
-                }
-                Application::Builtin(
-                    op @ (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus),
-                    [a, b],
-                ) => {
-                    let result = self.combine_sets(op, [a, b], env, st, id)?;
-                    raw = result.raw;
-                    result.value
-                }
-                // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
-                Application::Builtin(b, args) if b.facts().replay() == Replay::ReadRegister => self
-                    .raising(self.raising.caught().source_demoted(), |s| {
-                        s.builtin(b, args, env, st, e)
-                    })?,
-                Application::Builtin(b, args) => self.builtin(b, args, env, st, e)?,
-                Application::Walk | Application::Predicate | Application::Value => {
-                    return unsupported("a call with no value entry");
-                }
-            },
-            // values
-            ExprKind::Lit(Literal::Bool(b)) => self.bool(*b),
-            ExprKind::Lit(Literal::Int(i)) => match i32::try_from(*i) {
-                Ok(i) => CoreVal::Static(self.tree.int(i)),
-                Err(_) => return Err(DeclineReason::IntegerWidth.into()),
-            },
-            ExprKind::Lit(Literal::Str(n)) => CoreVal::Static(self.string(*n)?),
-            ExprKind::Const(c) => match self.input.startup.cfg.get(c.index()) {
-                Some(Ok(v)) => CoreVal::Static(v.clone()),
-                Some(Err(err)) => {
-                    return Err(admission(self.input.program.const_name(*c).into(), err));
-                }
-                None => return unsupported("a constant startup did not compute"),
-            },
-            ExprKind::EvalError(msg) => {
-                return self.fail(FaultCause::EvalError, msg.to_string(), id);
-            }
-            ExprKind::Unsupported(why) => return unsupported(why.to_string()),
-            ExprKind::Var(v) => self.read_var(*v, st, e)?,
-            ExprKind::Primed(v) => self.read_primed(*v, st, e)?,
             ExprKind::Prime(x) => {
                 let next = st.successor()?;
                 return self.evaluated(x, env, &next, d);
             }
-            ExprKind::And(xs) => self.junction(true, xs, env, st)?,
-            ExprKind::Or(xs) => self.junction(false, xs, env, st)?,
-            ExprKind::Not(x) => {
-                let v = self.truth(x, env, st, "a negation")?;
-                self.not(v)
+            ExprKind::Call(..)
+            | ExprKind::CallLocal(..)
+            | ExprKind::App(..)
+            | ExprKind::Builtin(..) => return self.application_value(e, env, st, d),
+            // an ENABLED's witness holds the variables it primes apart after the state's own
+            ExprKind::Fresh(f)
+                if matches!(st.mode, Mode::Primed | Mode::WitnessPrime)
+                    && (f.slot as usize) < st.primed.len() =>
+            {
+                self.assigned(VarId::from_index(f.slot as usize), st, e)
             }
-            ExprKind::Implies(a, b) => {
-                let a = self.truth(a, env, st, "an implication")?;
-                let na = self.not(a);
-                self.short(false, na, |s| s.truth(b, env, st, "an implication"))?
-            }
-            ExprKind::Equiv(a, b) => {
-                // TLC evaluates both operands before checking either is a Boolean
-                let entries = self.entries;
-                let va = self.value(a, env, st)?;
-                let vb = self.value(b, env, st)?;
-                self.entries = entries;
-                let a = self.boolean(va, "an equivalence", Some(a.id()))?;
-                let b = self.boolean(vb, "an equivalence", Some(b.id()))?;
-                self.eq(a, b, id)?
-            }
-            ExprKind::Eq(a, b) => self.equal([a, b], env, st, id)?,
-            ExprKind::Neq(a, b) => {
-                let v = self.equal([a, b], env, st, id)?;
-                self.not(v)
-            }
-            ExprKind::In(x, s) => self.member_of(x, s, env, st)?,
-            ExprKind::NotIn(x, s) => {
-                let v = self.member_of(x, s, env, st)?;
-                self.not(v)
-            }
-            ExprKind::Quant(forall, binds, body) => self.quant(*forall, binds, body, env, st, e)?,
-            ExprKind::Choose(b, body) => self.choose(b, body, env, st, e)?,
-            ExprKind::SetEnum(xs) => {
-                let mut vs = Vec::with_capacity(xs.len());
-                for x in xs {
-                    vs.push(self.value(x, env, st)?);
-                }
-                self.members_compared(st, xs, &vs, env, id)?;
-                raw = RawEntries::Listed(vs.as_slice().into());
-                self.make_set(vs, id)?
-            }
+            ExprKind::Fresh(f) => return self.evaluated(&f.sub, env, st, d),
+            // sets whose entries their form tells of
+            ExprKind::SetEnum(xs) => return self.set_literal(xs, env, st, d, id),
             ExprKind::SetFilter(b, p) => {
-                raw = RawEntries::Distinct;
-                self.filter_value(b, p, env, st, e)?
+                return self
+                    .filter_value(b, p, env, st, e)
+                    .and_then(|v| self.demanded(Evaluated::new(v, RawEntries::Distinct), d, id));
             }
             ExprKind::SetMap(body, binds) => {
-                let result = self.map(body, binds, env, st, e)?;
-                raw = result.raw;
-                result.value
+                return self
+                    .map(body, binds, env, st, e)
+                    .and_then(|v| self.demanded(v.reducible(true), d, id));
             }
-            ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, e)?,
-            ExprKind::Tuple(xs) => {
-                let mut vs = Vec::with_capacity(xs.len());
-                for x in xs {
-                    vs.push(self.value(x, env, st)?);
-                }
-                // A literal is a TLC TupleValue, which visits pairs in position order.
+            // A literal is a TLC TupleValue, which visits pairs in position order.
+            ExprKind::Tuple(xs)
                 if let Demand::Injectivity(call) = d
-                    && vs.len() <= 16
-                {
-                    return self
-                        .pairwise_injective(&vs, Some(call))
-                        .map(Evaluated::from);
-                }
-                self.make_seq(vs, id)?
+                    && xs.len() <= 16 =>
+            {
+                return self.tuple_injective(xs, env, st, call);
             }
-            ExprKind::Record(fs) => {
-                let mut vs = Vec::with_capacity(fs.len());
-                for (n, x) in fs {
-                    vs.push((*n, self.value(x, env, st)?));
-                }
-                self.make_record(vs, id)?
+            ExprKind::RecordSet(fs) if let Demand::Injectivity(call) = d => {
+                return self
+                    .record_set_injective(fs, env, st, Some(call))
+                    .map(Evaluated::from);
             }
-            ExprKind::Except(f, ups) => self.except(f, ups, env, st, e)?,
-            ExprKind::Field(r, n) => {
-                let r = self.value(r, env, st)?;
-                let k = CoreVal::Static(self.string(*n)?);
-                self.apply(r, k, id)?
-            }
-            ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false)?,
-            ExprKind::RecordSet(fs) => {
-                if let Demand::Injectivity(call) = d {
-                    return self
-                        .record_set_injective(fs, env, st, Some(call))
-                        .map(Evaluated::from);
-                }
-                self.record_set(fs, id, env, st)?
-            }
-            ExprKind::Product(xs) => self.product_set(xs, id, env, st)?,
-            ExprKind::Unchanged(x) => self.unchanged_value(x, env, st)?,
-            ExprKind::SquareAct(a, v) => self.square(a, v, env, st)?,
-            ExprKind::AngleAct(a, v) => {
-                let a = self.truth(a, env, st, "an action")?;
-                self.short(true, a, |s| {
-                    let same = s.unchanged_value(v, env, st)?;
-                    Ok(s.not(same))
-                })?
-            }
-            ExprKind::Enabled(a) => match st.mode {
-                Mode::View if self.input.plan.symmetry.is_some() => {
-                    return unsupported("an ENABLED in a VIEW under SYMMETRY");
-                }
-                Mode::State | Mode::View | Mode::Atom | Mode::Edge => self.enabled(a, None, env)?,
-                Mode::Init
-                | Mode::Next
-                | Mode::Witness
-                | Mode::Candidate
-                | Mode::Step
-                | Mode::Primed
-                | Mode::WitnessPrime
-                | Mode::Post => {
-                    return unsupported("an ENABLED outside a predicate over a stored state");
-                }
-            },
-            // an ENABLED's witness holds the variables it primes apart after the state's own
-            ExprKind::Fresh(f) => match VarId::from_index(f.slot as usize) {
-                slot if matches!(st.mode, Mode::Primed | Mode::WitnessPrime)
-                    && slot.index() < st.primed.len() =>
-                {
-                    self.assigned(slot, st, e)?
-                }
-                _ => return self.evaluated(&f.sub, env, st, d),
-            },
+            // values
+            ExprKind::Lit(literal) => self.literal(literal),
+            ExprKind::Const(c) => self.constant(*c),
+            ExprKind::EvalError(msg) => self.fail(FaultCause::EvalError, msg.to_string(), id),
+            ExprKind::Unsupported(why) => unsupported(why.to_string()),
+            ExprKind::Var(v) => self.read_var(*v, st, e),
+            ExprKind::Primed(v) => self.read_primed(*v, st, e),
+            ExprKind::And(xs) => self.junction(true, xs, env, st),
+            ExprKind::Or(xs) => self.junction(false, xs, env, st),
+            ExprKind::Not(x) => self.truth(x, env, st, "a negation").map(|v| self.not(v)),
+            ExprKind::Implies(a, b) => self.implies(a, b, env, st),
+            ExprKind::Equiv(a, b) => self.equivalent(a, b, env, st, id),
+            ExprKind::Eq(a, b) => self.equal([a, b], env, st, id),
+            ExprKind::Neq(a, b) => self.equal([a, b], env, st, id).map(|v| self.not(v)),
+            ExprKind::In(x, s) => self.member_of(x, s, env, st),
+            ExprKind::NotIn(x, s) => self.member_of(x, s, env, st).map(|v| self.not(v)),
+            ExprKind::Quant(forall, binds, body) => self.quant(*forall, binds, body, env, st, e),
+            ExprKind::Choose(b, body) => self.choose(b, body, env, st, e),
+            ExprKind::FuncCons(binds, body) => self.func_cons(binds, body, env, st, e),
+            ExprKind::Tuple(xs) => self
+                .each_value(xs, env, st)
+                .and_then(|vs| self.make_seq(vs, id)),
+            ExprKind::Record(fs) => self.record(fs, env, st, id),
+            ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
+            ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
+            ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false),
+            ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st),
+            ExprKind::Product(xs) => self.product_set(xs, id, env, st),
+            ExprKind::Unchanged(x) => self.unchanged_value(x, env, st),
+            ExprKind::SquareAct(a, v) => self.square(a, v, env, st),
+            ExprKind::AngleAct(a, v) => self.angle(a, v, env, st),
+            ExprKind::Enabled(a) => self.enabled_value(a, env, st),
             ExprKind::Lambda(_)
             | ExprKind::OpRef(_)
             | ExprKind::Compose(..)
-            | ExprKind::Temporal(..) => {
-                return unsupported("an action-level or temporal form as a value");
+            | ExprKind::Temporal(..) => unsupported("an action-level or temporal form as a value"),
+        };
+        self.demanded(made?.into(), d, id)
+    }
+
+    /// `made` with its value as demand `d` asks for it
+    fn demanded(&mut self, made: Evaluated, d: Demand, id: Option<ExprId>) -> R<Evaluated> {
+        Ok(Evaluated {
+            value: self.demand(made.value, d, id)?,
+            ..made
+        })
+    }
+
+    fn application_value(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<Evaluated> {
+        let id = Some(e.id());
+        let made: Evaluated = match application(self.input, e, Entry::Value)? {
+            Application::Kept(v) => CoreVal::Static(v.clone()).into(),
+            Application::Function(f, args) => match self.selected_constructor(f, env, st)? {
+                Some(c) => {
+                    let entry = self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
+                    return self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d));
+                }
+                None => self.applied(f, args, env, st, id)?.into(),
+            },
+            Application::KeptDomain {
+                op,
+                owner,
+                key,
+                body,
+            } => {
+                let entry = self.kept_entry((op, owner), key, body, env, st, id)?;
+                return self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d));
+            }
+            Application::Operator(OperatorCall::Global(op, args)) => {
+                return self.call(&Callable::Global(op), args, env, st, d);
+            }
+            Application::Operator(OperatorCall::Local(slot, args)) => {
+                return self.call_local(slot, args, env, st, d);
+            }
+            Application::Builtin(
+                op @ (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus),
+                [a, b],
+            ) => self.combine_sets(op, [a, b], env, st, id)?,
+            Application::Builtin(BuiltinId::BigUnion, [sets]) => {
+                self.union_of(sets, env, st, id)?
+            }
+            Application::Builtin(b, args) if let Some(method) = FoldMethod::of(b) => {
+                self.fold(method, args, env, st, e.id())?
+            }
+            // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
+            Application::Builtin(b, args) if b.facts().replay() == Replay::ReadRegister => self
+                .raising(self.raising.caught().source_demoted(), |s| {
+                    s.builtin(b, args, env, st, e)
+                })?
+                .into(),
+            Application::Builtin(b, args) => self.builtin(b, args, env, st, e)?.into(),
+            Application::Walk | Application::Predicate | Application::Value => {
+                return unsupported("a call with no value entry");
             }
         };
-        Ok(Evaluated {
-            value: self.demand(v, d, id)?,
-            raw,
+        self.demanded(made, d, id)
+    }
+
+    fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St) -> R<Vec<CoreVal>> {
+        xs.iter().map(|x| self.value(x, env, st)).collect()
+    }
+
+    fn set_literal(
+        &mut self,
+        xs: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let vs = self.each_value(xs, env, st)?;
+        self.members_compared(st, xs, &vs, env, id)?;
+        let raw = RawEntries::Listed(vs.as_slice().into());
+        let set = self.make_set(vs, id)?;
+        self.demanded(Evaluated::new(set, raw).reducible(true), d, id)
+    }
+
+    fn tuple_injective(
+        &mut self,
+        xs: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        call: ExprId,
+    ) -> R<Evaluated> {
+        let vs = self.each_value(xs, env, st)?;
+        self.pairwise_injective(&vs, Some(call))
+            .map(Evaluated::from)
+    }
+
+    fn literal(&mut self, literal: &Literal) -> R<CoreVal> {
+        match literal {
+            Literal::Bool(b) => Ok(self.bool(*b)),
+            Literal::Int(i) => match i32::try_from(*i) {
+                Ok(i) => Ok(CoreVal::Static(self.tree.int(i))),
+                Err(_) => Err(DeclineReason::IntegerWidth.into()),
+            },
+            Literal::Str(n) => Ok(CoreVal::Static(self.string(*n)?)),
+        }
+    }
+
+    fn constant(&mut self, c: ConstId) -> R<CoreVal> {
+        match self.input.startup.cfg.get(c.index()) {
+            Some(Ok(v)) => Ok(CoreVal::Static(v.clone())),
+            Some(Err(err)) => Err(admission(self.input.program.const_name(c).into(), err)),
+            None => unsupported("a constant startup did not compute"),
+        }
+    }
+
+    fn implies(&mut self, a: &'a Expr, b: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        let a = self.truth(a, env, st, "an implication")?;
+        let na = self.not(a);
+        self.short(false, na, |s| s.truth(b, env, st, "an implication"))
+    }
+
+    fn equivalent(
+        &mut self,
+        a: &'a Expr,
+        b: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        // TLC evaluates both operands before checking either is a Boolean
+        let entries = self.entries;
+        let va = self.value(a, env, st)?;
+        let vb = self.value(b, env, st)?;
+        self.entries = entries;
+        let a = self.boolean(va, "an equivalence", Some(a.id()))?;
+        let b = self.boolean(vb, "an equivalence", Some(b.id()))?;
+        self.eq(a, b, id)
+    }
+
+    fn record(
+        &mut self,
+        fs: &'a [(Name, Expr)],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let vs = fs
+            .iter()
+            .map(|(n, x)| Ok((*n, self.value(x, env, st)?)))
+            .collect::<R<Vec<_>>>()?;
+        self.make_record(vs, id)
+    }
+
+    fn field(
+        &mut self,
+        record: &'a Expr,
+        name: Name,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let r = self.value(record, env, st)?;
+        let k = CoreVal::Static(self.string(name)?);
+        self.apply(r, k, id)
+    }
+
+    fn angle(&mut self, a: &'a Expr, v: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        let a = self.truth(a, env, st, "an action")?;
+        self.short(true, a, |s| {
+            let same = s.unchanged_value(v, env, st)?;
+            Ok(s.not(same))
         })
+    }
+
+    fn enabled_value(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        match st.mode {
+            Mode::View if self.input.plan.symmetry.is_some() => {
+                unsupported("an ENABLED in a VIEW under SYMMETRY")
+            }
+            Mode::State | Mode::View | Mode::Atom | Mode::Edge => self.enabled(a, None, env),
+            Mode::Init
+            | Mode::Next
+            | Mode::Witness
+            | Mode::Candidate
+            | Mode::Step
+            | Mode::Primed
+            | Mode::WitnessPrime
+            | Mode::Post => unsupported("an ENABLED outside a predicate over a stored state"),
+        }
     }
 
     /// `v` as demand `d` asks for it
@@ -2784,10 +2845,10 @@ impl<'a> Spec<'a> {
                     // A total map appends once per input, including duplicates.
                     let n = self.set_count(domain, id)?;
                     self.check_count(n.clone(), id)?;
-                    return Ok(Evaluated {
-                        value: result,
-                        raw: RawEntries::Exact(n),
-                    });
+                    return Ok(Evaluated::new(
+                        result,
+                        RawEntries::Exact(n, Repeats::Unknown),
+                    ));
                 }
                 self.lists(listed, id)?;
                 return Ok(Evaluated::bounded(result, listed));

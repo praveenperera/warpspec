@@ -34,12 +34,12 @@ use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
-pub(super) use self::callgraph::private_union;
-use self::callgraph::{CallGraph, kept};
+use self::callgraph::CallGraph;
+pub(super) use self::callgraph::{kept, private_union};
 pub(crate) use self::effects::EffectFacts;
 pub(crate) use self::forms::{
-    ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm, Origin, SetClass,
-    SetForm, ShapeFrames, UnionOrder, ValueForm, VarForms, WitnessForms, computed,
+    ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm, MAX_REPEATS, Origin,
+    SetClass, SetForm, ShapeFrames, UnionOrder, ValueForm, VarForms, WitnessForms, computed,
     enumerates_distinct, func_kind, func_kind_at, inspect_set, lists_tuples, member_func_kind,
     over_interval, set_form, unwrap_set,
 };

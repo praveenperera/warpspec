@@ -15,8 +15,8 @@ use std::rc::Rc;
 use warpspec_sema::alias::{self, Host as AliasHost, Local, Target as AliasTarget};
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{
-    Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetDef, LetGroup, LocalSlot, OpId, Ops,
-    PathEl, VarId,
+    Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetDef, LetGroup, Literal, LocalSlot, OpId,
+    Ops, PathEl, VarId,
 };
 use warpspec_sema::startup::{CompilerInput, ConstantForm};
 use warpspec_value::canon::{CanonValue, Node};
@@ -471,11 +471,18 @@ impl ConstProps {
     }
 }
 
+/// The most entries of [`Asked::FewRepeats`] that repeat a member
+pub(crate) const MAX_REPEATS: u32 = 64;
+
 /// What is asked of a value and of every part of it, at any depth
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asked {
     /// No enumeration in the value contains duplicate raw entries.
     Unique,
+    /// No enumeration in the value holds more than [`MAX_REPEATS`] entries past its distinct
+    /// members. Only a set literal writes a repeat, and TLC's eager set operations never copy
+    /// one that its receiver does not hold
+    FewRepeats,
     /// Every empty set in the value implements Reducible.
     EmptyReduced,
     /// TLC computed every set in it when it built the value
@@ -508,6 +515,7 @@ enum Asked {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VarForms<T = Holders> {
     unique: T,
+    few_repeats: T,
     empty_reduced: T,
     computed: T,
     keyed: T,
@@ -524,6 +532,7 @@ impl<T> VarForms<T> {
     fn from_fn(f: impl Fn(Asked) -> T) -> Self {
         Self {
             unique: f(Asked::Unique),
+            few_repeats: f(Asked::FewRepeats),
             empty_reduced: f(Asked::EmptyReduced),
             computed: f(Asked::Computed),
             keyed: f(Asked::Keyed),
@@ -540,6 +549,7 @@ impl<T> VarForms<T> {
     fn of(&self, asked: Asked) -> &T {
         match asked {
             Asked::Unique => &self.unique,
+            Asked::FewRepeats => &self.few_repeats,
             Asked::EmptyReduced => &self.empty_reduced,
             Asked::Computed => &self.computed,
             Asked::Keyed => &self.keyed,
@@ -622,7 +632,10 @@ impl<'v> FormScope<'v> {
         if self.fingerprinted
             && !primed
             && !matches!(self.slots, Slots::Primed(_))
-            && matches!(asked, Asked::Built | Asked::Graph | Asked::Unique)
+            && matches!(
+                asked,
+                Asked::Built | Asked::Graph | Asked::Unique | Asked::FewRepeats
+            )
         {
             return true;
         }
@@ -642,6 +655,26 @@ impl<'v> FormScope<'v> {
         frames: &F,
     ) -> bool {
         Forms::new(input, self, None, Asked::Unique).settled(e, frames, DEPTH)
+    }
+
+    /// Whether the set `e` holds at most [`MAX_REPEATS`] entries that repeat a member
+    pub(crate) fn few_repeats<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::FewRepeats).settled(e, frames, DEPTH)
+    }
+
+    /// Whether TLC lists `e` and every set in it as an enumeration
+    pub(crate) fn enumerated<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::EnumSets).settled(e, frames, DEPTH)
     }
 
     pub(crate) fn empty_reduces<'a, F: ShapeFrames<'a>>(
@@ -996,8 +1029,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                 None => SetClass::Unknown,
             },
             ExprKind::If(c, a, b) => match &c.kind {
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => of(a),
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)) => of(b),
+                ExprKind::Lit(Literal::Bool(true)) => of(a),
+                ExprKind::Lit(Literal::Bool(false)) => of(b),
                 _ => of(a).join(of(b)),
             },
             ExprKind::Case(arms, other) => arms
@@ -1291,12 +1324,8 @@ impl<'a, 'v> Forms<'a, 'v> {
             }
             ExprKind::Except(f, _) => self.func_kind(f, frames, next),
             ExprKind::If(c, a, b) => match &c.kind {
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => {
-                    self.func_kind(a, frames, next)
-                }
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)) => {
-                    self.func_kind(b, frames, next)
-                }
+                ExprKind::Lit(Literal::Bool(true)) => self.func_kind(a, frames, next),
+                ExprKind::Lit(Literal::Bool(false)) => self.func_kind(b, frames, next),
                 _ => self
                     .func_kind(a, frames, next)
                     .join(self.func_kind(b, frames, next)),
@@ -1401,10 +1430,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                 .reduce(FuncKind::join)
                 .unwrap_or(FuncKind::Unknown),
             ExprKind::If(c, a, b) => match &c.kind {
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => {
+                ExprKind::Lit(Literal::Bool(true)) => {
                     self.func_kind_at(a, frames, path_depth, next)
                 }
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)) => {
+                ExprKind::Lit(Literal::Bool(false)) => {
                     self.func_kind_at(b, frames, path_depth, next)
                 }
                 _ => self
@@ -1506,12 +1535,8 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Product(_) => FuncKind::Tuple,
             ExprKind::SetFilter(b, _) => self.member_func_kind(&b.set, frames, next),
             ExprKind::If(c, a, b) => match &c.kind {
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => {
-                    self.member_func_kind(a, frames, next)
-                }
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)) => {
-                    self.member_func_kind(b, frames, next)
-                }
+                ExprKind::Lit(Literal::Bool(true)) => self.member_func_kind(a, frames, next),
+                ExprKind::Lit(Literal::Bool(false)) => self.member_func_kind(b, frames, next),
                 _ => self
                     .member_func_kind(a, frames, next)
                     .join(self.member_func_kind(b, frames, next)),
@@ -1694,10 +1719,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
             }
             ExprKind::If(c, a, b) => match &c.kind {
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => {
-                    self.inspect(a, effects, frames, fresh, next)
-                }
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)) => {
+                ExprKind::Lit(Literal::Bool(true)) => self.inspect(a, effects, frames, fresh, next),
+                ExprKind::Lit(Literal::Bool(false)) => {
                     self.inspect(b, effects, frames, fresh, next)
                 }
                 _ => value(e, frames.clone()),
@@ -1975,6 +1998,14 @@ impl<'a, 'v> Forms<'a, 'v> {
         let Some(next) = self.next(depth) else {
             return false;
         };
+        let counted = matches!(self.asked, Asked::Unique | Asked::FewRepeats);
+        // startup normalizes the enumerations in a definition's value, but lists no lazy union
+        if counted
+            && matches!(&e.kind, ExprKind::Call(op, _) if kept(self.input, *op))
+            && self.settled_as(Asked::EnumSets, e, frames, next)
+        {
+            return true;
+        }
         if let Some((body, inner)) = self.follow(e, frames) {
             return self.through_alias(e, body, frames, |s| s.settled(body, &inner, next));
         }
@@ -1985,7 +2016,6 @@ impl<'a, 'v> Forms<'a, 'v> {
         if self.asked == Asked::Graph {
             return self.is_graph(e, frames, next);
         }
-        let unique = self.asked == Asked::Unique;
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
         let enum_sets = self.asked == Asked::EnumSets;
         let non_interval = self.asked == Asked::NonInterval;
@@ -2004,7 +2034,16 @@ impl<'a, 'v> Forms<'a, 'v> {
             | ExprKind::Quant(..) => true,
             ExprKind::Const(c) => match self.input.startup.cfg.form(*c) {
                 ConstantForm::Scalar => true,
-                ConstantForm::ScalarSet => !unique,
+                ConstantForm::ScalarSet => true,
+                ConstantForm::Listed => matches!(
+                    self.asked,
+                    Asked::Unique
+                        | Asked::FewRepeats
+                        | Asked::EmptyReduced
+                        | Asked::Computed
+                        | Asked::Keyed
+                        | Asked::Tuples
+                ),
                 ConstantForm::Unknown => {
                     matches!(self.asked, Asked::Computed | Asked::Keyed | Asked::Tuples)
                 }
@@ -2019,7 +2058,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Origin::Functionless => true,
                 Origin::Settled => !(built || tuples || listed || enum_sets || non_interval),
                 Origin::Constant(props) => match self.asked {
-                    Asked::Unique | Asked::EmptyReduced => props.enum_sets,
+                    Asked::Unique | Asked::FewRepeats | Asked::EmptyReduced => props.enum_sets,
                     Asked::Computed | Asked::Keyed => true,
                     // a captured scalar cannot contain a lambda
                     Asked::Built | Asked::Graph => props.listed,
@@ -2054,21 +2093,34 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
             },
             ExprKind::If(c, a, b) => match &c.kind {
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => of(a),
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)) => of(b),
+                ExprKind::Lit(Literal::Bool(true)) => of(a),
+                ExprKind::Lit(Literal::Bool(false)) => of(b),
                 _ => of(a) && of(b),
             },
             ExprKind::Case(arms, other) => {
                 arms.iter().all(|(_, x)| of(x)) && other.as_deref().is_none_or(of)
             }
-            ExprKind::SetEnum(xs) => (!unique || xs.len() <= 1) && all(xs),
+            ExprKind::SetEnum(xs) => {
+                (match self.asked {
+                    Asked::Unique => self.distinct_entries(xs),
+                    Asked::FewRepeats => xs.len() <= MAX_REPEATS as usize,
+                    _ => true,
+                }) && all(xs)
+            }
             ExprKind::Tuple(xs) => !listed && all(xs),
             ExprKind::Record(fs) => self.asked != Asked::Listed && fs.iter().all(|(_, x)| of(x)),
             // TLC lists none of these when it builds one
-            ExprKind::Product(xs) => (built || tuples || non_interval) && all(xs),
-            ExprKind::RecordSet(fs) => {
-                (built || tuples || non_interval) && fs.iter().all(|(_, x)| of(x))
-            }
+            ExprKind::Product(xs) => match self.asked {
+                // each of a part's repeats is walked with every member of the others
+                Asked::FewRepeats => self.settled_as(Asked::Unique, e, frames, next),
+                Asked::Unique => all(xs),
+                _ => (built || tuples || non_interval) && all(xs),
+            },
+            ExprKind::RecordSet(fs) => match self.asked {
+                Asked::FewRepeats => self.settled_as(Asked::Unique, e, frames, next),
+                Asked::Unique => fs.iter().all(|(_, x)| of(x)),
+                _ => (built || tuples || non_interval) && fs.iter().all(|(_, x)| of(x)),
+            },
             ExprKind::FuncSet(d, r) => match self.asked {
                 Asked::Tuples => self.no_sequence(d) && of(r),
                 Asked::NonInterval => {
@@ -2076,6 +2128,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 Asked::Built => of(d) && of(r),
                 Asked::Unique
+                | Asked::FewRepeats
                 | Asked::EmptyReduced
                 | Asked::Computed
                 | Asked::Keyed
@@ -2099,7 +2152,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
             }
             ExprKind::SetMap(body, binds) => {
-                !unique && self.settled(body, &bound(frames, binds), next)
+                !counted && self.settled(body, &bound(frames, binds), next)
             }
             ExprKind::FuncCons(binds, body) => {
                 // over a set TLC keeps, the function keeps it as its domain
@@ -2107,7 +2160,14 @@ impl<'a, 'v> Forms<'a, 'v> {
                     self.class(&b.set, frames, next).reduces() == Some(true) && of(&b.set)
                 };
                 let keys = match self.asked {
-                    Asked::Unique | Asked::EmptyReduced => false,
+                    // DOMAIN gives an unbuilt function's bound, and a built one's distinct keys
+                    Asked::Unique => binds.iter().all(|b| of(&b.set)),
+                    Asked::FewRepeats => match binds.as_slice() {
+                        [b] => of(&b.set),
+                        _ => (binds.iter())
+                            .all(|b| self.settled_as(Asked::Unique, &b.set, frames, next)),
+                    },
+                    Asked::EmptyReduced => false,
                     Asked::Computed | Asked::EnumSets => true,
                     // eager construction uses the actual domain members. A later
                     // application can instead give the body an equal argument
@@ -2195,7 +2255,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
                 B::ColonGt | B::AtAt => !tuples && self.asked != Asked::Records && all(args),
-                B::Domain if matches!(self.asked, Asked::EmptyReduced | Asked::Unique) => false,
+                B::Domain if counted => of(&args[0]),
+                B::Domain if self.asked == Asked::EmptyReduced => false,
                 B::Domain => {
                     if enum_sets {
                         self.domain_class(&args[0], frames, next) == SetClass::Enumerated
@@ -2215,6 +2276,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                 B::Permutations | B::TlcEval if built => all(args),
                 B::Print if built => args.last().is_some_and(of),
                 B::RandomElement if built => self.settled_parts(&args[0], frames, next),
+                // UNION keeps the repeats of every set it lists, not of one
+                B::BigUnion if self.asked == Asked::FewRepeats => {
+                    self.settled_as(Asked::Unique, e, frames, next)
+                }
                 B::BigUnion => {
                     (built
                         || tuples
@@ -2226,9 +2291,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 B::Permutations if non_interval || listed || enum_sets => args
                     .first()
                     .is_some_and(|x| self.is_empty_enum(x, frames, next)),
-                B::Subset if matches!(self.asked, Asked::EmptyReduced | Asked::Unique) => {
-                    of(&args[0])
-                }
+                B::Subset if counted || self.asked == Asked::EmptyReduced => of(&args[0]),
                 B::Subset | B::Seq | B::SelectSeq => {
                     (built || tuples || non_interval) && of(&args[0])
                 }
@@ -2238,14 +2301,40 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
+    /// Whether the literal of `xs` writes no member twice
+    fn distinct_entries(&self, xs: &'a [Expr]) -> bool {
+        if xs.len() <= 1 {
+            return true;
+        }
+        let known: Option<Vec<CanonValue>> = xs.iter().map(|x| self.written(x)).collect();
+        known.is_some_and(|vs| {
+            vs.len() <= MAX_REPEATS as usize
+                && vs.iter().enumerate().all(|(i, v)| !vs[..i].contains(v))
+        })
+    }
+
+    /// The value of a literal or a name for a constant
+    fn written(&self, x: &'a Expr) -> Option<CanonValue> {
+        let tree = &self.input.startup.tree;
+        match &x.kind {
+            ExprKind::Lit(Literal::Int(n)) => Some(tree.int(i32::try_from(*n).ok()?)),
+            ExprKind::Lit(Literal::Bool(b)) => Some(tree.bool(*b)),
+            ExprKind::Lit(Literal::Str(name)) => {
+                let name = tree.names().get(self.input.program.names.text(*name))?;
+                tree.str(name).ok()
+            }
+            _ => constant(self.input, x),
+        }
+    }
+
     fn is_graph<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, next: u32) -> bool {
         use BuiltinId as B;
         let of = |x: &'a Expr| self.settled(x, frames, next);
         match &e.kind {
             ExprKind::Except(f, _) => of(f),
             ExprKind::If(c, a, b) => match &c.kind {
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(true)) => of(a),
-                ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)) => of(b),
+                ExprKind::Lit(Literal::Bool(true)) => of(a),
+                ExprKind::Lit(Literal::Bool(false)) => of(b),
                 _ => of(a) && of(b),
             },
             ExprKind::Case(arms, other) => {
@@ -2839,16 +2928,22 @@ impl<'a> Forms<'a, '_> {
                     && self.query_as(Asked::Built, |forms| forms.settled_parts(e, frames, next));
         }
         match &e.kind {
-            ExprKind::SetEnum(xs) if matches!(self.asked, Asked::Graph | Asked::Unique) => {
+            ExprKind::SetEnum(xs)
+                if matches!(self.asked, Asked::Graph | Asked::Unique | Asked::FewRepeats) =>
+            {
                 xs.iter().all(|x| self.settled(x, frames, next))
             }
-            ExprKind::SetMap(body, binds) if matches!(self.asked, Asked::Graph | Asked::Unique) => {
+            ExprKind::SetMap(body, binds)
+                if matches!(self.asked, Asked::Graph | Asked::Unique | Asked::FewRepeats) =>
+            {
                 self.settled(body, &bound(frames, binds), next)
             }
             ExprKind::RecordSet(_) | ExprKind::Product(_) if self.asked == Asked::Graph => true,
             ExprKind::FuncSet(d, r) => {
                 let keys = match self.asked {
-                    Asked::Unique | Asked::EmptyReduced => false,
+                    Asked::EmptyReduced => false,
+                    // each function in it is built on the distinct members of the domain
+                    Asked::Unique | Asked::FewRepeats => of(d),
                     Asked::Computed | Asked::EnumSets => true,
                     Asked::Keyed | Asked::Built => of(d),
                     Asked::Graph => return true,
@@ -2908,6 +3003,7 @@ impl<'a> Scan<'a, '_> {
             let mut changed = false;
             for asked in [
                 Asked::Unique,
+                Asked::FewRepeats,
                 Asked::EmptyReduced,
                 Asked::EnumSets,
                 Asked::NonInterval,
@@ -2975,6 +3071,7 @@ impl<'a> Scan<'a, '_> {
         }
         let held = match asked {
             Asked::Unique => &mut all.unique,
+            Asked::FewRepeats => &mut all.few_repeats,
             Asked::EmptyReduced => &mut all.empty_reduced,
             Asked::Computed => &mut all.computed,
             Asked::Keyed => &mut all.keyed,

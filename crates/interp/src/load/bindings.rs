@@ -494,7 +494,7 @@ impl Loader<'_> {
                 if j > 0 {
                     out.push_str(", ");
                 }
-                self.cfg_value(a)?.write_tla(&mut out);
+                self.cfg_value(a, DeclKind::Constant)?.write_tla(&mut out);
             }
             out.push('>');
         }
@@ -537,9 +537,9 @@ impl Loader<'_> {
     pub(super) fn bind_constants(&mut self) -> L<()> {
         let plan = self.plan;
         let mut table = Vec::new();
-        for (_, v) in plan.values() {
+        for (c, v) in plan.values() {
             table.push(match v {
-                PlanValue::Cfg(v) => self.cfg_value(v)?,
+                PlanValue::Cfg(v) => self.cfg_value(v, plan.holder(Binding::Value(c)))?,
                 PlanValue::Builtin(BuiltinConstant::True) => Value::Bool(true),
                 PlanValue::Builtin(BuiltinConstant::False) => Value::Bool(false),
                 PlanValue::Builtin(BuiltinConstant::Boolean) => {
@@ -548,15 +548,17 @@ impl Loader<'_> {
             });
         }
         for (t, tbl) in plan.tables() {
+            let holder = plan.holder(Binding::Table(t));
             // OpRcdValue.eval reads the first matching argument tuple
             let mut seen = HashTable::<usize>::with_capacity(tbl.rows.len());
             let mut rows: Vec<(Value, Value)> = Vec::with_capacity(tbl.rows.len());
             for (args, v) in &tbl.rows {
-                let tuple = self.cfg_value(&warpspec_syntax::cfg::Value::Tuple(args.clone()))?;
+                let args = warpspec_syntax::cfg::Value::Tuple(args.clone());
+                let tuple = self.cfg_value(&args, DeclKind::Constant)?;
                 let hash = tuple.hash64();
                 if seen.find(hash, |&i| rows[i].0 == tuple).is_none() {
                     seen.insert_unique(hash, rows.len(), |&i| rows[i].0.hash64());
-                    rows.push((tuple, self.cfg_value(v)?));
+                    rows.push((tuple, self.cfg_value(v, holder)?));
                 }
             }
             self.table_values

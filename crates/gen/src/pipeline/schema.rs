@@ -42,6 +42,8 @@ pub struct Layout<'i, 's> {
     pub(super) program: ProgramFacts<'i, 's>,
     plan: LayoutPlan,
     view_values: Option<Vec<warpspec_value::canon::CanonValue>>,
+    /// The first variable no generated state gives a value, whose place in `plan` is never read
+    valueless: Option<String>,
 }
 
 impl<'i, 's> Layout<'i, 's> {
@@ -64,6 +66,14 @@ impl<'i, 's> Layout<'i, 's> {
     pub(super) fn view_values(&self) -> Option<&[warpspec_value::canon::CanonValue]> {
         self.view_values.as_deref()
     }
+
+    /// Why no search can run the layout, unless Init fails before it generates a state
+    pub(super) fn no_state(&self) -> Option<DeclineReason> {
+        let name = self.valueless.as_ref()?;
+        Some(DeclineReason::UnsupportedFeature {
+            why: format!("no state the search generates gives variable {name} a value"),
+        })
+    }
 }
 
 #[cfg(feature = "fixtures")]
@@ -78,6 +88,7 @@ impl<'i, 's> Layout<'i, 's> {
             program: crate::pipeline::analysis::checked_facts(input, opts.into())?,
             plan,
             view_values: None,
+            valueless: None,
         })
     }
 }
@@ -101,14 +112,14 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
     }
     let mut vars = Vec::with_capacity(input.program.vars.len());
     let mut end = Width::ZERO;
+    let mut valueless = None;
     let (shapes, view, view_values) = hints.project(maps(input), symbols(input));
     for (i, (name, shape)) in (input.program.vars.iter()).zip(shapes).enumerate() {
         let var = VarId::from_index(i);
-        let Some(shape) = shape else {
-            return Err(DeclineReason::UnsupportedFeature {
-                why: format!("no state the search generates gives variable {name} a value"),
-            });
-        };
+        let shape = shape.unwrap_or_else(|| {
+            valueless.get_or_insert_with(|| name.to_string());
+            (Sort::Bool, Bounds::None)
+        });
         let mut opts = *program.options();
         opts.seq_cap_room &= program.constrained_sequences().contains(&var);
         let placed = layout(var, name, shape, &program, &opts, &mut end)?;
@@ -166,6 +177,7 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
         program,
         plan,
         view_values,
+        valueless,
     })
 }
 

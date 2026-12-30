@@ -36,20 +36,8 @@ fn every_gpu_probe_lowers_to_both_dialects() {
     names.sort();
     assert!(names.len() >= 30, "{names:?}");
     let mut failed = Vec::new();
-    let mut declined = Vec::new();
     for name in &names {
-        let probe = match gpu_probe_module(name) {
-            Ok(probe) => probe,
-            // a probe takes no bound from an invariant, so its layout can pass a size limit the
-            // verdict keeps, whose module then lowers in its place
-            Err(DeclineReason::UnsupportedFeature { .. }) => {
-                declined.push(name.as_str());
-                gpu_module(name)
-                    .unwrap_or_else(|reason| panic!("{name}: {reason}"))
-                    .into()
-            }
-            Err(reason) => panic!("{name}: {reason}"),
-        };
+        let probe = gpu_probe_module(name).unwrap_or_else(|reason| panic!("{name}: {reason}"));
         let res = on_gpu(&probe).and_then(|m| {
             for d in [Dialect::Msl, Dialect::Cuda] {
                 let code = emit(&m, d).map_err(|b| b.to_string())?;
@@ -64,7 +52,6 @@ fn every_gpu_probe_lowers_to_both_dialects() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-    assert_eq!(declined, ["lm_n4c3"]);
 
     // the verdict, whose layout takes its integer bounds from TypeOK
     let m = gpu_module("ewd998_n3").unwrap();
@@ -241,18 +228,10 @@ fn every_model_round_trips_through_the_wire_format() {
     names.sort();
     let (mut read, mut live, mut pruned, mut refused) = (0, 0, 0, 0);
     let mut failed = Vec::new();
-    let mut probe_declines = Vec::new();
     for name in &names {
         let src = model(name);
-        let probe = match fixtures::try_probe(name) {
-            Ok(m) => Some(m),
-            Err(LowerError::Declined(DeclineReason::UnsupportedFeature { .. })) => {
-                probe_declines.push(name.as_str());
-                None
-            }
-            Err(e) => panic!("{name}: {e}"),
-        };
-        for m in probe.into_iter().chain([module(name).into()]) {
+        let probe = fixtures::try_probe(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for m in [probe, module(name).into()] {
             let text = warpspec_lir::wire::to_string(&m, &src).unwrap();
             // a reader takes a verdict module, so a probe that left out its pruned checks
             // never reads back
@@ -273,9 +252,7 @@ fn every_model_round_trips_through_the_wire_format() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-    // with no bound from its invariants the probe's layout passes the size limit
-    assert_eq!(probe_declines, ["lm_n4c3"]);
-    assert_eq!(read + refused + probe_declines.len(), names.len() * 2);
+    assert_eq!(read + refused, names.len() * 2);
     assert!(read >= 40, "only {read} lowerings");
     assert!(refused >= 1, "no probe left out its pruned checks");
     assert!(live >= 10, "only {live} lowerings with liveness atoms");

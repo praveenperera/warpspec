@@ -16,7 +16,7 @@ use warpspec_lir::build::{
 };
 use warpspec_lir::ir::{ConstVal, Int, Ty};
 use warpspec_sema::hir::VarId;
-use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
+use warpspec_value::canon::{CanonValue, CheckError, Node, OpError, Tree, ops};
 
 use super::compare::Compared;
 use super::mask::{Universe, UniverseId, words};
@@ -3384,6 +3384,10 @@ impl Universes {
 
     /// Capacity and storage form for a sequence of sort `sort`
     pub fn seq_spec_of(&self, sort: &Sort) -> SeqSpec {
+        // a sequence of nothing holds no element, so its padding joins any other form
+        if matches!(sort, Sort::Seq(elem) if **elem == Sort::Bottom) {
+            return SeqSpec::unpacked(0);
+        }
         let cap = self.seq_rooms.get(sort);
         match self.seq_packs.get(sort).copied() {
             Some(id) => SeqSpec::packed(cap, id),
@@ -3738,9 +3742,30 @@ fn repr_keys(r: &VarRepr, out: &mut Vec<CanonValue>) {
     }
 }
 
+/// `xs` merge sorted in TLC's order, declined at the first pair it cannot compare. The order is
+/// partial until then, which the standard sorts may panic on
+fn ordered(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, CheckError> {
+    if xs.len() <= 1 {
+        return Ok(xs);
+    }
+    let right = ordered(xs.split_off(xs.len() / 2), tree)?;
+    let left = ordered(xs, tree)?;
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    let (mut left, mut right) = (left.into_iter().peekable(), right.into_iter().peekable());
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        let next = match tree.cmp(a, b)? {
+            Ordering::Less | Ordering::Equal => left.next(),
+            Ordering::Greater => right.next(),
+        };
+        out.extend(next);
+    }
+    out.extend(left.chain(right));
+    Ok(out)
+}
+
 /// Distinct values of one sort in TLC's order, strictly increasing so a position names one
 /// value and a mask walk meets each member once; values TLC cannot order decline
-fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, DeclineReason> {
+fn canonical(xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, DeclineReason> {
     let unordered = || DeclineReason::IdentitySensitive {
         op: None,
         expr: None,
@@ -3764,16 +3789,7 @@ fn canonical(mut xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, De
     if types.len() > 1 {
         return Err(unordered());
     }
-    let mut bad = false;
-    xs.sort_by(|a, b| {
-        tree.cmp(a, b).unwrap_or_else(|_| {
-            bad = true;
-            Ordering::Equal
-        })
-    });
-    if bad {
-        return Err(unordered());
-    }
+    let mut xs = ordered(xs, tree).map_err(|_| unordered())?;
     xs.dedup();
     for w in xs.windows(2) {
         if tree.cmp(&w[0], &w[1]).map_err(|_| unordered())? != Ordering::Less {
@@ -4831,6 +4847,27 @@ mod tests {
             seq_packs: HashMap::new(),
             domain_seq_cap: 0,
         }
+    }
+
+    #[test]
+    fn canonical_declines_incomparable_values_without_a_total_order() {
+        let tree = Tree::new(NameTable::new([]));
+        let ints = |ns: &[i32]| -> Vec<CanonValue> { ns.iter().map(|&n| tree.int(n)).collect() };
+        assert_eq!(
+            canonical(ints(&[3, 1, 2, 3, 1]), &tree),
+            Ok(ints(&[1, 2, 3]))
+        );
+        // no third value orders an integer against a set of integers
+        let mixed = (0..64)
+            .map(|i| match i * 7 % 3 {
+                0 => tree.set(ints(&[i])).unwrap(),
+                _ => tree.int(63 - i),
+            })
+            .collect();
+        assert!(matches!(
+            canonical(mixed, &tree),
+            Err(DeclineReason::IdentitySensitive { .. })
+        ));
     }
 
     #[test]

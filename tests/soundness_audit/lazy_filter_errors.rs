@@ -17,6 +17,7 @@
 
 use serde_json::Value;
 
+use crate::harness::counts;
 use crate::support::{
     BACKENDS, Verdict, assert_verdict, assert_verdict_past, check, modes, stopped_counts, tlc,
     write_spec,
@@ -124,8 +125,9 @@ fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
     // Cases that tier 0 evaluates directly to TLC's exact verdict (via `Lazy::FailedFilter` +
     // fingerprint-time normalization) while the compiled backends (`jit`, `rustc`) still refuse
     let tier0_verdict = |name: &str| match name {
-        "Disabled" => Some((0, Some((1, 1)))),
+        "Disabled" => Some((0, Some((1, 1, 1)))),
         "CountedAlone" => Some((255, None)),
+        "PrintsNeverListed" => Some((0, Some((2, 2, 2)))),
         _ => None,
     };
     for (name, tla, cfg) in &cases {
@@ -140,16 +142,10 @@ fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
                     && let Some((want_code, want_counts)) = tier0_verdict(name)
                 {
                     assert_eq!(code, Some(want_code), "{at}");
-                    if let Some((d, g)) = want_counts {
+                    assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+                    if let Some(want_counts) = want_counts {
                         assert_eq!(v["result"], "ok", "{at}");
-                        assert_eq!(
-                            (
-                                v["stats"]["distinct"].as_u64(),
-                                v["stats"]["generated"].as_u64()
-                            ),
-                            (Some(d), Some(g)),
-                            "{at}"
-                        );
+                        assert_eq!(counts(&v), want_counts, "{at}");
                     }
                 } else {
                     assert_eq!(code, Some(1), "{at}");
@@ -161,12 +157,22 @@ fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
         // a stop without an answer prints nothing first
         for b in BACKENDS.iter().copied().chain(["interp"]) {
             let (code, text) = tlc(dir.path(), b, &["-config", "M.cfg", "M.tla"]);
-            let expected = if matches!(b, "auto-cold" | "interp") {
+            // one worker may print, so every backend compiles the filter that prints nothing
+            let never_listed = *name == "PrintsNeverListed";
+            let expected = if never_listed || matches!(b, "auto-cold" | "interp") {
                 want_interp
             } else {
                 1
             };
             assert_eq!(code, Some(expected), "{name} on {b}:\n{text}");
+            if never_listed {
+                for line in [
+                    "2 states generated, 2 distinct states found, 0 states left on queue.",
+                    "The depth of the complete state graph search is 2.",
+                ] {
+                    assert!(text.contains(line), "{name} on {b}:\n{text}");
+                }
+            }
             assert!(!text.contains("SIDE"), "{name} on {b} printed:\n{text}");
         }
     }
@@ -521,8 +527,6 @@ fn hidden_members_never_pass() {
 /// Reducible base makes it run the predicate before a membership test
 #[test]
 fn empty_subset_evaluates_the_base_but_not_a_lazy_predicate() {
-    use crate::harness::counts;
-
     let cases = [
         (r#"{n \in SUBSET {1} : 1 \div 0 = 1}"#, 0),
         (r#"{n \in SUBSET {1 \div 0} : TRUE}"#, 10),
@@ -546,8 +550,7 @@ fn empty_subset_evaluates_the_base_but_not_a_lazy_predicate() {
             }
         }
     }
-    // startup evaluates the base (printing `1  1`) and refuses `PrintT` inside the lazy
-    // filter predicate without running it
+    // startup evaluates the base (printing `1  1`) and never runs the lazy filter's predicate
     let (tla, cfg) = write_spec(
         dir.path(),
         "M",
@@ -561,11 +564,10 @@ ASSUME {} \subseteq {n \in SUBSET {Print(1, 1)} : PrintT("wrong")}
     );
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         let (code, v) = check(&tla, &cfg, backend, &[]);
-        assert_eq!(code, Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
-        assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
-        assert_eq!(v["prints"], serde_json::json!(["1  1"]), "{v}");
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(counts(&v), (0, 0, 0), "{backend}: {v}");
+        assert_eq!(v["prints"], serde_json::json!(["1  1"]), "{backend}: {v}");
     }
 }
 
@@ -955,8 +957,6 @@ Next == n = 0 /\ n' = 1 /\ Mem(<<n,1>>, C)
 /// A sibling field update must preserve the delayed error on the projected field
 #[test]
 fn projected_filter_survives_calls_and_except() {
-    use crate::harness::counts;
-
     let dir = tempfile::tempdir().unwrap();
     for (predicate, exit) in [
         (r"{} \subseteq Wrap(Pass(Bad))", 0),

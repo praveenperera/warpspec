@@ -235,12 +235,14 @@ fn outcome(v: &Value) -> Value {
 }
 
 /// A report without what tells one run from another of the same check: its times, thread count,
-/// cache and log
+/// how the threads shared the work, cache and log
 fn whole(v: &Value) -> Value {
     let mut v = v.clone();
     let report = v.as_object_mut().expect("a report");
     for key in [
         "threads",
+        "workers_ran",
+        "parallel_batches",
         "timings",
         "cache",
         "runner",
