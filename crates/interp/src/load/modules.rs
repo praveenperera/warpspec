@@ -12,7 +12,8 @@ use warpspec_sema::cfg::cfg_names;
 use warpspec_sema::hir::{BuiltinId, JavaNative};
 use warpspec_sema::scopes::{Scopes, local_names, parameterized_with, sany_levels, unkept_modules};
 use warpspec_sema::shadow::{
-    JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
+    JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, is_java_bundled,
+    modified_java_bundled_in, source_only_copy,
 };
 use warpspec_sema::{LoadedModules, PlanError, SpecProcessor};
 use warpspec_syntax::cfg;
@@ -415,7 +416,11 @@ fn load_inner(
                 !STANDARD.contains(&name)
                     && !PROOF.contains(&name)
                     && (name == POSSIBLE_MODULE
-                        || bundled::source(name).is_some_and(|src| same_module_text(src, &f.text)))
+                        || bundled::source(name).is_some_and(|src| {
+                            // TLC binds its Java methods to a rewritten copy that defines them
+                            same_module_text(src, &f.text)
+                                || is_java_bundled(name) && !source_only_copy(f, bundled::source)
+                        }))
             })
             .map(|f| f.name.to_string())
             .collect(),

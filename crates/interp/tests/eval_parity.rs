@@ -341,6 +341,30 @@ fn a_local_copy_without_java_operators_is_read_as_written() {
     let_override("H!Use(0) # 10").ends(End::Violated, 1, 1);
 }
 
+/// TLC's Java methods replace the operators of a local copy that defines them, whatever the copy
+/// says of them
+#[test]
+fn a_local_copy_of_java_operators_keeps_the_java() {
+    for (name, inv, end, generated) in [
+        ("java_extends", "IsABag([a |-> 1])", End::Pass, 2),
+        ("java_extends_not", "~IsABag([a |-> 1])", End::Violated, 1),
+        ("java_count", "~IsABag([a |-> 0])", End::Pass, 2),
+    ] {
+        let model = Model::new(
+            name,
+            "Integers, Bags",
+            &format!("VARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0 /\\ {inv}"),
+            "INVARIANT Inv",
+        );
+        fs::write(
+            model.dir.join("Bags.tla"),
+            "---- MODULE Bags ----\nIsABag(B) == FALSE\n====\n",
+        )
+        .unwrap();
+        model.ends(end, generated, 1);
+    }
+}
+
 /// `SetCupValue.isEmpty()` opens both enumerators before short-circuiting on the left side,
 /// and `SetCapValue`/`SetDiffValue`/`UnionValue` check `elements().nextElement() == null`
 #[test]
