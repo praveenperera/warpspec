@@ -178,21 +178,6 @@ impl<'p> Machine<'p> {
             .insert(entry, value::LazyFilterId, &self.limits.memory)
     }
 
-    /// `r`, computed eagerly for `what`, which TLC computes only where it is used: an error
-    /// there may be one TLC never meets or reports as another, so the interpreter cannot
-    /// report it as TLC would. In a fold it only has to fail as TLC's does, since TLC drops
-    /// whichever error it is: nothing there comes from a state, so each set still has the form
-    /// TLC built it in
-    pub(super) fn lazily<T>(&self, r: R<T>, what: &str) -> R<T> {
-        match r {
-            Err(f) if f.is_tlc_error() && !self.in_fold() => Err(Fault::unsupported(format!(
-                "an error in {what}, which TLC evaluates only where it is used: {}",
-                f.message()
-            ))),
-            r => r,
-        }
-    }
-
     pub(super) fn eval_target(&self, f: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Callable<'p>> {
         let prev = self.lazy.keep.replace(true);
         let target = self.eval_lazy_mode(f, env, cx, FunctionTarget::KeepLazy);
@@ -390,31 +375,6 @@ impl<'p> Machine<'p> {
                 ValueSource::Unsourced
             }
             _ => ValueSource::Unknown,
-        }
-    }
-
-    /// Whether TLC lists the members of the set `e` as it evaluates it (`Reducible`), as far as
-    /// what `e` stands for shows it: a filter of a listed set is listed, and a union of two
-    pub(super) fn lists_members(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx<'_>) -> bool {
-        let Ok(at) = self.origin(e, env, cx) else {
-            return false;
-        };
-        let lists = |x: &'p Expr| self.lists_members(x, &at.env, &at.cx);
-        match &at.e.kind {
-            _ if Constructor::listed_bound(at.e) => true,
-            ExprKind::SetFilter(b, _) => lists(&b.set),
-            ExprKind::Builtin(BuiltinId::Union, sides) => sides.iter().all(lists),
-            ExprKind::Builtin(BuiltinId::Intersect, sides) => sides.iter().any(lists),
-            ExprKind::Builtin(BuiltinId::SetMinus, sides) => lists(&sides[0]),
-            // `origin` stops at a definition whose value startup kept
-            ExprKind::Call(id, args) if args.is_empty() => {
-                let op = &self.prog.hir.ops[*id];
-                op.params.is_empty()
-                    && !op.recursive
-                    && !op.rec_fn
-                    && self.lists_members(&op.body, &None, &Ctx::CONSTANT)
-            }
-            _ => false,
         }
     }
 

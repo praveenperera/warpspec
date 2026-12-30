@@ -136,7 +136,8 @@ impl<'p> Machine<'p> {
         )
     }
 
-    /// Eagerly materializes a function constructor `[binds |-> body]` to a canonical function value
+    /// Eagerly materializes a function constructor `[binds |-> body]` to a canonical function
+    /// value. The bounds' sets resolve in `env`, and `body` in the entry frames over it
     pub(super) fn build_func_cons_eager(
         &self,
         binds: &'p [Bind],
@@ -152,7 +153,7 @@ impl<'p> Machine<'p> {
             matches!(build, FunctionBuild::Construct(_)) && !sets.iter().all(value::is_reducible);
         let mut keys: Vec<Value> = Vec::new();
         let _domain = self.early_domain(body, sets);
-        let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |env, keys| {
+        let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |entry_env, keys| {
             let k = if single {
                 keys[0].clone()
             } else {
@@ -165,7 +166,7 @@ impl<'p> Machine<'p> {
                     FunctionBuild::Construct(Effects::Deferred(why)) => Some(self.defer(why)),
                     FunctionBuild::Force => Some(self.defer(Deferral::FunctionEntries)),
                 };
-                self.bound_entry(body, env, &k, sets)
+                self.bound_entry(body, entry_env, &k, sets)
                     .and_then(|(entry, inner)| self.eval(entry, &inner, cx))
             };
             // Tool.eval leaves recursive functions lazy. A failed speculative entry
@@ -180,15 +181,10 @@ impl<'p> Machine<'p> {
                         && TlcError::of(&f).is_some() =>
                 {
                     let recursive = self
-                        .function_helper(body, env, 0)
+                        .function_helper(body, entry_env, 0)
                         .is_some_and(|helper| helper.recursive);
                     if recursive || self.lazy.keep.get() {
                         return Ok(false);
-                    }
-                    // the interpreter may have listed a domain TLC holds unlisted, on which it
-                    // builds no entry yet
-                    if !binds.iter().all(|b| self.lists_members(&b.set, env, cx)) {
-                        return self.lazily(Err(f), "a function over an indirect domain");
                     }
                     // a function built outside the call-stack tool has no source to wrap with
                     return Err(match self.untraced() {
