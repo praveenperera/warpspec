@@ -163,6 +163,8 @@ jobs:
           - multiplicity
           - runtime-set-tuple
           - lazy-function
+          - stored-function
+          - made-strings
           - infinite-compare
           - subseq
           - temporal

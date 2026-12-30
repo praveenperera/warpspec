@@ -37,10 +37,18 @@ Use reports from clean checkouts of the release commit. Check that
 are false, and all machines report the same `total_tests` and `test_list_sha256`.
 For the test counts, copy `soundness_audit` from a complete run or combine
 the `soundness_audit.shards` arrays from separate machines with `total_shards`
-set to 18. Record the required GitHub workflow runs separately.
+set to 18. Take all 18 shards from the same platform: Linux and macOS list
+different tests, so the verifier rejects a record that mixes them. It compares each
+shard with that platform's list in `results/release-inventory.json`. After adding,
+renaming or removing an audit test, [refresh the list](../xtask/README.md#release-records)
+on each affected platform before collecting the shards. Record the required GitHub
+workflow runs separately.
 
 Before tagging, capture the corpus comparison on the clean release commit, so a
 regression shows before the tag exists. It writes `corpus.json` only if every run passes.
+The collector takes the nearest version tag before the candidate as the previous release, and
+`git describe` below does the same. Both read local tags. If your checkout has a version tag that
+was never published, collect the evidence from a fresh clone.
 
 ```bash
 cargo xtask release-evidence "$inputs" --run corpus
@@ -88,6 +96,7 @@ symbols or debug info. Build with `--profile profiling` when you need them.
 
 Push the version tag. Wait for all five archives and their checksum files on the
 draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
+Check that `previous` names the latest published release.
 
 ```bash
 tag=v0.5.0

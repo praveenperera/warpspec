@@ -202,6 +202,8 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `runtime-set-tuple` | tuples of runtime sets of booleans or integers lengthened by `Append` and `\o`, shortened by `Tail` and updated by `EXCEPT`, so `Init`'s tuple fixes no length, checked against `Seq(SUBSET S)` and length, cardinality and image invariants |
 | `set-quantifier` | tuple bounds over functions in filters, maps, function graphs, `CHOOSE` and quantifiers; packed and sparse sets whose first witness or counterexample can precede or follow an evaluation error. Within `ENABLED`, assigning a union to `s'` and then choosing from it tests whether the first operand gives a witness or raises an error in exact, compact and spill searches |
 | `lazy-function` | `[t \in S \|-> body]` whose body fails, held in a tuple, a record, `DOMAIN` or an operator argument that TLC never forces, or applied only where it is safe, beside a record `.a` read and a late `IF` that do force it, in actions and invariants; after `EXCEPT` updates a function over `P \cup P`, walking its `DOMAIN` must still generate each key twice |
+| `stored-function` | A variable holds `[s \in SUBSET {k} \|-> n]`. Invariants look up an entry, test its `DOMAIN` or apply `EXCEPT` at a model value, with and without a `CONSTRAINT`, an `ACTION_CONSTRAINT` or a `VIEW` that leaves the function out |
+| `made-strings` | Strings built with `\o` during the search, from a constant or a state variable, put in a set and picked with `CHOOSE`. The answer depends on the order TLC first made each string |
 | `infinite-compare` | runtime sets of integers or sequences compared with `Nat`, `Int` or `Seq(Nat)` by `=`, `#`, `\in` and `\notin` an enumerated set holding the infinite set first or last, which TLC fails on unless it decides first, sometimes under a guard, a `TypeOK` or in `Next` |
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
 | `temporal` | Temporal formulas with labels, nested operators, constant folds, fairness conditions and failing predicates. This family skips `dfid` and all continuation checks |
@@ -278,6 +280,7 @@ The four backend checks are `bfs,jit,interp,cold-auto`. Each family has these de
 | `continued-deadlock` | Four backend checks plus `continue-deadlock,continue-tlc` |
 | `init-order` | Four backend checks plus `threads` |
 | `pruned-action` | Four backend checks plus `threads,compact,spill` |
+| `stored-function` | Four backend checks plus `compact,spill,continue,continue-tlc,simulate,dfid` |
 | `random` | Four backend checks plus `default-ints,threads,compact,spill,continue,dfid` |
 | All others, including `bitwise`, `bag-queries` and `filter-fault` | Four backend checks plus `threads,compact,spill,continue,dfid` |
 
