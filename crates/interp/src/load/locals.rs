@@ -11,6 +11,7 @@
 //! use in the other modules the option loads
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use warpspec_sema::binding::InitialBindings;
@@ -23,6 +24,31 @@ use super::{L, Scoping, is_standard_op, is_symbol, mentions, unsupported};
 /// of `x`; no TLA+ source can write it, as `__local_` is no module name's prefix of `x`'s
 pub(super) fn local_name(x: &str, owner: &str) -> String {
     format!("{x}__local_{owner}")
+}
+
+/// The definitions one INSTANCE copied into a module
+pub(super) struct Copies {
+    /// Where they are among the module's definitions
+    pub(super) defs: Range<usize>,
+    /// The names their bodies read that the instantiated modules neither define nor declare,
+    /// such as the `Len` of a `Sequences` those extend. The module's own definition of such a
+    /// name is not what a copy reads
+    pub(super) external: HashSet<String>,
+}
+
+impl Copies {
+    /// Whether definition `d`, the `i`th of `module`, is a copy whose `x` is not `module`'s. A
+    /// copy from a module nested in `module` may read `module`'s own
+    fn keeps(&self, i: usize, d: &Def, x: &str, module: &str, plan: &InitialBindings) -> bool {
+        if !self.defs.contains(&i) || !self.external.contains(x) {
+            return false;
+        }
+        let written = (d.origin.as_ref()).and_then(|(owner, _)| plan.symbol(owner, x));
+        match (written, plan.symbol(module, x)) {
+            (Some(read), Some(own)) => read.key() != own.key(),
+            _ => true,
+        }
+    }
 }
 
 /// What decides whether a module's LOCAL definition clashes with another module's: every
@@ -122,6 +148,7 @@ fn let_instances<'a>(a: &'a Ast, out: &mut HashSet<&'a str>) {
 /// take the new name, and each of those reads it by that name once it is loaded
 pub(super) fn rename_local_clashes(
     m: &mut Module,
+    copied: &[Copies],
     imported: &[String],
     clashes: &Clashes<'_>,
     plan: &InitialBindings,
@@ -130,7 +157,7 @@ pub(super) fn rename_local_clashes(
     for (x, y) in scoping.nested.get(&m.name).into_iter().flatten() {
         // only what an INSTANCE copied in could stop a name that renamed cleanly as written
         *m = (!m.defs.iter().any(|d| d.name == *x))
-            .then(|| rename_module(m, x, y, plan))
+            .then(|| rename_module(m, copied, x, y, plan))
             .flatten()
             .ok_or_else(|| {
                 unsupported(format!(
@@ -177,10 +204,10 @@ pub(super) fn rename_local_clashes(
             }));
         }
         let (Some(out), true) = (
-            rename_module(m, &x, &y, plan),
+            rename_module(m, copied, &x, &y, plan),
             readers
                 .iter()
-                .all(|n| rename_module(n, &x, &y, plan).is_some()),
+                .all(|n| rename_module(n, &[], &x, &y, plan).is_some()),
         ) else {
             continue;
         };
@@ -233,13 +260,24 @@ fn explicit_instances(a: &Ast, x: &str, plan: &InitialBindings) -> Ast {
 }
 
 /// `m` with its definition `x` named `y` and every use of `x` in it renamed, or none where a
-/// binder of either name would change what a use names
-fn rename_module(m: &Module, x: &str, y: &str, plan: &InitialBindings) -> Option<Module> {
+/// binder of either name would change what a use names. A copy among `copied` that reads an `x`
+/// of the module it was written in keeps it
+fn rename_module(
+    m: &Module,
+    copied: &[Copies],
+    x: &str,
+    y: &str,
+    plan: &InitialBindings,
+) -> Option<Module> {
     let mut out = m.clone();
     let mut defs = Vec::with_capacity(m.defs.len());
-    for d in &m.defs {
+    for (i, d) in m.defs.iter().enumerate() {
         if d.name == y {
             return None;
+        }
+        if copied.iter().any(|c| c.keeps(i, d, x, &m.name, plan)) {
+            defs.push(d.clone());
+            continue;
         }
         let written = explicit_instances(&d.body, x, plan);
         // a copied definition can bind the same name in an unrelated LET

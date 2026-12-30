@@ -49,6 +49,14 @@ const CASES: &[(&str, (u64, u64, u64))] = &[
     // an extended module's LOCAL + and Len, which neither its instance's copies of 1 + 2 and
     // Len nor this module's own + (passed on by WITH ** <- +) read
     ("CopiedSymbols", (2, 3, 2)),
+    // an extended module's LOCAL Len that WITH F <- Len and an implicit Len <- Len pass on,
+    // beside named, nested and parameterized copies that read Sequences' Len
+    ("CopiedLocal", (2, 3, 2)),
+    // the cfg's Applied <- Len, which reads Sequences' Java over this module's own Len
+    ("StdReplaced", (2, 3, 2)),
+    // a LET INSTANCE whose body nests another of a module with a fairness condition neither
+    // reads, with the cfg's F <- Replacement
+    ("NestLet", (2, 3, 2)),
 ];
 
 #[test]
@@ -71,6 +79,55 @@ fn instances_check_as_tlc_does() {
             assert_eq!(counts(&v), *want, "{spec}: {v}");
         }
     });
+}
+
+#[test]
+fn a_cfg_field_names_the_java_method_an_instance_loads() {
+    let out = run(&[
+        "check",
+        &format!("{DIR}/StdInvariant.tla"),
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(151), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["kind"], "config", "{v}");
+    let message = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.starts_with("The invariant of Nat is equal to <Java Method: "),
+        "{message}"
+    );
+}
+
+/// The interpreter does not expand the fairness condition of a LET INSTANCE, so a property
+/// that reads one through a nested LET is refused. TLC reports each violated (exit 13)
+#[test]
+fn a_fairness_condition_a_nested_let_instance_reads_is_refused() {
+    for cfg in ["NestFairInner", "NestFairOuter"] {
+        for backend in ["interp", "jit"] {
+            let out = run(&[
+                "check",
+                &format!("{DIR}/NestFair.tla"),
+                &format!("{DIR}/{cfg}.cfg"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{cfg} on {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{cfg} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "{cfg} on {backend}: {v}"
+            );
+            assert!(
+                v["stats"].is_null() && v["violation"].is_null(),
+                "{cfg} on {backend}: {v}"
+            );
+        }
+    }
 }
 
 /// TLC's jar, when it is at hand

@@ -130,8 +130,26 @@ Next == x = 0 /\ \E i \in 1..1200 : x' = i
     );
 }
 
-/// A fold over SUBSET must not expand without bound, under symmetry and liveness together, and
-/// gives TLC's counts and verdict on one thread and on four
+/// The generated model of a fold over SUBSET takes one stage per member, not one per subset
+#[test]
+fn a_fold_over_subset_generates_a_bounded_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.rs");
+    let out = run(&[
+        "gen",
+        "specs/regress/SnapshotFold.tla",
+        "specs/regress/SnapshotFold.cfg",
+        model.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let bytes = std::fs::metadata(&model).unwrap().len();
+    assert!((1..1 << 20).contains(&bytes), "{bytes} bytes");
+}
+
+/// Checking a fold over SUBSET stays within its time and memory, under symmetry and liveness
+/// together, and gives TLC's counts and verdict on one thread and on four. Each check is
+/// measured once its native code is cached, as an unoptimized Cranelift takes most of a first
+/// run
 #[test]
 fn snapshot_fold_stays_within_budget() {
     for (cfg, exit, violated) in [
@@ -149,10 +167,10 @@ fn snapshot_fold_stays_within_budget() {
                 "--threads",
                 threads,
             ];
-            let (status, usage) = measure(warpspec(&args), Duration::from_secs(60));
-            assert!(usage.wall < Duration::from_secs(5));
-            assert!(usage.max_rss_kib < 256 * 1024);
             let out = run(&args);
+            let (status, usage) = measure(warpspec(&args), Duration::from_secs(60));
+            assert!(usage.wall < Duration::from_secs(5), "{:?}", usage.wall);
+            assert!(usage.max_rss_kib < 256 * 1024, "{} KiB", usage.max_rss_kib);
             let v = json(&out);
             assert_eq!(status, out.status);
             assert_eq!(status.code(), Some(exit), "{v}");

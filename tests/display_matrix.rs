@@ -98,7 +98,7 @@ fn stopped(out: &Output, backend: &str, why: Decline) {
         Decline::ToString => (
             "runner",
             "unsupported",
-            "unsupported construct in compiled model",
+            "unsupported builtin in compiled model",
         ),
         Decline::PrintSet => (
             "generation",

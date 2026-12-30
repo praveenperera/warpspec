@@ -181,18 +181,9 @@ fn a_cold_and_a_warm_default_check_give_tlcs_answer() {
     }
 }
 
-/// A compiled backend has no layout for a variable no state gives a value, so it refuses the
-/// model whose Init raises, which the default check leaves to the interpreter
 fn compiled_gives_tlcs_answer(backend: &str) {
     for c in CASES {
-        let out = check(&write(c, backend), backend, &[]);
-        if c.exit == 75 {
-            let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
-        } else {
-            assert_answer(c, backend, &out);
-        }
+        assert_answer(c, backend, &check(&write(c, backend), backend, &[]));
     }
 }
 

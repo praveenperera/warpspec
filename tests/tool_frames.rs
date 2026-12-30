@@ -921,7 +921,7 @@ Pair == A1 \/ A2"#;
             let out = run(&["tlc", "-tool", "-workers", "1", "-dfid", bound, &spec]);
             let text = std::str::from_utf8(&out.stdout).unwrap();
             assert_eq!(out.status.code(), Some(255), "{text}");
-            let mut expected = vec!["2208:0"];
+            let mut expected = vec!["2208:0", "2205:0"];
             expected.extend_from_slice(prints);
             expected.extend(["1000:1", "2179:0", "2121:1", "2216:4"]);
             if bound == "3" {
@@ -2673,7 +2673,6 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         ("", r#"{1, "a"}.a = 1"#),
         ("", "(UNION {1}).a = 1"),
         ("", r#"[a |-> {1, "a"}].b = 1"#),
-        ("", r#"[i \in {1}, j \in {1} |-> i][{1, "a"}] = 1"#),
         (
             r"F == [i \in SUBSET {1}, j \in SUBSET {1} |-> i]",
             r#"F[{1, "a"}] = 1"#,
@@ -2706,6 +2705,52 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         for field in ["stats", "verdict", "trace", "violation"] {
             assert!(report[field].is_null(), "{expr}: {report}");
         }
+    }
+    // a function on the pairs of two bounds formats its key, a set it built, where the pass
+    // built the function too, so either source gives TLC's count
+    let spec = initial_formatting_case(
+        dir.path(),
+        "",
+        r#"[i \in {1}, j \in {1} |-> i][{1, "a"}] = 1"#,
+    );
+    placed_failure(&spec, "2147:1", (2, 1, 1));
+}
+
+/// TLC lists `UNION S` by asking each member it kept whether it equals the next, outside any
+/// set's own source, so only the member asked and the one it is compared with decide whether the
+/// second pass goes past the failure and counts the state after it
+#[test]
+fn a_union_failure_is_placed_by_the_members_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nested, built) = (("2103:1", 1), ("2147:1", 2));
+    for (definitions, expr, (stack, generated)) in [
+        ("", r#"UNION {{1, "a"}} = {}"#, nested),
+        ("", r#"UNION {{1}, {"a"}} = {}"#, nested),
+        (r#"K == {{1, "a"}}"#, "UNION K = {}", nested),
+        ("", r#"1 \in UNION {{1, "a"}}"#, nested),
+        (
+            "",
+            r#"[i \in {1}, j \in {1} |-> i][UNION {{1, "a"}}] = 1"#,
+            nested,
+        ),
+        // the number is asked, whatever it is compared with
+        ("", "UNION {{1, <<1>>}} = {}", nested),
+        ("", "UNION {{1, 2}, {<<1>>}} = {}", nested),
+        ("", r"\A k \in {<<1>>} : UNION {{1, 2}, {k}} = {}", nested),
+        // a function never holds a source
+        (
+            "",
+            r#"UNION {{[i \in {1} |-> 1]}, {[i \in {1} |-> "a"]}} = {}"#,
+            nested,
+        ),
+        ("", "UNION {{<<1>>, 1}} = {}", built),
+        ("", r#"UNION {{<<1>>}, {<<"a">>}} = {}"#, built),
+        ("", r#"UNION {{{1}, {2}}, {{"a"}}} = {}"#, built),
+        ("", r#"UNION {{<<x>>, <<"a">>}} = {}"#, built),
+        (r#"F(S) == UNION {S, {<<"a">>}}"#, "F({<<1>>}) = {}", built),
+    ] {
+        let spec = initial_formatting_case(dir.path(), definitions, expr);
+        placed_failure(&spec, stack, (generated, 1, 1));
     }
 }
 
@@ -3019,11 +3064,16 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
             "VARIABLE x\nS == {{<<1>>, <<2>>}}\nInit == {init}\nNext == x' = x\nInv == x[2] = 1"
         )
     };
+    // TLC goes past the failure, counting the state after it, when its second pass built the tuple
+    let spec = fixture(
+        dir.path(),
+        &members(r"x \in {<<1>>, <<2>>}"),
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    placed_failure(&spec, "2147:1", (2, 1, 1));
     for (body, generated) in [
-        // TLC goes past the failure, counting the state after it, when its second pass built
-        // the tuple (2 generated), and stops there on one SpecProcessor computed at startup
-        // (1 generated); the interpreter tracks neither member's source
-        (members(r"x \in {<<1>>, <<2>>}"), 2),
+        // it stops there on a tuple SpecProcessor computed at startup, whose source the
+        // interpreter does not track
         (members(r"x \in S"), 1),
         // SpecProcessor fails to compute the definition, so the pass builds the tuple whose
         // EXCEPT fails, where the interpreter does not place the failure
@@ -3233,6 +3283,7 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
         // TLC's second pass goes past the error, counting both initial states, and its frozen
         // stack keeps the second disjunct's expressions
         (r"x = <<1>> \/ x = <<2>>", "x[2] = 1", "2102:1", "2147:1", 2),
+        (r"x \in {<<1>>, <<2>>}", "x[2] = 1", "2102:1", "2147:1", 2),
     ] {
         let spec = fixture(
             dir.path(),
@@ -3279,7 +3330,7 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
     // a failure on a value whose source the interpreter cannot place stops every backend
     let spec = fixture(
         dir.path(),
-        "VARIABLE x\nInit == x \\in {<<1>>, <<2>>}\nNext == x' = x\nInv == x[2] = 1",
+        "VARIABLE x\nS == {<<1>>, <<2>>}\nInit == x \\in S\nNext == x' = x\nInv == x[2] = 1",
         "INIT Init NEXT Next INVARIANT Inv",
     );
     for backend in ["interp", "auto", "jit", "rustc"] {
@@ -3587,6 +3638,7 @@ fn an_initial_view_failure_counts_the_states_after_it_by_its_source() {
         (body("<<1>>", "y = 1"), cfg, "2147:1", 2),
         // the VIEW builds the tuple it applies, whatever it holds
         (body("<<1>>", "<<x, y>>[3]"), cfg, "2103:1", 1),
+        (body("<<1>>", "[a |-> x, b |-> y].c"), cfg, "2103:1", 1),
         // a number never has a source, and the VIEW reads no other value
         (body("<<1>>", "x.foo"), cfg, "2103:1", 1),
         (body("<<1>>", "UNION {x}"), cfg, "2103:1", 1),

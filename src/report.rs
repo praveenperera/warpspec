@@ -15,9 +15,9 @@ mod simulate;
 mod stop;
 mod totals;
 pub(crate) mod transcript;
-use crate::dispatch::{CheckEffects, Engine, Path};
+use crate::dispatch::{CheckEffects, Path};
 
-use crate::progress::{self, Deepening, Human, Reporter, Search};
+use crate::progress::{self, Deepening, Human, Reporter};
 use crate::request::{Backend, Cpu, Mode, Request};
 pub(crate) use answer::Answer;
 use answer::ResolveStop;
@@ -229,17 +229,21 @@ impl Output {
         self.state_dump = Some(dump);
     }
 
-    pub(crate) fn start(&mut self, path: Path) {
-        self.start_at(path, Instant::now());
-    }
     /// Starts the run that answers the check; a new path drops any cache entry an earlier
     /// path recorded, since that path's code answers nothing
-    pub(crate) fn start_at(&mut self, path: Path, started: Instant) {
+    pub(crate) fn start(&mut self, path: Path) {
+        path.search_starts();
+        self.ran(path, Instant::now());
+    }
+
+    /// Records that `path`, which announced its own search, answered the check from `started`
+    pub(crate) fn ran(&mut self, path: Path, started: Instant) {
         self.answered_by(path, started, Answerer::Check);
     }
 
     /// The check adopted tier 0's probe, which took `path` from `started`
     pub(crate) fn adopt_at(&mut self, path: Path, started: Instant) {
+        path.search_starts();
         self.answered_by(path, started, Answerer::Tier0Probe);
     }
 
@@ -351,17 +355,6 @@ impl Output {
     }
 
     fn answered_by(&mut self, path: Path, at: Instant, by: Answerer) {
-        let (engine, reason) = match &path {
-            // a device reports its counts only once its search is done
-            Path::Device(..) => (None, None),
-            Path::Compiled(Engine::Jit) => (Some("Cranelift JIT"), None),
-            Path::Compiled(Engine::Rustc) => (Some("rustc runner"), None),
-            Path::Interpreter => (Some("interpreter"), None),
-            Path::Fallback(fallback) => (Some("interpreter"), Some(fallback.why.clone())),
-        };
-        if let Some(engine) = engine {
-            progress::search_starts(Search { engine, reason });
-        }
         self.path = Some(Started { path, at, by });
         self.cache = None;
     }

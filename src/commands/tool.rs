@@ -2,7 +2,7 @@
 //! progress shown while a search runs
 use crate::progress::{Cadence, Render, Search, Tick};
 use crate::report::tlc::{Rate, Stream, Tlc};
-use crate::report::transcript::{LiveTranscript, OrderedTranscript};
+use crate::report::transcript::{Explores, LiveTranscript, OrderedTranscript};
 use std::{
     fs::File,
     io::{self, Seek, SeekFrom, Write},
@@ -378,7 +378,12 @@ impl Progress {
     /// `-userFile` took none of them, which the answer reports
     fn open(&self, live: &mut LiveTranscript, engine: &str) -> bool {
         let p = &self.printer;
-        let Ok(opening) = OrderedTranscript::before_search(&self.startup, &self.messages) else {
+        let explores = match p.simulation_seed {
+            Some(_) => Explores::Walks,
+            None => Explores::Graph,
+        };
+        let Ok(opening) = OrderedTranscript::before_search(&self.startup, &self.messages, explores)
+        else {
             return false;
         };
         let printed: Vec<_> = opening.prints().collect();
@@ -413,7 +418,7 @@ impl Render for Progress {
                 ..
             } => init.zip(init_generated),
             Snapshot::Dfid { init, .. } => Some((init, init)),
-            Snapshot::Simulate { .. } => None,
+            Snapshot::Simulate { .. } => tick.init,
         };
         // continued initial violations come from the finished transcript, before these totals
         if !p.defer_init
@@ -427,6 +432,9 @@ impl Render for Progress {
             if p.dfid.is_some() {
                 s.dfid_init(count);
             } else {
+                if matches!(counts, Snapshot::Simulate { .. }) {
+                    s.simulation_init(generated);
+                }
                 s.init(count);
             }
         }
@@ -459,7 +467,7 @@ impl Render for Progress {
                 distinct,
                 ..
             } => s.dfid_progress(generated, distinct),
-            Snapshot::Simulate { .. } => {}
+            Snapshot::Simulate { generated, traces } => s.walking(traces, generated),
         }
         let _ = io::stdout().flush();
     }

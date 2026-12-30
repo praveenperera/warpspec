@@ -3,7 +3,7 @@
 //! This module alone knows TLC's message numbers, classes and frames
 use super::{Finished, NUMBER_TOO_BIG, Render, deepest, false_check, print, totals};
 use crate::progress::{Deepening, grouped};
-use crate::report::answer::Rows;
+use crate::report::answer::{ResolutionRaised, Rows, Unresolved};
 use crate::report::stop::{ConfigFault, StopCause, StopNotice};
 use crate::report::transcript::{
     ActionSource, Behavior, Failure, InitCheck, Interruption, Item, Message, OrderedTranscript,
@@ -318,8 +318,18 @@ impl Stream {
         }
     }
 
-    pub(super) fn unresolved(self, why: &str) {
-        self.emit(1000, 1, why);
+    pub(super) fn unresolved(self, unresolved: &Unresolved) {
+        let Unresolved {
+            message,
+            code,
+            raised,
+        } = unresolved;
+        match raised {
+            ResolutionRaised::Caught => self.emit(*code, 1, message),
+            ResolutionRaised::Uncaught => {
+                self.unexpected("java.lang.RuntimeException", *code, message)
+            }
+        }
     }
 
     pub(super) fn behavior(self, behavior: Behavior) {
@@ -456,25 +466,36 @@ impl Stream {
         let generated = stats.states_generated;
         let count = stats.traces_completed
             + u64::from(stats.initial.is_some() && stats.failing_trace.is_some());
-        let progress = format!(
-            "Progress({count}) at {}: {generated} states generated, -1 distinct states found, -1 states left on queue.",
-            now()
-        );
-        if !unresolved {
-            self.emit(2209, 0, &progress);
+        let closes = !unresolved || stats.failing_trace.is_some();
+        if closes {
+            self.walking(count, generated);
         }
         if *code == 0 {
-            self.emit(2209, 0, &progress);
+            self.walking(count, generated);
         }
         // a failed behavior prints the totals itself, and the others once the run ends
-        if *code != 10 && (!unresolved || stats.failing_trace.is_some()) {
+        if *code != 10 && closes {
             let seed = simulation.seed as i64;
             let aril = simulation.aril;
             self.emit(2210, 0, format_args!("The number of states generated: {generated}\nSimulation using seed {seed} and aril {aril}"));
         }
         if *lasso && !unresolved {
-            self.emit(2209, 0, &progress);
+            self.walking(count, generated);
         }
+    }
+
+    pub(crate) fn simulation_init(self, generated: u64) {
+        self.emit(
+            2269,
+            0,
+            format_args!("Computed {generated} initial states..."),
+        );
+    }
+
+    /// A simulation's counts, which TLC gives in the form of a search's with the states it does
+    /// not count as -1
+    pub(crate) fn walking(self, behaviors: u64, generated: u64) {
+        self.emit(2209, 0, format_args!("Progress({behaviors}) at {}: {generated} states generated, -1 distinct states found, -1 states left on queue.", now()));
     }
 
     pub(crate) fn computing_init(self) {
@@ -818,11 +839,7 @@ impl Tlc<'_> {
             // the depth-first checker says only that they are done
             Message::ComputingInit if self.0.dfid.is_some() => {}
             Message::ComputingInit => s.computing_init(),
-            Message::SimulationInit(generated) => s.emit(
-                2269,
-                0,
-                format_args!("Computed {generated} initial states..."),
-            ),
+            Message::SimulationInit(generated) => s.simulation_init(*generated),
             Message::CheckingLiveness(stats) => s.checking_liveness(stats),
             Message::LivenessChecked => s.liveness_checked(),
             Message::Failed(failure) if self.0.dfid.is_some() => s.dfid_failure(failure),
@@ -830,7 +847,7 @@ impl Tlc<'_> {
             // TLC lists every failure where it met it
             Message::Found(_) => {}
             Message::Unrecovered(error) => s.unrecovered(*error),
-            Message::Unresolved(why) => s.unresolved(why),
+            Message::Unresolved(unresolved) => s.unresolved(unresolved),
             Message::Walked(walked) => s.walked(walked),
             Message::Completed => s.emit(
                 2193,

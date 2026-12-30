@@ -206,7 +206,25 @@ impl AnswerKind {
 pub(super) enum Publication<'a> {
     Primary,
     Postcondition(&'a PostconditionOutcome),
-    Resolution(String),
+    Resolution(Unresolved),
+}
+
+/// A `POSTCONDITION` TLC could not resolve
+#[derive(Debug)]
+pub(crate) struct Unresolved {
+    pub(crate) message: String,
+    /// TLC's code for the message
+    pub(crate) code: u16,
+    pub(crate) raised: ResolutionRaised,
+}
+
+/// Where TLC reports the exception resolving a cfg name raises
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolutionRaised {
+    /// The simulator catches it and prints its message
+    Caught,
+    /// It ends the model checker, which prints it as an unexpected exception
+    Uncaught,
 }
 
 fn warnings(messages: &CheckMessages) -> Vec<String> {
@@ -615,13 +633,29 @@ impl Answer {
                     return Err(ResolveStop::Checks(resolution(name, *failure)));
                 }
                 Disposition::Exit151 | Disposition::Exit255 => {
-                    code = if *action == Disposition::Exit151 {
-                        151
-                    } else {
-                        255
+                    let raised = match (action, self.simulation()) {
+                        (Disposition::Exit255, _) => ResolutionRaised::Uncaught,
+                        (_, Some(walks)) if walks.stats.initial.is_some() => {
+                            ResolutionRaised::Caught
+                        }
+                        // the exception leaves `doInit`, which an initial state's failure ended
+                        _ => {
+                            return Err(ResolveStop::Checks(format!(
+                                "a POSTCONDITION {name} TLC cannot resolve after an initial \
+                                 state fails, where TLC evaluates Init again before it stops"
+                            )));
+                        }
+                    };
+                    code = match raised {
+                        ResolutionRaised::Caught => 151,
+                        ResolutionRaised::Uncaught => 255,
                     };
                     result = AnswerKind::Error;
-                    disposition = Publication::Resolution(resolution(name, *failure));
+                    disposition = Publication::Resolution(Unresolved {
+                        message: resolution(name, *failure),
+                        code: failure.code(),
+                        raised,
+                    });
                 }
             },
             Postconditions::Ran { outcomes } => {
@@ -713,11 +747,10 @@ impl Answer {
 }
 
 impl Resolved<'_> {
-    pub(crate) fn resolution_error(&self) -> Option<&str> {
-        if let Publication::Resolution(why) = &self.disposition {
-            Some(why)
-        } else {
-            None
+    pub(crate) fn unresolved(&self) -> Option<&Unresolved> {
+        match &self.disposition {
+            Publication::Resolution(unresolved) => Some(unresolved),
+            Publication::Primary | Publication::Postcondition(_) => None,
         }
     }
 }

@@ -99,9 +99,13 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
         out["timings"]["search_s"] = json!(s.seconds);
     }
     match &resolved.disposition {
-        Publication::Resolution(why) => {
-            out["error"] =
-                json!({"kind":"spec_evaluation","message":why,"invariant":null,"hint":null});
+        Publication::Resolution(unresolved) => {
+            out["error"] = json!({
+                "kind": "spec_evaluation",
+                "message": unresolved.message,
+                "invariant": null,
+                "hint": null,
+            });
         }
         Publication::Postcondition(check) => {
             out["violation"] = json!({"kind":check_name(check.kind),"property":check.name});

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use harness::{json, repo, stdout, wait_for_exit, warpspec};
 
-/// The compiled Plane search can finish in under 100 ms
-const INTERVAL: &str = "0.002";
+/// The compiled Plane search can finish in 4 ms
+const INTERVAL: &str = "0.0001";
 /// Plane's 61 * 61 states, each stepping to 61 states by x and 61 by y
 const PLANE: (u64, u64) = (453_963, 3_721);
 
@@ -193,12 +193,15 @@ fn plain_tlc_prints_progress_lines_before_the_verdict() {
 
 #[test]
 fn check_shows_progress_on_stderr_unless_json_or_quiet() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
     let args = [
         "check",
         "tests/specs/tlc/Plane.tla",
         "--cpu",
         "--threads",
         "1",
+        "--cache-dir",
+        cache.path().to_str().expect("utf-8 path"),
     ];
     let run = |extra: &[&str]| {
         warpspec(&[&args[..], extra].concat())
@@ -206,25 +209,28 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
             .output()
             .expect("run warpspec check")
     };
-    let shown = run(&[]);
-    assert_eq!(shown.status.code(), Some(0), "{}", stdout(&shown));
-    let err = String::from_utf8_lossy(&shown.stderr);
-    // stderr is a pipe, so each report is a line of its own
-    let lines: Vec<&str> = err
-        .lines()
-        .filter(|l| l.starts_with("progress: depth "))
-        .collect();
-    assert!(lines.len() >= 2, "{err}");
-    assert!(
-        lines.iter().all(|l| l.contains(" states generated, ")
-            && l.contains(" on queue (")
-            && l.ends_with(" [Cranelift JIT]")),
-        "{err}"
-    );
-    // the runner's own progress lines never reach the output
-    assert!(!err.contains("warpspec-progress"), "{err}");
-    assert!(!err.contains("Search restarted"), "{err}");
-    assert!(!stdout(&shown).contains("progress"), "{}", stdout(&shown));
+    // the second check reuses the image the first compiled, and searches once too
+    for image in ["compiled", "cached"] {
+        let shown = run(&[]);
+        assert_eq!(shown.status.code(), Some(0), "{}", stdout(&shown));
+        let err = String::from_utf8_lossy(&shown.stderr);
+        // stderr is a pipe, so each report is a line of its own
+        let lines: Vec<&str> = err
+            .lines()
+            .filter(|l| l.starts_with("progress: depth "))
+            .collect();
+        assert!(lines.len() >= 2, "{image}: {err}");
+        assert!(
+            lines.iter().all(|l| l.contains(" states generated, ")
+                && l.contains(" on queue (")
+                && l.ends_with(" [Cranelift JIT]")),
+            "{image}: {err}"
+        );
+        // the runner's own progress lines never reach the output
+        assert!(!err.contains("warpspec-progress"), "{image}: {err}");
+        assert!(!err.contains("Search restarted"), "{image}: {err}");
+        assert!(!stdout(&shown).contains("progress"), "{}", stdout(&shown));
+    }
 
     for quiet in ["--json", "--quiet"] {
         let out = run(&[quiet]);

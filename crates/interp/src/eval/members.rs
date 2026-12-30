@@ -652,6 +652,12 @@ impl<'p> Machine<'p> {
         if !self.holds_filter_effect(set) {
             return Ok(None);
         }
+        let listed = self.enumerated_on_demand(set)?;
+        Ok(Some(Members::Listed(listed.members(self.budget())?)))
+    }
+
+    /// `set.toSetEnum()`, running each predicate as the walk reaches a member
+    fn enumerated_on_demand(&self, set: &Value) -> R<Value> {
         let budget = self.budget();
         let mut elements = Elements::open(self, set, false).map_err(WalkFault::into_fault)?;
         let mut out = Vec::new();
@@ -659,8 +665,21 @@ impl<'p> Machine<'p> {
             budget.push(&mut out, x)?;
             budget.check_set_size(out.len() as u64)?;
         }
-        let listed = Value::set_unsized(out, budget, false)?;
-        Ok(Some(Members::Listed(listed.members(budget)?)))
+        Value::set_unsized(out, budget, false)
+    }
+
+    /// The listing `x = y` compares in place of a set of tuples, records or functions `x`, where
+    /// a predicate with an effect says what `x` holds and `y` is listed already. TLC keeps the
+    /// listing in the set from then on (`convertAndCache`)
+    pub(super) fn listed_to_compare(&self, x: &Value, y: &Value) -> R<Option<Value>> {
+        let combined = matches!(x, Value::Lazy(l)
+            if matches!(**l, Lazy::Product(_) | Lazy::RecSet(_) | Lazy::FunSet(..)));
+        if !combined || !matches!(y, Value::Set(_)) || !self.holds_filter_effect(x) {
+            return Ok(None);
+        }
+        let listed = self.enumerated_on_demand(x);
+        self.keeps_listing(x);
+        listed.map(Some)
     }
 
     /// Member `i` of the walk [`Self::assignment_walk`] opened

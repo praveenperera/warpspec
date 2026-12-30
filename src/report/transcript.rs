@@ -4,7 +4,7 @@
 //! finalizers' checks and the totals, as TLC does. Every renderer and the `-userFile` read that
 //! order and none computes its own, so no two can disagree. A check that stops with no answer
 //! has a [`StopTranscript`] instead, which can hold only what a stop may show
-use super::answer::{Answer, Resolved, Rows, covers_trace};
+use super::answer::{Answer, Resolved, Rows, Unresolved, covers_trace};
 use super::stop::{StopExtras, StopNotice};
 use crate::progress::Deepening;
 use std::fmt::{self, Display, Formatter};
@@ -120,13 +120,20 @@ pub(crate) enum Message<'a> {
     /// The trace ends early, with the error that kept its next state from being rebuilt
     Unrecovered(Interruption<'a>),
     /// A POSTCONDITION that could not be called
-    Unresolved(&'a str),
+    Unresolved(&'a Unresolved),
     Walked(Walked<'a>),
     Completed,
     /// Where the spec raised the error
     Stack(Stack<'a>),
     /// New successors per expanded state: mean, minimum, maximum and 95th percentile
     Outdegree(u128, usize, usize, usize),
+}
+
+/// How a check explores the states, which decides whether TLC announces Init before it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Explores {
+    Graph,
+    Walks,
 }
 
 /// The end of a simulation
@@ -278,10 +285,14 @@ impl<'a> OrderedTranscript<'a> {
     pub(crate) fn before_search(
         prints: &'a PrintLog,
         messages: &'a CheckMessages,
+        explores: Explores,
     ) -> Result<Self, TranscriptError> {
         let mut out = Builder::new(prints, None);
         out.opening(messages)?;
-        out.message(Message::ComputingInit);
+        match explores {
+            Explores::Graph => out.message(Message::ComputingInit),
+            Explores::Walks => {}
+        }
         Ok(out.finish())
     }
 
@@ -344,7 +355,13 @@ impl LiveTranscript {
     ) -> impl Iterator<Item = &'t Item<'a>> {
         let shown = self.shown.map_or(0, |(items, _)| items);
         let items = transcript.items.iter().skip(shown);
-        items.filter(move |item| !(self.init && matches!(item, Item::InitDone(_))))
+        let init = |item: &Item<'_>| {
+            matches!(
+                item,
+                Item::InitDone(_) | Item::Message(Message::SimulationInit(_))
+            )
+        };
+        items.filter(move |item| !(self.init && init(item)))
     }
 
     /// The prints of `transcript` still to show
@@ -648,8 +665,8 @@ impl<'a> Builder<'a> {
             }
         }
         self.phase(PrintPhase::Liveness)?;
-        if let Some(why) = resolved.resolution_error() {
-            self.message(Message::Unresolved(why));
+        if let Some(unresolved) = resolved.unresolved() {
+            self.message(Message::Unresolved(unresolved));
         }
         if let Some(sim) = self.simulation {
             self.walked(sim, verdict, resolved);
@@ -700,7 +717,7 @@ impl<'a> Builder<'a> {
             simulation,
             code: resolved.code,
             lasso: matches!(verdict, Verdict::LivenessViolated { .. }),
-            unresolved: resolved.resolution_error().is_some(),
+            unresolved: resolved.unresolved().is_some(),
         }));
         self.items.extend(checks.into_iter().flatten());
     }
@@ -1587,7 +1604,8 @@ mod tests {
         ]);
         let later = vec!["init".to_owned()];
         let messages = CheckMessages::default();
-        let opening = OrderedTranscript::before_search(&startup, &messages).unwrap();
+        let opening =
+            OrderedTranscript::before_search(&startup, &messages, Explores::Graph).unwrap();
         assert!(
             matches!(
                 opening.items(),
@@ -1608,11 +1626,13 @@ mod tests {
             opening.items()
         );
         let mut live = LiveTranscript::default();
-        let mut answer = OrderedTranscript::before_search(&startup, &messages).unwrap();
+        let mut answer =
+            OrderedTranscript::before_search(&startup, &messages, Explores::Graph).unwrap();
         answer.items.push(Item::Print {
             phase: PrintPhase::Initial,
             values: &later,
         });
+        answer.items.push(Item::Message(Message::SimulationInit(1)));
         answer.items.push(Item::InitDone(InitCount::default()));
         assert_eq!(live.rest_prints(&answer).count(), 3);
         live.show(&opening);

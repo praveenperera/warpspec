@@ -2,8 +2,7 @@
 //! false Assert computing a successor or in a `[][A]_v` conjunct (TLC's exit 14, or under
 //! `-simulate` and `-dfid` 255 for a successor and 13 for the conjunct), an error computing an
 //! initial state (75) and any other error in a `[][A]_v` conjunct (75 for TLC's core
-//! evaluator, 255 for a standard module), each with its own JSON kind, message and trace, and
-//! none with the overflow's `--int-bits` hint
+//! evaluator, 255 for a standard module), each with its own JSON kind, message and trace
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -70,7 +69,7 @@ fn a_false_assert_in_next_is_no_encoding_overflow() {
     assert_eq!(v["error"]["hint"], Value::Null, "{v}");
     assert_eq!(
         v["error"]["message"],
-        "Error: The first argument of Assert evaluated to FALSE computing a successor with action NextAssert."
+        "The first argument of Assert evaluated to FALSE; the second argument was:\n\"x too big\""
     );
     // TLC's behavior up to the state whose successor fails the Assert
     assert_eq!(xs(&v), [0, 1, 2]);
@@ -174,7 +173,8 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
     let tlc = |f: &str| format!("tests/specs/tlc/{f}");
     for (spec, cfg, flags, kind) in [
         ("PrunedAssert.tla", None, &[][..], "action_property_assert"),
-        // a simulation checks the step to the pruned successor as the search does
+        // a simulation checks the step to the pruned successor as the search does, and only the
+        // interpreter walks one with a property
         (
             "PrunedAssert.tla",
             None,
@@ -190,7 +190,7 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
         ("CutOrder.tla", None, &[], "assert"),
         ("CutOrder.tla", None, &["--int-bits", "32"], "assert"),
     ] {
-        for backend in ["jit", "rustc"] {
+        for backend in ["jit", "rustc", "interp", harness::AUTO_COLD] {
             let spec = tlc(spec);
             let cfg = cfg.map(tlc);
             let mut args = vec!["check", &spec];
@@ -200,56 +200,62 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
             let out = run(&args);
             let v = json(&out);
             let simulated = flags.contains(&"--simulate");
+            if simulated && matches!(backend, "jit" | "rustc") {
+                assert_eq!(out.status.code(), Some(1), "{args:?}: {v}");
+                assert_eq!(v["result"], "stopped", "{args:?}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
+                assert_eq!(v["trace"], Value::Null, "{args:?}: {v}");
+                continue;
+            }
             assert_eq!(
                 out.status.code(),
                 Some(if simulated { 13 } else { 14 }),
                 "{args:?}: {v}"
             );
             assert_eq!(v["error"]["kind"], kind, "{args:?}: {v}");
+            if simulated {
+                assert_eq!(xs(&v), [0, 1, 2], "{args:?}: {v}");
+            }
         }
     }
 }
 
 /// An error a CONSTRAINT or ACTION_CONSTRAINT raises is TLC's exit 14 with TLC's trace, whose
-/// last state is the successor the constraint pruned, on every CPU backend; a cold check's tier 0
-/// answers it directly and leaves Next's own error beside such a constraint to the compiled
-/// pipeline, which tells the two apart
+/// last state is the successor the constraint pruned, on every CPU backend that compiles the
+/// constraint; a cold check's tier 0 answers it, and Next's own error beside such a constraint
 #[test]
 fn an_error_a_constraint_may_raise_is_tier_0s() {
     /// What raised a case's error
     #[derive(Clone, Copy, PartialEq)]
     enum Raiser {
         Constraint,
+        /// A constraint whose operators only the interpreter runs
+        InterpretedConstraint,
         Next,
     }
-    /// A spec, its cfg, TLC's message, TLC's trace of x and what raised the error
+    /// A spec, its cfg, the Assert's second argument, TLC's trace of x and what raised the error
     type Case<'a> = (&'a str, Option<&'a str>, &'a str, &'a [i64], Raiser);
     let tlc = |f: &str| format!("tests/specs/tlc/{f}");
-    const STATE: &str = "Error: The first argument of Assert evaluated to FALSE evaluating the \
-                         CONSTRAINT on a successor with action Next.";
-    const STEP: &str = "Error: The first argument of Assert evaluated to FALSE evaluating the \
-                        ACTION_CONSTRAINT on a successor with action Next.";
-    const NEXT: &str = "Error: The first argument of Assert evaluated to FALSE computing a successor with action Next.";
     let cases: [Case; 4] = [
         // an Assert in a CONSTRAINT that runs TLC's operators as the CPU explores
         (
             "RuntimeAssert.tla",
             None,
-            STATE,
+            "state check",
             &[0, 1],
-            Raiser::Constraint,
+            Raiser::InterpretedConstraint,
         ),
         (
             "ConstraintAssert.tla",
             Some("ConstraintAssertState.cfg"),
-            STATE,
+            "state check",
             &[0, 1, 2],
             Raiser::Constraint,
         ),
         (
             "ConstraintAssert.tla",
             Some("ConstraintAssertStep.cfg"),
-            STEP,
+            "step check",
             &[0, 1, 2],
             Raiser::Constraint,
         ),
@@ -257,7 +263,7 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
         (
             "NextAssertBesideConstraint.tla",
             None,
-            NEXT,
+            "next check",
             &[0, 1],
             Raiser::Next,
         ),
@@ -267,7 +273,13 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
         assert_eq!(v["exit_code"], 14, "{args:?}: {v}");
         assert_eq!(v["error"]["kind"], "assert", "{args:?}: {v}");
         assert_eq!(v["error"]["action"], "Next", "{args:?}: {v}");
-        assert_eq!(v["error"]["message"], message, "{args:?}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            format!(
+                "The first argument of Assert evaluated to FALSE; the second argument was:\n\"{message}\""
+            ),
+            "{args:?}: {v}"
+        );
         assert_eq!(xs(v), trace, "{args:?}: {v}");
         let last = v["trace"].as_array().and_then(|t| t.last());
         let pruned = if pruned {
@@ -279,7 +291,7 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
     };
     for (spec, cfg, message, trace, raiser) in cases {
         // the trace ends on the successor a constraint pruned, marked as such
-        let pruned = raiser == Raiser::Constraint;
+        let pruned = raiser != Raiser::Next;
         let spec = tlc(spec);
         let cfg = cfg.map(tlc);
         let mut args = vec!["check", &spec];
@@ -289,37 +301,76 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
             let args = [&args[..], &["--cpu-backend", backend]].concat();
             let out = run(&args);
             let v = json(&out);
+            if raiser == Raiser::InterpretedConstraint {
+                assert_eq!(out.status.code(), Some(1), "{args:?}: {v}");
+                assert_eq!(v["result"], "stopped", "{args:?}: {v}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
+                assert_eq!(v["trace"], Value::Null, "{args:?}: {v}");
+                continue;
+            }
             expect(&args, &out, &v, message, trace, pruned);
             assert_eq!(v["cpu_backend"], backend, "{args:?}: {v}");
         }
-        let out = harness::tier0(&args).output().expect("run warpspec");
+        // the bound keeps the check from racing the generator
+        let args = [&args[..], &["--no-cache"]].concat();
+        let out = harness::tier0(&args)
+            .env("WARPSPEC_TIER0_MAX_MS", "600000")
+            .output()
+            .expect("run warpspec");
         let v = json(&out);
         expect(&args, &out, &v, message, trace, pruned);
-        let how = match raiser {
-            Raiser::Constraint => "checked",
-            Raiser::Next => "declined",
-        };
-        assert_eq!(v["tier0"]["outcome"], how, "{args:?}: {v}");
+        assert_eq!(v["cpu_backend"], "interp", "{args:?}: {v}");
+        let how = v["tier0"]["outcome"].as_str();
+        match raiser {
+            Raiser::Constraint | Raiser::Next => {
+                assert_eq!(how, Some("checked"), "{args:?}: {v}");
+            }
+            // the compiler's refusal can arrive before or after the interpreter's answer
+            Raiser::InterpretedConstraint => {
+                assert!(matches!(how, Some("checked" | "fallback")), "{args:?}: {v}");
+            }
+        }
     }
 }
 
+/// `x` reaches 40 in TLC's 41 states, past the 5 bits `--no-auto-widen` leaves it
 #[test]
-fn an_encoding_overflow_keeps_its_hint() {
-    let out = run(&[
-        "check",
-        "tests/specs/EncodingOverflow.tla",
-        "--cpu",
-        "--json",
-        // widening would take x past 31 to TLC's 41 states
-        "--no-auto-widen",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
-    assert_eq!(v["error"]["action"], "Next", "{v}");
-    let hint = v["error"]["hint"].as_str().expect("a hint");
-    assert!(hint.contains("--int-bits"), "{hint}");
-    assert_eq!(xs(&v).last(), Some(&31), "{v}");
+fn an_encoding_overflow_names_the_limit_a_value_passed() {
+    let check = |backend: &str, tier0: &str| {
+        let out = harness::warpspec(&[
+            "check",
+            "tests/specs/EncodingOverflow.tla",
+            "--cpu",
+            "--json",
+            "--no-auto-widen",
+            "--cpu-backend",
+            backend,
+        ])
+        .env("WARPSPEC_TIER0", tier0)
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        (out, v)
+    };
+    for backend in ["jit", "rustc"] {
+        let (out, v) = check(backend, "off");
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
+        assert_eq!(
+            v["error"]["cause"],
+            serde_json::json!({"kind": "int", "at": "x", "detail": "needs 6 integer bits, has 5"}),
+            "{backend}: {v}"
+        );
+        assert_eq!(v["stats"], Value::Null, "{backend}: {v}");
+        assert_eq!(v["trace"], Value::Null, "{backend}: {v}");
+    }
+    for backend in ["interp", "auto"] {
+        let (out, v) = check(backend, "off");
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(harness::counts(&v), (41, 41, 41), "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -327,12 +378,9 @@ fn an_error_computing_an_initial_state_exits_75() {
     for (cfg, why) in [
         (
             "ErrorsInitAssert.cfg",
-            "Error: Evaluating Init failed: the first argument of Assert evaluated to FALSE.",
+            "The first argument of Assert evaluated to FALSE; the second argument was:\n\"no initial state\"",
         ),
-        (
-            "ErrorsInitDiv.cfg",
-            "Error: Evaluating Init failed: The second argument of \\div is 0.",
-        ),
+        ("ErrorsInitDiv.cfg", "The second argument of \\div is 0."),
     ] {
         let (out, v) = check(cfg);
         assert_eq!(out.status.code(), Some(75), "{cfg}: {v}");
@@ -384,7 +432,11 @@ fn tlc_frames_the_errors_with_tlcs_codes() {
         "{pruned}"
     );
     for (i, x) in [(1, 0), (2, 1), (3, 2)] {
-        let action = if i == 1 { "Initial predicate" } else { "Next" };
+        let action = if i == 1 {
+            "Initial predicate"
+        } else {
+            "Next line 7, col 9 to line 7, col 27 of module PrunedAssert"
+        };
         let state = format!("@!@!@STARTMSG 2217:4 @!@!@\n{i}: <{action}>\nx = {x}\n");
         assert!(pruned.contains(&state), "{state:?} in:\n{pruned}");
     }
@@ -400,7 +452,7 @@ fn tlc_frames_the_errors_with_tlcs_codes() {
     // TLC's EC.TLC_ACTION_PROPERTY_EVALUATION_FAILED
     let action = frame("ErrorsActionAssert.cfg");
     assert!(
-        action.contains("@!@!@STARTMSG 2113:1 @!@!@\nEvaluating action property ActAssert failed.\n@!@!@STARTMSG 2132:0 @!@!@\nThe first argument of Assert evaluated to FALSE.\n@!@!@ENDMSG 2132 @!@!@\n@!@!@ENDMSG 2113 @!@!@"),
+        action.contains("@!@!@STARTMSG 2113:1 @!@!@\nEvaluating action property ActAssert failed.\n@!@!@STARTMSG 2132:0 @!@!@\nThe first argument of Assert evaluated to FALSE; the second argument was:\n\"x' = 2\"\n@!@!@ENDMSG 2132 @!@!@\n@!@!@ENDMSG 2113 @!@!@"),
         "{action}"
     );
     assert!(action.contains("@!@!@STARTMSG 2121:1 @!@!@"), "{action}");

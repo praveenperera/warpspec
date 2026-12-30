@@ -438,7 +438,7 @@ fn on_device<T>(
             "GPU search returned a claim without a device name".into(),
         ));
     };
-    output.start_at(Path::Device(target, name), started);
+    output.ran(Path::Device(target, name), started);
     Ok(exit.into_claim())
 }
 

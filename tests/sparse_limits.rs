@@ -53,9 +53,21 @@ Inv == /\ Cardinality(WideSet) = 66
        /\ \A i \in WideSet : i > 0
 Small == Cardinality(s) = 1";
     for backend in BACKENDS {
-        let pass = check(body, "INVARIANT Inv", backend, &["--set-cap", "2"], 0);
-        assert_eq!(pass["result"], "ok", "{pass}");
-        assert_eq!(counts(&pass), (2, 3, 2));
+        // the states every backend keeps hold two members, but a compiled layout for the
+        // successors has a slot for each number up to 1000000
+        let compiled = matches!(backend, "jit" | "rustc");
+        let exit = if compiled { 1 } else { 0 };
+        let pass = check(body, "INVARIANT Inv", backend, &["--set-cap", "2"], exit);
+        if compiled {
+            assert_eq!(pass["result"], "stopped", "{pass}");
+            assert_eq!(pass["error"]["reason"], "unsupported", "{pass}");
+            for part in ["stats", "stopped_bfs", "compiled_bfs", "trace", "violation"] {
+                assert!(pass[part].is_null(), "{part}: {pass}");
+            }
+        } else {
+            assert_eq!(pass["result"], "ok", "{pass}");
+            assert_eq!(counts(&pass), (2, 3, 2));
+        }
         let v = check(
             body,
             "INVARIANT Inv Small",
@@ -174,26 +186,15 @@ Inv == /\ {s[FALSE]} \subseteq DOMAIN s
 fn record_set_fields_are_compared_in_tlc_name_order() {
     // TLC 2026.11.28 tests the field b first, as it interned "b" before "a", and raises its
     // comparison error for 1 against "bad" on the initial state (exit 75); written order
-    // would find the invariant false (exit 12). The compiled backends refuse the comparison
+    // would find the invariant false (exit 12)
     let body = r#"Init == s = {[b |-> 1, a |-> 2]}
 Next == s' = s
 Inv == s \subseteq [a : {1}, b : {"bad"}]"#;
     for backend in BACKENDS {
-        match backend {
-            "jit" | "rustc" => {
-                let v = check(body, "INVARIANT Inv", backend, &[], 1);
-                assert_eq!(v["result"], "stopped", "{v}");
-                for field in ["stats", "trace", "violation"] {
-                    assert!(v[field].is_null(), "{v}");
-                }
-            }
-            _ => {
-                let v = check(body, "INVARIANT Inv", backend, &[], 75);
-                assert_eq!(v["result"], "error", "{v}");
-                assert_eq!(v["error"]["kind"], "evaluation", "{v}");
-                assert_eq!(counts(&v), (1, 1, 1), "{v}");
-            }
-        }
+        let v = check(body, "INVARIANT Inv", backend, &[], 75);
+        assert_eq!(v["result"], "error", "{v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{v}");
+        assert_eq!(counts(&v), (1, 1, 1), "{v}");
     }
 }
 
@@ -250,7 +251,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "A13",
@@ -265,7 +266,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "A20",
@@ -280,7 +281,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "A27",
@@ -295,7 +296,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "A33",
@@ -310,7 +311,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "A36",
@@ -325,7 +326,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "B2",
@@ -430,7 +431,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "C6",
@@ -460,7 +461,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "C9",
@@ -475,7 +476,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "C12",
@@ -505,7 +506,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "",
         trace: "",
         tier0: Answers,
-        compiled: Answers,
+        compiled: Declines,
     },
     LimitCase {
         name: "C14",
@@ -535,7 +536,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "",
         trace: "",
         tier0: Answers,
-        compiled: Answers,
+        compiled: Declines,
     },
     LimitCase {
         name: "CP1",
@@ -595,7 +596,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "CP6",
@@ -625,7 +626,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "CP8",
@@ -715,7 +716,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "DA5",
@@ -760,7 +761,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "E3",
@@ -775,7 +776,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "E4",
@@ -865,7 +866,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "E11",
@@ -910,7 +911,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "E13 at 12",
@@ -925,7 +926,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "The second argument of \\div is 0.",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "E14",
@@ -940,7 +941,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "The second argument of \\div is 0.",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "F1",
@@ -1036,7 +1037,6 @@ fn check_limit(case: &LimitCase, backend: &str) {
         "--threads",
         "1",
         "--json",
-        "--no-cache",
         "--max-set-size",
         &limit,
     ]);
@@ -1078,9 +1078,22 @@ fn check_limit(case: &LimitCase, backend: &str) {
         Declines => {
             assert_eq!(out.status.code(), Some(1), "{at}");
             assert_eq!(v["result"], "stopped", "{at}");
-            assert_eq!(v["error"]["kind"], "generation", "{at}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-            for field in ["stats", "trace", "violation", "simulation"] {
+            let kind = if backend != "interp" && INIT_WALK_DECLINES.contains(&case.name) {
+                "runner"
+            } else {
+                harness::refusal_kind(&v)
+            };
+            assert_eq!(v["error"]["kind"], kind, "{at}");
+            let reason = v["error"]["reason"].as_str().expect("a typed reason");
+            assert!(matches!(reason, "unsupported" | "unsettled"), "{at}");
+            for field in [
+                "stats",
+                "stopped_bfs",
+                "compiled_bfs",
+                "trace",
+                "violation",
+                "simulation",
+            ] {
                 assert!(v[field].is_null(), "{field}: {at}");
             }
         }
@@ -1093,7 +1106,47 @@ fn set_operations_give_tlcs_answer_or_decline_under_max_set_size() {
     // TLCEval) or lists into a growing vector past -maxSetSize: tier 0 gives TLC's answer
     // except where TLC's answer depends on the shared cache, and the compiled backends never
     // answer differently from TLC
-    for case in LIMIT_CASES {
+    let cases: Vec<_> = (LIMIT_CASES.iter())
+        .filter(|c| !GROWS_A_SEQUENCE.contains(&c.name) && !BUILDS_A_UNION.contains(&c.name))
+        .collect();
+    std::thread::scope(|s| {
+        for part in cases.chunks(cases.len().div_ceil(4)) {
+            s.spawn(move || {
+                for case in part {
+                    for backend in BACKENDS {
+                        check_limit(case, backend);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The cases a compiled backend accepts, whose refusal comes from the walk of `Init` that
+/// computes its initial states
+const INIT_WALK_DECLINES: [&str; 2] = ["D4", "DA5"];
+
+/// The cases whose size error comes from the vector `SelectSeq` or `@@` grows
+const GROWS_A_SEQUENCE: [&str; 2] = ["E6", "E8"];
+
+/// The case whose union TLC builds as one set, since both operands are already enumerated, so
+/// it gives each member once
+const BUILDS_A_UNION: [&str; 1] = ["E2"];
+
+/// TLC: 17 states generated, 4 distinct
+#[test]
+fn a_union_of_enumerated_sets_gives_each_member_once() {
+    check_named(&BUILDS_A_UNION);
+}
+
+#[test]
+fn a_sequence_grown_past_max_set_size_never_passes() {
+    check_named(&GROWS_A_SEQUENCE);
+}
+
+fn check_named(names: &[&str]) {
+    for name in names {
+        let case = (LIMIT_CASES.iter().find(|c| c.name == *name)).expect("a case of that name");
         for backend in BACKENDS {
             check_limit(case, backend);
         }

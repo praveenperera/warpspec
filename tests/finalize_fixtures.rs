@@ -64,7 +64,7 @@ fn files_in(dir: &Path, skip: &[&str]) -> Written {
 enum Answer {
     /// TLC's whole output, exit code and written files
     Same,
-    /// A refusal: exit 1, naming what the interpreter does not reproduce
+    /// A refusal: exit 1 with no part of an answer
     Refused,
     /// Anything else, with what differed
     Differs(String),
@@ -75,21 +75,66 @@ enum Answer {
 /// compare by their prints, printed states, the order of both and the counts, not whole
 const ERROR_WORDED: &[&str] = &["boom", "err", "nexterrdeadpost"];
 
+/// Whether `warpspec check` refuses the fixture `name` as unsupported, with no part of an answer
+fn refuses(name: &str, workers: u32) -> bool {
+    let dir = tlc_out::fixture(name);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            "R.tla",
+            "R.cfg",
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--cpu-backend",
+            "interp",
+        ])
+        .args(["--threads", &workers.to_string()])
+        .current_dir(dir)
+        .output()
+        .expect("run warpspec check");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a report");
+    let unanswered = ["stats", "verdict", "violation", "trace"];
+    out.status.code() == Some(1)
+        && report["result"] == "stopped"
+        && report["error"]["reason"] == "unsupported"
+        && unanswered.iter().all(|field| report[field].is_null())
+}
+
+/// `text` with the frame of the exception TLC's printer meets on a state it could not recover as
+/// the message `warpspec tlc` gives instead
+fn recovered(text: &str) -> String {
+    text.replace(
+        "Error: TLC threw an unexpected exception.\n\
+         This was probably caused by an error in the spec or model.\n\
+         See the User Output or TLC Console for clues to what happened.\n\
+         The exception was a java.lang.NullPointerException\n\
+         : Cannot read field \"state\" because \"current\" is null\n",
+        "Error: TLC could not recover the next state.\n",
+    )
+}
+
 /// How `warpspec tlc` answers the fixture `name` with `workers` workers
 fn answer(name: &str, workers: u32) -> Answer {
     let (tlc, exit) = tlc_out::tlc_whole(name, workers);
     let (out, written) = run(name, workers);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let text = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    if out.status.code() == Some(1)
-        && (text.contains("unsupported by the interpreter")
-            || (text.contains("Error: POSTCONDITION ") && text.contains("check it with TLC")))
-    {
-        return Answer::Refused;
+    if out.status.code() == Some(1) {
+        let answered = [
+            "is violated",
+            "Error: Deadlock",
+            "State 1:",
+            "states generated",
+        ];
+        return match answered.iter().any(|part| text.contains(part)) || !refuses(name, workers) {
+            true => Answer::Differs(format!("an unclean stop: {text}")),
+            false => Answer::Refused,
+        };
     }
     let same_output = match ERROR_WORDED.contains(&name) {
         false => {
-            let (ours, theirs) = (tlc_out::whole(&stdout), tlc_out::whole(&tlc));
+            let (ours, theirs) = (tlc_out::whole(&stdout), tlc_out::whole(&recovered(&tlc)));
             (ours == theirs)
                 .then_some(())
                 .ok_or(format!("{ours:#?}\nTLC's\n{theirs:#?}"))
@@ -239,7 +284,7 @@ fn each_fixture_prints_tlcs_whole_output_or_refuses() {
 /// A finalizer that stops the check once the search is done leaves no part of the answer on
 /// disk: the state dump the search wrote stays staged and goes with the stop. TLC ends this
 /// check, a POSTCONDITION it refuses as a constant after an initial state's failure, with exit
-/// 151, which the interpreter does not reproduce
+/// 151 and a second pass over Init, which `warpspec tlc` does not reproduce
 #[test]
 fn a_finalizer_that_stops_the_check_leaves_no_dump() {
     let dir = std::env::temp_dir().join(format!("warpspec-finalize-dump-{}", std::process::id()));
@@ -290,8 +335,91 @@ fn a_finalizer_that_stops_the_check_leaves_no_dump() {
     assert_eq!(left, Vec::<String>::new(), "{text}");
 }
 
+/// TLC reports a POSTCONDITION it cannot resolve where the thread that runs it catches the
+/// exception: a finished search ends with an unexpected exception and a simulation prints the
+/// message alone, while a worker's violation swallows it. After an initial state's failure TLC
+/// evaluates Init again, prints included, which no backend reproduces, so the check stops
+#[test]
+fn an_unresolved_postcondition_is_reported_as_the_thread_that_raises_it_reports_it() {
+    const SPEC: &str = "---- MODULE R ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+        Next == x < 2 /\\ x' = x + 1\nLow == x < 2\nPositive == x # 0\nK == TRUE\nT(a) == x = a\n====\n";
+    let simulate = ["-simulate", "num=1", "-depth", "4"];
+    for (post, code, message) in [
+        ("K", 2233, "The post condition K cannot be a constant."),
+        (
+            "Missing",
+            2229,
+            "The post condition Missing specified in the configuration file\n\
+             is not defined in the specification.",
+        ),
+        (
+            "T",
+            2228,
+            "TLC requires post condition not to take any argument, but one was given: T",
+        ),
+    ] {
+        let run = |tag: &str, invariant: &str, backend: &str, flags: &[&str]| {
+            let cfg = format!(
+                "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{invariant}\nPOSTCONDITION {post}\n"
+            );
+            let flags = [&["-tool"][..], flags].concat();
+            let out = run_inline_on(
+                &format!("{tag}-{post}-{backend}"),
+                SPEC,
+                &cfg,
+                backend,
+                &flags,
+            );
+            (
+                out.status.code(),
+                String::from_utf8(out.stdout).expect("UTF-8"),
+            )
+        };
+        for backend in ["interp", "auto"] {
+            let (exit, text) = run("finished", "", backend, &[]);
+            assert_eq!(exit, Some(255), "{backend}: {text}");
+            let framed = format!(
+                "@!@!@STARTMSG 1000:1 @!@!@\nTLC threw an unexpected exception.\n\
+                 This was probably caused by an error in the spec or model.\n\
+                 See the User Output or TLC Console for clues to what happened.\n\
+                 The exception was a java.lang.RuntimeException\n\
+                 : @!@!@STARTMSG {code}:0 @!@!@\n{message}\n@!@!@ENDMSG {code} @!@!@\n\
+                 @!@!@ENDMSG 1000 @!@!@\n"
+            );
+            assert!(text.contains(&framed), "{backend}: {text}");
+
+            let alone =
+                format!("@!@!@STARTMSG {code}:1 @!@!@\n{message}\n@!@!@ENDMSG {code} @!@!@\n");
+            for (invariant, violated) in [("", false), ("INVARIANT Low", true)] {
+                let (exit, text) = run("simulated", invariant, backend, &simulate);
+                assert_eq!(exit, Some(151), "{backend} {invariant}: {text}");
+                assert!(text.contains(&alone), "{backend} {invariant}: {text}");
+                assert_eq!(text.contains("STARTMSG 2110:1"), violated, "{text}");
+            }
+
+            let (exit, text) = run("violated", "INVARIANT Low", backend, &[]);
+            assert_eq!(exit, Some(12), "{backend}: {text}");
+            assert!(text.contains("STARTMSG 2110:1"), "{backend}: {text}");
+            assert!(!text.contains(message), "{backend}: {text}");
+
+            for flags in [&[][..], &simulate] {
+                let (exit, text) = run("initial", "INVARIANT Positive", backend, flags);
+                assert_eq!(exit, Some(1), "{backend} {flags:?}: {text}");
+                for part in ["is violated", "states generated", message] {
+                    assert!(!text.contains(part), "{backend} {flags:?}: {text}");
+                }
+            }
+        }
+    }
+}
+
 /// Runs `warpspec tlc` on an inline spec and cfg on the interpreter backend
 fn run_inline(tag: &str, spec: &str, cfg: &str) -> Output {
+    run_inline_on(tag, spec, cfg, "interp", &[])
+}
+
+/// Runs `warpspec tlc` with `flags` on an inline spec and cfg on `backend`
+fn run_inline_on(tag: &str, spec: &str, cfg: &str, backend: &str, flags: &[&str]) -> Output {
     let dir = std::env::temp_dir().join(format!(
         "warpspec-finalize-inline-{}-{tag}",
         std::process::id()
@@ -301,8 +429,10 @@ fn run_inline(tag: &str, spec: &str, cfg: &str) -> Output {
     std::fs::write(dir.join("R.tla"), spec).expect("write the spec");
     std::fs::write(dir.join("R.cfg"), cfg).expect("write the cfg");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .args(["tlc", "-workers", "1", "-config", "R.cfg", "R.tla"])
-        .env("WARPSPEC_CPU_BACKEND", "interp")
+        .args(["tlc", "-workers", "1"])
+        .args(flags)
+        .args(["-config", "R.cfg", "R.tla"])
+        .env("WARPSPEC_CPU_BACKEND", backend)
         .current_dir(&dir)
         .output()
         .expect("run warpspec tlc");

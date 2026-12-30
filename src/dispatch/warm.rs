@@ -123,12 +123,8 @@ pub(super) fn try_run(
         WarmRun::Fallthrough(Box::new(output))
     };
     output.report_human_progress();
-    if progress::active() {
-        progress::search_starts(progress::Search {
-            engine: "Cranelift JIT",
-            reason: None,
-        });
-    }
+    let path = Path::Compiled(Engine::Jit);
+    path.search_starts();
     let started = Instant::now();
     let drivers = progress::drivers();
     let exit = runner.search_with(&storage);
@@ -156,7 +152,7 @@ pub(super) fn try_run(
             }
             output.reached(report::Stage::Search);
             output.generated_cached(&jit.model.meta, jit.model.unkeyed_init.len());
-            output.start_at(Path::Compiled(Engine::Jit), started);
+            output.ran(path, started);
             output.cached(Some(jit.code));
             return WarmRun::Done(output.show(
                 Err(warpspec_interp::Stop::Limit(format!(
@@ -246,7 +242,7 @@ pub(super) fn try_run(
 
     output.reached(report::Stage::Search);
     output.generated_cached(&jit.model.meta, jit.model.unkeyed_init.len());
-    output.start_at(Path::Compiled(Engine::Jit), started);
+    output.ran(path, started);
     output.cached(Some(jit.code));
     if walk_plan.is_none() {
         output.index = index;

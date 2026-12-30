@@ -2,7 +2,6 @@
 //! `INSTANCE` statements (the sole owner of host filesystem reads under `load/`)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,8 +23,8 @@ use super::apart::{Apart, record_apart};
 use super::let_instances::expand_let_instances;
 use super::possible::POSSIBLE_MODULE;
 use super::{
-    ConfigFault, L, LoadMode, Loader, Options, Program, StandardScope, bindings, config,
-    is_standard_op, locals, unsupported,
+    ConfigFault, L, LoadMode, Loader, Options, Program, StandardScope, bindings, config, locals,
+    unsupported,
 };
 use crate::bundled;
 use crate::check::{SpecError, Stop};
@@ -386,26 +385,6 @@ fn load_inner(
                 .chain(possible_names),
         )
     };
-    // TLC puts a standard module's Java methods into its cfg table over the root's own
-    // definitions of the same names when an INSTANCE loads the module, which the one
-    // namespace of definitions does not model; a declared constant's occurrences read its
-    // declaration through the binding plan, and the cfg fields its root table entry, so a
-    // constant of such a name is bound as TLC binds it
-    let instantiates_java = out.iter().filter(|m| m.name != POSSIBLE_MODULE).any(|m| {
-        m.instantiated_modules()
-            .into_iter()
-            .any(|i| STANDARD.contains(&i) && !PROOF.contains(&i))
-    });
-    if instantiates_java
-        && let Some(n) = out
-            .iter()
-            .flat_map(|m| m.defs.iter().map(|d| &d.name))
-            .find(|n| is_standard_op(n))
-    {
-        return Err(unsupported(format!(
-            "{n}, which the spec defines beside an INSTANCE of a standard module that TLC computes {n} for in Java"
-        )));
-    }
     let fresh = unkept_modules(&sources);
     let standard = StandardScope {
         library: checked
@@ -605,9 +584,7 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
     for e in m.extends.clone() {
         load_module(scope, &e, out)?;
     }
-    // the definitions an expansion copied from the instantiated modules, whose symbols are
-    // resolved there already
-    let mut copied: Vec<Range<usize>> = Vec::new();
+    let mut copied: Vec<locals::Copies> = Vec::new();
     // the names a bare LOCAL INSTANCE copied in, which `m` alone sees
     let mut imported: Vec<String> = Vec::new();
     for (instance_index, mut inst) in m.instances.clone().into_iter().enumerate() {
@@ -656,7 +633,10 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                     .extend(x.defs[..inst.subs.len()].iter().map(|d| d.name.clone()));
                 let start = m.defs.len();
                 let subs = inst.subs.len();
-                copied.push(start + subs..start + x.defs.len());
+                copied.push(locals::Copies {
+                    defs: start + subs..start + x.defs.len(),
+                    external: lower::free_external_names(&group),
+                });
                 // Record SANY's declaration-wrapping metadata for INSTANCE copies, matching
                 // `gen/src/frontend.rs` so unscoped cfg overrides bind to the exact same
                 // declarations as TLC
@@ -745,7 +725,7 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
         .iter()
         .enumerate()
         .map(|(k, d)| {
-            if copied.iter().any(|r| r.contains(&k)) {
+            if copied.iter().any(|c| c.defs.contains(&k)) {
                 d.clone()
             } else {
                 Arc::new(lower::resolve_def_symbols(d, &user))
@@ -758,6 +738,7 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
 
     locals::rename_local_clashes(
         &mut m,
+        &copied,
         &imported,
         scope.clashes,
         scope.bindings.plan,
