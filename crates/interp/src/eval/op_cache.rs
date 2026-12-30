@@ -4,8 +4,10 @@ use std::cell::{Cell, RefCell};
 
 use warpspec_sema::hir::VarId;
 
+use crate::error::{Fault, R};
 use crate::eval::context::Ctx;
 use crate::eval::memo::Kept;
+use crate::eval::passed::PassedStates;
 use crate::eval::state_memo::{MemoShape, StateMemo};
 use crate::tlc_eval::ContextUse;
 use crate::value::{self, Value};
@@ -16,8 +18,14 @@ use crate::value::{self, Value};
 pub(crate) struct CachePlan {
     /// Whether it is an INSTANCE substitution's definition that keeps its value ([`SubstMemo`])
     pub(crate) subst: bool,
+    /// Whether it is an INSTANCE substitution's definition ([`Machine::keeps_written`])
+    ///
+    /// [`Machine::keeps_written`]: crate::eval::Machine
+    pub(crate) substitution: bool,
     /// The state variables a state-level definition's kept value is keyed by ([`StateMemo`])
     pub(crate) state_memo: Option<(Vec<VarId>, MemoShape)>,
+    /// The state variables the states an invariant holds in are told apart by ([`PassedStates`])
+    pub(crate) passed: Option<Vec<VarId>>,
     /// What the definition's body needs to know of TLC's `Context` where it is used
     pub(crate) context: ContextUse,
 }
@@ -35,13 +43,26 @@ pub(crate) enum Fold<T> {
     Folded(T),
     /// Computing it failed, so every use evaluates the definition in its own state
     Unfolded,
+    /// Startup kept a value that holds a closure of the machine it ran on, which this one was
+    /// not given as the search cannot use it. A use is refused ([`Fold::held`])
+    Withheld,
 }
 
 impl<T> Fold<T> {
     pub(crate) fn value(&self) -> Option<&T> {
         match self {
             Self::Folded(v) => Some(v),
-            Self::Pending | Self::Unfolded => None,
+            Self::Pending | Self::Unfolded | Self::Withheld => None,
+        }
+    }
+
+    /// Refuses a use of what startup kept where this machine was not given it
+    pub(super) fn held(&self) -> R<&Self> {
+        match self {
+            Self::Withheld => Err(Fault::Internal(
+                "a search worker used the value of a definition the search does not reach".into(),
+            )),
+            Self::Pending | Self::Folded(_) | Self::Unfolded => Ok(self),
         }
     }
 
@@ -59,6 +80,7 @@ impl<T> Fold<T> {
             Self::Pending => Fold::Pending,
             Self::Folded(v) => Fold::Folded(f(v)?),
             Self::Unfolded => Fold::Unfolded,
+            Self::Withheld => Fold::Withheld,
         })
     }
 }
@@ -77,9 +99,13 @@ pub(crate) struct OpCache {
     pub(crate) root: RefCell<RootEntry>,
     /// What an INSTANCE substitution's pure, state-level definition keeps between uses
     pub(crate) subst: Option<SubstMemo>,
+    /// Whether an INSTANCE's `WITH` passes this definition's value
+    pub(crate) substitution: bool,
     /// What a pure state-level 0-arg definition reading a subset of state variables keeps
     /// between calls with identical values of those variables
     pub(crate) state_memo: Option<StateMemo>,
+    /// The states an invariant that reads a subset of the variables is known to hold in
+    pub(crate) passed: Option<PassedStates>,
     /// The domain sets of a recursive function definition TLC computes at startup
     pub(crate) rec_dom: RefCell<Fold<Vec<Value>>>,
 }
@@ -105,6 +131,9 @@ pub(crate) enum RootEntry {
     Value(Value),
     /// The recursive function startup computed in its place, of which it kept the domain alone
     Function,
+    /// The value startup computed in its place, which this machine was not given
+    /// ([`Fold::Withheld`])
+    Withheld,
 }
 
 impl RootEntry {
@@ -125,10 +154,12 @@ impl OpCache {
             declared: Cell::default(),
             root: RefCell::default(),
             subst: plan.subst.then(SubstMemo::default),
+            substitution: plan.substitution,
             state_memo: plan
                 .state_memo
                 .clone()
                 .map(|(vars, shape)| StateMemo::new(vars, shape)),
+            passed: plan.passed.clone().map(PassedStates::new),
             rec_dom: RefCell::default(),
         }
     }

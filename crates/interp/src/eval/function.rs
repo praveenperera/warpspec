@@ -11,7 +11,7 @@ use crate::eval::context::{Control, Ctx, SnapCtx};
 use crate::eval::effects::{Deferral, Effects};
 use crate::eval::env::{Binding, Env, destructure_slots, push};
 use crate::eval::members::Members;
-use crate::value::{self, Dom, FunctionView, Items, Lazy, Value};
+use crate::value::{self, Dom, FunctionView, Items, Lazy, LazySet, Value};
 
 /// Materialize only the outer function for Java's toFcnRcd and toRcd conversions
 pub(crate) fn concrete_function<'v>(v: &'v Value, budget: value::Budget<'_>) -> R<Cow<'v, Value>> {
@@ -34,9 +34,40 @@ enum LazyAccess {
     Select,
 }
 
+/// Which argument of an unbuilt function its bounds reject. The bound's position numbers it
 enum LambdaFailure {
-    Outside,
-    Pattern(LazyAccess),
+    /// The argument is outside the bound's set
+    Outside(usize),
+    /// The argument is no tuple of the bound's width
+    Pattern(usize),
+    /// The arguments of several bounds are no tuple
+    ArgumentList,
+}
+
+/// A function constructor with its evaluated bounds
+#[derive(Clone, Copy)]
+pub(super) struct Constructor<'a, 'p> {
+    pub binds: &'a [Bind],
+    pub sets: &'a [Value],
+    pub body: &'p Expr,
+}
+
+/// Who applies an unbuilt function, which decides how TLC words a failure
+#[derive(Clone, Copy)]
+pub(super) enum Applying<'p> {
+    /// `FcnLambdaValue.apply`
+    Value,
+    /// `FcnLambdaValue.select`, which an `EXCEPT` update reads through
+    Select,
+    /// `Tool.getFcnContext`, which walks the body as an action, naming the function's place
+    Action(&'p Expr),
+}
+
+/// What an unbuilt function gives at a key
+enum Selected {
+    Value(Value),
+    /// The bound at this position rejects its argument
+    Outside(usize),
 }
 
 /// One deferred `EXCEPT` update on a lazy function (`FcnLambdaValue.excepts`)
@@ -61,6 +92,16 @@ pub(crate) struct LazyFunEntry<'p> {
     pub env: Env<'p>,
     pub ctx: SnapCtx,
     pub excepts: Vec<LazyExcept>,
+}
+
+impl<'p> LazyFunEntry<'p> {
+    pub(super) fn constructor(&self) -> Constructor<'_, 'p> {
+        Constructor {
+            binds: self.binds,
+            sets: &self.sets,
+            body: self.body,
+        }
+    }
 }
 
 impl<'p> Machine<'p> {
@@ -475,15 +516,15 @@ impl<'p> Machine<'p> {
         budget.items(xs).map(Some)
     }
 
-    /// Evaluates a lazy function's base body at `k` (`Ok(None)` when outside the domain),
-    /// matching TLC's `FcnLambdaValue.select` / `apply`
+    /// Evaluates a lazy function's base body at `k`, matching TLC's `FcnLambdaValue.select` /
+    /// `apply`
     fn eval_lazy_fun_base(
         &self,
         id: value::LazyFunId,
         entry: &LazyFunEntry<'p>,
         k: &Value,
         access: LazyAccess,
-    ) -> R<Option<Value>> {
+    ) -> R<Selected> {
         let _g = self.enter()?;
         let budget = self.budget();
         // selection reaches the bound only for an unconverted lambda. Unlike a speculative
@@ -491,65 +532,66 @@ impl<'p> Machine<'p> {
         let member = |part: &Value, set: &Value| value::member(part, set, budget);
         let mut inner = entry.env.clone();
         let materialized;
-        let mismatch = || {
+        let applying = match access {
+            LazyAccess::Apply(_) => Applying::Value,
+            LazyAccess::Select => Applying::Select,
+        };
+        let mismatch = |why| {
             self.lambda_fault(
                 Ok(Value::LazyFun(id)),
-                entry.body,
+                entry.constructor(),
+                applying,
                 k,
-                LambdaFailure::Pattern(access),
+                why,
             )
         };
         let mut k = k;
         if entry.binds.len() == 1 {
             if !member(k, &entry.sets[0])? {
-                return Ok(None);
+                return Ok(Selected::Outside(0));
             }
             let b = &entry.binds[0];
             materialized = self.argument_tuple(k, b.tuple)?;
             k = materialized.as_ref();
             if b.tuple {
                 let Value::Seq(xs, _) = k else {
-                    return Err(mismatch());
+                    return Err(mismatch(LambdaFailure::ArgumentList));
                 };
                 if xs.len() != b.n as usize {
                     if matches!(access, LazyAccess::Apply(_)) {
                         return Err(null_tuple_result());
                     }
-                    return Ok(None);
+                    return Ok(Selected::Outside(0));
                 }
             }
             inner = push(&inner, destructure_slots(b, k)?);
         } else {
             let Some(xs) = self.to_tuple(k)? else {
-                return Err(mismatch());
+                return Err(mismatch(LambdaFailure::ArgumentList));
             };
             check_key_width(entry.binds, xs.len())?;
-            if xs.len() < entry.binds.len() {
-                return Err(Fault::eval(format!(
-                    "Index {} out of bounds for length {}",
-                    xs.len(),
-                    xs.len()
-                )));
-            }
-            for ((b, part), set) in entry.binds.iter().zip(xs.iter()).zip(&entry.sets) {
+            for (at, ((b, part), set)) in
+                (entry.binds.iter().zip(xs.iter()).zip(&entry.sets)).enumerate()
+            {
                 if !member(part, set)? {
-                    return Ok(None);
+                    return Ok(Selected::Outside(at));
                 }
                 let arg = self.argument_tuple(part, b.tuple)?;
                 let part = arg.as_ref();
                 if b.tuple {
                     let Value::Seq(parts, _) = part else {
-                        return Err(mismatch());
+                        return Err(mismatch(LambdaFailure::Pattern(at)));
                     };
                     if parts.len() != b.n as usize {
                         if matches!(access, LazyAccess::Apply(_)) {
-                            return Err(mismatch());
+                            return Err(mismatch(LambdaFailure::Pattern(at)));
                         }
-                        return Ok(None);
+                        return Ok(Selected::Outside(at));
                     }
                 }
                 inner = push(&inner, destructure_slots(b, part)?);
             }
+            check_key_reaches(entry.binds, xs.len())?;
         }
         // FcnLambdaValue.apply replaces only the control, never the captured states
         let mut cx = entry.ctx.as_ctx();
@@ -557,15 +599,10 @@ impl<'p> Machine<'p> {
             cx.control = control;
         }
         let (body, inner) = self.bound_entry(entry.body, &inner, k, &entry.sets)?;
-        self.eval(body, &inner, &cx).map(Some)
+        self.eval(body, &inner, &cx).map(Selected::Value)
     }
 
-    fn lazy_fun_lookup(
-        &self,
-        id: value::LazyFunId,
-        k: &Value,
-        access: LazyAccess,
-    ) -> R<Option<Value>> {
+    fn lazy_fun_lookup(&self, id: value::LazyFunId, k: &Value, access: LazyAccess) -> R<Selected> {
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         let entry = match pending.view()? {
             FunctionView::Graph(graph) => {
@@ -576,8 +613,10 @@ impl<'p> Machine<'p> {
                     check_key_width(binds, parts.len())?;
                 }
                 return match access {
-                    LazyAccess::Select => self.select_for_except(graph, k),
-                    LazyAccess::Apply(_) => apply(graph, k, self.budget()).map(Some),
+                    LazyAccess::Select => Ok(self
+                        .select_for_except(graph, k)?
+                        .map_or(Selected::Outside(0), Selected::Value)),
+                    LazyAccess::Apply(_) => apply(graph, k, self.budget()).map(Selected::Value),
                 };
             }
             FunctionView::Lambda(entry) => entry,
@@ -586,19 +625,22 @@ impl<'p> Machine<'p> {
         let mut res = match matched.replacement {
             Some(v) => v,
             None => match self.eval_lazy_fun_base(id, entry, k, access)? {
-                Some(v) => v,
-                None => return Ok(None),
+                Selected::Value(v) => v,
+                outside @ Selected::Outside(_) => return Ok(outside),
             },
         };
         for ex in matched.suffixes {
             res = self.take_except_val(&res, &ex.path, ex.value)?;
         }
-        Ok(Some(res))
+        Ok(Selected::Value(res))
     }
 
     /// Selection for EXCEPT keeps the captured control and tolerates a missing key
     pub(super) fn lazy_fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
-        self.lazy_fun_lookup(id, k, LazyAccess::Select)
+        Ok(match self.lazy_fun_lookup(id, k, LazyAccess::Select)? {
+            Selected::Value(v) => Some(v),
+            Selected::Outside(_) => None,
+        })
     }
 
     /// Application uses the caller's control and requires a key in the domain
@@ -608,88 +650,153 @@ impl<'p> Machine<'p> {
         k: &Value,
         control: Control,
     ) -> R<Value> {
-        if let Some(value) = self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))? {
-            return Ok(value);
-        }
-        let body = self.lazy.funs.borrow()[id.0 as usize].entry().body;
-        Err(self.lambda_miss(Ok(Value::LazyFun(id)), body, k))
+        let at = match self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))? {
+            Selected::Value(value) => return Ok(value),
+            Selected::Outside(at) => at,
+        };
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        Err(self.lambda_fault(
+            Ok(Value::LazyFun(id)),
+            pending.entry().constructor(),
+            Applying::Value,
+            k,
+            LambdaFailure::Outside(at),
+        ))
     }
 
-    pub(super) fn lambda_miss(&self, function: R<Value>, body: &Expr, key: &Value) -> Fault {
-        self.lambda_fault(function, body, key, LambdaFailure::Outside)
+    /// The constructor as `FcnLambdaValue.toString` writes one it cannot list, none where it
+    /// has no source of its own
+    pub(super) fn constructor_text(&self, of: Constructor<'_, 'p>) -> R<Option<String>> {
+        let Some(source) = self.prog.locations.constructor(&of.body.id()) else {
+            return Ok(None);
+        };
+        let mut bounds = Vec::with_capacity(of.binds.len());
+        for ((bind, set), names) in of.binds.iter().zip(of.sets).zip(&source.names) {
+            // `x, y \in S` is one bound, which TLC writes with its first name alone
+            if !bind.shares_set {
+                bounds.push(format!(
+                    "{names} \\in {}",
+                    set.argument_text(self.budget())?
+                ));
+            }
+        }
+        Ok(Some(format!(
+            "[{} |-> <expression {}>]",
+            bounds.join(", "),
+            source.body.location()
+        )))
     }
 
     fn lambda_fault(
         &self,
         function: R<Value>,
-        body: &Expr,
+        of: Constructor<'_, 'p>,
+        applying: Applying<'p>,
         key: &Value,
         why: LambdaFailure,
     ) -> Fault {
+        self.lambda_message(function, of, applying, key, why)
+            .unwrap_or_else(|f| f)
+    }
+
+    /// The failure of applying `function` at `key`, or the fault met while writing it
+    fn lambda_message(
+        &self,
+        function: R<Value>,
+        of: Constructor<'_, 'p>,
+        applying: Applying<'p>,
+        key: &Value,
+        why: LambdaFailure,
+    ) -> R<Fault> {
         let budget = self.budget();
+        let ppr = |v: &Value| -> R<String> { Ok(crate::formats::ppr(&v.argument_text(budget)?)) };
         let function = match function {
             Ok(f) => Some(f),
-            Err(f) if f.is_refusal() => return f,
+            Err(f) if f.is_refusal() => return Err(f),
             Err(_) => {
-                if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
-                    return Fault::unsupported(
+                if crate::load::diagnostic_has_effects(of.body, self.prog.hir.ops.defs()) {
+                    return Err(Fault::unsupported(
                         "effects while printing a function outside its domain",
-                    );
+                    ));
                 }
                 self.caught_failure();
                 None
             }
         };
-        let render = |v: &Value| {
-            v.argument_text(budget)
-                .map(|text| crate::formats::ppr(&text))
+        let text = match &function {
+            Some(f) => format!("\n{}", ppr(f)?),
+            None => (self.constructor_text(of)?)
+                .map(|text| format!("\n{}", crate::formats::ppr(&text)))
+                .unwrap_or_default(),
         };
-        let text = match function.as_ref().map(render).transpose() {
-            Ok(Some(s)) => format!("\n{s}"),
-            Ok(None) => String::new(),
-            Err(f) => return f,
+        let argument = |at: usize| match key {
+            Value::Seq(parts, _) if of.binds.len() > 1 => parts.get(at).unwrap_or(key),
+            _ => key,
         };
-        let arg = match render(key) {
-            Ok(s) => s,
-            Err(f) => return f,
+        // the tool names the applied function's place after its message, and leaves out the
+        // line break after an argument except where a tuple bound rejects it
+        let (gap, place) = match applying {
+            Applying::Value | Applying::Select => ("\n", String::new()),
+            Applying::Action(f) => (
+                "",
+                (self.prog.locations.get(&f.id()))
+                    .map(crate::load::SpecLoc::location)
+                    .unwrap_or_default(),
+            ),
+        };
+        let reason = match why {
+            LambdaFailure::Outside(0) if of.binds.len() == 1 => format!(
+                "the first argument is:\n{}{gap}which is not in its domain.",
+                ppr(key)?
+            ),
+            LambdaFailure::Outside(at) => {
+                let arg = ppr(argument(at))?;
+                let outside = match applying {
+                    _ if of.binds[at].tuple => "\nwhich is not in its domain.".to_owned(),
+                    Applying::Action(_) => "which is not in its domain.".to_owned(),
+                    Applying::Value | Applying::Select => {
+                        let domain = Value::Lazy(LazySet::new(Lazy::Product(of.sets.to_vec())));
+                        format!(
+                            "\nwhich is not in the function's domain {}.",
+                            domain.argument_text(budget)?
+                        )
+                    }
+                };
+                format!("the argument number {} is:\n{arg}{outside}", at + 1)
+            }
+            LambdaFailure::Pattern(at) => format!(
+                "the argument number {} is:\n{}{gap}which does not match its formal parameter.",
+                at + 1,
+                ppr(argument(at))?
+            ),
+            LambdaFailure::ArgumentList => format!(
+                "the argument list is:\n{}\nwhich does not match its formal parameter.",
+                ppr(key)?
+            ),
         };
         // A startup graph survives diagnostic replay. Application must still
         // fail on that graph, but selection can now skip the update entirely.
         if let Some(Value::LazyFun(id)) = &function {
             let graph = self.lazy.funs.borrow()[id.0 as usize].graph().cloned();
-            if let Some(graph) = graph {
-                match self.startup_holds_function(*id) {
-                    Err(f) => return f,
-                    Ok(true) => {
-                        if matches!(why, LambdaFailure::Pattern(LazyAccess::Select)) {
-                            return Fault::unsupported(
-                                "formatting a shared function changes its EXCEPT selection during replay",
-                            );
-                        }
-                        return match graph.select(key, budget) {
-                            Err(f) => f,
-                            Ok(_) => Fault::unsupported(
-                                "formatting a shared function changes its application during replay",
-                            ),
-                        };
-                    }
-                    Ok(false) => {}
+            if let Some(graph) = graph
+                && self.startup_holds_function(*id)?
+            {
+                if matches!(applying, Applying::Select) {
+                    return Err(Fault::unsupported(
+                        "formatting a shared function changes its EXCEPT selection during replay",
+                    ));
                 }
+                graph.select(key, budget)?;
+                return Err(Fault::unsupported(
+                    "formatting a shared function changes its application during replay",
+                ));
             }
         }
-        let reason = match why {
-            LambdaFailure::Outside => {
-                format!("the first argument is:\n{arg}\nwhich is not in its domain.")
-            }
-            LambdaFailure::Pattern(_) => {
-                format!("the argument list is:\n{arg}\nwhich does not match its formal parameter.")
-            }
-        };
-        let message = format!("In applying the function{text},\n{reason}\n");
-        match &function {
+        let message = format!("In applying the function{text},\n{reason}\n{place}");
+        Ok(match &function {
             Some(f) => self.evaluator_fault_formatting(&[f, key], message),
             None => self.evaluator_fault_formatting(&[key], message),
-        }
+        })
     }
 
     /// Function keys are eager, in order, unlike operator arguments
@@ -705,28 +812,31 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Bind one key component per bound, or the whole key for a single bound
+    /// Bind one key component per bound, or the whole key for a single bound. `built` gives the
+    /// function a failure to bind one writes
     pub(super) fn bind_lambda_key(
         &self,
-        binds: &'p [Bind],
-        sets: &[Value],
+        of: Constructor<'_, 'p>,
         fenv: &Env<'p>,
         key: &Value,
-        domain_miss: impl FnOnce(&Value) -> Fault,
+        applying: Applying<'p>,
+        built: impl FnOnce() -> R<Value>,
     ) -> R<(Value, Env<'p>)> {
+        let Constructor { binds, sets, .. } = of;
         let key = self.argument_tuple(key, binds.len() > 1)?;
+        let failed = |key: &Value, why| Err(self.lambda_fault(built(), of, applying, key, why));
         let parts = match (binds.len(), key.as_ref()) {
             (1, k) => std::slice::from_ref(k),
-            (n, Value::Seq(xs, _)) if xs.len() >= n => {
+            (_, Value::Seq(xs, _)) => {
                 check_key_width(binds, xs.len())?;
                 xs.as_ref()
             }
-            _ => return Err(domain_miss(&key)),
+            _ => return failed(&key, LambdaFailure::ArgumentList),
         };
         let mut inner = fenv.clone();
-        for ((b, part), set) in binds.iter().zip(parts).zip(sets) {
+        for (at, ((b, part), set)) in binds.iter().zip(parts).zip(sets).enumerate() {
             if !value::member(part, set, self.budget())? {
-                return Err(domain_miss(&key));
+                return failed(&key, LambdaFailure::Outside(at));
             }
             let arg = self.argument_tuple(part, b.tuple)?;
             if binds.len() == 1
@@ -736,16 +846,31 @@ impl<'p> Machine<'p> {
                 return Err(null_tuple_result());
             }
             if b.tuple && !matches!(arg.as_ref(), Value::Seq(xs, _) if xs.len() == b.n as usize) {
-                return Err(domain_miss(&key));
+                let why = match binds.len() {
+                    1 => LambdaFailure::ArgumentList,
+                    _ => LambdaFailure::Pattern(at),
+                };
+                return failed(&key, why);
             }
             inner = push(&inner, destructure_slots(b, arg.as_ref())?);
         }
+        check_key_reaches(binds, parts.len())?;
         Ok((key.into_owned(), inner))
     }
 }
 
 fn null_tuple_result() -> Fault {
     Fault::unsupported("a tuple member of the wrong width makes a lazy function return Java null")
+}
+
+/// TLC reads the tuple of arguments past its end once every argument it holds is bound
+fn check_key_reaches(binds: &[Bind], width: usize) -> R<()> {
+    if width < binds.len() {
+        return Err(Fault::eval(format!(
+            "Index {width} out of bounds for length {width}"
+        )));
+    }
+    Ok(())
 }
 
 /// A lambda binds a prefix, but its converted graph compares the whole key.

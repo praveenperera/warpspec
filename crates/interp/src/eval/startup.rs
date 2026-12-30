@@ -1,5 +1,7 @@
 //! What TLC's SpecProcessor computes once at startup, and the unions it shares
 
+use std::cell::Cell;
+
 use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, OpId};
 use warpspec_sema::plan::Destination;
@@ -88,14 +90,14 @@ impl<'p> Machine<'p> {
     /// its first use, or `None` where TLC evaluates the body at each use
     pub(crate) fn folded(&self, id: OpId) -> R<Option<Value>> {
         if self.prog.hir.ops[id].startup.keeps_domain() {
-            return Ok(self.prog.cache(id).memo.borrow().value().cloned());
+            return Ok(self.prog.cache(id).memo.borrow().held()?.value().cloned());
         }
         if !self.prog.hir.ops[id].startup.keeps_value() {
             return Ok(None);
         }
-        match &*self.prog.cache(id).memo.borrow() {
+        match self.prog.cache(id).memo.borrow().held()? {
             Fold::Folded(v) => return Ok(Some(v.clone())),
-            Fold::Unfolded => return Ok(None),
+            Fold::Unfolded | Fold::Withheld => return Ok(None),
             Fold::Pending => {}
         }
         if !self.fold_due(id) {
@@ -176,7 +178,11 @@ impl<'p> Machine<'p> {
             self.fold_domain(id, binds)?;
             RootEntry::Function
         } else {
-            RootEntry::Value(self.fold_global(id)?)
+            let value = self.fold_global(id)?;
+            if matches!(*cache.memo.borrow(), Fold::Unfolded) {
+                return Ok(());
+            }
+            RootEntry::Value(value)
         };
         cache.declared.set(true);
         match destination {
@@ -228,8 +234,13 @@ impl<'p> Machine<'p> {
         let op = &self.prog.hir.ops[id];
         let cache = self.prog.cache(id);
         let ranked = self.prog.interner.ranked();
+        let written = Cell::new(false);
         let result = self.fold(id, || {
             let v = self.eval(&op.body, &None, &Ctx::CONSTANT)?;
+            if cache.substitution && self.keeps_written(&v)? {
+                written.set(true);
+                return Ok(v);
+            }
             v.normalize_constant(self.budget())?;
             Ok(v)
         });
@@ -251,6 +262,13 @@ impl<'p> Machine<'p> {
                 return Err(f);
             }
         };
+        if written.get() {
+            if self.reads_again(id) {
+                self.startup.rereads_written.set(true);
+            }
+            cache.memo.borrow_mut().drop_error();
+            return Ok(v);
+        }
         self.clear_sources(&v)?;
         if let Value::Lazy(l) = &v
             && self.shared_repeat(&v)?
@@ -262,6 +280,71 @@ impl<'p> Machine<'p> {
         }
         *cache.memo.borrow_mut() = Fold::Folded(v.clone());
         Ok(v)
+    }
+
+    /// Whether `v`, the value of an INSTANCE substitution, holds a set whose written repeats
+    /// count against `-maxSetSize` until something sorts it. SpecProcessor computes and sorts
+    /// no substitution, as `SubstInNode` passes each use of an instantiated definition a
+    /// `LazyValue` of its own
+    fn keeps_written(&self, v: &Value) -> R<bool> {
+        Ok(value::holds_unsorted(v) || self.shared_repeat(v)?)
+    }
+
+    /// Whether one use of a definition instantiated with the substitution `id` can read it
+    /// more than once
+    fn reads_again(&self, id: OpId) -> bool {
+        let ops = &self.prog.hir.ops;
+        let instance = ops[id]
+            .name
+            .rsplit_once("__sub_")
+            .map_or("", |(instance, _)| instance);
+        ops.iter().any(|(user, op)| {
+            user != id
+                && op.name.starts_with(instance)
+                && self.substitution_reads(&op.body, id, instance, &mut vec![user]) > 1
+        })
+    }
+
+    /// How often `e` reads the substitution `id` of `instance`, counting two for any read
+    /// that a bound variable or a recursive call can repeat
+    fn substitution_reads(&self, e: &Expr, id: OpId, instance: &str, calls: &mut Vec<OpId>) -> u32 {
+        let mut reads = 0u32;
+        let once: &[Bind] = match &e.kind {
+            ExprKind::Quant(_, binds, _)
+            | ExprKind::SetMap(_, binds)
+            | ExprKind::FuncCons(binds, _) => binds,
+            ExprKind::Choose(bind, _) | ExprKind::SetFilter(bind, _) => {
+                std::slice::from_ref(&**bind)
+            }
+            _ => &[],
+        };
+        let repeats = !once.is_empty() || matches!(e.kind, ExprKind::Lambda(..));
+        e.each_child(&mut |c| {
+            let n = self.substitution_reads(c, id, instance, calls);
+            let bound = once.iter().any(|b| std::ptr::eq(&b.set, c));
+            reads = reads.saturating_add(if repeats && !bound {
+                n.saturating_mul(2)
+            } else {
+                n
+            });
+        });
+        let (ExprKind::Call(callee, _) | ExprKind::OpRef(callee)) = &e.kind else {
+            return reads;
+        };
+        if *callee == id {
+            return reads.saturating_add(1);
+        }
+        let op = &self.prog.hir.ops[*callee];
+        if !op.name.starts_with(instance) {
+            return reads;
+        }
+        if calls.contains(callee) {
+            return reads.saturating_add(2);
+        }
+        calls.push(*callee);
+        reads = reads.saturating_add(self.substitution_reads(&op.body, id, instance, calls));
+        calls.pop();
+        reads
     }
 
     /// [`Self::fold_global`] for a recursive function, of which TLC computes the domain alone

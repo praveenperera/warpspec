@@ -9,6 +9,7 @@ use warpspec_sema::binding::{
     Binding, BodySource, BuiltinConstant, DeclKind, DeclSource, InitialBindings, LookupSite,
     Meaning, PlanValue, Resolution, Source, TableId, WrittenOpId,
 };
+use warpspec_sema::cfg::Table;
 use warpspec_sema::hir::{BuiltinId, ConstId, OpId, VarId};
 use warpspec_sema::overrides::JavaOverride;
 use warpspec_sema::resolve::{References, SiteBinding, Target};
@@ -17,6 +18,7 @@ use warpspec_syntax::lower::{self, Ast, Instance, InternalRef, Module, Name, Qua
 use warpspec_syntax::resolved::DeclKey;
 
 use super::{ConfigFault, L, Loader, config, refused_reference, unsupported, value_err};
+use crate::error::{Fault, R};
 use crate::value::{Dom, Items, Value};
 
 /// The lowered spelling of a name SANY spells canonically, which the loaded definitions
@@ -486,7 +488,7 @@ impl Loader<'_> {
 
     /// The table `t` as TLC's `OpRcdValue` shows it: every row the cfg wrote, repeats
     /// included, in its order, as its arguments followed by its value
-    pub(super) fn table_shown(&self, t: TableId) -> L<String> {
+    pub(super) fn table_shown(&self, t: TableId) -> R<String> {
         let mut out = String::from("{");
         for (i, (args, v)) in self.plan.table(t).rows.iter().enumerate() {
             out.push_str(if i == 0 { " <" } else { ", <" });
@@ -532,6 +534,36 @@ impl Loader<'_> {
         names
     }
 
+    /// The function from argument tuples a cfg table gives
+    fn table_value(&self, table: &Table, holder: DeclKind) -> R<Value> {
+        // OpRcdValue.eval reads the first matching argument tuple
+        let mut seen = HashTable::<usize>::with_capacity(table.rows.len());
+        let mut rows: Vec<(Value, Value)> = Vec::with_capacity(table.rows.len());
+        for (args, v) in &table.rows {
+            let args = warpspec_syntax::cfg::Value::Tuple(args.clone());
+            let tuple = self.cfg_value(&args, DeclKind::Constant)?;
+            let hash = tuple.hash64();
+            if seen.find(hash, |&i| rows[i].0 == tuple).is_none() {
+                seen.insert_unique(hash, rows.len(), |&i| rows[i].0.hash64());
+                rows.push((tuple, self.cfg_value(v, holder)?));
+            }
+        }
+        Value::fun(rows, Dom::Listed, self.cfg_budget)
+    }
+
+    /// Records the TLC error `fault` that a declared constant's value raises, which startup
+    /// reports before anything can read the value returned in its place. SpecProcessor sorts
+    /// no value the cfg gives a definition, so one there stays a refusal
+    fn constant_fault(&mut self, holder: DeclKind, id: ConstId, fault: Fault) -> L<Value> {
+        if holder != DeclKind::Constant || !fault.is_tlc_error() {
+            return Err(value_err(fault));
+        }
+        self.cfg_faults
+            .constants
+            .insert(id, fault.message().to_string());
+        Ok(Value::Set(Items::small(Vec::new())))
+    }
+
     /// Install the plan's values by their ids, then each table as a function from argument
     /// tuples, and check that every definition and Java method the plan binds is loaded
     pub(super) fn bind_constants(&mut self) -> L<()> {
@@ -539,7 +571,12 @@ impl Loader<'_> {
         let mut table = Vec::new();
         for (c, v) in plan.values() {
             table.push(match v {
-                PlanValue::Cfg(v) => self.cfg_value(v, plan.holder(Binding::Value(c)))?,
+                PlanValue::Cfg(v) => {
+                    let holder = plan.holder(Binding::Value(c));
+                    self.cfg_value(v, holder).or_else(|f| {
+                        self.constant_fault(holder, ConstId::from_index(c.index()), f)
+                    })?
+                }
                 PlanValue::Builtin(BuiltinConstant::True) => Value::Bool(true),
                 PlanValue::Builtin(BuiltinConstant::False) => Value::Bool(false),
                 PlanValue::Builtin(BuiltinConstant::Boolean) => {
@@ -549,28 +586,23 @@ impl Loader<'_> {
         }
         for (t, tbl) in plan.tables() {
             let holder = plan.holder(Binding::Table(t));
-            // OpRcdValue.eval reads the first matching argument tuple
-            let mut seen = HashTable::<usize>::with_capacity(tbl.rows.len());
-            let mut rows: Vec<(Value, Value)> = Vec::with_capacity(tbl.rows.len());
-            for (args, v) in &tbl.rows {
-                let args = warpspec_syntax::cfg::Value::Tuple(args.clone());
-                let tuple = self.cfg_value(&args, DeclKind::Constant)?;
-                let hash = tuple.hash64();
-                if seen.find(hash, |&i| rows[i].0 == tuple).is_none() {
-                    seen.insert_unique(hash, rows.len(), |&i| rows[i].0.hash64());
-                    rows.push((tuple, self.cfg_value(v, holder)?));
+            let installed = ConstId::from_index(table.len());
+            self.table_values.insert(t, installed);
+            match self
+                .table_value(tbl, holder)
+                .and_then(|v| Ok((v, self.table_shown(t)?)))
+            {
+                Ok((v, shown)) => {
+                    table.push(v);
+                    self.table_arity_errors.insert(
+                        t,
+                        Arc::from(format!(
+                            "Attempted to apply the operator {shown}\nwith wrong number of arguments."
+                        )),
+                    );
                 }
+                Err(f) => table.push(self.constant_fault(holder, installed, f)?),
             }
-            self.table_values
-                .insert(t, ConstId::from_index(table.len()));
-            table.push(Value::fun(rows, Dom::Listed, self.cfg_budget).map_err(value_err)?);
-            let shown = self.table_shown(t)?;
-            self.table_arity_errors.insert(
-                t,
-                Arc::from(format!(
-                    "Attempted to apply the operator {shown}\nwith wrong number of arguments."
-                )),
-            );
         }
         self.const_table = table;
         for (_, w) in plan.written().iter() {

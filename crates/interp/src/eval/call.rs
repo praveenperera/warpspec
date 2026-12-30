@@ -10,6 +10,7 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Closure, Env, lookup, push};
+use crate::eval::function::{Applying, Constructor};
 use crate::eval::lazy::Callable;
 use crate::eval::memo::Memo;
 use crate::eval::recursion::{EntryState, RecursiveFunction};
@@ -343,8 +344,13 @@ impl<'p> Machine<'p> {
         let use_cx = cx;
         let cx = state.context(cx);
         let _domain = self.early_domain(body, &sets);
-        let (key, inner) = self.bind_lambda_key(binds, &sets, &fenv, &key, |k| {
-            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)
+        let of = Constructor {
+            binds,
+            sets: &sets,
+            body,
+        };
+        let (key, inner) = self.bind_lambda_key(of, &fenv, &key, Applying::Value, || {
+            self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
         if let Some(mode) = result_mode {
@@ -636,8 +642,13 @@ impl<'p> Machine<'p> {
         };
         walk.begin()?;
         let arg = self.function_key(args, env, cx)?;
-        let (arg, out) = self.bind_lambda_key(binds, &sets, &fenv, &arg, |k| {
-            self.lambda_miss(self.build_func_cons(binds, &sets, body, &fenv, cx), body, k)
+        let of = Constructor {
+            binds,
+            sets: &sets,
+            body,
+        };
+        let (arg, out) = self.bind_lambda_key(of, &fenv, &arg, Applying::Action(f), || {
+            self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))

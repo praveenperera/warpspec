@@ -111,10 +111,12 @@ pub(super) fn unreduced_liveness<'p>(
              reaches: {met}"
         )));
     }
-    let g = s.live.as_ref().expect("the search records the graph");
+    let g = s.live.take().expect("the search records the graph");
+    let exec = std::mem::take(&mut s.exec);
+    drop(s);
     // with no replay the graph keeps no lasso walk to recover, and the check refuses a
     // lasso whose recovery could print or write a register
-    let found = live::check(m, g, None, live::Recovery::Rerun(&s.exec)).map_err(stop)?;
+    let found = live::check(m, &g, None, live::Recovery::Rerun(&exec)).map_err(stop)?;
     Ok(found.map(|f| (f.property, f.lasso, f.states)))
 }
 
@@ -166,7 +168,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     labels.get(pos - 1).cloned()
                 } else {
                     g.edge_between(path[pos - 1], sid)
-                        .and_then(|e| g.labels[e].clone())
+                        .and_then(|e| g.labels.get(e).cloned())
                         .or_else(|| node.action.clone())
                 };
                 steps.push((node.state.clone(), label, false, None));

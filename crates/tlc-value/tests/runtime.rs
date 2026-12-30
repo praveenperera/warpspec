@@ -743,11 +743,11 @@ impl LazyEval for Functions {
     fn fun_graph_copy(&self, id: LazyFunId) -> R<Value> {
         self.fun_materialize(id)
     }
-    fn fun_source(&self, id: LazyFunId) -> Option<String> {
-        (id.0 == 4).then(|| {
+    fn fun_source(&self, id: LazyFunId) -> R<Option<String>> {
+        Ok((id.0 == 4).then(|| {
             r"[n \in Nat |-> <expression line 5, col 52 to line 5, col 52 of module Probe>]"
                 .to_owned()
-        })
+        }))
     }
     fn fun_domain(&self, id: LazyFunId) -> R<Value> {
         if id.0 == 4 {

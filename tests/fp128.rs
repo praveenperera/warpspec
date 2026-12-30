@@ -18,9 +18,15 @@ const BACKENDS: &[&str] = &["jit", "rustc", AUTO_COLD];
 /// What must not move between the 64-bit and the 128-bit check
 fn answer(v: &Value) -> Vec<Value> {
     let mut stats = v["stats"].clone();
-    // the time and rates are the run's own
+    // the time and rates are the run's own, and only tier 0 measures the widest level, which
+    // either engine of a cold check may beat the other to
     if let Some(m) = stats.as_object_mut() {
-        m.retain(|k, _| !matches!(k.as_str(), "seconds" | "distinct_per_s" | "generated_per_s"));
+        m.retain(|k, _| {
+            !matches!(
+                k.as_str(),
+                "seconds" | "distinct_per_s" | "generated_per_s" | "widest_level"
+            )
+        });
     }
     let mut a: Vec<Value> = [
         "result",

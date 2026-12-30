@@ -225,6 +225,19 @@ impl Mode {
         Mode::AutoRam,
     ];
 
+    /// The next mode that can recover this one's checkpoint, which keeps the width of its
+    /// fingerprints
+    fn another(self) -> Mode {
+        match self {
+            Mode::Exact => Mode::Slots,
+            Mode::Wide => Mode::Wide,
+            Mode::Slots => Mode::Compact,
+            Mode::Compact => Mode::Spill,
+            Mode::Spill => Mode::AutoRam,
+            Mode::AutoRam => Mode::Exact,
+        }
+    }
+
     /// The flags that select it, spilling to `dir`
     fn flags(self, dir: &str) -> Vec<&str> {
         match self {
@@ -601,7 +614,7 @@ fn asymmetric_invariants_see_each_orbits_first_state_with_rustc() {
 }
 
 /// Pauses `mix` after each level under every storage mode and recovers it: on the same backend
-/// and storage, under another storage, or on the other backend, taking the three in turn so
+/// and storage, under another storage of the same key width, or on the other backend, taking the three in turn so
 /// each meets every mode. A recovered search knows the orbits it saved: it checks no copy of
 /// one, keeps every first state, and gives TLC's answer
 fn recovery_matches_tlc(mix: &Mix) {
@@ -609,7 +622,7 @@ fn recovery_matches_tlc(mix: &Mix) {
     let spec = mix.write(dir.path());
     let saved = dir.path().join("saved");
     for (i, mode) in Mode::ALL.into_iter().enumerate() {
-        let other = Mode::ALL[(i + 1) % Mode::ALL.len()];
+        let other = mode.another();
         for depth in 1..=4 {
             let (from, to) = match (i + depth) % 3 {
                 0 => (Search("jit", "4", mode), Search("jit", "1", mode)),
@@ -683,48 +696,40 @@ INVARIANT TypeOK
 ";
     let dir = tempfile::tempdir().expect("tempdir");
     let (spec, cfg) = write_spec(dir.path(), "SymPrintGrow", PRINT_SYM_TLA, PRINT_SYM_CFG);
+    let check = |backend: &str, threads: &str| {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            threads,
+            "--json",
+        ]);
+        (out.status.code(), json(&out))
+    };
+    let mut reference = None;
+    for backend in ["interp", "auto"] {
+        for threads in ["1", "4"] {
+            let label = format!("{backend} t={threads}");
+            let (code, v) = check(backend, threads);
+            assert_eq!(code, Some(0), "{label}: {v}");
+            assert_eq!(counts(&v), (5_000, 7_500, 2), "{label}: {v}");
+            let prints = v["prints"].clone();
+            assert_eq!(prints.as_array().map(Vec::len), Some(2_500), "{label}: {v}");
+            assert_eq!(*reference.get_or_insert(prints.clone()), prints, "{label}");
+        }
+    }
+    // a compiled search may move successors to a table that checks them after Next printed
     for backend in ["jit", "rustc"] {
-        let o1 = run(&[
-            "check",
-            arg(&spec),
-            arg(&cfg),
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--threads",
-            "1",
-            "--json",
-        ]);
-        let o4 = run(&[
-            "check",
-            arg(&spec),
-            arg(&cfg),
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--threads",
-            "4",
-            "--json",
-        ]);
-        let v1 = json(&o1);
-        let v4 = json(&o4);
-        assert_eq!(o1.status.code(), Some(0), "{backend} t=1: {v1}");
-        assert_eq!(o4.status.code(), Some(0), "{backend} t=4: {v4}");
-        assert_eq!(counts(&v4), counts(&v1), "{backend} counts mismatch");
-        assert_eq!(counts(&v4), (5_000, 7_500, 2), "{backend}: {v4}");
-        let p1 = v1["prints"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{backend} t=1 missing prints: {v1}"));
-        let p4 = v4["prints"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{backend} t=4 missing prints: {v4}"));
-        assert_eq!(p1.len(), 2_500, "{backend} t=1 print count");
-        assert_eq!(
-            p4.len(),
-            2_500,
-            "{backend} t=4 print count (no speculative duplicates)"
-        );
-        assert_eq!(p4, p1, "{backend} print order must match 1-worker");
+        for threads in ["1", "4"] {
+            let (code, v) = check(backend, threads);
+            assert_eq!(code, Some(1), "{backend} t={threads}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+            assert_eq!(v["prints"], json!([]), "{v}");
+        }
     }
 }
 

@@ -26,7 +26,8 @@ use crate::list::List;
 use crate::live::StepRow;
 use crate::memory::BudgetedVec;
 use crate::par::{
-    self, ActionId, Encoded, InvResult, ParPool, ParentResult, SendFault, SuccEntry, Successors,
+    self, ActionId, Encoded, InvResult, Judging, ParPool, ParentResult, SendFault, SuccEntry,
+    Successors,
 };
 use crate::value::{self, Atom, Budget, Interner, Value};
 use warpspec_tlc_value::Prehashed;
@@ -46,8 +47,8 @@ pub(super) struct Window<'a> {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) depth: u64,
-    /// Whether the workers check the invariants of each successor they keep
-    pub(super) check_invs_on_kept: bool,
+    /// What the workers check of each successor
+    pub(super) judging: Judging,
 }
 
 /// The workers' results by parent, from the window's first, none past the one they stopped at
@@ -173,22 +174,6 @@ struct WindowSeen {
     whole: Words<u64, Vec<(usize, Range<usize>)>>,
 }
 
-/// Whether TLC stops at parent result `r`, so no later parent is reached
-fn stops(r: &ParentResult, check_deadlock: bool) -> bool {
-    r.next_error.is_some()
-        || r.fault.is_some()
-        || (r.count == 0 && check_deadlock)
-        || r.out.entries.iter().any(|e| match e {
-            SuccEntry::Kept { act_prop, .. } => !matches!(act_prop, Ok(None)),
-            SuccEntry::Pruned {
-                inv_breach,
-                act_prop,
-                ..
-            } => inv_breach.is_some() || !matches!(act_prop, Ok(None)),
-            SuccEntry::ConstraintBroken { .. } => true,
-        })
-}
-
 /// The failure of action property `k` on a step met at `at`
 fn action_failure(k: usize, at: At, breach: Breach) -> Failure {
     match breach {
@@ -218,14 +203,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let Some(results) = self.run_window(w, parents)? else {
             return Ok(ParStep::FallbackSeq);
         };
-        let deferred = if !w.check_invs_on_kept && !self.props.invariants.is_empty() {
-            match self.deferred_invariants(w, &results)? {
-                Some(deferred) => deferred,
-                None => return Ok(ParStep::FallbackSeq),
-            }
-        } else {
-            DeferredInvs::default()
-        };
+        let deferred =
+            if w.judging == Judging::KeptInvariantsLater && !self.props.invariants.is_empty() {
+                match self.deferred_invariants(w, &results)? {
+                    Some(deferred) => deferred,
+                    None => return Ok(ParStep::FallbackSeq),
+                }
+            } else {
+                DeferredInvs::default()
+            };
         match self.commit_window(w, results, deferred, next_level)? {
             None => Ok(ParStep::Continue),
             Some(stop) => self.settle_stop(w, stop, buf),
@@ -257,14 +243,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The workers' expansion of the window, or None where they hand back a parent the commit
     /// would reach
     fn run_window(&self, w: Window<'_>, parents: Encoded) -> R<Option<Results>> {
-        let results = w
-            .pool
-            .expand_window(parents, w.depth, w.check_invs_on_kept)?;
+        let results = w.pool.expand_window(parents, w.depth, w.judging)?;
         for r in results.iter().flatten() {
             if r.hand_back {
                 return Ok(None);
             }
-            if stops(r, self.prog.check_deadlock) {
+            if r.stops(self.prog, self.checks) {
                 break;
             }
         }
@@ -665,10 +649,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Err(e) => return Ok(Some(EarlyStop::Fault(e))),
         };
         if let Some(id) = new {
-            let breach = if w.check_invs_on_kept {
-                inv_breach
-            } else {
-                match deferred() {
+            let breach = match w.judging {
+                Judging::All => inv_breach,
+                Judging::KeptInvariantsLater => match deferred() {
                     Some(InvResult::Ok(breach)) => breach,
                     Some(InvResult::Fault(sf)) => return self.stop_on(sf).map(Some),
                     Some(InvResult::InternedFresh) => {
@@ -677,7 +660,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         ));
                     }
                     None => None,
-                }
+                },
+                Judging::Temporal => None,
             };
             if let Some((k, breach)) = breach {
                 let failure = Failure::Invariant(k, At::Kept(id), breach);

@@ -28,7 +28,7 @@ use super::{
 };
 use crate::bundled;
 use crate::check::{SpecError, Stop};
-use crate::value::Interner;
+use crate::value::{Budget, Interner};
 
 impl Options {
     fn base_library(&self) -> Library {
@@ -429,6 +429,9 @@ fn load_inner(
         interner,
         opts.integers,
     )?;
+    let mut limit = Budget::outside_eval(opts.integers);
+    limit.max_set_size = opts.max_set_size;
+    loader.cfg_faults.oversized = super::CfgFaults::oversized(&cfg, limit);
     loader.bind_scopes(&apart);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);

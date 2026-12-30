@@ -16,6 +16,7 @@
 mod ahead;
 mod formula;
 mod graph;
+mod labels;
 mod order;
 mod product;
 
@@ -327,7 +328,7 @@ fn render<'p>(
     normalize_walk(&mut stem, &mut cycle);
     let all: Vec<u32> = stem.iter().chain(&cycle).copied().collect();
     let (lasso, states) = render_walk(m, property, &g.states, &all, stem.len(), |s, t| {
-        g.edge_between(s, t).and_then(|e| g.labels[e].as_ref())
+        g.edge_between(s, t).and_then(|e| g.labels.get(e))
     })?;
     Ok((lasso, states, all))
 }

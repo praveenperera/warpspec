@@ -15,6 +15,7 @@ mod members;
 mod memo;
 mod node;
 mod op_cache;
+mod passed;
 mod recursion;
 mod registers;
 mod rehearsal;
@@ -154,7 +155,7 @@ impl<'p> Machine<'p> {
 
     /// Time, set-size and memory limits for this machine, with its lazy-value evaluator attached
     pub(crate) fn budget(&self) -> value::Budget<'_> {
-        value::Budget::new(
+        let budget = value::Budget::new(
             self.prog.integers,
             &self.limits.cutoff,
             &self.limits.ticks,
@@ -163,7 +164,12 @@ impl<'p> Machine<'p> {
             &self.limits.memory,
         )
         .with_eval(self)
-        .with_sources(self.value_sources())
+        .with_sources(self.value_sources());
+        if self.startup.rereads_written.get() {
+            budget.speculative()
+        } else {
+            budget
+        }
     }
 
     /// Whether evaluation gave up at the deadline, rather than for what the spec needs

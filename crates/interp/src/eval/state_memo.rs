@@ -62,9 +62,8 @@ pub(crate) struct MemoKey {
 impl MemoKey {
     /// The key of `cx`'s state, none where a variable it reads is unset or holds a lazy
     /// value, whose listing an evaluation can change
-    fn capture(memo: &StateMemo, cx: &Ctx) -> Option<Self> {
-        let vars = memo
-            .vars
+    pub(super) fn capture(vars: &[VarId], cx: &Ctx) -> Option<Self> {
+        let vars = vars
             .iter()
             .map(|&v| match cx.cur {
                 St::None => None,
@@ -80,13 +79,18 @@ impl MemoKey {
     /// here could normalize no list the kept one did not leave as it was. With no list left to
     /// normalize that holds at once; otherwise the stamps must match, as a list kept sorted
     /// may be one this key still holds as written
-    fn serves(&self, kept: &MemoKey) -> bool {
+    pub(super) fn serves(&self, kept: &MemoKey) -> bool {
         (self.stamp.pending() == 0 || self.stamp == kept.stamp)
             && self
                 .vars
                 .iter()
                 .zip(kept.vars.iter())
                 .all(|(cur, k)| cur.identical(k))
+    }
+
+    /// Whether no evaluation can normalize a list of the key's values
+    pub(super) fn is_settled(&self) -> bool {
+        self.stamp.pending() == 0
     }
 
     /// Whether the evaluation since the key was captured normalized none of its values,
@@ -172,7 +176,7 @@ impl StateMemo {
 
     /// The kept value for `cx`'s state, evaluating a filter here so its walk can be kept
     pub(crate) fn get<'p>(&self, m: &Machine<'p>, op: &'p OpDef, cx: &Ctx) -> R<Memoized> {
-        let Some(key) = MemoKey::capture(self, cx) else {
+        let Some(key) = MemoKey::capture(&self.vars, cx) else {
             return Ok(Memoized::Miss(None));
         };
         let cached = self.lookup(&key);
@@ -221,7 +225,7 @@ impl StateMemo {
 
     /// The value kept for `cx`'s state, or the one `evaluate` gives, kept for the next use
     pub(super) fn keep(&self, cx: &Ctx, evaluate: impl FnOnce() -> R<Value>) -> R<Value> {
-        let Some(key) = MemoKey::capture(self, cx) else {
+        let Some(key) = MemoKey::capture(&self.vars, cx) else {
             return evaluate();
         };
         if let Some(StateResult::Value(v)) = self.lookup(&key) {
@@ -235,7 +239,7 @@ impl StateMemo {
     /// The members kept for a quantifier over the value in `cx`'s state, or the key to keep the
     /// ones it lists under, captured before the evaluation
     pub(super) fn walked(&self, cx: &Ctx) -> Result<Items<Value>, Option<MemoKey>> {
-        let key = MemoKey::capture(self, cx).ok_or(None)?;
+        let key = MemoKey::capture(&self.vars, cx).ok_or(None)?;
         match self.walk.borrow().as_ref() {
             Some((kept, members)) if key.serves(kept) => Ok(members.clone()),
             _ => Err(Some(key)),
@@ -290,7 +294,7 @@ mod tests {
         let memo = StateMemo::new(vec![VarId::from_index(0)], MemoShape::Map);
         let key = |v: &Value| {
             let state = [Value::Set(b.items(vec![v.clone()]).unwrap()), Value::Int(0)];
-            MemoKey::capture(&memo, &Ctx::succ(None, St::Full(&state))).expect("a strict key")
+            MemoKey::capture(&memo.vars, &Ctx::succ(None, St::Full(&state))).expect("a strict key")
         };
         let served = |v: &Value| matches!(memo.lookup(&key(v)), Some(StateResult::Value(_)));
 
@@ -320,7 +324,7 @@ mod tests {
         let memo = StateMemo::new(vec![VarId::from_index(0)], MemoShape::Quantifier);
         let fresh = written();
         let state = [fresh.clone(), Value::Int(0)];
-        let before = MemoKey::capture(&memo, &Ctx::succ(None, St::Full(&state))).unwrap();
+        let before = MemoKey::capture(&memo.vars, &Ctx::succ(None, St::Full(&state))).unwrap();
         assert_eq!(before.stamp.pending(), 1);
         fresh.normalize_order_in(value::Budget::TLC32_TEST).unwrap();
         memo.put(before, &Value::TRUE);

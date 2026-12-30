@@ -163,9 +163,9 @@ impl<'p> Machine<'p> {
         binds: &'p [Bind],
         cx: &Ctx,
     ) -> R<RecursiveFunction> {
-        let (mut kept, pending) = match &*self.prog.cache(id).rec_dom.borrow() {
+        let (mut kept, pending) = match self.prog.cache(id).rec_dom.borrow().held()? {
             Fold::Folded(sets) => (Some(sets.clone()), false),
-            Fold::Unfolded => (None, false),
+            Fold::Unfolded | Fold::Withheld => (None, false),
             Fold::Pending => (None, true),
         };
         if pending && self.prog.hir.ops[id].startup.keeps_domain() && self.fold_due(id) {
@@ -190,7 +190,7 @@ impl<'p> Machine<'p> {
     fn entry_state(&self, id: OpId) -> EntryState {
         match &*self.prog.cache(id).rec_dom.borrow() {
             Fold::Folded(_) => EntryState::Startup,
-            Fold::Pending | Fold::Unfolded => EntryState::Use,
+            Fold::Pending | Fold::Unfolded | Fold::Withheld => EntryState::Use,
         }
     }
 

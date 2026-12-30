@@ -437,7 +437,8 @@ fn lazy_cup_cap_diff_and_union_emptiness_match_tlc() {
 }
 
 /// TLC can fault while advancing before returning the first tuple, record or function.
-/// A lazy component makes that step uncertain even when TLC happens to pass
+/// A lazy component whose filter can raise makes that step uncertain even when TLC happens to
+/// pass
 #[test]
 fn lazy_enumerator_read_ahead_stops_only_when_advanced() {
     let model = |name, next: &str| {
@@ -466,15 +467,19 @@ fn lazy_enumerator_read_ahead_stops_only_when_advanced() {
         ("lazy_interval_function", "[1..1 -> F]"),
         ("nested_product", r"{0} \X ({1} \X F)"),
         ("union_product", r"UNION {({0} \X F)}"),
-        ("lazy_left", r"F \X {0, 1}"),
-        ("passing_filter", r"{0} \X {s \in SUBSET {x} : TRUE}"),
+        // the one member of the last factor is its last, so TLC steps the filter
+        ("lazy_left_exhausted", r"F \X {0}"),
     ] {
         compound(name, set).refuses_maybe_eval();
     }
     for (name, set) in [
+        ("passing_filter", r"{0} \X {s \in SUBSET {x} : TRUE}"),
         ("empty_domain", "[{} -> F]"),
         ("empty_interval", "[1..0 -> F]"),
         ("empty_product", r"F \X {}"),
+        // TLC steps the last factor alone until it is exhausted
+        ("lazy_left", r"F \X {0, 1}"),
+        ("lazy_left_nested", r"F \X ({0, 1} \X {2})"),
         ("simple_product", r"{0} \X (SUBSET {x})"),
         ("simple_record", "[a : SUBSET (x..1)]"),
         ("simple_function", "[1..2 -> {x}]"),

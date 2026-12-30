@@ -747,6 +747,24 @@ impl<'p> value::LazyEval for Machine<'p> {
         holds_none().inspect_err(|f| self.leaves_filter(id, &self.filter_set(id), f))
     }
 
+    fn filter_source(&self, id: value::LazyFilterId) -> R<Option<String>> {
+        let entry = self.lazy.filters.borrow()[id.0 as usize].clone();
+        let Some(source) = self.prog.locations.constructor(&entry.body.id()) else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "{{{} \\in {} : <expression {}> }}",
+            source.names.join(", "),
+            entry.set.argument_text(self.budget())?,
+            source.body.location()
+        )))
+    }
+
+    fn fun_source(&self, id: value::LazyFunId) -> R<Option<String>> {
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        self.constructor_text(pending.entry().constructor())
+    }
+
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
         let funs = self.lazy.funs.borrow();
         let entry = match funs[id.0 as usize].view()? {

@@ -205,6 +205,10 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "crates/gen/src/pipeline/lower/rep",
+        &["layout_register_forms"],
+    ),
+    (
         "crates/gen/src/pipeline/specialize/action",
         &[
             "assigned",
@@ -715,6 +719,7 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     ("crates/tlc-value/src/runtime", VALUES),
+    ("crates/tlc-value/src/runtime", &["lazy_state_text"]),
     ("crates/tlc-value/src/val", VALUES),
     ("crates/tlc-value/src/val", &["lazy_set_ops"]),
     ("specs/", &["first_failure"]),

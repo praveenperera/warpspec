@@ -10,6 +10,7 @@ use crate::eval::context::{Ctx, SnapCtx};
 use crate::eval::effects::Deferral;
 use crate::eval::env::{Binding, Env, bind_slots, enumeration_slots, push};
 use crate::eval::members::{Members, Walked};
+use crate::eval::op_cache::Fold;
 use crate::eval::startup::Folding;
 use crate::eval::state_memo::{MemoScope, StateResult};
 use crate::formats;
@@ -491,7 +492,8 @@ impl<'p> Machine<'p> {
                 let cache = self.prog.cache(*id);
                 match &op.body.kind {
                     ExprKind::SetFilter(bind, body)
-                        if op.params.is_empty() && cache.memo.borrow().value().is_none() =>
+                        if op.params.is_empty()
+                            && matches!(*cache.memo.borrow(), Fold::Pending | Fold::Unfolded) =>
                     {
                         Some(FilterSite {
                             bind,

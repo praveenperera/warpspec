@@ -277,6 +277,7 @@ impl<'a> Indexed<'a> {
             op.startup = warpspec_sema::evaluation::Startup::of(l, keepable, op.rec_fn);
             op.startup_reads_state = (op.startup.keeps_value() || op.startup.keeps_domain())
                 && sany_levels[i] > Level::Constant;
+            cache_plan[i].substitution = loader.substitutions.contains(&op.name);
             // a substitution by a variable, or by a constant, costs less to read than to keep
             cache_plan[i].subst = !op.constant
                 && op.params.is_empty()
@@ -290,7 +291,7 @@ impl<'a> Indexed<'a> {
                         | ExprKind::Lit(_)
                         | ExprKind::Const(_)
                 )
-                && loader.substitutions.contains(&op.name);
+                && cache_plan[i].substitution;
             // A pure state-level 0-arg set-building operator that depends only on a proper
             // subset of state variables (e.g. `totalOpOrder` depending only on `opQ`) can
             // safely memoize its last value by those variables' identities.
@@ -304,9 +305,12 @@ impl<'a> Indexed<'a> {
                 && l == Level::State
                 && !read_vars[i].is_empty()
                 && read_vars[i].len() < total_vars
-                && let Some(shape) = MemoShape::of(&op.body.kind)
             {
-                cache_plan[i].state_memo = Some((read_vars[i].iter().copied().collect(), shape));
+                let vars: Vec<VarId> = read_vars[i].iter().copied().collect();
+                if let Some(shape) = MemoShape::of(&op.body.kind) {
+                    cache_plan[i].state_memo = Some((vars.clone(), shape));
+                }
+                cache_plan[i].passed = Some(vars);
             }
         }
         let wrapped = |id: OpId| op_wrapped.get(id.index()).copied().unwrap_or(false);

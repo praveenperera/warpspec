@@ -5,8 +5,8 @@ use crate::evaluation_order::{
 };
 use crate::harness::{AUTO_COLD, counts};
 use crate::support::{
-    Expect, Run, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check,
-    check_every_run, write_spec,
+    BACKENDS, Expect, Run, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, check,
+    check_every_run, check_modes_with_args, stopped_counts, write_spec,
 };
 use serde_json::{Value, json};
 
@@ -155,25 +155,34 @@ A == [edges |-> [s \in S \X S |-> x]]
     }
 }
 
+/// TLC writes a function it cannot list as its bounds and the place of its body. The messages
+/// are those of TLC 2026.11.28
 #[test]
 fn a_domain_miss_does_not_require_a_printable_function() {
     let source = [json!({"x":0})];
     let successor = [json!({"x":0}), json!({"x":1})];
     let next_error = Tlc::Successor(75, "next_evaluation", &source);
-    for (body, extra, expected, key, totals) in [
+    for (body, extra, expected, message, totals) in [
         (
             r"F == [n \in Nat |-> n + 1]
 Next == x' = F[x - 1]",
             "",
             next_error,
-            "-1",
+            r"[n \in Nat |-> <expression line 5, col 21 to line 5, col 25 of module M>],
+the first argument is:
+-1
+which is not in its domain.
+",
             (1, 1, 1),
         ),
         (
             r"Next == [i, j \in {1,2} |-> x' = i + j][1,3]",
             "",
             next_error,
-            "<<1, 3>>",
+            r"[i \in {1, 2} |-> <expression line 5, col 29 to line 5, col 38 of module M>],
+the argument number 2 is:
+3which is not in its domain.
+line 5, col 9 to line 5, col 39 of module M",
             (1, 1, 1),
         ),
         (
@@ -182,7 +191,11 @@ Next == x' = 1
 Inv == f[-x] = 1",
             "INVARIANT Inv",
             Tlc::InvEvaluation(&successor),
-            "-1",
+            r"[n \in Nat |-> <expression line 5, col 17 to line 5, col 47 of module M>],
+the first argument is:
+-1
+which is not in its domain.
+",
             (2, 2, 2),
         ),
         (
@@ -190,7 +203,34 @@ Inv == f[-x] = 1",
 Inv == [i \in 0..2 |-> 10 \div (i - 1)][x+3] = 0",
             "INVARIANT Inv",
             Tlc::Evaluation,
-            "3",
+            r"[i \in 0..2 |-> <expression line 6, col 24 to line 6, col 38 of module M>],
+the first argument is:
+3
+which is not in its domain.
+",
+            (1, 1, 1),
+        ),
+        (
+            r"F(k) == [n \in Nat, <<a, b>> \in Nat \X {k} |-> n + a]
+Next == x' = F(3)[x - 1, <<1, 2>>]",
+            "",
+            next_error,
+            r"[n \in Nat, <<a, b>> \in (Nat \X {3}) |-> <expression line 5, col 49 to line 5, col 53 of module M>],
+the argument number 1 is:
+-1
+which is not in the function's domain (Nat \X (Nat \X {3})).
+",
+            (1, 1, 1),
+        ),
+        (
+            r#"Next == x' = [n \in {i \in Nat : i > 2}, m, o \in STRING |-> n + 1][x, "a", "b"]"#,
+            "",
+            next_error,
+            r"[n \in {i \in Nat : <expression line 5, col 34 to line 5, col 38 of module M> }, m \in STRING |-> <expression line 5, col 62 to line 5, col 66 of module M>],
+the argument number 1 is:
+0
+which is not in the function's domain ({i \in Nat : <expression line 5, col 34 to line 5, col 38 of module M> } \X STRING \X STRING).
+",
             (1, 1, 1),
         ),
     ] {
@@ -209,10 +249,138 @@ Inv == [i \in 0..2 |-> 10 \div (i - 1)][x+3] = 0",
             assert_eq!(counts(&v), totals);
             assert_eq!(
                 v["error"]["message"],
-                format!(
-                    "In applying the function,\nthe first argument is:\n{key}\nwhich is not in its domain.\n"
-                )
+                format!("In applying the function\n{message}")
             );
+        }
+    }
+}
+
+/// `tla` checked with `CONSTANT value` and `--max-set-size 10` on every backend and storage
+fn with_cfg_value(module: &str, value: &str) -> Vec<(&'static str, String, Option<i32>, Value)> {
+    let tla = format!("---- MODULE M ----\nEXTENDS Naturals\n{module}\n====\n");
+    let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT {value}\n");
+    BACKENDS
+        .into_iter()
+        .chain(["interp"])
+        .flat_map(|backend| {
+            check_modes_with_args(&tla, &cfg, &[], backend, &["--max-set-size", "10"])
+                .into_iter()
+                .map(move |(mode, (code, v))| (backend, mode, code, v))
+        })
+        .collect()
+}
+
+fn assert_no_answer(at: &str, code: Option<i32>, v: &Value) {
+    assert_eq!(code, Some(1), "{at}");
+    assert_eq!(v["result"], "stopped", "{at}");
+    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+}
+
+/// TLC reads each cfg set into a vector that cannot grow past `-maxSetSize`, or ten where that
+/// is smaller. It counts every written entry, before it asks what the value is for, and exits
+/// 255. It sorts a declared constant's value as startup reaches the declaration, and exits 255
+/// where two members cannot be compared. It never sorts one a definition is given. The answers
+/// are those of TLC 2026.11.28 with `-maxSetSize 10`
+#[test]
+fn a_cfg_set_tlc_cannot_build_ends_the_run_before_the_search() {
+    const ELEVEN: &str = "{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}";
+    const REPEATS: &str = "{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}";
+    const TEN: &str = "{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}";
+    let oversized = Some("Attempted to construct a set with too many elements (>10).");
+    let mixed = Some("Attempted to compare string \"a\" with non-string:\n1");
+    for (declared, value, error) in [
+        ("D == {5}", format!("D = {ELEVEN}"), oversized),
+        ("CONSTANT D", format!("D = {ELEVEN}"), oversized),
+        ("CONSTANT D", format!("D = {REPEATS}"), oversized),
+        ("CONSTANT D", format!("D = {{{ELEVEN}}}"), oversized),
+        ("CONSTANT D(_)", format!("D(1) = {ELEVEN}"), oversized),
+        ("CONSTANT D(_)", format!("D({ELEVEN}) = 1"), oversized),
+        ("D == {5}", format!("D = {TEN}"), None),
+        ("CONSTANT D", format!("D = {TEN}"), None),
+        ("CONSTANT D", r#"D = {1, "a"}"#.to_owned(), mixed),
+        ("CONSTANT D", r#"D = {{1, "a"}}"#.to_owned(), mixed),
+        ("CONSTANT D(_)", r#"D(1) = {1, "a"}"#.to_owned(), mixed),
+        ("D == {5}", r#"D = {1, "a"}"#.to_owned(), None),
+        ("CONSTANT D", "D = {1, a}".to_owned(), None),
+    ] {
+        let module = format!("{declared}\nVARIABLE t\nInit == t = 0\nNext == t = 0 /\\ t' = 1");
+        for (backend, mode, code, v) in with_cfg_value(&module, &value) {
+            let at = format!("{declared} {value} on {mode}: {v}");
+            match error {
+                Some(message) => {
+                    assert_eq!(code, Some(255), "{at}");
+                    assert_eq!(v["result"], "error", "{at}");
+                    assert_eq!(v["error"]["message"], message, "{at}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+                }
+                None if matches!(backend, "jit" | "rustc") && code == Some(1) => {
+                    assert_no_answer(&at, code, &v);
+                }
+                None => {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert_eq!(counts(&v), (2, 2, 2), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// TLC passes each use of an instantiated definition the substituted expression anew, so the
+/// repeats a set was written with count against `-maxSetSize` until that use sorts it. A
+/// definition that reads the substitution twice sorts it for its own later read, which no
+/// answer here claims to follow. Exits are those of TLC 2026.11.28 with `-maxSetSize 10`
+#[test]
+fn a_with_substitution_keeps_the_repeats_a_set_was_written_with() {
+    const TEN: &str = "{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}";
+    const NINE: &str = "{1, 1, 1, 1, 1, 1, 1, 1, 1}";
+    const CUP: &str = r"Cup(x) == S \cup {2, 3}";
+    const ALL: &str = r"All(x) == \A y \in S : y = 1";
+    const BOTH: &str = r"Cup(x) == S \cup {2, 3} = {} /\ (\A y \in S : y = 1)";
+    enum Want {
+        Pass,
+        Oversized,
+        Refused,
+    }
+    use Want::{Oversized, Pass, Refused};
+    for (inner, with, value, used, want) in [
+        (CUP, "D", TEN, "I!Cup(1) = {}", Oversized),
+        (r"Cup == S \cup {2, 3}", "D", TEN, "I!Cup = {}", Oversized),
+        (CUP, TEN, TEN, "I!Cup(1) = {}", Oversized),
+        (CUP, r"(D \cup {1})", NINE, "I!Cup(1) = {}", Oversized),
+        (CUP, "<<D>>[1]", TEN, "I!Cup(1) = {}", Oversized),
+        (
+            "Cup(x) == S",
+            "D",
+            TEN,
+            r"I!Cup(1) \cup {2, 3} = {}",
+            Oversized,
+        ),
+        (CUP, "D", "{1, 1}", "I!Cup(1) = {}", Pass),
+        (ALL, "D", TEN, "I!All(1)", Pass),
+        (BOTH, "D", TEN, "I!Cup(1)", Refused),
+    ] {
+        let module = format!(
+            "---- MODULE Inner ----\nCONSTANT S\n{inner}\n====\nD == {{5}}\n\
+             I == INSTANCE Inner WITH S <- {with}\nVARIABLE t\nInit == t = 0\n\
+             Next == t = 0 /\\ t' = IF {used} THEN 1 ELSE 2"
+        );
+        for (backend, mode, code, v) in with_cfg_value(&module, &format!("D = {value}")) {
+            let at = format!("{inner} WITH {with} on {mode}: {v}");
+            if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                assert_no_answer(&at, code, &v);
+                continue;
+            }
+            match want {
+                Pass => {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert_eq!(counts(&v), (2, 2, 2), "{at}");
+                }
+                Oversized => {
+                    assert_eq!(code, Some(75), "{at}");
+                    assert_eq!(stopped_counts(&v), (1, 1, 1), "{at}");
+                }
+                Refused => assert_no_answer(&at, code, &v),
+            }
         }
     }
 }

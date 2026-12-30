@@ -29,24 +29,22 @@ fn arg(p: &Path) -> &str {
     p.to_str().expect("utf8 path")
 }
 
-/// A spec whose ASSUME uses `TLCExt!AssertError`, which compiled codegen refuses so every
-/// mode exercises tier-0 fallback end to end.
-const UNCOMPILABLE_TLA: &str = r#"---- MODULE FallbackModes ----
-EXTENDS Integers, TLCExt
-
-ASSUME AssertError("The second argument of \\div is 0.", 1 \div 0)
+/// A spec that writes a TLC register in an action, which every compiled mode leaves to the
+/// interpreter
+const REGISTER_TLA: &str = r"---- MODULE FallbackModes ----
+EXTENDS Integers, TLC
 
 VARIABLE x
 
 Init == x = 0
-Inc == x < 3 /\ x' = x + 1
+Inc == x < 3 /\ x' = x + 1 /\ TLCSet(1, x)
 Reset == x = 3 /\ x' = 0
 Next == Inc \/ Reset
 
 InvSmall == x # 3
 InvNotTwo == x # 2
 ====
-"#;
+";
 
 #[test]
 fn tier0_fallback_supports_coverage_dumps_simulate_continue_and_conform() {
@@ -54,7 +52,7 @@ fn tier0_fallback_supports_coverage_dumps_simulate_continue_and_conform() {
     let (spec, cfg) = write_files(
         dir.path(),
         "FallbackModes",
-        UNCOMPILABLE_TLA,
+        REGISTER_TLA,
         "INIT Init\nNEXT Next\n",
     );
     let dot_path = dir.path().join("graph.dot");
@@ -113,6 +111,7 @@ fn tier0_fallback_supports_coverage_dumps_simulate_continue_and_conform() {
         "check",
         arg(&spec),
         arg(&cfg),
+        "--cpu",
         "--no-cache",
         "--simulate",
         "--num-traces",
@@ -128,6 +127,8 @@ fn tier0_fallback_supports_coverage_dumps_simulate_continue_and_conform() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
+    assert_eq!(v["tier0"]["fallback_kind"], "declined", "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(v["simulation"]["traces_completed"], 8, "{v}");
 
     // 4. --continue fallback reporting multiple violated invariants
@@ -606,8 +607,7 @@ CheckPossible == _Counts["ReachedTwo"] = 1 /\ _Counts["Stepped"] = 3
 }
 
 /// 31+ `SF` fairness conjuncts overflow TLC's 32-bit DNF count, an artificial limit where TLC
-/// exits 255. The 36 copies are one SF_x(Next), so the property holds; the compiled search,
-/// which does not check it, refuses cleanly
+/// exits 255. The 36 copies are one SF_x(Next), so the property holds
 #[test]
 fn strong_fairness_past_tlcs_dnf_limit_gives_the_sound_answer() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -641,11 +641,6 @@ Prop == <>[](x \in BOOLEAN)
         .output()
         .expect("run sf limit");
         let v = json(&out);
-        if backend == "jit" {
-            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
-            continue;
-        }
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(counts(&v), (2, 5, 2), "{backend}: {v}");
     }
