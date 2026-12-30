@@ -1,6 +1,7 @@
 //! Replay each Init occurrence in TLC order, before the search decides which
 //! states are distinct. The search owns admission and stop precedence
 
+use crate::check_order::init_items_in_turn;
 use crate::generated::Spec;
 use warpspec_abi::check_order::CheckMode;
 
@@ -70,19 +71,23 @@ pub(crate) enum ClaimRoot {
 pub(crate) fn claim_roots<P: Spec>(mode: CheckMode) -> impl Iterator<Item = (u32, ClaimRoot)> {
     use warpspec_abi::wire::claim::UnkeyedInit;
     let others = P::unkeyed_init();
-    let mut roots = items::<P>().into_iter()
-        .filter(|(_, item)| others.is_empty() || matches!(item, Item::Kept(_)))
-        .map(|(at, item)| (at, ClaimRoot::Listed(item)))
-        .collect::<Vec<_>>();
+    let listed = others.is_empty().then(|| init_items_in_turn::<P>().map(|(at, item)| (at, ClaimRoot::Listed(item))));
+    let mut merged = Vec::new();
     if !others.is_empty() {
+        merged.extend(
+            items::<P>().into_iter()
+                .filter(|(_, item)| matches!(item, Item::Kept(_)))
+                .map(|(at, item)| (at, ClaimRoot::Listed(item))),
+        );
         for row in others {
             let at = match row {
                 UnkeyedInit::Pruned { at, .. } | UnkeyedInit::View { at, .. } | UnkeyedInit::Constraint { at, .. } => at,
             };
-            roots.push((at, ClaimRoot::Unkeyed(row)));
+            merged.push((at, ClaimRoot::Unkeyed(row)));
         }
-        roots.sort_by_key(|(at, _)| *at);
+        merged.sort_by_key(|(at, _)| *at);
     }
+    let roots = listed.into_iter().flatten().chain(merged);
     ordered(mode, roots, |at| {
         if P::meta().runtime.is_some() {
             start_through::<P>(at);

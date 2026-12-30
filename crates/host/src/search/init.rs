@@ -8,17 +8,18 @@ use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, Fate, InitBatch};
 use warpspec_abi::search_counts::WalkStats;
 use warpspec_abi::wire::claim::{
-    Admission, BfsExit, Candidate, ContinueExit, DfidExit, Event, FatalEvent, Initial, InitExit, InitFault, InitTail,
+    Admission, BfsExit, ContinueExit, DfidExit, Event, FatalEvent, Initial, InitExit, InitFault, InitTail,
     InitialCheck, Predicate, Progress, Request, Search, SearchExit, SimulationExit, UnkeyedInit, WalkEnd, WalkInit,
 };
 
 use super::evidence::{damaged, full, stopped};
 use super::lineage::Lineage;
-use super::row::{Rows, initial_property, kept_candidate, numbered, raised_atom, violations};
+use super::roots::Occurrences;
+use super::row::{Rows, initial_property, numbered, raised_atom, violations};
 use super::visited::{Admitted, Visited};
 use super::{Discoveries, InitEvidence, is_walk};
 use crate::check_order::Item;
-use crate::generated::{InitStop, Spec, claim_refusal as refusal};
+use crate::generated::{Fp128, InitStop, Spec, claim_refusal as refusal};
 use crate::init_order::{ClaimRoot, claim_progress, claim_roots};
 use crate::liveness::claim::Recorder;
 
@@ -27,10 +28,33 @@ pub(super) struct Target<'a, P: Spec> {
     pub(super) seen: &'a mut Discoveries<P>,
     pub(super) table: &'a mut Visited,
     pub(super) lineage: &'a mut Lineage,
-    pub(super) roots: &'a mut Vec<Candidate>,
+    pub(super) roots: &'a mut Occurrences,
 }
 
-/// Admits and checks every initial state, listing each in `target.roots`. None where they all pass
+/// The discovery behind each key of an initial state, for a store that numbers none. Built only
+/// once an initial state repeats
+struct RootIds(HashMap<Fp128, u64>);
+
+impl RootIds {
+    /// The keys of the roots `lineage` holds
+    fn of<P: Spec>(table: &Visited, lineage: &Lineage) -> Result<Self> {
+        let mut ids = Self(HashMap::with_capacity(usize::try_from(lineage.roots())?));
+        for id in 0..lineage.roots() {
+            let state = lineage
+                .root_init_index(id)
+                .and_then(|at| P::init().get(at as usize))
+                .ok_or_else(|| eyre!("missing Init state index"))?;
+            ids.add::<P>(table, state, id);
+        }
+        Ok(ids)
+    }
+
+    fn add<P: Spec>(&mut self, table: &Visited, state: &P::St, id: u64) {
+        self.0.insert(table.key::<P>(state), id);
+    }
+}
+
+/// Admits and checks every initial state, recording each in `target.roots`. None where they all pass
 pub(super) fn admit<P: Spec>(
     target: Target<'_, P>,
     request: &Request,
@@ -45,7 +69,8 @@ pub(super) fn admit<P: Spec>(
     let walk = is_walk(request);
     let allow_omitted = evidence == InitEvidence::AllowOmittedPruned && P::unkeyed_init().is_empty();
     let exits = |exit: Result<SearchExit>| exit.map(Some);
-    let init_failure = |checked: Vec<Candidate>, earlier: Vec<Event>, failure: InitFault| -> Result<SearchExit> {
+    let init_failure = |checked: Occurrences, earlier: Vec<Event>, failure: InitFault| -> Result<SearchExit> {
+        let checked = checked.into_candidates::<P>()?;
         let tail = if batch {
             InitTail::Batch {
                 remaining: meta
@@ -65,20 +90,19 @@ pub(super) fn admit<P: Spec>(
             SearchExit::Bfs(BfsExit::InitFailure(exit))
         })
     };
-    let mut root_ids = HashMap::new();
+    let mut root_ids: Option<RootIds> = None;
     for (at, item) in claim_roots::<P>(mode) {
         let ordinal = u64::from(at);
         // histories require every root, but a walk names the failing state by its
         // original place in the batch, including any passing pruned states before it
         if !walk {
-            let listed = roots.len() as u64;
+            let listed = roots.len();
             if ordinal < listed {
                 return Ok(Some(damaged("duplicate or out-of-order Init occurrence")));
             }
             if ordinal > listed {
                 if allow_omitted {
-                    let placeholder = Candidate { state: vec![0; P::words()], admission: Admission::Pruned };
-                    roots.resize(ordinal as usize, placeholder);
+                    roots.omit_to(ordinal);
                 } else {
                     return Ok(Some(refusal(
                         "missing Init occurrence",
@@ -91,7 +115,7 @@ pub(super) fn admit<P: Spec>(
             ClaimRoot::Listed(Item::Kept(index)) => (P::init()[index], Some(index), Fate::Kept),
             ClaimRoot::Listed(Item::Pruned(_)) => return Ok(Some(refusal(
                 "missing pruned Init state",
-                claim_progress::<P>(mode, roots.len() as u64, seen.states.len()),
+                claim_progress::<P>(mode, roots.len(), seen.states.len()),
             ))),
             ClaimRoot::Unkeyed(UnkeyedInit::Pruned { state, .. }) => {
                 if state.len() != P::words() {
@@ -99,7 +123,7 @@ pub(super) fn admit<P: Spec>(
                 }
                 let mut padded = vec![0; P::W];
                 padded[..P::words()].copy_from_slice(&state);
-                roots.push(Candidate { state, admission: Admission::Pruned });
+                roots.push_unkeyed(state, Admission::Pruned);
                 (P::load(&padded), None, Fate::Pruned)
             }
             ClaimRoot::Unkeyed(UnkeyedInit::Constraint { state, which, fault, .. }) => {
@@ -108,7 +132,7 @@ pub(super) fn admit<P: Spec>(
                 {
                     return Ok(Some(damaged("invalid initial constraint failure")));
                 }
-                roots.push(Candidate { state, admission: Admission::BeforeInsertion });
+                roots.push_unkeyed(state, Admission::BeforeInsertion);
                 return exits(init_failure(take(roots), take(&mut rows.events),
                     InitFault::Check(InitialCheck::Constraint { which, fault })));
             }
@@ -119,9 +143,9 @@ pub(super) fn admit<P: Spec>(
                 if mode != CheckMode::Bfs {
                     return Ok(Some(refusal("unsupported initial VIEW failure", Progress::Unavailable)));
                 }
-                roots.push(Candidate { state, admission: Admission::BeforeInsertion });
+                roots.push_unkeyed(state, Admission::BeforeInsertion);
                 return Ok(Some(SearchExit::Bfs(BfsExit::InitFailure(InitExit {
-                    checked: take(roots),
+                    checked: take(roots).into_candidates::<P>()?,
                     tail: InitTail::Immediate,
                     failure: InitFault::Check(InitialCheck::View { fault }),
                 }))));
@@ -133,24 +157,33 @@ pub(super) fn admit<P: Spec>(
                 Ok(slot) => slot,
                 Err(stop) => return exits(full(stop)),
             };
-            let mut admitted = slot.admission();
-            // a claim always lists every root, so a repeated one needs its number
-            let key = table.key::<P>(&state);
-            match admitted {
+            let init_index = u32::try_from(init_index.ok_or_else(|| eyre!("missing Init state index"))?)?;
+            match slot.admission() {
                 Admitted::New => {
-                    root_ids.insert(key, seen.states.len() as u64 - 1);
-                    let init_index = u32::try_from(init_index.ok_or_else(|| eyre!("missing Init state index"))?)?;
+                    if let Some(ids) = &mut root_ids {
+                        ids.add::<P>(table, &state, seen.states.len() as u64 - 1);
+                    }
                     lineage.push_root(ordinal, init_index)?;
+                    roots.push_new(init_index);
                 }
-                Admitted::Repeat(None) => admitted = Admitted::Repeat(root_ids.get(&key).copied()),
-                Admitted::Repeat(Some(_)) => {}
-            }
-            roots.push(kept_candidate::<P>(&state, admitted)?);
-            if let Admitted::Repeat(discovery) = admitted {
-                if let Some(recorder) = live.as_deref_mut() {
-                    recorder.alias(u32::try_from(numbered(discovery)?)?, &state)?;
+                Admitted::Repeat(discovery) => {
+                    // a claim always lists every root, so a repeated one needs its number
+                    let discovery = match discovery {
+                        Some(discovery) => discovery,
+                        None => {
+                            let ids = match &mut root_ids {
+                                Some(ids) => ids,
+                                None => root_ids.insert(RootIds::of::<P>(table, lineage)?),
+                            };
+                            numbered(ids.0.get(&table.key::<P>(&state)).copied())?
+                        }
+                    };
+                    roots.push_seen(init_index, discovery);
+                    if let Some(recorder) = live.as_deref_mut() {
+                        recorder.alias(u32::try_from(discovery)?, &state)?;
+                    }
+                    continue;
                 }
-                continue;
             }
             if let Some(recorder) = live.as_deref_mut()
                 && let Some(raised) = recorder.admit(&state, true)?
@@ -228,14 +261,13 @@ pub(super) fn admit<P: Spec>(
         return Ok(Some(damaged("missing initial constraint candidate")));
     }
     if let Some(InitStop::Generation { fault, .. }) = meta.init_error {
-        if roots.len() as u64 != meta.init_generated {
+        if roots.len() != meta.init_generated {
             return Ok(Some(damaged("incomplete Init prefix before generation fault")));
         }
         return exits(init_failure(take(roots), take(&mut rows.events), InitFault::Generation(fault)));
     }
-    if !walk && allow_omitted && meta.init_error.is_none() && (roots.len() as u64) < meta.init_generated {
-        let placeholder = Candidate { state: vec![0; P::words()], admission: Admission::Pruned };
-        roots.resize(meta.init_generated as usize, placeholder);
+    if !walk && allow_omitted && meta.init_error.is_none() {
+        roots.omit_to(meta.init_generated);
     }
     Ok(None)
 }

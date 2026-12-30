@@ -15,6 +15,7 @@ mod init;
 mod lineage;
 mod ordered;
 pub(crate) mod pool;
+mod roots;
 mod route;
 pub(crate) mod row;
 mod span;
@@ -267,9 +268,9 @@ fn begin<P: Spec>(
         events: Vec::new(),
         bits: vec![0; checked.state_atoms.max(checked.step_atoms).div_ceil(64).max(1)],
     };
-    let mut history = History { roots: vec![], rows: vec![] };
+    let mut roots = roots::Occurrences::default();
     let mut lineage = lineage::Lineage::new(storage.lineage_spill().as_ref())?;
-    let init_target = init::Target { seen, table, lineage: &mut lineage, roots: &mut history.roots };
+    let init_target = init::Target { seen, table, lineage: &mut lineage, roots: &mut roots };
     if let Some(exit) = init::admit(init_target, request, evidence, &mut rows, live.as_mut())? {
         return Ok(exit);
     }
@@ -293,12 +294,11 @@ fn begin<P: Spec>(
     {
         return walk::search::<P>(w, mode, request.deadlock, &mut seen.walk_fault);
     }
-    let progress = claim_progress::<P>(mode, history.roots.len() as u64, seen.states.len());
-    let Some(route) = route.filter(|_| meta.init_error.is_none() && meta.init_generated == history.roots.len() as u64) else {
+    let progress = claim_progress::<P>(mode, roots.len(), seen.states.len());
+    let Some(route) = route.filter(|_| meta.init_error.is_none() && meta.init_generated == roots.len()) else {
         return Ok(refusal("missing search evidence after Init", progress));
     };
-    let kept_roots = history.roots.iter().filter(|c| c.admission.kept()).count() as u64;
-    seen.tally = Tally { roots: seen.states.len() as u64, kept: kept_roots, widest: seen.states.len() as u64 };
+    seen.tally = Tally { roots: seen.states.len() as u64, kept: roots.kept(), widest: seen.states.len() as u64 };
     let prefix = InitPrefix { emitted: meta.init_generated, inserted: seen.states.len() as u64 };
     // check the finished prefix only after any earlier failure has won. Continued
     // history replay starts at depth one even for zero emissions, while a finished
@@ -312,6 +312,8 @@ fn begin<P: Spec>(
         }
         _ => {}
     }
+    // only a claim that lists its rows lists the roots before them
+    let history = History { roots: if route.lists_rows() { roots.into_candidates::<P>()? } else { vec![] }, rows: vec![] };
     let workers = match route {
         Route::Parallel(_) | Route::Ordered { ahead: Some(_), .. } => storage.workers.unwrap_or(NonZeroUsize::MIN),
         Route::Ordered { ahead: None, .. } => NonZeroUsize::MIN,
