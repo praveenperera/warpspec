@@ -253,19 +253,22 @@ impl<'p> Machine<'p> {
             ExprKind::Eq(a, b) | ExprKind::Neq(a, b) => {
                 let (a, x) = self.comparison_operand(a, env, cx)?;
                 let (b, y) = self.comparison_operand(b, env, cx)?;
+                // TLC compares through the left value, x.equals(y), which lists either set
+                let source = || self.compared_source(a, &x, env, cx);
                 let compare = || {
                     let listed_x = self.listed_to_compare(&x, &y)?;
                     let listed_y = self.listed_to_compare(&y, &x)?;
-                    // TLC compares through the left value, x.equals(y)
                     value::eq(
                         listed_x.as_ref().unwrap_or(&x),
                         listed_y.as_ref().unwrap_or(&y),
                         self.budget(),
                     )
                 };
-                let eq = compare().inspect_err(|f| {
-                    self.raised_on(self.comparison([(a, &x), (b, &y)], env, cx), &[&y], f)
-                })?;
+                let eq = x
+                    .receiving(source, self.budget(), compare)
+                    .inspect_err(|f| {
+                        self.raised_on(self.comparison([(a, &x), (b, &y)], env, cx), &[&y], f)
+                    })?;
                 Ok(Value::Bool(eq == matches!(e.kind, ExprKind::Eq(..))))
             }
             ExprKind::In(a, b) => {
