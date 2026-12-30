@@ -172,17 +172,54 @@ fn snapshots_and_normalized_identity_are_distinct() {
     }
 }
 
+/// A bag with the keys `1..=n`, each counted once
+fn ones(n: i64) -> Value {
+    graph(&(1..=n).map(|i| (i, 1)).collect::<Vec<_>>())
+}
+
 #[test]
-fn bag_cup_checks_the_limit_only_for_new_keys() {
+fn bag_cup_grows_past_the_set_limit() {
     let mut b = B;
     b.max_set_size = warpspec_value::VALUE_VEC_INITIAL;
-    let bag = graph(&(1..=10).map(|i| (i, 1)).collect::<Vec<_>>());
-    let merged = bags::bag_cup(&bag, &graph(&[(5, 1)]), b).unwrap();
-    assert_eq!(bags::copies_in(&Int(5), &merged, b).unwrap(), Int(2));
-    assert!(matches!(
-        bags::bag_cup(&bag, &graph(&[(11, 1)]), b),
-        Err(Fault::Eval(_))
-    ));
+    let copies = |bag: &Value, k| bags::copies_in(&Int(k), bag, b).unwrap();
+    for (left, right, keys, five, eleven) in [
+        (ones(10), graph(&[(5, 1)]), 10, 2, 0),
+        (ones(10), graph(&[(11, 1)]), 11, 1, 1),
+        (ones(12), graph(&[(5, 3), (13, 1)]), 13, 4, 1),
+        (graph(&[(5, 1)]), ones(12), 12, 2, 1),
+    ] {
+        let sum = bags::bag_cup(&left, &right, b).unwrap();
+        assert_eq!(self::keys(&sum).len(), keys);
+        assert_eq!(copies(&sum, 5), Int(five));
+        assert_eq!(copies(&sum, 11), Int(eleven));
+    }
+}
+
+#[test]
+fn value_vec_operators_keep_the_set_limit() {
+    let mut b = B;
+    b.max_set_size = warpspec_value::VALUE_VEC_INITIAL;
+    let (ten, new, old) = (ones(10), graph(&[(11, 1)]), graph(&[(5, 1)]));
+    let limited = |result: Result<Value, Fault>| {
+        let Err(Fault::Eval(message)) = result else {
+            panic!("expected the set limit, got {result:?}");
+        };
+        assert_eq!(
+            message.to_string(),
+            "Attempted to construct a set with too many elements (>10)."
+        );
+    };
+    limited(bags::bag_union(&set(vec![ten.clone(), new.clone()]), b));
+    let eleven = tuple(vec![Int(1); 11]);
+    limited(bags::bag_of_all(&eleven, b, |k| Ok(k.clone())));
+    limited(stdlib::override_function(&ten, &new, b));
+    limited(stdlib::override_function(&ones(11), &old, b));
+
+    let union = bags::bag_union(&set(vec![ten.clone(), old.clone()]), b).unwrap();
+    assert_eq!(bags::bag_cardinality(&union, b).unwrap(), Int(11));
+    let image = bags::bag_of_all(&eleven, b, |_| Ok(Int(0))).unwrap();
+    assert_eq!(image, graph(&[(0, 11)]));
+    assert_eq!(stdlib::override_function(&ten, &old, b).unwrap(), ten);
 }
 
 #[test]
@@ -195,23 +232,21 @@ fn java_bags_snapshot_each_operand_and_fold_in_creation_order() {
     let sum = bags::bag_cup(&a, &c, B).unwrap();
     assert_eq!(keys(&sum), [Int(2), Int(1)]);
     assert_eq!(bags::bag_cardinality(&sum, B).unwrap(), Int(4));
-    assert_eq!(
-        bags::fold_bag(&sum, Int(0), B, |acc, k| Ok(Int(
-            10 * acc.as_int()? + k.as_int()?
-        )))
-        .unwrap(),
-        Int(2221)
-    );
     let union = bags::bag_union(&set(vec![a, c]), B).unwrap();
     assert_eq!(keys(&union), [Int(2), Int(1)]);
     let mut calls = Vec::new();
-    let image = bags::bag_of_all(&union, B, |k| {
-        calls.push(k.clone());
-        Ok(Int(0))
-    })
-    .unwrap();
-    assert_eq!(calls, [Int(2), Int(1)]);
-    assert_eq!(image, graph(&[(0, 4)]));
+    let mut image = |bag: &Value| {
+        bags::bag_of_all(bag, B, |k| {
+            calls.push(k.clone());
+            Ok(Int(0))
+        })
+    };
+    assert!(matches!(image(&union), Err(Fault::Unsupported(_))));
+    let tuple = tuple(vec![Int(3), Int(4)]);
+    assert_eq!(image(&tuple).unwrap(), graph(&[(0, 7)]));
+    let listed = bags::set_to_bag(&set(vec![Int(5), Int(7)]), B).unwrap();
+    assert_eq!(image(&listed).unwrap(), graph(&[(0, 2)]));
+    assert_eq!(calls, [Int(1), Int(2), Int(5), Int(7)]);
     assert_eq!(bags::bag_union(&set(vec![Int(99)]), B).unwrap(), Int(99));
     assert_eq!(
         bags::bag_union(&Value::empty_set(), B)
@@ -225,8 +260,67 @@ fn java_bags_snapshot_each_operand_and_fold_in_creation_order() {
     );
     let ones = bags::set_to_bag(&lazy(Lazy::Interval(2, 3)), B).unwrap();
     assert_eq!(ones, graph(&[(2, 1), (3, 1)]));
+    let from_one = bags::set_to_bag(&lazy(Lazy::Interval(1, 2)), B).unwrap();
+    assert_eq!(from_one, graph(&[(1, 1), (2, 1)]));
+    assert_eq!(from_one.domain_form(), Some(Dom::Listed));
     assert!(bags::is_a_bag(&ones, B).unwrap());
     assert!(bags::bag_in(&Int(2), &ones, B).unwrap());
+}
+
+/// TLC may hold a listed domain in an order the graph does not show, so an operation whose
+/// error depends on that order stops, while one that gives the same answer in any order runs
+#[test]
+fn bag_operators_refuse_only_where_an_uncertain_order_decides() {
+    let i = Interner::default();
+    let pair = |a: (Value, Value), c: (Value, Value)| {
+        Value::insertion_function(vec![a, c], B).expect("two comparable keys")
+    };
+    let refused = |result: Result<Value, Fault>, why: &str| match result {
+        Err(Fault::Unsupported(m)) => assert_eq!(m, why),
+        other => panic!("expected {why}, got {other:?}"),
+    };
+    let subset = |x: &Value, y: &Value| bags::sq_subseteq(x, y, B).map(Value::Bool);
+    let counted = graph(&[(3, 1), (2, 1)]);
+    let uncast = pair((Int(3), Value::FALSE), (Int(2), Int(1)));
+
+    let casts = "BagUnion with unknown order of count casts and additions";
+    let first = graph(&[(1, 1)]);
+    refused(
+        bags::bag_union(&set(vec![first.clone(), uncast.clone()]), B),
+        casts,
+    );
+    let union = bags::bag_union(&set(vec![first.clone(), counted.clone()]), B).unwrap();
+    assert_eq!(union, graph(&[(1, 1), (2, 1), (3, 1)]));
+
+    let casts = "subbag comparison with unknown count cast order";
+    refused(subset(&uncast, &counted), casts);
+    refused(subset(&counted, &uncast), casts);
+    assert_eq!(subset(&counted, &counted).unwrap(), Value::TRUE);
+
+    let name = Value::Str(i.atom("a"));
+    let strings =
+        Value::insertion_function(vec![(name, Int(1)), (Value::Str(i.atom("b")), Int(1))], B)
+            .unwrap();
+    let clash = "bag comparison with unknown key comparison order";
+    refused(
+        bags::bag_diff(&first, &graph(&[(3, 1), (2, 1)]), B)
+            .and(bags::bag_diff(&strings, &counted, B)),
+        clash,
+    );
+    refused(subset(&counted, &strings), clash);
+    assert_eq!(
+        bags::bag_diff(&counted, &graph(&[(3, 1)]), B).unwrap(),
+        graph(&[(2, 1)])
+    );
+
+    let nat = stdlib::union(set(vec![lazy(Lazy::Nat)]), B).unwrap();
+    let copied = "copying a bag count that fails during fingerprinting";
+    let same = |bag: &Value| bags::bag_of_all(bag, B, |k| Ok(k.clone()));
+    refused(same(&tuple(vec![nat])), copied);
+    assert_eq!(
+        same(&tuple(vec![Value::FALSE])).unwrap(),
+        tuple(vec![Value::FALSE])
+    );
 }
 
 #[test]
@@ -288,10 +382,6 @@ fn java_finiteness_and_enumerability_are_separate() {
     }
     let set = lazy(Lazy::Interval(1, 3));
     assert_eq!(stdlib::cardinality(&set, B).unwrap(), Int(3));
-    assert_eq!(
-        stdlib::quantify(&set, B, |x| Ok(x.as_int()? > 1)).unwrap(),
-        Int(2)
-    );
     assert!(!stdlib::is_finite_set(&lazy(Lazy::Nat), B).unwrap());
     assert!(matches!(
         stdlib::is_finite_set(&Int(5), B),
@@ -308,38 +398,8 @@ fn java_finiteness_and_enumerability_are_separate() {
 }
 
 #[test]
-fn sequence_callbacks_use_tlc_argument_and_comparison_order() {
+fn injectivity_and_common_prefixes_compare_elements() {
     let s = tuple(vec![Int(3), Int(1), Int(2)]);
-    let mut calls = Vec::new();
-    let result = stdlib::sort_seq(&s, B, |a, c| {
-        calls.push((a.as_int()?, c.as_int()?));
-        Ok(a < c)
-    })
-    .unwrap();
-    assert_eq!(calls, [(1, 3), (2, 3), (2, 1)]);
-    assert_eq!(result, tuple(vec![Int(1), Int(2), Int(3)]));
-    assert_eq!(
-        stdlib::select_in_seq(&s, Some((1, 3)), true, B, |x| Ok(*x != Int(1))).unwrap(),
-        Int(3)
-    );
-    assert_eq!(
-        stdlib::remove_first_match(&s, B, |x| Ok(*x == Int(1))).unwrap(),
-        tuple(vec![Int(3), Int(2)])
-    );
-    assert_eq!(
-        stdlib::fold_seq(stdlib::Fold::Right, &s, Int(0), B, |x, a| Ok(Int(x
-            .as_int()?
-            + 10 * a.as_int()?)))
-        .unwrap(),
-        Int(213)
-    );
-    assert_eq!(
-        stdlib::fold_function(&s, None, Int(0), B, |x, a| Ok(Int(
-            x.as_int()? + 10 * a.as_int()?
-        )))
-        .unwrap(),
-        Int(312)
-    );
     assert!(stdlib::is_injective(&s, B).unwrap());
     assert_eq!(
         stdlib::longest_common_prefix(&set(vec![s, tuple(vec![Int(3)])]), &Interner::default(), B)
@@ -382,18 +442,6 @@ fn pure_java_conversions() {
         formats::csv_write("%s", &tuple(vec![Int(3)]), B).unwrap(),
         format!("3{NEWLINE}")
     );
-}
-
-#[test]
-fn vector_clocks_order_receives_after_sends() {
-    let log = tuple(vec![Int(2), Int(1)]);
-    let ordered = stdlib::causal_order(&log, Some(0), B, |op, v| match op {
-        stdlib::ClockOp::Node => Ok(v.clone()),
-        stdlib::ClockOp::Clock => Ok(tuple(vec![Int(1), Int(i64::from(*v == Int(2)))])),
-        stdlib::ClockOp::Domain => v.domain(B),
-    })
-    .unwrap();
-    assert_eq!(ordered, tuple(vec![Int(1), Int(2)]));
 }
 
 #[test]
@@ -459,26 +507,7 @@ fn subset_and_sequence_listings_preserve_order_and_remove_duplicates() {
     assert!(stdlib::contains_in_seq(&xs, &Int(1), B).unwrap());
     let short = stdlib::remove_first(&xs, &Int(1), B).unwrap();
     assert!(stdlib::is_prefix(&short, &xs, B).unwrap());
-    // the comprehension keeps its repeat until something normalizes it
-    let range = stdlib::range(&xs, B).unwrap();
-    assert!(eq(&range, &set(vec![Int(1)]), B).unwrap());
-    assert_eq!(&range.members(B).unwrap()[..], &[Int(1)]);
     assert_eq!(stdlib::anti_function(&xs, B).unwrap(), graph(&[(1, 1)]));
-    let s = lazy(Lazy::Interval(1, 3));
-    let subsets = stdlib::k_subset_members(2, &s, B).unwrap();
-    assert_eq!(
-        &subsets[..],
-        &[
-            set(vec![Int(1), Int(2)]),
-            set(vec![Int(1), Int(3)]),
-            set(vec![Int(2), Int(3)])
-        ]
-    );
-    assert_eq!(
-        stdlib::k_subset_members(0, &s, B).unwrap()[0],
-        Value::empty_set()
-    );
-    assert_eq!(stdlib::k_subset_members(4, &s, B).unwrap().len(), 0);
     let states = set(vec![
         tuple(vec![Int(2), Int(11)]),
         tuple(vec![Int(1), Int(12)]),
@@ -543,11 +572,6 @@ fn module_errors_preserve_printing_faults_and_overflow() {
     assert!(matches!(
         bags::bag_cup(&tuple(vec![union.clone()]), &bags::empty_bag(), B),
         Err(Fault::Eval(_) | Fault::Sourced(_))
-    ));
-    let invalid = Value::insertion_function(vec![(union.clone(), Int(0))], B).unwrap();
-    assert!(matches!(
-        bags::fold_bag(&invalid, Int(0), B, |a, _| Ok(a)),
-        Err(Fault::Sourced(_))
     ));
     let i = Interner::default();
     for v in [&Int(1), &union] {
@@ -645,14 +669,6 @@ fn prefix_and_function_conversions_follow_java_order() {
     }
     for x in [lazy(Lazy::Nat), Int(1)] {
         assert!(matches!(stdlib::set_to_seqs(&x, B), Err(Fault::Module(_))));
-        assert!(matches!(
-            stdlib::quantify(&x, B, |_| Ok(true)),
-            Err(Fault::Module(_))
-        ));
-        assert!(matches!(
-            stdlib::fold_function(&Value::empty_seq(), Some(&x), Int(0), B, |_, a| Ok(a)),
-            Err(Fault::Module(_))
-        ));
     }
     let empty = stdlib::set_to_seqs(&Value::empty_set(), B)
         .unwrap()
@@ -660,7 +676,6 @@ fn prefix_and_function_conversions_follow_java_order() {
         .unwrap();
     assert_eq!(empty.len(), 1);
     assert_eq!(formats::to_json_object(&empty[0], B).unwrap(), "[]");
-    assert!(matches!(stdlib::range(&Int(1), B), Err(Fault::Eval(_))));
     let f = graph(&[(2, 4), (1, 4)]);
     assert_eq!(
         stdlib::anti_function(&f, B)
@@ -701,23 +716,6 @@ fn preallocated_results_and_enumerators_bypass_set_growth_limits() {
             .unwrap()
             .len(),
         16
-    );
-    assert_eq!(
-        stdlib::k_subset_members(2, &lazy(Lazy::Interval(1, 6)), b)
-            .unwrap()
-            .len(),
-        15
-    );
-    let keys = Value::unreduced_walk(
-        Items::small((1..=11).map(Int).collect()),
-        true,
-        Origin::Diff(lazy(Lazy::Interval(1, 11)), Value::empty_set()),
-    );
-    let sum = |k: &Value, a: Value| Ok(Int(k.as_int()? + a.as_int()?));
-    assert_eq!(stdlib::fold_set(&keys, Int(0), b, sum).unwrap(), Int(66));
-    assert_eq!(
-        stdlib::fold_function(&xs, Some(&keys), Int(0), b, sum).unwrap(),
-        Int(66)
     );
 }
 
@@ -948,9 +946,6 @@ fn empty_records_convert_without_losing_their_class() {
         Value::empty_seq()
     );
     assert!(!stdlib::contains_in_seq(&e, &Int(1), B).unwrap());
-    let sorted = stdlib::sort_seq(&e, B, |_, _| unreachable!()).unwrap();
-    assert_eq!(sorted.runtime_class(), Class::Tuple);
-    assert_eq!(sorted, Value::empty_seq());
     let one = set(vec![Int(1)]);
     assert!(member(&e, &lazy(Lazy::Seq(one.clone())), B).unwrap());
     assert!(!member(&e, &lazy(Lazy::Product(vec![one, set(vec![Int(2)])])), B).unwrap());
@@ -1040,10 +1035,7 @@ fn permutations_compare_domains_first_and_union_grows_a_bounded_listing() {
         true,
         Origin::Diff(lazy(Lazy::Interval(1, 11)), Value::empty_set()),
     );
-    assert!(matches!(
-        stdlib::quantify(&diff, b, |_| unreachable!()),
-        Err(Fault::Eval(_))
-    ));
+    assert!(matches!(diff.members(b), Err(Fault::Eval(_))));
 }
 
 #[test]
@@ -1065,14 +1057,9 @@ fn sequence_overrides_preserve_fault_order_and_return_tuples() {
         Err(Fault::Module(_))
     ));
     let f = graph(&[(1, 5)]);
-    for result in [
-        stdlib::remove_first(&f, &Int(6), B),
-        stdlib::remove_first_match(&f, B, |_| Ok(false)),
-    ] {
-        let v = result.unwrap();
-        assert_eq!(v.domain_form(), Some(Dom::Tuple));
-        assert_eq!(formats::to_json_object(&v, B).unwrap(), r#"{"0":5}"#);
-    }
+    let v = stdlib::remove_first(&f, &Int(6), B).unwrap();
+    assert_eq!(v.domain_form(), Some(Dom::Tuple));
+    assert_eq!(formats::to_json_object(&v, B).unwrap(), r#"{"0":5}"#);
     assert!(matches!(
         stdlib::set_to_seq(&lazy(Lazy::Nat), B),
         Err(Fault::Module(_))
@@ -1164,12 +1151,6 @@ fn function_conversion_normalizes_records_before_module_iteration() {
         Class::FcnRcd
     );
     assert_eq!(keys(&r), [a.clone(), b.clone()]);
-    let r = record();
-    let first = bags::fold_bag(&r, Int(0), B, |acc, k| {
-        Ok(if acc == Int(0) { k.clone() } else { acc })
-    })
-    .unwrap();
-    assert_eq!(first, a);
     let r = record();
     assert_eq!(
         keys(&stdlib::override_function(&empty, &r, B).unwrap()),
@@ -1282,7 +1263,7 @@ fn storage_order_places_all_empty_functions_before_nonempty_tuples() {
 }
 
 #[test]
-fn csv_uses_tuple_order_without_normalizing_the_function_but_range_does() {
+fn csv_uses_tuple_order_without_normalizing_the_function() {
     let f = graph(&[(2, 2), (1, 1)]);
     for v in [&f, &tuple(vec![Int(1), Int(2)])] {
         assert_eq!(
@@ -1291,13 +1272,6 @@ fn csv_uses_tuple_order_without_normalizing_the_function_but_range_does() {
         );
     }
     assert_eq!(keys(&f), [Int(2), Int(1)]);
-    assert_eq!(stdlib::range(&f, B).unwrap(), set(vec![Int(1), Int(2)]));
-    assert_eq!(keys(&f), [Int(1), Int(2)]);
-    let mut b = B;
-    b.max_set_size = 5;
-    for xs in [vec![Int(1); 11], (1..=11).map(Int).collect()] {
-        assert!(matches!(stdlib::range(&tuple(xs),b), Err(Fault::Eval(m)) if m.contains("(>5)")));
-    }
 }
 
 #[test]
@@ -1415,11 +1389,6 @@ fn java_override_failures_distinguish_casts_from_null_dereferences() {
         stdlib::longest_common_prefix(&values, &i, B),
         Err(Fault::Eval(m) | Fault::Sourced(m)) if m.contains("SequencesExt.longestCommonPrefix") && m.ends_with("Attempted to enumerate UNION(s), but some element of s is nonenumerable.")
     ));
-    for (v, class) in [(Int(1), "IntValue"), (lazy(Lazy::Nat), "UserValue")] {
-        assert!(
-            matches!(stdlib::fold_set(&v,Int(0),B,|_,a| Ok(a)),Err(Fault::Eval(m)) if m.ends_with(&format!("{class} to tlc2.value.impl.Enumerable")))
-        );
-    }
     assert!(
         matches!(formats::csv_read(&one,",",Some("1\n"),&i,B),Err(Fault::Eval(m)) if m.contains("IntValue cannot be cast to class tlc2.value.impl.StringValue"))
     );
@@ -1476,14 +1445,6 @@ fn record_domain_reads_preserve_file_order_but_function_membership_sorts() {
     let both = set(vec![a.clone(), b.clone()]);
     assert_eq!(r.domain(B).unwrap(), both);
     assert_eq!(formats::to_json(&r, B).unwrap(), input);
-    assert_eq!(stdlib::range(&r, B).unwrap(), set(vec![Int(1), Int(2)]));
-    assert_eq!(formats::to_json(&r, B).unwrap(), input);
-    let sum = stdlib::fold_function(&r, None, Int(0), B, |v, acc| {
-        Ok(Int(v.as_int()? + acc.as_int()?))
-    })
-    .unwrap();
-    assert_eq!(sum, Int(3));
-    assert_eq!(formats::to_json(&r, B).unwrap(), input);
     for (domain, expected) in [(both.clone(), true), (set(vec![a.clone()]), false)] {
         let r = record();
         assert_eq!(
@@ -1509,13 +1470,7 @@ fn record_domain_reads_preserve_file_order_but_function_membership_sorts() {
             member(&f, &lazy(Lazy::Perms(lazy(Lazy::Interval(1, n)))), B).unwrap(),
             expected
         );
-        assert_eq!(
-            bags::fold_bag(&f, Int(0), B, |a, k| Ok(
-                Int(10 * a.as_int()? + k.as_int()?)
-            ))
-            .unwrap(),
-            Int(112)
-        );
+        assert_eq!(keys(&f), [Int(1), Int(2)]);
     }
 }
 
@@ -1603,7 +1558,6 @@ fn assert_error_requires_verified_operation_text() {
     for f in [
         Fault::module(text),
         Fault::eval("expected"),
-        stdlib::range(&Int(1), B).unwrap_err(),
         formats::svg_elem(&Int(1), B).unwrap_err(),
         Fault::unsupported("no result"),
     ] {
@@ -1618,16 +1572,7 @@ fn assert_error_requires_verified_operation_text() {
 #[test]
 fn module_argument_diagnostics_retain_tlc_operator_names() {
     let three = Int(3);
-    let invalid = || bags::fold_bag(&three, Int(0), B, |a, _| Ok(a));
     for (error, expected) in [
-        (
-            invalid().unwrap_err(),
-            "The third argument of FoldBag should be a bag, but instead it is:\n3",
-        ),
-        (
-            bags::fold_bag(&tuple(vec![Int(0)]), Int(0), B, |a, _| Ok(a)).unwrap_err(),
-            "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n0 (in: 1:>0)",
-        ),
         (
             bags::bag_of_all(&three, B, |v| Ok(v.clone())).unwrap_err(),
             "The second argument of BagOfAll should be a function with a finite domain, but instead it is:\n3",
@@ -1647,10 +1592,6 @@ fn module_argument_diagnostics_retain_tlc_operator_names() {
         (
             formats::json_file_text(&three, B).unwrap_err(),
             "The second argument of JsonSerialize should be a sequence or record, but instead it is:\n3",
-        ),
-        (
-            stdlib::quantify(&three, B, |_| Ok(true)).unwrap_err(),
-            "The first argument of Quantify should be a set, but instead it is:\n3",
         ),
         (
             stdlib::set_to_seqs(&three, B).unwrap_err(),
@@ -1879,17 +1820,12 @@ fn bag_difference_preserves_materialized_function_order() {
 
 #[test]
 fn clock_host_keys_fit_tlc_integers() {
-    let order = |n| {
-        stdlib::causal_order(&tuple(vec![Int(n)]), Some(0), B, |op, v| match op {
-            stdlib::ClockOp::Node => Ok(v.clone()),
-            stdlib::ClockOp::Clock => Value::fun(vec![(v.clone(), Int(1))], Dom::Listed, B),
-            stdlib::ClockOp::Domain => v.domain(B),
-        })
-    };
-    let max = i64::from(i32::MAX);
-    assert_eq!(order(max).unwrap(), tuple(vec![Int(max)]));
+    use warpspec_modules::fp64::Key;
+    let max = i32::MAX;
+    assert!(matches!(stdlib::clock_key(&Int(max.into()), B), Ok(Key::Int(n)) if n == max));
+    let past = Int(i64::from(max) + 1);
     assert!(
-        matches!(order(max+1), Err(Fault::Module(msg)) if msg == "TLC can't handle a number this big.\n2147483648")
+        matches!(stdlib::clock_key(&past, B), Err(Fault::Module(msg)) if msg == "TLC can't handle a number this big.\n2147483648")
     );
 }
 
@@ -2275,7 +2211,6 @@ fn model_membership_changes_only_after_listing() {
     let singles = models.clone().map(|m| set(vec![m]));
     for s in [
         set(models.to_vec()),
-        stdlib::range(&tuple(models.to_vec()), b).unwrap(),
         stdlib::cup(singles[0].clone(), singles[1].clone(), b).unwrap(),
         stdlib::union(set(singles.to_vec()), b).unwrap(),
     ] {

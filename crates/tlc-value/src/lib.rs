@@ -42,6 +42,7 @@ mod runtime;
 pub mod stdlib;
 pub mod tlc_ext;
 pub mod val;
+mod vect;
 
 pub use function::{
     DomainOrder, FcnDomain, FcnKind, FcnSpec, LINEAR_SEARCH_THRESHOLD, LookupStrategy, SelectMiss,
