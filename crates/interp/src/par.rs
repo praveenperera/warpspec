@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use warpspec_tlc_value::RecordForm;
 
-use crate::action::{Act, FannedState, Sink, Succ, Window, WindowEnd, enumerate_named};
+use crate::action::{Act, FannedState, Sink, Succ, Window, WindowEnd, enumerate_counting};
 use crate::check::{Breach, CheckError, Checks, InModel, Limits, NextCause, Permutations};
 use crate::constraints::ActiveConstraints;
 use crate::early::Known;
@@ -1408,13 +1408,43 @@ pub(crate) struct Successors {
     /// The bytes every range in `entries` and in the parent's error is of
     pub buf: Vec<u8>,
     pub entries: Vec<SuccEntry>,
+    pub composed: Composed,
     pub ahead: ReadAhead,
+}
+
+/// The intermediate states of top-level `\cdot` a parent's walk had counted at each successor,
+/// kept where that count grows: a worker can walk past the successor the search stops at, into
+/// compositions TLC never starts
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Composed(Vec<ComposedFrom>);
+
+/// The intermediate states counted at successor `entry` and those after it, up to the next growth
+#[derive(Clone, Copy, Debug)]
+struct ComposedFrom {
+    entry: usize,
+    count: u64,
+}
+
+impl Composed {
+    /// Notes the `count` at successor `entry`, the next one the walk reached
+    fn note(&mut self, entry: usize, count: u64) {
+        if count > self.0.last().map_or(0, |from| from.count) {
+            self.0.push(ComposedFrom { entry, count });
+        }
+    }
+
+    /// The intermediate states TLC has counted once it generates successor `entry`
+    pub(crate) fn at(&self, entry: usize) -> u64 {
+        let reached = self.0.partition_point(|from| from.entry <= entry);
+        reached.checked_sub(1).map_or(0, |i| self.0[i].count)
+    }
 }
 
 impl Successors {
     fn capacity(&self) -> usize {
         self.buf.capacity()
             + self.entries.capacity() * size_of::<SuccEntry>()
+            + self.composed.0.capacity() * size_of::<ComposedFrom>()
             + self.ahead.capacity()
     }
 }
@@ -1828,6 +1858,7 @@ impl ParPool {
         if bytes <= SPARE_BYTES {
             out.buf.clear();
             out.entries.clear();
+            out.composed.0.clear();
             out.ahead.clear();
             spare.bytes = bytes;
             spare.successors.push(out);
@@ -2301,6 +2332,7 @@ fn expand_one_parent(
     let Successors {
         buf: mut wbuf,
         mut entries,
+        mut composed,
         ahead,
     } = out;
     let (mut reading, unread) = match reader {
@@ -2308,6 +2340,7 @@ fn expand_one_parent(
         None => (None, ahead),
     };
     let mut count = 0u64;
+    let composed_so_far = Cell::new(0);
     let mut fresh = false;
     let mut next_admit_bytes = 1usize << 20;
     let mut next_admit_entries = 4096usize;
@@ -2316,6 +2349,7 @@ fn expand_one_parent(
     let res = {
         let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
             count += 1;
+            composed.note(entries.len(), composed_so_far.get());
             // Enforce memory gate and deadline on high-fanout parents before buffering grows.
             if wbuf.len() >= next_admit_bytes {
                 m.limits.memory.admit(wbuf.len() as u64, || {
@@ -2469,7 +2503,7 @@ fn expand_one_parent(
             Ok(!stop_now)
         };
         let mut sink = Sink::new(&mut emit);
-        enumerate_named(m, &s, buf, &mut sink)
+        enumerate_counting(m, &s, buf, &mut sink, &composed_so_far)
     };
     buf.iter_mut().for_each(|x| *x = None);
 
@@ -2488,6 +2522,7 @@ fn expand_one_parent(
                 out: Successors {
                     buf: wbuf,
                     entries,
+                    composed,
                     ahead,
                 },
                 count,
@@ -2506,6 +2541,7 @@ fn expand_one_parent(
                     out: Successors {
                         buf: wbuf,
                         entries,
+                        composed,
                         ahead,
                     },
                     count,
@@ -2531,6 +2567,7 @@ fn expand_one_parent(
                 out: Successors {
                     buf: wbuf,
                     entries,
+                    composed,
                     ahead,
                 },
                 count,
