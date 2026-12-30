@@ -606,6 +606,21 @@ pub(crate) enum Path {
     Fallback(report::Fallback),
 }
 
+impl Path {
+    /// Announces the search about to run on this path, whose counts progress reports show. A
+    /// device reports its counts only once its search is done
+    pub(crate) fn search_starts(&self) {
+        let (engine, reason) = match self {
+            Self::Device(..) => return,
+            Self::Compiled(Engine::Jit) => ("Cranelift JIT", None),
+            Self::Compiled(Engine::Rustc) => ("rustc runner", None),
+            Self::Interpreter => ("interpreter", None),
+            Self::Fallback(fallback) => ("interpreter", Some(fallback.why.clone())),
+        };
+        progress::search_starts(progress::Search { engine, reason });
+    }
+}
+
 fn interpret(
     ready: ReadyRun<'_, LiveEffects>,
     plan: &Plan,
@@ -797,12 +812,21 @@ fn claim_decline(engine: Engine, reason: &ClaimStop) -> Result<Retry, Stop> {
 fn initial_only(ready: ReadyRun<'_, LiveEffects>, why: String) -> Result<report::Completion, Stop> {
     let (run, exit) = match ready.initial_only(why.clone()) {
         Ok(found) => found,
-        Err(Stop::Unsupported(stop)) if stop == why => {
+        Err(stop) if refuses_for(&stop, &why) => {
             return Ok(report::Completion::declined(why));
         }
         Err(stop) => return neither(why, stop),
     };
     Ok(report::Completion::finished(run.finish(exit)?))
+}
+
+/// Whether `stop` is the refusal `why`, alone or after what startup printed
+fn refuses_for(stop: &Stop, why: &str) -> bool {
+    match stop {
+        Stop::Startup { stop, .. } => refuses_for(stop, why),
+        Stop::Unsupported(reason) => reason == why,
+        _ => false,
+    }
 }
 
 /// Handles an explicit `WARPSPEC_COMPILE_MAX_MS` deadline during GPU compilation: waits for

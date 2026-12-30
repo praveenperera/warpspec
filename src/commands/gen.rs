@@ -44,7 +44,7 @@ pub(crate) struct Gen {
     #[arg(long, value_name = "FILE")]
     pub manifest: Option<PathBuf>,
     /// Extra module search directory, repeatable
-    #[arg(long = "lib")]
+    #[arg(long = "lib", value_parser = crate::request::library_dir)]
     pub libs: Vec<PathBuf>,
     /// Width of open-ended integers
     #[arg(long,value_parser=clap::value_parser!(u32).range(1..=32))]

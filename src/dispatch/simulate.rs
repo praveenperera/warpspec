@@ -51,10 +51,7 @@ pub(super) fn check(
         StartupOutcome::Ready(ready) => {
             output.reached(report::Stage::Search);
             prints = ready.startup_prints().into_values();
-            // the TLC transcript has no message for a walk's live counts
-            if output.tlc.is_none() {
-                output.report_progress(&ready);
-            }
+            output.report_progress(&ready);
             eligibility::dispatch_walks(
                 ready,
                 r.backend,

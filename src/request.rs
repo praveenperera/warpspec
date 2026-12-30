@@ -72,6 +72,18 @@ fn has_json_flag(args: &[OsString]) -> bool {
         .any(|a| *a == "--json")
 }
 
+/// `args` with the arguments of a [`Passed`] command after a `--` for clap to drop, which would
+/// otherwise drop the command's own
+fn passed_whole(mut args: Vec<OsString>) -> Vec<OsString> {
+    if args
+        .get(1)
+        .is_some_and(|a| ["tlc", "java", "sany"].iter().any(|name| a == name))
+    {
+        args.insert(2, "--".into());
+    }
+    args
+}
+
 fn pcal_usage_message(err: &clap::Error) -> String {
     let rendered = err.render().to_string();
     rendered
@@ -94,7 +106,7 @@ pub(crate) fn parse() -> Result<Cmd, ExitCode> {
     let args = pcal::rewrite_java_options(env::args_os().collect());
     let is_pcal = pcal::is_pcal_command(&args);
     let json = has_json_flag(&args);
-    match Cli::try_parse_from(&args) {
+    match Cli::try_parse_from(passed_whole(args.clone())) {
         Ok(cli) => Ok(cli.cmd),
         Err(e) => {
             let _ = e.print();
@@ -204,7 +216,7 @@ pub(crate) fn live_spill_ram(
 #[derive(Args)]
 pub(crate) struct GeneratorFlags {
     /// Extra directory to search for EXTENDS and INSTANCE modules; repeatable
-    #[arg(long = "lib", value_name = "DIR")]
+    #[arg(long = "lib", value_name = "DIR", value_parser = library_dir)]
     libs: Vec<PathBuf>,
     #[command(flatten)]
     limits: limits::Limits,
@@ -407,6 +419,16 @@ fn parse_sim_depth(s: &str) -> Result<Depth, String> {
         .filter(|&n| i32::try_from(n).is_ok())
         .map(Depth::Steps)
         .ok_or_else(|| "expected at most 2^31 - 1 steps".into())
+}
+
+/// A module directory, which must exist: a mistyped one would leave a module of the same name
+/// elsewhere on the search path standing in for the one meant
+pub(crate) fn library_dir(s: &str) -> Result<PathBuf, String> {
+    let dir = PathBuf::from(s);
+    match dir.is_dir() {
+        true => Ok(dir),
+        false => Err(format!("{s} is not a directory")),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
