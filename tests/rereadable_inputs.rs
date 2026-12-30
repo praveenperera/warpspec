@@ -12,6 +12,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -54,12 +55,18 @@ impl Model {
         fs::write(self.path(name), text).unwrap();
     }
 
-    /// Replaces `name` by a pipe that gives `text` to its first reader and nothing to any other
-    fn serve_once(&self, name: &str, text: &str) -> JoinHandle<bool> {
+    /// Replaces `name` by an empty pipe
+    fn pipe(&self, name: &str) -> PathBuf {
         let path = self.path(name);
         let _ = fs::remove_file(&path);
         let made = Command::new("mkfifo").arg(&path).status().unwrap();
         assert!(made.success(), "mkfifo");
+        path
+    }
+
+    /// Replaces `name` by a pipe that gives `text` to its first reader and nothing to any other
+    fn serve_once(&self, name: &str, text: &str) -> JoinHandle<bool> {
+        let path = self.pipe(name);
         let text = text.to_owned();
         thread::spawn(move || write_to_first_reader(&path, &text))
     }
@@ -83,27 +90,64 @@ impl Model {
     }
 }
 
+/// Writes `text` to the pipe `path` where a reader holds it open
+fn write_to_a_reader(path: &Path, text: &str) -> bool {
+    // opening a pipe no reader holds fails at once rather than wait for one
+    let opened = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    match opened {
+        Ok(mut pipe) => {
+            pipe.write_all(text.as_bytes()).unwrap();
+            true
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => false,
+        Err(e) => panic!("open {}: {e}", path.display()),
+    }
+}
+
 /// Whether a reader opened the pipe `path` before the deadline and took `text`
 fn write_to_first_reader(path: &Path, text: &str) -> bool {
     let start = Instant::now();
     while start.elapsed() < DEADLINE {
-        // opening a pipe no reader holds fails at once rather than wait for one
-        let opened = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path);
-        match opened {
-            Ok(mut pipe) => {
-                pipe.write_all(text.as_bytes()).unwrap();
-                return true;
-            }
-            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(e) => panic!("open {}: {e}", path.display()),
+        if write_to_a_reader(path, text) {
+            return true;
         }
+        thread::sleep(Duration::from_millis(2));
     }
     false
+}
+
+/// A writer that fills a pipe again each time a reader holds it open
+struct Refilled {
+    stop: mpsc::Sender<()>,
+    writer: JoinHandle<usize>,
+}
+
+impl Refilled {
+    fn start(model: &Model, name: &str, text: &str) -> Self {
+        let (stop, stopped) = mpsc::channel();
+        let (path, text) = (model.pipe(name), text.to_owned());
+        let writer = thread::spawn(move || {
+            let mut filled = 0;
+            let mut pause = Duration::from_millis(2);
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(pause) {
+                let wrote = write_to_a_reader(&path, &text);
+                filled += usize::from(wrote);
+                // long enough for a reader to reach the end of its copy
+                pause = Duration::from_millis(if wrote { 50 } else { 2 });
+            }
+            filled
+        });
+        Self { stop, writer }
+    }
+
+    /// Ends the writer and gives how many copies it wrote
+    fn stop(self) -> usize {
+        drop(self.stop);
+        self.writer.join().unwrap()
+    }
 }
 
 /// The output of `cmd`, which fails the test rather than hang where it waits for a pipe that
@@ -320,5 +364,34 @@ fn choose_over_strings_keeps_the_order_of_a_piped_module() {
             (Some(0), "ok".into(), (1, 2, 1)),
             "{engine:?}"
         );
+    }
+}
+
+/// A pipe that a writer refills for every reader gives each its own copy, unless two readers
+/// share one: then each gets a piece, and the one that misses the second line of `Ok` finds an
+/// invariant that is always TRUE where TLC's is always FALSE (TLC: exit 151)
+#[test]
+fn a_refilled_pipe_never_loses_part_of_a_module() {
+    let root = "---- MODULE M0 ----\nEXTENDS Dep\nVARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == Ok\n====\n";
+    let pad = " ".repeat(21);
+    let dep = format!("---- MODULE Dep ----\nOk == TRUE\n  /\\ FALSE{pad}\n====\n");
+    for engine in ENGINES {
+        for run in 0..8 {
+            let model = Model::new(5);
+            model.write("M0.tla", root);
+            let refilled = Refilled::start(&model, "Dep.tla", &dep);
+            let output = model.check(engine);
+            assert!(refilled.stop() > 0, "{engine:?} run {run}: never read");
+            let report = json(&output);
+            assert_eq!(
+                output.status.code(),
+                Some(151),
+                "{engine:?} run {run}: {report}"
+            );
+            assert_eq!(
+                report["error"]["message"], "The invariant of Inv is equal to FALSE",
+                "{engine:?} run {run}: {report}"
+            );
+        }
     }
 }
