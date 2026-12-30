@@ -1150,7 +1150,9 @@ impl<'a> Builder<'a> {
                         Some(_) => None,
                     },
                 });
-                // TLC's second pass over Init goes on to a check that is false there
+                // TLC's second pass over Init prints again, then goes on to a check that is
+                // false there
+                self.phase(PrintPhase::Replay)?;
                 return match reported {
                     Some(InitReported::Invariant(name)) => {
                         self.initial(InitCheck::Invariant(name), row)
