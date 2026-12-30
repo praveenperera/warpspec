@@ -7,8 +7,6 @@ pub(crate) enum Position {
     Only,
     First,
     Second,
-    Third,
-    Fourth,
 }
 
 pub(crate) fn argument(
@@ -22,8 +20,6 @@ pub(crate) fn argument(
         Position::Only => "",
         Position::First => "first ",
         Position::Second => "second ",
-        Position::Third => "third ",
-        Position::Fourth => "fourth ",
     };
     match v.to_tla_string(b) {
         Ok(s) => Fault::module(format!(
@@ -46,7 +42,6 @@ pub(crate) enum Method {
     IsFiniteSet,
     LongestCommonPrefix,
     Cardinality,
-    FoldSet,
     CsvRead,
     SetToSeq,
     IsPrefix,
@@ -80,11 +75,6 @@ impl Method {
                 const R: &str = "tlc2.value.impl.RecordValue";
                 return format!(
                     "{V} tlc2.overrides.SVG.pointOnLine({R},{R},tlc2.value.impl.IntValue) throws java.lang.Exception"
-                );
-            }
-            Self::FoldSet => {
-                return format!(
-                    "{V} tlc2.overrides.FiniteSetsExt.foldSet(tlc2.value.impl.OpValue,{V},tlc2.value.impl.Enumerable)"
                 );
             }
             Self::CsvRead => {
@@ -153,9 +143,6 @@ impl Method {
     }
 
     pub(crate) fn cast(self, v: &Value) -> Fault {
-        if matches!(self, Self::FoldSet) {
-            return self.parameter_cast(v, "Enumerable");
-        }
         let from = Self::class(v);
         let to = if matches!(self, Self::CsvRead) {
             "tlc2.value.impl.StringValue"

@@ -1,8 +1,13 @@
 //! TLC Bags and BagsExt operations on function snapshots
-use crate::{Budget, Dom, Normalization, Value, eq, fun_sorted, module_argument, tlc_enumerable};
+use crate::{
+    Budget, Dom, Normalization, RecordForm, Value, check_diagnostic, eq, fun_sorted,
+    module_argument, tlc_enumerable,
+};
 use warpspec_value::{Fault, R};
 
 use crate::diagnostic::{Method, Position, argument};
+use crate::order::Order;
+use crate::vect::{ValueVec, Vect};
 
 type Graph = Vec<(Value, Value)>;
 
@@ -36,12 +41,12 @@ fn operands(
 }
 
 /// The count of a bag entry
-pub fn integer(v: &Value) -> R<i64> {
+fn integer(v: &Value) -> R<i64> {
     v.as_int()
 }
 
 /// Subtract bag counts with the selected module semantics
-pub fn subtract(x: i64, y: i64, b: Budget<'_>) -> R<i64> {
+fn subtract(x: i64, y: i64, b: Budget<'_>) -> R<i64> {
     match b.integers {
         warpspec_sema::IntegerPolicy::Math => b.integers.subtract(x, y),
         warpspec_sema::IntegerPolicy::Tlc32 => Ok(i64::from((x as i32).wrapping_sub(y as i32))),
@@ -53,6 +58,42 @@ fn cast_count(method: Method, v: &Value) -> R<i64> {
         Value::Int(_) => integer(v),
         _ => Err(method.cast(v)),
     }
+}
+
+/// Whether TLC certainly visits the entries of `bag` in the order its graph lists them. A domain
+/// TLC normalized or listed sorted is certain, while a later comparison may have moved the
+/// entries of one it holds as written, and it lists an unbuilt one only when it needs it
+pub fn ordered_domain(bag: &Value) -> bool {
+    match bag {
+        // RecordValue.toFcnRcd normalizes the fields before making the graph
+        Value::Rec(_, RecordForm::Record) => true,
+        Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => match bag.domain_form() {
+            Some(Dom::Tuple | Dom::Interval) => true,
+            Some(Dom::Listed) => bag.order().is_some_and(Order::is_sorted),
+            Some(Dom::Unbuilt) | None => false,
+        },
+        _ => false,
+    }
+}
+
+fn uncertain_order(bag: &Value, entries: &Graph) -> bool {
+    entries.len() > 1 && !ordered_domain(bag)
+}
+
+fn has_uncast_count(entries: &[(Value, Value)]) -> bool {
+    entries.iter().any(|(_, v)| !matches!(v, Value::Int(_)))
+}
+
+/// The function BagUnion and BagOfAll make of the entries they copied. Forcing a count here
+/// would report a fingerprint error before TLC has counted the successor
+fn copied(entries: ValueVec<(Value, Value)>, b: Budget<'_>) -> R<Value> {
+    let entries = entries.into_entries();
+    if entries.iter().any(|(_, n)| check_diagnostic(n).is_err()) {
+        return Err(Fault::unsupported(
+            "copying a bag count that fails during fingerprinting",
+        ));
+    }
+    Value::insertion_function(entries, b)
 }
 
 fn valid(kv: &Graph) -> bool {
@@ -111,8 +152,14 @@ pub fn bag_in(key: &Value, v: &Value, b: Budget<'_>) -> R<bool> {
 }
 
 /// Insert a mapped key, adding counts only when two keys coincide
-fn accumulate(method: Method, out: &mut Graph, key: Value, count: Value, b: Budget<'_>) -> R<()> {
-    for (k, n) in out.iter_mut() {
+fn accumulate(
+    method: Method,
+    out: &mut ValueVec<(Value, Value)>,
+    key: Value,
+    count: Value,
+    b: Budget<'_>,
+) -> R<()> {
+    for (k, n) in out.entries_mut() {
         b.tick()?;
         if eq(&key, k, b)? {
             *n = Value::Int(
@@ -122,11 +169,11 @@ fn accumulate(method: Method, out: &mut Graph, key: Value, count: Value, b: Budg
             return Ok(());
         }
     }
-    b.check_set_size(out.len() as u64 + 1)?;
-    b.push(out, (key, count))
+    out.push((key, count), b)
 }
 
-/// BagCup compares each right key with the original left keys
+/// BagCup compares each right key with the original left keys and grows a plain `Vect`,
+/// so `-maxSetSize` does not bound it
 pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
     let a = left.fcn_entries(b)?;
     let c = right.fcn_entries(b)?;
@@ -140,21 +187,21 @@ pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
         }
         Ok(entries)
     };
-    let mut out = checked(a, left, Position::First)?;
+    let lhs = checked(a, left, Position::First)?;
     let rhs = checked(c, right, Position::Second)?;
-    let len = out.len();
+    let len = lhs.len();
+    let mut out = Vect::from_entries(lhs);
     'right: for (k, v) in rhs {
-        for (key, count) in &mut out[..len] {
+        for (key, count) in &mut out.entries_mut()[..len] {
             b.tick()?;
             if eq(&k, key, b)? {
                 *count = Value::Int(b.integers.add(integer(count)?, integer(&v)?)?);
                 continue 'right;
             }
         }
-        b.check_set_size(out.len() as u64 + 1)?;
-        b.push(&mut out, (k, v))?;
+        out.push((k, v), b)?;
     }
-    Value::insertion_function(out, b)
+    Value::insertion_function(out.into_entries(), b)
 }
 
 fn difference(method: Method, key: &Value, count: &Value, rhs: &Graph, b: Budget<'_>) -> R<i64> {
@@ -168,9 +215,30 @@ fn difference(method: Method, key: &Value, count: &Value, rhs: &Graph, b: Budget
     Ok(n)
 }
 
+/// An earlier match or positive difference can skip a later key clash, so every pair of keys
+/// must compare where the order of either operand is uncertain
+fn refuse_uncertain_clash(lhs: &Graph, rhs: &Graph, b: Budget<'_>) -> R<()> {
+    for (key, _) in lhs {
+        for (other, _) in rhs {
+            b.tick()?;
+            if let Err(e) = eq(key, other, b) {
+                return Err(if e.is_tlc_error() {
+                    Fault::unsupported("bag comparison with unknown key comparison order")
+                } else {
+                    e
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// BagDiff retains positive differences in the left operand's order
 pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
     let (lhs, rhs, order) = operands(Method::BagDiff, left, right, b)?;
+    if uncertain_order(right, &rhs) {
+        refuse_uncertain_clash(&lhs, &rhs, b)?;
+    }
     let mut out = b.vec(lhs.len())?;
     for (k, v) in lhs {
         b.tick()?;
@@ -189,6 +257,15 @@ pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
 /// SqSubseteq stops at the first positive Java int difference, including absent keys
 pub fn sq_subseteq(left: &Value, right: &Value, b: Budget<'_>) -> R<bool> {
     let (lhs, rhs, _) = operands(Method::SqSubseteq, left, right, b)?;
+    let uncertain_left = uncertain_order(left, &lhs);
+    if uncertain_left && (has_uncast_count(&lhs) || has_uncast_count(&rhs)) {
+        return Err(Fault::unsupported(
+            "subbag comparison with unknown count cast order",
+        ));
+    }
+    if uncertain_left || uncertain_order(right, &rhs) {
+        refuse_uncertain_clash(&lhs, &rhs, b)?;
+    }
     for (k, v) in lhs {
         b.tick()?;
         if difference(Method::SqSubseteq, &k, &v, &rhs, b)? > 0 {
@@ -220,20 +297,28 @@ pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
             Err(f) => f,
         })
     };
-    let mut out = snapshot(first)?;
-    b.check_set_size(out.len() as u64)?;
+    let mut out = ValueVec::from_entries(snapshot(first)?, b)?;
     for bag in rest {
         b.tick()?;
-        for (k, v) in snapshot(bag)? {
+        let entries = snapshot(bag)?;
+        if !out.entries().is_empty()
+            && uncertain_order(bag, &entries)
+            && (has_uncast_count(&entries) || has_uncast_count(out.entries()))
+        {
+            return Err(Fault::unsupported(
+                "BagUnion with unknown order of count casts and additions",
+            ));
+        }
+        for (k, v) in entries {
             accumulate(Method::BagUnion, &mut out, k, v, b)?
         }
     }
-    Value::insertion_function(out, b)
+    copied(out, b)
 }
 
 /// BagOfAll applies the operator once per key, coalescing equal results
 pub fn bag_of_all(bag: &Value, b: Budget<'_>, mut op: impl FnMut(&Value) -> R<Value>) -> R<Value> {
-    let mut out = Vec::new();
+    let mut out = ValueVec::new();
     let entries = bag.fcn_entries(b)?.ok_or_else(|| {
         argument(
             Position::Second,
@@ -243,11 +328,16 @@ pub fn bag_of_all(bag: &Value, b: Budget<'_>, mut op: impl FnMut(&Value) -> R<Va
             b,
         )
     })?;
+    if uncertain_order(bag, &entries) {
+        return Err(Fault::unsupported(
+            "BagOfAll with unknown domain insertion order",
+        ));
+    }
     for (k, v) in entries {
         b.tick()?;
         accumulate(Method::BagOfAll, &mut out, op(&k)?, v, b)?;
     }
-    Value::insertion_function(out, b)
+    copied(out, b)
 }
 
 /// BagToSet returns the domain without inspecting multiplicities
@@ -265,7 +355,7 @@ pub fn bag_to_set(bag: &Value, b: Budget<'_>) -> R<Value> {
     bag.domain(b)
 }
 
-/// SetToBag converts a normalized set enumeration to unit counts
+/// SetToBag lists and normalizes the set, whatever its form, and gives each member one copy
 pub fn set_to_bag(set: &Value, b: Budget<'_>) -> R<Value> {
     // TLC's SetToBag uses the BagToSet diagnostic
     if !tlc_enumerable(set) {
@@ -277,35 +367,6 @@ pub fn set_to_bag(set: &Value, b: Budget<'_>) -> R<Value> {
         ));
     }
     let xs = set.normalized_members(b)?;
-    fun_sorted(
-        b.collect(xs.iter().cloned().map(|k| (k, Value::Int(1))))?,
-        Dom::Listed,
-        b,
-    )
-}
-
-/// FoldBag calls the operator with the accumulator first, in snapshot order
-pub fn fold_bag(
-    bag: &Value,
-    mut acc: Value,
-    b: Budget<'_>,
-    mut op: impl FnMut(Value, &Value) -> R<Value>,
-) -> R<Value> {
-    let entries = bag
-        .fcn_entries(b)?
-        .ok_or_else(|| argument(Position::Third, "FoldBag", "bag", bag, b))?;
-    for (k, n) in entries {
-        if !matches!(n, Value::Int(i) if i > 0) {
-            let count = crate::formats::ppr(&n.to_tla_string(b)?);
-            let key = crate::formats::ppr(&k.to_tla_string(b)?);
-            return Err(Fault::module(format!(
-                "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n{count} (in: {key}:>{count})"
-            )));
-        }
-        for _ in 0..integer(&n)? {
-            b.tick()?;
-            acc = op(acc, &k)?
-        }
-    }
-    Ok(acc)
+    let ones = xs.iter().cloned().map(|k| (k, Value::Int(1)));
+    fun_sorted(b.collect(ones)?, Dom::Listed, b)
 }

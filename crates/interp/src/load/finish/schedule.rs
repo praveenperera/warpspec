@@ -80,8 +80,7 @@ impl FunctionUse {
 
 /// Definitions that can create or observe a shared lambda before search
 fn shared_functions(ops: &[OpDef], uses: &[FunctionUse]) -> Vec<bool> {
-    // for Make(S) == [x \in S |-> ...], classify the actual S at each call.
-    // This also covers the source constructor behind the Java set-to-bag check
+    // for Make(S) == [x \in S |-> ...], classify the actual S at each call
     let mut parameters = HashMap::new();
     let mut constructors = HashSet::new();
     for (index, op) in ops.iter().enumerate() {
@@ -95,19 +94,17 @@ fn shared_functions(ops: &[OpDef], uses: &[FunctionUse]) -> Vec<bool> {
             // Keep walking both: nested functions may escape as return values.
             constructors.insert(op.body.id());
         }
-        let body = match &op.body.kind {
-            ExprKind::Builtin(BuiltinId::BagMethod(BagCheck::Set), args) => {
-                args.last().expect("Bags source body")
-            }
-            _ => &op.body,
-        };
-        if let ExprKind::FuncCons(binds, _) = &body.kind
+        // the Java method lists its result, so the source constructor never makes a lambda
+        if let ExprKind::Builtin(BuiltinId::BagMethod(BagCheck::Set), args) = &op.body.kind {
+            constructors.insert(args.last().expect("Bags source body").id());
+        }
+        if let ExprKind::FuncCons(binds, _) = &op.body.kind
             && let [bind] = binds.as_slice()
             && let ExprKind::Local(slot) = bind.set.kind
             && slot.depth == 0
             && op.params.get(slot.idx as usize) == Some(&0)
         {
-            constructors.insert(body.id());
+            constructors.insert(op.body.id());
             parameters.insert(OpId::from_index(index), slot.idx as usize);
         }
     }

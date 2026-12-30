@@ -647,116 +647,6 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Bags.SqSubseteq stops on the first positive difference. BagDiff keeps
-    /// all such entries. Both subtract as Java ints and cast only visited counts
-    fn bag_difference(&self, left: &Value, right: &Value, subset: bool) -> R<Value> {
-        let budget = self.budget();
-        let graph = |v: &Value| {
-            v.graph(budget)?
-                .ok_or_else(|| Value::module_fault(v, "Expected a function with a finite domain"))
-        };
-        let a = graph(left)?;
-        let b = graph(right)?;
-        let unordered_left = subset && a.len() > 1 && !ordered_domain(left);
-        if unordered_left && a.iter().chain(&b).any(|(_, v)| !matches!(v, Value::Int(_))) {
-            return Err(Fault::unsupported(
-                "subbag comparison with unknown count cast order",
-            ));
-        }
-        if unordered_left || (b.len() > 1 && !ordered_domain(right)) {
-            // an earlier match or positive difference can skip a later key clash
-            for (key, _) in &a {
-                for (other, _) in &b {
-                    budget.tick()?;
-                    if let Err(e) = value::eq(key, other, budget) {
-                        return Err(if e.is_tlc_error() {
-                            Fault::unsupported("bag comparison with unknown key comparison order")
-                        } else {
-                            e
-                        });
-                    }
-                }
-            }
-        }
-        let mut result = Vec::new();
-        for (key, count) in a {
-            let mut n = bags::integer(&count)?;
-            for (other, value) in &b {
-                budget.tick()?;
-                if value::eq(&key, other, budget)? {
-                    n = bags::subtract(n, bags::integer(value)?, budget)?;
-                    break;
-                }
-            }
-            if n > 0 {
-                if subset {
-                    return Ok(Value::FALSE);
-                }
-                budget.push(&mut result, (key, Value::Int(n)))?;
-            }
-        }
-        if subset {
-            Ok(Value::TRUE)
-        } else {
-            Value::fun(result, Dom::Listed, budget)
-        }
-    }
-
-    /// BagUnion and BagOfAll copy the first count at each key without casting it
-    fn combine_bags(&self, bags: &[Value], image: Option<&Closure<'p>>, cx: &Ctx) -> R<Value> {
-        let budget = self.budget();
-        let mut entries: Vec<(Value, Value)> = Vec::new();
-        for bag in bags {
-            let graph = bag.graph(budget)?.ok_or_else(|| {
-                Value::module_fault(bag, "Expected a function with a finite domain")
-            })?;
-            if image.is_some() && graph.len() > 1 && !ordered_domain(bag) {
-                return Err(Fault::unsupported(
-                    "BagOfAll with unknown domain insertion order",
-                ));
-            }
-            if image.is_none()
-                && graph.len() > 1
-                && !entries.is_empty()
-                && !ordered_domain(bag)
-                && graph
-                    .iter()
-                    .chain(&entries)
-                    .any(|(_, v)| !matches!(v, Value::Int(_)))
-            {
-                return Err(Fault::unsupported(
-                    "BagUnion with unknown order of count casts and additions",
-                ));
-            }
-            'entry: for (key, count) in graph {
-                let key = match image {
-                    Some(op) => self.apply_closure(op, vec![key], cx)?,
-                    None => key,
-                };
-                for (old, total) in &mut entries {
-                    budget.tick()?;
-                    if value::eq(&key, old, budget)? {
-                        let (a, b) = (total.as_int()?, count.as_int()?);
-                        *total = self.prog.integers.add(a, b).map(Value::Int)?;
-                        continue 'entry;
-                    }
-                }
-                budget.push(&mut entries, (key, count))?;
-            }
-        }
-        // forcing the count here would report a fingerprint error before
-        // TLC has counted the successor
-        if entries
-            .iter()
-            .any(|(_, count)| value::check_diagnostic(count).is_err())
-        {
-            return Err(Fault::unsupported(
-                "copying a bag count that fails during fingerprinting",
-            ));
-        }
-        Value::fun(entries, Dom::Listed, budget)
-    }
-
     pub(crate) fn java_call(
         &self,
         op: JavaNative,
@@ -837,45 +727,30 @@ impl<'p> Machine<'p> {
         match bi {
             BuiltinId::BagMethod(check) => {
                 use warpspec_sema::overrides::BagCheck;
-                let (body, params) = args.split_last().expect("Bags source body");
+                let (_, params) = args.split_last().expect("Bags source body");
                 let values = check
                     .values(params)
                     .iter()
                     .map(|a| self.eval(a, env, cx))
                     .collect::<R<Vec<_>>>()?;
+                let budget = self.budget();
                 match check {
                     BagCheck::Image => {
                         let op = self.closure_of(&params[0], env)?;
                         self.check_java_operators(bi, [&op], None)?;
-                        return self.combine_bags(&values, Some(&op), cx);
+                        bags::bag_of_all(&values[0], budget, |k| {
+                            self.apply_closure(&op, vec![k.clone()], cx)
+                        })
                     }
-                    BagCheck::Difference | BagCheck::Subset => {
-                        return self.bag_difference(
-                            &values[0],
-                            &values[1],
-                            check == BagCheck::Subset,
-                        );
+                    BagCheck::Difference => bags::bag_diff(&values[0], &values[1], budget),
+                    BagCheck::Subset => {
+                        bags::sq_subseteq(&values[0], &values[1], budget).map(Value::Bool)
                     }
                     // BagToSet reads the converted graph's domain, even for a lazy function
-                    BagCheck::Function => return bags::bag_to_set(&values[0], self.budget()),
-                    BagCheck::Set | BagCheck::Union => {
-                        let set = &values[0];
-                        if !tlc_enumerable(set) {
-                            return Err(Value::module_fault(
-                                set,
-                                "Expected a finite enumerable set",
-                            ));
-                        }
-                        let members = set.normalized_members(self.budget())?;
-                        if check == BagCheck::Union {
-                            if members.len() == 1 {
-                                return Ok(members[0].clone());
-                            }
-                            return self.combine_bags(&members, None, cx);
-                        }
-                    }
+                    BagCheck::Function => bags::bag_to_set(&values[0], budget),
+                    BagCheck::Union => bags::bag_union(&values[0], budget),
+                    BagCheck::Set => bags::set_to_bag(&values[0], budget),
                 }
-                self.eval(body, env, cx)
             }
             BuiltinId::Plus => {
                 let (a, b) = cast("IntValue", "Plus")?;
@@ -1919,16 +1794,12 @@ impl<'p> Machine<'p> {
                     return Err(arg_error("third", name, "bag", bag));
                 };
                 // TLC's FoldBag walks the bag's domain in construction order (e.g. `(2 :> 1) @@ (1 :> 1)`
-                // visits 2 before 1), which the interpreter's sorted function form does not preserve.
-                // Multi-key non-interval bags are therefore only folded when all counts are valid
-                // positive integers and `op` is provably order-independent on these exact values
-                // (including verifying no permutation can hit an intermediate overflow).
-                let interval_order = entries.len() <= 1
-                    || matches!(
-                        bag,
-                        Value::Seq(_, Dom::Tuple | Dom::Interval) | Value::Fun(_, Dom::Interval)
-                    );
-                if !interval_order
+                // visits 2 before 1). A multi-key bag whose order is uncertain is therefore only
+                // folded when all counts are valid positive integers and `op` is provably
+                // order-independent on these exact values (including verifying no permutation
+                // can hit an intermediate overflow).
+                let ordered = entries.len() <= 1 || bags::ordered_domain(bag);
+                if !ordered
                     && (!entries
                         .iter()
                         .all(|(_, mult)| matches!(mult, Value::Int(n) if *n > 0))
@@ -2313,16 +2184,6 @@ fn is_order_independent_fold(
         }
         _ => false,
     }
-}
-
-/// Listed graphs are canonical here, but TLC can still hold the insertion order
-pub(crate) fn ordered_domain(bag: &Value) -> bool {
-    matches!(
-        bag,
-        Value::Seq(_, Dom::Tuple | Dom::Interval) | Value::Fun(_, Dom::Interval)
-        // RecordValue.toFcnRcd normalizes the fields before making the graph
-        | Value::Rec(_, warpspec_tlc_value::RecordForm::Record)
-    )
 }
 
 /// TLC's `EvalException` for an override's argument of the wrong kind
