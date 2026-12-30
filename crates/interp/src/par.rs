@@ -25,10 +25,10 @@ use crate::check::{Breach, CheckError, Checks, InModel, Limits, NextCause, Permu
 use crate::constraints::ActiveConstraints;
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Machine, St, Stage};
+use crate::eval::{Machine, RootEntry, St, Stage};
 use crate::fingerprint::{self, State};
 use crate::list::List;
-use crate::live::Recorder;
+use crate::live::{ReadAhead, ReadPlan, Reader, Recorder, StepRow};
 use crate::load::{FrozenProgram, Program};
 use crate::snapshot::{FrozenPermutation, FrozenSemanticStore};
 use crate::value::{
@@ -63,8 +63,10 @@ pub(crate) fn can_parallelize(
     if prog.consts.iter().any(holds_unsorted) {
         return false;
     }
-    // every liveness graph needs ordered expansion, including safety tableaux
-    if live.is_some() {
+    // the coordinator runs TLC's liveness step on each parent as it commits it, so a step sees
+    // what the steps before it did, but the workers' copies do not. A graph of views keeps the
+    // state each step reached, and a constant TLC may still normalize would change under both
+    if live.is_some_and(|g| g.view || !constants_settled(prog)) {
         return false;
     }
     if limits
@@ -77,6 +79,20 @@ pub(crate) fn can_parallelize(
         return false;
     }
     !search_uses_impure(m)
+}
+
+/// Whether every constant startup evaluated has the order TLC keeps it in for good. A lazy
+/// one is made from settled parts, which each machine lists alike
+fn constants_settled(prog: &Program) -> bool {
+    let settled = |v: &Value| order::stamp(v).pending() == 0;
+    prog.consts.iter().all(settled)
+        && prog.caches.iter().all(|op| {
+            op.memo.borrow().value().is_none_or(settled)
+                && match &*op.root.borrow() {
+                    RootEntry::Value(v) => settled(v),
+                    RootEntry::Definition | RootEntry::Function => true,
+                }
+        })
 }
 
 /// Whether any invariant expression reaches `TLCGet("level")`.
@@ -1121,6 +1137,43 @@ pub(crate) fn wire_eq_key(
     Ok(decoded == *cand)
 }
 
+/// The encoded successor state as its step built it, unless it is `kept`, a state equal to it,
+/// in the same representation too
+pub(crate) fn decode_unlike(
+    wire: &[u8],
+    parent: &[Value],
+    kept: &[Value],
+    atoms: &[Atom],
+    interner: &Interner,
+    budget: Budget<'_>,
+) -> R<Option<List<Value>>> {
+    let mut r = WireReader::new(wire);
+    let mut bytes = Vec::new();
+    let mut alike = true;
+    for (from, to) in parent.iter().zip(kept) {
+        alike = if r.data[r.pos] == TAG_SAME_AS_PARENT {
+            r.pos += 1;
+            from.identical(to)
+        } else {
+            let start = r.pos;
+            skip_value(&mut r);
+            bytes.clear();
+            encode_value(&mut bytes, to, atoms.len(), &mut false);
+            bytes == r.data[start..r.pos]
+        };
+        if !alike {
+            break;
+        }
+    }
+    if alike {
+        return Ok(None);
+    }
+    // equal values can still encode one representation two ways
+    let state = decode_state(wire, Some(parent), kept.len(), atoms, interner, budget)?;
+    let same = state.iter().zip(kept).all(|(a, b)| a.identical(b));
+    Ok((!same).then_some(state))
+}
+
 /// Zero-allocation comparison of a wire-encoded successor state (possibly containing
 /// `TAG_SAME_AS_PARENT` slots) against a kept state `cand`.
 pub(crate) fn wire_eq_state(
@@ -1351,6 +1404,7 @@ pub(crate) enum SuccEntry {
         /// Result of action-property evaluation; stored as `Result` so an action-property
         /// error never preempts an invariant breach on the same newly discovered successor.
         act_prop: Result<Option<(usize, Breach)>, SendFault>,
+        ahead: StepRow,
     },
     Pruned {
         state: Range<usize>,
@@ -1372,11 +1426,14 @@ pub(crate) struct Successors {
     /// The bytes every range in `entries` and in the parent's error is of
     pub buf: Vec<u8>,
     pub entries: Vec<SuccEntry>,
+    pub ahead: ReadAhead,
 }
 
 impl Successors {
     fn capacity(&self) -> usize {
-        self.buf.capacity() + self.entries.capacity() * size_of::<SuccEntry>()
+        self.buf.capacity()
+            + self.entries.capacity() * size_of::<SuccEntry>()
+            + self.ahead.capacity()
     }
 }
 
@@ -1386,7 +1443,9 @@ pub(crate) struct ParentResult {
     pub count: u64,
     pub next_error: Option<SendBroken>,
     pub fault: Option<SendFault>,
-    pub interned_fresh: bool,
+    /// The coordinator expands this parent itself: the worker interned a string it lacks, or
+    /// reached a state one evaluation can change for the next ([`Carried`])
+    pub hand_back: bool,
 }
 
 impl ParentResult {
@@ -1397,7 +1456,7 @@ impl ParentResult {
             count: 0,
             next_error: None,
             fault: Some(fault),
-            interned_fresh: false,
+            hand_back: false,
         }
     }
 }
@@ -1433,6 +1492,32 @@ pub(crate) enum InvResult {
 // Persistent Worker Pool (panic-safe, flat wire buffers)
 // ---------------------------------------------------------------------------
 
+/// The states a worker may hand the coordinator, or hold a copy of
+#[derive(Clone, Debug)]
+pub(crate) enum Carried {
+    Any,
+    /// Only [`live::settled`] ones, as TLC's liveness step evaluates predicates on each state
+    /// between two expansions and a worker's copy would not show what they normalized.
+    /// The workers read the atoms of its plan ahead, where one evaluation answers for another
+    Settled(Option<Arc<ReadPlan>>),
+}
+
+impl Carried {
+    pub(crate) fn of(live: Option<&Recorder<'_>>) -> Self {
+        match live {
+            Some(g) => Self::Settled(g.read_plan().map(Arc::new)),
+            None => Self::Any,
+        }
+    }
+
+    fn takes<'v>(&self, state: impl IntoIterator<Item = &'v Value>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Settled(_) => crate::live::settled(state),
+        }
+    }
+}
+
 struct WorkerInit {
     /// The program every worker reads, which none reloads
     program: Arc<FrozenProgram>,
@@ -1446,6 +1531,7 @@ struct WorkerInit {
     constraints: Arc<ActiveConstraints>,
     limits: Limits,
     deadline: Option<Instant>,
+    carried: Carried,
     /// Where each worker reports an effect it refuses: the coordinator's own probe, if any
     denials: crate::capability::Denials,
 }
@@ -1580,6 +1666,7 @@ impl ParPool {
         perms: &Permutations,
         limits: &Limits,
         deadline: Option<Instant>,
+        carried: Carried,
     ) -> Option<Self> {
         let workers = (prog.workers as usize).max(1);
         if workers <= 1 || !prog.interner.can_snapshot_order() {
@@ -1617,6 +1704,7 @@ impl ParPool {
             constraints: Arc::clone(m.constraints()),
             limits: limits.clone(),
             deadline,
+            carried,
             denials: m.authority.worker_denials(),
         });
         let shared = Arc::new(Shared {
@@ -1719,6 +1807,7 @@ impl ParPool {
         if bytes <= SPARE_BYTES {
             out.buf.clear();
             out.entries.clear();
+            out.ahead.clear();
             spare.bytes = bytes;
             spare.successors.push(out);
         }
@@ -1944,7 +2033,21 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         }
     };
     m.scope_predicate_closures(&props);
+    let reader = match &init.carried {
+        Carried::Settled(Some(plan)) => Reader::new(&m, &props.temporal, plan),
+        Carried::Settled(None) | Carried::Any => None,
+    };
     m.enter_stage(Stage::Search);
+    let w = Worker {
+        m: &m,
+        prog: &prog,
+        props: &props,
+        perms: &perms,
+        atoms: &atoms,
+        base_ranked,
+        carried: &init.carried,
+        reader: reader.as_ref(),
+    };
     mark_init(&shared, false);
 
     let mut local_epoch = 0u64;
@@ -1966,11 +2069,9 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
 
         if let Some(job) = job {
             let took = match job.as_ref() {
-                Job::Expand(ej) => {
-                    run_expand_job(&m, &prog, &props, &perms, &atoms, base_ranked, &mut buf, ej)
-                }
+                Job::Expand(ej) => run_expand_job(w, &mut buf, ej),
                 Job::CheckInvs(ij) => run_inv_job(&m, &prog, &props, &atoms, base_ranked, ij),
-                Job::Init(ij) => run_init_job(&m, &prog, &props, &atoms, ij),
+                Job::Init(ij) => run_init_job(w, ij),
             };
             drop(job);
             let mut st = shared.mu.lock().expect("pool mutex");
@@ -2063,17 +2164,21 @@ fn eval_invariants<'a>(
     crate::check::first_invariant(m, props, t)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_expand_job<'p>(
-    m: &Machine<'p>,
+/// What one worker runs every job with
+#[derive(Clone, Copy)]
+struct Worker<'w, 'p> {
+    m: &'w Machine<'p>,
     prog: &'p Program,
-    props: &crate::live::ResolvedProps<'p>,
-    perms: &Permutations,
-    atoms: &[Atom],
+    props: &'w crate::live::ResolvedProps<'p>,
+    perms: &'w Permutations,
+    atoms: &'w [Atom],
     base_ranked: usize,
-    buf: &mut Vec<Option<Value>>,
-    job: &ExpandJob,
-) -> bool {
+    carried: &'w Carried,
+    reader: Option<&'w Reader<'p>>,
+}
+
+fn run_expand_job(w: Worker<'_, '_>, buf: &mut Vec<Option<Value>>, job: &ExpandJob) -> bool {
+    let Worker { m, prog, .. } = w;
     let mut took = false;
     let n = job.parents.ranges.len();
     let chunk = if n < 64 { 4 } else { 8 };
@@ -2106,12 +2211,7 @@ fn run_expand_job<'p>(
             }
             took = true;
             let pr = expand_one_parent(
-                m,
-                prog,
-                props,
-                perms,
-                atoms,
-                base_ranked,
+                w,
                 buf,
                 &job.parents.buf[job.parents.ranges[idx].clone()],
                 job.depth,
@@ -2123,7 +2223,7 @@ fn run_expand_job<'p>(
             // domain-form difference does not fail on the kept state).
             let stopped = pr.next_error.is_some()
                 || pr.fault.is_some()
-                || pr.interned_fresh
+                || pr.hand_back
                 || (pr.count == 0 && prog.check_deadlock)
                 || pr.out.entries.iter().any(|e| match e {
                     SuccEntry::Kept { act_prop, .. } => !matches!(act_prop, Ok(None)),
@@ -2143,20 +2243,24 @@ fn run_expand_job<'p>(
     took
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expand_one_parent<'p>(
-    m: &Machine<'p>,
-    prog: &'p Program,
-    props: &crate::live::ResolvedProps<'p>,
-    perms: &Permutations,
-    atoms: &[Atom],
-    base_ranked: usize,
+fn expand_one_parent(
+    w: Worker<'_, '_>,
     buf: &mut Vec<Option<Value>>,
     parent_wire: &[u8],
     depth: u64,
     check_invs_on_kept: bool,
     out: Successors,
 ) -> ParentResult {
+    let Worker {
+        m,
+        prog,
+        props,
+        perms,
+        atoms,
+        base_ranked,
+        carried,
+        reader,
+    } = w;
     let s = match decode_state(
         parent_wire,
         None,
@@ -2179,7 +2283,7 @@ fn expand_one_parent<'p>(
             count: 0,
             next_error: None,
             fault: None,
-            interned_fresh: true,
+            hand_back: true,
         };
     }
     if prog.plan.view.is_none() {
@@ -2189,7 +2293,12 @@ fn expand_one_parent<'p>(
     let Successors {
         buf: mut wbuf,
         mut entries,
+        ahead,
     } = out;
+    let (mut reading, unread) = match reader {
+        Some(reader) => (Some(reader.read(m, &s, depth, ahead)), ReadAhead::default()),
+        None => (None, ahead),
+    };
     let mut count = 0u64;
     let mut fresh = false;
     let mut next_admit_bytes = 1usize << 20;
@@ -2265,6 +2374,14 @@ fn expand_one_parent<'p>(
                     Some(v) => St::Full(v),
                     None => t.st(),
                 };
+                let settled = match &derived.state {
+                    Some(v) => carried.takes(v.iter()),
+                    None => carried.takes(t.iter()),
+                };
+                if !settled {
+                    fresh = true;
+                    return Ok(false);
+                }
                 let inv_breach = if check_invs_on_kept {
                     eval_invariants(m, props, eff_st, depth + 1)?
                 } else {
@@ -2291,6 +2408,15 @@ fn expand_one_parent<'p>(
                     .key
                     .as_ref()
                     .map(|k| encode_key_with_refs(&mut wbuf, k, t, base_ranked, &mut fresh));
+                let ahead = match &mut reading {
+                    Some(reading) if !stop_now && inv_breach.is_none() => {
+                        reading.step(hash, || match &derived.state {
+                            Some(v) => v.clone(),
+                            None => t.to_list(),
+                        })
+                    }
+                    Some(_) | None => StepRow::default(),
+                };
                 entries.push(SuccEntry::Kept {
                     state,
                     derived_key,
@@ -2298,6 +2424,7 @@ fn expand_one_parent<'p>(
                     action,
                     inv_breach,
                     act_prop,
+                    ahead,
                 });
             } else {
                 let inv_breach = eval_invariants(m, props, t.st(), depth + 1)?;
@@ -2333,19 +2460,27 @@ fn expand_one_parent<'p>(
     };
     buf.iter_mut().for_each(|x| *x = None);
 
-    if prog.interner.ranked() > base_ranked {
-        fresh = true;
-    }
+    fresh |= prog.interner.ranked() > base_ranked;
+    let ahead = match reading {
+        Some(reading) if res.is_ok() && !fresh => reading.finish(),
+        Some(reading) => reading.abandon(),
+        None => unread,
+    };
+    fresh |= prog.interner.ranked() > base_ranked;
 
     match res {
         Ok(extra) => {
             count += extra;
             ParentResult {
-                out: Successors { buf: wbuf, entries },
+                out: Successors {
+                    buf: wbuf,
+                    entries,
+                    ahead,
+                },
                 count,
                 next_error: None,
                 fault: None,
-                interned_fresh: fresh,
+                hand_back: fresh,
             }
         }
         Err(f) => {
@@ -2355,11 +2490,15 @@ fn expand_one_parent<'p>(
             }
             if f.fault.is_refusal() {
                 return ParentResult {
-                    out: Successors { buf: wbuf, entries },
+                    out: Successors {
+                        buf: wbuf,
+                        entries,
+                        ahead,
+                    },
                     count,
                     next_error: None,
                     fault: Some(fault_to_send(m, f.fault)),
-                    interned_fresh: fresh,
+                    hand_back: fresh,
                 };
             }
             let (message, cause) =
@@ -2376,7 +2515,11 @@ fn expand_one_parent<'p>(
                 (vars.collect(), ActionId::of(p.label.split))
             });
             ParentResult {
-                out: Successors { buf: wbuf, entries },
+                out: Successors {
+                    buf: wbuf,
+                    entries,
+                    ahead,
+                },
                 count,
                 next_error: Some(SendBroken {
                     in_compose: f.in_compose,
@@ -2386,7 +2529,7 @@ fn expand_one_parent<'p>(
                     partial,
                 }),
                 fault: None,
-                interned_fresh: fresh,
+                hand_back: fresh,
             }
         }
     }
@@ -2487,14 +2630,8 @@ impl crate::action::MemberFeed for Claims<'_, '_, '_> {
 
 /// Walks Init once as the coordinator's walk would, giving its first choice each member of
 /// the window this worker claims and keeping the initial states each one gives
-fn run_init_job<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    props: &crate::live::ResolvedProps<'a>,
-    atoms: &[Atom],
-    job: &InitJob,
-) -> bool {
-    let base_ranked = atoms.len();
+fn run_init_job(w: Worker<'_, '_>, job: &InitJob) -> bool {
+    let Worker { m, prog, atoms, .. } = w;
     let walk = RefCell::new(MemberWalk::default());
     let mut claims = Claims {
         m,
@@ -2509,7 +2646,7 @@ fn run_init_job<'a>(
         let mut next = vec![None; prog.hir.vars.len()];
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
             let mut walk = walk.borrow_mut();
-            let left = keep_init_state(m, prog, props, base_ranked, job, &mut walk, t);
+            let left = keep_init_state(w, job, &mut walk, t);
             walk.left = left;
             Ok(left.is_none())
         };
@@ -2528,15 +2665,20 @@ fn run_init_job<'a>(
 
 /// Keeps `t`, an initial state of the member `walk` is at, or says why the walk leaves the
 /// member there
-fn keep_init_state<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    props: &crate::live::ResolvedProps<'a>,
-    base_ranked: usize,
+fn keep_init_state(
+    w: Worker<'_, '_>,
     job: &InitJob,
     walk: &mut MemberWalk,
     t: Succ<'_>,
 ) -> Option<Left> {
+    let Worker {
+        m,
+        prog,
+        props,
+        base_ranked,
+        carried,
+        ..
+    } = w;
     // an earlier member's failure or deferral leaves this one to a later window, if any
     if walk.at > job.last.load(Ordering::Relaxed) {
         return Some(Left::Deferred);
@@ -2544,7 +2686,7 @@ fn keep_init_state<'a>(
     let vals: Vec<Value> = t.iter().cloned().collect();
     // fingerprinting a state marks the filters it lists, and lazy/opaque state values
     // are normalized at fingerprint time on the coordinator
-    if !vals.iter().all(encodable) {
+    if !vals.iter().all(encodable) || !carried.takes(&vals) {
         return Some(Left::GiveUp);
     }
     let mut fresh = false;
@@ -2728,6 +2870,17 @@ mod tests {
             let decoded =
                 decode_state(&wire, Some(&parent), cand.len(), &atoms, &interner, budget).unwrap();
             assert_eq!(decoded[0].identical(&cand[0]), expect_ident);
+            // equal states come back only where the step built another representation
+            let unlike = decode_unlike(&wire, &parent, &cand, &atoms, &interner, budget).unwrap();
+            assert_eq!(unlike.is_none(), expect_ident);
+            if let Some(state) = unlike {
+                assert!(
+                    state
+                        .iter()
+                        .zip(decoded.iter())
+                        .all(|(a, b)| a.identical(b))
+                );
+            }
         };
 
         let record = Value::rec(vec![(a.clone(), Value::Int(1))], budget).unwrap();
@@ -3004,7 +3157,15 @@ Next == UNCHANGED x
         let Begun::Searching(started) = run_startup(&m, &mut Vec::new()).unwrap() else {
             panic!("expected a search");
         };
-        let pool = ParPool::new(&m, &prog, &started.perms, &Limits::default(), None).unwrap();
+        let pool = ParPool::new(
+            &m,
+            &prog,
+            &started.perms,
+            &Limits::default(),
+            None,
+            Carried::Any,
+        )
+        .unwrap();
         assert_eq!(pool.handles.len(), 4);
         // send the choice directly to Claims::next so the serial prefix cannot finish it
         let members = [0, 1, 2].map(Value::Int);
@@ -3064,7 +3225,14 @@ Next == UNCHANGED x
                 panic!("{sy} {extra}: expected a search");
             };
             assert_eq!(started.perms.moves().count(), group, "{sy} {extra}");
-            let pool = ParPool::new(&m, &prog, &started.perms, &Limits::default(), None);
+            let pool = ParPool::new(
+                &m,
+                &prog,
+                &started.perms,
+                &Limits::default(),
+                None,
+                Carried::Any,
+            );
             assert_eq!(pool.map(|p| p.handles.len()), Some(2), "{sy} {extra}");
         }
         std::fs::remove_dir_all(&dir).expect("remove the spec directory");

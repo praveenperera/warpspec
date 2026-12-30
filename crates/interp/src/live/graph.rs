@@ -14,7 +14,8 @@
 //! VIEW, adding nothing to the search's counts. TLC also runs this step after an error
 //! stopped expansion to decide whether to replay the state. Each evaluation runs once, with
 //! the run's effects, and a row whose order TLC's fingerprints decide commits only where
-//! [`order`](super::order) proves every order gives the same result
+//! [`order`](super::order) proves every order gives the same result. Where the spec only
+//! computes values, a repeated evaluation is answered from the graph instead ([`Recorded`])
 //!
 //! Under a VIEW a node stands for every state of its view, the first the search kept, and a
 //! step to a state of a view already kept is an edge to that view's node. TLC keeps an edge
@@ -32,6 +33,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Deferral, Env, Frame, Machine, Memo, St};
 use crate::list::List;
 use crate::memory::BudgetedVec;
+use crate::uses::{ExecutionPlan, Repeats};
 use crate::value::{self, Value};
 use warpspec_abi::RaisedKind;
 use warpspec_sema::hir::Expr;
@@ -40,7 +42,9 @@ use warpspec_tableau::gba::Untested;
 use warpspec_tableau::product::{Literal, Site};
 use warpspec_tableau::tlc_graph::{Expand, TlcGraph};
 use warpspec_tableau::tlc_schedule::Solution;
+use warpspec_tlc_value::order::OrderStamp;
 
+use super::ahead::{ReadAhead, ReadPlan, StepRow};
 use super::formula::{Atom, AtomKind, Plan};
 use super::order::{OrderRefusal, Row, commit};
 
@@ -137,6 +141,134 @@ impl Stop {
 struct Visit {
     values: List<Value>,
     level: u64,
+    /// The graph state these values are, in its own representation
+    stored: Option<u32>,
+}
+
+/// A step out of the state being expanded
+struct Pending {
+    to: u32,
+    /// The action that gave it, none for the implicit stuttering step
+    label: Option<Label>,
+    /// The concrete target under a VIEW or where its representation differs from the stored
+    /// state's
+    reached: Option<List<Value>>,
+    /// The step's atoms a worker read
+    ahead: StepRow,
+}
+
+/// The order entry of an implicit stuttering step, which Next did not generate
+const STUTTER: u32 = u32::MAX;
+
+/// Whether no evaluation can change `state`: it holds no lazy value and no list TLC may still
+/// normalize, so evaluating a predicate or Next on it again takes the same path to the same
+/// value ([`OrderStamp`]), on this machine or on one that holds a copy
+pub(crate) fn settled<'v>(state: impl IntoIterator<Item = &'v Value>) -> bool {
+    let stamp = OrderStamp::of_all(state);
+    !stamp.holds_lazy() && stamp.pending() == 0
+}
+
+/// What the graph already answers where the plan's evaluations compute nothing but values
+/// ([`Repeats::Recorded`]) and the graph is not one of views
+///
+/// An expansion is exact where its state and every successor kept are [`settled`] and each
+/// step reached its stored state's own representation, so Next, the successor checks and every
+/// action check of the solutions that ran give on a revisit what they gave then
+#[derive(Default)]
+struct Recorded {
+    /// By expanded state, the one expanding last
+    exact: BudgetedVec<bool>,
+    /// Each expansion's edges by number from its first, in the order Next first generated
+    /// their targets, then [`STUTTER`] where no action gave the self-loop
+    order: BudgetedVec<u32>,
+    /// The targets Next generated in the expansion under way, repeats included
+    generated: BudgetedVec<u32>,
+}
+
+impl Recorded {
+    /// Notes the targets of `pending` in the order Next generated them
+    fn generate(&mut self, m: &Machine<'_>, pending: &[Pending]) -> R<()> {
+        self.generated.clear();
+        for Pending { to, .. } in pending {
+            self.generated.push(*to, Some(&m.limits.memory), || {
+                "liveness successors in Next's order".into()
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Records the expansion of `from` into `edges`, sorted by target, whose Next finished
+    /// where `finished`
+    fn expand(
+        &mut self,
+        m: &Machine<'_>,
+        from: u32,
+        edges: &[Pending],
+        settled: &[bool],
+        finished: bool,
+    ) -> R<()> {
+        let gate = &m.limits.memory;
+        let settled = |s: u32| settled[s as usize];
+        let exact = finished
+            && settled(from)
+            && (edges.iter()).all(|e| e.reached.is_none() && settled(e.to));
+        self.exact
+            .push(exact, Some(gate), || "exact expansions".into())?;
+        let first = self.order.len();
+        self.order
+            .resize(first + edges.len(), STUTTER, Some(gate), || {
+                "liveness steps in Next's order".into()
+            })?;
+        if !exact {
+            return Ok(());
+        }
+        let mut met = vec![false; edges.len()];
+        let mut at = first;
+        for to in self.generated.iter() {
+            let edge = edges.partition_point(|e| e.to < *to);
+            if !std::mem::replace(&mut met[edge], true) {
+                self.order[at] = u32::try_from(edge).expect("graph states are numbered in u32");
+                at += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The graph as an expansion reads it back: its completed expansions and the one under way
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    recorded: Option<&'a Recorded>,
+    settled: &'a [bool],
+    states: &'a [List<Value>],
+    off: &'a [usize],
+    dst: &'a [u32],
+    pending: &'a [Pending],
+}
+
+impl Kept<'_> {
+    fn settled(&self, s: u32) -> bool {
+        self.recorded.is_some() && self.settled[s as usize]
+    }
+
+    fn exact(&self, s: u32) -> bool {
+        self.recorded
+            .is_some_and(|r| r.exact.get(s as usize).copied().unwrap_or(false))
+    }
+
+    /// The successors of `s`, whose expansion is exact, in Next's order
+    fn successors(&self, s: u32) -> impl Iterator<Item = u32> {
+        let start = self.off[s as usize];
+        let end = self.off.get(s as usize + 1);
+        let edges = end.map_or(self.pending.len(), |end| end - start);
+        let order = self
+            .recorded
+            .map_or(&[][..], |r| &r.order[start..start + edges]);
+        (order.iter().copied().take_while(|&e| e != STUTTER)).map(move |e| match end {
+            Some(_) => self.dst[start + e as usize],
+            None => self.pending[e as usize].to,
+        })
+    }
 }
 
 /// The atoms evaluated on each step of the expansion under way, in one buffer every expansion
@@ -146,13 +278,15 @@ struct EdgeRows {
     width: usize,
     values: BudgetedVec<u64>,
     seen: BudgetedVec<u64>,
+    /// The step atoms evaluated, apart from those a disabled weak action leaves false unread
+    evaluated: BudgetedVec<u64>,
 }
 
 impl EdgeRows {
     /// Starts an expansion of `edges` steps, with `width` words of untested atoms each
     fn start(&mut self, m: &Machine<'_>, edges: usize, width: usize) -> R<()> {
         self.width = width;
-        for bits in [&mut self.values, &mut self.seen] {
+        for bits in [&mut self.values, &mut self.seen, &mut self.evaluated] {
             bits.clear();
             bits.resize(
                 edges.saturating_mul(width),
@@ -171,6 +305,25 @@ impl EdgeRows {
     /// Which of edge `edge`'s atoms were evaluated, word for word with [`Self::row`]
     fn tested(&self, edge: usize) -> &[u64] {
         &self.seen[edge * self.width..(edge + 1) * self.width]
+    }
+
+    /// The value of step atom `k` on edge `edge`, from `evaluate` unless this expansion
+    /// evaluated it there and `repeats` says it can only give that value again
+    fn step(
+        &mut self,
+        edge: usize,
+        k: usize,
+        repeats: bool,
+        evaluate: impl FnOnce() -> Result<bool, Stop>,
+    ) -> Result<bool, Stop> {
+        let word = edge * self.width + k / 64;
+        let mask = 1u64 << (k % 64);
+        if repeats && self.evaluated[word] & mask != 0 {
+            return Ok(self.values[word] & mask != 0);
+        }
+        let value = evaluate()?;
+        self.evaluated[word] |= mask;
+        Ok(value)
     }
 
     fn record(&mut self, edge: usize, offset: usize, k: usize, label: &str, value: bool) -> R<()> {
@@ -218,13 +371,18 @@ pub(crate) struct Recorder<'p> {
     /// Under a VIEW, whether each edge's step reached the state its target stands for rather
     /// than another of its view; else empty
     pub own: BudgetedVec<bool>,
-    /// Outgoing steps, with the concrete target under VIEW or when its representation
-    /// differs from the stored state's
-    pending: BudgetedVec<(u32, Option<Label>, Option<List<Value>>)>,
+    /// The steps of the expansion under way
+    pending: BudgetedVec<Pending>,
+    /// What a worker read of the expansion under way
+    ahead: ReadAhead,
     /// The atoms evaluated on each step of the expansion under way
     rows: EdgeRows,
     /// TLC's tableau graph of each solution of the plan's schedule, in its order
     tlc: Vec<TlcGraph>,
+    /// Whether each state is [`settled`], on a graph that is not one of views
+    settled: BudgetedVec<bool>,
+    /// What answers a repeated evaluation, where one can only repeat its value
+    recorded: Option<Recorded>,
 }
 
 /// Truth values already read for one state, with repeated reads checked during replay
@@ -300,6 +458,7 @@ struct Revisits<'a, 'p> {
     plan: &'a Plan<'p>,
     solution: &'a Solution,
     edges: Option<RevisitEdges<'a>>,
+    kept: Kept<'a>,
     sbits: &'a mut BudgetedVec<u64>,
     sbits_set: &'a mut BudgetedVec<u64>,
     sw: usize,
@@ -311,6 +470,12 @@ struct Revisits<'a, 'p> {
 impl<'p> Revisits<'_, 'p> {
     /// State atom `k` on `s`, checked against the shared graph state even under VIEW
     fn state(&mut self, k: usize, at: u32, s: &Visit) -> Result<bool, Stop> {
+        if s.stored == Some(at)
+            && self.kept.settled(at)
+            && let Some(value) = tested(self.sbits, self.sbits_set, self.sw, at, k)
+        {
+            return Ok(value);
+        }
         let atom = &self.plan.state[k];
         let _level = self.m.at_level(s.level);
         let value = state_atom(self.m, atom, &s.values).map_err(|f| Stop::at(atom, f))?;
@@ -349,6 +514,10 @@ impl<'p> Expand for Revisits<'_, 'p> {
     }
 
     fn check_action(&mut self, from: u32, to: u32, s: &Visit, t: &Visit) -> Result<(), Stop> {
+        // the expansion of `from` ran these checks on this step before any revisit
+        if self.kept.exact(from) && s.stored == Some(from) && t.stored == Some(to) {
+            return Ok(());
+        }
         let (m, plan) = (self.m, self.plan);
         let next = (t.level != s.level + 1).then_some(t.level);
         for check in &self.solution.action_checks {
@@ -376,15 +545,39 @@ impl<'p> Expand for Revisits<'_, 'p> {
 
     fn next_states(&mut self, action: usize, s: &Visit) -> Result<Vec<Visit>, Stop> {
         let level = s.level + 1;
+        if let Some(from) = s.stored
+            && self.kept.exact(from)
+        {
+            self.m.budget().tick()?;
+            // every action's successors at the first, as none is checked again between them
+            let successors = (action == 0).then(|| self.kept.successors(from));
+            return Ok(successors
+                .into_iter()
+                .flatten()
+                .map(|to| Visit {
+                    values: self.kept.states[to as usize].clone(),
+                    level,
+                    stored: Some(to),
+                })
+                .collect());
+        }
         Ok(self
             .regen
             .next_states(action, &s.values, s.level)?
             .into_iter()
-            .map(|(values, _)| Visit { values, level })
+            .map(|(values, _)| Visit {
+                values,
+                level,
+                stored: None,
+            })
             .collect())
     }
 
     fn kept(&mut self, s: &Visit, t: &Visit) -> Result<Option<u32>, Stop> {
+        // only an exact expansion gives a successor by its number, which its checks kept
+        if t.stored.is_some() {
+            return Ok(t.stored);
+        }
         Ok(self.regen.kept(&s.values, &t.values, t.level)?)
     }
 
@@ -575,9 +768,9 @@ fn on_lasso<'p>(
 }
 
 impl<'p> Recorder<'p> {
-    /// The recorder of `plan`'s graph, of views where `view`, whose row proofs take the
-    /// registers `counters` names as counters that commute
-    pub fn new(plan: Plan<'p>, view: bool, counters: Vec<i64>) -> Self {
+    /// The recorder of `plan`'s graph, of views where `view`, for a check that runs as `exec`
+    /// says, whose counters the row proofs take to commute
+    pub fn new(plan: Plan<'p>, view: bool, exec: &ExecutionPlan) -> Self {
         let sw = plan.state.len().div_ceil(64).max(1);
         let ew = plan.step.len().div_ceil(64).max(1);
         let dw = if view && !plan.tableau_atoms.is_empty() {
@@ -606,9 +799,15 @@ impl<'p> Recorder<'p> {
             dw,
             own: BudgetedVec::new(),
             pending: BudgetedVec::new(),
+            ahead: ReadAhead::default(),
             rows: EdgeRows::default(),
             tlc,
-            counters,
+            counters: exec.counters.clone(),
+            settled: BudgetedVec::new(),
+            recorded: match exec.repeats() {
+                Repeats::Recorded if !view => Some(Recorded::default()),
+                Repeats::Recorded | Repeats::Evaluated => None,
+            },
         }
     }
 
@@ -618,10 +817,10 @@ impl<'p> Recorder<'p> {
     }
 
     fn target(&self, ei: usize) -> &List<Value> {
-        let (id, _, reached) = &self.pending[ei];
-        reached
+        let step = &self.pending[ei];
+        step.reached
             .as_ref()
-            .unwrap_or_else(|| &self.states[*id as usize])
+            .unwrap_or_else(|| &self.states[step.to as usize])
     }
 
     /// Admits and fallibly reserves room across the recorder's budgeted vectors for `states`
@@ -764,7 +963,16 @@ impl<'p> Recorder<'p> {
             .resize(at + self.sw, 0, Some(&m.limits.memory), || {
                 format!("the liveness graph of {} states", self.states.len())
             })?;
-        Ok(())
+        self.settled.push(
+            !self.view && settled(t.iter()),
+            Some(&m.limits.memory),
+            || format!("the liveness graph of {} states", self.states.len()),
+        )
+    }
+
+    /// Whether no evaluation can change state `s` of a graph that is not one of views
+    pub(crate) fn is_settled(&self, s: u32) -> bool {
+        self.settled[s as usize]
     }
 
     /// `LiveCheck.addInitState` on initial state `id`: each solution's initial particles in
@@ -779,6 +987,7 @@ impl<'p> Recorder<'p> {
         let visit = Visit {
             values: t.clone(),
             level: m.level(),
+            stored: Some(id),
         };
         let mut row = Row::start(m, &self.counters);
         let mut result = Ok(());
@@ -812,6 +1021,14 @@ impl<'p> Recorder<'p> {
             plan: &self.plan,
             solution: &self.plan.schedule.solutions[si],
             edges: None,
+            kept: Kept {
+                recorded: self.recorded.as_ref(),
+                settled: &self.settled,
+                states: &self.states,
+                off: &self.off,
+                dst: &self.dst,
+                pending: &self.pending,
+            },
             sbits: &mut self.sbits,
             sbits_set: &mut self.sbits_set,
             sw: self.sw,
@@ -823,33 +1040,42 @@ impl<'p> Recorder<'p> {
     }
 
     /// TLC's liveness step on expanded state `from` at depth `level`, on every successor kept
-    /// so far, even when Next stopped early, with `regen` to run Next again on a revisit
+    /// so far, `finished` unless Next stopped early, with `regen` to run Next again on a
+    /// revisit
     pub fn expanded_schedule(
         &mut self,
         m: &Machine<'p>,
         from: u32,
         level: u64,
+        finished: bool,
         regen: &mut dyn Regenerate<'p>,
     ) -> R<Expansion> {
         debug_assert_eq!(from as usize + 1, self.off.len());
+        if let Some(recorded) = &mut self.recorded {
+            recorded.generate(m, &self.pending)?;
+        }
         self.pending.push(
-            (
-                from,
-                None,
-                self.view.then(|| self.states[from as usize].clone()),
-            ),
+            Pending {
+                to: from,
+                label: None,
+                reached: self.view.then(|| self.states[from as usize].clone()),
+                ahead: self.ahead.stutter(),
+            },
             Some(&m.limits.memory),
             || "liveness stutter".into(),
         )?;
         self.pending.sort_by_key_budgeted(
             Some(&m.limits.memory),
             || "liveness successors".into(),
-            |e| e.0,
+            |e| e.to,
         )?;
         if self.view {
             self.dedup_concrete();
         } else {
-            self.pending.dedup_by_key(|e| e.0);
+            self.pending.dedup_by_key(|e| e.to);
+        }
+        if let Some(recorded) = &mut self.recorded {
+            recorded.expand(m, from, &self.pending, &self.settled, finished)?;
         }
         let mut rows = std::mem::take(&mut self.rows);
         rows.start(m, self.pending.len(), self.ew + self.dw)?;
@@ -905,26 +1131,48 @@ impl<'p> Recorder<'p> {
             dw,
             view,
             pending,
+            ahead,
             tlc,
+            recorded,
+            settled,
+            off,
+            dst,
             ..
         } = self;
+        let kept = Kept {
+            recorded: recorded.as_ref(),
+            settled,
+            states,
+            off,
+            dst,
+            pending,
+        };
         let (sw, ew, dw, view) = (*sw, *ew, *dw, *view);
         let n = pending.len();
         let solution = &plan.schedule.solutions[si];
         let source = states[from as usize].clone();
         let target = |ei: usize| -> List<Value> {
-            let (id, _, reached) = &pending[ei];
-            reached
+            let step = &pending[ei];
+            step.reached
                 .clone()
-                .unwrap_or_else(|| states[*id as usize].clone())
+                .unwrap_or_else(|| states[step.to as usize].clone())
         };
         // the implicit stutter steps to its source itself, so its next state is at the
         // source's level, where a generated successor, a self-loop too, is one deeper
-        let deeper = |ei: usize| u64::from(pending[ei].1.is_some());
+        let deeper = |ei: usize| u64::from(pending[ei].label.is_some());
+        let own = kept.settled(from);
         let mut source_bit = |k: usize| -> Result<bool, Stop> {
+            if own && let Some(value) = tested(sbits, sbits_set, sw, from, k) {
+                return Ok(value);
+            }
             let atom = &plan.state[k];
-            let _level = m.at_level(level);
-            let value = state_atom(m, atom, &source).map_err(|f| Stop::at(atom, f))?;
+            let value = match own.then(|| ahead.source(k)).flatten() {
+                Some(value) => value,
+                None => {
+                    let _level = m.at_level(level);
+                    state_atom(m, atom, &source).map_err(|f| Stop::at(atom, f))?
+                }
+            };
             StateRow::new(from, sw, sbits, sbits_set).record(k, &atom.label, value)?;
             Ok(value)
         };
@@ -935,12 +1183,18 @@ impl<'p> Recorder<'p> {
             row.switch(m, ei);
             let to = target(ei);
             let next = (deeper(ei) == 0).then_some(level);
+            let repeats = own && pending[ei].reached.is_none() && kept.settled(pending[ei].to);
             let mut read = || -> Result<(), Stop> {
                 for check in &solution.action_checks {
                     let bit = check.evaluate(&mut source_bit, |k| {
-                        let a = &plan.step[k];
-                        m.with_levels(level, next, || step_atom(m, a, &source, &to))
-                            .map_err(|f| Stop::at(a, f))
+                        rows.step(ei, k, repeats, || {
+                            if repeats && let Some(value) = ahead.step(&pending[ei].ahead, k) {
+                                return Ok(value);
+                            }
+                            let a = &plan.step[k];
+                            m.with_levels(level, next, || step_atom(m, a, &source, &to))
+                                .map_err(|f| Stop::at(a, f))
+                        })
                     })?;
                     if let Some((k, value)) = bit {
                         rows.record(ei, 0, k, &plan.step[k].label, value)?;
@@ -976,10 +1230,14 @@ impl<'p> Recorder<'p> {
             for ei in 0..n {
                 row.switch(m, ei);
                 let _level = m.at_level(level + deeper(ei));
-                let id = pending[ei].0;
+                let id = pending[ei].to;
                 let to = target(ei);
                 let own = !view || same_state(&to, &states[id as usize]);
+                let stored = pending[ei].reached.is_none() && kept.settled(id);
                 let held = plan.schedule.consistent(particle, |k| {
+                    if stored && let Some(value) = tested(sbits, sbits_set, sw, id, k) {
+                        return Ok(value);
+                    }
                     let atom = &plan.state[k];
                     let value = state_atom(m, atom, &to).map_err(|f| Stop::at(atom, f))?;
                     if dw > 0 {
@@ -1014,8 +1272,9 @@ impl<'p> Recorder<'p> {
                 let visit = Visit {
                     values: target(ei),
                     level: level + deeper(ei),
+                    stored: pending[ei].reached.is_none().then_some(pending[ei].to),
                 };
-                (pending[ei].0, visit)
+                (pending[ei].to, visit)
             })
             .collect();
         let graph = &mut tlc[si];
@@ -1028,13 +1287,14 @@ impl<'p> Recorder<'p> {
                 plan,
                 solution,
                 edges: Some(RevisitEdges {
-                    off: &self.off,
-                    dst: &self.dst,
+                    off,
+                    dst,
                     bits: &self.ebits,
                     width: ew,
                     succs: &succs,
                     rows,
                 }),
+                kept,
                 sbits,
                 sbits_set,
                 sw,
@@ -1086,11 +1346,11 @@ impl<'p> Recorder<'p> {
         let p = self.pending.as_mut_slice();
         let (mut kept, mut group) = (0, 0);
         for i in 0..p.len() {
-            if kept > 0 && p[kept - 1].0 != p[i].0 {
+            if kept > 0 && p[kept - 1].to != p[i].to {
                 group = kept;
             }
             // every pending step under a VIEW carries its concrete successor
-            if !p[group..kept].iter().any(|e| e.2 == p[i].2) {
+            if !p[group..kept].iter().any(|e| e.reached == p[i].reached) {
                 p.swap(kept, i);
                 kept += 1;
             }
@@ -1103,7 +1363,7 @@ impl<'p> Recorder<'p> {
     fn store_edges(&mut self, m: &Machine<'p>, rows: &EdgeRows) -> R<()> {
         self.room(m, 1, self.pending.len())?;
         for i in 0..self.pending.len() {
-            let t = self.pending[i].0;
+            let t = self.pending[i].to;
             if self.view {
                 self.own
                     .push_within_capacity(*self.target(i) == self.states[t as usize]);
@@ -1119,9 +1379,11 @@ impl<'p> Recorder<'p> {
                 || "VIEW tableau".into(),
             )?;
             self.dst.push_within_capacity(t);
-            self.labels.push_within_capacity(self.pending[i].1.take());
+            self.labels
+                .push_within_capacity(self.pending[i].label.take());
         }
         self.pending.clear();
+        self.ahead.clear();
         self.off.push_within_capacity(self.dst.len());
         Ok(())
     }
@@ -1279,6 +1541,17 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
+    /// The atoms another machine may read ahead of [`Self::expanded_schedule`], where the graph
+    /// answers what an expansion repeats
+    pub(crate) fn read_plan(&self) -> Option<ReadPlan> {
+        self.recorded.is_some().then(|| ReadPlan::of(&self.plan))
+    }
+
+    /// Takes what a worker read of the state expanded next, giving back the room of the last
+    pub(crate) fn read_ahead(&mut self, ahead: ReadAhead) -> ReadAhead {
+        std::mem::replace(&mut self.ahead, ahead)
+    }
+
     /// Record a generated step with its optional concrete target
     pub fn edge(
         &mut self,
@@ -1287,6 +1560,7 @@ impl<'p> Recorder<'p> {
         to: u32,
         label: Label,
         reached: Option<List<Value>>,
+        ahead: StepRow,
     ) -> R<()> {
         debug_assert_eq!(from as usize + 1, self.off.len());
         debug_assert!(!self.view || reached.is_some());
@@ -1296,10 +1570,15 @@ impl<'p> Recorder<'p> {
             self.check_alias(m, to, t)?;
         }
         let kept = self.states.len();
-        self.pending
-            .push((to, Some(label), reached), Some(&m.limits.memory), || {
-                format!("the liveness graph of {kept} states")
-            })
+        let step = Pending {
+            to,
+            label: Some(label),
+            reached,
+            ahead,
+        };
+        self.pending.push(step, Some(&m.limits.memory), || {
+            format!("the liveness graph of {kept} states")
+        })
     }
 
     /// Ends the expansion of state `from`, whose successors are all generated: its edges, the
@@ -1310,21 +1589,26 @@ impl<'p> Recorder<'p> {
         let kept_states = self.states.len();
         // Reuse `self.pending`'s allocation across states so bounded runs do not re-grow and
         // ask the memory gate again on every expanded state
-        self.pending
-            .push((from, None, None), Some(&m.limits.memory), || {
-                format!("the liveness graph of {kept_states} states")
-            })?;
+        let stutter = Pending {
+            to: from,
+            label: None,
+            reached: None,
+            ahead: StepRow::default(),
+        };
+        self.pending.push(stutter, Some(&m.limits.memory), || {
+            format!("the liveness graph of {kept_states} states")
+        })?;
         self.pending.sort_by_key_budgeted(
             Some(&m.limits.memory),
             || format!("the liveness graph of {kept_states} states"),
-            |&(t, ..)| t,
+            |e| e.to,
         )?;
-        self.pending.dedup_by_key(|&mut (t, ..)| t);
+        self.pending.dedup_by_key(|e| e.to);
         let edge_count = self.pending.len();
         self.room(m, 1, edge_count)?;
         let s = self.states[from as usize].clone();
         for i in 0..edge_count {
-            let (t, label) = (self.pending[i].0, self.pending[i].1.take());
+            let (t, label) = (self.pending[i].to, self.pending[i].label.take());
             let at = self.ebits.len();
             self.ebits
                 .resize(at + self.ew, 0, Some(&m.limits.memory), || {
@@ -1340,6 +1624,7 @@ impl<'p> Recorder<'p> {
             self.labels.push_within_capacity(label);
         }
         self.pending.clear();
+        self.ahead.clear();
         self.off.push_within_capacity(self.dst.len());
         Ok(())
     }
@@ -1516,7 +1801,11 @@ fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
 }
 
 /// The value of state atom `a` on `s`, or how it failed
-fn state_atom<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
+pub(super) fn state_atom<'p>(
+    m: &Machine<'p>,
+    a: &Atom<'p>,
+    s: &[Value],
+) -> Result<bool, AtomFault> {
     m.fast_tool(|| state_value(m, a, s))
 }
 
@@ -1561,7 +1850,7 @@ fn eval_step_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -
 }
 
 /// The value of step atom `a` on the step from `s` to `t`, or how it failed
-fn step_atom<'p>(
+pub(super) fn step_atom<'p>(
     m: &Machine<'p>,
     a: &Atom<'p>,
     s: &[Value],
@@ -1729,7 +2018,7 @@ mod tests {
         let plan = Plan::new(&m, &props.temporal)
             .unwrap_or_else(|_| panic!("the grid's plan"))
             .expect("a temporal property");
-        let mut graph = Recorder::new(plan, false, Vec::new());
+        let mut graph = Recorder::new(plan, false, &ExecutionPlan::default());
         let result = walk(&m, &mut graph);
         Recorded {
             result,
@@ -1764,10 +2053,10 @@ mod tests {
                     args: None,
                     split,
                 };
-                graph.edge(m, from as u32, id, label, None)?;
+                graph.edge(m, from as u32, id, label, None, StepRow::default())?;
             }
             let level = (x + y + 1) as u64;
-            let end = graph.expanded_schedule(m, from as u32, level, &mut NoRevisits)?;
+            let end = graph.expanded_schedule(m, from as u32, level, true, &mut NoRevisits)?;
             assert!(matches!(end, Expansion::Complete), "{end:?}");
             from += 1;
         }

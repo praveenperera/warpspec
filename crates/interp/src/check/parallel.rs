@@ -23,6 +23,7 @@ use crate::check::witness::Evidence;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::list::List;
+use crate::live::StepRow;
 use crate::memory::BudgetedVec;
 use crate::par::{
     self, ActionId, Encoded, InvResult, ParPool, ParentResult, SendFault, SuccEntry, Successors,
@@ -63,6 +64,8 @@ type Words<K, V> = HashMap<K, V, BuildHasherDefault<Prehashed>>;
 enum EarlyStop {
     /// The failure met expanding this parent
     Failure(Box<Failure>, u32),
+    /// The check, by what TLC's liveness step on an expanded parent met
+    Ended(Box<(Verdict, Option<Trace>)>),
     Fault(Fault),
 }
 
@@ -74,6 +77,7 @@ struct KeptEntry {
     action: ActionId,
     inv_breach: Option<(usize, Breach)>,
     act_prop: Result<Option<(usize, Breach)>, SendFault>,
+    ahead: StepRow,
 }
 
 /// How to read what a worker encoded of one parent's successors
@@ -128,6 +132,19 @@ impl Wire<'_, '_> {
             &self.buf[state.clone()],
             self.parent,
             other,
+            self.atoms,
+            self.interner,
+            self.budget,
+        )
+    }
+
+    /// The encoded successor as its step built it, where that is not the representation of
+    /// `kept`, the equal state it is taken for
+    fn unlike(&self, state: &Range<usize>, kept: &[Value]) -> R<Option<List<Value>>> {
+        par::decode_unlike(
+            &self.buf[state.clone()],
+            self.parent,
+            kept,
             self.atoms,
             self.interner,
             self.budget,
@@ -216,11 +233,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     }
 
     /// The window's parents as the workers read them, or None where one holds a string the
-    /// workers lack
+    /// workers lack or can change in a liveness step before its own expansion
     fn encode_parents(&self, w: Window<'_>) -> Option<Encoded> {
         let mut fresh = false;
         let mut parents = w.pool.encoded();
-        for &id in &w.level[w.start..w.end] {
+        let level = &w.level[w.start..w.end];
+        if let Some(g) = &self.live
+            && !level.iter().all(|&id| g.is_settled(id))
+        {
+            return None;
+        }
+        for &id in level {
             parents.ranges.push(par::encode_state(
                 &mut parents.buf,
                 &self.nodes[id as usize].state,
@@ -231,14 +254,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         (!fresh).then_some(parents)
     }
 
-    /// The workers' expansion of the window, or None where a parent the commit would reach
-    /// interned a string
+    /// The workers' expansion of the window, or None where they hand back a parent the commit
+    /// would reach
     fn run_window(&self, w: Window<'_>, parents: Encoded) -> R<Option<Results>> {
         let results = w
             .pool
             .expand_window(parents, w.depth, w.check_invs_on_kept)?;
         for r in results.iter().flatten() {
-            if r.interned_fresh {
+            if r.hand_back {
                 return Ok(None);
             }
             if stops(r, self.prog.check_deadlock) {
@@ -477,9 +500,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<Option<EarlyStop>> {
         let at = w.start + off;
         let i = w.level[at];
+        let _level = self.m.at_level(w.depth);
         let waiting = w.level.len() - at - 1;
         let parent = self.nodes[i as usize].state.clone();
-        let Successors { buf, mut entries } = pr.out;
+        let Successors {
+            buf,
+            mut entries,
+            ahead,
+        } = pr.out;
+        let ahead = match &mut self.live {
+            Some(g) => g.read_ahead(ahead),
+            None => ahead,
+        };
         let wire = self.wire(w, &buf, &parent);
 
         for (ei, entry) in entries.drain(..).enumerate() {
@@ -513,6 +545,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     action,
                     inv_breach,
                     act_prop,
+                    ahead,
                 } => {
                     let kept = KeptEntry {
                         state,
@@ -521,6 +554,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         action,
                         inv_breach,
                         act_prop,
+                        ahead,
                     };
                     let deferred = || deferred.remove(&(off, ei));
                     self.commit_kept(w, i, &wire, kept, deferred, next_level)?
@@ -574,8 +608,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if pr.count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
             return Ok(Some(EarlyStop::Failure(Box::new(Failure::Deadlock(i)), i)));
         }
+        let met = self.liveness_step(i, true)?;
+        if let Some(ended) = self.settle_expansion(i, met)? {
+            return Ok(Some(EarlyStop::Ended(Box::new(ended))));
+        }
         self.within_limits()?;
-        w.pool.reuse(Successors { buf, entries });
+        w.pool.reuse(Successors {
+            buf,
+            entries,
+            ahead,
+        });
         Ok(None)
     }
 
@@ -597,12 +639,25 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             action,
             inv_breach,
             act_prop,
+            ahead,
         } = entry;
         let new = match self.find_wire(wire, hash, &state, derived_key.as_ref()) {
-            Ok(Some(_)) => None,
+            Ok(Some(seen)) => {
+                if let Some(g) = &mut self.live {
+                    let reached = wire.unlike(&state, &self.nodes[seen as usize].state)?;
+                    g.edge(self.m, parent, seen, wire.label(action)?, reached, ahead)?;
+                }
+                None
+            }
             Ok(None) => {
                 let key = derived_key.as_ref();
-                Some(self.keep_wire(w, parent, wire, (&state, key, hash), action, next_level)?)
+                let id =
+                    self.keep_wire(w, parent, wire, (&state, key, hash), action, next_level)?;
+                if let Some(g) = &mut self.live {
+                    g.admit_state(self.m, id, &self.nodes[id as usize].state, false)?;
+                    g.edge(self.m, parent, id, wire.label(action)?, None, ahead)?;
+                }
+                Some(id)
             }
             Err(e) if self.m.limits.memory.stopped().is_some() || self.out_of_time() => {
                 return Err(e);
@@ -756,6 +811,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<ParStep> {
         let (failure, parent) = match stop {
             EarlyStop::Fault(err) => return Err(err),
+            EarlyStop::Ended(ended) => return Ok(ParStep::Done(ended)),
             EarlyStop::Failure(failure, parent) => (*failure, parent),
         };
         let state = self.nodes[parent as usize].state.clone();

@@ -1017,8 +1017,7 @@ fn walk<'a>(
         }
 
         if let Some(plan) = temporal.take() {
-            let counters = crate::uses::ExecutionPlan::new(m, &props).counters;
-            let mut graph = Recorder::new(plan, false, counters);
+            let mut graph = Recorder::new(plan, false, &exec);
             if exec.temporal.observable() {
                 return Err(Stop::Unsupported("simulated liveness with effects".into()));
             }
@@ -1132,7 +1131,7 @@ fn check_behavior<'p>(
     }
     for (from, outgoing) in (0u32..).zip(edges) {
         for (to, label) in outgoing {
-            graph.edge(m, from, to, label, None)?;
+            graph.edge(m, from, to, label, None, live::StepRow::default())?;
         }
         // expanded adds TLC's stuttering edge even at the last state
         graph.expanded(m, from)?;

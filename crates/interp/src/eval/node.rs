@@ -114,14 +114,14 @@ impl<'p> Machine<'p> {
         let bind = match binds {
             [bind] if !bind.tuple => bind,
             _ => {
-                let sets = self.bind_sets(binds, env, cx)?;
-                return self.each_binding(binds, &sets, env, f);
+                let dims = (self.quantifier_bounds(binds, env, cx)?.into_iter())
+                    .map(|bound| self.open(bound))
+                    .collect::<R<Vec<_>>>()?;
+                return self.each_member_binding(binds, &dims, env, f);
             }
         };
-        let set = self.eval(&bind.set, env, cx)?;
+        let members = self.open(self.quantifier_bound(&bind.set, env, cx)?)?;
         let budget = self.budget();
-        let members = Members::normalized(&set, budget)
-            .inspect_err(|fault| self.raised_on(self.source_of(&set), &[], fault))?;
         let mut member_env: Env<'p> = None;
         for i in 0..members.len() {
             budget.tick()?;

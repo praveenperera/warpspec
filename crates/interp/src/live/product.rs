@@ -1204,6 +1204,7 @@ mod tests {
     use crate::list::List;
     use crate::load::{LoadMode, Options, load};
     use crate::memory::MemoryLimit;
+    use crate::uses::ExecutionPlan;
     use crate::value::Cutoff;
 
     /// A loaded one-variable spec for a machine the graph tests read through
@@ -1244,6 +1245,8 @@ mod tests {
         super::super::formula::Plan {
             state: Vec::new(),
             step: Vec::new(),
+            state_order: Vec::new(),
+            step_order: Vec::new(),
             used_step: Vec::new(),
             fair: Vec::new(),
             checks: Vec::new(),
@@ -1278,7 +1281,7 @@ mod tests {
         let graph = |set: u64, reached: u64| {
             let mut plan = empty_plan();
             plan.tableau_atoms = vec![0, 1];
-            let mut g = Recorder::new(plan, true, Vec::new());
+            let mut g = Recorder::new(plan, true, &ExecutionPlan::default());
             g.dw = 1;
             g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
             g.init = BudgetedVec::from_vec(vec![0]);
@@ -1343,7 +1346,7 @@ mod tests {
         let graph = |state1: u64, state1_set: u64, reached: u64, reached_set: u64| {
             let mut plan = empty_plan();
             plan.tableau_atoms = vec![0];
-            let mut g = Recorder::new(plan, true, Vec::new());
+            let mut g = Recorder::new(plan, true, &ExecutionPlan::default());
             g.dw = 1;
             g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
             g.init = BudgetedVec::from_vec(vec![0]);
@@ -1412,7 +1415,7 @@ mod tests {
         // under VIEW without a tableau, two parallel edges 0 -> 1 carry different fairness bits
         // (edge 0 meets atom 0; edge 1 meets atom 1); seeking atom 1 first must take edge 1
         // without crediting edge 0's atom 0, so the cycle takes two trips 0 -> 1
-        let mut g = Recorder::new(empty_plan(), true, Vec::new());
+        let mut g = Recorder::new(empty_plan(), true, &ExecutionPlan::default());
         g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
         g.init = BudgetedVec::from_vec(vec![0]);
         g.sbits = BudgetedVec::from_vec(vec![0b11, 0b11]);
@@ -1429,7 +1432,7 @@ mod tests {
         assert_eq!(out.cycle, vec![0, 1, 0, 1]);
 
         // parallel self-loops 0 -> 0 with distinct fairness bits likewise require one hop per edge
-        let mut g_self = Recorder::new(empty_plan(), true, Vec::new());
+        let mut g_self = Recorder::new(empty_plan(), true, &ExecutionPlan::default());
         g_self.states = BudgetedVec::from_vec(vec![List::from(Vec::new())]);
         g_self.init = BudgetedVec::from_vec(vec![0]);
         g_self.sbits = BudgetedVec::from_vec(vec![0b11]);
@@ -1447,7 +1450,7 @@ mod tests {
 
         // the same graph with fairness's ENABLED atom 1 never evaluated on state 1, which the
         // weak fairness of atom 1's step reads there: refused, never read as false
-        let mut g_untested = Recorder::new(empty_plan(), true, Vec::new());
+        let mut g_untested = Recorder::new(empty_plan(), true, &ExecutionPlan::default());
         g_untested.states =
             BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
         g_untested.init = BudgetedVec::from_vec(vec![0]);
