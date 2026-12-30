@@ -509,7 +509,7 @@ struct Prod {
     }
 
     bool accepts(uint q, uint i) const {
-        return ((tacc[q * accw + i / 32] >> (i % 32)) & 1u) != 0;
+        return ((tacc[ulong(q) * accw + i / 32] >> (i % 32)) & 1u) != 0;
     }
 
     /// Calls `f(cell, t, q2)` for each product successor (t, q2) of cell (src[e], q) along
