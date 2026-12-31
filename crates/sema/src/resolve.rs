@@ -17,8 +17,9 @@ use warpspec_syntax::lower::{
 
 use crate::binding::{Meaning, TableId};
 use crate::hir::{
-    Bind, BuiltinId, ConstId, Entry, Expr, ExprId, ExprKind, FreshVar, JavaNative, Lambda, LetDef,
-    LetGroup, Literal, LocalSlot, NameTable, OpId, PathEl, Reference, Temporal, VarId,
+    Bind, BuiltinId, ChildScope, ConstId, Entry, Expr, ExprId, ExprKind, FreshVar, JavaNative,
+    Lambda, LetDef, LetGroup, Literal, LocalSlot, NameTable, OpId, PathEl, Reference, Temporal,
+    VarId,
 };
 use crate::order::Interner;
 use crate::overrides::{
@@ -478,6 +479,12 @@ enum LocalEntry {
     /// A LET-instantiated Java operator no engine computes, refused only where referenced so
     /// unused bindings pulled in by `LET I == INSTANCE Mod` do not trip startup reachability
     LetRefused(Arc<str>),
+}
+
+/// An operator parameter can itself be applied without known operand arities.
+enum Argument {
+    Known(u32),
+    Infer,
 }
 
 /// One frame of names
@@ -963,99 +970,124 @@ impl<'a> Resolver<'a> {
 
     /// An argument for a parameter of arity `arity`: an operator when it is positive
     fn arg(&mut self, a: &Ast, arity: u32) -> Expr {
-        if arity == 0 {
+        self.argument(a, Argument::Known(arity))
+    }
+
+    fn argument(&mut self, a: &Ast, expected: Argument) -> Expr {
+        if let Argument::Known(0) = expected {
             return self.expr(a);
         }
-        match a {
-            // a parameterized instance passes its own operator `n` as `LAMBDA a : n(x, a)`
+        let n = match a {
+            // A parameterized instance passes its own operator as a synthetic lambda.
             Ast::Lambda(ps, body)
-                if let Ast::Apply(n, _) = &**body
+                if matches!(expected, Argument::Known(_))
+                    && let Ast::Apply(n, _) = &**body
                     && ps.iter().all(|p| {
                         p.strip_prefix(n.as_str())
                             .is_some_and(|p| p.starts_with("!/"))
                     })
                     && self.g.references.occurrence(n) == Ok(Occurrence::Undefined) =>
             {
-                undefined(n)
+                return undefined(n);
             }
-            Ast::Lambda(ps, body) => self.lambda(ps, body),
-            Ast::Ident(n) => {
-                if let Some((slot, e)) = self.lookup(n) {
-                    if self.passes_undefined(n, &e) {
-                        return undefined(n);
-                    }
-                    return match e {
-                        LocalEntry::LetNative { refusal, .. } | LocalEntry::LetRefused(refusal) => {
-                            mk(ExprKind::Unsupported(refusal))
-                        }
-                        _ => Expr::with_reference(ExprKind::Local(slot), Reference::direct()),
-                    };
+            Ast::Lambda(ps, body) => return self.lambda(ps, body),
+            Ast::Ident(n) => n,
+            _ => return self.expr(a),
+        };
+        if let Some((slot, entry)) = self.lookup(n) {
+            if self.passes_undefined(n, &entry) {
+                return undefined(n);
+            }
+            return match entry {
+                LocalEntry::LetNative { refusal, .. } | LocalEntry::LetRefused(refusal) => {
+                    mk(ExprKind::Unsupported(refusal))
                 }
-                let body_expr = |body| {
-                    mk(ExprKind::Lambda(Arc::new(Lambda {
-                        params: arity,
-                        literal_body: false,
-                        body,
-                    })))
+                LocalEntry::Val if matches!(expected, Argument::Infer) => self.expr(a),
+                LocalEntry::LetDef { arities, .. }
+                    if matches!(expected, Argument::Infer) && arities.is_empty() =>
+                {
+                    self.expr(a)
+                }
+                _ => Expr::with_reference(ExprKind::Local(slot), Reference::direct()),
+            };
+        }
+        let found = match self.found(n) {
+            Ok(Occurrence::Undefined) if matches!(expected, Argument::Known(_)) => {
+                return undefined(n);
+            }
+            Ok(found) => found,
+            Err(refused) => return refused,
+        };
+        let target = match self.target(n, found) {
+            Ok(target) => target,
+            Err(refused) => return refused,
+        };
+        let arity = match expected {
+            Argument::Known(k) => k,
+            Argument::Infer => {
+                // A cfg value hides the declaration, but not its written arity.
+                let declared = match target {
+                    Some(Target::Value(_)) => self.global(n).ok().flatten(),
+                    other => other,
                 };
-                let args = || {
-                    (0..arity)
-                        .map(|idx| {
-                            Expr::with_reference(
-                                ExprKind::Local(LocalSlot { depth: 0, idx }),
-                                Reference::direct(),
-                            )
-                        })
-                        .collect()
-                };
-                let found = match self.found(n) {
-                    // an undefined operator fails where a callee applies it, not here
-                    Ok(Occurrence::Undefined) => return undefined(n),
-                    Ok(found) => found,
+                match declared {
+                    Some(Target::Operator(id)) if !self.params_of(id).is_empty() => {
+                        self.params_of(id).len() as u32
+                    }
+                    Some(Target::Native(_, k) | Target::Table { arity: k, .. }) if k > 0 => {
+                        k as u32
+                    }
+                    _ => return self.expr(a),
+                }
+            }
+        };
+        let args = || {
+            (0..arity)
+                .map(|idx| {
+                    Expr::with_reference(
+                        ExprKind::Local(LocalSlot { depth: 0, idx }),
+                        Reference::direct(),
+                    )
+                })
+                .collect()
+        };
+        let body = match target {
+            Some(Target::Value(_)) => {
+                return unsupported(format!(
+                    "the operator constant {n}, which the cfg gives a value"
+                ));
+            }
+            Some(Target::Operator(id)) => {
+                let here = match self.op_here(id, n) {
+                    Ok(h) => h,
                     Err(refused) => return refused,
                 };
-                match self.target(n, found) {
-                    Err(why) => return why,
-                    Ok(Some(Target::Value(_))) => {
-                        return unsupported(format!(
-                            "the operator constant {n}, which the cfg gives a value"
-                        ));
-                    }
-                    Ok(Some(Target::Operator(id))) => {
-                        let here = match self.op_here(id, n) {
-                            Ok(h) => h,
-                            Err(refused) => return refused,
-                        };
-                        let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
-                        if rebound && self.params_of(id).iter().all(|&a| a == 0) {
-                            let call = Expr::with_reference(
-                                ExprKind::Call(here, args()),
-                                Reference {
-                                    entry: entry_for(self.op_wrapped(id), true, n.origin()),
-                                    synthetic_args: 0,
-                                },
-                            );
-                            return body_expr(call);
-                        }
-                        return mk(ExprKind::OpRef(here));
-                    }
-                    Ok(Some(Target::Native(bi, k))) if k == arity as usize => {
-                        return body_expr(mk(ExprKind::Builtin(bi, args())));
-                    }
-                    Ok(Some(Target::Table {
-                        value, arity: k, ..
-                    })) if k == arity as usize => {
-                        return body_expr(mk(ExprKind::App(
-                            Box::new(mk(ExprKind::Const(value))),
-                            vec![mk(ExprKind::Tuple(args()))],
-                        )));
-                    }
-                    _ => {}
+                let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
+                if !rebound || !self.params_of(id).iter().all(|&a| a == 0) {
+                    return mk(ExprKind::OpRef(here));
                 }
-                unsupported(format!("the operator argument {n}"))
+                Expr::with_reference(
+                    ExprKind::Call(here, args()),
+                    Reference {
+                        entry: entry_for(self.op_wrapped(id), true, n.origin()),
+                        synthetic_args: 0,
+                    },
+                )
             }
-            other => self.expr(other),
-        }
+            Some(Target::Native(bi, k)) if k == arity as usize => mk(ExprKind::Builtin(bi, args())),
+            Some(Target::Table {
+                value, arity: k, ..
+            }) if k == arity as usize => mk(ExprKind::App(
+                Box::new(mk(ExprKind::Const(value))),
+                vec![mk(ExprKind::Tuple(args()))],
+            )),
+            _ => return unsupported(format!("the operator argument {n}")),
+        };
+        mk(ExprKind::Lambda(Arc::new(Lambda {
+            params: arity,
+            literal_body: false,
+            body,
+        })))
     }
 
     fn lambda(&mut self, ps: &[String], body: &Ast) -> Expr {
@@ -1204,7 +1236,10 @@ impl<'a> Resolver<'a> {
                     ));
                 }
                 _ => {
-                    let args = args.iter().map(|a| self.arg_guess(a)).collect();
+                    let args = args
+                        .iter()
+                        .map(|a| self.argument(a, Argument::Infer))
+                        .collect();
                     let reference = Reference {
                         entry: Entry::Direct,
                         synthetic_args: name.synthetic_args(),
@@ -1230,7 +1265,10 @@ impl<'a> Resolver<'a> {
                 if !args.is_empty() {
                     let saved_hit = self.hit_replace.replace(false);
                     let saved_refused = self.refused.take();
-                    let operands = args.iter().map(|a| self.arg_guess(a)).collect();
+                    let operands = args
+                        .iter()
+                        .map(|a| self.argument(a, Argument::Infer))
+                        .collect();
                     self.hit_replace.set(saved_hit);
                     self.refused = saved_refused;
                     out.level_body = Some(Box::new(mk(ExprKind::Tuple(operands))));
@@ -1262,7 +1300,9 @@ impl<'a> Resolver<'a> {
                         .map(|(a, &k)| self.arg(a, k))
                         .collect()
                 } else {
-                    args.iter().map(|a| self.arg_guess(a)).collect()
+                    args.iter()
+                        .map(|a| self.argument(a, Argument::Infer))
+                        .collect()
                 };
                 self.hit_replace.set(saved_hit);
                 self.refused = saved_refused;
@@ -1327,60 +1367,6 @@ impl<'a> Resolver<'a> {
         mark_var(unsupported(format!(
             "the operator {name}, which no loaded definition defines"
         )))
-    }
-
-    /// An argument of an operator parameter, whose own parameters' arities are not known: an
-    /// operator when it names one or is a LAMBDA
-    fn arg_guess(&mut self, a: &Ast) -> Expr {
-        match a {
-            Ast::Lambda(ps, body) => self.lambda(ps, body),
-            Ast::Ident(n) => {
-                match self.lookup(n) {
-                    Some((_, e)) if self.passes_undefined(n, &e) => return undefined(n),
-                    Some((slot, LocalEntry::OpParam)) => {
-                        return Expr::with_reference(ExprKind::Local(slot), Reference::direct());
-                    }
-                    Some((slot, LocalEntry::LetDef { arities, .. })) if !arities.is_empty() => {
-                        return Expr::with_reference(ExprKind::Local(slot), Reference::direct());
-                    }
-                    Some((
-                        _,
-                        LocalEntry::LetNative { refusal, .. } | LocalEntry::LetRefused(refusal),
-                    )) => {
-                        return mk(ExprKind::Unsupported(refusal));
-                    }
-                    _ => {}
-                }
-                if self.lookup(n).is_none() {
-                    let found = match self.found(n) {
-                        Ok(found) => found,
-                        Err(refused) => return refused,
-                    };
-                    match self.target(n, found) {
-                        Ok(Some(Target::Operator(id))) if !self.params_of(id).is_empty() => {
-                            return self.arg(a, self.params_of(id).len() as u32);
-                        }
-                        Ok(Some(Target::Native(_, k))) if k > 0 => return self.arg(a, k as u32),
-                        Ok(Some(Target::Table { arity, .. })) if arity > 0 => {
-                            return self.arg(a, arity as u32);
-                        }
-                        Ok(Some(Target::Value(_))) => match self.global(n) {
-                            Ok(Some(Target::Operator(id))) if !self.params_of(id).is_empty() => {
-                                return self.arg(a, self.params_of(id).len() as u32);
-                            }
-                            Ok(Some(Target::Native(_, k))) if k > 0 => {
-                                return self.arg(a, k as u32);
-                            }
-                            _ => {}
-                        },
-                        Ok(_) => {}
-                        Err(refused) => return refused,
-                    }
-                }
-                self.expr(a)
-            }
-            _ => self.expr(a),
-        }
     }
 
     fn bound(&mut self, b: &Bound) -> Bind {
@@ -1621,36 +1607,43 @@ impl<'a> Resolver<'a> {
     }
 
     fn bin_op(&mut self, op: &str, x: &Ast, y: &Ast) -> Option<Expr> {
-        let is_known = matches!(op, "=" | "#" | "\\in" | "\\notin" | "=>" | "<=>" | "\\cdot")
-            || BuiltinId::infix(op).is_some();
-        if !is_known {
-            return None;
-        }
-        let (x, y) = (self.b(x), self.b(y));
-        Some(match op {
-            "=" => mk(ExprKind::Eq(x, y)),
-            "#" => mk(ExprKind::Neq(x, y)),
-            "\\in" | "\\notin" if is_env_domain(&y) => {
-                let has = mk(ExprKind::Builtin(
-                    BuiltinId::Java(JavaNative::IoEnvHas),
-                    vec![*x],
-                ));
-                if op == "\\in" {
-                    has
+        // An unknown operator must leave its operands unresolved.
+        let binary: fn(Box<Expr>, Box<Expr>) -> ExprKind = match op {
+            "=" => ExprKind::Eq,
+            "#" => ExprKind::Neq,
+            "=>" => ExprKind::Implies,
+            "<=>" => ExprKind::Equiv,
+            "\\cdot" => ExprKind::Compose,
+            "\\in" | "\\notin" => {
+                let (x, y) = (self.expr(x), self.expr(y));
+                let positive = op == "\\in";
+                return Some(if is_env_domain(&y) {
+                    let has = mk(ExprKind::Builtin(
+                        BuiltinId::Java(JavaNative::IoEnvHas),
+                        vec![x],
+                    ));
+                    if positive {
+                        has
+                    } else {
+                        mk(ExprKind::Not(Box::new(has)))
+                    }
                 } else {
-                    mk(ExprKind::Not(Box::new(has)))
-                }
+                    let membership = if positive {
+                        ExprKind::In
+                    } else {
+                        ExprKind::NotIn
+                    };
+                    mk(membership(Box::new(x), Box::new(y)))
+                });
             }
-            "\\in" => mk(ExprKind::In(x, y)),
-            "\\notin" => mk(ExprKind::NotIn(x, y)),
-            "=>" => mk(ExprKind::Implies(x, y)),
-            "<=>" => mk(ExprKind::Equiv(x, y)),
-            "\\cdot" => mk(ExprKind::Compose(x, y)),
-            op => mk(ExprKind::Builtin(
-                BuiltinId::infix(op).expect("checked above"),
-                vec![*x, *y],
-            )),
-        })
+            _ => {
+                return Some(mk(ExprKind::Builtin(
+                    BuiltinId::infix(op)?,
+                    vec![self.expr(x), self.expr(y)],
+                )));
+            }
+        };
+        Some(mk(binary(self.b(x), self.b(y))))
     }
 
     fn let_in(&mut self, defs: &[Arc<Def>], body: &Ast) -> Expr {
@@ -1858,60 +1851,20 @@ pub fn read_once(body: &Expr, params: &[u32]) -> Vec<bool> {
 /// Adds to `reads` the reads `e` makes of the parameters of the frame `depth` frames out, two
 /// for each read where `again` (one that may be evaluated more than once)
 fn count_reads(e: &Expr, depth: u32, again: bool, reads: &mut [u8]) {
-    let read = |s: &LocalSlot, reads: &mut [u8]| {
-        if s.depth == depth
-            && let Some(n) = reads.get_mut(s.idx as usize)
-        {
-            *n = n.saturating_add(if again { 2 } else { 1 });
-        }
-    };
-    match &e.kind {
-        ExprKind::Local(s) => read(s, reads),
-        ExprKind::CallLocal(s, args) => {
-            read(s, reads);
-            args.iter()
-                .for_each(|a| count_reads(a, depth, again, reads));
-        }
-        ExprKind::Let(g, body) => {
-            for d in &g.defs {
-                let params = u32::from(!d.params.is_empty());
-                count_reads(&d.body, depth + 1 + params, true, reads);
-            }
-            count_reads(body, depth + 1, again, reads);
-        }
-        ExprKind::Quant(_, bs, body)
-        | ExprKind::FuncCons(bs, body)
-        | ExprKind::SetMap(body, bs) => {
-            for (k, b) in bs.iter().enumerate() {
-                count_reads(&b.set, depth, again || k > 0, reads);
-            }
-            count_reads(body, depth + bs.len() as u32, true, reads);
-        }
-        ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
-            count_reads(&b.set, depth, again, reads);
-            count_reads(body, depth + 1, true, reads);
-        }
-        ExprKind::Lambda(l) => count_reads(&l.body, depth + 1, true, reads),
-        ExprKind::Except(f, ups) => {
-            count_reads(f, depth, again, reads);
-            for (path, x) in ups {
-                for el in path {
-                    if let PathEl::Idx(ix) = el {
-                        ix.iter().for_each(|i| count_reads(i, depth, again, reads));
-                    }
-                }
-                count_reads(x, depth + 1, again, reads);
-            }
-        }
-        ExprKind::Enabled(_)
-        | ExprKind::SquareAct(..)
-        | ExprKind::AngleAct(..)
-        | ExprKind::Compose(..)
-        | ExprKind::Temporal(..) => {
-            e.each_child(&mut |c| count_reads(c, depth, true, reads));
-        }
-        _ => e.each_child(&mut |c| count_reads(c, depth, again, reads)),
+    if let ExprKind::Local(s) | ExprKind::CallLocal(s, _) = &e.kind
+        && s.depth == depth
+        && let Some(n) = reads.get_mut(s.idx as usize)
+    {
+        *n = n.saturating_add(if again { 2 } else { 1 });
     }
+    e.kind.scoped_children(|child, scope| {
+        count_reads(
+            child,
+            depth + scope.frames(),
+            again || matches!(scope, ChildScope::Repeated(_)),
+            reads,
+        );
+    });
 }
 
 impl LetDef {
@@ -1925,7 +1878,6 @@ impl LetDef {
 /// inside `e`, so its value can differ between two evaluations in one frame. `depth` counts
 /// the frames `e` opened around the point reached
 fn reads_beyond_values(e: &Expr, depth: u32, stable: &dyn Fn(LocalSlot) -> bool) -> bool {
-    let reads_beyond_values = |e: &Expr, depth| reads_beyond_values(e, depth, stable);
     match &e.kind {
         ExprKind::Primed(_)
         | ExprKind::Fresh(_)
@@ -1954,34 +1906,11 @@ fn reads_beyond_values(e: &Expr, depth: u32, stable: &dyn Fn(LocalSlot) -> bool)
         ExprKind::CallLocal(s, _) if s.depth >= depth => true,
         // a global operator's level is not known here
         ExprKind::Call(..) | ExprKind::OpRef(_) => true,
-        ExprKind::Let(g, body) => {
-            g.defs.iter().any(|d| {
-                let params = u32::from(!d.params.is_empty());
-                reads_beyond_values(&d.body, depth + 1 + params)
-            }) || reads_beyond_values(body, depth + 1)
-        }
-        ExprKind::Quant(_, bs, body)
-        | ExprKind::FuncCons(bs, body)
-        | ExprKind::SetMap(body, bs) => {
-            bs.iter().any(|b| reads_beyond_values(&b.set, depth))
-                || reads_beyond_values(body, depth + bs.len() as u32)
-        }
-        ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
-            reads_beyond_values(&b.set, depth) || reads_beyond_values(body, depth + 1)
-        }
-        ExprKind::Lambda(l) => reads_beyond_values(&l.body, depth + 1),
-        ExprKind::Except(f, ups) => {
-            reads_beyond_values(f, depth)
-                || ups.iter().any(|(path, e)| {
-                    path.iter().any(|el| match el {
-                        PathEl::Idx(ix) => ix.iter().any(|x| reads_beyond_values(x, depth)),
-                        PathEl::Field(_) => false,
-                    }) || reads_beyond_values(e, depth + 1)
-                })
-        }
         _ => {
             let mut any = false;
-            e.each_child(&mut |c| any |= reads_beyond_values(c, depth));
+            e.kind.scoped_children(|child, scope| {
+                any = any || reads_beyond_values(child, depth + scope.frames(), stable);
+            });
             any
         }
     }

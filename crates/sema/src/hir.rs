@@ -985,195 +985,132 @@ pub enum ExprKind {
     Temporal(Temporal, Vec<Expr>),
 }
 
-impl ExprKind {
-    /// Calls `f` on each direct subexpression
-    pub fn each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
-        let bind = |b: &'a Bind, f: &mut dyn FnMut(&'a Expr)| f(&b.set);
+/// Extra local frames around a child, and whether the parent can evaluate it repeatedly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildScope {
+    Once(u32),
+    Repeated(u32),
+}
+
+impl ChildScope {
+    pub(crate) fn frames(self) -> u32 {
         match self {
-            ExprKind::Lit(_)
-            | ExprKind::Const(_)
-            | ExprKind::EvalError(_)
-            | ExprKind::Unsupported(_)
-            | ExprKind::Local(_)
-            | ExprKind::Var(_)
-            | ExprKind::Primed(_)
-            | ExprKind::OpRef(_) => {}
-            ExprKind::Lambda(l) => f(&l.body),
-            ExprKind::Fresh(v) => f(&v.sub),
-            ExprKind::Prime(x)
-            | ExprKind::Label(x)
-            | ExprKind::Not(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Unchanged(x)
-            | ExprKind::Enabled(x) => f(x),
-            ExprKind::Call(_, xs)
-            | ExprKind::CallLocal(_, xs)
-            | ExprKind::Builtin(_, xs)
-            | ExprKind::And(xs)
-            | ExprKind::Or(xs)
-            | ExprKind::SetEnum(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Product(xs)
-            | ExprKind::Temporal(_, xs) => xs.iter().for_each(f),
-            ExprKind::Implies(a, b)
-            | ExprKind::Equiv(a, b)
-            | ExprKind::Eq(a, b)
-            | ExprKind::Neq(a, b)
-            | ExprKind::In(a, b)
-            | ExprKind::NotIn(a, b)
-            | ExprKind::FuncSet(a, b)
-            | ExprKind::SquareAct(a, b)
-            | ExprKind::AngleAct(a, b)
-            | ExprKind::Compose(a, b) => {
-                f(a);
-                f(b);
-            }
-            ExprKind::If(c, a, b) => {
-                f(c);
-                f(a);
-                f(b);
-            }
-            ExprKind::Case(arms, other) => {
-                for (p, e) in arms {
-                    f(p);
-                    f(e);
-                }
-                if let Some(o) = other {
-                    f(o);
-                }
-            }
-            ExprKind::Let(g, body) => {
-                for d in &g.defs {
-                    f(&d.body);
-                }
-                f(body);
-            }
-            ExprKind::Quant(_, bs, body)
-            | ExprKind::FuncCons(bs, body)
-            | ExprKind::SetMap(body, bs) => {
-                for b in bs {
-                    bind(b, f);
-                }
-                f(body);
-            }
-            ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
-                bind(b, f);
-                f(body);
-            }
-            ExprKind::Record(fs) | ExprKind::RecordSet(fs) => fs.iter().for_each(|(_, e)| f(e)),
-            ExprKind::Except(g, ups) => {
-                f(g);
-                for (path, e) in ups {
-                    for el in path {
-                        if let PathEl::Idx(ix) = el {
-                            ix.iter().for_each(&mut *f);
-                        }
-                    }
-                    f(e);
-                }
-            }
-            ExprKind::App(g, args) => {
-                f(g);
-                args.iter().for_each(f);
-            }
+            Self::Once(n) | Self::Repeated(n) => n,
         }
     }
+}
 
-    /// Calls `f` on each direct subexpression mutably; the body of a LAMBDA another node
-    /// shares is left as it is
-    pub fn each_child_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
-        match self {
-            ExprKind::Lit(_)
-            | ExprKind::Const(_)
-            | ExprKind::EvalError(_)
-            | ExprKind::Unsupported(_)
-            | ExprKind::Local(_)
-            | ExprKind::Var(_)
-            | ExprKind::Primed(_)
-            | ExprKind::OpRef(_) => {}
-            ExprKind::Lambda(l) => {
-                if let Some(l) = Arc::get_mut(l) {
-                    f(&mut l.body);
+// Keep evaluation order and binder depth in one exhaustive match. Only the
+// borrow and access to a potentially shared lambda differ between walks.
+macro_rules! visit_children {
+    ($kind:expr, $visit:ident, $lambda:expr $(, $mut:ident)?) => {{
+        use ChildScope::{Once, Repeated};
+        use ExprKind::*;
+        match $kind {
+            Lit(_) | Const(_) | EvalError(_) | Unsupported(_) | Local(_) | Var(_)
+            | Primed(_) | OpRef(_) => {}
+            Lambda(l) => {
+                if let Some(l) = ($lambda)(l) {
+                    $visit(& $($mut)? l.body, Repeated(1));
                 }
             }
-            ExprKind::Fresh(v) => f(&mut v.sub),
-            ExprKind::Prime(x)
-            | ExprKind::Label(x)
-            | ExprKind::Not(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Unchanged(x)
-            | ExprKind::Enabled(x) => f(x),
-            ExprKind::Call(_, xs)
-            | ExprKind::CallLocal(_, xs)
-            | ExprKind::Builtin(_, xs)
-            | ExprKind::And(xs)
-            | ExprKind::Or(xs)
-            | ExprKind::SetEnum(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Product(xs)
-            | ExprKind::Temporal(_, xs) => xs.iter_mut().for_each(f),
-            ExprKind::Implies(a, b)
-            | ExprKind::Equiv(a, b)
-            | ExprKind::Eq(a, b)
-            | ExprKind::Neq(a, b)
-            | ExprKind::In(a, b)
-            | ExprKind::NotIn(a, b)
-            | ExprKind::FuncSet(a, b)
-            | ExprKind::SquareAct(a, b)
-            | ExprKind::AngleAct(a, b)
-            | ExprKind::Compose(a, b) => {
-                f(a);
-                f(b);
+            Fresh(v) => $visit(& $($mut)? v.sub, Once(0)),
+            Prime(x) | Label(x) | Not(x) | Field(x, _) | Unchanged(x) => $visit(x, Once(0)),
+            Enabled(x) => $visit(x, Repeated(0)),
+            Call(_, xs) | CallLocal(_, xs) | Builtin(_, xs) | And(xs) | Or(xs)
+            | SetEnum(xs) | Tuple(xs) | Product(xs) => {
+                for x in xs {
+                    $visit(x, Once(0));
+                }
             }
-            ExprKind::If(c, a, b) => {
-                f(c);
-                f(a);
-                f(b);
+            Temporal(_, xs) => {
+                for x in xs {
+                    $visit(x, Repeated(0));
+                }
             }
-            ExprKind::Case(arms, other) => {
+            Implies(a, b) | Equiv(a, b) | Eq(a, b) | Neq(a, b) | In(a, b)
+            | NotIn(a, b) | FuncSet(a, b) => {
+                $visit(a, Once(0));
+                $visit(b, Once(0));
+            }
+            SquareAct(a, b) | AngleAct(a, b) | Compose(a, b) => {
+                $visit(a, Repeated(0));
+                $visit(b, Repeated(0));
+            }
+            If(c, a, b) => {
+                $visit(c, Once(0));
+                $visit(a, Once(0));
+                $visit(b, Once(0));
+            }
+            Case(arms, other) => {
                 for (p, e) in arms {
-                    f(p);
-                    f(e);
+                    $visit(p, Once(0));
+                    $visit(e, Once(0));
                 }
                 if let Some(o) = other {
-                    f(o);
+                    $visit(o, Once(0));
                 }
             }
-            ExprKind::Let(g, body) => {
-                for d in &mut g.defs {
-                    f(&mut d.body);
+            Let(g, body) => {
+                for d in & $($mut)? g.defs {
+                    $visit(& $($mut)? d.body, Repeated(1 + u32::from(!d.params.is_empty())));
                 }
-                f(body);
+                $visit(body, Once(1));
             }
-            ExprKind::Quant(_, bs, body)
-            | ExprKind::FuncCons(bs, body)
-            | ExprKind::SetMap(body, bs) => {
-                for b in bs {
-                    f(&mut b.set);
+            Quant(_, bs, body) | FuncCons(bs, body) | SetMap(body, bs) => {
+                // Domains see the outer scope. Later domains can be read again.
+                let frames = bs.len() as u32;
+                for (i, b) in bs.into_iter().enumerate() {
+                    $visit(& $($mut)? b.set, if i == 0 { Once(0) } else { Repeated(0) });
                 }
-                f(body);
+                $visit(body, Repeated(frames));
             }
-            ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
-                f(&mut b.set);
-                f(body);
+            Choose(b, body) | SetFilter(b, body) => {
+                $visit(& $($mut)? b.set, Once(0));
+                $visit(body, Repeated(1));
             }
-            ExprKind::Record(fs) | ExprKind::RecordSet(fs) => fs.iter_mut().for_each(|(_, e)| f(e)),
-            ExprKind::Except(g, ups) => {
-                f(g);
-                for (path, e) in ups {
+            Record(fs) | RecordSet(fs) => {
+                for (_, e) in fs {
+                    $visit(e, Once(0));
+                }
+            }
+            Except(g, updates) => {
+                $visit(g, Once(0));
+                for (path, e) in updates {
                     for el in path {
-                        if let PathEl::Idx(ix) = el {
-                            ix.iter_mut().for_each(&mut *f);
+                        if let PathEl::Idx(indices) = el {
+                            for i in indices {
+                                $visit(i, Once(0));
+                            }
                         }
                     }
-                    f(e);
+                    $visit(e, Once(1));
                 }
             }
-            ExprKind::App(g, args) => {
-                f(g);
-                args.iter_mut().for_each(f);
+            App(g, args) => {
+                $visit(g, Once(0));
+                for arg in args {
+                    $visit(arg, Once(0));
+                }
             }
         }
+    }};
+}
+
+impl ExprKind {
+    pub(crate) fn scoped_children<'a>(&'a self, mut visit: impl FnMut(&'a Expr, ChildScope)) {
+        visit_children!(self, visit, Some);
+    }
+
+    /// Calls `f` on each direct subexpression
+    pub fn each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
+        self.scoped_children(|child, _| f(child));
+    }
+
+    /// Calls `f` on each direct subexpression mutably. Shared lambda bodies stay untouched.
+    pub fn each_child_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        let mut visit = |child: &mut Expr, _| f(child);
+        visit_children!(self, visit, Arc::get_mut, mut);
     }
 }
 
@@ -1301,6 +1238,48 @@ impl std::ops::IndexMut<OpId> for Ops {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn except_indices_stay_outside_the_update_frame() {
+        let base = Expr::bool(true);
+        let index = Expr::bool(false);
+        let update = Expr::bool(true);
+        let ids = [base.id(), index.id(), update.id()];
+        let path = vec![PathEl::Idx(vec![index])];
+        let mut e = Expr::new(ExprKind::Except(Box::new(base), vec![(path, update)]));
+        let mut scoped = Vec::new();
+        e.kind
+            .scoped_children(|child, scope| scoped.push((child.id(), scope)));
+        assert_eq!(
+            scoped,
+            [
+                (ids[0], ChildScope::Once(0)),
+                (ids[1], ChildScope::Once(0)),
+                (ids[2], ChildScope::Once(1)),
+            ]
+        );
+        let mut visited = Vec::new();
+        e.each_child_mut(&mut |child| visited.push(child.id()));
+        assert_eq!(visited, ids);
+    }
+
+    #[test]
+    fn shared_lambda_bodies_are_read_but_only_unique_ones_are_mutated() {
+        let lambda = Arc::new(Lambda {
+            params: 1,
+            literal_body: true,
+            body: Expr::bool(true),
+        });
+        let id = lambda.body.id();
+        let mut e = Expr::new(ExprKind::Lambda(Arc::clone(&lambda)));
+        let mut seen = Vec::new();
+        e.each_child(&mut |c| seen.push(c.id()));
+        assert_eq!(seen, [id]);
+        e.each_child_mut(&mut |_| panic!("shared lambda"));
+        drop(lambda);
+        e.each_child_mut(&mut |c| seen.push(c.id()));
+        assert_eq!(seen, [id, id]);
+    }
 
     #[test]
     fn nodes_stated_alike_keep_distinct_ids() {

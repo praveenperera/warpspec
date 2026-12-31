@@ -64,29 +64,27 @@ pub const MAX_SPLIT_DEPTH: u32 = 64;
 /// rather than once at startup. The caller makes sure `name` names that operator, not a
 /// definition of the spec's own
 pub fn java_min_level(name: &str) -> Option<Level> {
-    match name {
-        // tla2tools' `TLCGetSet.TLCGet`, `TLCExt.Trace`, `TLCExt.CounterExample`,
-        // `_Possible.counts` (`_Counts`), and CommunityModules' `IOUtils` operators that start a process
-        "TLCGet" | "Trace" | "CounterExample" | "_Counts" | "IOExec" | "IOEnvExec"
-        | "IOExecTemplate" | "IOEnvExecTemplate" => Some(Level::State),
-        // `TLCExt.PickSuccessor`
-        "PickSuccessor" => Some(Level::Action),
-        _ => None,
-    }
+    java_level(name).map(|(_, level)| level)
 }
 
-/// [`java_min_level`] of the operator `name` of the module `module`, where that is one of
-/// the modules TLC implements such operators of in Java
-pub fn java_min_level_in(module: &str, name: &str) -> Option<Level> {
-    match (module, name) {
-        ("TLC", "TLCGet")
-        | ("TLCExt", "Trace" | "CounterExample" | "PickSuccessor")
-        | ("_Possible", "_Counts")
-        | ("IOUtils", "IOExec" | "IOEnvExec" | "IOExecTemplate" | "IOEnvExecTemplate") => {
-            java_min_level(name)
+/// The module and minimum level of each nonconstant Java operator.
+fn java_level(name: &str) -> Option<(&'static str, Level)> {
+    Some(match name {
+        "TLCGet" => ("TLC", Level::State),
+        "Trace" | "CounterExample" => ("TLCExt", Level::State),
+        "PickSuccessor" => ("TLCExt", Level::Action),
+        "_Counts" => ("_Possible", Level::State),
+        "IOExec" | "IOEnvExec" | "IOExecTemplate" | "IOEnvExecTemplate" => {
+            ("IOUtils", Level::State)
         }
-        _ => None,
-    }
+        _ => return None,
+    })
+}
+
+/// [`java_min_level`] restricted to the operator's defining module.
+pub fn java_min_level_in(module: &str, name: &str) -> Option<Level> {
+    let (owner, level) = java_level(name)?;
+    (owner == module).then_some(level)
 }
 
 /// Whether SANY's level of a call of the built-in `bi` leaves out argument `arg`, counted from
@@ -405,57 +403,43 @@ impl<H: LevelHost> LevelWalk<H> {
                 unfold,
             } => {
                 let mut f = Found::at(least);
-                match unfold {
-                    Some(u) if tlc => {
-                        f.join(self.all(&args));
-                        let key = Opened {
-                            key: u.key,
-                            args: Vec::new(),
-                        };
-                        f.join(self.unfold(key, u.body, u.memo));
+                let Some(u) = unfold else {
+                    f.join(self.all(&args));
+                    return f;
+                };
+                let mut key = Opened {
+                    key: u.key,
+                    args: Vec::new(),
+                };
+                // TLC always counts arguments. SANY reads value arguments for the
+                // cache key but only counts them through the body or at recursion.
+                let mut reached = Found::at(Level::Constant);
+                if tlc {
+                    f.join(self.all(&args));
+                } else if u.by_args {
+                    key.args.reserve(args.len());
+                    for a in &args {
+                        let arg = self.node(a);
+                        key.args.push(arg.level);
+                        reached.join(arg);
                     }
-                    Some(u) if u.by_args => {
-                        let mut levels = Vec::with_capacity(args.len());
-                        let mut reached = Found::at(Level::Constant);
-                        for a in &args {
-                            let af = self.node(a);
-                            levels.push(af.level);
-                            reached.join(af);
-                        }
-                        // the body counts the arguments through its parameters only
-                        f.cut = reached.cut;
-                        f.deep = reached.deep;
-                        let key = Opened {
-                            key: u.key,
-                            args: levels,
-                        };
-                        match self.done.get(&key).filter(|_| u.memo) {
-                            Some(&l) => f.join(Found::at(l)),
-                            None => match self.unfold_open(&key) {
-                                // a definition met again inside itself is its arguments, as
-                                // TLC's walk finds the operator bound to a constant there
-                                Some(cut) => {
-                                    f.join(reached);
-                                    f.cut = f.cut.min(cut);
-                                }
-                                None => f.join(self.unfold(key, u.body, u.memo)),
-                            },
-                        }
-                    }
-                    Some(u) => {
-                        let key = Opened {
-                            key: u.key,
-                            args: Vec::new(),
-                        };
-                        match self.unfold_open(&key) {
-                            Some(cut) => {
-                                f.join(self.all(&args));
-                                f.cut = f.cut.min(cut);
-                            }
-                            None => f.join(self.unfold(key, u.body, u.memo)),
-                        }
-                    }
-                    None => f.join(self.all(&args)),
+                    f.cut = reached.cut;
+                    f.deep = reached.deep;
+                }
+
+                // For a lexical call without argument levels, a recursive reference
+                // binds the operator to a constant before consulting any cached body.
+                let deferred = !tlc && !u.by_args;
+                let cached = u.memo.then(|| self.done.get(&key)).flatten();
+                if (deferred || cached.is_none())
+                    && let Some(cut) = self.open.iter().position(|k| k == &key)
+                {
+                    f.join(if deferred { self.all(&args) } else { reached });
+                    f.cut = f.cut.min(cut);
+                } else if let Some(&level) = cached {
+                    f.join(Found::at(level));
+                } else {
+                    f.join(self.unfold(key, u.body, u.memo));
                 }
                 f
             }
@@ -463,23 +447,8 @@ impl<H: LevelHost> LevelWalk<H> {
         }
     }
 
-    /// The depth in [`Self::open`] of the definition `key`, if it is being walked
-    fn unfold_open(&self, key: &Opened<H::Key>) -> Option<usize> {
-        self.open.iter().position(|k| k == key)
-    }
-
+    /// Evaluate a body that is neither cached nor already open.
     fn unfold(&mut self, key: Opened<H::Key>, body: H::Node, memo: bool) -> Found {
-        // a level kept from another scope is no answer for a body read in this one
-        if memo && let Some(&l) = self.done.get(&key) {
-            return Found::at(l);
-        }
-        if let Some(cut) = self.unfold_open(&key) {
-            return Found {
-                level: Level::Constant,
-                cut,
-                deep: false,
-            };
-        }
         if self.open.len() >= MAX_UNFOLD_DEPTH as usize {
             return Found {
                 level: Level::Temporal,
