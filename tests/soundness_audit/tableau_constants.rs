@@ -492,7 +492,7 @@ const FOLDS: &[(&str, &str, &str, Fold)] = &[
         "a call whose body folds to TRUE but whose level bound is temporal",
         "",
         "[](T \\/ <>Bad)",
-        Fold::Refused(255),
+        Fold::InvalidAction,
     ),
     (
         "an eventually TRUE beside an assumption that folds to FALSE",
@@ -510,7 +510,7 @@ const FOLDS: &[(&str, &str, &str, Fold)] = &[
         "a conjunction whose parts fold to TRUE but whose level bound is temporal",
         "",
         "(TRUE /\\ (IF TRUE THEN TRUE ELSE <>(x = 1))) \\/ <>(x = 1)",
-        Fold::Refused(255),
+        Fold::InvalidAction,
     ),
     (
         "a temporal formula passed to an operator as an argument",
@@ -601,6 +601,13 @@ fn folding_temporal_guards_preserves_errors_and_stuttering() {
                     };
                     assert_eq!(code, Some(exit), "{at}: {v}");
                     assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+                    if matches!(outcome, Fold::InvalidAction) {
+                        assert_eq!(
+                            v["error"]["message"],
+                            "Temporal formulas containing actions must be of forms <>[]A or []<>A.",
+                            "{at}: {v}"
+                        );
+                    }
                     for field in [
                         "stats",
                         "stopped_bfs",

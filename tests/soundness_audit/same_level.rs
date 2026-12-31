@@ -337,6 +337,17 @@ B == x # 1
     }
 }
 
+/// Which interpreter run must supply a default check's answer
+#[derive(Clone, Copy)]
+enum Supplier {
+    /// The probe or the check's own run, whichever the default race gives
+    Either,
+    /// Tier 0's probe, whether it ends before or after the compiler declines the spec
+    Probe,
+    /// The check's own run, after the probe stopped at its limit
+    OwnRun,
+}
+
 /// The compiled check cannot build the initial function. Both a cold check and
 /// a check promoted past the tier limit must report Grow, never Mark
 #[test]
@@ -348,27 +359,31 @@ fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
     assert_eq!(jit.status.code(), Some(1), "{}", json(&jit));
     assert_eq!(json(&jit)["error"]["reason"], "unsupported");
     let promote = &[("WARPSPEC_TIER0_MAX_STATES", "0")][..];
-    // Give the probe a head start when checking which path supplied the answer.
-    // The default race still has to give TLC's exact answer in both cache modes.
-    let head_start = &[("WARPSPEC_TIER0_MAX_MS", "30000")][..];
-    for (at, extra, env, how) in [
-        ("default cold race", &["--no-cache"][..], &[][..], None),
-        ("cold", &["--no-cache"], head_start, Some("checked")),
-        ("promoted", &["--no-cache"], promote, Some("fallback")),
+    // a time limit the probe never reaches, so only it can supply the answer
+    let ample_time = &[("WARPSPEC_TIER0_MAX_MS", "30000")][..];
+    for (at, extra, env, supplier) in [
+        (
+            "default cold race",
+            &["--no-cache"][..],
+            &[][..],
+            Supplier::Either,
+        ),
+        ("cold", &["--no-cache"], ample_time, Supplier::Probe),
+        ("promoted", &["--no-cache"], promote, Supplier::OwnRun),
         (
             "promoted at a width too small",
             &["--no-cache", "--no-auto-widen"],
             promote,
-            Some("fallback"),
+            Supplier::OwnRun,
         ),
         (
             "promoted without widening",
             &["--no-cache", "--no-auto-widen", "--seq-words", "16"],
             promote,
-            Some("fallback"),
+            Supplier::OwnRun,
         ),
-        ("default cached race", &[], &[], None),
-        ("cached selection", &[], head_start, Some("checked")),
+        ("default cached race", &[], &[], Supplier::Either),
+        ("cached selection", &[], ample_time, Supplier::Probe),
     ] {
         let out = tier0(&[&base[..], extra].concat())
             .envs(env.iter().copied())
@@ -377,9 +392,20 @@ fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
         let v = json(&out);
         assert_eq!(out.status.code(), Some(12), "{at}: {v}");
         assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
-        if let Some(how) = how {
-            assert_eq!(v["tier0"]["outcome"], how, "{at}: {v}");
-        }
+        let took = (
+            v["speculative"].as_str(),
+            v["tier0"]["outcome"].as_str(),
+            v["tier0"]["fallback_kind"].as_str(),
+        );
+        let finished_first = (Some("tier0"), Some("checked"), None);
+        let declined_first = (Some("tier0"), Some("fallback"), Some("declined"));
+        let own_run = (None, Some("fallback"), Some("declined"));
+        let expected = match supplier {
+            Supplier::Either => &[finished_first, declined_first, own_run][..],
+            Supplier::Probe => &[finished_first, declined_first],
+            Supplier::OwnRun => &[own_run],
+        };
+        assert!(expected.contains(&took), "{at}: {v}");
         assert_eq!(v["violation"]["property"], "A", "{at}: {v}");
         let trace: Vec<(usize, &Value)> = v["trace"]
             .as_array()
