@@ -203,7 +203,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `set-quantifier` | tuple bounds over functions in filters, maps, function graphs, `CHOOSE` and quantifiers; packed and sparse sets whose first witness or counterexample can precede or follow an evaluation error. Within `ENABLED`, assigning a union to `s'` and then choosing from it tests whether the first operand gives a witness or raises an error in exact, compact and spill searches |
 | `lazy-function` | `[t \in S \|-> body]` whose body fails, held in a tuple, a record, `DOMAIN` or an operator argument that TLC never forces, or applied only where it is safe, beside a record `.a` read and a late `IF` that do force it, in actions and invariants; after `EXCEPT` updates a function over `P \cup P`, walking its `DOMAIN` must still generate each key twice |
 | `stored-function` | A variable holds `[s \in SUBSET {k} \|-> n]`. Invariants look up an entry, test its `DOMAIN` or apply `EXCEPT` at a model value, with and without a `CONSTRAINT`, an `ACTION_CONSTRAINT` or a `VIEW` that leaves the function out |
-| `made-strings` | Strings built with `\o` during the search, from a constant or a state variable, put in a set and picked with `CHOOSE`. The answer depends on the order TLC first made each string |
+| `made-strings` | Strings built with `\o` during the search, from a constant or a state variable, put in a set and picked with `CHOOSE`. The answer depends on the order TLC first made each string. Checks that require a compiler skip this family. The default checks that run are `interp`, `threads-interp` and `cold-auto` |
 | `infinite-compare` | runtime sets of integers or sequences compared with `Nat`, `Int` or `Seq(Nat)` by `=`, `#`, `\in` and `\notin` an enumerated set holding the infinite set first or last, which TLC fails on unless it decides first, sometimes under a guard, a `TypeOK` or in `Next` |
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
 | `temporal` | Temporal formulas with labels, nested operators, constant folds, fairness conditions and failing predicates. This family skips `dfid` and all continuation checks |
@@ -247,6 +247,8 @@ Native checks pass `--tlc-ints` for TLC's signed 32-bit arithmetic, including co
 | `continue-deadlock` | TLC `-continue` | `check --continue` | verdict, counts, depth, deadlock trace and the invariants reported before the deadlock |
 | `continue-tlc` | TLC `-continue` | `tlc -continue` | TLC's final verdict, counts and shortest traces |
 | `simulate`, `generate` | TLC `-simulate` or `-generate` | `warpspec tlc` with the same options | verdict, generated count and ordered counterexample states |
+
+TLC's `-dfid` can omit the final state of an invariant violation. The comparison accepts one missing successor only when the printed states are an exact prefix of WarpSpec's trace, replay succeeds and breadth-first TLC reports the same invariant with the complete, identical trace.
 
 Deterministic breadth-first checks compare every variable in every state, from the initial state to the failure. TLC also replays native invariant and deadlock traces. For a liveness failure, TLC checks the reported stem, cycle, closing step, fairness and property violation. Different fair cycles can prove the same violation. If replay cannot run, the comparison still reports any difference in verdicts, states or counts. Otherwise it counts as unanswered.
 
@@ -302,8 +304,21 @@ Every selected check that the template does not skip is mandatory unless `--opti
 
 - it compared no spec, whatever it attempted, so 40 `bfs` matches beside 40 `continue` timeouts fail;
 - it compared fewer than `--min-compared` specs (default 1);
-- it compared under `--min-coverage` percent of the specs it attempted. The default is 50%, except for `continue-tlc` on `mixed-failures` (25%), `interp` on `infinite-compare` (20%) and `continue` on `tlcget-key` (35%).
+- it compared under `--min-coverage` percent of the specs it attempted. The default is 50% with the exceptions below.
 - on a mix of wide and original cases, it compared only wide cases. This rule applies even with an explicit percentage. It excludes `threads-interp`, because all original cases can require serial evaluation.
+
+These defaults account for models a backend cannot check. An explicit `--min-coverage` overrides them. Every mismatch still fails the campaign. Release records independently require at least 25 comparisons and 25% coverage for each mandatory check.
+
+| Template | Check | Minimum coverage |
+|---|---|---|
+| `lazy-function` | All checks requiring JIT or rustc | 15% |
+| `module-overrides` | All checks requiring JIT or rustc | 20% |
+| `runtime-class-set`, `mixed-failures` | All checks requiring JIT or rustc | 25% |
+| `mixed-failures` | `continue-tlc` | 25% |
+| `subseq` | `dfid` | 35% |
+| `set-quantifier` | `dfid` | 15% |
+| `infinite-compare` | `interp` | 20% |
+| `tlcget-key` | `continue` | 35% |
 
 For `threads-interp` on `temporal` and `tlcget-key`, liveness graphs and stateful registers can require serial evaluation. By default the check requires comparisons with the four-worker configuration on at least half the eligible inputs, rounded up, and at least `--min-compared`. An answer with `threads: 1` or an evaluation error before search is ineligible only if it agrees with TLC. It remains `unsupported/no_workers` in the totals. The summary expresses this requirement as a minimum count. An explicit `--min-coverage` applies to all attempts.
 

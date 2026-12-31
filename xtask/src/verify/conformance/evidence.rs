@@ -11,6 +11,14 @@ use crate::verify::traces::{canon_tla, parse_tlc_trace};
 
 type State = BTreeMap<String, String>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PostFailure {
+    False,
+    Failed,
+    Unwitnessed,
+}
+
 /// Evidence from a completed search, in TLC order
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
@@ -19,7 +27,7 @@ pub struct Evidence {
     states: Vec<State>,
     pub(super) prints: Vec<String>,
     post_prints: Vec<String>,
-    pub(crate) postcondition_failure: Option<(String, String)>,
+    pub(crate) postcondition_failure: Option<(String, PostFailure)>,
     pub(super) passed_posts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) unverified_post: Option<String>,
@@ -37,16 +45,23 @@ impl Evidence {
                 .strip_prefix(": The post condition ")
                 .and_then(|s| s.strip_suffix(" cannot be a constant."))
             {
-                return Some((name.to_owned(), "failed".into()));
+                return Some((name.to_owned(), PostFailure::Failed));
+            }
+            if let Some((name, _)) = line
+                .strip_prefix("Error: The _POSSIBLE predicate ")
+                .and_then(|s| s.strip_suffix(" was never witnessed."))
+                .and_then(|s| s.split_once(" at "))
+            {
+                return Some((name.to_owned(), PostFailure::Unwitnessed));
             }
             for (prefix, outcome) in [
-                ("Error: Postcondition ", "false"),
-                ("Error: Evaluating postcondition ", "failed"),
+                ("Error: Postcondition ", PostFailure::False),
+                ("Error: Evaluating postcondition ", PostFailure::Failed),
             ] {
                 if let Some((name, _)) =
                     line.strip_prefix(prefix).and_then(|s| s.split_once(" at "))
                 {
-                    return Some((name.to_owned(), outcome.to_owned()));
+                    return Some((name.to_owned(), outcome));
                 }
             }
             None
@@ -156,20 +171,25 @@ impl Evidence {
                 .as_array()
                 .ok_or("missing postcondition results")?
             {
-                if item["kind"] == "possible" {
-                    continue;
-                }
                 let name = item["name"]
                     .as_str()
+                    .filter(|s| !s.is_empty())
                     .ok_or("missing postcondition name")?
                     .to_owned();
                 match item["outcome"].as_str() {
+                    Some("true") if item["kind"] == "possible" => {}
+                    Some("false") if item["kind"] == "possible" => {
+                        evidence.postcondition_failure = Some((name, PostFailure::Unwitnessed))
+                    }
                     Some("true") => evidence.passed_posts.push(name),
                     Some("refused" | "unknown") => {
                         evidence.unverified_post.get_or_insert(name);
                     }
-                    Some(outcome @ ("false" | "failed")) => {
-                        evidence.postcondition_failure = Some((name, outcome.to_owned()))
+                    Some("false") => {
+                        evidence.postcondition_failure = Some((name, PostFailure::False))
+                    }
+                    Some("failed") => {
+                        evidence.postcondition_failure = Some((name, PostFailure::Failed))
                     }
                     _ => return Err("invalid postcondition outcome".into()),
                 }
@@ -181,6 +201,15 @@ impl Evidence {
     /// Number of states with assignments in the finite counterexample
     pub(crate) fn trace_len(&self) -> usize {
         self.states.len()
+    }
+
+    pub(crate) fn unwitnessed(&self) -> Option<&str> {
+        let (name, outcome) = self.postcondition_failure.as_ref()?;
+        (*outcome == PostFailure::Unwitnessed).then_some(name)
+    }
+
+    pub(crate) fn trace_extends(&self, prefix: &Self) -> bool {
+        self.states.len() == prefix.states.len() + 1 && self.states.starts_with(&prefix.states)
     }
 
     /// Whether the traces took different paths at a depth both reached

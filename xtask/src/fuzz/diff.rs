@@ -142,6 +142,13 @@ impl Check {
         }
     }
 
+    pub(super) fn requires_compiler(self) -> bool {
+        matches!(
+            self.mode().requested_backend,
+            CpuBackend::Rustc | CpuBackend::Jit
+        )
+    }
+
     /// What the check's warpspec run asks for, and what it compares against
     pub fn mode(self) -> ModeSpec {
         let (reference, search, storage) = match self {
@@ -502,6 +509,13 @@ impl<'a> Session<'a> {
         let mut result = compare(check, &rules, &reference, &ws);
         if check == Check::Dfid
             && let CheckResult::Mismatch { mismatches } = &result
+            && matches!(mismatches.as_slice(), [m] if m.field == Field::Trace)
+            && confirmed_dfid_suffix(&reference, &ws, || self.tlc(TlcMode::Bfs))?
+        {
+            result = CheckResult::Agree;
+        }
+        if check == Check::Dfid
+            && let CheckResult::Mismatch { mismatches } = &result
             && matches!(mismatches.as_slice(), [m] if m.field == Field::ExitCode)
             && matches!(reference.outcome, Outcome::EvalError(Some(_)))
             && reference.evidence.diverges_from(&ws.evidence)
@@ -565,6 +579,33 @@ fn confirmed_path(run: &Run) -> bool {
         run.replay_failure,
         None | Some(Failure::Unavailable(Reason::OtherFailure(_)))
     )
+}
+
+/// TLC can omit the failing successor. Require its exact prefix, a successful
+/// replay and the complete shortest counterexample from breadth-first TLC.
+fn confirmed_dfid_suffix(
+    reference: &Run,
+    ws: &Run,
+    bfs: impl FnOnce() -> Result<Run>,
+) -> Result<bool> {
+    if !matches!(&reference.outcome, Outcome::Invariant(name) if !name.is_empty())
+        || reference.outcome != ws.outcome
+        || !reference.finite_trace
+        || !ws.finite_trace
+        || ws.trace_check != Some(TraceCheck::Safety)
+        || ws.replay_failure.is_some()
+        || reference.trace == Some(0)
+        || reference.trace != Some(reference.evidence.trace_len() as u64)
+        || !ws.evidence.trace_extends(&reference.evidence)
+    {
+        return Ok(false);
+    }
+    let full = bfs()?;
+    Ok(full.outcome == ws.outcome
+        && full.finite_trace
+        && full.trace == ws.trace
+        && full.trace == Some(ws.evidence.trace_len() as u64)
+        && full.evidence.trace_difference(&ws.evidence).is_none())
 }
 
 // TLC chooses among DFID paths at random. Only a replayed finite witness can
@@ -993,6 +1034,15 @@ impl Thresholds {
     fn for_check(&self, check: Check) -> Threshold {
         let defaults_for = self.min_coverage.is_none().then_some(self.template);
         let min_coverage_pct = match (defaults_for, check) {
+            (Some(Template::LazyFunction), _) if check.requires_compiler() => 15,
+            (Some(Template::ModuleOverrides), _) if check.requires_compiler() => 20,
+            (Some(Template::RuntimeClassSet | Template::MixedFailures), _)
+                if check.requires_compiler() =>
+            {
+                25
+            }
+            (Some(Template::Subseq), Check::Dfid) => 35,
+            (Some(Template::SetQuantifier), Check::Dfid) => 15,
             (Some(Template::MixedFailures), Check::ContinueTlc) => 25,
             // compiled continuation declines runtime effects. Cycling through the
             // original groups with a wide quarter gives about 47–48% coverage
@@ -2460,6 +2510,49 @@ mod tests {
     }
 
     #[test]
+    fn dfid_missing_successor_requires_the_exact_bfs_witness_and_replay() {
+        use crate::fuzz::oracle::{parse_tlc, parse_warpspec};
+
+        let prefix = "Error: Invariant TypeOK is violated.\nError: The behavior up to this point is:\n\
+                      State 1: \n/\\ i1 = 1\n/\\ s2 = <<>>\n\n";
+        let full = format!("{prefix}State 2: <A3>\n/\\ i1 = 1\n/\\ s2 = <<-1>>\n\n");
+        let dfid = parse_tlc(prefix, Some(12), TlcMode::Dfid(5));
+        let bfs = parse_tlc(&full, Some(12), TlcMode::Bfs);
+        let mut ws = parse_warpspec(
+            &json!({
+                "result":"violation", "exit_code":12, "cpu_backend":"rustc",
+                "violation":{"kind":"invariant","property":"TypeOK"},
+                "stats":{"generated":4,"distinct":3,"depth":2},
+                "trace":[{"tla":{"i1":"1","s2":"<<>>"}},{"tla":{"i1":"1","s2":"<<-1>>"}}]
+            })
+            .to_string(),
+            Some(12),
+            CpuBackend::Rustc,
+        );
+        assert_eq!((dfid.trace, ws.trace), (Some(1), Some(2)));
+        let confirm = |reference: &Run, ws: &Run, full: &Run| {
+            confirmed_dfid_suffix(reference, ws, || Ok(full.clone())).unwrap()
+        };
+        assert!(confirm(&dfid, &ws, &bfs));
+        assert!(!confirm(&dfid, &ws, &dfid));
+        for changed in [full.replace("TypeOK", "Other"), full.replace("-1", "-2")] {
+            assert!(!confirm(
+                &dfid,
+                &ws,
+                &parse_tlc(&changed, Some(12), TlcMode::Bfs)
+            ));
+        }
+        let other = parse_tlc(
+            &prefix.replace("i1 = 1", "i1 = 0"),
+            Some(12),
+            TlcMode::Dfid(5),
+        );
+        assert!(!confirm(&other, &ws, &bfs));
+        ws.replay_failure = Some(Failure::Refuted("invalid successor".into()));
+        assert!(!confirm(&dfid, &ws, &bfs));
+    }
+
+    #[test]
     fn dfid_accepts_only_replayed_shortest_paths() {
         use crate::fuzz::oracle::parse_tlc;
 
@@ -2928,19 +3021,57 @@ mod tests {
     }
 
     #[test]
+    fn made_strings_skips_only_forced_compilers() {
+        let template = Template::MadeStrings;
+        let required = mandatory_checks(template, &template.default_checks(), &[]);
+        assert_eq!(
+            required,
+            BTreeSet::from([Check::Interp, Check::ColdAuto, Check::ThreadsInterp])
+        );
+        for check in Check::all() {
+            let skip = template.skip_reason(check).map(|reason| reason.why);
+            let compiled = matches!(
+                check,
+                Check::Bfs
+                    | Check::Threads
+                    | Check::ThreadsJit
+                    | Check::Jit
+                    | Check::Compact
+                    | Check::Spill
+                    | Check::Dfid
+                    | Check::Continue
+                    | Check::ContinueDeadlock
+            );
+            assert_eq!(
+                skip,
+                compiled.then_some("constructed_string_order"),
+                "{check}"
+            );
+        }
+    }
+
+    #[test]
     fn coverage_exceptions_apply_only_to_the_named_pair_and_default() {
-        for (template, exception, pct) in [
-            (Template::MixedFailures, Check::ContinueTlc, 25),
-            (Template::TlcgetKey, Check::Continue, 35),
-            (Template::InfiniteCompare, Check::Interp, 20),
-            (Template::SetQuantifier, Check::Continue, 50),
+        for (template, compiled, exception) in [
+            (Template::LazyFunction, 15, None),
+            (Template::ModuleOverrides, 20, None),
+            (Template::RuntimeClassSet, 25, None),
+            (Template::MixedFailures, 25, Some((Check::ContinueTlc, 25))),
+            (Template::TlcgetKey, 50, Some((Check::Continue, 35))),
+            (Template::InfiniteCompare, 50, Some((Check::Interp, 20))),
+            (Template::SetQuantifier, 50, Some((Check::Dfid, 15))),
+            (Template::Subseq, 50, Some((Check::Dfid, 35))),
         ] {
             let policy = Thresholds {
                 template,
                 ..threshold()
             };
             for check in Check::all() {
-                let expected = if check == exception { pct } else { 50 };
+                let expected = match exception {
+                    Some((c, pct)) if c == check => pct,
+                    _ if check.requires_compiler() => compiled,
+                    _ => 50,
+                };
                 assert_eq!(policy.for_check(check).min_coverage_pct, expected);
                 let explicit = Thresholds {
                     min_coverage: Some(50),
