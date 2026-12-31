@@ -6,6 +6,8 @@
 //!
 //! The host runner (warpspec-host) and the CUDA and Metal backends use these modules as they are
 
+#![warn(clippy::fn_params_excessive_bools, clippy::struct_excessive_bools, clippy::match_bool)]
+
 pub mod cset;
 pub mod dense;
 pub mod fp;

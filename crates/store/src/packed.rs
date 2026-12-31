@@ -46,6 +46,36 @@ const fn hdr_bytes(group_words: usize) -> usize {
     group_words.div_ceil(8)
 }
 
+// A one-word state omits the word header, but uses the same byte mask even for zero.
+#[inline(always)]
+fn write_delta(out: &mut Vec<u8>, x: u64) {
+    let at = out.len();
+    out.push(0);
+    if x != 0 {
+        let mut mask = 0;
+        for (i, byte) in x.to_le_bytes().into_iter().enumerate() {
+            if byte != 0 {
+                mask |= 1 << i;
+                out.push(byte);
+            }
+        }
+        out[at] = mask;
+    }
+}
+
+#[inline(always)]
+fn read_delta(data: &[u8], at: &mut usize) -> u64 {
+    let mut mask = data[*at];
+    *at += 1;
+    let mut x = 0;
+    while mask != 0 {
+        x |= u64::from(data[*at]) << (8 * mask.trailing_zeros());
+        mask &= mask - 1;
+        *at += 1;
+    }
+    x
+}
+
 /// Calls `f` with each of the `n` states `d` packs, `w` words each, in order, `buf` holding one
 /// state; the bytes of `d` they took
 #[inline]
@@ -55,16 +85,7 @@ fn decode(d: &[u8], n: u32, w: usize, buf: &mut [u64], mut f: impl FnMut(&[u64])
     let mut at = 0usize;
     if w == 1 {
         for _ in 0..n {
-            let mut bm = d[at];
-            at += 1;
-            let mut x = 0u64;
-            while bm != 0 {
-                let b = bm.trailing_zeros();
-                bm &= bm - 1;
-                x |= (d[at] as u64) << (8 * b);
-                at += 1;
-            }
-            buf[0] ^= x;
+            buf[0] ^= read_delta(d, &mut at);
             f(buf);
         }
         return at;
@@ -80,17 +101,7 @@ fn decode(d: &[u8], n: u32, w: usize, buf: &mut [u64], mut f: impl FnMut(&[u64])
             while hdr != 0 {
                 let i = lo + hdr.trailing_zeros() as usize;
                 hdr &= hdr - 1;
-                let m = d[at];
-                at += 1;
-                let mut x = 0u64;
-                let mut bm = m;
-                while bm != 0 {
-                    let b = bm.trailing_zeros();
-                    bm &= bm - 1;
-                    x |= (d[at] as u64) << (8 * b);
-                    at += 1;
-                }
-                buf[i] ^= x;
+                buf[i] ^= read_delta(d, &mut at);
             }
         }
         f(buf);
@@ -134,19 +145,7 @@ impl Packer {
         let out = &mut self.scratch;
         if self.w == 1 {
             let x = s[0] ^ self.prev[0];
-            let m_at = out.len();
-            out.push(0);
-            if x != 0 {
-                let mut m = 0u8;
-                for b in 0..8 {
-                    let byte = (x >> (8 * b)) as u8;
-                    if byte != 0 {
-                        m |= 1u8 << b;
-                        out.push(byte);
-                    }
-                }
-                out[m_at] = m;
-            }
+            write_delta(out, x);
             self.prev[0] = s[0];
         } else {
             for g in 0..self.w.div_ceil(64) {
@@ -162,17 +161,7 @@ impl Packer {
                         continue;
                     }
                     hdr |= 1u64 << (i - lo);
-                    let m_at = out.len();
-                    out.push(0);
-                    let mut m = 0u8;
-                    for b in 0..8 {
-                        let byte = (x >> (8 * b)) as u8;
-                        if byte != 0 {
-                            m |= 1u8 << b;
-                            out.push(byte);
-                        }
-                    }
-                    out[m_at] = m;
+                    write_delta(out, x);
                 }
                 out[h..h + hb].copy_from_slice(&hdr.to_le_bytes()[..hb]);
             }

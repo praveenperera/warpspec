@@ -741,23 +741,23 @@ pub fn reconstruct_goals<X: Expand>(
     };
     let mut visit = DisplaySearch {
         goals,
-        found: vec![None; goals.len()],
-        done: vec![None; goals.len()],
+        progress: vec![Progress::Open(None); goals.len()],
         keep,
     };
-    match walk(x, limit, &mut visit) {
-        Ok(()) => {}
-        Err(Error::Unreached(total)) => {
-            for done in visit.done.iter_mut().filter(|d| d.is_none()) {
-                *done = Some(Err(Missed::Unreached(total)));
-            }
-        }
+    let exhausted = match walk(x, limit, &mut visit) {
+        Ok(()) => None,
+        Err(Error::Unreached(total)) => Some(total),
         Err(e) => return Err(e),
-    }
+    };
     Ok(visit
-        .done
+        .progress
         .into_iter()
-        .map(|d| d.expect("a finished search settles every goal"))
+        .map(|state| match state {
+            Progress::Done(result) => result,
+            Progress::Open(_) => Err(Missed::Unreached(
+                exhausted.expect("a finished search settles every goal"),
+            )),
+        })
         .collect())
 }
 
@@ -792,11 +792,13 @@ impl Hasher for IdHash {
     }
 }
 
+type KeySet<K> = HashSet<K, BuildHasherDefault<IdHash>>;
+
 /// Visited keys for a display search: 64-bit by default (matching GPU and narrow CPU models)
 /// and promoted to 128-bit only if a wide fingerprint is inserted
 enum Keys {
-    Narrow(HashSet<u64, BuildHasherDefault<IdHash>>),
-    Wide(HashSet<u128, BuildHasherDefault<IdHash>>),
+    Narrow(KeySet<u64>),
+    Wide(KeySet<u128>),
 }
 
 impl Default for Keys {
@@ -813,15 +815,20 @@ impl Keys {
         }
     }
 
+    fn promote(narrow: &mut KeySet<u64>, extra: usize) -> KeySet<u128> {
+        let mut wide =
+            HashSet::with_capacity_and_hasher(narrow.len() + extra, BuildHasherDefault::default());
+        wide.extend(narrow.drain().map(u128::from));
+        wide
+    }
+
     fn insert(&mut self, key: u128) -> bool {
         match self {
             Self::Narrow(set) => {
                 if let Ok(k) = u64::try_from(key) {
                     return set.insert(k);
                 }
-                let mut wide: HashSet<u128, BuildHasherDefault<IdHash>> =
-                    HashSet::with_capacity_and_hasher(set.len() + 1, BuildHasherDefault::default());
-                wide.extend(set.drain().map(u128::from));
+                let mut wide = Self::promote(set, 1);
                 let inserted = wide.insert(key);
                 *self = Self::Wide(wide);
                 inserted
@@ -831,35 +838,31 @@ impl Keys {
     }
 
     fn absorb(&mut self, other: &mut Self) {
-        match (self, other) {
+        match (&mut *self, other) {
             (Self::Narrow(a), Self::Narrow(b)) => a.extend(b.drain()),
             (Self::Wide(a), Self::Wide(b)) => a.extend(b.drain()),
             (Self::Wide(a), Self::Narrow(b)) => a.extend(b.drain().map(u128::from)),
-            (this @ Self::Narrow(_), Self::Wide(b)) => {
-                let Self::Narrow(a) = std::mem::take(this) else {
-                    unreachable!();
-                };
-                let mut wide: HashSet<u128, BuildHasherDefault<IdHash>> =
-                    HashSet::with_capacity_and_hasher(
-                        a.len() + b.len(),
-                        BuildHasherDefault::default(),
-                    );
-                wide.extend(a.into_iter().map(u128::from));
+            (Self::Narrow(a), Self::Wide(b)) => {
+                let mut wide = Self::promote(a, b.len());
                 wide.extend(b.drain());
-                *this = Self::Wide(wide);
+                *self = Self::Wide(wide);
             }
         }
     }
 }
 
+#[derive(Default)]
+struct Paths {
+    // Separate vectors avoid padding every slot to the size of a parent.
+    parents: Vec<usize>,
+    slots: Vec<u32>,
+}
+
+#[derive(Default)]
 struct Display {
     seen: Keys,
     fresh: Keys,
-    /// Each discovered successor's parent and slot, while the search keeps its paths
-    parents: Vec<usize>,
-    slots: Vec<u32>,
-    /// Whether every level is kept, so `parents` and `slots` cover every successor
-    paths: bool,
+    paths: Option<Paths>,
     roots: usize,
     /// States discovered so far, roots included
     count: usize,
@@ -870,34 +873,6 @@ struct Display {
     depth: usize,
     /// Levels started so far
     levels: usize,
-}
-
-impl Default for Display {
-    fn default() -> Self {
-        Self {
-            seen: Keys::default(),
-            fresh: Keys::default(),
-            parents: Vec::new(),
-            slots: Vec::new(),
-            paths: true,
-            roots: 0,
-            count: 0,
-            base: 0,
-            level_start: 0,
-            depth: 0,
-            levels: 0,
-        }
-    }
-}
-
-impl Display {
-    /// Gives up the paths: the levels before the one being expanded are dropped at the next
-    /// level
-    fn drop_paths(&mut self) {
-        self.paths = false;
-        self.parents = Vec::new();
-        self.slots = Vec::new();
-    }
 }
 
 #[cfg(not(kani))]
@@ -931,9 +906,9 @@ impl Queue<Display> {
             return false;
         }
         self.words.extend_from_slice(state);
-        if self.history.paths {
-            self.history.parents.push(parent);
-            self.history.slots.push(slot);
+        if let Some(paths) = &mut self.history.paths {
+            paths.parents.push(parent);
+            paths.slots.push(slot);
         }
         self.history.count += 1;
         true
@@ -1082,13 +1057,18 @@ struct Hit {
 enum Judged {
     Wait,
     OverLimit,
-    Resolve,
+    Resolve(Hit),
+}
+
+#[derive(Clone)]
+enum Progress {
+    Open(Option<Hit>),
+    Done(Result<Reached, Missed>),
 }
 
 struct DisplaySearch<'a, 'g> {
     goals: &'a [Goal<'g>],
-    found: Vec<Option<Hit>>,
-    done: Vec<Option<Result<Reached, Missed>>>,
+    progress: Vec<Progress>,
     keep: Keep,
 }
 
@@ -1096,13 +1076,13 @@ impl DisplaySearch<'_, '_> {
     /// Records `hit` for each open goal not yet met that `test` admits
     fn meet(&mut self, test: impl Fn(&Goal<'_>) -> bool, hit: impl Fn() -> Hit) {
         for (g, goal) in self.goals.iter().enumerate() {
-            if self.done[g].is_none() && self.found[g].is_none() && test(goal) {
-                self.found[g] = Some(hit());
+            if matches!(self.progress[g], Progress::Open(None)) && test(goal) {
+                self.progress[g] = Progress::Open(Some(hit()));
             }
         }
     }
 
-    fn reached(q: &Queue<Display>, hit: Hit, path: bool) -> Reached {
+    fn reached(q: &Queue<Display>, hit: Hit, paths: Option<&Paths>) -> Reached {
         if let End::Pruned(PrunedEnd::Init(j)) = hit.end {
             return Reached {
                 end: hit.end,
@@ -1116,7 +1096,7 @@ impl DisplaySearch<'_, '_> {
             depth: hit.depth,
             place: hit.place,
         };
-        let path = path.then(|| {
+        let path = paths.map(|paths| {
             let mut at = hit.id;
             let mut states = Vec::new();
             let mut slots = Vec::new();
@@ -1125,8 +1105,8 @@ impl DisplaySearch<'_, '_> {
                 let Some(index) = at.checked_sub(q.history.roots) else {
                     break;
                 };
-                slots.push(q.history.slots[index]);
-                at = q.history.parents[index];
+                slots.push(paths.slots[index]);
+                at = paths.parents[index];
             }
             states.reverse();
             slots.reverse();
@@ -1144,34 +1124,26 @@ impl DisplaySearch<'_, '_> {
         }
     }
 
-    /// What goal `g` does now, under the CPU runner's limits while the paths are kept
-    fn judge(&self, g: usize, q: &Queue<Display>, level_done: bool) -> Judged {
-        let found = self.found[g].as_ref();
-        if !q.history.paths {
-            return match found {
-                Some(_) => Judged::Resolve,
-                None => Judged::Wait,
-            };
+    /// Apply the CPU runner's limits only while the search retains paths.
+    fn judge(scan: bool, found: &mut Option<Hit>, q: &Queue<Display>, level_done: bool) -> Judged {
+        if q.history.paths.is_some() {
+            if scan && found.is_none() && !level_done {
+                return Judged::Wait;
+            }
+            if (!scan || found.is_none()) && q.held > q.limit {
+                return Judged::OverLimit;
+            }
+            if !level_done && !scan {
+                return Judged::Wait;
+            }
+            let pruned_end = found
+                .as_ref()
+                .is_some_and(|h| matches!(h.end, End::Pruned(PrunedEnd::Successor { .. })));
+            if q.history.count as u64 > q.limit && !(pruned_end || scan && found.is_some()) {
+                return Judged::OverLimit;
+            }
         }
-        let scan = self.goals[g].scans();
-        if scan && found.is_none() && !level_done {
-            return Judged::Wait;
-        }
-        if (!scan || found.is_none()) && q.held > q.limit {
-            return Judged::OverLimit;
-        }
-        if !level_done && !scan {
-            return Judged::Wait;
-        }
-        let pruned_end =
-            found.is_some_and(|h| matches!(h.end, End::Pruned(PrunedEnd::Successor { .. })));
-        if q.history.count as u64 > q.limit && !(pruned_end || scan && found.is_some()) {
-            return Judged::OverLimit;
-        }
-        match found {
-            Some(_) => Judged::Resolve,
-            None => Judged::Wait,
-        }
+        found.take().map_or(Judged::Wait, Judged::Resolve)
     }
 }
 
@@ -1181,7 +1153,7 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
     fn advance(q: &mut Queue<Display>) -> usize {
         let h = &mut q.history;
         h.seen.absorb(&mut h.fresh);
-        if !h.paths {
+        if h.paths.is_none() {
             // only the level about to be expanded is needed
             let cut = (q.level_end - h.base) * q.width;
             q.words.drain(..cut);
@@ -1197,8 +1169,9 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
 
     fn seed(&mut self, x: &mut X, q: &mut Queue<Self::History>) -> Result<(), Error<X::Error>> {
         if self.keep == Keep::Frontier {
-            q.history.drop_paths();
             x.drop_paths();
+        } else {
+            q.history.paths = Some(Paths::default());
         }
         let init = x.init().map_err(Error::Expand)?;
         if init.words.len() != init.len() * q.width || init.codes.len() != init.len() {
@@ -1238,11 +1211,10 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
                     .init_failures(i)
                     .unwrap_or(std::slice::from_ref(&init.codes[i]));
                 for (g, goal) in self.goals.iter().enumerate() {
-                    if self.done[g].is_none()
-                        && self.found[g].is_none()
+                    if let Progress::Open(found @ None) = &mut self.progress[g]
                         && let Some(&code) = codes.iter().find(|&&c| goal.kept(c))
                     {
-                        self.found[g] = Some(Hit {
+                        *found = Some(Hit {
                             id,
                             depth: 0,
                             place: id,
@@ -1370,36 +1342,38 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
         level_done: bool,
     ) -> Result<Option<()>, Error<X::Error>> {
         let mut over = false;
-        for g in 0..self.goals.len() {
-            if self.done[g].is_some() {
+        for (goal, state) in self.goals.iter().zip(&mut self.progress) {
+            let Progress::Open(found) = state else {
                 continue;
-            }
-            match (self.judge(g, q, level_done), self.keep) {
-                (Judged::Wait, _) => {}
-                (Judged::Resolve, _) => {
-                    let hit = self.found[g].take().expect("a resolved goal was met");
-                    self.done[g] = Some(Ok(Self::reached(q, hit, q.history.paths)));
-                }
-                (Judged::OverLimit, Keep::Paths(limit)) => {
-                    self.done[g] = Some(Err(Missed::Limit(limit)));
-                }
+            };
+            let result = match (Self::judge(goal.scans(), found, q, level_done), self.keep) {
+                (Judged::Wait, _) => continue,
+                (Judged::Resolve(hit), _) => Ok(Self::reached(q, hit, q.history.paths.as_ref())),
+                (Judged::OverLimit, Keep::Paths(limit)) => Err(Missed::Limit(limit)),
                 (Judged::OverLimit, Keep::Settle(_) | Keep::Frontier) => {
                     over = true;
-                    if let Some(hit) = self.found[g].take() {
-                        self.done[g] = Some(Ok(Self::reached(q, hit, false)));
-                    }
+                    let Some(hit) = found.take() else { continue };
+                    Ok(Self::reached(q, hit, None))
                 }
-            }
+            };
+            *state = Progress::Done(result);
         }
-        let open_scan =
-            (0..self.goals.len()).any(|g| self.done[g].is_none() && self.goals[g].scans());
+        let open_scan = self
+            .goals
+            .iter()
+            .zip(&self.progress)
+            .any(|(goal, state)| matches!(state, Progress::Open(_)) && goal.scans());
         if over && (level_done || !open_scan) {
             // the rest of the search keeps only its frontier, which no limit bounds
-            q.history.drop_paths();
+            q.history.paths = None;
             q.limit = u64::MAX;
             x.drop_paths();
         }
-        Ok(self.done.iter().all(Option::is_some).then_some(()))
+        Ok(self
+            .progress
+            .iter()
+            .all(|s| matches!(s, Progress::Done(_)))
+            .then_some(()))
     }
 }
 

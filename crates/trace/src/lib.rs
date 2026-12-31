@@ -17,6 +17,8 @@
 //! The output matches the CPU runner's (host/src/trace.rs), which compiles the same decoders
 //! into each generated model
 
+#![warn(clippy::fn_params_excessive_bools, clippy::match_bool)]
+
 pub mod gen_meta;
 pub mod lasso;
 pub mod layout;

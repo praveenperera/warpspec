@@ -322,17 +322,13 @@ struct Stats {
 }
 
 /// A sorted, duplicate-free array of fingerprints
-struct Run {
-    len: u64,
-    at: Place,
-}
-
-enum Place {
+enum Run {
     Ram(Vec<u64>),
     /// An unlinked file and the first key of every `FENCE` keys
     File {
         file: File,
         fence: Vec<u64>,
+        len: u64,
     },
 }
 
@@ -496,7 +492,7 @@ impl Store {
     fn push_run(&mut self, run: Run) -> Result<()> {
         self.runs.push(run);
         while let [.., a, b] = self.runs.as_slice()
-            && b.len * 2 >= a.len
+            && b.len() * 2 >= a.len()
         {
             let b = self.runs.pop().expect("two runs");
             let a = self.runs.pop().expect("two runs");
@@ -529,7 +525,7 @@ impl Store {
                 // the reservation was for the bound; give back what merging dropped
                 self.used -= (bound - v.len() as u64) * 8;
                 v.shrink_to_fit();
-                Ok(Run { len: v.len() as u64, at: Place::Ram(v) })
+                Ok(Run::Ram(v))
             }
             Writer::File { file, mut out, mut fence, bound, len } => {
                 out.flush()?;
@@ -540,7 +536,7 @@ impl Store {
                 self.used -= (bound - fence.len() as u64) * 8;
                 self.stats.file_runs += 1;
                 self.stats.bytes_written += len * 8;
-                Ok(Run { len, at: Place::File { file, fence } })
+                Ok(Run::File { file, fence, len })
             }
         }
     }
@@ -548,7 +544,7 @@ impl Store {
     /// One run holding the keys of both, each once
     fn merge(&mut self, a: Run, b: Run) -> Result<Run> {
         self.stats.merges += 1;
-        let mut w = self.writer(a.len + b.len)?;
+        let mut w = self.writer(a.len() + b.len())?;
         let (mut ra, mut rb) = (Reader::new(&a), Reader::new(&b));
         let (mut x, mut y) = (ra.next()?, rb.next()?);
         let mut last = None;
@@ -581,9 +577,9 @@ impl Store {
     }
 
     fn free(&mut self, r: Run) {
-        self.used -= match &r.at {
-            Place::Ram(v) => v.len(),
-            Place::File { fence, .. } => fence.len(),
+        self.used -= match r {
+            Run::Ram(v) => v.len(),
+            Run::File { fence, .. } => fence.len(),
         } as u64
             * 8;
     }
@@ -599,7 +595,7 @@ impl Store {
         let runs = &self.runs;
         // runs in host memory first, then files newest first, the newer being smaller; each
         // run skips the queries an earlier one holds, so a hit costs no further reads
-        let order: Vec<&Run> = runs.iter().filter(|r| matches!(r.at, Place::Ram(_))).chain(runs.iter().rev().filter(|r| matches!(r.at, Place::File { .. }))).collect();
+        let order: Vec<&Run> = runs.iter().filter(|r| matches!(r, Run::Ram(_))).chain(runs.iter().rev().filter(|r| matches!(r, Run::File { .. }))).collect();
         let mark = |q: &[u64], f: &mut [bool]| order.iter().try_fold(0, |n, r| Ok::<u64, Report>(n + r.mark(q, f)?));
         let read: Vec<Result<u64>> = if part == queries.len() {
             vec![mark(queries, &mut found)]
@@ -622,9 +618,9 @@ impl Store {
         let s = &self.stats;
         let (mut ram_keys, mut file_keys) = (0, 0);
         for r in &self.runs {
-            match r.at {
-                Place::Ram(_) => ram_keys += r.len,
-                Place::File { .. } => file_keys += r.len,
+            match r {
+                Run::Ram(v) => ram_keys += v.len() as u64,
+                Run::File { len, .. } => file_keys += len,
             }
         }
         json!({
@@ -670,34 +666,30 @@ impl Writer {
 
 /// Reads a run's keys in order
 enum Reader<'a> {
-    Ram { keys: &'a [u64], i: usize },
-    File { file: &'a File, len: u64, at: u64, buf: Vec<u64>, i: usize, read: u64 },
+    Ram(std::slice::Iter<'a, u64>),
+    File { file: &'a File, len: u64, at: u64, buf: Vec<u64>, i: usize },
 }
 
 impl<'a> Reader<'a> {
     fn new(r: &'a Run) -> Self {
-        match &r.at {
-            Place::Ram(v) => Reader::Ram { keys: v, i: 0 },
-            Place::File { file, .. } => Reader::File { file, len: r.len, at: 0, buf: Vec::new(), i: 0, read: 0 },
+        match r {
+            Run::Ram(v) => Reader::Ram(v.iter()),
+            Run::File { file, len, .. } => Reader::File { file, len: *len, at: 0, buf: Vec::new(), i: 0 },
         }
     }
 
     /// Bytes read from the file so far
     fn bytes(&self) -> u64 {
         match self {
-            Reader::Ram { .. } => 0,
-            Reader::File { read, .. } => *read,
+            Reader::Ram(_) => 0,
+            Reader::File { at, .. } => *at * 8,
         }
     }
 
     fn next(&mut self) -> Result<Option<u64>> {
         match self {
-            Reader::Ram { keys, i } => {
-                let k = keys.get(*i).copied();
-                *i += 1;
-                Ok(k)
-            }
-            Reader::File { file, len, at, buf, i, read } => {
+            Reader::Ram(keys) => Ok(keys.next().copied()),
+            Reader::File { file, len, at, buf, i } => {
                 if *i == buf.len() {
                     if *at == *len {
                         return Ok(None);
@@ -707,7 +699,6 @@ impl<'a> Reader<'a> {
                     buf.resize(n, 0);
                     file.read_exact_at(as_bytes_mut(buf), *at * 8)?;
                     *at += n as u64;
-                    *read += n as u64 * 8;
                     *i = 0;
                 }
 
@@ -720,22 +711,31 @@ impl<'a> Reader<'a> {
 }
 
 impl Run {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Ram(keys) => keys.len() as u64,
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    // Sorted queries advance monotonically through either a full run or a file window.
+    fn mark_keys(keys: &[u64], queries: &[u64], found: &mut [bool]) {
+        let mut at = 0;
+        for (&x, f) in queries.iter().zip(found).filter(|(_, f)| !**f) {
+            at = gallop(keys, at, x);
+            *f = keys.get(at) == Some(&x);
+        }
+    }
+
     /// Sets `found[i]` where this run holds `q[i]`, skipping the queries already found; `q` is
     /// sorted and distinct. Returns the bytes read from its file
     fn mark(&self, q: &[u64], found: &mut [bool]) -> Result<u64> {
-        match &self.at {
-            Place::Ram(keys) => {
-                let mut at = 0;
-                for (&x, f) in q.iter().zip(found.iter_mut()).filter(|(_, f)| !**f) {
-                    at = gallop(keys, at, x);
-                    if keys.get(at) == Some(&x) {
-                        *f = true;
-                    }
-                }
-
+        match self {
+            Run::Ram(keys) => {
+                Self::mark_keys(keys, q, found);
                 Ok(0)
             }
-            Place::File { file, fence } => {
+            Run::File { file, fence, len } => {
                 let mut read = 0;
                 let mut buf = Vec::new();
                 let mut i = 0;
@@ -765,22 +765,11 @@ impl Run {
                         }
                     }
 
-                    let (lo, hi) = ((b * FENCE) as u64, ((end * FENCE) as u64).min(self.len));
+                    let (lo, hi) = ((b * FENCE) as u64, ((end * FENCE) as u64).min(*len));
                     buf.resize((hi - lo) as usize, 0);
                     file.read_exact_at(as_bytes_mut(&mut buf), lo * 8)?;
                     read += (hi - lo) * 8;
-                    let mut at = 0;
-                    for k in i..j {
-                        if found[k] {
-                            continue;
-                        }
-
-                        at = gallop(&buf, at, q[k]);
-                        if buf.get(at) == Some(&q[k]) {
-                            found[k] = true;
-                        }
-                    }
-
+                    Self::mark_keys(&buf, &q[i..j], &mut found[i..j]);
                     i = j;
                 }
 
@@ -2008,11 +1997,11 @@ mod tests {
             }
 
             // runs not yet merged may share keys; one merge of them all leaves each once
-            let total: u64 = st.runs.iter().map(|r| r.len).sum();
+            let total: u64 = st.runs.iter().map(Run::len).sum();
             assert!(total >= all.len() as u64);
             assert!(st.runs.len() <= 2 + (all.len() as f64).log2() as usize, "{} runs", st.runs.len());
             if budget == 0 {
-                assert!(st.runs.iter().all(|r| matches!(r.at, Place::File { .. })));
+                assert!(st.runs.iter().all(|r| matches!(r, Run::File { .. })));
             }
 
             // half present, half absent, in one sorted batch and then in sparse ones
@@ -2039,7 +2028,7 @@ mod tests {
                 st.runs.push(m);
             }
 
-            assert_eq!(st.runs[0].len, all.len() as u64, "merges drop shared keys");
+            assert_eq!(st.runs[0].len(), all.len() as u64, "merges drop shared keys");
             let mut back = Vec::new();
             let mut rd = Reader::new(&st.runs[0]);
             while let Some(k) = rd.next().unwrap() {
