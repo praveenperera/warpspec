@@ -49,6 +49,7 @@ pub use effect::write_text;
 
 use super::codec::Codecs;
 use super::compare::{PackedTuple, eq};
+use super::live::Edit;
 use super::mask::{self, Bits, UniverseId};
 use super::parts::{Part, Parts, Vars};
 use super::regions::Regions;
@@ -61,7 +62,7 @@ use crate::pipeline::core_ir::emission::{Emission, Factor, Storage};
 use crate::pipeline::core_ir::{
     Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
     FaultSite, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan, Judge, MANY, Seek, SetOp,
-    SetSource, Stmt, TempId,
+    SetSource, Stmt, TempId, WitnessPlan,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
@@ -546,6 +547,14 @@ impl<'m> Ctx<'m> {
 
     fn stmt(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<()> {
         self.l.control.tick()?;
+        if self.unchanged(b, s)? || self.shared(b, s)? {
+            return Ok(());
+        }
+        self.in_place(b, s)
+    }
+
+    /// Lowers `s` as one comparison of the packed words where all it asks is that they stay
+    fn unchanged(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<bool> {
         if let Stmt::If {
             cond,
             join,
@@ -567,184 +576,221 @@ impl<'m> Ctx<'m> {
                 same = same.and(self.boolean(first)?)?;
             }
             let value = b.let_val("unchanged", same)?;
-            return self.bind(*join, value, Rep::Bool);
+            self.bind(*join, value, Rep::Bool)?;
+            return Ok(true);
         }
-        match self.shared(b, s)? {
-            true => Ok(()),
-            false => self.in_place(b, s),
-        }
+        Ok(false)
     }
 
     /// Lowers `s` here, though the statements inside it may have functions
     pub(super) fn in_place(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<()> {
         match s {
-            Stmt::Let { dst, sort, def } => {
-                if let Some(col) = self.l.parts.column(*dst) {
-                    let Rep::Fun(_, rep) = Rep::of(sort, self.u())? else {
-                        return bug("a projected row without a column type");
-                    };
-                    let cell = match def {
-                        Def::Expr(CoreExpr::Binary(CoreBinOp::Apply, f, k)) => {
-                            self.selected_read(b, f, k, &rep, Some(col))?
-                        }
-                        Def::Expr(CoreExpr::Except { value, .. }) => {
-                            self.operand_in(b, value, &rep)?
-                        }
-                        Def::Expr(_) | Def::ReadRegister { .. } => {
-                            return bug("an unknown projected row");
-                        }
-                    };
-                    return self.bind(*dst, b.let_val("cell", cell)?, *rep);
-                }
-                if let Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, f)) = def
-                    && self.l.tested.contains(dst)
-                    && self.tests_keys(f)?
-                {
-                    self.domains.insert(*dst, f.clone());
-                    return Ok(());
-                }
-                let member = match def {
-                    Def::Expr(CoreExpr::Val(v)) => self.member_of(v),
-                    Def::Expr(CoreExpr::First(set)) => self.first(b, set)?,
-                    Def::Expr(_) | Def::ReadRegister { .. } => None,
-                };
-                if self.l.parts.stays_packed(*dst) {
-                    return Ok(());
-                }
-                if let Some((universe, at)) = member {
-                    return self.bind_member(b, *dst, universe, at);
-                }
-                let rep = Rep::of(sort, self.u())?;
-                let v = match def {
-                    Def::Expr(e) => self.expr(b, e, &rep)?,
-                    Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
-                };
-                let local = b.let_val(&format!("v{}", dst.0), v)?;
-                if let Def::Expr(CoreExpr::Set(set)) = def
-                    && let (SetSource::Listed(xs), Rep::Members(..)) = (&set.source, &rep)
-                {
-                    self.listed.insert(*dst, xs.clone().into());
-                }
-                self.bind(*dst, local, rep)
-            }
-            Stmt::Check { cond, site } => {
-                let c = self.boolean(cond)?;
-                self.guard_fail(b, c, Some(*site))
-            }
+            Stmt::Let { dst, sort, def } => self.definition(b, *dst, sort, def),
+            Stmt::Check { cond, site } => self.require(b, cond, *site),
             Stmt::Effect { effect, site } => self.effect(b, effect, site),
-            Stmt::Witness { dst, search } => {
-                let name = format!("v{}", dst.0);
-                let found = match search.seek {
-                    Seek::Any => Witnesses::Any(b.let_typed(&name, TypedVal::lit(false))?),
-                    Seek::Count => Witnesses::Count(b.let_val(&name, StagedVal::i64(0))?),
-                };
-                let mut cx = self.clone();
-                cx.found = Some(found.clone());
-                carry(|k| b.block(|b| k.hold(cx.action(b, &search.body))))?;
-                let (found, rep) = match &found {
-                    Witnesses::Any(found) => (found.get().into_val(), Rep::Bool),
-                    Witnesses::Count(n) => (n.get(), Rep::Int),
-                };
-                let local = b.let_val("witness", found)?;
-                self.bind(*dst, local, rep)
-            }
+            Stmt::Witness { dst, search } => self.witness(b, *dst, search),
             Stmt::If {
                 cond,
                 join,
                 sort,
                 then,
                 els,
-            } => {
-                if let Some(edit) = self.l.parts.edits.get(join) {
-                    let Some(entry) = self.l.vars().entry(edit.var, &edit.key) else {
-                        return bug("missing guarded sequence entry");
-                    };
-                    let old = entry
-                        .field
-                        .read(b, &self.state()?.get(), entry.rep, self.u())?;
-                    let scalar = b.let_val("replacement", old)?;
-                    let mut yes = self.clone();
-                    let mut no = self.clone();
-                    carry(|k| {
-                        b.if_else(
-                            k.hold(self.boolean(cond))?,
-                            |b| {
-                                k.hold(yes.stmts(b, &then.stmts))?;
-                                let v = k.hold(yes.operand_in(b, &edit.value, entry.rep))?;
-                                b.assign_local(&scalar, v)
-                            },
-                            |b| k.hold(no.stmts(b, &els.stmts)),
-                        )
-                    })?;
-                    return self.bind(*join, scalar, entry.rep.clone());
+            } => match self.l.parts.edits.get(join) {
+                Some(edit) => self.edited_entry(b, cond, *join, edit, [then, els]),
+                None => self.conditional(b, cond, *join, sort, [then, els]),
+            },
+            Stmt::Fold { acc, plan, body } => self.fold(b, *acc, plan, body),
+        }
+    }
+
+    fn definition(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        dst: TempId,
+        sort: &Sort,
+        def: &Def,
+    ) -> LR<()> {
+        if let Some(col) = self.l.parts.column(dst) {
+            let Rep::Fun(_, rep) = Rep::of(sort, self.u())? else {
+                return bug("a projected row without a column type");
+            };
+            let cell = match def {
+                Def::Expr(CoreExpr::Binary(CoreBinOp::Apply, f, k)) => {
+                    self.selected_read(b, f, k, &rep, Some(col))?
                 }
+                Def::Expr(CoreExpr::Except { value, .. }) => self.operand_in(b, value, &rep)?,
+                Def::Expr(_) | Def::ReadRegister { .. } => {
+                    return bug("an unknown projected row");
+                }
+            };
+            return self.bind(dst, b.let_val("cell", cell)?, *rep);
+        }
+        if let Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, f)) = def
+            && self.l.tested.contains(&dst)
+            && self.tests_keys(f)?
+        {
+            self.domains.insert(dst, f.clone());
+            return Ok(());
+        }
+        let member = match def {
+            Def::Expr(CoreExpr::Val(v)) => self.member_of(v),
+            Def::Expr(CoreExpr::First(set)) => self.first(b, set)?,
+            Def::Expr(_) | Def::ReadRegister { .. } => None,
+        };
+        if self.l.parts.stays_packed(dst) {
+            return Ok(());
+        }
+        if let Some((universe, at)) = member {
+            return self.bind_member(b, dst, universe, at);
+        }
+        let rep = Rep::of(sort, self.u())?;
+        let v = match def {
+            Def::Expr(e) => self.expr(b, e, &rep)?,
+            Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
+        };
+        let local = b.let_val(&format!("v{}", dst.0), v)?;
+        if let Def::Expr(CoreExpr::Set(set)) = def
+            && let (SetSource::Listed(xs), Rep::Members(..)) = (&set.source, &rep)
+        {
+            self.listed.insert(dst, xs.clone().into());
+        }
+        self.bind(dst, local, rep)
+    }
+
+    fn require(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        cond: &CoreVal,
+        site: FaultSiteId,
+    ) -> LR<()> {
+        let c = self.boolean(cond)?;
+        self.guard_fail(b, c, Some(site))
+    }
+
+    fn witness(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        dst: TempId,
+        search: &WitnessPlan,
+    ) -> LR<()> {
+        let name = format!("v{}", dst.0);
+        let found = match search.seek {
+            Seek::Any => Witnesses::Any(b.let_typed(&name, TypedVal::lit(false))?),
+            Seek::Count => Witnesses::Count(b.let_val(&name, StagedVal::i64(0))?),
+        };
+        let mut cx = self.clone();
+        cx.found = Some(found.clone());
+        carry(|k| b.block(|b| k.hold(cx.action(b, &search.body))))?;
+        let (found, rep) = match &found {
+            Witnesses::Any(found) => (found.get().into_val(), Rep::Bool),
+            Witnesses::Count(n) => (n.get(), Rep::Int),
+        };
+        let local = b.let_val("witness", found)?;
+        self.bind(dst, local, rep)
+    }
+
+    /// An `If` that yields one entry of a sequence, replaced where `cond` holds
+    fn edited_entry(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        cond: &CoreVal,
+        join: TempId,
+        edit: &Edit,
+        [then, els]: [&Block; 2],
+    ) -> LR<()> {
+        let Some(entry) = self.l.vars().entry(edit.var, &edit.key) else {
+            return bug("missing guarded sequence entry");
+        };
+        let old = entry
+            .field
+            .read(b, &self.state()?.get(), entry.rep, self.u())?;
+        let scalar = b.let_val("replacement", old)?;
+        let mut yes = self.clone();
+        let mut no = self.clone();
+        carry(|k| {
+            b.if_else(
+                k.hold(self.boolean(cond))?,
+                |b| {
+                    k.hold(yes.stmts(b, &then.stmts))?;
+                    let v = k.hold(yes.operand_in(b, &edit.value, entry.rep))?;
+                    b.assign_local(&scalar, v)
+                },
+                |b| k.hold(no.stmts(b, &els.stmts)),
+            )
+        })?;
+        self.bind(join, scalar, entry.rep.clone())
+    }
+
+    fn conditional(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        cond: &CoreVal,
+        join: TempId,
+        sort: &Sort,
+        [then, els]: [&Block; 2],
+    ) -> LR<()> {
+        let rep = Rep::of(sort, self.u())?;
+        let c = self.boolean(cond)?;
+        // LIR declares a local with a value; every path past the `If` went through an
+        // arm that assigned it, as one that raises leaves the function
+        let local = b.let_val(&format!("v{}", join.0), rep.zero(self.u())?)?;
+        let assign = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
+            let x = cx.operand_in(b, v, &rep)?;
+            Ok(b.assign_local(&local, x)?)
+        };
+        self.branch(b, c, [then, els], &assign)?;
+        self.bind(join, local, rep)
+    }
+
+    fn fold(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        acc: TempId,
+        plan: &FoldPlan,
+        body: &Block,
+    ) -> LR<()> {
+        let (rep, seed) = match plan {
+            FoldPlan::Quantifier { forall, .. } => (Rep::Bool, StagedVal::bool(*forall)),
+            FoldPlan::Value { sort, seed, .. } => {
                 let rep = Rep::of(sort, self.u())?;
-                let c = self.boolean(cond)?;
-                // LIR declares a local with a value; every path past the `If` went through an
-                // arm that assigned it, as one that raises leaves the function
-                let local = b.let_val(&format!("v{}", join.0), rep.zero(self.u())?)?;
-                let assign = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
-                    let x = cx.operand_in(b, v, &rep)?;
-                    Ok(b.assign_local(&local, x)?)
-                };
-                let (mut x, mut y) = (self.clone(), self.clone());
-                carry(|k| {
-                    b.if_else(
-                        c,
-                        |b| k.hold(x.block_then(b, then, &assign)),
-                        |b| k.hold(y.block_then(b, els, &assign)),
-                    )
-                })?;
-                self.bind(*join, local, rep)
+                let init = self.operand_in(b, seed, &rep)?;
+                (rep, init)
             }
-            Stmt::Fold { acc, plan, body } => {
-                let (rep, seed) = match plan {
-                    FoldPlan::Quantifier { forall, .. } => (Rep::Bool, StagedVal::bool(*forall)),
-                    FoldPlan::Value { sort, seed, .. } => {
-                        let rep = Rep::of(sort, self.u())?;
-                        let init = self.operand_in(b, seed, &rep)?;
-                        (rep, init)
-                    }
+        };
+        let local = b.let_val(&format!("v{}", acc.0), seed)?;
+        self.bind(acc, local.clone(), rep.clone())?;
+        match plan {
+            FoldPlan::Quantifier { forall, plan } => {
+                let until = Undecided {
+                    acc: &local,
+                    open: *forall,
                 };
-                let local = b.let_val(&format!("v{}", acc.0), seed)?;
-                self.bind(*acc, local.clone(), rep.clone())?;
-                match plan {
-                    FoldPlan::Quantifier { forall, plan } => {
-                        let until = Undecided {
-                            acc: &local,
-                            open: *forall,
-                        };
-                        let step = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>| {
-                            let open = local.get().eq(StagedVal::bool(*forall))?;
-                            carry(|k| {
-                                b.if_then(open, |b| k.hold(cx.fold_step(b, body, &local, &rep)))
-                            })
-                        };
-                        if !forall
-                            && let Some(domain) =
-                                self.tagged_domain(b, plan, leading_conjunct(body))?
-                        {
-                            self.nest(b, &[domain], Some(until), &step)
-                        } else {
-                            self.plan(b, &plan.bounds, Some(until), &step)
-                        }
-                    }
-                    FoldPlan::Value { source, .. } => match source {
-                        FoldSource::Members(plan) => self.plan(b, &plan.bounds, None, &|cx, b| {
-                            cx.fold_step(b, body, &local, &rep)
-                        }),
-                        FoldSource::Copies { count, invalid } => {
-                            let n = self.int(count)?;
-                            self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, Some(*invalid))?;
-                            carry(|k| {
-                                b.for_range_val("copy", u64v(0), n.cast(Int::U64)?, |b, _| {
-                                    k.hold(self.fold_step(b, body, &local, &rep))
-                                })
-                            })
-                        }
-                    },
+                let step = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>| {
+                    let open = local.get().eq(StagedVal::bool(*forall))?;
+                    carry(|k| b.if_then(open, |b| k.hold(cx.fold_step(b, body, &local, &rep))))
+                };
+                if !forall
+                    && let Some(domain) = self.tagged_domain(b, plan, leading_conjunct(body))?
+                {
+                    self.nest(b, &[domain], Some(until), &step)
+                } else {
+                    self.plan(b, &plan.bounds, Some(until), &step)
                 }
             }
+            FoldPlan::Value { source, .. } => match source {
+                FoldSource::Members(plan) => self.plan(b, &plan.bounds, None, &|cx, b| {
+                    cx.fold_step(b, body, &local, &rep)
+                }),
+                FoldSource::Copies { count, invalid } => {
+                    let n = self.int(count)?;
+                    self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, Some(*invalid))?;
+                    carry(|k| {
+                        b.for_range_val("copy", u64v(0), n.cast(Int::U64)?, |b, _| {
+                            k.hold(self.fold_step(b, body, &local, &rep))
+                        })
+                    })
+                }
+            },
         }
     }
 
@@ -841,16 +887,31 @@ impl<'m> Ctx<'m> {
                 els: no,
             } => {
                 let c = self.boolean(cond)?;
-                let (mut x, mut y) = (self.clone(), self.clone());
-                carry(|k| {
-                    b.if_else(
-                        c,
-                        |b| k.hold(x.block_then(b, yes, then)),
-                        |b| k.hold(y.block_then(b, no, then)),
-                    )
-                })
+                self.branch(b, c, [yes, no], then)
             }
         }
+    }
+
+    /// Lowers the block `cond` chooses, each in a context of its own
+    fn branch(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        cond: StagedVal,
+        [yes, no]: [&Block; 2],
+        then: Then<'_, 'm>,
+    ) -> LR<()> {
+        carry(|k| {
+            b.if_else(
+                cond,
+                |b| k.hold(self.fork().block_then(b, yes, then)),
+                |b| k.hold(self.fork().block_then(b, no, then)),
+            )
+        })
+    }
+
+    /// A context for one arm, kept off the stack as arms nest as deep as the model unfolds
+    fn fork(&self) -> Box<Self> {
+        Box::new(self.clone())
     }
 
     /// Runs `body` once per context of `bounds`, the first bound varying fastest, each domain

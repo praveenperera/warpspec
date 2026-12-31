@@ -3717,29 +3717,11 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     where
         F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
     {
-        let cond = cond.into();
-        self.state.check_expr(&cond.expr, cond.owner)?;
-        if cond.expr.ty != Ty::Bool {
-            return Err(BuildError::TypeMismatch {
-                context: "if condition",
-                expected: "Bool".into(),
-                found: cond.expr.ty,
-            });
-        }
-        let mut then_stmts = Vec::new();
-        self.state.push_scope()?;
-        let res = {
-            let mut tb = BlockBuilder {
-                state: self.state,
-                stmts: &mut then_stmts,
-            };
-            then_fn(&mut tb)
-        };
-        self.state.pop_scope();
-        res?;
+        let cond = self.if_condition(cond.into())?;
+        let then = self.nested(then_fn)?;
         self.push(Stmt::If {
-            cond: cond.expr,
-            then: Block { stmts: then_stmts },
+            cond,
+            then,
             els: None,
         })?;
         Ok(())
@@ -3756,7 +3738,18 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         FT: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
         FE: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
     {
-        let cond = cond.into();
+        let cond = self.if_condition(cond.into())?;
+        let then = self.nested(then_fn)?;
+        let els = self.nested(else_fn)?;
+        self.push(Stmt::If {
+            cond,
+            then,
+            els: Some(els),
+        })?;
+        Ok(())
+    }
+
+    fn if_condition(&self, cond: StagedVal) -> BuildResult<Expr> {
         self.state.check_expr(&cond.expr, cond.owner)?;
         if cond.expr.ty != Ty::Bool {
             return Err(BuildError::TypeMismatch {
@@ -3765,34 +3758,23 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 found: cond.expr.ty,
             });
         }
-        let mut then_stmts = Vec::new();
+        Ok(cond.expr)
+    }
+
+    /// The block `body` emits in a scope of its own
+    fn nested(
+        &mut self,
+        body: impl FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    ) -> BuildResult<Block> {
+        let mut stmts = Vec::new();
         self.state.push_scope()?;
-        let res = {
-            let mut tb = BlockBuilder {
-                state: self.state,
-                stmts: &mut then_stmts,
-            };
-            then_fn(&mut tb)
-        };
+        let res = body(&mut BlockBuilder {
+            state: self.state,
+            stmts: &mut stmts,
+        });
         self.state.pop_scope();
         res?;
-        let mut else_stmts = Vec::new();
-        self.state.push_scope()?;
-        let res = {
-            let mut eb = BlockBuilder {
-                state: self.state,
-                stmts: &mut else_stmts,
-            };
-            else_fn(&mut eb)
-        };
-        self.state.pop_scope();
-        res?;
-        self.push(Stmt::If {
-            cond: cond.expr,
-            then: Block { stmts: then_stmts },
-            els: Some(Block { stmts: else_stmts }),
-        })?;
-        Ok(())
+        Ok(Block { stmts })
     }
 
     /// Emits `while cond { body }`.

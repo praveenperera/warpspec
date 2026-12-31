@@ -27,7 +27,7 @@ use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::alias::{
     self, Host as AliasHost, Local, Order, Part, Target, UnchangedError, Why,
 };
-use warpspec_sema::evaluation::{AfterAssigned, Walk};
+use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
 use warpspec_sema::hir::{
     Bind, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops, VarId,
 };
@@ -477,37 +477,7 @@ impl<'a> Spec<'a> {
                 return self.guard_value(e, env, k, st);
             }
             Application::Function(f, args) => {
-                if self.intermediate.is_some() {
-                    return unsupported("a function action on an intermediate state");
-                }
-                let built = self.constructor(f, env);
-                let target = entry.function_target();
-                let whole = match &built {
-                    Some(c) => self.built_before_key(c, target, &st)?,
-                    None => false,
-                };
-                if !(whole && built.as_ref().is_some_and(|c| c.anew)) {
-                    self.applied_once(f, env, built.as_ref(), &st)?;
-                }
-                let Some(c) = built else {
-                    return self.guard_value(e, env, k, st);
-                };
-                if whole {
-                    // an earlier use of a shared name may have kept it unbuilt, where an entry
-                    // no key asks for never fails
-                    let raising = match c.anew {
-                        true => self.raising,
-                        false => self.raising.entry(),
-                    };
-                    let holds = self.raising(raising, |s| {
-                        s.with_target(target, |s| s.applied_built(f, args, env, &st, id))
-                    })?;
-                    let holds = self.boolean(holds, "an action", id)?;
-                    return self.guarded(holds, k, st);
-                }
-                let entry = self.entry(c, target, args, env, &st, id)?;
-                let at = st.clone();
-                return self.entered(&entry, &at, |s, body, env| s.act(body, env, k, st));
+                return self.function_action((f, args), e, env, entry, k, st);
             }
             Application::KeptDomain {
                 op,
@@ -527,23 +497,7 @@ impl<'a> Spec<'a> {
                 return self.act_call(&Callable::Global(op), args, env, k, st);
             }
             Application::Operator(OperatorCall::Local(slot, args)) => {
-                return match lookup(env, slot) {
-                    Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
-                        self.no_let_effects(def)?;
-                        self.unfold(|s| s.act(&def.body, &at, k, st))
-                    }
-                    Some((Bound::Let(def), at)) => {
-                        self.act_call(&Callable::Let(def, at), args, env, k, st)
-                    }
-                    Some((Bound::Op(c), _)) => self.act_call(&c, args, env, k, st),
-                    Some((Bound::Lazy(arg), at)) if args.is_empty() => {
-                        self.argument_action(arg, at, slot, k, st)
-                    }
-                    Some((Bound::Val(_), _)) if args.is_empty() => self.guard_value(e, env, k, st),
-                    Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
-                        unsupported("an unresolved local action call")
-                    }
-                };
+                return self.local_action(slot, args, e, env, k, st);
             }
             Application::Value | Application::Builtin(..) => {
                 return unsupported("a value without an action entry");
@@ -554,6 +508,12 @@ impl<'a> Spec<'a> {
         {
             return self.guarded(holds, k, st);
         }
+        self.act_form(e, env, k, st)
+    }
+
+    /// The walk of a form that is no application, whose guards no state settles together
+    fn act_form(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
+        let id = Some(e.id());
         match &e.kind {
             ExprKind::And(xs) => {
                 let k = xs
@@ -580,38 +540,14 @@ impl<'a> Spec<'a> {
             }
             ExprKind::If(c, a, b) => {
                 let c = self.truth(c, env, &st, "an IF condition")?;
-                match static_bool(&c) {
-                    Some(true) => self.act(a, env, k, st),
-                    Some(false) => self.act(b, env, k, st),
-                    None => {
-                        let then = self.branch(|s| s.act(a, env, k.clone(), st.clone()))?;
-                        let els = self.branch(|s| s.act(b, env, k, st))?;
-                        Ok(Action::If {
-                            cond: c,
-                            then: Box::new(then),
-                            els: Box::new(els),
-                        })
-                    }
-                }
+                self.act_if(c, a, Some(b), env, k, st)
             }
             ExprKind::Case(arms, other) => self.act_case(arms, other.as_deref(), env, k, st, e),
             ExprKind::Implies(a, b) => {
                 // TLC walks the consequent only where the antecedent holds, and goes on with
                 // the path where it does not
                 let c = self.truth(a, env, &st, "an implication")?;
-                match static_bool(&c) {
-                    Some(true) => self.act(b, env, k, st),
-                    Some(false) => self.next_conj(k, st),
-                    None => {
-                        let then = self.branch(|s| s.act(b, env, k.clone(), st.clone()))?;
-                        let els = self.branch(|s| s.next_conj(k, st))?;
-                        Ok(Action::If {
-                            cond: c,
-                            then: Box::new(then),
-                            els: Box::new(els),
-                        })
-                    }
-                }
+                self.act_if(c, b, None, env, k, st)
             }
             ExprKind::Quant(false, binds, body) => self.exists(binds, body, env, k, st, e),
             ExprKind::Quant(true, binds, body) => self.forall(binds, body, env, k, st, e),
@@ -628,32 +564,10 @@ impl<'a> Spec<'a> {
                     self.guard_value(e, env, k, st)
                 }
             },
-            ExprKind::Eq(lhs, rhs) => match self.target(lhs, env, &st)? {
-                Some(v) if st.primed[v.index()].is_none() => {
-                    let x = self.value(rhs, env, &st)?;
-                    let binding = self.binding(Given::Value, rhs, env, &st);
-                    self.assign(v, x, &binding, k, st)
-                }
-                Some(_) | None => self.guard_value(e, env, k, st),
-            },
-            ExprKind::In(lhs, set) => match self.target(lhs, env, &st)? {
-                Some(v) if st.primed[v.index()].is_none() => {
-                    let s = self.stream(set, env, &st)?;
-                    let binding = self.binding(Given::Part, set, env, &st);
-                    self.assign_in(v, s, &binding, k, st)
-                }
-                Some(_) | None => self.guard_value(e, env, k, st),
-            },
+            ExprKind::Eq(lhs, rhs) => self.assign_value(lhs, rhs, e, env, k, st),
+            ExprKind::In(lhs, set) => self.assign_member(lhs, set, e, env, k, st),
             ExprKind::Builtin(warpspec_sema::hir::BuiltinId::Subseteq, args) if args.len() == 2 => {
-                // `x' \subseteq S` assigns `x'` each subset of S, as `x' \in SUBSET S`
-                match self.target(&args[0], env, &st)? {
-                    Some(v) if st.primed[v.index()].is_none() => {
-                        let s = self.subsets(&args[1], env, &st, id)?;
-                        let binding = self.binding(Given::Part, &args[1], env, &st);
-                        self.assign_in(v, s, &binding, k, st)
-                    }
-                    Some(_) | None => self.guard_value(e, env, k, st),
-                }
+                self.assign_subset(&args[0], &args[1], e, env, k, st)
             }
             ExprKind::App(..) => unsupported("application without a function proof"),
             ExprKind::Unchanged(x) => {
@@ -709,6 +623,167 @@ impl<'a> Spec<'a> {
             | ExprKind::Field(..)
             | ExprKind::Tuple(_)
             | ExprKind::Product(_) => unsupported("a predicate without a value entry"),
+        }
+    }
+
+    /// `f[args]` as an action: its constructor's one entry, or a test of the value applied
+    fn function_action(
+        &mut self,
+        (f, args): (&'a Expr, &'a [Expr]),
+        e: &'a Expr,
+        env: &Env<'a>,
+        entry: Entry,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        let id = Some(e.id());
+        if self.intermediate.is_some() {
+            return unsupported("a function action on an intermediate state");
+        }
+        let built = self.constructor(f, env);
+        let target = entry.function_target();
+        let whole = match &built {
+            Some(c) => self.built_before_key(c, target, &st)?,
+            None => false,
+        };
+        if !(whole && built.as_ref().is_some_and(|c| c.anew)) {
+            self.applied_once(f, env, built.as_ref(), &st)?;
+        }
+        let Some(c) = built else {
+            return self.guard_value(e, env, k, st);
+        };
+        if whole {
+            // an earlier use of a shared name may have kept it unbuilt, where an entry
+            // no key asks for never fails
+            let raising = match c.anew {
+                true => self.raising,
+                false => self.raising.entry(),
+            };
+            let holds = self.raising(raising, |s| {
+                s.with_target(target, |s| s.applied_built(f, args, env, &st, id))
+            })?;
+            let holds = self.boolean(holds, "an action", id)?;
+            return self.guarded(holds, k, st);
+        }
+        let entry = self.entry(c, target, args, env, &st, id)?;
+        let at = st.clone();
+        self.entered(&entry, &at, |s, body, env| s.act(body, env, k, st))
+    }
+
+    /// The action a local name stands for, applied to `args`
+    fn local_action(
+        &mut self,
+        slot: LocalSlot,
+        args: &'a [Expr],
+        e: &'a Expr,
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        match lookup(env, slot) {
+            Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
+                self.no_let_effects(def)?;
+                self.unfold(|s| s.act(&def.body, &at, k, st))
+            }
+            Some((Bound::Let(def), at)) => self.act_call(&Callable::Let(def, at), args, env, k, st),
+            Some((Bound::Op(c), _)) => self.act_call(&c, args, env, k, st),
+            Some((Bound::Lazy(arg), at)) if args.is_empty() => {
+                self.argument_action(arg, at, slot, k, st)
+            }
+            Some((Bound::Val(_), _)) if args.is_empty() => self.guard_value(e, env, k, st),
+            Some((Bound::Lazy(..) | Bound::Val(_), _)) | None => {
+                unsupported("an unresolved local action call")
+            }
+        }
+    }
+
+    /// Walks `then` where `c` holds, and elsewhere `els`, or the rest of the path where there
+    /// is none
+    fn act_if(
+        &mut self,
+        c: CoreVal,
+        then: &'a Expr,
+        els: Option<&'a Expr>,
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        let otherwise = |s: &mut Self, k, st| match els {
+            Some(els) => s.act(els, env, k, st),
+            None => s.next_conj(k, st),
+        };
+        match static_bool(&c) {
+            Some(true) => self.act(then, env, k, st),
+            Some(false) => otherwise(self, k, st),
+            None => {
+                let then = self.branch(|s| s.act(then, env, k.clone(), st.clone()))?;
+                let els = self.branch(|s| otherwise(s, k, st))?;
+                Ok(Action::If {
+                    cond: c,
+                    then: Box::new(then),
+                    els: Box::new(els),
+                })
+            }
+        }
+    }
+
+    /// `x' = rhs`, an assignment where `lhs` names a variable the path has not given a value
+    fn assign_value(
+        &mut self,
+        lhs: &'a Expr,
+        rhs: &'a Expr,
+        e: &'a Expr,
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        match self.target(lhs, env, &st)? {
+            Some(v) if st.primed[v.index()].is_none() => {
+                let x = self.value(rhs, env, &st)?;
+                let binding = self.binding(Given::Value, rhs, env, &st);
+                self.assign(v, x, &binding, k, st)
+            }
+            Some(_) | None => self.guard_value(e, env, k, st),
+        }
+    }
+
+    /// `x' \in set`, which assigns `x'` each member
+    fn assign_member(
+        &mut self,
+        lhs: &'a Expr,
+        set: &'a Expr,
+        e: &'a Expr,
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        match self.target(lhs, env, &st)? {
+            Some(v) if st.primed[v.index()].is_none() => {
+                let s = self.stream(set, env, &st)?;
+                let binding = self.binding(Given::Part, set, env, &st);
+                self.assign_in(v, s, &binding, k, st)
+            }
+            Some(_) | None => self.guard_value(e, env, k, st),
+        }
+    }
+
+    /// `x' \subseteq set`, which assigns `x'` each subset, as `x' \in SUBSET set`
+    fn assign_subset(
+        &mut self,
+        lhs: &'a Expr,
+        set: &'a Expr,
+        e: &'a Expr,
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        match self.target(lhs, env, &st)? {
+            Some(v) if st.primed[v.index()].is_none() => {
+                let s = self.subsets(set, env, &st, Some(e.id()))?;
+                let binding = self.binding(Given::Part, set, env, &st);
+                self.assign_in(v, s, &binding, k, st)
+            }
+            Some(_) | None => self.guard_value(e, env, k, st),
         }
     }
 
