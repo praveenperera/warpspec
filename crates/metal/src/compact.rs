@@ -108,8 +108,7 @@ struct CSymExpandArgs {
 struct MetalCompactSym {
     cand_key: Buffer,
     init_code: Buffer,
-    seed_seen: std::collections::HashSet<u64>,
-    in_seed: bool,
+    seed_seen: Option<std::collections::HashSet<u64>>,
 }
 
 /// Metal buffers and kernels implementing `warpspec_gpu::spill::SpillDevice`.
@@ -146,7 +145,6 @@ struct Metal<'g> {
     chunk: u64,
     cands: u64,
     group: NonZeroUsize,
-    ordered: bool,
     deadlock: bool,
     threads: usize,
     gpu_s: f64,
@@ -203,8 +201,7 @@ impl<'g> Metal<'g> {
                 cand_key: gpu.buffer(cands_fp, "symmetry candidate keys")?,
                 init_code: gpu
                     .buffer(usize::try_from(opts.cands)? * 4, "seed invariant scratch")?,
-                seed_seen: std::collections::HashSet::new(),
-                in_seed: false,
+                seed_seen: None,
             })
         } else {
             None
@@ -248,7 +245,6 @@ impl<'g> Metal<'g> {
             chunk: opts.chunk,
             cands: opts.cands,
             group,
-            ordered: model.meta().symmetry,
             deadlock: model.meta().check_deadlock,
             threads,
             gpu_s: 0.0,
@@ -259,6 +255,30 @@ impl<'g> Metal<'g> {
         // SAFETY: nothing is queued
         unsafe { eng.ctl.slice_mut::<u32>(CTL_WORDS).fill(0) };
         Ok(eng)
+    }
+
+    fn filter_args(&self) -> [Arg<'_>; 7] {
+        [
+            Arg::Buf(&self.cand),
+            Arg::Buf(&self.cand_len),
+            Arg::Buf(&self.miss),
+            Arg::Buf(&self.miss_fp),
+            Arg::Buf(&self.miss_len),
+            Arg::Buf(&self.set),
+            Arg::Bytes(bytes_of(&self.cgeo)),
+        ]
+    }
+
+    /// # Safety
+    /// The filter batch finished and wrote at most the candidate capacity.
+    unsafe fn collect_misses(&self, out: &mut Misses) {
+        // SAFETY: the caller guarantees the count and both arrays are ready.
+        unsafe {
+            let n = self.miss_len.slice::<u32>(1)[0] as usize;
+            out.words
+                .extend_from_slice(self.miss.slice::<u64>(n * self.words));
+            out.fps.extend_from_slice(self.miss_fp.slice::<u64>(n));
+        }
     }
 
     fn zero(&mut self, which: fn(&Self) -> &Buffer) -> Result<()> {
@@ -327,147 +347,6 @@ impl SpillDevice for Metal<'_> {
             self.miss_len.slice_mut::<u32>(1)[0] = 0;
             self.ctl.slice_mut::<u32>(CTL_WORDS)[CTL_N] = n as u32;
         }
-        if self.ordered && !seed {
-            let sym = self
-                .sym
-                .as_mut()
-                .ok_or_else(|| eyre!("compact SYMMETRY buffers were not allocated"))?;
-            if sym.in_seed {
-                sym.in_seed = false;
-                sym.seed_seen.clear();
-                sym.seed_seen.shrink_to_fit();
-            }
-            let sym_args = CSymExpandArgs {
-                n,
-                cand_cap: self.cands,
-                deadlock: u32::from(self.deadlock),
-                pad: 0,
-            };
-            let mut b = self.gpu.batch()?;
-            b.dispatch(
-                &self.expand_sym,
-                &[
-                    Arg::Buf(&self.cur),
-                    Arg::Buf(&self.cand),
-                    Arg::Buf(&self.miss_fp),
-                    Arg::Buf(&sym.cand_key),
-                    Arg::Buf(&self.cand_len),
-                    Arg::Buf(&self.set),
-                    Arg::Bytes(bytes_of(&self.cgeo)),
-                    Arg::Buf(&self.stats),
-                    Arg::Bytes(bytes_of(&sym_args)),
-                ],
-                n,
-                self.group,
-            );
-            self.gpu_s += b.finish()?.gpu_s;
-
-            let st = read_stats(&self.stats);
-            // SAFETY: the command buffer finished
-            let n_cand = u64::from(unsafe { self.cand_len.slice::<u32>(1)[0] });
-            let overflowed =
-                n_cand > self.cands || st.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
-            if !overflowed && n_cand > 0 {
-                let k = usize::try_from(n_cand)?;
-                // SAFETY: the command buffer finished and wrote `k` entries in unified memory
-                unsafe {
-                    let fps = self.miss_fp.slice::<u64>(k);
-                    let keys = sym.cand_key.slice::<u64>(k);
-                    let cand_words = self.cand.slice::<u64>(k * w);
-                    let winners = warpspec_gpu::symmetry::select_winners(fps, keys);
-                    out.words.reserve(winners.len() * w);
-                    out.fps.reserve(winners.len());
-                    for idx in winners {
-                        let i = idx as usize;
-                        out.words.extend_from_slice(&cand_words[i * w..(i + 1) * w]);
-                        out.fps.push(fps[i]);
-                    }
-                }
-            }
-            return Ok(SpanExpand {
-                n_cand,
-                gen_all: st.gen_all,
-                gen_in: st.gen_in,
-                added: 0,
-                err: st.err,
-                inv: st.inv,
-                misses_collected: !overflowed,
-            });
-        }
-        if self.ordered && seed {
-            let sym = self
-                .sym
-                .as_mut()
-                .ok_or_else(|| eyre!("compact SYMMETRY buffers were not allocated"))?;
-            sym.in_seed = true;
-            let args = Args {
-                n,
-                next_cap: self.cands,
-                k: self.k,
-                deadlock: u32::from(self.deadlock),
-                dense: 0,
-                pad: 0,
-            };
-            let mut b = self.gpu.batch()?;
-            b.dispatch(
-                &self.seed_ordered,
-                &[
-                    Arg::Buf(&self.cur),
-                    Arg::Buf(&self.cand),
-                    Arg::Buf(&self.cand_len),
-                    Arg::Buf(&self.level),
-                    Arg::Buf(&self.stats),
-                    Arg::Bytes(args.bytes()),
-                ],
-                1,
-                NonZeroUsize::MIN,
-            );
-            self.gpu_s += b.finish()?.gpu_s;
-
-            let st = read_stats(&self.stats);
-            // SAFETY: the command buffer finished
-            let n_cand = u64::from(unsafe { self.cand_len.slice::<u32>(1)[0] });
-            let overflowed =
-                n_cand > self.cands || st.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
-            if !overflowed && n_cand > 0 {
-                // Compute fingerprints in exact Init order via `ws_init_eval` instead of
-                // scrambling via parallel `ws_cfilter`.
-                let mut fb = self.gpu.batch()?;
-                fb.dispatch(
-                    &self.init_eval,
-                    &[
-                        Arg::Buf(&self.cand),
-                        Arg::Buf(&self.miss_fp),
-                        Arg::Buf(&sym.init_code),
-                        Arg::Bytes(bytes_of(&n_cand)),
-                    ],
-                    n_cand,
-                    self.group.min(self.init_eval.max_threads()),
-                );
-                self.gpu_s += fb.finish()?.gpu_s;
-                let k = usize::try_from(n_cand)?;
-                // SAFETY: the command buffer finished and wrote `k` entries in unified memory
-                unsafe {
-                    let cand_words = self.cand.slice::<u64>(k * w);
-                    let cand_fps = self.miss_fp.slice::<u64>(k);
-                    for (i, &fp) in cand_fps.iter().enumerate() {
-                        if !sym.seed_seen.contains(&fp) {
-                            out.words.extend_from_slice(&cand_words[i * w..(i + 1) * w]);
-                            out.fps.push(fp);
-                        }
-                    }
-                }
-            }
-            return Ok(SpanExpand {
-                n_cand,
-                gen_all: st.gen_all,
-                gen_in: st.gen_in,
-                added: st.added,
-                err: st.err,
-                inv: st.inv,
-                misses_collected: !overflowed,
-            });
-        }
         let args = Args {
             n,
             next_cap: self.cands,
@@ -476,8 +355,6 @@ impl SpillDevice for Metal<'_> {
             dense: 0,
             pad: 0,
         };
-        let cap_group = [self.cands as u32, u32::try_from(self.group.get())?];
-        let mut b = self.gpu.batch()?;
         let level_args = [
             Arg::Buf(&self.cur),
             Arg::Buf(&self.cand),
@@ -487,61 +364,130 @@ impl SpillDevice for Metal<'_> {
             Arg::Bytes(args.bytes()),
             Arg::Buf(&self.ctl),
         ];
-        if seed {
-            b.dispatch(&self.seed, &level_args[..6], n, self.group);
-        } else {
-            b.dispatch(&self.expand, &level_args, n, self.group);
-        }
-        b.dispatch(
-            &self.grid_k,
-            &[
-                Arg::Buf(&self.cand_len),
-                Arg::Buf(&self.stats),
-                Arg::Buf(&self.grid),
-                Arg::Bytes(bytes_of(&cap_group)),
-            ],
-            1,
-            NonZeroUsize::MIN,
-        );
-        b.dispatch_indirect(
-            &self.filter,
-            &[
-                Arg::Buf(&self.cand),
-                Arg::Buf(&self.cand_len),
-                Arg::Buf(&self.miss),
-                Arg::Buf(&self.miss_fp),
-                Arg::Buf(&self.miss_len),
-                Arg::Buf(&self.set),
-                Arg::Bytes(bytes_of(&self.cgeo)),
-            ],
-            &self.grid,
-            0,
-            self.group,
-        );
-        self.gpu_s += b.finish()?.gpu_s;
+        let mut b = self.gpu.batch()?;
+        match (&mut self.sym, seed) {
+            (Some(sym), false) => {
+                sym.seed_seen = None;
+                let sym_args = CSymExpandArgs {
+                    n,
+                    cand_cap: self.cands,
+                    deadlock: u32::from(self.deadlock),
+                    pad: 0,
+                };
 
+                b.dispatch(
+                    &self.expand_sym,
+                    &[
+                        Arg::Buf(&self.cur),
+                        Arg::Buf(&self.cand),
+                        Arg::Buf(&self.miss_fp),
+                        Arg::Buf(&sym.cand_key),
+                        Arg::Buf(&self.cand_len),
+                        Arg::Buf(&self.set),
+                        Arg::Bytes(bytes_of(&self.cgeo)),
+                        Arg::Buf(&self.stats),
+                        Arg::Bytes(bytes_of(&sym_args)),
+                    ],
+                    n,
+                    self.group,
+                );
+            }
+            (Some(sym), true) => {
+                sym.seed_seen.get_or_insert_default();
+                b.dispatch(&self.seed_ordered, &level_args[..6], 1, NonZeroUsize::MIN);
+            }
+            (None, _) => {
+                let cap_group = [self.cands as u32, u32::try_from(self.group.get())?];
+                if seed {
+                    b.dispatch(&self.seed, &level_args[..6], n, self.group);
+                } else {
+                    b.dispatch(&self.expand, &level_args, n, self.group);
+                }
+                b.dispatch(
+                    &self.grid_k,
+                    &[
+                        Arg::Buf(&self.cand_len),
+                        Arg::Buf(&self.stats),
+                        Arg::Buf(&self.grid),
+                        Arg::Bytes(bytes_of(&cap_group)),
+                    ],
+                    1,
+                    NonZeroUsize::MIN,
+                );
+                b.dispatch_indirect(&self.filter, &self.filter_args(), &self.grid, 0, self.group);
+            }
+        }
+        self.gpu_s += b.finish()?.gpu_s;
         let st = read_stats(&self.stats);
         // SAFETY: the command buffer finished
         let n_cand = u64::from(unsafe { self.cand_len.slice::<u32>(1)[0] });
-        let overflowed = n_cand > self.cands || st.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
-        if !overflowed {
-            // SAFETY: the command buffer finished and wrote at most `cands` misses
-            unsafe {
-                let n_miss = self.miss_len.slice::<u32>(1)[0] as usize;
-                out.words
-                    .extend_from_slice(self.miss.slice::<u64>(n_miss * w));
-                out.fps.extend_from_slice(self.miss_fp.slice::<u64>(n_miss));
-            }
-        }
-        Ok(SpanExpand {
+        let collected = n_cand <= self.cands && st.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) == 0;
+        let span = SpanExpand {
             n_cand,
             gen_all: st.gen_all,
             gen_in: st.gen_in,
-            added: st.added,
+            added: if self.sym.is_some() && !seed {
+                0
+            } else {
+                st.added
+            },
             err: st.err,
             inv: st.inv,
-            misses_collected: !overflowed,
-        })
+            misses_collected: collected,
+        };
+        if !collected {
+            return Ok(span);
+        }
+        let Some(sym) = &self.sym else {
+            // SAFETY: the indirect filter finished without overflow.
+            unsafe { self.collect_misses(out) };
+            return Ok(span);
+        };
+        if n_cand == 0 {
+            return Ok(span);
+        }
+        if seed {
+            // Compute fingerprints in exact Init order via `ws_init_eval` instead of
+            // scrambling via parallel `ws_cfilter`.
+            let mut fb = self.gpu.batch()?;
+            fb.dispatch(
+                &self.init_eval,
+                &[
+                    Arg::Buf(&self.cand),
+                    Arg::Buf(&self.miss_fp),
+                    Arg::Buf(&sym.init_code),
+                    Arg::Bytes(bytes_of(&n_cand)),
+                ],
+                n_cand,
+                self.group.min(self.init_eval.max_threads()),
+            );
+            self.gpu_s += fb.finish()?.gpu_s;
+        }
+        let k = usize::try_from(n_cand)?;
+        // SAFETY: the producing batches finished and the candidate count fits.
+        let (fps, states) =
+            unsafe { (self.miss_fp.slice::<u64>(k), self.cand.slice::<u64>(k * w)) };
+        let append = |out: &mut Misses, i: usize| {
+            out.words.extend_from_slice(&states[i * w..(i + 1) * w]);
+            out.fps.push(fps[i]);
+        };
+        if let Some(seen) = &sym.seed_seen {
+            for (i, fp) in fps.iter().enumerate() {
+                if !seen.contains(fp) {
+                    append(out, i);
+                }
+            }
+        } else {
+            // SAFETY: the expansion wrote a key for every candidate.
+            let keys = unsafe { sym.cand_key.slice::<u64>(k) };
+            let winners = warpspec_gpu::symmetry::select_winners(fps, keys);
+            out.words.reserve(winners.len() * w);
+            out.fps.reserve(winners.len());
+            for i in winners {
+                append(out, i as usize);
+            }
+        }
+        Ok(span)
     }
 
     fn filter_misses(&mut self, n_cand: u64, out: &mut Misses) -> Result<()> {
@@ -549,7 +495,6 @@ impl SpillDevice for Metal<'_> {
         if keep == 0 {
             return Ok(());
         }
-        let w = self.words;
         // SAFETY: no command buffer is queued
         unsafe {
             self.cand_len.slice_mut::<u32>(1)[0] = keep;
@@ -558,26 +503,13 @@ impl SpillDevice for Metal<'_> {
         let mut fb = self.gpu.batch()?;
         fb.dispatch(
             &self.filter,
-            &[
-                Arg::Buf(&self.cand),
-                Arg::Buf(&self.cand_len),
-                Arg::Buf(&self.miss),
-                Arg::Buf(&self.miss_fp),
-                Arg::Buf(&self.miss_len),
-                Arg::Buf(&self.set),
-                Arg::Bytes(bytes_of(&self.cgeo)),
-            ],
+            &self.filter_args(),
             u64::from(keep),
             self.group,
         );
         self.gpu_s += fb.finish()?.gpu_s;
-        // SAFETY: the filter batch finished and wrote at most `keep <= cands` misses
-        unsafe {
-            let n_miss = self.miss_len.slice::<u32>(1)[0] as usize;
-            out.words
-                .extend_from_slice(self.miss.slice::<u64>(n_miss * w));
-            out.fps.extend_from_slice(self.miss_fp.slice::<u64>(n_miss));
-        }
+        // SAFETY: the filter batch finished and wrote at most `keep <= cands` misses.
+        unsafe { self.collect_misses(out) };
         Ok(())
     }
 
@@ -614,10 +546,8 @@ impl SpillDevice for Metal<'_> {
     }
 
     fn insert_batch(&mut self, _words: &[u64], fps: &[u64]) -> Result<u64> {
-        if let Some(sym) = self.sym.as_mut()
-            && sym.in_seed
-        {
-            sym.seed_seen.extend(fps.iter().copied());
+        if let Some(seen) = self.sym.as_mut().and_then(|sym| sym.seed_seen.as_mut()) {
+            seen.extend(fps.iter().copied());
         }
         if fps.len() > self.cands as usize {
             bail!(

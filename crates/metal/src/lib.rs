@@ -12,6 +12,8 @@
 //! whose threads each walk one random behavior (`sim::Simulator`). The searches and the
 //! tracer exist only on macOS; elsewhere this crate is just the platform-independent metadata
 
+#![warn(clippy::dbg_macro, clippy::todo, clippy::fn_params_excessive_bools)]
+
 use std::num::NonZeroUsize;
 
 /// Default number of Metal threads per group

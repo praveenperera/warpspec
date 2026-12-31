@@ -27,10 +27,10 @@ use crate::isa::{
     Sreg, Sym,
 };
 use crate::kernels::{
-    INVARIANTS_FN, Kernels, entry, entry_addr, entry_points, func_n, load_state, mov, params,
-    shfl64, store_state, tid, update,
+    INVARIANTS_FN, Kernels, entry, entry_addr, entry_points, func_n, kernel_params, load_state,
+    mov, shfl64, store_state, tid, update,
 };
-use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, Sink, TraceArgs, Val, translate};
+use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, TraceArgs, TraceSink};
 
 /// cu/sim.cuh's walk states
 const RUNNING: u64 = 0;
@@ -272,11 +272,10 @@ impl ActionSink {
     }
 }
 
-impl Sink for ActionSink {
-    fn generated(&self, _: &mut Body) {}
-    fn overflow(&self, _: &mut Body) {}
-    fn emit(&self, _: &mut Body, _: Vec<Reg>) {}
-    fn pruned(&self, _: &mut Body, _: Reg) {}
+impl TraceSink for ActionSink {
+    fn walk(&self) -> TraceWalk {
+        TraceWalk::Ordered
+    }
 
     fn trace(&self, b: &mut Body, ev: TraceArgs) -> R<Reg> {
         let TraceArgs::Build {
@@ -378,11 +377,10 @@ struct SuccessorSink {
     lost: Reg,
 }
 
-impl Sink for SuccessorSink {
-    fn generated(&self, _: &mut Body) {}
-    fn overflow(&self, _: &mut Body) {}
-    fn emit(&self, _: &mut Body, _: Vec<Reg>) {}
-    fn pruned(&self, _: &mut Body, _: Reg) {}
+impl TraceSink for SuccessorSink {
+    fn walk(&self) -> TraceWalk {
+        TraceWalk::Ordered
+    }
 
     fn trace(&self, b: &mut Body, ev: TraceArgs) -> R<Reg> {
         let TraceArgs::Build {
@@ -527,16 +525,6 @@ fn step_fn(k: &Kernels, rule: StepRule, slots: &[u32], data: &mut DataSet) -> R<
     Ok(f)
 }
 
-/// The model's ordered walk from `s`, its builds to `sink`: the u32 number of builds
-fn ordered(k: &Kernels, data: &mut DataSet, b: &mut Body, s: &[Reg], sink: &dyn Sink) -> R<Reg> {
-    let state = Val::Agg(s.iter().map(|&x| Val::S(x)).collect());
-    let walk = k.cx.func(TraceWalk::Ordered.name())?;
-    match translate(k.cx, data, b, walk, vec![state], Some(sink))? {
-        Val::S(n) if n.class == Class::B32 => Ok(n),
-        _ => Err("the ordered walk returns no u32".into()),
-    }
-}
-
 /// Ends the step where the walk lost a build or its count saturated, unless `failed` holds
 fn lost(b: &mut Body, step: &Step, lost: Reg, n: Reg, failed: Reg) {
     let saturated = b.setp(Cmp::Eq, It::U32, n, u64::from(warpspec_abi::SATURATED));
@@ -608,7 +596,7 @@ fn by_action(
         code: b.imm(Class::B32, 0),
         lost: b.imm(Class::Pred, 0),
     };
-    let built = ordered(k, data, b, s, &sink)?;
+    let built = k.walk(data, b, s, &sink)?;
     // a lone action's earlier failure stands, since the walk stopped there
     let failed = b.setp(Cmp::Ne, It::U64, sink.err, 0);
     lost(b, step, sink.lost, built, failed);
@@ -644,7 +632,7 @@ fn by_successor(k: &Kernels, data: &mut DataSet, b: &mut Body, s: &[Reg], step: 
         failing: b.imm(Class::Pred, 0),
         lost: b.imm(Class::Pred, 0),
     };
-    let built = ordered(k, data, b, s, &sink)?;
+    let built = k.walk(data, b, s, &sink)?;
     let Reservoir { pick, rng, kept } = &sink.reservoir;
     let (kept, other) = (*kept, sink.other);
     mov(b, step.rng, *rng);
@@ -787,24 +775,24 @@ fn begin(b: &mut Body, w: u64, init: Reg, n_init: Reg, seed: Reg, id: Reg) -> (W
 /// `ws_sim_start(init, n_init, seed, base, n, cur, walks)`: starts the chunk's `n`
 /// behaviors, from behavior `base` on, at their initial states
 fn start(w: u64) -> Function {
-    const P: [&str; 7] = [
-        "p_init", "p_n_init", "p_seed", "p_base", "p_n", "p_cur", "p_walks",
-    ];
     let mut b = Body::default();
-    let p = params(&mut b, &P, &[true, false, false, false, false, true, true]);
+    kernel_params!(b, names;
+        Global(init), Raw(n_init), Raw(seed), Raw(base), Raw(n),
+        Global(cur), Global(walks),
+    );
     let t = tid(&mut b);
     let done = b.label();
-    let out = b.setp(Cmp::Ge, It::U64, t, p[4]);
+    let out = b.setp(Cmp::Ge, It::U64, t, n);
     b.branch(out, true, done);
-    let id = b.op2(Op2::Add, It::U64, p[3], t);
-    let (walk, s) = begin(&mut b, w, p[0], p[1], p[2], id);
-    let a = entry_addr(&mut b, p[6], t, WALK_WORDS);
+    let id = b.op2(Op2::Add, It::U64, base, t);
+    let (walk, s) = begin(&mut b, w, init, n_init, seed, id);
+    let a = entry_addr(&mut b, walks, t, WALK_WORDS);
     walk.store(&mut b, a);
-    let a = entry_addr(&mut b, p[5], t, w);
+    let a = entry_addr(&mut b, cur, t, w);
     store_state(&mut b, a, &s);
     b.place(done);
     b.push(Inst::Ret);
-    entry("ws_sim_start", &P, b)
+    entry("ws_sim_start", &names, b)
 }
 
 /// `ws_sim_walk(cur, walks, n, depth, seg, deadlock, stop, alive, slot)`: up to `seg` more
@@ -812,25 +800,11 @@ fn start(w: u64) -> Function {
 /// `alive[slot]`; a failing walk lowers `stop` to its index and the walks above it give up.
 /// Every lane of a warp reaches the count
 fn walk(w: u64) -> Function {
-    const P: [&str; 9] = [
-        "p_cur",
-        "p_walks",
-        "p_n",
-        "p_depth",
-        "p_seg",
-        "p_deadlock",
-        "p_stop",
-        "p_alive",
-        "p_slot",
-    ];
     let mut b = Body::default();
-    let p = params(
-        &mut b,
-        &P,
-        &[true, true, false, false, false, false, true, true, false],
+    kernel_params!(b, names;
+        Global(cur), Global(walks), Raw(n), Raw(depth), Raw(seg),
+        Raw(deadlock), Global(stop), Global(alive), Raw(slot),
     );
-    let [cur, walks, n, depth, seg, deadlock, stop, alive, slot] =
-        [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]];
     let t = tid(&mut b);
     let live = b.imm(Class::B64, 0);
     let count = b.label();
@@ -935,31 +909,18 @@ fn walk(w: u64) -> Function {
     });
     b.place(done);
     b.push(Inst::Ret);
-    entry("ws_sim_walk", &P, b)
+    entry("ws_sim_walk", &names, b)
 }
 
 /// `ws_sim_replay(init, n_init, seed, id, depth, deadlock, path, out)`: walks behavior
 /// `id` alone, on one thread, for at most `depth` steps, writing each state it reaches to
 /// `path` and how it ended to `out`
 fn replay(w: u64) -> Function {
-    const P: [&str; 8] = [
-        "p_init",
-        "p_n_init",
-        "p_seed",
-        "p_id",
-        "p_depth",
-        "p_deadlock",
-        "p_path",
-        "p_out",
-    ];
     let mut b = Body::default();
-    let p = params(
-        &mut b,
-        &P,
-        &[true, false, false, false, false, false, true, true],
+    kernel_params!(b, names;
+        Global(init), Raw(n_init), Raw(seed), Raw(id), Raw(depth),
+        Raw(deadlock), Global(path), Global(out),
     );
-    let [init, n_init, seed, id, depth, deadlock, path, out] =
-        [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]];
     let t = tid(&mut b);
     let done = b.label();
     let other = b.setp(Cmp::Ne, It::U64, t, 0);
@@ -985,28 +946,29 @@ fn replay(w: u64) -> Function {
     walk.store(&mut b, out);
     b.place(done);
     b.push(Inst::Ret);
-    entry("ws_sim_replay", &P, b)
+    entry("ws_sim_replay", &names, b)
 }
 
 /// `ws_sim_init(init, n_init, codes)`: the invariant code of each of Init's states, which TLC
 /// checks before it walks from any
 fn init_codes(w: u64) -> Function {
-    const P: [&str; 3] = ["p_init", "p_n_init", "p_codes"];
     let mut b = Body::default();
-    let p = params(&mut b, &P, &[true, false, true]);
+    kernel_params!(b, names;
+        Global(init), Raw(n_init), Global(codes),
+    );
     let t = tid(&mut b);
     let done = b.label();
-    let out = b.setp(Cmp::Ge, It::U64, t, p[1]);
+    let out = b.setp(Cmp::Ge, It::U64, t, n_init);
     b.branch(out, true, done);
-    let a = entry_addr(&mut b, p[0], t, w);
+    let a = entry_addr(&mut b, init, t, w);
     let s = load_state(&mut b, a, w);
     let c = b
         .call(INVARIANTS_FN, Some(Class::B32), s)
         .expect("a return register");
     let c = b.cvt(It::U64, It::U32, c);
-    let a = entry_addr(&mut b, p[2], t, 1);
+    let a = entry_addr(&mut b, codes, t, 1);
     store_state(&mut b, a, &[c]);
     b.place(done);
     b.push(Inst::Ret);
-    entry("ws_sim_init", &P, b)
+    entry("ws_sim_init", &names, b)
 }

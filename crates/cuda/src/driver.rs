@@ -143,144 +143,74 @@ fn candidates() -> Vec<PathBuf> {
     names.iter().map(PathBuf::from).collect()
 }
 
-type InitFn = unsafe extern "system" fn(c_uint) -> CuResult;
-type IntOutFn = unsafe extern "system" fn(*mut c_int) -> CuResult;
-type DeviceGetFn = unsafe extern "system" fn(*mut CuDevice, c_int) -> CuResult;
-type DeviceGetNameFn = unsafe extern "system" fn(*mut c_char, c_int, CuDevice) -> CuResult;
-type DeviceGetAttributeFn = unsafe extern "system" fn(*mut c_int, c_int, CuDevice) -> CuResult;
-type DeviceTotalMemFn = unsafe extern "system" fn(*mut usize, CuDevice) -> CuResult;
-type PrimaryCtxRetainFn = unsafe extern "system" fn(*mut CuContext, CuDevice) -> CuResult;
-type PrimaryCtxReleaseFn = unsafe extern "system" fn(CuDevice) -> CuResult;
-type CtxSetCurrentFn = unsafe extern "system" fn(CuContext) -> CuResult;
-type CtxSynchronizeFn = unsafe extern "system" fn() -> CuResult;
-type MemGetInfoFn = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
-type ModuleLoadDataFn = unsafe extern "system" fn(*mut CuModule, *const c_void) -> CuResult;
 type LinkState = *mut c_void;
-type LinkCreateFn =
-    unsafe extern "system" fn(c_uint, *mut c_int, *mut *mut c_void, *mut LinkState) -> CuResult;
-type LinkAddDataFn = unsafe extern "system" fn(
-    LinkState,
-    c_int,
-    *mut c_void,
-    usize,
-    *const c_char,
-    c_uint,
-    *mut c_int,
-    *mut *mut c_void,
-) -> CuResult;
-type LinkCompleteFn =
-    unsafe extern "system" fn(LinkState, *mut *mut c_void, *mut usize) -> CuResult;
-type LinkDestroyFn = unsafe extern "system" fn(LinkState) -> CuResult;
-type ModuleUnloadFn = unsafe extern "system" fn(CuModule) -> CuResult;
-type ModuleGetFunctionFn =
-    unsafe extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult;
-type MemAllocFn = unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult;
-type MemFreeFn = unsafe extern "system" fn(CuDevicePtr) -> CuResult;
-type MemcpyHtoDFn = unsafe extern "system" fn(CuDevicePtr, *const c_void, usize) -> CuResult;
-type MemcpyDtoHFn = unsafe extern "system" fn(*mut c_void, CuDevicePtr, usize) -> CuResult;
-type MemcpyDtoDFn = unsafe extern "system" fn(CuDevicePtr, CuDevicePtr, usize) -> CuResult;
-type MemsetD8Fn = unsafe extern "system" fn(CuDevicePtr, u8, usize) -> CuResult;
-type LaunchKernelFn = unsafe extern "system" fn(
-    CuFunction,
-    c_uint,
-    c_uint,
-    c_uint,
-    c_uint,
-    c_uint,
-    c_uint,
-    c_uint,
-    CuStream,
-    *mut *mut c_void,
-    *mut *mut c_void,
-) -> CuResult;
 type ErrorTextFn = unsafe extern "system" fn(CuResult, *mut *const c_char) -> CuResult;
 
-/// The resolved entry points, valid while `_lib` is loaded
-struct Api {
-    init: InitFn,
-    driver_get_version: IntOutFn,
-    device_get_count: IntOutFn,
-    device_get: DeviceGetFn,
-    device_get_name: DeviceGetNameFn,
-    device_get_attribute: DeviceGetAttributeFn,
-    device_total_mem: DeviceTotalMemFn,
-    primary_ctx_retain: PrimaryCtxRetainFn,
-    primary_ctx_release: PrimaryCtxReleaseFn,
-    ctx_set_current: CtxSetCurrentFn,
-    ctx_synchronize: CtxSynchronizeFn,
-    mem_get_info: MemGetInfoFn,
-    module_load_data: ModuleLoadDataFn,
-    link_create: LinkCreateFn,
-    link_add_data: LinkAddDataFn,
-    link_complete: LinkCompleteFn,
-    link_destroy: LinkDestroyFn,
-    module_unload: ModuleUnloadFn,
-    module_get_function: ModuleGetFunctionFn,
-    mem_alloc: MemAllocFn,
-    mem_free: MemFreeFn,
-    memcpy_htod: MemcpyHtoDFn,
-    memcpy_dtoh: MemcpyDtoHFn,
-    memcpy_dtod: MemcpyDtoDFn,
-    memset_d8: MemsetD8Fn,
-    launch_kernel: LaunchKernelFn,
-    get_error_name: ErrorTextFn,
-    get_error_string: ErrorTextFn,
-    /// cuInit's outcome, which every later call needs and which runs once per process
-    init_result: OnceLock<Result<(), DriverError>>,
-    /// The library's file, for reports
-    path: String,
-    // dropped last, after the copies of its entry points above are unreachable
-    _lib: Library,
+// Keep each cuda.h signature beside the exact symbol (including its ABI version).
+macro_rules! driver_api {
+    ($($field:ident: $name:literal($($arg:ty),*)),* $(,)?) => {
+        struct Api {
+            $($field: unsafe extern "system" fn($($arg),*) -> CuResult,)*
+            init_result: OnceLock<Result<(), DriverError>>,
+            path: String,
+            // Keep the library loaded until all its entry points are unreachable.
+            _lib: Library,
+        }
+
+        impl Api {
+            fn load(lib: Library, path: String) -> Result<Self, DriverError> {
+                Ok(Self {
+                    // SAFETY: each field has its cuda.h signature and the library
+                    // outlives the copied function pointers.
+                    $($field: *unsafe { lib.get(concat!($name, "\0").as_bytes()) }
+                        .map_err(|_| DriverError::Symbol {name: $name, path: path.clone()})?,)*
+                    init_result: OnceLock::new(),
+                    path,
+                    _lib: lib,
+                })
+            }
+        }
+    };
+}
+
+driver_api! {
+    init: "cuInit"(c_uint),
+    driver_get_version: "cuDriverGetVersion"(*mut c_int),
+    device_get_count: "cuDeviceGetCount"(*mut c_int),
+    device_get: "cuDeviceGet"(*mut CuDevice, c_int),
+    device_get_name: "cuDeviceGetName"(*mut c_char, c_int, CuDevice),
+    device_get_attribute: "cuDeviceGetAttribute"(*mut c_int, c_int, CuDevice),
+    device_total_mem: "cuDeviceTotalMem_v2"(*mut usize, CuDevice),
+    primary_ctx_retain: "cuDevicePrimaryCtxRetain"(*mut CuContext, CuDevice),
+    primary_ctx_release: "cuDevicePrimaryCtxRelease_v2"(CuDevice),
+    ctx_set_current: "cuCtxSetCurrent"(CuContext),
+    ctx_synchronize: "cuCtxSynchronize"(),
+    mem_get_info: "cuMemGetInfo_v2"(*mut usize, *mut usize),
+    module_load_data: "cuModuleLoadData"(*mut CuModule, *const c_void),
+    link_create: "cuLinkCreate_v2"(c_uint, *mut c_int, *mut *mut c_void, *mut LinkState),
+    link_add_data: "cuLinkAddData_v2"(
+        LinkState, c_int, *mut c_void, usize,
+        *const c_char, c_uint, *mut c_int, *mut *mut c_void
+    ),
+    link_complete: "cuLinkComplete"(LinkState, *mut *mut c_void, *mut usize),
+    link_destroy: "cuLinkDestroy"(LinkState),
+    module_unload: "cuModuleUnload"(CuModule),
+    module_get_function: "cuModuleGetFunction"(*mut CuFunction, CuModule, *const c_char),
+    mem_alloc: "cuMemAlloc_v2"(*mut CuDevicePtr, usize),
+    mem_free: "cuMemFree_v2"(CuDevicePtr),
+    memcpy_htod: "cuMemcpyHtoD_v2"(CuDevicePtr, *const c_void, usize),
+    memcpy_dtoh: "cuMemcpyDtoH_v2"(*mut c_void, CuDevicePtr, usize),
+    memcpy_dtod: "cuMemcpyDtoD_v2"(CuDevicePtr, CuDevicePtr, usize),
+    memset_d8: "cuMemsetD8_v2"(CuDevicePtr, u8, usize),
+    launch_kernel: "cuLaunchKernel"(
+        CuFunction, c_uint, c_uint, c_uint,
+        c_uint, c_uint, c_uint, c_uint, CuStream, *mut *mut c_void, *mut *mut c_void
+    ),
+    get_error_name: "cuGetErrorName"(CuResult, *mut *const c_char),
+    get_error_string: "cuGetErrorString"(CuResult, *mut *const c_char),
 }
 
 impl Api {
-    fn load(lib: Library, path: String) -> Result<Self, DriverError> {
-        macro_rules! sym {
-            ($name:literal) => {{
-                // SAFETY: each field's type is the entry point's C signature from cuda.h, and
-                // the copied pointer lives in the same struct as the library it points into
-                let s = unsafe { lib.get(concat!($name, "\0").as_bytes()) };
-                *s.map_err(|_| DriverError::Symbol {
-                    name: $name,
-                    path: path.clone(),
-                })?
-            }};
-        }
-        Ok(Self {
-            init: sym!("cuInit"),
-            driver_get_version: sym!("cuDriverGetVersion"),
-            device_get_count: sym!("cuDeviceGetCount"),
-            device_get: sym!("cuDeviceGet"),
-            device_get_name: sym!("cuDeviceGetName"),
-            device_get_attribute: sym!("cuDeviceGetAttribute"),
-            device_total_mem: sym!("cuDeviceTotalMem_v2"),
-            primary_ctx_retain: sym!("cuDevicePrimaryCtxRetain"),
-            primary_ctx_release: sym!("cuDevicePrimaryCtxRelease_v2"),
-            ctx_set_current: sym!("cuCtxSetCurrent"),
-            ctx_synchronize: sym!("cuCtxSynchronize"),
-            mem_get_info: sym!("cuMemGetInfo_v2"),
-            module_load_data: sym!("cuModuleLoadData"),
-            link_create: sym!("cuLinkCreate_v2"),
-            link_add_data: sym!("cuLinkAddData_v2"),
-            link_complete: sym!("cuLinkComplete"),
-            link_destroy: sym!("cuLinkDestroy"),
-            module_unload: sym!("cuModuleUnload"),
-            module_get_function: sym!("cuModuleGetFunction"),
-            mem_alloc: sym!("cuMemAlloc_v2"),
-            mem_free: sym!("cuMemFree_v2"),
-            memcpy_htod: sym!("cuMemcpyHtoD_v2"),
-            memcpy_dtoh: sym!("cuMemcpyDtoH_v2"),
-            memcpy_dtod: sym!("cuMemcpyDtoD_v2"),
-            memset_d8: sym!("cuMemsetD8_v2"),
-            launch_kernel: sym!("cuLaunchKernel"),
-            get_error_name: sym!("cuGetErrorName"),
-            get_error_string: sym!("cuGetErrorString"),
-            init_result: OnceLock::new(),
-            path,
-            _lib: lib,
-        })
-    }
-
     /// The driver's text for `code` from `f`, or None when it has none
     fn error_text(f: ErrorTextFn, code: CuResult) -> Option<String> {
         let mut p: *const c_char = std::ptr::null();

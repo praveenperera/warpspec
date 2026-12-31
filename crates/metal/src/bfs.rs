@@ -123,8 +123,7 @@ pub(crate) struct Args {
 
 impl Args {
     pub(crate) fn bytes(&self) -> &[u8] {
-        // SAFETY: Args is repr(C) plain data with no padding bytes
-        unsafe { std::slice::from_raw_parts((self as *const Self).cast(), size_of::<Self>()) }
+        bytes_of(self)
     }
 }
 

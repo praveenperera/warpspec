@@ -17,7 +17,7 @@ use warpspec_gpu::live::{
 pub use warpspec_gpu::abi::{ERR_EDGES_FULL, ERR_STATES_FULL};
 pub use warpspec_gpu::live::{ProductWalk, Verdict};
 
-use crate::bfs::{MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Totals};
+use crate::bfs::{MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Totals, bytes_of};
 use crate::runtime::{Arg, Batch, Buffer, Gpu, Kernel};
 use crate::{Check, Model};
 
@@ -148,11 +148,6 @@ struct ProdArgs {
     round: u32,
     need: u32,
     need_x: u32,
-}
-
-fn bytes_of<T: Copy>(v: &T) -> &[u8] {
-    // SAFETY: T is plain data passed by value to a kernel
-    unsafe { std::slice::from_raw_parts((v as *const T).cast(), size_of::<T>()) }
 }
 
 fn kernel_name(s: Sweep) -> &'static str {
@@ -291,20 +286,7 @@ impl MetalLive {
     }
 
     fn read_u32_checked(buf: &Buffer, idx: usize, what: &str) -> Result<u32, LiveError> {
-        let end = idx
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(size_of::<u32>()))
-            .ok_or_else(|| {
-                LiveError::Failed(format!("checker error: {what} index {idx} overflows"))
-            })?;
-        if end > buf.bytes {
-            return Err(LiveError::Failed(format!(
-                "checker error: {what} index {idx} exceeds buffer ({} bytes)",
-                buf.bytes
-            )));
-        }
-        // SAFETY: nothing is queued and `end <= buf.bytes`
-        Ok(unsafe { buf.slice::<u32>(idx + 1)[idx] })
+        Ok(Self::read_slice_checked(buf, idx, 1, what)?[0])
     }
 
     fn read_slice_checked<'a, T: Copy>(
@@ -327,6 +309,19 @@ impl MetalLive {
         }
         // SAFETY: nothing is queued and `end * size_of::<T>() <= buf.bytes`
         Ok(unsafe { &buf.slice::<T>(end)[start..end] })
+    }
+
+    fn init_slice<'a, T: Copy>(
+        buf: &'a Buffer,
+        n: u64,
+        stride: usize,
+        what: &str,
+    ) -> Result<Cow<'a, [T]>, LiveError> {
+        let len = usize::try_from(n)
+            .ok()
+            .and_then(|n| n.checked_mul(stride))
+            .ok_or_else(|| LiveError::Failed(format!("checker error: {what} length overflows")))?;
+        Self::read_slice_checked(buf, 0, len, what).map(Cow::Borrowed)
     }
 
     fn read_vec_checked<T: Copy>(
@@ -416,41 +411,11 @@ impl LiveDevice for MetalLive {
     }
 
     fn read_init_err(&self, n_init: u64) -> Result<Cow<'_, [u32]>, LiveError> {
-        let len = usize::try_from(n_init)
-            .ok()
-            .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| LiveError::Failed("checker error: init_err length overflows".into()))?;
-        let bytes = len
-            .checked_mul(size_of::<u32>())
-            .ok_or_else(|| LiveError::Failed("checker error: init_err bytes overflow".into()))?;
-        if bytes > self.init_err.bytes {
-            return Err(LiveError::Failed(format!(
-                "checker error: init_err length {len} exceeds buffer ({} bytes)",
-                self.init_err.bytes
-            )));
-        }
-        // SAFETY: nothing is queued and `bytes <= self.init_err.bytes`; borrow unified memory in place.
-        Ok(Cow::Borrowed(unsafe { self.init_err.slice::<u32>(len) }))
+        Self::init_slice(&self.init_err, n_init, 3, "init_err")
     }
 
     fn read_init_sbits(&self, n_init: u64, sw: usize) -> Result<Cow<'_, [u64]>, LiveError> {
-        let len = usize::try_from(n_init)
-            .ok()
-            .and_then(|n| n.checked_mul(sw))
-            .ok_or_else(|| {
-                LiveError::Failed("checker error: init sbits length overflows".into())
-            })?;
-        let bytes = len
-            .checked_mul(size_of::<u64>())
-            .ok_or_else(|| LiveError::Failed("checker error: init sbits bytes overflow".into()))?;
-        if bytes > self.sbits.bytes {
-            return Err(LiveError::Failed(format!(
-                "checker error: init sbits length {len} exceeds buffer ({} bytes)",
-                self.sbits.bytes
-            )));
-        }
-        // SAFETY: nothing is queued and `bytes <= self.sbits.bytes`; borrow unified memory in place.
-        Ok(Cow::Borrowed(unsafe { self.sbits.slice::<u64>(len) }))
+        Self::init_slice(&self.sbits, n_init, sw, "init sbits")
     }
 
     fn prepare_check(&mut self, _c: usize, chk: &Check) -> Result<(), LiveError> {
@@ -610,21 +575,9 @@ impl LiveDevice for MetalLive {
             .map_err(|_| LiveError::Failed("checker error: liveness edge lo overflows".into()))?;
         let hi_i = usize::try_from(hi)
             .map_err(|_| LiveError::Failed("checker error: liveness edge hi overflows".into()))?;
-        let bytes = hi_i.checked_mul(size_of::<u32>()).ok_or_else(|| {
-            LiveError::Failed("checker error: liveness edge range overflows".into())
-        })?;
-        if bytes > self.src.bytes || bytes > self.dst.bytes {
-            return Err(LiveError::Failed(format!(
-                "checker error: liveness edge range {lo}..{hi} exceeds buffers"
-            )));
-        }
-        // SAFETY: nothing is queued and `hi_i * 4` fits inside both `src` and `dst`.
-        let (src, dst) = unsafe {
-            (
-                &self.src.slice::<u32>(hi_i)[lo_i..hi_i],
-                &self.dst.slice::<u32>(hi_i)[lo_i..hi_i],
-            )
-        };
+        let len = hi_i - lo_i;
+        let src = Self::read_slice_checked::<u32>(&self.src, lo_i, len, "edge sources")?;
+        let dst = Self::read_slice_checked::<u32>(&self.dst, lo_i, len, "edge destinations")?;
         for (i, (&s, &t)) in src.iter().zip(dst).enumerate() {
             visit(lo + i as u64, s, t)?;
         }

@@ -49,11 +49,6 @@ pub(crate) fn it(i: Int) -> It {
     It::of(i.bits() == 64, i.signed())
 }
 
-/// Whether `t` is a scalar: a bool or an integer, one register or, at 128 bits, two
-fn is_scalar(t: &Ty) -> bool {
-    matches!(t, Ty::Bool | Ty::Int(_))
-}
-
 /// Whether integer type `i` lives in a pair of registers
 fn is_wide(i: Int) -> bool {
     i.bits() == 128
@@ -312,14 +307,20 @@ pub(crate) trait Sink {
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes,
     /// with this nonzero u32 code ([`PrunedCodes`] reads it); once per generated copy
     fn pruned(&self, b: &mut Body, code: Reg);
-    /// A trace walk's event ([`warpspec_lir::traced`]), its operands in registers: the
-    /// predicate that stops the walk. The search's sinks take none
-    fn trace(&self, _b: &mut Body, ev: TraceArgs) -> R<Reg> {
-        Err(format!("{ev:?}: a trace event outside a trace walk"))
-    }
 }
 
-/// A trace event's operands, as [`Sink::trace`] takes them
+/// A walk and its consumer agree on which events can occur.
+pub(crate) trait TraceSink {
+    fn walk(&self) -> warpspec_lir::traced::TraceWalk;
+    fn trace(&self, b: &mut Body, ev: TraceArgs) -> R<Reg>;
+}
+
+pub(crate) enum Output<'a> {
+    Successors(&'a dyn Sink),
+    Trace(&'a dyn TraceSink),
+}
+
+/// A trace event's operands, as [`TraceSink::trace`] takes them
 #[derive(Debug)]
 pub(crate) enum TraceArgs {
     /// A kept successor `state` slot `slot` built, with the u32 count of its copies
@@ -598,7 +599,7 @@ pub(crate) fn translate<'m>(
     args: Vec<Val>,
     sink: Option<&dyn Sink>,
 ) -> R<Val> {
-    translate_out(cx, data, b, f, args, sink).map(|(v, _)| v)
+    translate_out(cx, data, b, f, args, sink.map(Output::Successors)).map(|(v, _)| v)
 }
 
 /// [`translate`], also giving the value each `&mut` parameter holds when `f` returns, in
@@ -609,7 +610,7 @@ pub(crate) fn translate_out<'m>(
     b: &mut Body,
     f: &'m Func,
     args: Vec<Val>,
-    sink: Option<&dyn Sink>,
+    sink: Option<Output<'_>>,
 ) -> R<(Val, Vec<Val>)> {
     let mut t = Tr {
         cx,
@@ -626,7 +627,7 @@ struct Tr<'a, 'm> {
     data: &'a mut DataSet,
     b: &'a mut Body,
     frames: Vec<Frame<'m>>,
-    sink: Option<&'a dyn Sink>,
+    sink: Option<Output<'a>>,
 }
 
 impl<'m> Tr<'_, 'm> {
@@ -778,7 +779,7 @@ impl<'m> Tr<'_, 'm> {
     fn storage(&mut self, t: &Ty, indexed: bool) -> R<Loc> {
         let leaves = leaf_count(t);
         Ok(
-            if leaves > VARS_LIMIT || (indexed && !is_scalar(t) && leaves > 0) {
+            if leaves > VARS_LIMIT || (indexed && !t.is_scalar() && leaves > 0) {
                 Loc::Mem(self.buffer(t)?)
             } else {
                 Loc::Vars(self.declare(t)?)
@@ -1188,10 +1189,13 @@ impl<'m> Tr<'_, 'm> {
 
     fn switch(&mut self, scrutinee: &'m Expr, arms: &'m [Arm]) -> R<()> {
         let it = scrutinee.ty.int().ok_or("a switch on a non-integer")?;
-        if is_wide(it) {
-            return self.switch_wide(scrutinee, arms);
+        let value = self.eval(scrutinee)?;
+        if !matches!(
+            (is_wide(it), &value),
+            (true, Val::W(_)) | (false, Val::S(_))
+        ) {
+            return Err(format!("switch value does not match {it:?}"));
         }
-        let v = self.eval_scalar(scrutinee)?;
         let merge = self.b.label();
         let mut seen = HashSet::new();
         let mut keys: Vec<(u64, u32)> = Vec::new();
@@ -1200,13 +1204,18 @@ impl<'m> Tr<'_, 'm> {
         for arm in arms {
             let l = self.b.label();
             for &c in &arm.cases {
-                if !it.holds(c) {
-                    return Err(format!("switch case {c} is not a {it:?}"));
+                // The first arm wins. Wide cases use all 128 bits of the literal.
+                if !seen.insert(c) {
+                    continue;
                 }
-                let key = reg_bits(it, c);
-                // a value an earlier arm takes never reaches this one, as in Rust
-                if seen.insert(key) {
-                    keys.push((key, l));
+                if let Val::W(v) = value {
+                    let k = wide::imm(self.b, c as u128);
+                    let hit = wide::cmp(self.b, Cmp::Eq, false, v, k);
+                    self.b.branch(hit, true, l);
+                } else if it.holds(c) {
+                    keys.push((reg_bits(it, c), l));
+                } else {
+                    return Err(format!("switch case {c} is not a {it:?}"));
                 }
             }
             if arm.default && default.is_none() {
@@ -1216,42 +1225,11 @@ impl<'m> Tr<'_, 'm> {
         }
         let trap = self.b.label();
         let default = default.unwrap_or(trap);
-        self.dispatch(it, v, &keys, default);
-        for (arm, &l) in arms.iter().zip(&labels) {
-            self.b.place(l);
-            self.block(&arm.body)?;
-            self.b.goto(merge);
+        if matches!(value, Val::W(_)) {
+            self.b.goto(default);
+        } else {
+            self.dispatch(it, value.s()?, &keys, default);
         }
-        self.b.place(trap);
-        self.b.push(Inst::Trap);
-        self.b.place(merge);
-        Ok(())
-    }
-
-    /// A switch on a 128-bit value: a compare for each case, in the arms' order
-    fn switch_wide(&mut self, scrutinee: &'m Expr, arms: &'m [Arm]) -> R<()> {
-        let v = self.eval(scrutinee)?.w()?;
-        let merge = self.b.label();
-        let mut seen = HashSet::new();
-        let mut default = None;
-        let mut labels = Vec::new();
-        for arm in arms {
-            let l = self.b.label();
-            for &c in &arm.cases {
-                // a value an earlier arm takes never reaches this one, as in Rust
-                if seen.insert(c as u128) {
-                    let k = wide::imm(self.b, c as u128);
-                    let hit = wide::cmp(self.b, Cmp::Eq, false, v, k);
-                    self.b.branch(hit, true, l);
-                }
-            }
-            if arm.default && default.is_none() {
-                default = Some(l);
-            }
-            labels.push(l);
-        }
-        let trap = self.b.label();
-        self.b.goto(default.unwrap_or(trap));
         for (arm, &l) in arms.iter().zip(&labels) {
             self.b.place(l);
             self.block(&arm.body)?;
@@ -1329,20 +1307,19 @@ impl<'m> Tr<'_, 'm> {
     /// An index expression as a 64-bit index, trapping when out of `n`, as Rust panics
     fn index_value(&mut self, i: &'m Expr, n: u64) -> R<Reg> {
         let it = i.ty.int().ok_or("an index that is not an integer")?;
-        if is_wide(it) {
-            // past 64 bits, or negative, is out of range of any array
-            let v = self.eval(i)?.w()?;
-            let high = self.b.setp(Cmp::Ne, It::U64, v.hi, 0u64);
-            self.b.push(Inst::TrapIf { p: high });
-            let oob = self.b.setp(Cmp::Ge, It::U64, v.lo, n);
-            self.b.push(Inst::TrapIf { p: oob });
-            return Ok(v.lo);
-        }
-        let v = self.eval_scalar(i)?;
+        let v = self.eval(i)?;
         let v = match (it.bits(), it.signed()) {
-            (64, _) => v,
-            (_, true) => self.b.cvt(It::S64, It::S32, v),
-            (_, false) => self.b.cvt(It::U64, It::U32, v),
+            (128, _) => {
+                let v = v.w()?;
+                // Past 64 bits, or negative, is out of range of any array.
+                let high = self.b.setp(Cmp::Ne, It::U64, v.hi, 0u64);
+                self.b.push(Inst::TrapIf { p: high });
+                v.lo
+            }
+            (64, _) => v.s()?,
+            (_, signed) => self
+                .b
+                .cvt(It::of(true, signed), It::of(false, signed), v.s()?),
         };
         let oob = self.b.setp(Cmp::Ge, It::U64, v, n);
         self.b.push(Inst::TrapIf { p: oob });
@@ -1742,11 +1719,6 @@ impl<'m> Tr<'_, 'm> {
         if matches!(op, BinOp::And | BinOp::Or) {
             return self.short_circuit(op == BinOp::And, l, r).map(Val::S);
         }
-        if op.is_cmp() && !is_scalar(&l.ty) {
-            let x = self.eval(l)?;
-            let y = self.eval(r)?;
-            return self.compare_agg(op, &l.ty, &x, &y).map(Val::S);
-        }
         let x = self.eval(l)?;
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             let i = e.ty.int().ok_or("a shift of a non-integer")?;
@@ -1755,7 +1727,12 @@ impl<'m> Tr<'_, 'm> {
         }
         let y = self.eval(r)?;
         if op.is_cmp() {
-            return self.compare_val(op, &l.ty, &x, &y).map(Val::S);
+            return if l.ty.is_scalar() {
+                self.compare_val(op, &l.ty, &x, &y)
+            } else {
+                self.compare_agg(op, &l.ty, &x, &y)
+            }
+            .map(Val::S);
         }
         if let (Val::W(x), Val::W(y)) = (&x, &y) {
             let i = l.ty.int().ok_or("a 128-bit operation of a non-integer")?;
@@ -1773,27 +1750,24 @@ impl<'m> Tr<'_, 'm> {
         }
         let i = l.ty.int().ok_or_else(|| format!("{op:?} of {:?}", l.ty))?;
         let t = it(i);
-        Ok(Val::S(match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                let o = match op {
-                    BinOp::Add => Op2::Add,
-                    BinOp::Sub => Op2::Sub,
-                    _ => Op2::Mul,
-                };
-                let r = self.b.op2(o, t, x, y);
-                self.normalize(i, r)
+        let op = match op {
+            BinOp::Add => Op2::Add,
+            BinOp::Sub => Op2::Sub,
+            BinOp::Mul => Op2::Mul,
+            BinOp::Div | BinOp::Rem => {
+                return Ok(Val::S(self.divide(i, op == BinOp::Rem, false, x, y)));
             }
-            BinOp::Div | BinOp::Rem => self.divide(i, op == BinOp::Rem, false, x, y),
-            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                // bitwise operations keep both normal forms: zero- and sign-extension alike
-                let o = match op {
-                    BinOp::BitAnd => Op2::And,
-                    BinOp::BitOr => Op2::Or,
-                    _ => Op2::Xor,
-                };
-                self.b.op2(o, t, x, y)
-            }
+            BinOp::BitAnd => Op2::And,
+            BinOp::BitOr => Op2::Or,
+            BinOp::BitXor => Op2::Xor,
             _ => return Err(format!("{op:?} of integers")),
+        };
+        let r = self.b.op2(op, t, x, y);
+        // Bitwise operations preserve both zero- and sign-extension.
+        Ok(Val::S(if matches!(op, Op2::Add | Op2::Sub | Op2::Mul) {
+            self.normalize(i, r)
+        } else {
+            r
         }))
     }
 
@@ -2223,53 +2197,68 @@ impl<'m> Tr<'_, 'm> {
 
     /// A trace walk's event, its operands evaluated in order and handed to the sink
     fn trace_event(&mut self, ev: &'m TraceEvent) -> R<Val> {
-        let sink = self.sink.ok_or("a sink call from a function without one")?;
-        let mut vals = Vec::new();
-        for x in ev.operands() {
-            let v = self.eval(x)?;
-            let mut regs = Vec::new();
-            v.leaves(&mut regs);
-            vals.push(regs);
-        }
-        let one = |rs: &[Reg]| -> R<Reg> {
-            match rs {
-                [r] => Ok(*r),
-                _ => Err(format!("{}: an operand that is not a scalar", ev.name())),
-            }
+        let Some(Output::Trace(sink)) = self.sink else {
+            return Err("a trace event outside a trace walk".into());
         };
-        let args = match (ev, vals.as_slice()) {
-            (TraceEvent::Kept { .. }, [slot, copies, state]) => TraceArgs::Kept {
-                slot: one(slot)?,
-                copies: one(copies)?,
-                state: state.clone(),
+        let args = match ev {
+            TraceEvent::Kept {
+                slot,
+                copies,
+                state,
+            } => TraceArgs::Kept {
+                slot: self.eval_scalar(slot)?,
+                copies: self.eval_scalar(copies)?,
+                state: self.eval_words(state)?,
             },
-            (TraceEvent::Overflow { .. }, [slot, site, _, _]) => TraceArgs::Overflow {
-                slot: one(slot)?,
-                site: one(site)?,
-            },
-            (TraceEvent::Pruned { .. }, [slot, code, cursor]) => TraceArgs::Pruned {
-                slot: one(slot)?,
-                code: one(code)?,
-                cursor: cursor.clone(),
-            },
-            (TraceEvent::Build { .. }, [slot, copies, outcome, code, site, cursor, state]) => {
-                TraceArgs::Build {
-                    slot: one(slot)?,
-                    copies: one(copies)?,
-                    outcome: one(outcome)?,
-                    code: one(code)?,
-                    site: one(site)?,
-                    cursor: cursor.clone(),
-                    state: state.clone(),
-                }
+            TraceEvent::Overflow {
+                slot,
+                site,
+                check,
+                cursor,
+            } => {
+                let slot = self.eval_scalar(slot)?;
+                let site = self.eval_scalar(site)?;
+                // Preserve evaluation order even for operands only the host uses.
+                self.eval(check)?;
+                self.eval(cursor)?;
+                TraceArgs::Overflow { slot, site }
             }
-            _ => return Err(format!("{}: operands of the wrong number", ev.name())),
+            TraceEvent::Pruned { slot, code, cursor } => TraceArgs::Pruned {
+                slot: self.eval_scalar(slot)?,
+                code: self.eval_scalar(code)?,
+                cursor: self.eval_words(cursor)?,
+            },
+            TraceEvent::Build {
+                slot,
+                copies,
+                outcome,
+                code,
+                site,
+                cursor,
+                state,
+            } => TraceArgs::Build {
+                slot: self.eval_scalar(slot)?,
+                copies: self.eval_scalar(copies)?,
+                outcome: self.eval_scalar(outcome)?,
+                code: self.eval_scalar(code)?,
+                site: self.eval_scalar(site)?,
+                cursor: self.eval_words(cursor)?,
+                state: self.eval_words(state)?,
+            },
         };
         Ok(Val::S(sink.trace(self.b, args)?))
     }
 
+    fn eval_words(&mut self, e: &'m Expr) -> R<Vec<Reg>> {
+        let mut words = Vec::new();
+        self.eval(e)?.leaves(&mut words);
+        Ok(words)
+    }
+
     fn sink_call(&mut self, s: &'m SinkCall) -> R<()> {
-        let sink = self.sink.ok_or("a sink call from a function without one")?;
+        let Some(Output::Successors(sink)) = self.sink else {
+            return Err("a successor call outside a successor walk".into());
+        };
         match s {
             SinkCall::Trace(_) | SinkCall::ChecksPruned => {
                 return Err("a trace event or a sink query is a value, not a statement".into());
@@ -2277,9 +2266,7 @@ impl<'m> Tr<'_, 'm> {
             SinkCall::Generated => sink.generated(self.b),
             SinkCall::Overflow => sink.overflow(self.b),
             SinkCall::Emit(x) => {
-                let v = self.eval(x)?;
-                let mut words = Vec::new();
-                v.leaves(&mut words);
+                let words = self.eval_words(x)?;
                 if words.iter().any(|w| w.class != Class::B64) {
                     return Err("an emitted state that is not u64 words".into());
                 }

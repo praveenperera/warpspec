@@ -176,24 +176,57 @@ pub(crate) struct Kernels<'a, 'm> {
     pub pruned: PrunedCodes,
 }
 
-/// A kernel's u64 parameters, loaded, pointers converted to global addresses
+/// PTX kernel parameters are 64-bit words. Nullable pointers stay raw until
+/// the kernel has ruled out null, before conversion to a global address.
+#[derive(Clone, Copy)]
+pub(crate) enum Param<'a> {
+    Global(&'a str),
+    Raw(&'a str),
+}
+use Param::{Global, Raw};
+
+impl<'a> Param<'a> {
+    pub(crate) fn name(self) -> &'a str {
+        match self {
+            Global(n) | Raw(n) => n,
+        }
+    }
+
+    pub(crate) fn load(self, b: &mut Body) -> Reg {
+        let d = b.reg(Class::B64);
+        b.push(Inst::LdParam {
+            d,
+            name: self.name().to_string(),
+        });
+        if let Global(_) = self {
+            let g = b.reg(Class::B64);
+            b.push(Inst::CvtaGlobal { d: g, a: d });
+            g
+        } else {
+            d
+        }
+    }
+}
+
+// One declaration binds the register and supplies its ABI name, in load order.
+macro_rules! kernel_params {
+    ($body:ident, $names:ident; $($kind:ident($reg:ident)),+ $(,)?) => {
+        let params = [$($crate::kernels::Param::$kind(concat!("p_", stringify!($reg)))),+];
+        let $names = params.map($crate::kernels::Param::name);
+        let [$($reg),+] = params.map(|param| param.load(&mut $body));
+    };
+}
+pub(crate) use kernel_params;
+
+/// The liveness ABI supplies separate names and pointer flags.
 pub(crate) fn params(b: &mut Body, names: &[&str], ptrs: &[bool]) -> Vec<Reg> {
+    assert_eq!(names.len(), ptrs.len());
     names
         .iter()
         .zip(ptrs)
-        .map(|(n, &ptr)| {
-            let d = b.reg(Class::B64);
-            b.push(Inst::LdParam {
-                d,
-                name: n.to_string(),
-            });
-            if ptr {
-                let g = b.reg(Class::B64);
-                b.push(Inst::CvtaGlobal { d: g, a: d });
-                g
-            } else {
-                d
-            }
+        .map(|(&name, &ptr)| {
+            let p = if ptr { Global(name) } else { Raw(name) };
+            p.load(b)
         })
         .collect()
 }
@@ -989,28 +1022,23 @@ impl Kernels<'_, '_> {
     /// The seed and expand kernels' parameters. `p_ctl` is the control words ([`abi`]),
     /// or 0 for a level of `p_n` states; `p_flags` holds [`abi::FLAG_DEADLOCK`] and
     /// [`abi::FLAG_DEFER_INV`]
-    const LEVEL: [&'static str; 10] = [
-        "p_cur",
-        "p_n",
-        "p_next",
-        "p_next_len",
-        "p_next_cap",
-        "p_table",
-        "p_cap",
-        "p_stats",
-        "p_ctl",
-        "p_flags",
-    ];
-    // p_ctl may be 0, so it is converted only once it is known not to be
-    const LEVEL_PTRS: [bool; 10] = [
-        true, false, true, true, false, true, false, true, false, false,
+    const LEVEL: [Param<'static>; 10] = [
+        Global("p_cur"),
+        Raw("p_n"),
+        Global("p_next"),
+        Global("p_next_len"),
+        Raw("p_next_cap"),
+        Global("p_table"),
+        Raw("p_cap"),
+        Global("p_stats"),
+        Raw("p_ctl"),
+        Raw("p_flags"),
     ];
 
     /// The sink and the level kernels' parameters: (cur, states in the level, sink, stats,
     /// flags, the error bits' word in stats). With control words the level's size is theirs,
     /// and 0 once the search stopped
     fn level_prologue(&self, b: &mut Body) -> (Reg, Reg, BfsSink, Reg, Reg, Reg) {
-        let p = params(b, &Self::LEVEL, &Self::LEVEL_PTRS);
         let [
             cur,
             n,
@@ -1022,7 +1050,7 @@ impl Kernels<'_, '_> {
             stats,
             ctl,
             flags,
-        ] = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]];
+        ] = Self::LEVEL.map(|p| p.load(b));
         let err_word = b.op2(Op2::Add, It::U64, stats, 24);
         let sink = BfsSink::new(
             b,
@@ -1072,7 +1100,7 @@ impl Kernels<'_, '_> {
         next_index(&mut b, i, top);
         b.place(done);
         Self::level_epilogue(&mut b, &sink, stats, skip);
-        entry("ws_seed", &Self::LEVEL, b)
+        entry("ws_seed", &Self::LEVEL.map(Param::name), b)
     }
 
     /// `ws_seed` under SYMMETRY or VIEW: inserts the initial states on one thread, in Init's
@@ -1099,7 +1127,7 @@ impl Kernels<'_, '_> {
         b.goto(top);
         b.place(done);
         Self::level_epilogue(&mut b, &sink, stats, skip);
-        entry("ws_seed", &Self::LEVEL, b)
+        entry("ws_seed", &Self::LEVEL.map(Param::name), b)
     }
 
     /// `ws_expand`: expands every state of `cur` (one BFS level) into `next`, grid-stride,
@@ -1136,47 +1164,19 @@ impl Kernels<'_, '_> {
         next_index(&mut b, i, top);
         b.place(done);
         Self::level_epilogue(&mut b, &sink, stats, skip);
-        Ok(entry("ws_expand", &Self::LEVEL, b))
+        Ok(entry("ws_expand", &Self::LEVEL.map(Param::name), b))
     }
 
     /// `ws_expand_sym`: expands `cur[base_in..base_in + n]` in parallel under SYMMETRY or VIEW
     /// against the read-only visited set, tagging non-visited candidates with `(local_parent << 32) | ord`
     fn expand_sym(&self, data: &mut DataSet) -> R<Function> {
-        const P: [&str; 12] = [
-            "p_cur",
-            "p_base_in",
-            "p_n",
-            "p_cand",
-            "p_cand_fp",
-            "p_cand_key",
-            "p_cand_len",
-            "p_cand_cap",
-            "p_visited",
-            "p_cap_or_nb",
-            "p_stats",
-            "p_flags",
-        ];
-        const PTRS: [bool; 12] = [
-            true, false, false, true, true, true, true, false, false, false, true, false,
-        ];
         let mut b = Body::default();
-        let p = params(&mut b, &P, &PTRS);
-        let [
-            cur,
-            base_in,
-            n,
-            cand,
-            cand_fp,
-            cand_key,
-            cand_len,
-            cand_cap,
-            visited_raw,
-            cap_or_nb,
-            stats,
-            flags,
-        ] = [
-            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11],
-        ];
+        kernel_params!(b, names;
+            Global(cur), Raw(base_in), Raw(n), Global(cand), Global(cand_fp),
+            Global(cand_key), Global(cand_len), Raw(cand_cap), Raw(visited),
+            Raw(cap_or_nb), Global(stats), Raw(flags),
+        );
+        let visited_raw = visited;
         let skip = b.label();
         skip_idle_warp(&mut b, n, skip);
         let visited = b.imm(Class::B64, 0);
@@ -1242,46 +1242,20 @@ impl Kernels<'_, '_> {
         flush_inv(&mut b, stats, sink.inv);
         b.place(skip);
         b.push(Inst::Ret);
-        Ok(entry("ws_expand_sym", &P, b))
+        Ok(entry("ws_expand_sym", &names, b))
     }
 
     /// `ws_sym_commit`: commits deduplicated, parent-ordered SYMMETRY/VIEW winners
     /// `winners[0..n_win]` into `table` (when `cap != 0`), checks invariants unless
     /// `FLAG_DEFER_INV`, and stores them directly at `next[base_out + tid]`
     fn sym_commit(&self) -> Function {
-        const P: [&str; 11] = [
-            "p_cand",
-            "p_cand_fp",
-            "p_winners",
-            "p_n_win",
-            "p_next",
-            "p_base_out",
-            "p_next_cap",
-            "p_table",
-            "p_cap",
-            "p_stats",
-            "p_flags",
-        ];
-        const PTRS: [bool; 11] = [
-            true, true, true, false, true, false, false, false, false, true, false,
-        ];
         let mut b = Body::default();
-        let p = params(&mut b, &P, &PTRS);
-        let [
-            cand,
-            cand_fp,
-            winners,
-            n_win,
-            next,
-            base_out,
-            next_cap,
-            table_raw,
-            cap,
-            stats,
-            flags,
-        ] = [
-            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10],
-        ];
+        kernel_params!(b, names;
+            Global(cand), Global(cand_fp), Global(winners), Raw(n_win), Global(next),
+            Raw(base_out), Raw(next_cap), Raw(table), Raw(cap), Global(stats),
+            Raw(flags),
+        );
+        let table_raw = table;
         let skip = b.label();
         skip_idle_warp(&mut b, n_win, skip);
         let table = b.imm(Class::B64, 0);
@@ -1356,7 +1330,7 @@ impl Kernels<'_, '_> {
         flush_inv(&mut b, stats, inv);
         b.place(skip);
         b.push(Inst::Ret);
-        entry("ws_sym_commit", &P, b)
+        entry("ws_sym_commit", &names, b)
     }
 
     /// `ws_step(next_len, stats, ctl, grow_at, front_at)`, on one thread between two levels:
@@ -1366,10 +1340,10 @@ impl Kernels<'_, '_> {
     /// last level left them, so that the host can grow a table that filled and run the level
     /// again
     fn step(&self) -> Function {
-        const P: [&str; 5] = ["p_next_len", "p_stats", "p_ctl", "p_grow_at", "p_front_at"];
         let mut b = Body::default();
-        let p = params(&mut b, &P, &[true, true, true, false, false]);
-        let [next_len, stats, ctl, grow_at, front_at] = [p[0], p[1], p[2], p[3], p[4]];
+        kernel_params!(b, names;
+            Global(next_len), Global(stats), Global(ctl), Raw(grow_at), Raw(front_at),
+        );
         let off = |i: usize| 8 * i as i64;
         let t = tid(&mut b);
         let (done, stop) = (b.label(), b.label());
@@ -1421,17 +1395,17 @@ impl Kernels<'_, '_> {
         st(&mut b, ctl, off(abi::CTL_STOPPED), Src::Imm(abi::STOP_DONE));
         b.place(done);
         b.push(Inst::Ret);
-        entry("ws_step", &P, b)
+        entry("ws_step", &names, b)
     }
 
     /// `ws_rehash(old, old_cap, table, cap, stats)`: inserts every fingerprint of the table
     /// `old` into `table`, grid-stride, counting in stats [moved, already there, 0, error
     /// bits]; a key `table` has no room for sets [`ERR_TABLE_FULL`]
     fn rehash(&self) -> Function {
-        const P: [&str; 5] = ["p_old", "p_old_cap", "p_table", "p_cap", "p_stats"];
         let mut b = Body::default();
-        let p = params(&mut b, &P, &[true, false, true, false, true]);
-        let [old, old_cap, table, cap, stats] = [p[0], p[1], p[2], p[3], p[4]];
+        kernel_params!(b, names;
+            Global(old), Raw(old_cap), Global(table), Raw(cap), Global(stats),
+        );
         let moved = b.imm(Class::B64, 0);
         let dup = b.imm(Class::B64, 0);
         let zero = b.imm(Class::B64, 0);
@@ -1459,7 +1433,7 @@ impl Kernels<'_, '_> {
         flush(&mut b, stats, [moved, dup, zero, err]);
         b.place(skip);
         b.push(Inst::Ret);
-        entry("ws_rehash", &P, b)
+        entry("ws_rehash", &names, b)
     }
 
     /// `ws_check(states, n, stats)`: checks the invariants of `n` new states, grid-stride,
@@ -1467,10 +1441,10 @@ impl Kernels<'_, '_> {
     /// check under [`abi::FLAG_DEFER_INV`], once the visited set has dropped the states it
     /// holds
     fn check(&self) -> Function {
-        const P: [&str; 3] = ["p_states", "p_n", "p_stats"];
         let mut b = Body::default();
-        let p = params(&mut b, &P, &[true, false, true]);
-        let [states, n, stats] = [p[0], p[1], p[2]];
+        kernel_params!(b, names;
+            Global(states), Raw(n), Global(stats),
+        );
         let zero = b.imm(Class::B64, 0);
         let err = b.imm(Class::B64, 0);
         let inv = b.imm(Class::B32, 0);
@@ -1493,51 +1467,39 @@ impl Kernels<'_, '_> {
         flush_inv(&mut b, stats, inv);
         b.place(skip);
         b.push(Inst::Ret);
-        entry("ws_check", &P, b)
+        entry("ws_check", &names, b)
     }
 
     /// `ws_fingerprints`: each state's fingerprint, for a host that keeps the visited set
     /// itself (--spill)
     fn fingerprints(&self) -> Function {
-        const P: [&str; 3] = ["p_states", "p_n", "p_out"];
         let mut b = Body::default();
-        let p = params(&mut b, &P, &[true, false, true]);
+        kernel_params!(b, names;
+            Global(states), Raw(n), Global(out),
+        );
         let t = tid(&mut b);
         let done = b.label();
-        let out = b.setp(Cmp::Ge, It::U64, t, p[1]);
-        b.branch(out, true, done);
-        let a = entry_addr(&mut b, p[0], t, self.w);
+        let past = b.setp(Cmp::Ge, It::U64, t, n);
+        b.branch(past, true, done);
+        let a = entry_addr(&mut b, states, t, self.w);
         let s = load_state(&mut b, a, self.w);
         let fp = b
             .call(FINGERPRINT_FN, Some(Class::B64), s)
             .expect("a return register");
-        let at = entry_addr(&mut b, p[2], t, 1);
+        let at = entry_addr(&mut b, out, t, 1);
         store_state(&mut b, at, &[fp]);
         b.place(done);
         b.push(Inst::Ret);
-        entry("ws_fingerprints", &P, b)
+        entry("ws_fingerprints", &names, b)
     }
 
     /// `ws_filter`: appends each candidate the compact set lacks to `next`
     fn filter(&self) -> Function {
-        const P: [&str; 8] = [
-            "p_cand",
-            "p_n",
-            "p_next",
-            "p_next_len",
-            "p_next_cap",
-            "p_set",
-            "p_nb",
-            "p_stats",
-        ];
         let mut b = Body::default();
-        let p = params(
-            &mut b,
-            &P,
-            &[true, false, true, true, false, true, false, true],
+        kernel_params!(b, names;
+            Global(cand), Raw(n), Global(next), Global(next_len), Raw(next_cap),
+            Global(set), Raw(nb), Global(stats),
         );
-        let [cand, n, next, next_len, next_cap, set, nb, stats] =
-            [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]];
         let zero = b.imm(Class::B64, 0);
         let zero2 = b.imm(Class::B64, 0);
         let added = b.imm(Class::B64, 0);
@@ -1577,15 +1539,15 @@ impl Kernels<'_, '_> {
         b.place(done);
         flush(&mut b, stats, [zero, zero2, added, err]);
         b.push(Inst::Ret);
-        entry("ws_filter", &P, b)
+        entry("ws_filter", &names, b)
     }
 
     /// `ws_vinsert`: adds every state of `cur`, each new and distinct, to the compact set
     fn vinsert(&self) -> Function {
-        const P: [&str; 5] = ["p_cur", "p_n", "p_set", "p_nb", "p_stats"];
         let mut b = Body::default();
-        let p = params(&mut b, &P, &[true, false, true, false, true]);
-        let [cur, n, set, nb, stats] = [p[0], p[1], p[2], p[3], p[4]];
+        kernel_params!(b, names;
+            Global(cur), Raw(n), Global(set), Raw(nb), Global(stats),
+        );
         let lost = b.imm(Class::B64, 0);
         let zero = b.imm(Class::B64, 0);
         let zero2 = b.imm(Class::B64, 0);
@@ -1609,7 +1571,7 @@ impl Kernels<'_, '_> {
         b.place(done);
         flush(&mut b, stats, [lost, zero, zero2, err]);
         b.push(Inst::Ret);
-        entry("ws_vinsert", &P, b)
+        entry("ws_vinsert", &names, b)
     }
 
     /// `ws_cset_has(set, nb, fp)`: whether the compact set holds `fp`, 1 or 0; no insert may

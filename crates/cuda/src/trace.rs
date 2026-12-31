@@ -10,18 +10,14 @@ use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
 pub use warpspec_gpu::trace::MAX_RUN;
 
 use crate::compile::Kernels;
-use crate::driver::{Arg, Buffer, Device, Driver, Function};
+use crate::driver::{Arg, Buffer, Device, Function};
 use crate::search::{R, SearchError, drv_err};
 use crate::{Model, Program};
 
-/// Threads a block
-const BLOCK: u32 = 256;
-
-fn grid(n: usize) -> u32 {
-    n.div_ceil(BLOCK as usize).clamp(1, u32::MAX as usize) as u32
-}
+use warpspec_gpu::launch::{BLOCK, grid};
 
 struct CudaTraceDev {
+    words: usize,
     dev: Device,
     count: Function,
     emit: Function,
@@ -46,7 +42,7 @@ impl CudaTraceDev {
     /// `args` must match `f`'s parameters, with every buffer sized for `n` threads.
     unsafe fn run(&self, f: &Function, n: usize, args: &[Arg]) -> R<()> {
         // SAFETY: the caller's contract
-        unsafe { self.dev.launch(f, grid(n), BLOCK, args) }.map_err(drv_err)?;
+        unsafe { self.dev.launch(f, grid(n as u64), BLOCK, args) }.map_err(drv_err)?;
         self.dev.synchronize().map_err(drv_err)
     }
 }
@@ -58,6 +54,48 @@ fn read_u32s(b: &Buffer, n: usize) -> R<Vec<u32>> {
         .flat_map(|&w| [w as u32, (w >> 32) as u32])
         .take(n)
         .collect())
+}
+
+/// Shared by Init and trace reconstruction. Both evaluate a dense batch of states.
+pub(crate) fn eval_states(
+    dev: &Device,
+    eval: &Function,
+    states: &[u64],
+    n: usize,
+    words: usize,
+) -> R<(Vec<u64>, Vec<u32>)> {
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if words == 0 || warpspec_gpu::launch::buffer_words(n as u64, words) != Some(states.len()) {
+        return Err(SearchError::Stopped(
+            "ws_tr_eval: invalid state batch width".into(),
+        ));
+    }
+    let mut cur = dev.alloc(states.len()).map_err(drv_err)?;
+    cur.upload(states).map_err(drv_err)?;
+    let fp = dev.alloc(n).map_err(drv_err)?;
+    let code = dev.alloc(n.div_ceil(2)).map_err(drv_err)?;
+    // SAFETY: ws_tr_eval(cur, n, fp, code), one fingerprint and u32 code per state.
+    unsafe {
+        dev.launch(
+            eval,
+            grid(n as u64),
+            BLOCK,
+            &[
+                Arg::Buf(&cur),
+                Arg::U64(n as u64),
+                Arg::Buf(&fp),
+                Arg::Buf(&code),
+            ],
+        )
+    }
+    .map_err(drv_err)?;
+    dev.synchronize().map_err(drv_err)?;
+    Ok((
+        fp.download_prefix(n).map_err(drv_err)?,
+        read_u32s(&code, n)?,
+    ))
 }
 
 impl TraceDevice for CudaTraceDev {
@@ -135,28 +173,7 @@ impl TraceDevice for CudaTraceDev {
     }
 
     fn eval(&mut self, states: &[u64], n: usize) -> R<(Vec<u64>, Vec<u32>)> {
-        let cur = self.upload(states)?;
-        let fp = self.dev.alloc(n.max(1)).map_err(drv_err)?;
-        let code = self.u32s(n)?;
-        if n > 0 {
-            // SAFETY: ws_tr_eval(cur, n, fp, code)
-            unsafe {
-                self.run(
-                    &self.eval,
-                    n,
-                    &[
-                        Arg::Buf(&cur),
-                        Arg::U64(n as u64),
-                        Arg::Buf(&fp),
-                        Arg::Buf(&code),
-                    ],
-                )
-            }?;
-        }
-        Ok((
-            fp.download_prefix(n).map_err(drv_err)?,
-            read_u32s(&code, n)?,
-        ))
+        eval_states(&self.dev, &self.eval, states, n, self.words)
     }
 
     fn count(&mut self, states: &[u64], n: usize) -> R<(Buffer, TraceCounts)> {
@@ -260,19 +277,9 @@ impl Tracer {
         let t = Instant::now();
         let model: &Model = kernels.model();
         warpspec_gpu::checks_pruned(model.meta())?;
-        let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
-        let dev = drv
-            .device(device)
-            .map_err(|e| SearchError::Device(e.to_string()))?;
-        let module = kernels
-            .load(&dev)
-            .map_err(|e| SearchError::Load(e.to_string()))?;
-        let f = |name: &str| {
-            module
-                .function(name)
-                .map_err(|e| SearchError::Load(e.to_string()))
-        };
+        let (dev, f) = crate::search::load_functions(kernels, device)?;
         let dev = CudaTraceDev {
+            words: model.meta().words,
             dev,
             count: f("ws_tr_count")?,
             emit: f("ws_tr_emit")?,

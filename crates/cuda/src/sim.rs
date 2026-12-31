@@ -13,12 +13,12 @@ pub use warpspec_gpu::sim::{
 };
 
 use crate::compile::Kernels;
-use crate::driver::{Arg, Buffer, Device, Driver, Function};
+use crate::driver::{Arg, Buffer, Device, Function};
 use crate::search::{R, SearchError, drv_err};
 use crate::{Model, Program};
 
-/// Threads a block
-const BLOCK: u32 = 256;
+use warpspec_gpu::launch::{BLOCK, grid};
+
 /// Words of cu/sim.cuh's `WsWalk`
 const WALK_WORDS: usize = 6;
 
@@ -32,10 +32,6 @@ fn walk_of(w: &[u64]) -> Walk {
         err: (w[4] >> 32) as u32,
         code: w[5] as u32,
     }
-}
-
-fn grid(n: u64) -> u32 {
-    n.div_ceil(u64::from(BLOCK)).clamp(1, u64::from(u32::MAX)) as u32
 }
 
 /// A model's simulation kernels loaded on a CUDA device, with Init's states on the device
@@ -228,18 +224,7 @@ impl Simulator {
             .meta()
             .refuse_under_view(ViewMode::Simulate)
             .map_err(|why| SearchError::Stopped(why.into()))?;
-        let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
-        let dev = drv
-            .device(device)
-            .map_err(|e| SearchError::Device(e.to_string()))?;
-        let module = kernels
-            .load(&dev)
-            .map_err(|e| SearchError::Load(e.to_string()))?;
-        let f = |name: &str| {
-            module
-                .function(name)
-                .map_err(|e| SearchError::Load(e.to_string()))
-        };
+        let (dev, f) = crate::search::load_functions(kernels, device)?;
         let (start, walk, replay, init_codes) = (
             f("ws_sim_start")?,
             f("ws_sim_walk")?,

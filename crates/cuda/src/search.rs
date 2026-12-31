@@ -112,12 +112,36 @@ pub(crate) fn drv_err(e: DriverError) -> SearchError {
     }
 }
 
+/// Keep the loaded module alive through each function looked up on this device.
+pub(crate) fn load_functions(
+    kernels: &Kernels,
+    ordinal: usize,
+) -> R<(Device, impl Fn(&str) -> R<Function> + use<>)> {
+    let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
+    let dev = drv
+        .device(ordinal)
+        .map_err(|e| SearchError::Device(e.to_string()))?;
+    let module = kernels
+        .load(&dev)
+        .map_err(|e| SearchError::Load(e.to_string()))?;
+    let f = move |name: &str| {
+        module
+            .function(name)
+            .map_err(|e| SearchError::Load(e.to_string()))
+    };
+    Ok((dev, f))
+}
+
+struct Ordered {
+    expand: Function,
+    commit: Function,
+}
+
 /// The kernels of one loaded model
 struct Fns {
     seed: Function,
     expand: Function,
-    expand_sym: Option<Function>,
-    sym_commit: Option<Function>,
+    ordered: Option<Ordered>,
     step: Function,
     rehash: Function,
     check: Function,
@@ -137,8 +161,6 @@ pub(crate) struct Gpu {
     flags: u64,
     /// Blocks of a grid-stride launch that fill the device
     wide: u32,
-    /// Whether `ws_seed` and ordered expansion kernels were compiled for `SYMMETRY` or `VIEW`
-    ordered: bool,
 }
 
 /// Refuses a launch through a buffer smaller than the kernel reads or writes
@@ -155,22 +177,22 @@ fn fits(kernel: &str, bufs: &[(&Buffer, u64, usize)]) -> R<()> {
     Ok(())
 }
 
-/// Where a level kernel checks its new states' invariants
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Defer {
-    /// As it inserts them: the plain search, whose table is the visited set
-    No,
-    /// Later, through `Gpu::check`, once the visited set has dropped the states it holds
-    Invariants,
+/// Plain levels check invariants immediately. Compact and spill filter first.
+pub(crate) enum Level<'a> {
+    Seed(Visited),
+    Next(Visited, &'a Buffer),
+    Candidates { seed: bool },
 }
 
-impl Defer {
-    fn flag(self) -> u64 {
-        match self {
-            Defer::No => 0,
-            Defer::Invariants => FLAG_DEFER_INV,
-        }
-    }
+pub(crate) enum SymTable<'a> {
+    Plain(&'a Buffer, u64),
+    Compact(&'a Buffer, u64),
+}
+
+pub(crate) enum Commit<'a> {
+    Insert(&'a Buffer, u64),
+    Gather,
+    DeferInvariants,
 }
 
 /// What a level kernel's table is
@@ -193,30 +215,25 @@ impl Visited {
 }
 
 impl Gpu {
+    pub(crate) fn upload_winners(&self, buf: &mut Buffer, winners: &[u32]) -> R<()> {
+        let packed = pack_u32s(winners);
+        if packed.len() > buf.len() {
+            *buf = self.alloc(packed.len() as u64, 1)?;
+        }
+        buf.upload(&packed).map_err(drv_err)
+    }
+
     fn open(kernels: &Kernels, opts: &Options) -> R<Self> {
-        let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
-        let dev = drv
-            .device(opts.device)
-            .map_err(|e| SearchError::Device(e.to_string()))?;
-        let module = kernels
-            .load(&dev)
-            .map_err(|e| SearchError::Load(e.to_string()))?;
-        let f = |name: &str| {
-            module
-                .function(name)
-                .map_err(|e| SearchError::Load(e.to_string()))
-        };
+        let (dev, f) = load_functions(kernels, opts.device)?;
         let ordered = kernels.model().meta().needs_ordered_representatives();
         let fns = Fns {
             seed: f("ws_seed")?,
             expand: f("ws_expand")?,
-            expand_sym: if ordered {
-                Some(f("ws_expand_sym")?)
-            } else {
-                None
-            },
-            sym_commit: if ordered {
-                Some(f("ws_sym_commit")?)
+            ordered: if ordered {
+                Some(Ordered {
+                    expand: f("ws_expand_sym")?,
+                    commit: f("ws_sym_commit")?,
+                })
             } else {
                 None
             },
@@ -235,44 +252,13 @@ impl Gpu {
             w: kernels.model().meta().words,
             flags: if opts.deadlock { FLAG_DEADLOCK } else { 0 },
             wide: sms.saturating_mul(BLOCKS_PER_SM),
-            ordered,
         })
     }
 
     /// Evaluates `fingerprint` and `invariants_hold` on each state of `init` via `ws_tr_eval`
     pub(crate) fn eval_init(&self, init: &[u64]) -> R<(Vec<u64>, Vec<u32>)> {
         let n = init.len() / self.w.max(1);
-        if n == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let mut cur = self.alloc(n as u64, self.w)?;
-        cur.upload(init).map_err(drv_err)?;
-        let fp = self.alloc(n as u64, 1)?;
-        let code = self.alloc(n.div_ceil(2) as u64, 1)?;
-        // SAFETY: ws_tr_eval(cur, n, fp, code), all 8 bytes; buffers match `n`
-        unsafe {
-            self.dev.launch(
-                &self.fns.tr_eval,
-                grid(n as u64),
-                BLOCK,
-                &[
-                    Arg::Buf(&cur),
-                    Arg::U64(n as u64),
-                    Arg::Buf(&fp),
-                    Arg::Buf(&code),
-                ],
-            )
-        }
-        .map_err(drv_err)?;
-        self.dev.synchronize().map_err(drv_err)?;
-        let fps = fp.download_prefix(n).map_err(drv_err)?;
-        let raw = code.download_prefix(n.div_ceil(2)).map_err(drv_err)?;
-        let codes = raw
-            .iter()
-            .flat_map(|&w| [w as u32, (w >> 32) as u32])
-            .take(n)
-            .collect();
-        Ok((fps, codes))
+        crate::trace::eval_states(&self.dev, &self.fns.tr_eval, init, n, self.w)
     }
 
     pub(crate) fn alloc(&self, n: u64, words: usize) -> R<Buffer> {
@@ -295,7 +281,7 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn expand(
         &self,
-        seed: bool,
+        level: Level<'_>,
         cur: &Buffer,
         n: u64,
         next: &Buffer,
@@ -304,10 +290,12 @@ impl Gpu {
         table: &Buffer,
         slots: u64,
         stats: &Buffer,
-        ctl: Option<&Buffer>,
-        defer: Defer,
-        visited: Visited,
     ) -> R<()> {
+        let (seed, ctl, flags) = match level {
+            Level::Seed(table) => (true, None, table.flag()),
+            Level::Next(table, ctl) => (false, Some(ctl), table.flag()),
+            Level::Candidates { seed } => (seed, None, FLAG_DEFER_INV),
+        };
         let f = if seed {
             &self.fns.seed
         } else {
@@ -324,12 +312,11 @@ impl Gpu {
                 (stats, 5, 1),
             ],
         )?;
-        if let Some(c) = ctl {
+        let blocks = if let Some(c) = ctl {
             fits(f.name(), &[(c, CTL_WORDS as u64, 1)])?;
-        }
-        let blocks = match ctl {
-            Some(_) => grid(n).min(self.wide),
-            None => grid(n),
+            grid(n).min(self.wide)
+        } else {
+            grid(n)
         };
         // SAFETY: arguments match cu/bfs.cuh parameters and every buffer passed `fits`
         unsafe {
@@ -347,7 +334,7 @@ impl Gpu {
                     Arg::U64(slots),
                     Arg::Buf(stats),
                     ctl.map_or(Arg::U64(0), Arg::Buf),
-                    Arg::U64(self.flags | defer.flag() | visited.flag()),
+                    Arg::U64(self.flags | flags),
                 ],
             )
         }
@@ -530,13 +517,17 @@ impl Gpu {
         cand_key: &Buffer,
         cand_len: &Buffer,
         cand_cap: u64,
-        visited: Option<(&Buffer, u64)>,
-        use_cset: bool,
+        visited: SymTable<'_>,
         stats: &Buffer,
     ) -> R<()> {
-        let f = self.fns.expand_sym.as_ref().ok_or_else(|| {
-            SearchError::Load("ws_expand_sym kernel missing for SYMMETRY/VIEW model".into())
-        })?;
+        let f = &self
+            .fns
+            .ordered
+            .as_ref()
+            .ok_or_else(|| {
+                SearchError::Load("ws_expand_sym kernel missing for SYMMETRY/VIEW model".into())
+            })?
+            .expand;
         let w = self.w;
         fits(
             f.name(),
@@ -549,15 +540,11 @@ impl Gpu {
                 (stats, 5, 1),
             ],
         )?;
-        let (vis_arg, cap_or_nb) = match visited {
-            Some((buf, cap)) => {
-                let words = if use_cset { cset::WORDS } else { 1 };
-                fits(f.name(), &[(buf, cap, words)])?;
-                (Arg::Buf(buf), cap)
-            }
-            None => (Arg::U64(0), 0),
+        let (buf, cap_or_nb, words, flags) = match visited {
+            SymTable::Plain(buf, slots) => (buf, slots, 1, self.flags),
+            SymTable::Compact(buf, buckets) => (buf, buckets, cset::WORDS, self.flags | FLAG_CSET),
         };
-        let flags = self.flags | if use_cset { FLAG_CSET } else { 0 };
+        fits(f.name(), &[(buf, cap_or_nb, words)])?;
         // SAFETY: arguments match ws_expand_sym in bfs.cuh / warpspec-ptx and passed `fits`
         unsafe {
             self.dev.launch(
@@ -573,7 +560,7 @@ impl Gpu {
                     Arg::Buf(cand_key),
                     Arg::Buf(cand_len),
                     Arg::U64(cand_cap),
-                    vis_arg,
+                    Arg::Buf(buf),
                     Arg::U64(cap_or_nb),
                     Arg::Buf(stats),
                     Arg::U64(flags),
@@ -593,16 +580,20 @@ impl Gpu {
         next: &Buffer,
         base_out: u64,
         next_cap: u64,
-        table: Option<(&Buffer, u64)>,
+        commit: Commit<'_>,
         stats: &Buffer,
-        defer: Defer,
     ) -> R<()> {
         if n_win == 0 {
             return Ok(());
         }
-        let f = self.fns.sym_commit.as_ref().ok_or_else(|| {
-            SearchError::Load("ws_sym_commit kernel missing for SYMMETRY/VIEW model".into())
-        })?;
+        let f = &self
+            .fns
+            .ordered
+            .as_ref()
+            .ok_or_else(|| {
+                SearchError::Load("ws_sym_commit kernel missing for SYMMETRY/VIEW model".into())
+            })?
+            .commit;
         let w = self.w;
         fits(
             f.name(),
@@ -612,12 +603,13 @@ impl Gpu {
                 (stats, 5, 1),
             ],
         )?;
-        let (tab_arg, cap) = match table {
-            Some((buf, slots)) => {
+        let (tab_arg, cap, flags) = match commit {
+            Commit::Insert(buf, slots) => {
                 fits(f.name(), &[(buf, slots, 1)])?;
-                (Arg::Buf(buf), slots)
+                (Arg::Buf(buf), slots, 0)
             }
-            None => (Arg::U64(0), 0),
+            Commit::Gather => (Arg::U64(0), 0, 0),
+            Commit::DeferInvariants => (Arg::U64(0), 0, FLAG_DEFER_INV),
         };
         // SAFETY: arguments match ws_sym_commit in bfs.cuh / warpspec-ptx and passed `fits`
         unsafe {
@@ -636,7 +628,7 @@ impl Gpu {
                     tab_arg,
                     Arg::U64(cap),
                     Arg::Buf(stats),
-                    Arg::U64(defer.flag()),
+                    Arg::U64(flags),
                 ],
             )
         }
@@ -645,7 +637,7 @@ impl Gpu {
 }
 
 /// Packs `u32` candidate indices into little-endian `u64` words for upload into a CUDA `Buffer`.
-pub(crate) fn pack_u32s(vals: &[u32]) -> Vec<u64> {
+fn pack_u32s(vals: &[u32]) -> Vec<u64> {
     vals.chunks(2)
         .map(|c| {
             let lo = u64::from(c[0]);
@@ -789,20 +781,20 @@ impl BfsDevice for CudaBfs<'_> {
         front_at: u64,
     ) -> R<()> {
         for level in first_level..first_level + count {
-            if level == 0 && ordered && !self.0.ordered {
+            if level == 0 && ordered && self.0.fns.ordered.is_none() {
                 return Err(SearchError::Load(
                     "ws_seed was not compiled for ordered seeding".into(),
                 ));
             }
             let cur = &state.front[(level % 2) as usize];
             let next = &state.front[((level + 1) % 2) as usize];
-            let (seed, n, ctl) = if level == 0 {
-                (true, n_init, None)
+            let (mode, n) = if level == 0 {
+                (Level::Seed(self.1), n_init)
             } else {
-                (false, state.frontier, Some(&state.ctl))
+                (Level::Next(self.1, &state.ctl), state.frontier)
             };
             self.0.expand(
-                seed,
+                mode,
                 cur,
                 n,
                 next,
@@ -811,9 +803,6 @@ impl BfsDevice for CudaBfs<'_> {
                 &state.table,
                 state.slots,
                 &state.stats,
-                ctl,
-                Defer::No,
-                self.1,
             )?;
             self.0
                 .step(&state.next_len, &state.stats, &state.ctl, grow_at, front_at)?;
@@ -949,8 +938,7 @@ impl BfsDevice for CudaBfs<'_> {
             &sym.cand_key,
             &sym.cand_len,
             sym.cap,
-            Some((&state.table, state.slots)),
-            false,
+            SymTable::Plain(&state.table, state.slots),
             &sym.span_stats,
         )?;
         let n_cand = sym.cand_len.download_prefix(1).map_err(drv_err)?[0];
@@ -986,11 +974,7 @@ impl BfsDevice for CudaBfs<'_> {
         let sym = state.sym.as_mut().ok_or_else(|| {
             SearchError::Stopped("ordered staging buffers were not allocated".into())
         })?;
-        let packed = pack_u32s(winners);
-        if packed.len() > sym.winners.len() {
-            sym.winners = self.0.alloc(packed.len() as u64, 1)?;
-        }
-        sym.winners.upload(&packed).map_err(drv_err)?;
+        self.0.upload_winners(&mut sym.winners, winners)?;
         sym.span_stats.zero().map_err(drv_err)?;
         self.0.sym_commit(
             &sym.cand,
@@ -1000,9 +984,8 @@ impl BfsDevice for CudaBfs<'_> {
             &state.front[next],
             base_out,
             state.frontier,
-            Some((&state.table, state.slots)),
+            Commit::Insert(&state.table, state.slots),
             &sym.span_stats,
-            Defer::No,
         )?;
         let st = sym.span_stats.download_prefix(5).map_err(drv_err)?;
         Ok(SymCommitResult {
@@ -1118,7 +1101,7 @@ impl CompactDevice for CudaCompact<'_> {
 
     fn expand(&mut self, seed: bool, n: u64) -> R<()> {
         self.gpu.expand(
-            seed,
+            Level::Candidates { seed },
             &self.cur,
             n,
             &self.cand,
@@ -1127,9 +1110,6 @@ impl CompactDevice for CudaCompact<'_> {
             &self.table,
             self.slots,
             &self.stats,
-            None,
-            Defer::Invariants,
-            Visited::Hashed,
         )
     }
 
@@ -1218,8 +1198,7 @@ impl CompactDevice for CudaCompact<'_> {
             &sym.cand_key,
             &self.cand_len,
             self.cands,
-            Some((&self.set, self.nb)),
-            true,
+            SymTable::Compact(&self.set, self.nb),
             &self.stats,
         )
     }
@@ -1239,11 +1218,7 @@ impl CompactDevice for CudaCompact<'_> {
         let sym = self.sym.as_mut().ok_or_else(|| {
             SearchError::Stopped("compact SYMMETRY buffers were not allocated".into())
         })?;
-        let packed = pack_u32s(winners);
-        if packed.len() > sym.winners.len() {
-            sym.winners = self.gpu.alloc(packed.len() as u64, 1)?;
-        }
-        sym.winners.upload(&packed).map_err(drv_err)?;
+        self.gpu.upload_winners(&mut sym.winners, winners)?;
         self.gpu.sym_commit(
             &self.cand,
             &sym.cand_fp,
@@ -1252,9 +1227,8 @@ impl CompactDevice for CudaCompact<'_> {
             &self.next,
             0,
             self.frontier,
-            None,
+            Commit::Gather,
             &self.stats,
-            Defer::No,
         )
     }
 }

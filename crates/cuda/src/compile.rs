@@ -31,10 +31,16 @@ pub struct Kernels {
     cubin: Option<Vec<u8>>,
     ptx: Option<String>,
     key: String,
-    cached: bool,
-    cache_written: bool,
+    cache: CacheStatus,
     compile_s: f64,
     compiler: Compiler,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheStatus {
+    Hit,
+    Written,
+    Uncached,
 }
 
 /// What made a model's kernels
@@ -108,12 +114,12 @@ impl Kernels {
 
     /// Whether they came from the cache
     pub fn cached(&self) -> bool {
-        self.cached
+        self.cache == CacheStatus::Hit
     }
 
     /// Whether this compile actually wrote a new cache file on disk
     pub fn cache_written(&self) -> bool {
-        self.cache_written
+        self.cache == CacheStatus::Written
     }
 
     /// Seconds spent compiling, or reading the cache
@@ -241,6 +247,36 @@ enum Producer<'a> {
 }
 
 impl Producer<'_> {
+    /// A real target needs its binary. Direct emission without a device needs PTX.
+    fn cached(
+        &self,
+        dir: Option<&CacheDir>,
+        key: &str,
+        arch: &str,
+        compile: impl FnOnce() -> Result<Cached, CompileError>,
+    ) -> Result<(Cached, CacheStatus), CompileError> {
+        if let Some(pair) = dir.and_then(|d| read_program(d, key)) {
+            let (cubin, ptx) = &pair;
+            let usable = match self {
+                Self::Direct { driver: None } => ptx.is_some(),
+                Self::Direct { driver: Some(_) } => cubin.is_some(),
+                Self::Nvrtc { .. } => !arch.starts_with("sm_") || cubin.is_some(),
+            };
+            if usable {
+                return Ok((pair, CacheStatus::Hit));
+            }
+        }
+        let (cubin, ptx) = compile()?;
+        // A partial write still grew the cache, so the session trims it.
+        let status = if dir.is_some_and(|d| write_program(d, key, cubin.as_deref(), ptx.as_deref()))
+        {
+            CacheStatus::Written
+        } else {
+            CacheStatus::Uncached
+        };
+        Ok(((cubin, ptx), status))
+    }
+
     fn key(&self, arch: &str, program: Program, name: &str, digest: &str, abi: u64) -> String {
         let mut hash = Sha256::new();
         let mut add = |part: &str| {
@@ -319,62 +355,41 @@ pub fn compile_program(
         .program_source(program)
         .map_err(|e| CompileError::Compile { log: e.to_string() })?;
     let opts = options(arch);
-    let key = Producer::Nvrtc {
+    let producer = Producer::Nvrtc {
         version: &version,
         options: &opts,
         source: &src,
-    }
-    .key(arch, program, &meta.name, &digest, GENERATOR_CONTRACT_HASH);
-
-    if let Some(dir) = cache
-        && let Some((cubin, ptx)) = read_program(dir, &key)
-        && (!arch.starts_with("sm_") || cubin.is_some())
-    {
-        return Ok(Kernels {
-            model: model.clone(),
-            program,
-            arch: arch.to_string(),
-            cubin,
-            ptx,
-            key,
-            cached: true,
-            cache_written: false,
-            compile_s: start.elapsed().as_secs_f64(),
-            compiler: Compiler::Nvrtc(version.clone()),
-        });
-    }
-
-    // a target this NVRTC dropped fails here with what it does support, rather than as a
-    // compile error that reads like a fault in the model; an NVRTC that cannot list its
-    // targets leaves the check to the compile
-    if let (Some(cap), Ok(supported)) = (capability(arch), nvrtc.supported_archs())
-        && !supported.contains(&cap)
-    {
-        return Err(CompileError::UnsupportedArch {
-            arch: arch.to_string(),
-            nvrtc: version,
-            supported,
-        });
-    }
-    let out = nvrtc
-        .compile(&src, &format!("{}.cu", model.meta().name), &opts)
-        .map_err(|e| match e {
-            NvrtcError::Compile { log } => CompileError::Compile { log },
-            e => CompileError::Nvrtc(e),
-        })?;
-    // a cache that cannot be written costs the next check a compile, nothing more; a cubin
-    // that landed before the PTX failed still grew the cache, so the session trims it
-    let cache_written =
-        cache.is_some_and(|dir| write_program(dir, &key, out.cubin.as_deref(), out.ptx.as_deref()));
+    };
+    let key = producer.key(arch, program, &meta.name, &digest, GENERATOR_CONTRACT_HASH);
+    let ((cubin, ptx), cache) = producer.cached(cache, &key, arch, || {
+        // a target this NVRTC dropped fails here with what it does support, rather than as a
+        // compile error that reads like a fault in the model; an NVRTC that cannot list its
+        // targets leaves the check to the compile
+        if let (Some(cap), Ok(supported)) = (capability(arch), nvrtc.supported_archs())
+            && !supported.contains(&cap)
+        {
+            return Err(CompileError::UnsupportedArch {
+                arch: arch.to_string(),
+                nvrtc: version.clone(),
+                supported,
+            });
+        }
+        let out = nvrtc
+            .compile(&src, &format!("{}.cu", model.meta().name), &opts)
+            .map_err(|e| match e {
+                NvrtcError::Compile { log } => CompileError::Compile { log },
+                e => CompileError::Nvrtc(e),
+            })?;
+        Ok((out.cubin, out.ptx))
+    })?;
     Ok(Kernels {
         model: model.clone(),
         program,
         arch: arch.to_string(),
-        cubin: out.cubin,
-        ptx: out.ptx,
+        cubin,
+        ptx,
         key,
-        cached: false,
-        cache_written,
+        cache,
         compile_s: start.elapsed().as_secs_f64(),
         compiler: Compiler::Nvrtc(version),
     })
@@ -438,47 +453,37 @@ fn direct(
         .map(Device::compiler_version)
         .transpose()
         .map_err(CompileError::Driver)?;
-    let key = Producer::Direct { driver }.key(
+    let producer = Producer::Direct { driver };
+    let key = producer.key(
         arch,
         program,
         &meta.name,
         &ir_digest,
         GENERATOR_CONTRACT_HASH,
     );
-    let kernels = |cubin, ptx, cached, cache_written| Kernels {
+    let ((cubin, ptx), cache) = producer.cached(cache, &key, arch, || {
+        let ptx = match program {
+            Program::Search => warpspec_ptx::emit(lir, target),
+            Program::Simulate(rule) => warpspec_ptx::emit_simulation(lir, rule, target),
+        }
+        .map_err(CompileError::Direct)?;
+        let cubin = device
+            .map(|d| d.assemble(&ptx))
+            .transpose()
+            .map_err(CompileError::Driver)?;
+        Ok((cubin, Some(ptx)))
+    })?;
+    Ok(Kernels {
         model: model.clone(),
         program,
         arch: arch.to_string(),
         cubin,
         ptx,
-        key: key.clone(),
-        cached,
-        cache_written,
+        key,
+        cache,
         compile_s: start.elapsed().as_secs_f64(),
         compiler: Compiler::DirectPtx,
-    };
-    if let Some(dir) = cache
-        && let Some((cubin, ptx)) = read_program(dir, &key)
-        && if device.is_some() {
-            cubin.is_some()
-        } else {
-            ptx.is_some()
-        }
-    {
-        return Ok(kernels(cubin, ptx, true, false));
-    }
-    let ptx = match program {
-        Program::Search => warpspec_ptx::emit(lir, target),
-        Program::Simulate(rule) => warpspec_ptx::emit_simulation(lir, rule, target),
-    }
-    .map_err(CompileError::Direct)?;
-    let cubin = device
-        .map(|d| d.assemble(&ptx))
-        .transpose()
-        .map_err(CompileError::Driver)?;
-    let cache_written =
-        cache.is_some_and(|dir| write_program(dir, &key, cubin.as_deref(), Some(&ptx)));
-    Ok(kernels(cubin, Some(ptx), false, cache_written))
+    })
 }
 
 /// Whether the typed module agrees with the metadata the host runs it by:
@@ -779,8 +784,7 @@ pub(crate) mod test_support {
             cubin: None,
             ptx: None,
             key: String::new(),
-            cached: false,
-            cache_written: false,
+            cache: super::CacheStatus::Uncached,
             compile_s: 0.0,
             compiler: Compiler::DirectPtx,
         }
@@ -796,6 +800,51 @@ mod tests {
     use warpspec_lir::{GpuModule, VerdictReady};
 
     use super::*;
+
+    #[test]
+    fn a_ptx_only_cache_hit_depends_on_the_compilation_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CacheDir::root(dir.path());
+        let nvrtc = || Producer::Nvrtc {
+            version: "13.2",
+            options: &[],
+            source: "model",
+        };
+        let ptx = ".version 8.0\n";
+        let binary = b"\x7fELFmodel";
+        for (producer, arch, expected) in [
+            (Producer::Direct { driver: None }, "sm_89", CacheStatus::Hit),
+            (
+                Producer::Direct {
+                    driver: Some((13, 2)),
+                },
+                "sm_89",
+                CacheStatus::Written,
+            ),
+            (nvrtc(), "compute_89", CacheStatus::Hit),
+            (nvrtc(), "sm_89", CacheStatus::Written),
+        ] {
+            let key = producer.key(
+                arch,
+                Program::Search,
+                "M",
+                "module",
+                GENERATOR_CONTRACT_HASH,
+            );
+            assert!(write_program(&cache, &key, None, Some(ptx)));
+            let ((code, text), status) = producer
+                .cached(Some(&cache), &key, arch, || {
+                    Ok((Some(binary.to_vec()), Some(ptx.to_owned())))
+                })
+                .unwrap();
+            assert_eq!(status, expected);
+            assert_eq!(text.as_deref(), Some(ptx));
+            assert_eq!(
+                code.as_deref(),
+                (expected == CacheStatus::Written).then_some(binary.as_slice())
+            );
+        }
+    }
 
     #[test]
     fn a_binary_belongs_to_one_compiler_target_program_and_abi() {
@@ -1124,14 +1173,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let first = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
-        assert!(!first.cached);
+        assert!(!first.cached());
         assert!(first.cache_written());
         let path = dir.path().join(format!("{}.ptx", first.key));
         let whole = first.ptx.clone().expect("the compiled PTX");
         let on_disk = std::fs::read_to_string(&path).expect("the cached PTX");
         assert!(on_disk.starts_with(PTX_CACHE_HEADER), "{on_disk:.80}");
         let again = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
-        assert!(again.cached);
+        assert!(again.cached());
         assert!(!again.cache_written());
         for foreign in [
             "",
@@ -1140,7 +1189,7 @@ mod tests {
         ] {
             std::fs::write(&path, foreign).expect("plant the file");
             let k = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
-            assert!(!k.cached, "{foreign:?} read as a cache hit");
+            assert!(!k.cached(), "{foreign:?} read as a cache hit");
             assert!(!k.cache_written(), "{foreign:?} replaced");
             assert_eq!(k.ptx.as_deref(), Some(whole.as_str()));
             assert_eq!(std::fs::read_to_string(&path).expect("kept"), foreign);
@@ -1165,11 +1214,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let first = compile_direct(&model, "sm_89", Some(&cache)).expect("PTX");
-        assert!(!first.cached);
+        assert!(!first.cached());
         assert!(
             compile_direct(&model, "sm_89", Some(&cache))
                 .expect("PTX")
-                .cached
+                .cached()
         );
         for (view, init_error) in [(true, false), (false, false)] {
             let mut meta = model.meta().clone();
@@ -1180,7 +1229,7 @@ mod tests {
                 Err(CompileError::Direct(b)) => {
                     assert!(b.reason.contains("VIEW"), "{b:?}")
                 }
-                Ok(k) => panic!("view {view} init_error {init_error}: cached {}", k.cached),
+                Ok(k) => panic!("view {view} init_error {init_error}: cached {}", k.cached()),
                 Err(e) => panic!("{e:?}"),
             }
         }
@@ -1202,7 +1251,7 @@ mod tests {
             let other = Model::mismatched_for_test(rs.clone(), meta);
             match compile_direct_program(&other, Program::Search, "sm_89", Some(&cache)) {
                 Err(CompileError::Direct(b)) => assert!(b.reason.contains("dense key"), "{b:?}"),
-                Ok(k) => panic!("a 6-bit key compiled, cached {}", k.cached),
+                Ok(k) => panic!("a 6-bit key compiled, cached {}", k.cached()),
                 Err(e) => panic!("{e:?}"),
             }
         };
@@ -1210,12 +1259,12 @@ mod tests {
         assert!(
             !compile_direct(&model, "sm_89", Some(&cache))
                 .expect("PTX")
-                .cached
+                .cached()
         );
         assert!(
             compile_direct(&model, "sm_89", Some(&cache))
                 .expect("PTX")
-                .cached
+                .cached()
         );
         narrow(&model);
     }

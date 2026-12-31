@@ -32,10 +32,10 @@ use warpspec_lir::traced::TraceWalk;
 
 use crate::isa::{Body, Class, Cmp, Function, Inst, It, Mt, Op2, PLogic, Reg, Space, Src};
 use crate::kernels::{
-    FINGERPRINT_FN, INVARIANTS_FN, Kernels, entry, entry_addr, load_state, mov, params,
+    FINGERPRINT_FN, INVARIANTS_FN, Kernels, entry, entry_addr, kernel_params, load_state, mov,
     store_state, tid, update,
 };
-use crate::lower::{DataSet, PrunedCodes, R, Sink, TraceArgs, Val, translate};
+use crate::lower::{DataSet, Output, PrunedCodes, R, TraceArgs, TraceSink, Val, translate_out};
 
 /// The overflow sites the count kernel names beside the generator's own, from `warpspec-abi`:
 /// no overflow, and a sequence a pruned successor cut short
@@ -105,20 +105,10 @@ impl CountSink {
     }
 }
 
-/// Each sink accepts the events of exactly one verified walk
-trait TraceSink: Sink {
-    const WALK: TraceWalk;
-}
-
 impl TraceSink for CountSink {
-    const WALK: TraceWalk = TraceWalk::Full;
-}
-
-impl Sink for CountSink {
-    fn generated(&self, _: &mut Body) {}
-    fn overflow(&self, _: &mut Body) {}
-    fn emit(&self, _: &mut Body, _: Vec<Reg>) {}
-    fn pruned(&self, _: &mut Body, _: Reg) {}
+    fn walk(&self) -> TraceWalk {
+        TraceWalk::Full
+    }
 
     fn trace(&self, b: &mut Body, ev: TraceArgs) -> R<Reg> {
         match ev {
@@ -164,14 +154,9 @@ struct EmitSink {
 }
 
 impl TraceSink for EmitSink {
-    const WALK: TraceWalk = TraceWalk::Full;
-}
-
-impl Sink for EmitSink {
-    fn generated(&self, _: &mut Body) {}
-    fn overflow(&self, _: &mut Body) {}
-    fn emit(&self, _: &mut Body, _: Vec<Reg>) {}
-    fn pruned(&self, _: &mut Body, _: Reg) {}
+    fn walk(&self) -> TraceWalk {
+        TraceWalk::Full
+    }
 
     fn trace(&self, b: &mut Body, ev: TraceArgs) -> R<Reg> {
         match ev {
@@ -243,14 +228,9 @@ struct OrderedSink {
 }
 
 impl TraceSink for OrderedSink {
-    const WALK: TraceWalk = TraceWalk::Ordered;
-}
-
-impl Sink for OrderedSink {
-    fn generated(&self, _: &mut Body) {}
-    fn overflow(&self, _: &mut Body) {}
-    fn emit(&self, _: &mut Body, _: Vec<Reg>) {}
-    fn pruned(&self, _: &mut Body, _: Reg) {}
+    fn walk(&self) -> TraceWalk {
+        TraceWalk::Ordered
+    }
 
     fn trace(&self, b: &mut Body, ev: TraceArgs) -> R<Reg> {
         let TraceArgs::Build {
@@ -324,9 +304,24 @@ impl<'m> Kernels<'_, 'm> {
 
     /// The model's trace walk from the state `s`, its events to `sink`: what `successors`
     /// returns
-    fn walk<S: TraceSink>(&self, data: &mut DataSet, b: &mut Body, s: &[Reg], sink: &S) -> R<Reg> {
-        let f = self.cx.func(S::WALK.name())?;
-        match translate(self.cx, data, b, f, vec![state_val(s)], Some(sink))? {
+    pub(crate) fn walk(
+        &self,
+        data: &mut DataSet,
+        b: &mut Body,
+        s: &[Reg],
+        sink: &dyn TraceSink,
+    ) -> R<Reg> {
+        let f = self.cx.func(sink.walk().name())?;
+        match translate_out(
+            self.cx,
+            data,
+            b,
+            f,
+            vec![state_val(s)],
+            Some(Output::Trace(sink)),
+        )?
+        .0
+        {
             Val::S(n) if n.class == Class::B32 => Ok(n),
             _ => Err("the trace walk returns no u32".into()),
         }
@@ -334,40 +329,35 @@ impl<'m> Kernels<'_, 'm> {
 
     /// `ws_tr_eval(cur, n, fp, code)`
     pub(crate) fn tr_eval(&self) -> Function {
-        const P: [&str; 4] = ["p_cur", "p_n", "p_fp", "p_code"];
         let mut b = Body::default();
-        let p = params(&mut b, &P, &[true, false, true, true]);
+        kernel_params!(b, names;
+            Global(cur), Raw(n), Global(fp), Global(code),
+        );
         let done = b.label();
-        let (t, s) = self.state_of(&mut b, p[0], p[1], done);
-        let fp = b
+        let (t, s) = self.state_of(&mut b, cur, n, done);
+        let key = b
             .call(FINGERPRINT_FN, Some(Class::B64), s.clone())
             .expect("a return register");
-        let at = entry_addr(&mut b, p[2], t, 1);
-        store_state(&mut b, at, &[fp]);
+        let at = entry_addr(&mut b, fp, t, 1);
+        store_state(&mut b, at, &[key]);
         let c = b
             .call(INVARIANTS_FN, Some(Class::B32), s)
             .expect("a return register");
-        store_u32(&mut b, p[3], t, c);
+        store_u32(&mut b, code, t, c);
         b.place(done);
         b.push(Inst::Ret);
-        entry("ws_tr_eval", &P, b)
+        entry("ws_tr_eval", &names, b)
     }
 
     /// `ws_tr_count(cur, n, kids, generated, over, over_site, npruned)`
     pub(crate) fn tr_count(&self, data: &mut DataSet) -> R<Function> {
-        const P: [&str; 7] = [
-            "p_cur",
-            "p_n",
-            "p_kids",
-            "p_generated",
-            "p_over",
-            "p_over_site",
-            "p_npruned",
-        ];
         let mut b = Body::default();
-        let p = params(&mut b, &P, &[true, false, true, true, true, true, true]);
+        kernel_params!(b, names;
+            Global(cur), Raw(n), Global(kids), Global(generated), Global(over),
+            Global(over_site), Global(npruned),
+        );
         let done = b.label();
-        let (t, s) = self.state_of(&mut b, p[0], p[1], done);
+        let (t, s) = self.state_of(&mut b, cur, n, done);
         let sink = CountSink {
             codes: self.pruned,
             kids: b.imm(Class::B32, 0),
@@ -375,46 +365,37 @@ impl<'m> Kernels<'_, 'm> {
             site: b.imm(Class::B64, NO_SITE),
             npruned: b.imm(Class::B32, 0),
         };
-        let generated = self.walk(data, &mut b, &s, &sink)?;
-        let CountSink {
-            kids,
-            over,
-            site,
-            npruned,
-            ..
-        } = sink;
+        let count = self.walk(data, &mut b, &s, &sink)?;
         for (base, v) in [
-            (p[2], kids),
-            (p[3], generated),
-            (p[4], over),
-            (p[6], npruned),
+            (kids, sink.kids),
+            (generated, count),
+            (over, sink.over),
+            (npruned, sink.npruned),
         ] {
             store_u32(&mut b, base, t, v);
         }
-        let a = entry_addr(&mut b, p[5], t, 1);
-        store_state(&mut b, a, &[site]);
+        let a = entry_addr(&mut b, over_site, t, 1);
+        store_state(&mut b, a, &[sink.site]);
         b.place(done);
         b.push(Inst::Ret);
-        Ok(entry("ws_tr_count", &P, b))
+        Ok(entry("ws_tr_count", &names, b))
     }
 
     /// `ws_tr_emit(cur, n, first, out, fp, code, slot, pfirst, pcode, pslot, pafter, pit)`
     pub(crate) fn tr_emit(&self, data: &mut DataSet) -> R<Function> {
-        const P: [&str; 12] = [
-            "p_cur", "p_n", "p_first", "p_out", "p_fp", "p_code", "p_slot", "p_pfirst", "p_pcode",
-            "p_pslot", "p_pafter", "p_pit",
-        ];
         let mut b = Body::default();
-        let mut ptrs = [true; 12];
-        ptrs[1] = false;
-        let p = params(&mut b, &P, &ptrs);
+        kernel_params!(b, names;
+            Global(cur), Raw(n), Global(first), Global(out), Global(fp), Global(code),
+            Global(slot), Global(pfirst), Global(pcode), Global(pslot), Global(pafter),
+            Global(pit),
+        );
         let done = b.label();
-        let (t, s) = self.state_of(&mut b, p[0], p[1], done);
-        let a = entry_addr(&mut b, p[2], t, 1);
+        let (t, s) = self.state_of(&mut b, cur, n, done);
+        let a = entry_addr(&mut b, first, t, 1);
         let base_at = b.ld(Space::GlobalNc, Mt::U64, a, 0);
         let base_at = b.copy(base_at);
         let at = b.copy(base_at);
-        let a = entry_addr(&mut b, p[7], t, 1);
+        let a = entry_addr(&mut b, pfirst, t, 1);
         let pat = b.ld(Space::GlobalNc, Mt::U64, a, 0);
         let pat = b.copy(pat);
         let sink = EmitSink {
@@ -423,60 +404,48 @@ impl<'m> Kernels<'_, 'm> {
             base_at,
             at,
             pat,
-            out: p[3],
-            fp: p[4],
-            code: p[5],
-            slot: p[6],
-            pcode: p[8],
-            pslot: p[9],
-            pafter: p[10],
-            pit: p[11],
+            out,
+            fp,
+            code,
+            slot,
+            pcode,
+            pslot,
+            pafter,
+            pit,
         };
         self.walk(data, &mut b, &s, &sink)?;
         b.place(done);
         b.push(Inst::Ret);
-        Ok(entry("ws_tr_emit", &P, b))
+        Ok(entry("ws_tr_emit", &names, b))
     }
 
     /// `ws_tr_ordered(cur, n, first, slot, copy, outcome, code, site, cursor, words, key, inv)`
     pub(crate) fn tr_ordered(&self, data: &mut DataSet) -> R<Function> {
-        const P: [&str; 12] = [
-            "p_cur",
-            "p_n",
-            "p_first",
-            "p_slot",
-            "p_copy",
-            "p_outcome",
-            "p_code",
-            "p_site",
-            "p_cursor",
-            "p_words",
-            "p_key",
-            "p_inv",
-        ];
         let mut b = Body::default();
-        let mut ptrs = [true; 12];
-        ptrs[1] = false;
-        let p = params(&mut b, &P, &ptrs);
+        kernel_params!(b, names;
+            Global(cur), Raw(n), Global(first), Global(slot), Global(copy),
+            Global(outcome), Global(code), Global(site), Global(cursor), Global(words),
+            Global(key), Global(inv),
+        );
         let done = b.label();
-        let (t, s) = self.state_of(&mut b, p[0], p[1], done);
-        let a = entry_addr(&mut b, p[2], t, 1);
+        let (t, s) = self.state_of(&mut b, cur, n, done);
+        let a = entry_addr(&mut b, first, t, 1);
         let at = b.ld(Space::GlobalNc, Mt::U64, a, 0);
         let sink = OrderedSink {
             at: b.copy(at),
-            slot: p[3],
-            copy: p[4],
-            outcome: p[5],
-            code: p[6],
-            site: p[7],
-            cursor: p[8],
-            words: p[9],
-            key: p[10],
-            inv: p[11],
+            slot,
+            copy,
+            outcome,
+            code,
+            site,
+            cursor,
+            words,
+            key,
+            inv,
         };
         self.walk(data, &mut b, &s, &sink)?;
         b.place(done);
         b.push(Inst::Ret);
-        Ok(entry("ws_tr_ordered", &P, b))
+        Ok(entry("ws_tr_ordered", &names, b))
     }
 }
