@@ -1,3 +1,4 @@
+#![warn(clippy::rest_pat_in_fully_bound_structs, clippy::unnecessary_self_imports, clippy::fn_params_excessive_bools)]
 //! The host driver as a library: a multi-threaded CPU BFS for the hand-compiled EWD998 checker
 //! (src/shared/ewd998.rs); `lm-cpu-bfs` runs hand-compiled LamportMutex (src/lamport.rs) the
 //! same way, and `gen-*` commands run models warpspec-gen wrote (src/generated.rs). Each prints

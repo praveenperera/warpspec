@@ -99,7 +99,7 @@ const WARM_FORMAT: u32 = 2;
 const MAX_WARM_BYTES: usize = 4 << 20;
 /// Framing header size: magic (8) + format (4) + wscode_format (4) + host_version (8)
 /// + contract_hash (8) + payload_len (8) + sha256 (32) + paired code_key hex (64)
-pub(super) const WARM_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8 + 32 + 64;
+pub(super) const WARM_HEADER_LEN: usize = META_HEADER_LEN + 64;
 
 /// Verified pure-startup metadata persisted alongside a `.wscode`/`.wsmeta` pair so warm JIT
 /// runs on unchanged sources can run the cached model directly without repeating syntax checking
@@ -258,160 +258,92 @@ pub(crate) struct WarmJit {
     pub(crate) code: CodeUse,
 }
 
-fn meta_checksum(key: &Key, target_id: &str, payload: &[u8]) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"warpspec-jit-meta-v1");
-    hash.update(META_FORMAT.to_le_bytes());
-    hash.update(warpspec_cranelift::wscode::FORMAT.to_le_bytes());
-    hash.update(warpspec_host::HOST_VERSION.to_le_bytes());
-    hash.update(warpspec_trace::GENERATOR_CONTRACT_HASH.to_le_bytes());
-    for part in [
-        key::code_build().as_bytes(),
-        target_id.as_bytes(),
-        key.bytes(),
-        payload,
-    ] {
-        hash.update((part.len() as u64).to_le_bytes());
-        hash.update(part);
+/// Both metadata formats use the same frame. Only warm startup binds a second key.
+#[derive(Clone, Copy)]
+enum Frame<'a> {
+    Jit,
+    Warm(&'a Key),
+}
+
+impl Frame<'_> {
+    fn header(self, key: &Key, payload: &[u8]) -> Result<Vec<u8>> {
+        let (magic, format, domain, paired) = match self {
+            Self::Jit => (META_MAGIC, META_FORMAT, "warpspec-jit-meta-v1", None),
+            Self::Warm(code) => (
+                WARM_MAGIC,
+                WARM_FORMAT,
+                "warpspec-warm-startup-v1",
+                Some(code.bytes()),
+            ),
+        };
+        let mut out = Vec::with_capacity(WARM_HEADER_LEN);
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&format.to_le_bytes());
+        out.extend_from_slice(&warpspec_cranelift::wscode::FORMAT.to_le_bytes());
+        out.extend_from_slice(&warpspec_host::HOST_VERSION.to_le_bytes());
+        out.extend_from_slice(&warpspec_trace::GENERATOR_CONTRACT_HASH.to_le_bytes());
+
+        let target = warpspec_cranelift::target_id().map_err(|e| eyre!(e))?;
+        let mut hash = Sha256::new();
+        hash.update(domain);
+        hash.update(&out[magic.len()..]);
+        for part in [key::code_build().as_bytes(), target.as_bytes(), key.bytes()]
+            .into_iter()
+            .chain(paired)
+            .chain([payload])
+        {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hash.finalize());
+        out.extend_from_slice(paired.unwrap_or_default());
+        Ok(out)
     }
-    hash.finalize().into()
+
+    fn encode(self, key: &Key, meta: &impl Serialize) -> Result<Vec<u8>> {
+        let payload = serde_json::to_vec(meta)?;
+        let mut out = self.header(key, &payload)?;
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+
+    fn decode<T: serde::de::DeserializeOwned>(self, key: &Key, bytes: &[u8]) -> Option<T> {
+        let len = match self {
+            Self::Jit => META_HEADER_LEN,
+            Self::Warm(_) => WARM_HEADER_LEN,
+        };
+        let (header, payload) = bytes.split_at_checked(len)?;
+        if header != self.header(key, payload).ok()? {
+            return None;
+        }
+        serde_json::from_slice(payload).ok()
+    }
 }
 
 fn encode_meta(key: &Key, meta: &CachedJitMeta) -> Result<Vec<u8>> {
-    let target = warpspec_cranelift::target_id().map_err(|e| eyre!(e))?;
-    let payload = serde_json::to_vec(meta)?;
-    let sum = meta_checksum(key, &target, &payload);
-    let mut out = Vec::with_capacity(META_HEADER_LEN + payload.len());
-    out.extend_from_slice(META_MAGIC);
-    out.extend_from_slice(&META_FORMAT.to_le_bytes());
-    out.extend_from_slice(&warpspec_cranelift::wscode::FORMAT.to_le_bytes());
-    out.extend_from_slice(&warpspec_host::HOST_VERSION.to_le_bytes());
-    out.extend_from_slice(&warpspec_trace::GENERATOR_CONTRACT_HASH.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    out.extend_from_slice(&sum);
-    out.extend_from_slice(&payload);
-    Ok(out)
+    Frame::Jit.encode(key, meta)
 }
 
 fn decode_meta(key: &Key, bytes: &[u8]) -> Option<CachedJitMeta> {
-    if bytes.len() < META_HEADER_LEN || &bytes[..8] != META_MAGIC {
-        return None;
-    }
-    let format = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    let wscode_format = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
-    let host_version = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    let contract_hash = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
-    if format != META_FORMAT
-        || wscode_format != warpspec_cranelift::wscode::FORMAT
-        || host_version != warpspec_host::HOST_VERSION
-        || contract_hash != warpspec_trace::GENERATOR_CONTRACT_HASH
-    {
-        return None;
-    }
-    let payload_len = u64::from_le_bytes(bytes[32..40].try_into().ok()?) as usize;
-    let payload = bytes.get(META_HEADER_LEN..)?;
-    if payload.len() != payload_len {
-        return None;
-    }
-    let target = warpspec_cranelift::target_id().ok()?;
-    let expected = meta_checksum(key, &target, payload);
-    if bytes[40..72] != expected {
-        return None;
-    }
-    serde_json::from_slice(payload).ok()
+    Frame::Jit.decode(key, bytes)
 }
 
 fn read_meta_bytes(root: &Path, key: &Key) -> Result<Vec<u8>> {
     let file = CacheDir::under(root, "v1/meta").open_regular(format!("{key}.wsmeta"))?;
-    ensure!(
-        file.metadata()?.len() <= MAX_META_BYTES as u64,
-        "oversized jit metadata"
-    );
-    let mut bytes = vec![];
-    (&file).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-fn warm_checksum(source_key: &Key, code_key: &Key, target_id: &str, payload: &[u8]) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"warpspec-warm-startup-v1");
-    hash.update(WARM_FORMAT.to_le_bytes());
-    hash.update(warpspec_cranelift::wscode::FORMAT.to_le_bytes());
-    hash.update(warpspec_host::HOST_VERSION.to_le_bytes());
-    hash.update(warpspec_trace::GENERATOR_CONTRACT_HASH.to_le_bytes());
-    for part in [
-        key::code_build().as_bytes(),
-        target_id.as_bytes(),
-        source_key.bytes(),
-        code_key.bytes(),
-        payload,
-    ] {
-        hash.update((part.len() as u64).to_le_bytes());
-        hash.update(part);
-    }
-    hash.finalize().into()
-}
-
-fn encode_warm(source_key: &Key, code_key: &Key, meta: &WarmStartupMeta) -> Result<Vec<u8>> {
-    let target = warpspec_cranelift::target_id().map_err(|e| eyre!(e))?;
-    let payload = serde_json::to_vec(meta)?;
-    let sum = warm_checksum(source_key, code_key, &target, &payload);
-    let mut out = Vec::with_capacity(WARM_HEADER_LEN + payload.len());
-    out.extend_from_slice(WARM_MAGIC);
-    out.extend_from_slice(&WARM_FORMAT.to_le_bytes());
-    out.extend_from_slice(&warpspec_cranelift::wscode::FORMAT.to_le_bytes());
-    out.extend_from_slice(&warpspec_host::HOST_VERSION.to_le_bytes());
-    out.extend_from_slice(&warpspec_trace::GENERATOR_CONTRACT_HASH.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    out.extend_from_slice(&sum);
-    out.extend_from_slice(code_key.bytes());
-    out.extend_from_slice(&payload);
-    Ok(out)
+    read_bounded(file, MAX_META_BYTES, "jit metadata")
 }
 
 fn decode_warm(source_key: &Key, bytes: &[u8]) -> Option<WarmStartupMeta> {
-    if bytes.len() < WARM_HEADER_LEN || &bytes[..8] != WARM_MAGIC {
-        return None;
-    }
-    let format = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    let wscode_format = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
-    let host_version = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    let contract_hash = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
-    if format != WARM_FORMAT
-        || wscode_format != warpspec_cranelift::wscode::FORMAT
-        || host_version != warpspec_host::HOST_VERSION
-        || contract_hash != warpspec_trace::GENERATOR_CONTRACT_HASH
-    {
-        return None;
-    }
-    let payload_len = u64::from_le_bytes(bytes[32..40].try_into().ok()?) as usize;
-    let code_hex = std::str::from_utf8(&bytes[72..136]).ok()?;
-    let code_key = Key::parse(code_hex)?;
-    let payload = bytes.get(WARM_HEADER_LEN..)?;
-    if payload.len() != payload_len {
-        return None;
-    }
-    let target = warpspec_cranelift::target_id().ok()?;
-    let expected = warm_checksum(source_key, &code_key, &target, payload);
-    if bytes[40..72] != expected {
-        return None;
-    }
-    let meta: WarmStartupMeta = serde_json::from_slice(payload).ok()?;
-    if meta.code_key != code_hex {
-        return None;
-    }
-    Some(meta)
+    let code_hex = std::str::from_utf8(bytes.get(META_HEADER_LEN..WARM_HEADER_LEN)?).ok()?;
+    let code = Key::parse(code_hex)?;
+    let meta: WarmStartupMeta = Frame::Warm(&code).decode(source_key, bytes)?;
+    (meta.code_key == code_hex).then_some(meta)
 }
 
 fn read_warm_bytes(root: &Path, key: &Key) -> Result<Vec<u8>> {
     let file = CacheDir::under(root, "v1/warm").open_regular(format!("{key}.wswarm"))?;
-    ensure!(
-        file.metadata()?.len() <= MAX_WARM_BYTES as u64,
-        "oversized warm startup metadata"
-    );
-    let mut bytes = vec![];
-    (&file).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    read_bounded(file, MAX_WARM_BYTES, "warm startup metadata")
 }
 
 fn build_jit_meta(key: &Key, package: &CompiledPackage, wscode_bytes: &[u8]) -> Option<Vec<u8>> {
@@ -482,18 +414,29 @@ fn build_refreshed_jit_meta(
 
 pub(crate) fn read(root: &Path, key: &Key) -> Result<Vec<u8>> {
     let file = CacheDir::under(root, "v1/code").open_regular(format!("{key}.wscode"))?;
-    ensure!(file.metadata()?.len() <= 512 << 20, "oversized code image");
+    read_bounded(file, 512 << 20, "code image")
+}
+
+fn read_bounded(file: std::fs::File, max: usize, kind: &str) -> Result<Vec<u8>> {
+    ensure!(file.metadata()?.len() <= max as u64, "oversized {kind}");
     let mut bytes = vec![];
     (&file).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-enum Lookup {
-    Hit {
-        artifact: Artifact,
-        wrote_meta: bool,
-    },
-    Written(Artifact),
+/// Ordered simulation needs trace walks in the initial image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TraceCode {
+    Lazy,
+    Eager,
+}
+
+impl WarmJit {
+    pub(crate) fn ready_for_walk(&self) -> bool {
+        self.model.meta.tlc_action_ids.len() <= 1
+            || !self.model.has_slots()
+            || self.artifact.model.has_traced()
+    }
 }
 
 /// The native image of `package`, with the same warm metadata as a JIT check
@@ -504,7 +447,7 @@ pub(crate) fn image(
     package: &CompiledPackage,
     limits: Limits,
 ) -> Result<Artifact> {
-    Ok(cached_image(root, key, package, limits, false)?.0)
+    Ok(cached_image(root, key, package, limits, TraceCode::Lazy)?.0)
 }
 
 /// The code image of `package` under `key`, and whether the cache already held it
@@ -513,36 +456,28 @@ fn cached_image(
     key: &Key,
     package: &CompiledPackage,
     limits: Limits,
-    include_traced: bool,
+    traces: TraceCode,
 ) -> Result<(Artifact, bool)> {
     let m = package
         .lir()
         .ok_or_else(|| eyre!("missing verdict module"))?;
     if !limits.keeps_images() {
-        return Ok((compile(m, include_traced)?, false));
+        return Ok((compile(m, traces)?, false));
     }
-    match lookup(root, key, m, package, include_traced)? {
-        Lookup::Hit {
-            artifact,
-            wrote_meta,
-        } => {
-            if wrote_meta {
-                limits.trim(root);
-            }
-            Ok((artifact, true))
-        }
-        Lookup::Written(a) => {
-            limits.trim(root);
-            Ok((a, false))
-        }
+    if let Some(image) = cached_hit(root, key, m, package, limits, traces)? {
+        return Ok((image, true));
     }
+    let image = compile(m, traces)?;
+    let encoded = image.encode(key.bytes()).map_err(|e| eyre!(e))?;
+    let published = publish_compiled_image(root, key, m, package, traces, image, &encoded)?;
+    limits.trim(root);
+    Ok((published, false))
 }
 
-fn compile(m: &VerifiedModule, include_traced: bool) -> Result<Artifact> {
-    let model = if include_traced {
-        ModelImage::compile_with_traced(m, m.meta.runtime)?
-    } else {
-        ModelImage::compile(m, m.meta.runtime)?
+fn compile(m: &VerifiedModule, traces: TraceCode) -> Result<Artifact> {
+    let model = match traces {
+        TraceCode::Eager => ModelImage::compile_with_traced(m, m.meta.runtime)?,
+        TraceCode::Lazy => ModelImage::compile(m, m.meta.runtime)?,
     };
     Ok(Artifact {
         model,
@@ -555,7 +490,7 @@ fn hit(
     root: &Path,
     key: &Key,
     m: &VerifiedModule,
-    require_traced: bool,
+    traces: TraceCode,
 ) -> Result<Option<(Artifact, Vec<u8>)>> {
     let _lock = lock(root, false)?;
     let code = CacheDir::under(root, "v1/code");
@@ -564,7 +499,7 @@ fn hit(
         // SAFETY: only load this user’s compiler cache for the freshly computed key
         && let Ok(image) = unsafe { Artifact::decode(&bytes, key.bytes()) }
         && image.matches_module(m)
-        && (!require_traced || m.shape().is_none() || image.model.has_traced())
+        && (traces == TraceCode::Lazy || m.shape().is_none() || image.model.has_traced())
     {
         warpspec_cachefile::touch_if_stale(&code.open_regular(format!("{key}.wscode"))?);
         return Ok(Some((image, bytes)));
@@ -621,7 +556,7 @@ fn publish_compiled_image(
     key: &Key,
     m: &VerifiedModule,
     package: &CompiledPackage,
-    include_traced: bool,
+    traces: TraceCode,
     image: Artifact,
     encoded: &[u8],
 ) -> Result<Artifact> {
@@ -634,7 +569,7 @@ fn publish_compiled_image(
         // SAFETY: only load this user's compiler cache for the freshly computed key
         && let Ok(existing) = unsafe { Artifact::decode(&existing_bytes, key.bytes()) }
         && existing.matches_module(m)
-        && (existing.model.has_traced() || !include_traced)
+        && (existing.model.has_traced() || traces == TraceCode::Lazy)
     {
         if let Ok(file) = code.open_regular(&name) {
             warpspec_cachefile::touch_if_stale(&file);
@@ -647,24 +582,21 @@ fn publish_compiled_image(
     Ok(image)
 }
 
-fn lookup(
+fn cached_hit(
     root: &Path,
     key: &Key,
     m: &VerifiedModule,
     package: &CompiledPackage,
-    include_traced: bool,
-) -> Result<Lookup> {
-    if let Some((artifact, bytes)) = hit(root, key, m, include_traced)? {
-        let wrote_meta = sync_jit_meta(root, key, m, package, &bytes);
-        return Ok(Lookup::Hit {
-            artifact,
-            wrote_meta,
-        });
+    limits: Limits,
+    traces: TraceCode,
+) -> Result<Option<Artifact>> {
+    let Some((artifact, bytes)) = hit(root, key, m, traces)? else {
+        return Ok(None);
+    };
+    if sync_jit_meta(root, key, m, package, &bytes) {
+        limits.trim(root);
     }
-    let image = compile(m, include_traced)?;
-    let encoded = image.encode(key.bytes()).map_err(|e| eyre!(e))?;
-    let published = publish_compiled_image(root, key, m, package, include_traced, image, &encoded)?;
-    Ok(Lookup::Written(published))
+    Ok(Some(artifact))
 }
 
 use crate::{
@@ -1012,7 +944,7 @@ impl Store {
             .map(|(path, bytes)| (path.clone(), Sha256::digest(bytes).into()))
             .collect();
         meta.absent_shadows = deps.absent_paths.clone();
-        let Ok(encoded) = encode_warm(&source_key, code_key, &meta) else {
+        let Ok(encoded) = Frame::Warm(code_key).encode(&source_key, &meta) else {
             return;
         };
         if encoded.len() > MAX_WARM_BYTES {
@@ -1088,11 +1020,7 @@ pub(crate) fn load_warm_startup(
     else {
         return None;
     };
-    if require_traced_for_walk
-        && jit.model.meta.tlc_action_ids.len() > 1
-        && jit.model.has_slots()
-        && !jit.artifact.model.has_traced()
-    {
+    if require_traced_for_walk && !jit.ready_for_walk() {
         return None;
     }
     let warm_dir = CacheDir::under(&root, "v1/warm");
@@ -1428,33 +1356,20 @@ impl Keyed<'_> {
 
     /// The JIT code image the cache already holds, none on a miss: a warm check starts its
     /// search without compiling native code
-    pub(crate) fn cached(&self) -> Option<(Artifact, CodeUse)> {
-        self.cached_inner(false)
-    }
-
-    /// As [`Self::cached`], requiring precompiled trace walks when the module defines slot
-    /// functions
-    pub(crate) fn cached_with_traced(&self) -> Option<(Artifact, CodeUse)> {
-        self.cached_inner(true)
-    }
-
-    fn cached_inner(&self, require_traced: bool) -> Option<(Artifact, CodeUse)> {
+    pub(crate) fn cached(&self, traces: TraceCode) -> Option<(Artifact, CodeUse)> {
         let store = self.store;
         if !store.limits.keeps_images() {
             return None;
         }
-        let (artifact, wscode_bytes) =
-            hit(&store.root, &self.code_key, self.module, require_traced).ok()??;
-        let wrote_meta = sync_jit_meta(
+        let artifact = cached_hit(
             &store.root,
             &self.code_key,
             self.module,
             self.package,
-            &wscode_bytes,
-        );
-        if wrote_meta {
-            store.limits.trim(&store.root);
-        }
+            store.limits,
+            traces,
+        )
+        .ok()??;
         Some((artifact, self.image_use(true)))
     }
 
@@ -1469,16 +1384,10 @@ impl Keyed<'_> {
     /// The JIT code image of `package`, from the cache or compiled and written there; none
     /// when the code cache is off or cannot be used, which leaves the JIT to compile it
     pub(crate) fn image(&self) -> Option<(Artifact, CodeUse)> {
-        self.image_inner(false)
+        self.image_for(TraceCode::Lazy)
     }
 
-    /// As [`Self::image`], compiling and persisting trace walks alongside the model image so
-    /// warm walks skip recompiling `TraceWalk::Ordered`
-    pub(crate) fn image_with_traced(&self) -> Option<(Artifact, CodeUse)> {
-        self.image_inner(true)
-    }
-
-    fn image_inner(&self, include_traced: bool) -> Option<(Artifact, CodeUse)> {
+    pub(crate) fn image_for(&self, traces: TraceCode) -> Option<(Artifact, CodeUse)> {
         let store = self.store;
         if !store.limits.keeps_images() {
             return None;
@@ -1488,7 +1397,7 @@ impl Keyed<'_> {
             &self.code_key,
             self.package,
             store.limits,
-            include_traced,
+            traces,
         )
         .ok()?;
         Some((artifact, self.image_use(hit)))
@@ -2603,13 +2512,13 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                 // a stale non-traced publish (such as a concurrent --build-only that missed before
                 // the upgrade finished) must neither downgrade the traced .wscode nor replace
                 // .wsmeta with the earlier checksum
-                let stale_bare = compile(module, false).unwrap();
+                let stale_bare = compile(module, TraceCode::Lazy).unwrap();
                 let published = publish_compiled_image(
                     &store.root,
                     &key,
                     module,
                     &package,
-                    false,
+                    TraceCode::Lazy,
                     stale_bare,
                     &bare_bytes,
                 )
@@ -2621,13 +2530,13 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                 // if .wsmeta was missing, a concurrent non-traced publish repairs .wsmeta against
                 // the current traced .wscode rather than the stale bare bytes
                 std::fs::remove_file(&meta_path).unwrap();
-                let stale_bare_2 = compile(module, false).unwrap();
+                let stale_bare_2 = compile(module, TraceCode::Lazy).unwrap();
                 let published_2 = publish_compiled_image(
                     &store.root,
                     &key,
                     module,
                     &package,
-                    false,
+                    TraceCode::Lazy,
                     stale_bare_2,
                     &bare_bytes,
                 )

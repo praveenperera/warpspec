@@ -1,3 +1,8 @@
+#![warn(
+    clippy::rest_pat_in_fully_bound_structs,
+    clippy::unnecessary_self_imports,
+    clippy::fn_params_excessive_bools
+)]
 //! Check a specification from a single interpreter startup
 mod atomic;
 mod cache;

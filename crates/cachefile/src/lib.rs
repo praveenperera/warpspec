@@ -1,3 +1,8 @@
+#![warn(
+    clippy::rest_pat_in_fully_bound_structs,
+    clippy::unnecessary_self_imports,
+    clippy::fn_params_excessive_bools
+)]
 //! Opens, creates and removes files and directories a warpspec cache owns, and refreshes their
 //! least recently used order, without ever following a symlink out of the cache
 //!
@@ -201,7 +206,7 @@ impl CacheDir {
 /// The file is opened with the right to set its times, where the platform asks for one, so
 /// [`touch_if_stale`] can refresh it through the returned handle
 pub fn open_regular_under(root: &Path, rel: &Path) -> io::Result<File> {
-    let comps = normal_components(rel, false)?;
+    let comps = leaf_components(rel)?;
     platform::open_regular_under(root, &comps)
 }
 
@@ -223,7 +228,7 @@ pub enum ExistingLock {
 /// beneath `root`. A foreign path is told apart from an I/O failure ([`ExistingLock::Foreign`]),
 /// the same way on every platform, so a caller can skip it and still fail on a real error
 pub fn open_existing_lock_under(root: &Path, rel: &Path) -> io::Result<ExistingLock> {
-    let comps = normal_components(rel, false)?;
+    let comps = leaf_components(rel)?;
     platform::open_existing_lock_under(root, &comps)
 }
 
@@ -231,7 +236,7 @@ pub fn open_existing_lock_under(root: &Path, rel: &Path) -> io::Result<ExistingL
 /// ensuring every parent component beneath `root` is a real directory and refusing any symlink,
 /// reparse point, directory or special file
 pub fn open_or_create_lock_under(root: &Path, rel: &Path) -> io::Result<File> {
-    let comps = normal_components(rel, false)?;
+    let comps = leaf_components(rel)?;
     platform::open_or_create_lock_under(root, &comps)
 }
 
@@ -245,7 +250,7 @@ pub fn write_atomic_under(
     bytes: &[u8],
     replace: Replace<'_>,
 ) -> io::Result<()> {
-    let comps = normal_components(rel, false)?;
+    let comps = leaf_components(rel)?;
     platform::write_atomic_under(root, &comps, bytes, replace)
 }
 
@@ -259,7 +264,7 @@ pub fn copy_atomic_under(
     rel: &Path,
     replace: Replace<'_>,
 ) -> io::Result<()> {
-    let comps = normal_components(rel, false)?;
+    let comps = leaf_components(rel)?;
     platform::copy_atomic_under(root, src, &comps, replace)
 }
 
@@ -268,14 +273,14 @@ pub fn copy_atomic_under(
 /// `Ok(false)` when a real directory already stood there, refusing any symlink, reparse point or
 /// non-directory at any component beneath `root`
 pub fn create_real_dir_under(root: &Path, rel: &Path) -> io::Result<bool> {
-    let comps = normal_components(rel, false)?;
+    let comps = leaf_components(rel)?;
     platform::create_real_dir_under(root, &comps)
 }
 
 /// Removes the regular file at `rel` beneath `root` without following any symlink or reparse
 /// point at any component beneath `root`, refusing directories, symlinks and special files
 pub fn remove_regular_under(root: &Path, rel: &Path) -> io::Result<()> {
-    let comps = normal_components(rel, false)?;
+    let comps = leaf_components(rel)?;
     platform::remove_regular_under(root, &comps)
 }
 
@@ -295,21 +300,21 @@ pub enum ExistingDir {
 /// reparse points, telling absent (`ExistingDir::Absent`) and foreign (`ExistingDir::Foreign`)
 /// paths apart from real I/O errors such as `PermissionDenied`
 pub fn probe_real_dir_under(root: &Path, rel: &Path) -> io::Result<ExistingDir> {
-    let comps = normal_components(rel, true)?;
+    let comps = normal_components(rel)?;
     platform::probe_real_dir_under(root, &comps)
 }
 
 /// Verifies that `root` exists as a directory and every component of `rel` beneath it exists as
 /// a real directory (not a symlink or reparse point)
 pub fn verify_real_dir_under(root: &Path, rel: &Path) -> io::Result<()> {
-    let comps = normal_components(rel, true)?;
+    let comps = normal_components(rel)?;
     platform::verify_real_dir_under(root, &comps)
 }
 
 /// Creates `root` if missing and creates each missing component of `rel` beneath it as a real
 /// directory, refusing any existing symlink, reparse point or non-directory beneath `root`
 pub fn ensure_real_dir_under(root: &Path, rel: &Path) -> io::Result<()> {
-    let comps = normal_components(rel, true)?;
+    let comps = normal_components(rel)?;
     platform::ensure_real_dir_under(root, &comps)
 }
 
@@ -330,7 +335,7 @@ pub fn touch_if_stale(file: &File) {
 
 /// Extracts only plain `Component::Normal` segments from `rel`, rejecting absolute paths, `.`,
 /// `..` and prefixes so traversal can never escape `root`
-fn normal_components(rel: &Path, allow_empty: bool) -> io::Result<Vec<&OsStr>> {
+fn normal_components(rel: &Path) -> io::Result<Vec<&OsStr>> {
     let mut out = Vec::new();
     for comp in rel.components() {
         match comp {
@@ -346,7 +351,12 @@ fn normal_components(rel: &Path, allow_empty: bool) -> io::Result<Vec<&OsStr>> {
             }
         }
     }
-    if !allow_empty && out.is_empty() {
+    Ok(out)
+}
+
+fn leaf_components(rel: &Path) -> io::Result<Vec<&OsStr>> {
+    let out = normal_components(rel)?;
+    if out.is_empty() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "cache file relative path must not be empty",
@@ -367,13 +377,67 @@ fn next_partial_name(leaf: &OsStr) -> OsString {
     name
 }
 
+/// Entry observed without following a symlink or reparse point.
+enum Found {
+    Missing,
+    Dir,
+    File,
+    Other,
+}
+
+impl Found {
+    fn admit(
+        self,
+        replace: Replace<'_>,
+        leaf: &OsStr,
+        display: impl std::fmt::Display,
+        open: impl FnOnce() -> io::Result<File>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Missing => Ok(()),
+            Self::File => replace.admits(leaf, open),
+            Self::Dir | Self::Other => Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("refusing to overwrite non-regular {display}"),
+            )),
+        }
+    }
+}
+
+/// Close the partial before publication or cleanup. Recheck ownership after writing.
+fn publish<T>(
+    leaf: &OsStr,
+    display: impl std::fmt::Display,
+    admit: impl Fn() -> io::Result<()>,
+    create: impl Fn(&OsStr) -> io::Result<(T, File)>,
+    write: impl FnOnce(File, &T) -> io::Result<()>,
+    rename: impl FnOnce(&T) -> io::Result<()>,
+    remove: impl FnOnce(&T),
+) -> io::Result<()> {
+    admit()?;
+    for _ in 0..64 {
+        let (tmp, file) = match create(&next_partial_name(leaf)) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        return write(file, &tmp)
+            .and_then(|()| admit())
+            .and_then(|()| rename(&tmp))
+            .inspect_err(|_| remove(&tmp));
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!("could not create temporary file beside {display}"),
+    ))
+}
+
 #[cfg(unix)]
 mod platform {
     use std::ffi::{CString, OsStr};
 
-    use super::{ExistingDir, ExistingLock, Replace, next_partial_name};
+    use super::{ExistingDir, ExistingLock, Found, Replace, publish};
     use std::fs::File;
-    use std::io::{self, ErrorKind, Write};
+    use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -451,15 +515,6 @@ mod platform {
             ));
         }
         Ok(file)
-    }
-
-    /// What stands at `name` in `dir`, not following a symlink
-    enum Found {
-        Missing,
-        Dir,
-        File,
-        /// A symlink, FIFO, socket or device
-        Other,
     }
 
     fn found_at(dir: &OwnedFd, name: &OsStr) -> io::Result<Found> {
@@ -704,24 +759,19 @@ mod platform {
     ) -> io::Result<()> {
         let (leaf, parents) = comps.split_last().expect("non-empty components");
         let dir = ensure_parents(root, parents)?;
-        match found_at(&dir, leaf)? {
-            Found::Missing => {}
-            Found::File => replace.admits(leaf, || open_regular_at(&dir, leaf))?,
-            Found::Dir | Found::Other => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to overwrite non-regular cache entry {}",
-                        leaf.to_string_lossy()
-                    ),
-                ));
-            }
-        }
-        let (tmp_c, mut file) = {
-            let mut created = None;
-            for _ in 0..64 {
-                let candidate = next_partial_name(leaf);
-                let c = to_cstring(&candidate)?;
+        publish(
+            leaf,
+            leaf.to_string_lossy(),
+            || {
+                found_at(&dir, leaf)?.admit(
+                    replace,
+                    leaf,
+                    format_args!("cache entry {}", leaf.to_string_lossy()),
+                    || open_regular_at(&dir, leaf),
+                )
+            },
+            |name| {
+                let c = to_cstring(name)?;
                 let fd = unsafe {
                     libc::openat(
                         dir.as_raw_fd(),
@@ -734,74 +784,33 @@ mod platform {
                         0o666,
                     )
                 };
-                if fd >= 0 {
-                    created = Some((c, File::from(unsafe { OwnedFd::from_raw_fd(fd) })));
-                    break;
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
                 }
-                let err = io::Error::last_os_error();
-                if err.kind() != ErrorKind::AlreadyExists {
-                    return Err(err);
+                Ok((c, File::from(unsafe { OwnedFd::from_raw_fd(fd) })))
+            },
+            |mut file, _| {
+                use std::io::Write;
+                file.write_all(bytes)?;
+                if let Some(m) = mode
+                    && unsafe { libc::fchmod(file.as_raw_fd(), (m & 0o7777) as libc::mode_t) } < 0
+                {
+                    return Err(io::Error::last_os_error());
                 }
-            }
-            created.ok_or_else(|| {
-                io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    format!(
-                        "could not create temporary file beside {}",
-                        leaf.to_string_lossy()
-                    ),
-                )
-            })?
-        };
-        let cleanup = |dir: &OwnedFd, tmp_c: &CString| {
-            let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), tmp_c.as_ptr(), 0) };
-        };
-        if let Err(e) = file.write_all(bytes) {
-            drop(file);
-            cleanup(&dir, &tmp_c);
-            return Err(e);
-        }
-        if let Some(m) = mode {
-            let rc = unsafe { libc::fchmod(file.as_raw_fd(), (m & 0o7777) as libc::mode_t) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                drop(file);
-                cleanup(&dir, &tmp_c);
-                return Err(err);
-            }
-        }
-        drop(file);
-        let admitted = match found_at(&dir, leaf) {
-            Ok(Found::Missing) => Ok(()),
-            Ok(Found::File) => replace.admits(leaf, || open_regular_at(&dir, leaf)),
-            Ok(Found::Dir | Found::Other) => Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "refusing to overwrite non-regular cache entry {}",
-                    leaf.to_string_lossy()
-                ),
-            )),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = admitted {
-            cleanup(&dir, &tmp_c);
-            return Err(e);
-        }
-        let leaf_c = to_cstring(leaf)?;
-        let rc = unsafe {
-            libc::renameat(
-                dir.as_raw_fd(),
-                tmp_c.as_ptr(),
-                dir.as_raw_fd(),
-                leaf_c.as_ptr(),
-            )
-        };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            cleanup(&dir, &tmp_c);
-            return Err(err);
-        }
-        Ok(())
+                Ok(())
+            },
+            |tmp| {
+                let dest = to_cstring(leaf)?;
+                let fd = dir.as_raw_fd();
+                if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, dest.as_ptr()) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            },
+            |tmp| {
+                let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
+            },
+        )
     }
 
     pub(super) fn write_atomic_under(
@@ -835,9 +844,9 @@ mod platform {
 mod platform {
     use std::ffi::OsStr;
 
-    use super::{ExistingDir, ExistingLock, Replace, next_partial_name};
+    use super::{ExistingDir, ExistingLock, Found, Replace, publish};
     use std::fs::File;
-    use std::io::{self, ErrorKind, Write};
+    use std::io::{self, ErrorKind};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
 
@@ -911,15 +920,6 @@ mod platform {
         verify_chain(root, parents)?;
         confirm_contained(root, &full)?;
         Ok(file)
-    }
-
-    /// What stands at `path`, not following a symlink or reparse point
-    enum Found {
-        Missing,
-        Dir,
-        File,
-        /// A symlink, junction or other reparse point, or a special file
-        Other,
     }
 
     fn found_at(path: &Path) -> io::Result<Found> {
@@ -1134,69 +1134,35 @@ mod platform {
         let (leaf, parents) = comps.split_last().expect("non-empty components");
         let dir = ensure_chain(root, parents)?;
         let full = dir.join(leaf);
-        match found_at(&full)? {
-            Found::Missing => {}
-            Found::File => replace.admits(leaf, || open_regular_under(root, comps))?,
-            Found::Dir | Found::Other => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("refusing to overwrite non-regular {}", full.display()),
-                ));
-            }
-        }
-        let (tmp, mut file) = {
-            let mut created = None;
-            for _ in 0..64 {
-                let candidate = dir.join(next_partial_name(leaf));
-                let mut options = std::fs::OpenOptions::new();
-                options
+        publish(
+            leaf,
+            full.display(),
+            || {
+                found_at(&full)?.admit(replace, leaf, full.display(), || {
+                    open_regular_under(root, comps)
+                })
+            },
+            |name| {
+                let tmp = dir.join(name);
+                let file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-                match options.open(&candidate) {
-                    Ok(f) => {
-                        created = Some((candidate, f));
-                        break;
-                    }
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-            created.ok_or_else(|| {
-                io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    format!("could not create temporary file beside {}", full.display()),
-                )
-            })?
-        };
-        if let Err(e) = file.write_all(bytes) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        drop(file);
-        if let Err(e) = verify_chain(root, parents).and_then(|_| confirm_contained(root, &tmp)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        let admitted = match found_at(&full) {
-            Ok(Found::Missing) => Ok(()),
-            Ok(Found::File) => replace.admits(leaf, || open_regular_under(root, comps)),
-            Ok(Found::Dir | Found::Other) => Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("refusing to overwrite non-regular {}", full.display()),
-            )),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = admitted {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = std::fs::rename(&tmp, &full) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&tmp)?;
+                Ok((tmp, file))
+            },
+            |mut file, tmp| {
+                use std::io::Write;
+                file.write_all(bytes)?;
+                drop(file);
+                verify_chain(root, parents)?;
+                confirm_contained(root, tmp)
+            },
+            |tmp| std::fs::rename(tmp, &full),
+            |tmp| {
+                let _ = std::fs::remove_file(tmp);
+            },
+        )
     }
 
     pub(super) fn copy_atomic_under(
@@ -1546,6 +1512,19 @@ mod tests {
     fn owns_json(file: &mut std::fs::File) -> bool {
         let mut head = [0u8; 1];
         file.read_exact(&mut head).is_ok() && head == *b"{"
+    }
+
+    #[test]
+    fn losing_ownership_before_rename_removes_the_partial() {
+        let t = tempfile::tempdir().unwrap();
+        let leaf = Path::new("entry");
+        std::fs::write(t.path().join(leaf), b"original").unwrap();
+        let first = std::cell::Cell::new(true);
+        let rule = Replace::Owned(&|_| first.replace(false));
+        let err = write_atomic_under(t.path(), leaf, b"new", rule).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(t.path().join(leaf)).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 1);
     }
 
     #[test]

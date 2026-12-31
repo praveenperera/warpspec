@@ -228,7 +228,15 @@ fn build(
         .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
     let request = ready.packed_request(&bound, &package)?;
     let keyed = store.and_then(|store| store.keyed(&input, compilation, &package));
-    let prepared = match prepare(engine, &package, &request, None, keyed.as_ref(), output) {
+    let prepared = match prepare(
+        engine,
+        &package,
+        &request,
+        None,
+        keyed.as_ref(),
+        super::TraceCode::Lazy,
+        output,
+    ) {
         Ok(prepared) => prepared,
         Err(Run::Declined(why)) => return declined(why),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),

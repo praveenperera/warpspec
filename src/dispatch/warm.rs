@@ -34,7 +34,7 @@ use crate::{
     progress, report,
     request::{Backend, Cpu, Mode, Request},
     runner::{
-        jit::{CachedInputs, JitRun},
+        jit::JitRun,
         storage::{Storage, Table as Keys},
     },
 };
@@ -93,30 +93,18 @@ pub(super) fn try_run(
     let Some(request) = build_request(&warm, &jit.model, walk_plan) else {
         return WarmRun::Fallthrough(Box::new(output));
     };
-    let jit_inputs = CachedInputs {
-        name: jit.model.name(),
-        startup_id: jit.model.startup().id,
-        artifact_id: jit.model.artifact_id(),
-        meta: &jit.model.meta,
-        layout: &jit.model.layout,
-        intern: jit.model.intern.as_ref(),
-        init_stop: jit.model.init_stop.as_ref(),
-        unkeyed_init: &jit.model.unkeyed_init,
-        checks_liveness: jit.model.checks_liveness,
-    };
-    let Ok(runner) = JitRun::from_cached(jit_inputs, jit.artifact, &request, || {
-        Err("pre-startup warm run requires full startup for trace recovery".into())
-    }) else {
+    let Ok(runner) = JitRun::from_cached(
+        super::cached_inputs(&jit.model),
+        jit.artifact,
+        &request,
+        || Err("pre-startup warm run requires full startup for trace recovery".into()),
+    ) else {
         return WarmRun::Fallthrough(Box::new(output));
     };
     let storage = if walk_plan.is_some() {
         Storage::default()
     } else {
-        let mut s = plan.storage.clone();
-        if !matches!(s.table, Keys::Compact(_)) && !warm.bounded_by_slots {
-            s.slots = None;
-        }
-        s
+        plan.search_storage(warm.bounded_by_slots)
     };
     let fallthrough = |mut output: report::Output| {
         output.cancel_progress();

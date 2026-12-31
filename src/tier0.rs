@@ -243,69 +243,57 @@ enum Found {
 }
 
 impl Found {
-    /// What `result` finds, none where it leaves the check to its compiled pipeline or its own
-    /// run
     #[cfg(test)]
     fn of(result: Result<Probe, ProbeFailure>) -> Option<Self> {
-        let stop = match result {
-            Ok(probe) => return Some(Self::Answer(Box::new(probe))),
-            Err(ProbeFailure::Reuse(_) | ProbeFailure::Cancelled) => return None,
+        Self::classify(result).0.ok()
+    }
+
+    /// The finding and the explanation that stands unless we adopt the answer.
+    fn classify(result: Result<Probe, ProbeFailure>) -> (Result<Self, Ended>, Outrun) {
+        let mut stop = match result {
+            Ok(probe) => {
+                return (
+                    Ok(Self::Answer(Box::new(probe))),
+                    Outrun::Declined("the check could not adopt the probe's answer".into()),
+                );
+            }
+            Err(ProbeFailure::Reuse(why)) => {
+                return (
+                    Err(Ended::HadEffects),
+                    Outrun::Declined(format!("the check needs what a probe may not do: {why:?}")),
+                );
+            }
+            Err(ProbeFailure::Cancelled) => {
+                return (
+                    Err(Ended::GivenUp),
+                    Outrun::Promoted("the check gave the probe up".into()),
+                );
+            }
             Err(ProbeFailure::Stopped(stop)) => stop,
         };
-        Self::of_stop(stop)
-    }
-
-    fn of_stop(stop: Stop) -> Option<Self> {
-        match stop {
-            stop @ Stop::MaybeEval(_) => Some(Self::Dispute(stop)),
-            // what startup warned of before it stopped says nothing of why
-            Stop::Startup { stop, .. } => Self::of_stop(*stop),
-            // past a limit of its own, or short of what the interpreter evaluates, the probe
-            // knows nothing of TLC's answer, which the compiled pipeline or the check's own
-            // run gives; a full `--slots` table fills the compiled checker's at the same state
-            Stop::Limit(_) | Stop::Memory(_) | Stop::Unsupported(_) | Stop::TableFull(_) => None,
-            // a probe that broke found nothing; an answer the compiled pipeline gives is
-            // verified apart from it, and the check's own run meets the same fault itself
-            Stop::Fault(_) => None,
-            // the check's own startup, which ran on the same input, reports these
-            Stop::InvariantLevel { .. }
-            | Stop::Tautology
-            | Stop::Spec(_)
-            | Stop::NumberTooBig { .. }
-            | Stop::Config(_)
-            | Stop::ConfigFile(..)
-            | Stop::MissingNext
-            | Stop::ConstantCheck { .. } => None,
+        let message = stop.message().into();
+        // Keep startup's message, but only the underlying error can dispute a verdict.
+        loop {
+            match stop {
+                Stop::Startup { stop: inner, .. } => stop = *inner,
+                Stop::MaybeEval(_) => return (Ok(Self::Dispute(stop)), Outrun::Declined(message)),
+                Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => {
+                    return (Err(Ended::OutOfReach), Outrun::Promoted(message));
+                }
+                Stop::Unsupported(_)
+                | Stop::Fault(_)
+                | Stop::InvariantLevel { .. }
+                | Stop::Tautology
+                | Stop::Spec(_)
+                | Stop::NumberTooBig { .. }
+                | Stop::Config(_)
+                | Stop::ConfigFile(..)
+                | Stop::MissingNext
+                | Stop::ConstantCheck { .. } => {
+                    return (Err(Ended::OutOfReach), Outrun::Declined(message));
+                }
+            }
         }
-    }
-}
-
-/// How a probe that ended with `why` left the check to its compiled pipeline
-fn outrun(why: &ProbeFailure) -> Outrun {
-    fn limit(stop: &Stop) -> bool {
-        match stop {
-            Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
-            Stop::Startup { stop, .. } => limit(stop),
-            Stop::Unsupported(_)
-            | Stop::MaybeEval(_)
-            | Stop::Fault(_)
-            | Stop::InvariantLevel { .. }
-            | Stop::Tautology
-            | Stop::Spec(_)
-            | Stop::NumberTooBig { .. }
-            | Stop::Config(_)
-            | Stop::ConfigFile(..)
-            | Stop::MissingNext
-            | Stop::ConstantCheck { .. } => false,
-        }
-    }
-    match why {
-        ProbeFailure::Reuse(why) => {
-            Outrun::Declined(format!("the check needs what a probe may not do: {why:?}"))
-        }
-        ProbeFailure::Cancelled => Outrun::Promoted("the check gave the probe up".into()),
-        ProbeFailure::Stopped(stop) if limit(stop) => Outrun::Promoted(stop.message().into()),
-        ProbeFailure::Stopped(stop) => Outrun::Declined(stop.message().into()),
     }
 }
 
@@ -395,15 +383,7 @@ impl Race {
     fn running(&self) -> Option<&Running> {
         match &self.state {
             State::Running(running) => Some(running),
-            State::Idle
-            | State::Ended(
-                Ended::Answered
-                | Ended::Disputed
-                | Ended::GivenUp
-                | Ended::HadEffects
-                | Ended::SourcesChanged
-                | Ended::OutOfReach,
-            ) => None,
+            State::Idle | State::Ended(_) => None,
         }
     }
 
@@ -422,20 +402,12 @@ impl Race {
 
     /// Transitions a running probe into `State::Ended(next)` and returns its handle
     fn take_running(&mut self, next: Ended) -> Option<Running> {
-        if !self.is_running() {
-            return None;
-        }
         match std::mem::replace(&mut self.state, State::Ended(next)) {
             State::Running(running) => Some(*running),
-            State::Idle
-            | State::Ended(
-                Ended::Answered
-                | Ended::Disputed
-                | Ended::GivenUp
-                | Ended::HadEffects
-                | Ended::SourcesChanged
-                | Ended::OutOfReach,
-            ) => unreachable!("checked by is_running"),
+            previous @ (State::Idle | State::Ended(_)) => {
+                self.state = previous;
+                None
+            }
         }
     }
 
@@ -537,35 +509,15 @@ impl Race {
         path: Path,
         output: &mut report::Output,
     ) -> Option<Settled> {
+        let (found, explanation) = Found::classify(result);
         let Running {
             started, inputs, ..
-        } = self.take_running(Ended::OutOfReach)?;
-        // stands unless the check adopts the probe's answer
-        output.outrun(
-            match &result {
-                Ok(_) => Outrun::Declined("the check could not adopt the probe's answer".into()),
-                Err(why) => outrun(why),
-            },
-            started,
-        );
-        let found = match result {
-            Ok(probe) => Found::Answer(Box::new(probe)),
-            Err(ProbeFailure::Reuse(_)) => {
-                self.state = State::Ended(Ended::HadEffects);
-                return None;
-            }
-            Err(ProbeFailure::Cancelled) => {
-                self.state = State::Ended(Ended::GivenUp);
-                return None;
-            }
-            Err(ProbeFailure::Stopped(stop)) => match Found::of_stop(stop) {
-                Some(found) => found,
-                None => {
-                    self.state = State::Ended(Ended::OutOfReach);
-                    return None;
-                }
-            },
-        };
+        } = self.take_running(match &found {
+            Err(ended) => *ended,
+            Ok(_) => Ended::OutOfReach,
+        })?;
+        output.outrun(explanation, started);
+        let found = found.ok()?;
         // the probe loaded the spec apart from the check's own run, so its finding stands only
         // where no source changed while either loaded it
         if !inputs.unchanged() {

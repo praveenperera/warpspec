@@ -24,32 +24,9 @@ use crate::Storage;
 use crate::check_order::eval_action_props;
 use crate::generated::{GenSink, Spec};
 
-/// Whether a search may take the lock-free bitmap fast path. Requires plain in-memory bitmap
-/// storage without spilling, frontiers, checkpoints, liveness, or full discovery retention
-#[allow(clippy::too_many_arguments)]
-pub(super) fn eligible(
-    parallel: bool,
-    has_bitmap: bool,
-    plain: bool,
-    no_live: bool,
-    full_states: bool,
-    keep_all: bool,
-    checkpoint: bool,
-    dfid: bool,
-    custom_sizes: bool,
-    storage: &Storage,
-) -> bool {
-    parallel
-        && has_bitmap
-        && plain
-        && no_live
-        && !full_states
-        && !keep_all
-        && !checkpoint
-        && !dfid
-        && !custom_sizes
-        && storage.frontier.is_none()
-        && storage.spill.is_none()
+/// Retain the parallel proof only for plain in-memory bitmap storage.
+pub(super) fn eligible(storage: &Storage, table: &super::visited::Visited, checks: Checks, quiet: Quiet) -> Option<Quiet> {
+    (checks.plain && table.bitmap().is_some() && storage.frontier.is_none() && storage.spill.is_none()).then_some(quiet)
 }
 
 /// Maximum states a worker claims at a time during a wide level
@@ -743,12 +720,19 @@ mod tests {
 
         // --spill must disable the bitmap fast path even when the bitmap fits in RAM
         let plain_storage = Storage::default();
-        assert!(eligible(true, true, true, true, false, false, false, false, false, &plain_storage));
+        let eligible_for = |storage: &Storage| {
+            use crate::search::visited::{Numbering, Visited};
+            let table = Visited::new::<DenseModel<0>>(storage, Numbering::KeysAlone).unwrap();
+            assert!(table.bitmap().is_some());
+            let checks = Checks { deadlock: true, actions: false, plain: true };
+            eligible(storage, &table, checks, Quiet::of::<DenseModel<0>>().unwrap()).is_some()
+        };
+        assert!(eligible_for(&plain_storage));
         let spill_storage = Storage {
             spill: Some((PathBuf::from(&dir), 64 << 20)),
             ..Default::default()
         };
-        assert!(!eligible(true, true, true, true, false, false, false, false, false, &spill_storage));
+        assert!(!eligible_for(&spill_storage));
 
         // 0: passing wide graph (> 512 states per level), 1: invariant, 2: deadlock, 3: action property
         let ref_pass = run_model::<0>(&Storage { table: StorageTable::Exact, ..Default::default() });

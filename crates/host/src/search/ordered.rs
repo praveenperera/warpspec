@@ -211,33 +211,25 @@ impl<P: Spec> Search<'_, P> {
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
         let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
-        let can_fast_bitmap = bitmap::eligible(
-            matches!(route, Route::Parallel(_)),
-            self.table.bitmap().is_some(),
-            checks.plain,
-            self.live.is_none(),
-            self.full_states,
-            keep_all,
-            self.seen.checkpoint.is_some(),
-            dfid.is_some(),
-            sizes.is_some(),
-            self.storage,
-        );
-        let mut fast_bitmap_tried = false;
+        let mut fast_bitmap = match route {
+            Route::Parallel(quiet) if !keep_all && self.live.is_none() && !self.full_states
+                && self.seen.checkpoint.is_none() && dfid.is_none() && sizes.is_none() =>
+                bitmap::eligible(self.storage, self.table, checks, quiet),
+            Route::Parallel(_) | Route::Ordered { .. } => None,
+        };
         let start_expanded = self.seen.states.dropped();
         let mut expanded = start_expanded;
         let mut last_before: Option<Passed> = None;
         let mut last_row: u64 = 0;
         let mut boundary = true;
         loop {
-            if can_fast_bitmap
-                && !fast_bitmap_tried
-                && (expanded > start_expanded || meta.intern.is_none())
-                && let Route::Parallel(quiet) = route
+            // Arena models need their first expansion in order on both parallel paths.
+            let parallel_ready = expanded > start_expanded || meta.intern.is_none();
+            if parallel_ready
+                && let Some(quiet) = fast_bitmap.take()
                 && let Some(cursor) = cursor.as_mut()
                 && let Some(bits) = self.table.bitmap()
             {
-                fast_bitmap_tried = true;
                 let remaining = self.seen.states.range(expanded..cursor.end()).collect::<Result<Vec<_>>>()?;
                 let seeded = self.seen.states.range(cursor.end()..self.seen.states.len()).collect::<Result<Vec<_>>>()?;
                 let fanout = 4;
@@ -323,8 +315,7 @@ impl<P: Spec> Search<'_, P> {
             // models keep row 0 ordered so an earlier violating disjunct stops before a later
             // unanswerable arena branch can taint the arena
             let mut stepped = None;
-            if (expanded > start_expanded || meta.intern.is_none())
-                && let Some(spans) = &mut spans
+            if parallel_ready && let Some(spans) = &mut spans
             {
                 let before = cursor.totals;
                 let fanout = estimated_fanout(before.generated, prefix.emitted, expanded);

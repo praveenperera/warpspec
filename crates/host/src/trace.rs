@@ -293,12 +293,11 @@ pub enum Target {
 }
 
 impl Target {
-    /// For an invariant target: `(code, allow_kept, allow_pruned)`
-    fn inv_filter(self) -> Option<(u32, bool, bool)> {
+    fn inv_filter(self, checks: PrunedChecks) -> Option<(u32, Kept, PrunedChecks)> {
         match self {
-            Self::Invariant(c) => Some((c, true, true)),
-            Self::KeptInvariant(c) => Some((c, true, false)),
-            Self::PrunedInvariant(c) => Some((c, false, true)),
+            Self::Invariant(c) => Some((c, Kept::Stop, checks)),
+            Self::KeptInvariant(c) => Some((c, Kept::Stop, PrunedChecks::Unchecked)),
+            Self::PrunedInvariant(c) => Some((c, Kept::Skip, checks)),
             Self::Deadlock | Self::Overflow | Self::Property(..) | Self::Atom(_) => None,
         }
     }
@@ -1051,89 +1050,66 @@ impl<St> Path<St> {
     }
 }
 
-/// When the host can skip invariant checks or stop collecting later successors in a batch
-/// because no open goal reads kept codes or a single invariant goal is already satisfied
+/// Only the first chunk sees all earlier states. Later chunks must check kept
+/// codes without stopping, since an earlier chunk may already have emitted the key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept { Skip, Check, Stop }
+
 #[derive(Clone, Copy)]
 enum StopPolicy {
-    /// General search (multiple goals, deadlock, or overflow); `check_kept` is false when no
-    /// goal inspects kept-state invariant codes
     General { check_kept: bool },
-    /// Single invariant-failure search (`first_inv_event` or single-target `reconstruct`):
-    /// once a guaranteed-unseen kept failure (chunk 0 / sequential only) or pruned failure is
-    /// met, later siblings skip `invariants_hold`, and once buffered successors in the batch
-    /// pass `limit` (or immediately when `None`) no more successors need to be collected
-    SingleInv {
-        code: Option<u32>,
-        kept: bool,
-        /// Only chunk 0 (and single-worker sequential expansion) has an exact `seen ∪ here`
-        /// view of earlier states in the batch; later parallel chunks must not let a kept-state
-        /// hit suppress checks or drop siblings in case an earlier chunk already emitted its fp
-        kept_stops: bool,
-        pruned: bool,
-        limit: Option<usize>,
-    },
+    SingleInv { code: Option<u32>, kept: Kept, pruned: PrunedChecks, limit: Option<usize> },
+    /// A failure was found. Count siblings until the batch exceeds the path limit.
+    Buffer(usize),
+    Done,
+}
+
+fn pruned_invariant(code: u32) -> bool {
+    code != 0 && crate::generated::PrunedFail::parse(code).invariant_code() != 0
 }
 
 impl StopPolicy {
     fn for_targets(targets: &[Target], checks: PrunedChecks, limit: u64) -> Self {
         if let [target] = targets
-            && let Some((code, kept, pruned)) = target.inv_filter()
+            && let Some((code, kept, pruned)) = target.inv_filter(checks)
         {
-            return Self::SingleInv {
-                code: Some(code),
-                kept,
-                kept_stops: true,
-                pruned: pruned && checks == PrunedChecks::Checked,
-                limit: Some(usize::try_from(limit).unwrap_or(usize::MAX)),
-            };
+            return Self::SingleInv { code: Some(code), kept, pruned, limit: Some(usize::try_from(limit).unwrap_or(usize::MAX)) };
         }
-        Self::General { check_kept: targets.iter().any(|t| t.inv_filter().is_some_and(|(_, k, _)| k)) }
+        Self::General { check_kept: targets.iter().any(|t| t.inv_filter(checks).is_some_and(|(_, k, _)| k != Kept::Skip)) }
     }
 
-    fn for_chunk(self, chunk: usize) -> Self {
-        match self {
-            Self::SingleInv { code, kept, pruned, limit, .. } => Self::SingleInv {
-                code,
-                kept,
-                kept_stops: chunk == 0,
-                pruned,
-                limit,
-            },
-            other => other,
+    fn for_chunk(mut self, chunk: usize) -> Self {
+        if chunk != 0 && let Self::SingleInv { kept: kept @ Kept::Stop, .. } = &mut self {
+            *kept = Kept::Check;
         }
+        self
     }
 
-    fn check_kept(self, hit: bool) -> bool {
-        match self {
-            Self::General { check_kept } => check_kept,
-            Self::SingleInv { kept, .. } => kept && !hit,
+    fn check_kept(self) -> bool {
+        matches!(self, Self::General { check_kept: true } | Self::SingleInv { kept: Kept::Check | Kept::Stop, .. })
+    }
+
+    fn kept(&mut self, code: u32, buffered: usize) {
+        match *self {
+            Self::Buffer(limit) if buffered > limit => *self = Self::Done,
+            Self::SingleInv { kept: Kept::Stop, code: want, limit, .. } if code != 0 && want.is_none_or(|w| code == w) => self.hit(limit, buffered),
+            Self::General { .. } | Self::SingleInv { .. } | Self::Buffer(_) | Self::Done => {}
         }
     }
 
-    fn matches_kept(self, code: u32) -> bool {
-        match self {
-            Self::General { .. } => false,
-            Self::SingleInv { kept: true, kept_stops: true, code: want, .. } => code != 0 && want.is_none_or(|w| code == w),
-            Self::SingleInv { .. } => false,
+    fn pruned(&mut self, code: u32, buffered: usize) {
+        if let Self::SingleInv { pruned: PrunedChecks::Checked, code: want, limit, .. } = *self
+            && want.map_or_else(|| pruned_invariant(code), |w| code == w)
+        {
+            self.hit(limit, buffered);
         }
     }
 
-    fn matches_pruned(self, code: u32) -> bool {
-        match self {
-            Self::General { .. } => false,
-            Self::SingleInv { pruned: true, code: Some(want), .. } => code == want,
-            Self::SingleInv { pruned: true, code: None, .. } => {
-                code != 0 && crate::generated::PrunedFail::parse(code).invariant_code() != 0
-            }
-            Self::SingleInv { pruned: false, .. } => false,
-        }
-    }
-
-    fn can_stop_collecting(self, buffered_in_batch: usize) -> bool {
-        match self {
-            Self::General { .. } => false,
-            Self::SingleInv { limit, .. } => limit.is_none_or(|l| buffered_in_batch > l),
-        }
+    fn hit(&mut self, limit: Option<usize>, buffered: usize) {
+        *self = match limit {
+            Some(n) if buffered <= n => Self::Buffer(n),
+            Some(_) | None => Self::Done,
+        };
     }
 }
 
@@ -1151,10 +1127,6 @@ struct Collect<'a, P: Spec> {
     kept: u32,
     overflowed: bool,
     stop: StopPolicy,
-    /// True once a failing successor satisfied `StopPolicy::SingleInv`
-    hit: bool,
-    /// True once `hit` is set and no further successors are needed to decide the path limit
-    done_collecting: bool,
 }
 
 impl<'a, P: Spec> Collect<'a, P> {
@@ -1167,8 +1139,6 @@ impl<'a, P: Spec> Collect<'a, P> {
             kept: 0,
             overflowed: false,
             stop,
-            hit: false,
-            done_collecting: false,
         }
     }
 
@@ -1194,7 +1164,7 @@ impl<P: Spec> GenSink<P::St> for Collect<'_, P> {
     fn generated(&mut self) {}
 
     fn emit(&mut self, t: &P::St) {
-        if self.done_collecting {
+        if matches!(self.stop, StopPolicy::Done) {
             return;
         }
         let fp = P::fp(t);
@@ -1206,19 +1176,14 @@ impl<P: Spec> GenSink<P::St> for Collect<'_, P> {
         // earlier-level keys are skipped above, while same-level duplicates stay in `kids`
         // so the buffered limit counts them identically across thread counts and backends
         let fresh = !self.seen.in_level(key) && self.here.insert(fp);
-        let code = if fresh && self.stop.check_kept(self.hit) { P::invariants_hold(t) } else { 0 };
+        let code = if fresh && self.stop.check_kept() { P::invariants_hold(t) } else { 0 };
         self.out.kids.words.extend_from_slice(&t.as_ref()[..P::W]);
         self.out.kids.fingerprints.push(key);
         self.out.kids.codes.push(code);
         self.out.parents.push(self.parent);
         self.out.slots.push(warpspec_abi::NO_SLOT);
         self.kept = self.kept.saturating_add(1);
-        if self.stop.matches_kept(code) {
-            self.hit = true;
-        }
-        if self.hit && self.stop.can_stop_collecting(self.out.kids.len()) {
-            self.done_collecting = true;
-        }
+        self.stop.kept(code, self.out.kids.len());
     }
 
     fn overflow(&mut self) {
@@ -1226,17 +1191,12 @@ impl<P: Spec> GenSink<P::St> for Collect<'_, P> {
     }
 
     fn pruned(&mut self, code: u32) {
-        if self.done_collecting {
+        if matches!(self.stop, StopPolicy::Done) {
             return;
         }
         if code != 0 {
             self.out.pruned.push(PrunedKid { parent: self.parent, slot: warpspec_abi::NO_SLOT, code, after_kids: self.kept, it: Vec::new() });
-            if self.stop.matches_pruned(code) {
-                self.hit = true;
-                if self.stop.can_stop_collecting(self.out.kids.len()) {
-                    self.done_collecting = true;
-                }
-            }
+            self.stop.pruned(code, self.out.kids.len());
         }
     }
 }
@@ -1396,7 +1356,7 @@ impl<P: Spec> Expand for HostExpand<P> {
                 self.regs.insert(P::fp(&s), crate::rt::snapshot());
                 c.expand(i, &s);
                 done = i + 1;
-                if c.done_collecting {
+                if matches!(c.stop, StopPolicy::Done) {
                     break;
                 }
             }
@@ -1419,12 +1379,12 @@ impl<P: Spec> Expand for HostExpand<P> {
                 for (i, words) in states.chunks_exact(w).enumerate().skip(k * CHUNK).take(CHUNK) {
                     c.expand(i, &P::load(words));
                     last = i + 1;
-                    if c.done_collecting {
+                    if matches!(c.stop, StopPolicy::Done) {
                         stop_at.fetch_min(k + 1, Ordering::AcqRel);
                         break;
                     }
                 }
-                mine.push((k, last, c.done_collecting, c.out));
+                mine.push((k, last, matches!(c.stop, StopPolicy::Done), c.out));
             }
             mine
         };
@@ -1464,12 +1424,12 @@ impl<P: Spec> Expand for HostExpand<P> {
 /// The goal a target asks the shared search for, `test` its code's predicate; a target only
 /// rendered, never searched for, admits no state
 fn goal_of<'a>(target: Target, checks: PrunedChecks, test: &'a dyn Fn(u32) -> bool) -> Goal<'a> {
-    match (target, target.inv_filter()) {
+    match (target, target.inv_filter(checks)) {
         (Target::Deadlock, _) => Goal::Deadlock,
         (Target::Overflow, _) => Goal::Overflow,
         (_, Some((_, kept, pruned))) => Goal::Invariant {
-            kept: kept.then_some(test),
-            pruned: (pruned && checks == PrunedChecks::Checked).then_some(test),
+            kept: (kept != Kept::Skip).then_some(test),
+            pruned: (pruned == PrunedChecks::Checked).then_some(test),
         },
         (_, None) => Goal::Invariant { kept: None, pruned: None },
     }
@@ -1519,9 +1479,11 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
     crate::progress::pause();
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
-    let codes: Vec<u32> = targets.iter().map(|t| t.inv_filter().map_or(0, |(c, _, _)| c)).collect();
-    let tests: Vec<Box<dyn Fn(u32) -> bool>> = codes.iter().map(|&c| Box::new(move |code| code == c) as Box<dyn Fn(u32) -> bool>).collect();
-    let goals: Vec<Goal<'_>> = targets.iter().zip(&tests).map(|(&t, test)| goal_of(t, checks, &**test)).collect();
+    let tests: Vec<_> = targets.iter().map(|t| {
+        let want = t.inv_filter(checks).map(|(code, ..)| code);
+        move |code| want == Some(code)
+    }).collect();
+    let goals: Vec<_> = targets.iter().zip(&tests).map(|(&t, test)| goal_of(t, checks, test)).collect();
     let mut x = HostExpand::<P>::new(threads, true, false, StopPolicy::for_targets(targets, checks, limit));
     let found = match reconstruct_goals(&mut x, &goals, Keep::Paths(limit)) {
         Ok(found) => found,
@@ -1627,13 +1589,12 @@ pub(crate) struct Settled<St> {
 pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize, trace_limit: Option<u64>) -> Result<Option<Settled<P::St>>> {
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
-    let any_pruned = |c: u32| c != 0 && crate::generated::PrunedFail::parse(c).invariant_code() != 0;
-    let wants = |c: u32| checks == PrunedChecks::Checked && any_pruned(c);
+    let wants = |c: u32| checks == PrunedChecks::Checked && pruned_invariant(c);
     if let Some(code) = crate::generated::first_init_failure::<P>(wants) {
         return Ok(Some(Settled { first: FirstInv::Initial(code), path: None }));
     }
     let kept = |c: u32| c != 0;
-    let goal = Goal::Invariant { kept: Some(&kept), pruned: (checks == PrunedChecks::Checked).then_some(&any_pruned as &dyn Fn(u32) -> bool) };
+    let goal = Goal::Invariant { kept: Some(&kept), pruned: (checks == PrunedChecks::Checked).then_some(&pruned_invariant as &dyn Fn(u32) -> bool) };
     let keep = match trace_limit {
         Some(limit) => Keep::Settle(limit),
         None => Keep::Frontier,
@@ -1641,9 +1602,8 @@ pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize, tra
     // Init's failures are settled above, so its states are not checked a second time
     let stop = StopPolicy::SingleInv {
         code: None,
-        kept: true,
-        kept_stops: true,
-        pruned: checks == PrunedChecks::Checked,
+        kept: Kept::Stop,
+        pruned: checks,
         limit: trace_limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX)),
     };
     let mut x = HostExpand::<P>::new(threads, false, trace_limit.is_none(), stop);
@@ -3544,7 +3504,7 @@ pub(crate) mod tests {
 
         let kept = |c: u32| c != 0;
         let goal = Goal::Invariant { kept: Some(&kept), pruned: None };
-        let stop = StopPolicy::SingleInv { code: None, kept: true, kept_stops: true, pruned: true, limit: Some(1) };
+        let stop = StopPolicy::SingleInv { code: None, kept: Kept::Stop, pruned: PrunedChecks::Checked, limit: Some(1) };
         let mut x = HostExpand::<RegChain>::new(1, false, false, stop);
         let reached = reconstruct_goals(&mut x, &[goal], Keep::Settle(1))
             .unwrap()

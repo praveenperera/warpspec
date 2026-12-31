@@ -266,81 +266,34 @@ impl Output {
     /// why a check that gives no answer stopped. Where the interpreter's own run stopped it, only
     /// a refusal or the probe before that run is named
     fn tier0(&self, stopped: Option<Halt<'_>>) -> Option<Value> {
-        let (outcome, cause, seconds) = match (&self.path, stopped) {
-            (
-                Some(Started {
-                    path: Path::Interpreter,
-                    at,
-                    ..
-                }),
-                None,
-            ) => ("checked", None, at.elapsed().as_secs_f64()),
-            (
-                Some(Started {
-                    path: Path::Fallback(fallback),
-                    at,
-                    ..
-                }),
-                None,
-            ) => (
-                "fallback",
-                Some(Cause::TookOver(fallback)),
-                at.elapsed().as_secs_f64(),
-            ),
-            (
-                Some(Started {
-                    path: Path::Fallback(_),
-                    at,
-                    ..
-                }),
-                Some(Halt::Unsupported(stop)),
-            ) => ("refused", Some(Cause::Unanswered(stop)), at.elapsed().as_secs_f64()),
-            (
-                Some(Started {
-                    path: Path::Interpreter,
-                    at,
-                    by: Answerer::Tier0Probe,
-                }),
-                Some(Halt::Unsupported(stop) | Halt::Other(stop)),
-            )
-            // the check took the probe's answer, which then could not be published
-            | (
-                Some(Started {
-                    path: Path::Fallback(_),
-                    at,
-                    by: Answerer::Tier0Probe,
-                }),
-                Some(Halt::Other(stop)),
-            ) => ("declined", Some(Cause::Unanswered(stop)), at.elapsed().as_secs_f64()),
-            // the interpreter's own run stopped the check, so the stop's reason is its own
-            (
-                Some(Started {
-                    path: Path::Interpreter,
-                    by: Answerer::Check,
-                    ..
-                }),
-                Some(_),
-            ) => return None,
-            // a probe that ran before the engine that stopped the check
-            (
-                Some(Started {
-                    path: Path::Fallback(_),
-                    by: Answerer::Check,
-                    ..
-                }),
-                Some(Halt::Other(_)),
-            )
-            | (
-                Some(Started {
-                    path: Path::Compiled(_) | Path::Device(..),
-                    ..
-                })
-                | None,
-                _,
-            ) => match self.outrun.as_ref()? {
-                (Outrun::Promoted(why), s) => ("promoted", Some(Cause::Unanswered(why)), *s),
-                (Outrun::Declined(why), s) => ("declined", Some(Cause::Unanswered(why)), *s),
-            },
+        let outrun = || {
+            self.outrun.as_ref().map(|(how, seconds)| match how {
+                Outrun::Promoted(why) => ("promoted", Some(Cause::Unanswered(why)), *seconds),
+                Outrun::Declined(why) => ("declined", Some(Cause::Unanswered(why)), *seconds),
+            })
+        };
+        let (outcome, cause, seconds) = match self.path.as_ref() {
+            None => outrun()?,
+            Some(Started { path, at, by }) => {
+                let seconds = at.elapsed().as_secs_f64();
+                match (path, stopped, by) {
+                    (Path::Interpreter, None, _) => ("checked", None, seconds),
+                    (Path::Fallback(fallback), None, _) => {
+                        ("fallback", Some(Cause::TookOver(fallback)), seconds)
+                    }
+                    (Path::Fallback(_), Some(Halt::Unsupported(stop)), _) => {
+                        ("refused", Some(Cause::Unanswered(stop)), seconds)
+                    }
+                    (
+                        Path::Interpreter | Path::Fallback(_),
+                        Some(Halt::Unsupported(stop) | Halt::Other(stop)),
+                        Answerer::Tier0Probe,
+                    ) => ("declined", Some(Cause::Unanswered(stop)), seconds),
+                    (Path::Interpreter, Some(_), Answerer::Check) => return None,
+                    (Path::Fallback(_), Some(Halt::Other(_)), Answerer::Check) => outrun()?,
+                    (Path::Compiled(_) | Path::Device(..), _, _) => outrun()?,
+                }
+            }
         };
         let mut tier0 = json!({"outcome":outcome,"seconds":seconds});
         match cause {

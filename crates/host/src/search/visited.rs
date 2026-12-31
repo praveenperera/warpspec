@@ -170,16 +170,24 @@ impl<K: FpKey> Hashed<K> {
         (slots > self.slots()).then_some(slots)
     }
 
-    /// The most memory it holds while it makes room for `more` keys, its old slots beside the
-    /// new ones
-    fn peak(&self, more: u64) -> u64 {
-        let slots = self.slots().saturating_add(self.grown(more).unwrap_or(0));
-        slots.saturating_mul(self.slot_bytes())
+    /// Slots to allocate and peak bytes while both tables are resident.
+    fn growth(&self, more: u64) -> (Option<u64>, u64) {
+        let new = self.grown(more);
+        let slots = self.slots().saturating_add(new.unwrap_or(0));
+        (new, slots.saturating_mul(self.slot_bytes()))
     }
 
-    /// Moves to a table with room for `more` keys, on the workers of `pool` or this thread
-    fn make_room(&mut self, more: u64, pool: Option<&mut Pool<'_, '_>>) -> Result<()> {
-        let Some(slots) = self.grown(more) else { return Ok(()) };
+    fn spill(&self, runs: &mut DiscoveryRuns, key: impl Fn(K) -> Fp128) -> Result<()> {
+        for slot in 0..self.slots() as usize {
+            if let Some(k) = self.keys.key_at(slot) {
+                let id = self.ids.as_ref().map_or(0, |ids| ids[slot].load(Ordering::Relaxed));
+                runs.insert(key(k), id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn grow(&mut self, slots: u64, pool: Option<&mut Pool<'_, '_>>) -> Result<()> {
         let numbering = if self.ids.is_some() { Numbering::Numbered } else { Numbering::KeysAlone };
         let mut larger = Self::new(slots, numbering, self.keys.slot_hash())?;
         larger.len = self.len;
@@ -208,6 +216,13 @@ impl<K: FpKey> Hashed<K> {
         *self = larger;
         Ok(())
     }
+}
+
+enum Reservation {
+    Ready,
+    Grow(u64),
+    Spill,
+    Released,
 }
 
 enum Store {
@@ -767,51 +782,43 @@ impl Visited {
         Ok(())
     }
 
-    /// Whether reserving `more` keys would grow a table or move the store to files
-    pub(crate) fn needs_reserve(&self, more: u64) -> bool {
+    /// One decision for planning a row and admitting it, including the old table during growth.
+    fn reservation(&self, more: u64) -> Reservation {
         if more == 0 {
-            return false;
+            return Reservation::Ready;
         }
-        let peak = match &self.store {
-            Store::Bitmap { bits, numbers } => bits.bytes() + numbers.as_ref().map_or(0, |n| n.peak(more)),
-            Store::Compact { set, numbers } => set.g.bytes() + numbers.as_ref().map_or(0, |n| n.peak(more)),
-            Store::Narrow(table) => table.peak(more),
-            Store::Wide(table) => table.peak(more),
-            Store::Runs(_) | Store::Released(_) => return false,
+        let with_numbers = |bytes: u64, numbers: &Option<Hashed<u64>>| {
+            let (slots, peak) = numbers.as_ref().map_or((None, 0), |n| n.growth(more));
+            (slots, bytes + peak)
+        };
+        let (slots, peak) = match &self.store {
+            Store::Bitmap { bits, numbers } => with_numbers(bits.bytes(), numbers),
+            Store::Compact { set, numbers } => with_numbers(set.g.bytes(), numbers),
+            Store::Narrow(table) => table.growth(more),
+            Store::Wide(table) => table.growth(more),
+            Store::Runs(_) => return Reservation::Ready,
+            Store::Released(_) => return Reservation::Released,
         };
         if self.spill.as_ref().is_some_and(|cfg| peak >= cfg.ram) {
-            return true;
+            return Reservation::Spill;
         }
-        match &self.store {
-            Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => {
-                table.grown(more).is_some()
-            }
-            Store::Wide(table) => table.grown(more).is_some(),
-            Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) | Store::Released(_) => false,
-        }
+        slots.map_or(Reservation::Ready, Reservation::Grow)
     }
 
-    /// Makes room for `more` keys, which [`Self::insert`] then takes, or moves the keys it
-    /// already holds to files where that would pass the budget
+    pub(crate) fn needs_reserve(&self, more: u64) -> bool {
+        matches!(self.reservation(more), Reservation::Grow(_) | Reservation::Spill)
+    }
+
     pub(crate) fn reserve(&mut self, pool: Option<&mut Pool<'_, '_>>, more: u64) -> Result<(), IndexStop> {
-        if more == 0 {
-            return Ok(());
-        }
-        let peak = match &self.store {
-            Store::Bitmap { bits, numbers } => bits.bytes() + numbers.as_ref().map_or(0, |n| n.peak(more)),
-            Store::Compact { set, numbers } => set.g.bytes() + numbers.as_ref().map_or(0, |n| n.peak(more)),
-            Store::Narrow(table) => table.peak(more),
-            Store::Wide(table) => table.peak(more),
-            Store::Runs(_) => return Ok(()),
-            Store::Released(_) => return Err(eyre!("visited set was already released").into()),
-        };
-        if self.spill.as_ref().is_some_and(|cfg| peak >= cfg.ram) {
-            return self.move_to_files();
-        }
-        match &mut self.store {
-            Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => table.make_room(more, pool)?,
-            Store::Wide(table) => table.make_room(more, pool)?,
-            Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) | Store::Released(_) => {}
+        match self.reservation(more) {
+            Reservation::Ready => {}
+            Reservation::Released => return Err(eyre!("visited set was already released").into()),
+            Reservation::Spill => return self.move_to_files(),
+            Reservation::Grow(slots) => match &mut self.store {
+                Store::Narrow(table) | Store::Bitmap { numbers: Some(table), .. } | Store::Compact { numbers: Some(table), .. } => table.grow(slots, pool)?,
+                Store::Wide(table) => table.grow(slots, pool)?,
+                Store::Bitmap { numbers: None, .. } | Store::Compact { numbers: None, .. } | Store::Runs(_) | Store::Released(_) => unreachable!("only hash tables grow"),
+            },
         }
         Ok(())
     }
@@ -844,41 +851,12 @@ impl Visited {
         let transfer_ram = cfg.ram.saturating_sub(old_bytes);
         let mut runs = DiscoveryRuns::new_for_transfer(&cfg.dir, transfer_ram)?;
         match &self.store {
-            Store::Bitmap { numbers: Some(table), .. } => {
-                for slot in 0..table.slots() as usize {
-                    if let Some(lo) = table.keys.key_at(slot) {
-                        let id = table.ids.as_ref().map_or(0, |ids| ids[slot].load(Ordering::Relaxed));
-                        runs.insert(Fp128 { lo, hi: DenseKey::of_fingerprint(lo) }, id)?;
-                    }
-                }
-            }
-            Store::Bitmap { bits, numbers: None } => {
-                for (wi, atom) in bits.words().iter().enumerate() {
-                    let mut word = atom.load(Ordering::Relaxed);
-                    while word != 0 {
-                        let b = word.trailing_zeros() as u64;
-                        word &= word - 1;
-                        let w = ((wi as u64) << 6) | b;
-                        runs.insert(Fp128 { lo: DenseKey::fingerprint(w), hi: w }, 0)?;
-                    }
-                }
-            }
-            Store::Narrow(table) | Store::Compact { numbers: Some(table), .. } => {
-                for slot in 0..table.slots() as usize {
-                    if let Some(lo) = table.keys.key_at(slot) {
-                        let id = table.ids.as_ref().map_or(0, |ids| ids[slot].load(Ordering::Relaxed));
-                        runs.insert(Fp128 { lo, hi: 0 }, id)?;
-                    }
-                }
-            }
-            Store::Wide(table) => {
-                for slot in 0..table.slots() as usize {
-                    if let Some(key) = table.keys.key_at(slot) {
-                        let id = table.ids.as_ref().map_or(0, |ids| ids[slot].load(Ordering::Relaxed));
-                        runs.insert(key, id)?;
-                    }
-                }
-            }
+            Store::Bitmap { numbers: Some(table), .. } =>
+                table.spill(&mut runs, |lo| Fp128 { lo, hi: DenseKey::of_fingerprint(lo) })?,
+            Store::Bitmap { numbers: None, .. } => self.for_each_key(|key| runs.insert(key, 0))?,
+            Store::Narrow(table) | Store::Compact { numbers: Some(table), .. } =>
+                table.spill(&mut runs, |lo| Fp128 { lo, hi: 0 })?,
+            Store::Wide(table) => table.spill(&mut runs, std::convert::identity)?,
             Store::Compact { set, numbers: None } => {
                 for j in 0..set.g.nb {
                     let b: [u64; crate::cset::WORDS] = std::array::from_fn(|k| set.word(j, k).load(Ordering::Relaxed));

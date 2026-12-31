@@ -11,6 +11,13 @@ use serde_json::{Value, json};
 use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::PrintPhase;
 
+enum Outcome<'a> {
+    Answer(&'a AnswerKind),
+    Built,
+    Paused,
+    Stopped(Halt<'a>),
+}
+
 /// A report that will hold an answer
 pub(super) fn answered<'a>(
     output: &Output,
@@ -18,19 +25,19 @@ pub(super) fn answered<'a>(
     code: u8,
     prints: impl IntoIterator<Item = &'a Vec<String>>,
 ) -> Value {
-    let mut out = envelope(output, kind.as_wire(), code, prints);
+    let mut out = envelope(output, &Outcome::Answer(kind), code, prints);
     out["cache"] = cache_entry(output);
     out
 }
 
 /// A search saved in a checkpoint before it ended
 pub(super) fn paused(output: &Output, code: u8, startup: &[Vec<String>]) -> Value {
-    envelope(output, "paused", code, startup)
+    envelope(output, &Outcome::Paused, code, startup)
 }
 
 /// A model compiled into the cache with no search run
 pub(super) fn built(output: &Output) -> Value {
-    let mut out = envelope(output, "built", 0, []);
+    let mut out = envelope(output, &Outcome::Built, 0, []);
     out["cache"] = cache_entry(output);
     out
 }
@@ -42,27 +49,39 @@ pub(super) fn number_too_big(
     startup: &[Vec<String>],
     (site, numeral, message): (&str, &str, &str),
 ) -> Value {
-    let mut out = envelope(output, "error", code, startup);
+    let mut out = envelope(output, &Outcome::Answer(&AnswerKind::Error), code, startup);
     out["error"] = json!({"kind":"number_too_big","invariant":null,"message":message,"hint":null,"numeral":numeral,"site":site});
     out
+}
+
+fn trap_cause(reason: Option<warpspec_abi::TrapReason>) -> Value {
+    reason.map_or(Value::Null, |trap| {
+        json!({
+            "kind": "limit", "at": trap.as_wire(), "detail": trap.description()
+        })
+    })
 }
 
 /// The report of a check that stopped, with only what `transcript` allows it
 pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Value {
     let stop = &transcript.stop;
     let (kind, message) = (stop.tag.kind(), stop.message);
-    let (result, halt) = match &stop.cause {
-        StopCause::InvariantLevel(_) | StopCause::Tautology { .. } => ("error", None),
-        StopCause::NoEngine => ("stopped", Some(Halt::Unsupported(message))),
+    let result = match &stop.cause {
+        StopCause::InvariantLevel(_) | StopCause::Tautology { .. } => {
+            Outcome::Answer(&AnswerKind::Error)
+        }
+        StopCause::NoEngine => Outcome::Stopped(Halt::Unsupported(message)),
         StopCause::Other
         | StopCause::GeneratedModule
         | StopCause::Config { .. }
         | StopCause::Encoding { .. }
-        | StopCause::RunnerEncoding(_) => ("stopped", Some(Halt::Other(message))),
+        | StopCause::RunnerEncoding(_) => Outcome::Stopped(Halt::Other(message)),
     };
-    let mut out = envelope(output, result, kind.exit_code(), transcript.prints());
+    let mut out = envelope(output, &result, kind.exit_code(), transcript.prints());
     out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":stop.hint});
-    if let Some(tier0) = halt.and_then(|halt| output.tier0(Some(halt))) {
+    if let Outcome::Stopped(halt) = result
+        && let Some(tier0) = output.tier0(Some(halt))
+    {
         out["tier0"] = tier0;
     }
     if let Some(reason) = stop.tag.reason() {
@@ -86,14 +105,7 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         }
         StopCause::RunnerEncoding(reason) => {
             out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = match reason {
-                Some(trap) => json!({
-                    "kind": "limit",
-                    "at": trap.as_wire(),
-                    "detail": trap.description(),
-                }),
-                None => Value::Null,
-            };
+            out["error"]["cause"] = trap_cause(*reason);
         }
     }
     match &transcript.allowed {
@@ -120,14 +132,7 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
                     stats,
                 } => {
                     out["error"]["invariant"] = json!(name);
-                    out["error"]["cause"] = match reason {
-                        Some(trap) => json!({
-                            "kind": "limit",
-                            "at": trap.as_wire(),
-                            "detail": trap.description(),
-                        }),
-                        None => Value::Null,
-                    };
+                    out["error"]["cause"] = trap_cause(*reason);
                     out["compiled_bfs"] = totals::at_stop(stats);
                 }
             }
@@ -165,10 +170,16 @@ fn cache_entry(output: &Output) -> Value {
 /// Every field a report must have, with how the check ran and no part of an answer
 fn envelope<'a>(
     output: &Output,
-    result: &str,
+    outcome: &Outcome<'_>,
     code: u8,
     prints: impl IntoIterator<Item = &'a Vec<String>>,
 ) -> Value {
+    let result = match outcome {
+        Outcome::Answer(kind) => kind.as_wire(),
+        Outcome::Built => "built",
+        Outcome::Paused => "paused",
+        Outcome::Stopped(_) => "stopped",
+    };
     let mut out = json!({
         "tool":"warpspec","version":env!("CARGO_PKG_VERSION"),"schema_version":1,
         "result":result,"exit_code":code,"mode":"exhaustive","spec":null,"cfg":null,
@@ -179,7 +190,7 @@ fn envelope<'a>(
         "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
         "total_s":output.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
     });
-    if result != "stopped" {
+    if !matches!(outcome, Outcome::Stopped(_)) {
         if let Some(tier0) = output.tier0(None) {
             out["tier0"] = tier0;
         }
@@ -210,7 +221,7 @@ fn envelope<'a>(
             match by {
                 Answerer::Check => {}
                 // a stopped report takes no answer, the probe's included
-                Answerer::Tier0Probe if result == "stopped" => {}
+                Answerer::Tier0Probe if matches!(outcome, Outcome::Stopped(_)) => {}
                 Answerer::Tier0Probe => out["speculative"] = json!("tier0"),
             }
             if matches!(path, Path::Device(..) | Path::Compiled(_))

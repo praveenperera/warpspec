@@ -1,5 +1,6 @@
 //! Decide which search can run before it can produce any effects
 use crate::{
+    cache::TraceCode,
     progress, report,
     request::{Backend, Cpu, CpuChoice, Features, Mode, Request, Table},
     runner::{
@@ -122,6 +123,14 @@ impl CpuOnly {
 }
 
 impl Plan {
+    fn search_storage(&self, bounded_by_slots: bool) -> Storage {
+        let mut storage = self.storage.clone();
+        if !matches!(storage.table, Keys::Compact(_)) && !bounded_by_slots {
+            storage.slots = None;
+        }
+        storage
+    }
+
     /// Why the interpreter cannot search for this check whatever the spec, if anything
     fn needs_compiled(&self) -> Option<&'static str> {
         if self.storage.checkpoint.active() {
@@ -894,39 +903,46 @@ mod test_support {
 
 /// Either a freshly compiled package or a validated warm-cached JIT model, sharing the same
 /// search, arena installation, claim binding, and finalization path
-enum ExecModel {
+enum ExecModel<I> {
     Compiled(CompiledPackage),
-    Cached(crate::cache::CachedModel),
+    Cached(crate::cache::CachedModel, I),
 }
 
-impl ExecModel {
+impl<I> ExecModel<I> {
+    fn packed(&self) -> &dyn PackedModel {
+        match self {
+            Self::Compiled(package) => package,
+            Self::Cached(model, _) => model,
+        }
+    }
+
     fn init_replay(&self) -> InitReplay {
         match self {
             Self::Compiled(p) => p
                 .lir()
                 .map_or(InitReplay::LiveRegisters, |m| m.meta.init_replay),
-            Self::Cached(c) => c.init_replay,
+            Self::Cached(c, _) => c.init_replay,
         }
     }
 
     fn uses_intern(&self) -> bool {
         match self {
             Self::Compiled(p) => p.layout().uses_intern(),
-            Self::Cached(c) => c.layout.uses_intern(),
+            Self::Cached(c, _) => c.layout.uses_intern(),
         }
     }
 
     fn has_view(&self) -> bool {
         match self {
             Self::Compiled(p) => p.lir().is_some_and(|m| m.meta.view),
-            Self::Cached(c) => c.meta.view,
+            Self::Cached(c, _) => c.meta.view,
         }
     }
 
     fn has_runtime(&self) -> bool {
         match self {
             Self::Compiled(p) => p.lir().is_none_or(|m| m.meta.runtime),
-            Self::Cached(c) => c.meta.runtime.is_some(),
+            Self::Cached(c, _) => c.meta.runtime.is_some(),
         }
     }
 
@@ -935,15 +951,29 @@ impl ExecModel {
     fn has_intern_arena(&self) -> bool {
         match self {
             Self::Compiled(p) => p.lir().is_none_or(|m| m.intern.is_some()),
-            Self::Cached(c) => c.intern.is_some(),
+            Self::Cached(c, _) => c.intern.is_some(),
         }
     }
 
     fn install_arena(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
         match self {
             Self::Compiled(p) => p.install_arena(bytes),
-            Self::Cached(c) => c.install_arena(bytes),
+            Self::Cached(c, _) => c.install_arena(bytes),
         }
+    }
+}
+
+fn cached_inputs(cached: &crate::cache::CachedModel) -> crate::runner::jit::CachedInputs<'_> {
+    crate::runner::jit::CachedInputs {
+        name: cached.name(),
+        startup_id: cached.startup().id,
+        artifact_id: cached.artifact_id(),
+        meta: &cached.meta,
+        layout: &cached.layout,
+        intern: cached.intern.as_ref(),
+        init_stop: cached.init_stop.as_ref(),
+        unkeyed_init: &cached.unkeyed_init,
+        checks_liveness: cached.checks_liveness,
     }
 }
 
@@ -981,73 +1011,136 @@ fn prepare_cached_jit(
         }
         Ok(module)
     };
-    let jit_inputs = crate::runner::jit::CachedInputs {
-        name: cached.name(),
-        startup_id: cached.startup().id,
-        artifact_id: cached.artifact_id(),
-        meta: &cached.meta,
-        layout: &cached.layout,
-        intern: cached.intern.as_ref(),
-        init_stop: cached.init_stop.as_ref(),
-        unkeyed_init: &cached.unkeyed_init,
-        checks_liveness: cached.checks_liveness,
-    };
-    let jit = JitRun::from_cached(jit_inputs, artifact, request, lazy_module)?;
+    let jit = JitRun::from_cached(cached_inputs(cached), artifact, request, lazy_module)?;
     Ok(Prepared::Jit(Box::new(jit), Some(code)))
 }
 
-impl PackedModel for ExecModel {
-    fn made_strings(&self) -> MadeStrings {
+impl<'a> CacheKey<'a> {
+    fn resolve(
+        self,
+        engine: Engine,
+        cache: Option<&'a crate::cache::Store>,
+        input: &interp::CompilerInput<'_>,
+        plan: pipeline::CompilePlan,
+    ) -> Option<crate::cache::InputKey<'a>> {
         match self {
-            Self::Compiled(p) => p.made_strings(),
-            Self::Cached(c) => c.made_strings(),
+            Self::Computed(key) => key,
+            Self::Uncomputed => cache
+                .filter(|store| match engine {
+                    Engine::Jit => store.keeps_images(),
+                    Engine::Rustc => store.keeps_runners(),
+                })?
+                .input_key(input, plan),
         }
     }
+}
 
-    fn startup(&self) -> &warpspec_gen::pipeline::types::StartupIdentity {
-        match self {
-            Self::Compiled(p) => p.startup(),
-            Self::Cached(c) => c.startup(),
+fn warm_lookup(
+    engine: Engine,
+    key: Option<&crate::cache::InputKey<'_>>,
+    input: &interp::CompilerInput<'_>,
+    opts: CompileOptions,
+) -> (Option<crate::cache::key::Key>, crate::cache::WarmLookup) {
+    match (engine, key) {
+        (Engine::Jit, Some(key)) => (Some(key.key().clone()), key.warm_jit(input, opts)),
+        (Engine::Rustc, _) | (Engine::Jit, None) => (None, crate::cache::WarmLookup::Miss),
+    }
+}
+
+enum Search<'a> {
+    Check(&'a mut tier0::Race),
+    Walk,
+}
+
+enum Early {
+    Declined(String),
+    Settled(Box<tier0::Settled>),
+}
+
+impl From<Run> for Early {
+    fn from(error: Run) -> Self {
+        match error {
+            Run::Declined(why) => Self::Declined(why),
+            Run::Failed(why) => Self::Settled(Box::new(Err(Stop::Fault(why)))),
+            Run::NoCargo => Self::Settled(Box::new(Ok(report::Completion::NoCargo))),
         }
     }
+}
 
-    fn projection(&self) -> CompileRequest {
-        match self {
-            Self::Compiled(p) => p.projection(),
-            Self::Cached(c) => c.projection(),
-        }
-    }
+struct CpuJob<'a> {
+    engine: Engine,
+    cache: Option<&'a crate::cache::Store>,
+    cache_key: Option<crate::cache::InputKey<'a>>,
+    input: &'a interp::CompilerInput<'a>,
+    snap: &'a std::sync::Arc<interp::StartupSnapshot>,
+    compilation: pipeline::CompilePlan,
+}
 
-    fn artifact_id(&self) -> warpspec_abi::wire::claim::ArtifactId {
-        match self {
-            Self::Compiled(p) => p.artifact_id(),
-            Self::Cached(c) => c.artifact_id(),
+impl CpuJob<'_> {
+    /// Consume the image once, keeping the model for validation and arena installation.
+    fn launch(
+        self,
+        model: ExecModel<CachedImage>,
+        mut search: Search<'_>,
+        request: &ClaimRequest,
+        storage: &Storage,
+        output: &mut report::Output,
+    ) -> Result<(ExecModel<()>, HostExit, bool), Early> {
+        let Self {
+            engine,
+            cache,
+            cache_key,
+            input,
+            snap,
+            compilation,
+        } = self;
+        let package = match model {
+            ExecModel::Cached(cached, (artifact, code)) => {
+                let prepared =
+                    prepare_cached_jit(&cached, artifact, code, request, snap, compilation)?;
+                let (exit, traced) = run(prepared, storage, cache, None, output)?;
+                return Ok((ExecModel::Cached(cached, ()), exit, traced));
+            }
+            ExecModel::Compiled(package) => package,
+        };
+        let keyed = cache_key.and_then(|key| key.bind(input, &package));
+        let traces = match search {
+            Search::Walk
+                if package
+                    .lir()
+                    .is_some_and(|m| m.meta.tlc_action_ids.len() > 1 && m.shape().is_some()) =>
+            {
+                TraceCode::Eager
+            }
+            Search::Check(_) | Search::Walk => TraceCode::Lazy,
+        };
+        let warm = match engine {
+            Engine::Jit => keyed.as_ref().and_then(|k| k.cached(traces)),
+            Engine::Rustc => None,
+        };
+        if let Search::Check(race) = &mut search {
+            if warm.is_some() {
+                race.give_up();
+            } else if let Some(result) = race.cold(output) {
+                return Err(Early::Settled(Box::new(result)));
+            }
         }
-    }
-
-    fn matches_slots(&self, claim: &ExitClaim) -> bool {
-        match self {
-            Self::Compiled(p) => p.matches_slots(claim),
-            Self::Cached(c) => c.matches_slots(claim),
+        let prepared = prepare(
+            engine,
+            &package,
+            request,
+            warm,
+            keyed.as_ref(),
+            traces,
+            output,
+        )?;
+        if let Search::Check(race) = search
+            && let Some(result) = race.before_search(output)
+        {
+            return Err(Early::Settled(Box::new(result)));
         }
-    }
-
-    fn words(&self) -> u64 {
-        match self {
-            Self::Compiled(p) => p.words(),
-            Self::Cached(c) => c.words(),
-        }
-    }
-
-    fn decode(
-        &self,
-        tree: &warpspec_value::canon::Tree,
-        state: &[u64],
-    ) -> Result<Vec<warpspec_value::canon::CanonValue>, String> {
-        match self {
-            Self::Compiled(p) => p.decode(tree, state),
-            Self::Cached(c) => c.decode(tree, state),
-        }
+        let (exit, traced) = run(prepared, storage, cache, keyed.as_ref(), output)?;
+        Ok((ExecModel::Compiled(package), exit, traced))
     }
 }
 
@@ -1122,38 +1215,14 @@ fn execute(
         Policy::Require(engine) => engine,
     };
     let compilation = engine.compilation(opts);
-    let wants_cache_key = cache.is_some_and(|store| match engine {
-        Engine::Jit => store.keeps_images(),
-        Engine::Rustc => store.keeps_runners(),
-    });
-    let cache_key = match cpu_key {
-        CacheKey::Computed(key) => key,
-        CacheKey::Uncomputed if wants_cache_key => {
-            cache.and_then(|store| store.input_key(&input, compilation))
-        }
-        CacheKey::Uncomputed => None,
-    };
-    let warm_code_key = matches!(engine, Engine::Jit)
-        .then(|| cache_key.as_ref().map(|k| k.key().clone()))
-        .flatten();
+    let cache_key = cpu_key.resolve(engine, cache, &input, compilation);
+    let (warm_code_key, warm_lookup) = warm_lookup(engine, cache_key.as_ref(), &input, opts);
     #[cfg(test)]
     let compile_counter = test_support::current_counter();
-    let warm_lookup = if matches!(engine, Engine::Jit) {
-        cache_key
-            .as_ref()
-            .map_or(crate::cache::WarmLookup::Miss, |key| {
-                key.warm_jit(&input, opts)
-            })
-    } else {
-        crate::cache::WarmLookup::Miss
-    };
-    let (mut exec_model, warm_cached) = if let crate::cache::WarmLookup::Hit(warm) = warm_lookup {
+    let model = if let crate::cache::WarmLookup::Hit(warm) = warm_lookup {
         tier0.give_up();
         output.generated_cached(&warm.model.meta, warm.model.unkeyed_init.len());
-        (
-            ExecModel::Cached(warm.model),
-            Some((warm.artifact, warm.code)),
-        )
+        ExecModel::Cached(warm.model, (warm.artifact, warm.code))
     } else {
         // a validated warm JIT cache entry skips racing tier 0 and runs the cached image directly,
         // unless its compiled size exceeds the current run's temporary budget
@@ -1257,10 +1326,10 @@ fn execute(
         if package.lir().is_none() {
             return Err(Stop::Fault("probe in verdict search".into()));
         }
-        (ExecModel::Compiled(package), None)
+        ExecModel::Compiled(package)
     };
-    let uses_intern = exec_model.uses_intern();
-    if exec_model.has_view()
+    let uses_intern = model.uses_intern();
+    if model.has_view()
         && ready
             .prove_unused::<warpspec_interp::SeenStates>()
             .is_none()
@@ -1275,62 +1344,27 @@ fn execute(
     let bound = ready
         .bind_input(&input)
         .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
-    let request = ready.packed_request(&bound, &exec_model)?;
+    let request = ready.packed_request(&bound, model.packed())?;
     let request = match plan.depth {
         Some(depth) => dfid::request(request, depth, ready.max_set_size())
             .map_err(|e| Stop::Unsupported(e.to_string()))?,
         None => request,
     };
-    let (prepared, keyed) = match (&exec_model, warm_cached) {
-        (ExecModel::Cached(cached), Some((artifact, code))) => {
-            let prepared =
-                match prepare_cached_jit(cached, artifact, code, &request, &snap, compilation) {
-                    Ok(prepared) => prepared,
-                    Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
-                    Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
-                    Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
-                };
-            (prepared, None)
-        }
-        (ExecModel::Compiled(package), None) => {
-            let keyed = cache_key.and_then(|key| key.bind(&input, package));
-            // a warm check searches at once; a cold one first gives tier 0 its head start
-            let warm = match engine {
-                Engine::Jit => keyed.as_ref().and_then(crate::cache::Keyed::cached),
-                Engine::Rustc => None,
-            };
-            if warm.is_some() {
-                tier0.give_up();
-            } else if let Some(settled) = tier0.cold(output) {
-                return settled;
-            }
-            // a package or request the runner refuses never ran any of the model's code
-            let prepared = match prepare(engine, package, &request, warm, keyed.as_ref(), output) {
-                Ok(prepared) => prepared,
-                Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
-                Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
-                Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
-            };
-            (prepared, keyed)
-        }
-        _ => return Err(Stop::Fault("inconsistent warm cache state".into())),
+    let storage = plan.search_storage(ready.bounded_by_slots());
+    let job = CpuJob {
+        engine,
+        cache,
+        cache_key,
+        input: &input,
+        snap: &snap,
+        compilation,
     };
-    if let Some(settled) = tier0.before_search(output) {
-        return settled;
-    }
-    let mut storage = plan.storage.clone();
-    if !matches!(storage.table, Keys::Compact(_)) && !ready.bounded_by_slots() {
-        storage.slots = None;
-    }
-    let (mut exit, traced_cached) =
-        match run_with_traced_status(prepared, &storage, cache, keyed.as_ref(), output) {
+    let (mut exec_model, mut exit, traced_cached) =
+        match job.launch(model, Search::Check(tier0), &request, &storage, output) {
             Ok(ran) => ran,
-            Err(Run::Declined(why)) => return fallback(ready, why, tier0, output),
-            Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
-            Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
+            Err(Early::Declined(why)) => return fallback(ready, why, tier0, output),
+            Err(Early::Settled(result)) => return *result,
         };
-    // drop the borrowed `Keyed` reference before mutating `exec_model` for arena installation
-    drop(keyed);
     output.checkpoint = exit.checkpoint().cloned();
     if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
         if !plan.storage.checkpoint.active() || output.checkpoint.is_none() {
@@ -1352,7 +1386,7 @@ fn execute(
     // back; a damaged runner or undecodable evidence stops rather than retry
     if let SearchExit::Stopped(stop) = claim.outcome() {
         if let ClaimStop::Fork { path } = &stop.reason {
-            if !exec_model.matches_slots(&claim) {
+            if !exec_model.packed().matches_slots(&claim) {
                 return Err(Stop::Fault("invalid fork path slots".into()));
             }
             exec_model
@@ -1363,7 +1397,7 @@ fn execute(
                     ExecModel::Compiled(p) => {
                         report::fork_overflow(p.layout(), &|id| p.resolve_handle(id), path)
                     }
-                    ExecModel::Cached(c) => {
+                    ExecModel::Cached(c, ()) => {
                         report::fork_overflow(&c.layout, &|id| c.resolve_handle(id), path)
                     }
                 };
@@ -1379,7 +1413,7 @@ fn execute(
         which,
         reason,
         path,
-    }) = invariant_overflow(&claim, &exec_model)?
+    }) = invariant_overflow(&claim, exec_model.packed())?
     {
         if can_fallback {
             let message = match reason {
@@ -1407,7 +1441,7 @@ fn execute(
         }
         let package = match exec_model {
             ExecModel::Compiled(package) => package,
-            ExecModel::Cached(_) => {
+            ExecModel::Cached(_, ()) => {
                 #[cfg(test)]
                 test_support::record(&compile_counter);
                 let mut package = compilation
@@ -1421,7 +1455,7 @@ fn execute(
         };
         return report::overflow(&package, which, reason, path, stats_at(&claim)?);
     }
-    if let Some(why) = before_decode(&ready, &exec_model, can_fallback) {
+    if let Some(why) = before_decode(&ready, exec_model.packed(), can_fallback) {
         return policy.decline(ready, plan, Retry::Unsettled(why), tier0, output);
     }
     let registers = match (registers, ready.prove_unused()) {
@@ -1453,7 +1487,7 @@ fn execute(
         (None, SeenStates::Recorded { states }) => CompiledSeenStates::Supplied(
             states
                 .iter()
-                .map(|s| exec_model.decode(tree, s))
+                .map(|s| exec_model.packed().decode(tree, s))
                 .collect::<Result<_, _>>()
                 .map_err(|e| Stop::Fault(format!("decode the seen states: {e}")))?,
         ),
@@ -1519,7 +1553,7 @@ fn execute(
             SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
                 | SearchExit::Dfid(DfidExit::Finished { .. })
         );
-    let bound = ready.bind_packed_claim(&bound, &exec_model, claim, registers, seen)?;
+    let bound = ready.bind_packed_claim(&bound, exec_model.packed(), claim, registers, seen)?;
     if needs_registers {
         return policy.decline(
             ready,
@@ -1603,39 +1637,13 @@ enum Prepared {
     Rustc(rustc::Source),
 }
 
-/// `package` made ready for `request` on `engine`, its native code `warm`'s where the caller
-/// already read it from the cache, else from the cache entry `keyed` names when there is one
 fn prepare(
     engine: Engine,
     package: &CompiledPackage,
     request: &ClaimRequest,
     warm: Option<CachedImage>,
     keyed: Option<&crate::cache::Keyed<'_>>,
-    output: &mut report::Output,
-) -> Result<Prepared, Run> {
-    prepare_inner(engine, package, request, warm, keyed, false, output)
-}
-
-/// As [`prepare`], compiling and caching trace walks alongside the JIT image for simulation
-/// walks that run `TraceWalk::Ordered`
-fn prepare_with_traced(
-    engine: Engine,
-    package: &CompiledPackage,
-    request: &ClaimRequest,
-    warm: Option<CachedImage>,
-    keyed: Option<&crate::cache::Keyed<'_>>,
-    output: &mut report::Output,
-) -> Result<Prepared, Run> {
-    prepare_inner(engine, package, request, warm, keyed, true, output)
-}
-
-fn prepare_inner(
-    engine: Engine,
-    package: &CompiledPackage,
-    request: &ClaimRequest,
-    warm: Option<CachedImage>,
-    keyed: Option<&crate::cache::Keyed<'_>>,
-    include_traced: bool,
+    traces: TraceCode,
     output: &mut report::Output,
 ) -> Result<Prepared, Run> {
     let building = Instant::now();
@@ -1643,14 +1651,7 @@ fn prepare_inner(
         Engine::Jit => {
             let mut used = None;
             let image = || {
-                let (artifact, code) = warm.or_else(|| {
-                    let keyed = keyed?;
-                    if include_traced {
-                        keyed.image_with_traced()
-                    } else {
-                        keyed.image()
-                    }
-                })?;
+                let (artifact, code) = warm.or_else(|| keyed?.image_for(traces))?;
                 used = Some(code);
                 Some(artifact)
             };
@@ -1667,17 +1668,6 @@ fn prepare_inner(
 /// The exit of `prepared`'s run on `storage`, decoded and bound to its request, with the
 /// rustc runner built under the cache entry `keyed` names when there is one
 fn run(
-    prepared: Prepared,
-    storage: &Storage,
-    cache: Option<&crate::cache::Store>,
-    keyed: Option<&crate::cache::Keyed<'_>>,
-    output: &mut report::Output,
-) -> Result<HostExit, Run> {
-    run_with_traced_status(prepared, storage, cache, keyed, output).map(|(exit, _)| exit)
-}
-
-/// As [`run`], also reporting whether the cached `.wscode` entry now carries compiled trace walks
-fn run_with_traced_status(
     prepared: Prepared,
     storage: &Storage,
     cache: Option<&crate::cache::Store>,
