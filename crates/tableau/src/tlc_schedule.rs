@@ -229,30 +229,45 @@ enum PForm {
     Next(Box<PForm>),
 }
 
+#[derive(Clone, Copy)]
+enum Rule {
+    Alpha,
+    Beta,
+}
+
 impl PForm {
+    // Alpha requires both terms, beta either. The inverse rules use the same pairs.
+    fn expansion(&self, rule: Rule) -> Option<(Self, Self)> {
+        match (rule, self) {
+            (Rule::Alpha, Self::Always(x)) | (Rule::Beta, Self::Eventually(x)) => {
+                Some(((**x).clone(), Self::Next(Box::new(self.clone()))))
+            }
+            (Rule::Alpha, Self::And(x, y)) | (Rule::Beta, Self::Or(x, y)) => {
+                Some(((**x).clone(), (**y).clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// Converts `f` into TLC's binary form (`LNConj.makeBinary` / `LNDisj.makeBinary`),
     /// splitting multi-way junctions at `len / 2` to match TLC's expansion order
     fn make_binary(f: &Tf) -> Self {
-        fn split(xs: &[Tf], conj: bool) -> PForm {
+        fn split(xs: &[Tf], join: fn(Box<PForm>, Box<PForm>) -> PForm) -> PForm {
             debug_assert!(!xs.is_empty());
             if xs.len() == 1 {
                 return PForm::make_binary(&xs[0]);
             }
             let mid = xs.len() / 2;
-            let l = Box::new(split(&xs[..mid], conj));
-            let r = Box::new(split(&xs[mid..], conj));
-            if conj {
-                PForm::And(l, r)
-            } else {
-                PForm::Or(l, r)
-            }
+            let l = Box::new(split(&xs[..mid], join));
+            let r = Box::new(split(&xs[mid..], join));
+            join(l, r)
         }
         match f {
             Tf::Bool(b) => PForm::Bool(*b),
             Tf::State(a, p) => PForm::State(*a, *p),
             Tf::Step(a, p) => PForm::Step(*a, *p),
-            Tf::And(xs) => split(xs, true),
-            Tf::Or(xs) => split(xs, false),
+            Tf::And(xs) => split(xs, PForm::And),
+            Tf::Or(xs) => split(xs, PForm::Or),
             Tf::Always(x) => PForm::Always(Box::new(Self::make_binary(x))),
             Tf::Eventually(x) => PForm::Eventually(Box::new(Self::make_binary(x))),
         }
@@ -369,14 +384,7 @@ fn tb_graph(tf: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<(usize, Vec<RawPartic
         // alpha expansion (TBPar.java:134)
         let mut i = 0;
         while i < t.len() {
-            let pair = match &t[i] {
-                PForm::Always(body) => {
-                    Some(((**body).clone(), PForm::Next(Box::new(t[i].clone()))))
-                }
-                PForm::And(l, r) => Some(((**l).clone(), (**r).clone())),
-                _ => None,
-            };
-            if let Some((k1, k2)) = pair {
+            if let Some((k1, k2)) = t[i].expansion(Rule::Alpha) {
                 push_uniq(&mut t, k1);
                 push_uniq(&mut t, k2);
             }
@@ -400,14 +408,7 @@ fn tb_graph(tf: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<(usize, Vec<RawPartic
         }
         // beta expansion (TBPar.java:180)
         for i in 0..t.len() {
-            let pair = match &t[i] {
-                PForm::Eventually(body) => {
-                    Some(((**body).clone(), PForm::Next(Box::new(t[i].clone()))))
-                }
-                PForm::Or(l, r) => Some(((**l).clone(), (**r).clone())),
-                _ => None,
-            };
-            if let Some((k1, k2)) = pair
+            if let Some((k1, k2)) = t[i].expansion(Rule::Beta)
                 && !t.contains(&k1)
                 && !t.contains(&k2)
             {
@@ -441,25 +442,11 @@ fn tb_graph(tf: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<(usize, Vec<RawPartic
         let pos = positive_closure(&init);
         let mut alphas = Vec::new();
         let mut betas = Vec::new();
-        for ln in &pos {
-            match ln {
-                PForm::Always(body) => {
-                    alphas.push((
-                        ln.clone(),
-                        (**body).clone(),
-                        PForm::Next(Box::new(ln.clone())),
-                    ));
-                }
-                PForm::And(l, r) => alphas.push((ln.clone(), (**l).clone(), (**r).clone())),
-                PForm::Eventually(body) => {
-                    betas.push((
-                        ln.clone(),
-                        (**body).clone(),
-                        PForm::Next(Box::new(ln.clone())),
-                    ));
-                }
-                PForm::Or(l, r) => betas.push((ln.clone(), (**l).clone(), (**r).clone())),
-                _ => {}
+        for ln in pos {
+            if let Some((x, y)) = ln.expansion(Rule::Alpha) {
+                alphas.push((ln, x, y));
+            } else if let Some((x, y)) = ln.expansion(Rule::Beta) {
+                betas.push((ln, x, y));
             }
         }
         let mut out = Vec::new();

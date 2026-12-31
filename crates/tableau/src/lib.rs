@@ -10,6 +10,12 @@
 //!
 //! [`product`] defines the graph-independent rules for the interpreter and compiled host
 
+#![warn(
+    clippy::fn_params_excessive_bools,
+    clippy::struct_excessive_bools,
+    clippy::match_bool
+)]
+
 #[cfg(feature = "frontend")]
 pub mod frontend;
 pub mod gba;
