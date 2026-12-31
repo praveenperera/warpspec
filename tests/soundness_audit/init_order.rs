@@ -1625,7 +1625,7 @@ V == IF x = 1 THEN Assert(FALSE, \"view\") ELSE x
     );
 }
 
-/// Bonus (r7, r10): when an initial temporal atom error triggers TLC's second Init pass and
+/// When an initial temporal atom error triggers TLC's second Init pass and
 /// that replay hits a pruned invariant evaluation error (`ReplayPruneError`), TLC 2026.12.01
 /// prints one error block, whose positions are the invariant's, and exits 75 with
 /// `2 generated, 1 distinct, 1 queued`; `warpspec tlc` reports the invariant's error alone
@@ -1649,12 +1649,14 @@ Live == <> (1 \\div x = 1)
         let (code, text) = tlc(&spec, &conf, b, &[]);
         assert_eq!(code, Some(75), "tlc {b}:\n{text}");
         assert!(
-            text.contains("Error: Evaluating invariant I failed on an initial state."),
+            text.contains(
+                "Error: The first argument of Assert evaluated to FALSE; the second argument was:\n\"inv\""
+            ),
             "tlc {b}:\n{text}"
         );
-        assert!(!text.contains("temporal property"), "tlc {b}:\n{text}");
+        assert!(!text.contains("argument of \\div is 0"), "tlc {b}:\n{text}");
         assert_eq!(
-            text.matches("Error: Evaluating").count(),
+            text.matches("Error: The first argument").count(),
             1,
             "tlc {b}:\n{text}"
         );

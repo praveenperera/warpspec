@@ -236,6 +236,10 @@ pub enum AtomKind<X> {
     },
     /// The step `[act]_sub` inside a temporal formula
     Square { act: X, sub: X },
+    /// An action a formula gives no subscript, so its value on a step is the action's own, a
+    /// stuttering step included. TLC takes one in `<>[]A` and `[]<>A` alone, where [`assemble`]
+    /// refuses it, so only the formulas a violated lasso evaluates again hold one
+    Bare(X),
     /// A PROPERTY's `[][act]_sub` conjunct, `act \/ UNCHANGED sub` checked on each transition
     /// Next generates
     Implied { act: X, sub: X },
@@ -246,7 +250,11 @@ impl<X> AtomKind<X> {
     pub fn guard(&self) -> Option<usize> {
         match self {
             Self::Angle { enabled, .. } => *enabled,
-            _ => None,
+            Self::Pred(_)
+            | Self::Enabled { .. }
+            | Self::Square { .. }
+            | Self::Bare(_)
+            | Self::Implied { .. } => None,
         }
     }
 }
@@ -255,7 +263,7 @@ impl<X: Copy> AtomKind<X> {
     /// The predicate or action the atom evaluates
     pub fn body(&self) -> X {
         match *self {
-            AtomKind::Pred(x) => x,
+            AtomKind::Pred(x) | AtomKind::Bare(x) => x,
             AtomKind::Enabled { act, .. }
             | AtomKind::Angle { act, .. }
             | AtomKind::Square { act, .. }
@@ -266,7 +274,7 @@ impl<X: Copy> AtomKind<X> {
     /// The subscript of a step or ENABLED atom
     pub fn sub(&self) -> Option<X> {
         match *self {
-            AtomKind::Pred(_) => None,
+            AtomKind::Pred(_) | AtomKind::Bare(_) => None,
             AtomKind::Enabled { sub, .. }
             | AtomKind::Angle { sub, .. }
             | AtomKind::Square { sub, .. }
@@ -708,7 +716,13 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         // predicate or an action
         match (self.level(e, env), self.tlc_level(e, env, depth)) {
             (_, l) if l <= Level::State => return self.state_part(name, e, env, depth),
-            (LiveLevel::State | LiveLevel::Action, _) | (_, Level::Action) => {
+            // TLC looks at an action's place only once it has folded the whole formula
+            (_, Level::Action) => {
+                let k = AtomKind::Bare(e);
+                let k = self.atoms.step_atom(k, env, format!("{name}: A"));
+                return Ok(Tf::Step(k, true));
+            }
+            (LiveLevel::State | LiveLevel::Action, _) => {
                 return Err(self.host.refuse(format!(
                     "PROPERTY {name}: an action where a temporal formula is expected; write \
                      [][A]_v or <><<A>>_v"
@@ -1084,12 +1098,22 @@ pub fn assemble<X, E>(
             let mut all = input.assume.to_vec();
             all.push(d);
             let conj = Tf::and(all);
-            if input.fair.is_empty() {
-                let (mut ds, mut dp) = (BTreeSet::new(), BTreeSet::new());
-                conj.atoms(&mut ds, &mut dp);
-                if ds.is_empty() && dp.is_empty() && tableau_with(&conj, tick)?.nodes.is_empty() {
-                    continue;
-                }
+            let (mut states, mut steps) = (BTreeSet::new(), BTreeSet::new());
+            conj.atoms(&mut states, &mut steps);
+            if steps
+                .iter()
+                .any(|&k| matches!(input.step_atoms[k].kind, AtomKind::Bare(_)))
+            {
+                return Err(AssembleError::Refused(
+                    "an action with no subscript; write [][A]_v or <><<A>>_v".into(),
+                ));
+            }
+            if input.fair.is_empty()
+                && states.is_empty()
+                && steps.is_empty()
+                && tableau_with(&conj, tick)?.nodes.is_empty()
+            {
+                continue;
             }
             checks_tf.push((name.clone(), conj));
         }
@@ -1335,9 +1359,61 @@ mod tests {
         assert_eq!(plan(assumed, &[step.clone(), no]), nothing);
     }
 
+    #[test]
+    fn a_bare_action_is_refused_only_where_tlc_takes_one() {
+        let action = FakeNode::Action;
+        let host = FakeHost {
+            loop_body: &action,
+            dec_body: &action,
+            base_body: &action,
+        };
+        let mut atoms = HostAtoms::<FakeHost<'_>>::default();
+        let formula = Translator::new(&host, &mut atoms)
+            .formula("P", &action, &0)
+            .expect("an action is an atom");
+        assert_eq!(formula, Tf::Step(0, true));
+        assert!(matches!(
+            atoms.step[..],
+            [Atom {
+                kind: AtomKind::Bare(FakeNode::Action),
+                ..
+            }]
+        ));
+        let plan = |f: Tf| {
+            assemble(
+                &PlanInput {
+                    state_atoms: 0,
+                    step_atoms: &atoms.step,
+                    temporal: &[("P".into(), f)],
+                    assume: &[],
+                    fair: &[],
+                    leading_state: &[],
+                    extra_step: &[],
+                },
+                &mut || Ok(()),
+            )
+            .map(|p| p.tautology)
+        };
+        let misplaced = Err(AssembleError::ActionForm("P".into()));
+        assert_eq!(plan(formula.clone()), misplaced);
+        assert_eq!(plan(Tf::always(formula.clone())), misplaced);
+        assert_eq!(plan(Tf::eventually(formula.clone())), misplaced);
+        for taken in [
+            Tf::always(Tf::eventually(formula.clone())),
+            Tf::eventually(Tf::always(formula.clone())),
+        ] {
+            assert!(matches!(plan(taken), Err(AssembleError::Refused(_))));
+        }
+        assert_eq!(
+            plan(Tf::or(vec![Tf::Bool(true), Tf::always(formula)])),
+            Ok(true)
+        );
+    }
+
     #[derive(Clone, Debug)]
     enum FakeNode {
         StateAtom,
+        Action,
         True,
         Fault,
         Or(Vec<FakeNode>),
@@ -1388,6 +1464,7 @@ mod tests {
         fn level(&self, e: &'p FakeNode, _env: &u32, _sem: LevelSemantics) -> Level {
             match e {
                 FakeNode::StateAtom => Level::State,
+                FakeNode::Action => Level::Action,
                 FakeNode::True | FakeNode::Fault | FakeNode::Or(_) => Level::Constant,
                 FakeNode::Eventually(_) | FakeNode::RecCall(_) | FakeNode::DecCall(_) => {
                     Level::Temporal

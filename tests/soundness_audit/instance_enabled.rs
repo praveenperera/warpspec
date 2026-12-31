@@ -11,7 +11,7 @@
 use serde_json::Value;
 
 use crate::harness::{AUTO_COLD, counts};
-use crate::support::{check, modes, write_spec};
+use crate::support::{self, check, modes, write_spec};
 
 /// An instantiated module whose ENABLEDs TLC takes over `a` and `b`, with `y` left to the
 /// instantiating module's `y`
@@ -72,6 +72,8 @@ KNat == e \\in Nat
 enum Tlc {
     /// Exit 0 with distinct, generated states and depth
     Passes(u64, u64, u64),
+    /// [`Tlc::Passes`] by the interpreter, where compiled search refuses the spec
+    Interpreted(u64, u64, u64),
     /// Exit 13 for the named temporal PROPERTY, and with liveness skipped exit 0 with
     /// distinct and generated states
     Live(&'static str, u64, u64),
@@ -94,6 +96,10 @@ fn assert_tlc(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: T
             let skipped = extra.iter().any(|a| a == "--skip-liveness");
             let (code, v) = check(&spec, &conf, backend, &extra);
             let at = format!("{what} on {backend} {extra:?}");
+            if matches!((want, backend), (Tlc::Interpreted(..), "jit" | "rustc")) {
+                support::assert_report(&at, code, v, &support::Tlc::Unsupported);
+                continue;
+            }
             assert_report(&at, code, &v, want, skipped);
         }
     }
@@ -101,7 +107,7 @@ fn assert_tlc(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: T
 
 fn assert_report(at: &str, code: Option<i32>, v: &Value, want: Tlc, skipped: bool) {
     match want {
-        Tlc::Passes(distinct, generated, depth) => {
+        Tlc::Passes(distinct, generated, depth) | Tlc::Interpreted(distinct, generated, depth) => {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(v["result"], "ok", "{at}: {v}");
             assert_eq!(counts(v), (distinct, generated, depth), "{at}: {v}");
@@ -154,7 +160,7 @@ Inv == /\\ Merge!CanStep
 
 /// TLC: `I!CanStay` guards Next and holds on every state, as `UNCHANGED a` assigns C's own
 /// `a` the value of `x % 2`, so Next counts 0 to 3 and never takes the step to 10 (exit 0,
-/// 4 distinct, 5 generated, depth 4)
+/// 4 distinct, 5 generated, depth 4). Compiled search has no such guard as an action's entry
 #[test]
 fn an_instance_enabled_guarding_next_counts_its_states() {
     let tla = "---- MODULE M ----
@@ -172,7 +178,7 @@ Next == /\\ y' = y
         tla,
         "INIT Init\nNEXT Next\n",
         &[("C", C)],
-        Tlc::Passes(4, 5, 4),
+        Tlc::Interpreted(4, 5, 4),
     );
 }
 
@@ -234,6 +240,59 @@ Inv == /\\ E!KGo
         &[("C", C), ("K", K)],
         Tlc::Passes(2, 3, 2),
     );
+}
+
+/// With no WITH, an instance's variable `e` stands for the caller's own `e`: its variable, or
+/// its constant, which an ENABLED primes apart. An `e` the cfg replaces in a module beside them
+/// changes neither (TLC: exit 0, 2 distinct, 3 generated, depth 2)
+#[test]
+fn an_implicitly_substituted_variable_reads_the_callers_own() {
+    let copy = "---- MODULE K ----
+EXTENDS Naturals
+VARIABLES x, e
+Go == ENABLED (x' = 5 /\\ e' = 7)
+See == x < 2 /\\ e = 0
+Step == x' = 1 - x /\\ e' = e
+====
+";
+    let beside = "---- MODULE L ----
+e == 3
+Three == e
+====
+";
+    let constant = "CONSTANT e
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x";
+    let variable = "VARIABLES x, e
+O == INSTANCE L
+Four == 4
+Init == x = 0 /\\ e = 0
+Next == x' = 1 - x /\\ e' = e
+ASSUME O!Three \\in 3..4";
+    for (what, caller, bound) in [
+        ("a constant", constant, "CONSTANT e = 0\n"),
+        ("a variable", variable, ""),
+        (
+            "a variable beside a replaced definition",
+            variable,
+            "CONSTANT e <- [L]Four\n",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----
+EXTENDS Naturals
+{caller}
+E == INSTANCE K
+Inv == E!Go /\\ E!See
+Steps == [][E!Step]_x
+====
+"
+        );
+        let cfg = format!("{bound}INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Steps\n");
+        let others = [("K", copy), ("L", beside)];
+        assert_tlc(what, &tla, &cfg, &others, Tlc::Passes(2, 3, 2));
+    }
 }
 
 const FAIRNESS: &str = "---- MODULE M ----

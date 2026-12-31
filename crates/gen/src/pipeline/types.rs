@@ -1854,6 +1854,10 @@ pub fn feed_compiler_input(
                 expr(sink, act);
                 expr(sink, sub);
             }
+            TemporalTest::Bare(act) => {
+                tag(sink, 6);
+                expr(sink, act);
+            }
         }
         scope(sink, &a.scope, let_groups);
     }

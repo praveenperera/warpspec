@@ -954,6 +954,7 @@ impl Freezer {
                         act: act.id(),
                         sub: sub.id(),
                     },
+                    AtomKind::Bare(act) => TemporalTest::Bare(act.id()),
                     AtomKind::Implied { act, sub } => TemporalTest::Implied {
                         act: act.id(),
                         sub: sub.id(),
@@ -1071,7 +1072,7 @@ impl FrozenTemporal {
         expr: &impl Fn(ExprId) -> Result<&'s Expr, CompileDecline>,
         scope: &impl Fn(&FrozenScope) -> CapturedScope,
     ) -> Result<TemporalPlan<'s>, CompileDecline> {
-        use TemporalTest::{Angle, Enabled, Implied, Pred, Square};
+        use TemporalTest::{Angle, Bare, Enabled, Implied, Pred, Square};
 
         let atoms = |xs: &'s [FrozenAtom]| -> Result<Vec<_>, CompileDecline> {
             xs.iter()
@@ -1091,6 +1092,7 @@ impl FrozenTemporal {
                             act: expr(act)?,
                             sub: expr(sub)?,
                         },
+                        Bare(act) => Bare(expr(act)?),
                         Implied { act, sub } => Implied {
                             act: expr(act)?,
                             sub: expr(sub)?,

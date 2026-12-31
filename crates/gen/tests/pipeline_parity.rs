@@ -2326,3 +2326,95 @@ DivStep == [][(x' + 1) \div (x + 1) >= 0]_x"#,
         "expected stopping liveness atoms to outline helper functions"
     );
 }
+
+/// TLC 2026.11.28 builds a function over a listed set before `Init` applies it, so an entry no
+/// key asks for can fail. It enters the selected entry alone over a set it keeps lazily, in a
+/// value, once every variable is assigned, and in `Next`
+#[test]
+fn init_builds_every_entry_of_a_function_it_applies() {
+    let applied = |set: &str, first: &str, other: &str| {
+        format!(r"[i \in {set} |-> IF i = {first} THEN TRUE ELSE {other}][{first}]")
+    };
+    let zero = r"1 \div 0 = 1";
+    let kept = applied("{1,2}", "1", zero);
+    let step = "UNCHANGED <<x, y>>";
+    let fails = || Answer::Declines(End::InitError, (0, 0, 0), Decline::InitialEvaluation);
+    let passes = || Answer::Compiles(End::Pass, (1, 2, 1));
+    for (name, answer, init, next) in [
+        (
+            "Listed",
+            fails(),
+            format!(r"x = 0 /\ {kept} /\ y = 1"),
+            step,
+        ),
+        (
+            "Interval",
+            fails(),
+            format!(r"x = 0 /\ {} /\ y = 1", applied("1..2", "1", zero)),
+            step,
+        ),
+        (
+            "Assigned",
+            fails(),
+            format!(
+                r"x = 0 /\ {} /\ y = 1",
+                applied("{1,2}", "1", r"1 \div x = 1")
+            ),
+            step,
+        ),
+        (
+            "NoFailure",
+            passes(),
+            format!(r"x = 0 /\ {} /\ y = 1", applied("{1,2}", "1", "x = 1")),
+            step,
+        ),
+        (
+            "Lazy",
+            passes(),
+            format!(r"x = 0 /\ {} /\ y = 1", applied("SUBSET {1}", "{}", zero)),
+            step,
+        ),
+        (
+            "Condition",
+            passes(),
+            format!(r"x = 0 /\ (IF {kept} THEN y = 1 ELSE y = 2)"),
+            step,
+        ),
+        ("Value", passes(), format!(r"x = 0 /\ y = {kept}"), step),
+        (
+            "Complete",
+            passes(),
+            format!(r"x = 0 /\ y = 1 /\ {kept}"),
+            step,
+        ),
+        (
+            "Step",
+            passes(),
+            r"x = 0 /\ y = 1".into(),
+            &format!(r"{kept} /\ {step}"),
+        ),
+    ] {
+        let body = format!("EXTENDS Integers\nVARIABLES x, y\nInit == {init}\nNext == {next}");
+        Case::new(name, &body, "INIT Init NEXT Next CHECK_DEADLOCK FALSE").gives(answer);
+    }
+}
+
+/// A pair of two empty sets has a sequence's sort and one of a set of integers a tuple's, so
+/// the keys' joined form holds sequences no value of that sort was written as
+#[test]
+fn a_domain_lists_keys_that_join_as_sequences() {
+    for (name, keys) in [
+        ("MappedPairs", r"{<<w, {}>> : w \in SUBSET {n}}"),
+        ("ConvertedPairs", r"TLCEval((SUBSET {n}) \X {{}})"),
+    ] {
+        let body = format!(
+            r"EXTENDS Integers, TLC
+VARIABLE n
+Init == n = 0
+Next == n = 0 /\ n' = IF DOMAIN [z \in {keys} |-> 1] # {{}} THEN 1 ELSE 2
+Inv == n < 2"
+        );
+        let cfg = "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE";
+        Case::new(name, &body, cfg).compiles(End::Pass, (2, 2, 2));
+    }
+}

@@ -16,7 +16,8 @@ use crate::evaluation_order::{
 };
 use crate::harness::{counts, json, run};
 use crate::support::{
-    BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, steps_follow_tlc, write_spec,
+    BACKENDS, Ends, Step, StepTlc as Tlc, arg, check_all_modes, every_run_ends, steps_follow_tlc,
+    write_spec,
 };
 
 // a lazy lambda binds a prefix of a long key but its graph tests the full tuple
@@ -3668,5 +3669,85 @@ Next == (\E <<a,b>> \in {{{member}}} : TRUE) /\ x' = (x+1)%3
                 assert_eq!(v["trace"][0]["vars"], json!({"x":0}), "{case}");
             }
         }
+    }
+}
+
+/// While `Init` still has a variable to assign, TLC builds a function over a listed set before
+/// it applies it, so an entry the key does not select can fail. It builds no function over a
+/// set it keeps lazily, nor one in a value, after the last assignment or in `Next`
+#[test]
+fn init_fails_where_an_entry_it_does_not_select_fails() {
+    let applied = |set: &str, first: &str, other: &str| {
+        format!(r"[i \in {set} |-> IF i = {first} THEN TRUE ELSE {other}][{first}]")
+    };
+    let zero = r"1 \div 0 = 1";
+    let kept = applied("{1,2}", "1", zero);
+    let fails = |n| Ends::Fails {
+        code: 75,
+        kind: "init_evaluation",
+        counts: (n, n, n),
+    };
+    let passes = Ends::Passes(1, 2, 1);
+    for (what, init, want, refused) in [
+        (
+            "a listed set",
+            format!(r"x = 0 /\ {kept} /\ y = 1"),
+            fails(0),
+            None,
+        ),
+        (
+            "an entry that reads an assigned variable",
+            format!(
+                r"x = 0 /\ {} /\ y = 1",
+                applied("1..2", "1", r"1 \div x = 1")
+            ),
+            fails(0),
+            None,
+        ),
+        (
+            "a second start",
+            format!(
+                r"x \in {{0, 1}} /\ {} /\ y = 1",
+                applied("{1,2}", "1", r"1 \div (x - 1) = 1")
+            ),
+            fails(1),
+            None,
+        ),
+        (
+            "an argument its operator reads twice",
+            format!(
+                r"x \in {{1, 0}} /\ Ap([i \in {{1,2}} |-> IF i = 1 THEN TRUE ELSE {}]) /\ y = 1",
+                r"1 \div x = 1"
+            ),
+            Ends::Passes(2, 4, 1),
+            Some("generation"),
+        ),
+        (
+            "entries that all evaluate",
+            format!(r"x = 0 /\ {} /\ y = 1", applied("{1,2}", "1", "x = 1")),
+            passes,
+            None,
+        ),
+        (
+            "a set TLC keeps lazily",
+            format!(r"x = 0 /\ {} /\ y = 1", applied("SUBSET {1}", "{}", zero)),
+            passes,
+            None,
+        ),
+        ("a value", format!(r"x = 0 /\ y = {kept}"), passes, None),
+        (
+            "after the last assignment",
+            format!(r"x = 0 /\ y = 1 /\ {kept}"),
+            passes,
+            None,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\n\
+             Ap(g) == (IF g[1] THEN TRUE ELSE FALSE) /\\ g[1]\nInit == {init}\n\
+             Next == UNCHANGED <<x, y>>\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        every_run_ends(what, (&tla, cfg, &[]), want, refused);
     }
 }

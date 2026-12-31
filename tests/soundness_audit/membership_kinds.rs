@@ -127,10 +127,12 @@ fn a_set_built_from_the_state_is_searched_as_written() {
     assert_promoted("StateNextMixed", &want);
 }
 
-/// TLC normalizes every cfg value before it evaluates anything, so a cfg set it cannot sort,
-/// such as `{1_x, 2_x}` of two differently typed model values, stops it with exit 255 even
-/// where the spec never reads it. The generator once compiled such a spec and passed it
+/// TLC normalizes a declared constant's cfg value before it evaluates anything, so a set it
+/// cannot sort, such as `{1_x, 2_x}` of two differently typed model values, ends the run with
+/// exit 255 even where the spec never reads it. The generator once compiled such a spec and
+/// passed it
 #[test]
-fn a_cfg_set_tlc_cannot_sort_is_refused_on_every_run() {
-    assert_every_run("CfgUnsortable", &[], &Expect::everywhere(Tlc::Refused));
+fn a_cfg_set_tlc_cannot_sort_ends_every_run_at_startup() {
+    let want = Tlc::ConfigValue("Attempted to compare model value 2_x with model value 1_x");
+    assert_every_run("CfgUnsortable", &[], &Expect::everywhere(want));
 }

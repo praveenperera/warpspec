@@ -22,7 +22,6 @@ struct Case {
     next: &'static str,
     init: &'static str,
     checks: &'static str,
-    decline: Option<CompiledDecline>,
     exit: i32,
     totals: (u64, u64, u64, u64),
     trace: &'static [i64],
@@ -32,7 +31,6 @@ const CASES: [Case; 6] = [
     // A's states 1 and 2 are generated in the composition; B takes x = 2 to 5, which fails
     Case {
         name: "CdotRestGuard",
-        decline: Some(CompiledDecline::Generation("an unsupported action entry")),
         init: "x = 0",
         next: r"IF x = 0 THEN ((x' \in 1..2) \cdot (x' = x + 3)) /\ x' # 1 ELSE UNCHANGED x",
         checks: "INVARIANT Inv\n",
@@ -43,9 +41,6 @@ const CASES: [Case; 6] = [
     // C's x = 3 fails after the composition's x = 4 is found and queued
     Case {
         name: "CdotOrTail",
-        decline: Some(CompiledDecline::Runner(
-            "unsupported construct in compiled model",
-        )),
         init: "x = 0",
         next: r"IF x = 0 THEN (((x' = 1 \/ x' = 2) \cdot (x' = x + 2)) \/ x' = 3) /\ x' # 1 ELSE UNCHANGED x",
         checks: "INVARIANT Inv\n",
@@ -56,7 +51,6 @@ const CASES: [Case; 6] = [
     // x = 4 is found and queued before x = 5 fails
     Case {
         name: "PlainTwo",
-        decline: None,
         init: "x = 0",
         next: r"IF x = 0 THEN x' \in {4, 6} ELSE UNCHANGED x",
         checks: "INVARIANT InvSix\n",
@@ -67,7 +61,6 @@ const CASES: [Case; 6] = [
     // TLC applies the rest to A's step too, which it refuses, so x = 0 deadlocks
     Case {
         name: "CdotDeadlock",
-        decline: Some(CompiledDecline::Generation("an unsupported action entry")),
         init: "x = 0",
         next: r"IF x = 0 THEN ((x' = 1 \/ x' = 1) \cdot (x' = x + 2)) /\ x' # 1 ELSE UNCHANGED x",
         checks: "INVARIANT Inv\n",
@@ -78,7 +71,6 @@ const CASES: [Case; 6] = [
     // x' # 1 reads x' before anything gives it a value: TLC's error, with nothing generated
     Case {
         name: "CdotEvalError",
-        decline: None,
         init: "x = 0",
         next: r"IF x = 0 THEN x' # 1 /\ ((x' = 1 \/ x' = 2) \cdot (x' = x + 2)) ELSE UNCHANGED x",
         checks: "INVARIANT Inv\n",
@@ -89,7 +81,6 @@ const CASES: [Case; 6] = [
     // the failure is two levels down, past the levels a compact or spilled search keeps
     Case {
         name: "StopChain",
-        decline: None,
         init: r"x \in {0, 1}",
         next: r"x < 9 /\ x' \in {x + 1, x + 2}",
         checks: "INVARIANT InvFour\n",
@@ -173,12 +164,6 @@ fn a_stopped_search_reports_tlcs_totals_at_the_failure() {
                     let out = run(&args);
                     let v = json(&out);
                     let at = format!("{name} {b} {extra:?}: {v}");
-                    if let Some(why) = c.decline
-                        && (forced(b) || !extra.is_empty())
-                    {
-                        assert_declined(&at, out.status.code(), &v, why);
-                        continue;
-                    }
                     assert_eq!(out.status.code(), Some(c.exit), "{at}");
                     assert_eq!(stopped(&v), c.totals, "{at}");
                     let want: Vec<Value> = c.trace.iter().map(|x| json!(x)).collect();
@@ -611,7 +596,7 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
                 let at = format!("{name} {b} {extra:?}: {v}");
                 if forced(b) || storage {
                     let why = if name == "CdotConstraintLevel" {
-                        CompiledDecline::Generation("an action-level or temporal form as a value")
+                        CompiledDecline::Generation("effects during action composition")
                     } else {
                         CompiledDecline::Effects
                     };

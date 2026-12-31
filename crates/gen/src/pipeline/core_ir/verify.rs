@@ -436,6 +436,7 @@ impl CoreProgram {
                     act: e(act),
                     sub: e(sub),
                 },
+                TemporalTest::Bare(act) => TemporalTest::Bare(e(act)),
                 TemporalTest::Implied { act, sub } => TemporalTest::Implied {
                     act: e(act),
                     sub: e(sub),
@@ -489,6 +490,7 @@ impl CoreProgram {
             TemporalTest::Pred(_)
             | TemporalTest::Enabled { .. }
             | TemporalTest::Square { .. }
+            | TemporalTest::Bare(_)
             | TemporalTest::Implied { .. } => None,
         });
         let guards = guards.chain(checks.action.iter().map(|_| None));

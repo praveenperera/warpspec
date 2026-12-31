@@ -3150,6 +3150,17 @@ impl Universes {
             },
             Seen::State(..) => {}
         });
+        // DOMAIN lists every key a function of its sort may have in the form of that sort
+        for sort in &program.temps {
+            if let Sort::Function { dom, .. } = sort {
+                for key in &fun_keys {
+                    if sorts::join(dom, &sorts::of_value(key)) == **dom {
+                        rooms.constant_as(dom, key);
+                        seq_rooms.constant_as(dom, key);
+                    }
+                }
+            }
+        }
         let bounds = collect_bounds(program, layout, &mut seq_rooms, registers.joined);
         seq_rooms.propagate();
         let domain_seq_cap = domain_seq_sorts

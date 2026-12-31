@@ -5,7 +5,7 @@
 
 use crate::harness::AUTO_COLD;
 use crate::startup_checks::assert_unsupported;
-use crate::support::{check, tlc, write_module, write_spec};
+use crate::support::{Ends, check, every_run_ends, tlc, write_module, write_spec};
 
 const UNDEFINED: &str = "In evaluation, the identifier x is either undefined or not an operator.";
 const DECLINE: &str = "TLC computes a TLCEval of the check once and without a state, as SANY takes \
@@ -363,5 +363,69 @@ fn a_constant_to_sany_is_computed_once() {
             Answer::Passes(prints),
             Compiled::Declines(startup),
         );
+    }
+}
+
+/// `TLCEval` lists a powerset, and a union of two listed sets gives a member of both once,
+/// while a union with a set TLC keeps lazily gives each side's members
+#[test]
+fn a_union_of_sets_it_lists_gives_each_member_once() {
+    let (lazy, listed) = ("(SUBSET {1,2})", "TLCEval(SUBSET {1,2})");
+    let ends = |generated| Ends::Passes(4, generated, 2);
+    for (what, set, want, refused) in [
+        ("two listed", [listed, listed], ends(17), Some("generation")),
+        ("one listed", [lazy, listed], ends(33), None),
+        ("none listed", [lazy, lazy], ends(33), None),
+    ] {
+        let [a, b] = set;
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = {{}}\n\
+             Next == x' \\in ({a} \\cup {b})\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        every_run_ends(what, (&tla, cfg, &[]), want, refused);
+    }
+}
+
+/// TLC builds every entry of a function over the sets `TLCEval` lists when `DOMAIN` asks for
+/// it, and none of one over a powerset it keeps lazily
+#[test]
+fn a_function_over_sets_it_lists_fails_where_an_entry_fails() {
+    for (set, listed) in [
+        ("TLCEval(SUBSET {x})", true),
+        (r"TLCEval({w \in SUBSET {x} : TRUE})", true),
+        ("SUBSET {x}", false),
+        (r"{w \in SUBSET {x} : TRUE}", false),
+    ] {
+        let domain = format!(r"DOMAIN [z \in {set} |-> 1 \div Cardinality(z)] # {{}}");
+        let head =
+            "---- MODULE M ----\nEXTENDS Integers, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\n";
+        for (what, kind, defs, cfg) in [
+            (
+                "an invariant",
+                "evaluation",
+                format!("Next == x = 0 /\\ x' = 1\nInv == {domain}"),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            ),
+            (
+                "a guard",
+                "next_evaluation",
+                format!("Next == x = 0 /\\ {domain} /\\ x' = 1"),
+                "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            ),
+        ] {
+            let what = format!("{set} in {what}");
+            let tla = format!("{head}{defs}\n====\n");
+            let raised = Ends::Fails {
+                code: 75,
+                kind,
+                counts: (1, 1, 1),
+            };
+            let (want, refused) = match listed {
+                true => (raised, Some("runner")),
+                false => (Ends::Passes(2, 2, 2), None),
+            };
+            every_run_ends(&what, (&tla, cfg, &[]), want, refused);
+        }
     }
 }

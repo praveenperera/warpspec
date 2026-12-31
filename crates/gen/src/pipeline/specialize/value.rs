@@ -1331,6 +1331,42 @@ impl<'a> Spec<'a> {
         )
     }
 
+    /// Whether TLC evaluates every entry of `c` under `target` before it reads the key
+    pub(super) fn built_before_key(
+        &self,
+        c: &super::apply::Constructor<'a>,
+        target: FunctionTarget,
+        st: &St,
+    ) -> R<bool> {
+        if c.recursive || target == FunctionTarget::KeepLazy {
+            return Ok(false);
+        }
+        let reduces = |b: &Bind| self.form(st, &b.set, &c.env).reduces();
+        if c.binds.iter().any(|b| reduces(b) == Some(false)) {
+            return Ok(false);
+        }
+        if c.binds.iter().any(|b| reduces(b).is_none()) {
+            return unsupported(
+                "an initial predicate applying a function over a set TLC may not list",
+            );
+        }
+        Ok(true)
+    }
+
+    /// `f[args]` with every entry of `f` evaluated first
+    pub(super) fn applied_built(
+        &mut self,
+        f: &'a Expr,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let built = self.value(f, env, st)?;
+        let key = self.key(args, env, st, id)?.value;
+        self.apply(built, key, id)
+    }
+
     /// Whether the values of `a` and `b` are equal
     fn equal(
         &mut self,
@@ -2047,23 +2083,27 @@ impl<'a> Spec<'a> {
         // the binding is resolved even if the method never invokes the predicate
         let c = self.callable(test, env)?;
         let (body, outer, literal) = self.method_operand(c);
-        if let CoreVal::Static(v) = &value {
-            // the method checks its sequence, and leaves an empty one as it is
-            let n = self.op(ops::len(self.tree, v), id)?;
-            if n == 0 {
-                return Ok(value);
+        // it converts its operand to a tuple, which a string is not, before it asks the length
+        let error = "SelectSeq expected a sequence";
+        match &value {
+            CoreVal::Static(v) => match v.node() {
+                Node::Seq([]) => return Ok(value),
+                Node::Seq(_) => {}
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => return self.fail(FaultCause::ModuleError, error.into(), id),
+            },
+            CoreVal::Dynamic(_, Sort::Symbol) => {
+                return self.fail(FaultCause::ModuleError, error.into(), id);
             }
+            CoreVal::Dynamic(..) => {}
         }
         if literal {
             return unsupported("SelectSeq with a literal instead of an operator");
-        }
-        // SelectSeq requires a tuple even though Len accepts a string
-        if matches!(value, CoreVal::Dynamic(_, Sort::Symbol)) {
-            return self.fail(
-                FaultCause::ModuleError,
-                "SelectSeq expected a sequence".into(),
-                id,
-            );
         }
         if !matches!(
             sorts::of(&value),
@@ -2073,8 +2113,21 @@ impl<'a> Spec<'a> {
         }
         let shape = self.shape(&value);
         let cap = self.shapes.run(shape).1;
-        let len = self.length(&value, id)?;
+        let len = match &value {
+            CoreVal::Dynamic(_, Sort::Dynamic) => {
+                let site = self.site(FaultCause::ModuleError, error.into(), id);
+                let tuple = CoreExpr::Arena {
+                    op: ArenaOp::TupleLen,
+                    args: vec![value.clone()],
+                    site,
+                };
+                self.bind(tuple, Sort::Int)
+            }
+            CoreVal::Static(_) | CoreVal::Dynamic(..) => self.length(&value, id)?,
+        };
+        let limit = self.vector_limit();
         self.sequence_walk(len, cap, id, |s, i, acc| {
+            let within = static_int(&i).is_some_and(|i| u64::try_from(i).is_ok_and(|i| i <= limit));
             let x = s.apply(value.clone(), i, id)?;
             let inner = s.push_env(&outer, vec![Bound::value(x.clone())]);
             let keep = s.callback(|s| s.unfold(|s| s.value(body, &inner, st)))?;
@@ -2102,7 +2155,14 @@ impl<'a> Spec<'a> {
             };
             s.cond(
                 keep,
-                |s| s.extend(true, acc.clone(), x, id),
+                |s| {
+                    let kept = s.extend(true, acc.clone(), x, id)?;
+                    if !within {
+                        let len = s.length(&kept, id)?;
+                        s.check_vector(len, id)?;
+                    }
+                    Ok(kept)
+                },
                 |_| Ok(acc.clone()),
             )
         })

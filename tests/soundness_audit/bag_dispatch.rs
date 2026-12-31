@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 
 use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, counts, repo};
-use crate::support::{BACKENDS, Tlc, assert_report, check, modes, write_module, write_spec};
+use crate::support::{
+    BACKENDS, Ends, Tlc, assert_report, check, every_run_ends, modes, write_module, write_spec,
+};
 
 /// The report of each run of module `M`, which checks `x = 0 /\ invariant`, with the run's
 /// name and backend
@@ -523,4 +525,37 @@ Next == ({guard}) /\ x' = 1
             assert_eq!(counts(&v), (1, 1, 1), "{v}");
         }
     }
+}
+
+/// TLC's `SetToBag` lists the members of its set as the bag's domain, and its `BagToSet` lists
+/// a domain other than an interval, whatever form either argument had
+#[test]
+fn a_bag_method_lists_the_domain_it_makes() {
+    let to_bag = r"DOMAIN SetToBag(SUBSET {n})";
+    let to_set = r"BagToSet([w \in SUBSET {n} |-> 1])";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let module = |next: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Integers, FiniteSets, Bags\nVARIABLES x, n\n\
+             Init == x = {{}} /\\ n = 2\nNext == {next} /\\ n' = n\n====\n"
+        )
+    };
+    let raised = Ends::Fails {
+        code: 75,
+        kind: "next_evaluation",
+        counts: (1, 1, 1),
+    };
+    for listed in [to_set, r"BagToSet([w \in (1..2) \X {n} |-> 1])"] {
+        let failing = module(&format!(
+            r"x' = Cardinality(DOMAIN [z \in {listed} |-> 1 \div 0])"
+        ));
+        every_run_ends(listed, (&failing, cfg, &[]), raised, None);
+    }
+    for set in [to_set, to_bag] {
+        let joined = module(&format!(r"x' \in ({set}) \cup ({set})"));
+        every_run_ends(set, (&joined, cfg, &[]), Ends::Passes(2, 5, 2), None);
+    }
+    // an empty listed domain takes a key of any kind, and an empty interval only an integer
+    let except = module(r#"[SetToBag(3..n) EXCEPT !["a"] = 1] = <<>> /\ x' = {1}"#);
+    every_run_ends("EXCEPT", (&except, cfg, &[]), Ends::Passes(2, 3, 2), None);
 }

@@ -607,13 +607,10 @@ fn init_and_next_are_read_after_startup() {
             "a failing Init",
             spec("1 \\div 0", "x' = x", ""),
             "INIT Init\nNEXT Next\n",
-            Answer::ForcedDecline(
-                NO_LAYOUT,
-                &Answer::Error {
-                    exit: 75,
-                    trace: &[],
-                },
-            ),
+            Answer::Error {
+                exit: 75,
+                trace: &[],
+            },
             shown(div),
         ),
         (

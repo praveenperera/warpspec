@@ -348,19 +348,6 @@ fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
     assert_eq!(jit.status.code(), Some(1), "{}", json(&jit));
     assert_eq!(json(&jit)["error"]["reason"], "unsupported");
     let promote = &[("WARPSPEC_TIER0_MAX_STATES", "0")][..];
-    // a smaller explicit cap must stop before either violation is reported
-    let capped = tier0(&[&base[..], &["--no-cache", "--no-auto-widen"]].concat())
-        .envs(promote.iter().copied())
-        .output()
-        .unwrap();
-    let v = json(&capped);
-    assert_eq!(capped.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{v}");
-    assert_eq!(v["error"]["cause"]["at"], "s", "{v}");
-    assert!(
-        v["violation"].is_null() && v["trace"].is_null() && v["stats"].is_null(),
-        "{v}"
-    );
     // Give the probe a head start when checking which path supplied the answer.
     // The default race still has to give TLC's exact answer in both cache modes.
     let head_start = &[("WARPSPEC_TIER0_MAX_MS", "30000")][..];
@@ -368,6 +355,12 @@ fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
         ("default cold race", &["--no-cache"][..], &[][..], None),
         ("cold", &["--no-cache"], head_start, Some("checked")),
         ("promoted", &["--no-cache"], promote, Some("fallback")),
+        (
+            "promoted at a width too small",
+            &["--no-cache", "--no-auto-widen"],
+            promote,
+            Some("fallback"),
+        ),
         (
             "promoted without widening",
             &["--no-cache", "--no-auto-widen", "--seq-words", "16"],

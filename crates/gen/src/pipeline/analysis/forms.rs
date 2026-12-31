@@ -18,6 +18,7 @@ use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetDef, LetGroup, Literal, LocalSlot, OpId,
     Ops, PathEl, VarId,
 };
+use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::{CompilerInput, ConstantForm};
 use warpspec_value::canon::{CanonValue, Node};
 
@@ -1055,7 +1056,6 @@ impl<'a, 'v> Forms<'a, 'v> {
     }
 
     fn class<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> SetClass {
-        use BuiltinId as B;
         let Some(next) = self.next(depth) else {
             return SetClass::Unknown;
         };
@@ -1086,57 +1086,166 @@ impl<'a, 'v> Forms<'a, 'v> {
                 .map(of)
                 .reduce(SetClass::join)
                 .unwrap_or(SetClass::Unknown),
-            ExprKind::Builtin(b, args) => match (b, args.as_slice()) {
-                (B::Range, _) => SetClass::Interval,
-                (B::Boolean, _) => SetClass::Enumerated,
-                (B::Permutations, [x]) if self.is_empty_enum(x, frames, next) => {
-                    SetClass::Enumerated
-                }
-                (B::Subset, _) => lazy(LazyForm::Subset),
-                (B::Nat | B::IntSet | B::Real | B::Strings | B::Seq, _) => lazy(LazyForm::Infinite),
-                (B::Union, [a, b]) => {
-                    // TLC's `SetEnumValue.EmptySet.cup(b)` returns `b` unchanged
-                    if self.is_empty_enum(a, frames, next) {
-                        return of(b);
-                    }
-                    let (ca, cb) = (of(a), of(b));
-                    if self.is_empty_enum(b, frames, next) {
-                        return match ca.reduces() {
-                            Some(true) => SetClass::Enumerated,
-                            Some(false) => lazy(LazyForm::Union),
-                            None => SetClass::Unknown,
-                        };
-                    }
-                    match (ca, cb) {
-                        (SetClass::Enumerated, SetClass::Enumerated) => SetClass::Enumerated,
-                        (x, y) if x.reduces() == Some(true) && y.reduces() == Some(true) => {
-                            SetClass::Reduced
-                        }
-                        (x, y) if x.reduces() == Some(false) || y.reduces() == Some(false) => {
-                            lazy(LazyForm::Union)
-                        }
-                        _ => SetClass::Unknown,
-                    }
-                }
-                // the first operand TLC computes at once takes the other and builds a SetEnumValue
-                (B::Intersect, [a, b]) => match (of(a).reduces(), of(b).reduces()) {
+            ExprKind::Builtin(b, args) => self.builtin_class(e, (*b, args), frames, next),
+            _ => self.held(e, frames, next),
+        }
+    }
+
+    /// The class of what `b` gives on `args`, the built-in expression `e`. Every built-in states
+    /// its own, so a new one cannot take a set's form from its argument unnoticed
+    fn builtin_class<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        (b, args): (BuiltinId, &'a [Expr]),
+        frames: &F,
+        next: u32,
+    ) -> SetClass {
+        use BuiltinId as B;
+        let of = |x: &'a Expr| self.class(x, frames, next);
+        let lazy = SetClass::Lazy;
+        let held = || self.held(e, frames, next);
+        match b {
+            B::Range => SetClass::Interval,
+            B::Boolean => SetClass::Enumerated,
+            B::Permutations => match args {
+                [x] if self.is_empty_enum(x, frames, next) => SetClass::Enumerated,
+                _ => held(),
+            },
+            B::Subset => lazy(LazyForm::Subset),
+            B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => lazy(LazyForm::Infinite),
+            B::Union => match args {
+                [a, b] => self.union_class(a, b, frames, next),
+                _ => held(),
+            },
+            // the first operand TLC computes at once takes the other and builds a SetEnumValue
+            B::Intersect => match args {
+                [a, b] => match (of(a).reduces(), of(b).reduces()) {
                     (Some(true), _) | (_, Some(true)) => SetClass::Enumerated,
                     (Some(false), Some(false)) => lazy(LazyForm::Intersect),
                     (None, _) | (_, None) => SetClass::Unknown,
                 },
-                (B::SetMinus, [a, _]) => match of(a).reduces() {
+                _ => held(),
+            },
+            B::SetMinus => match args {
+                [a, _] => match of(a).reduces() {
                     Some(true) => SetClass::Enumerated,
                     Some(false) => lazy(LazyForm::Difference),
                     None => SetClass::Unknown,
                 },
-                // UNION is computed at once only over an enumeration of enumerations
-                (B::BigUnion, [x]) if self.enumerates_sets(x, frames, next) => SetClass::Enumerated,
-                (B::Domain, [f]) => self.domain_class(f, frames, next),
-                (B::TlcEval, [x]) => of(x),
-                (B::BagMethod(_), _) => args.last().map_or(SetClass::Unknown, of),
-                _ => self.held(e, frames, next),
+                _ => held(),
             },
-            _ => self.held(e, frames, next),
+            // UNION is computed at once only over an enumeration of enumerations
+            B::BigUnion => match args {
+                [x] if self.enumerates_sets(x, frames, next) => SetClass::Enumerated,
+                _ => held(),
+            },
+            B::Domain => match args {
+                [f] => self.domain_class(f, frames, next),
+                _ => held(),
+            },
+            // `toSetEnum` converts every set but one with no enumeration
+            B::TlcEval => match args {
+                [x] => match of(x) {
+                    SetClass::Lazy(LazyForm::Infinite) => lazy(LazyForm::Infinite),
+                    SetClass::Unknown => SetClass::Unknown,
+                    SetClass::Enumerated
+                    | SetClass::Interval
+                    | SetClass::Reduced
+                    | SetClass::Lazy(_) => SetClass::Enumerated,
+                },
+                _ => held(),
+            },
+            B::BagMethod(check) => match (check, args) {
+                // BagToSet converts the bag, which keeps an interval and lists any other domain
+                (BagCheck::Function, [_, body]) => match of(body) {
+                    SetClass::Lazy(_) => SetClass::Enumerated,
+                    class => class,
+                },
+                // a bag or a Boolean
+                _ => held(),
+            },
+            // the set is a part of an argument, what a callback gives, or computed in Java
+            B::Concat
+            | B::Append
+            | B::Head
+            | B::Tail
+            | B::SubSeq
+            | B::SelectSeq
+            | B::Print
+            | B::TlcGet
+            | B::ColonGt
+            | B::AtAt
+            | B::SortSeq
+            | B::RandomElement
+            | B::Any
+            | B::FoldSet
+            | B::FoldFunction
+            | B::FoldSeq
+            | B::FoldFunctionOnSet
+            | B::FoldLeft
+            | B::FoldRight
+            | B::FoldLeftDomain
+            | B::FoldRightDomain
+            | B::RemoveFirstMatch
+            | B::FoldBag
+            | B::Java(_) => held(),
+            // no set
+            B::Plus
+            | B::Minus
+            | B::Times
+            | B::Div
+            | B::Mod
+            | B::Pow
+            | B::Lt
+            | B::Gt
+            | B::Le
+            | B::Ge
+            | B::Neg
+            | B::Subseteq
+            | B::Len
+            | B::IsFiniteSet
+            | B::Cardinality
+            | B::PrintT
+            | B::Assert
+            | B::JavaTime
+            | B::TlcSet
+            | B::ToString
+            | B::Quantify
+            | B::SelectInSeq
+            | B::SelectInSubSeq
+            | B::SelectLastInSeq
+            | B::SelectLastInSubSeq
+            | B::DotDiGraph => held(),
+        }
+    }
+
+    fn union_class<F: ShapeFrames<'a>>(
+        &self,
+        a: &'a Expr,
+        b: &'a Expr,
+        frames: &F,
+        next: u32,
+    ) -> SetClass {
+        let of = |x: &'a Expr| self.class(x, frames, next);
+        // TLC's `SetEnumValue.EmptySet.cup(b)` returns `b` unchanged
+        if self.is_empty_enum(a, frames, next) {
+            return of(b);
+        }
+        let (ca, cb) = (of(a), of(b));
+        if self.is_empty_enum(b, frames, next) {
+            return match ca.reduces() {
+                Some(true) => SetClass::Enumerated,
+                Some(false) => SetClass::Lazy(LazyForm::Union),
+                None => SetClass::Unknown,
+            };
+        }
+        match (ca, cb) {
+            (SetClass::Enumerated, SetClass::Enumerated) => SetClass::Enumerated,
+            (x, y) if x.reduces() == Some(true) && y.reduces() == Some(true) => SetClass::Reduced,
+            (x, y) if x.reduces() == Some(false) || y.reduces() == Some(false) => {
+                SetClass::Lazy(LazyForm::Union)
+            }
+            _ => SetClass::Unknown,
         }
     }
 
@@ -1390,9 +1499,13 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Builtin(B::TlcEval, args) if args.len() == 1 => {
                 self.func_kind(&args[0], frames, next)
             }
-            ExprKind::Builtin(B::BagMethod(_), args) => args
-                .last()
-                .map_or(FuncKind::Unknown, |x| self.func_kind(x, frames, next)),
+            // the Java methods list the domain of the bag they build, even one of an interval
+            ExprKind::Builtin(B::BagMethod(check), _) => match check {
+                BagCheck::Set | BagCheck::Image | BagCheck::Difference => FuncKind::Listed,
+                // BagUnion returns a sole bag unchanged
+                BagCheck::Union => FuncKind::Unknown,
+                BagCheck::Function | BagCheck::Subset => FuncKind::NotFunction,
+            },
             ExprKind::Builtin(
                 B::Plus
                 | B::Minus
@@ -2328,6 +2441,21 @@ impl<'a, 'v> Forms<'a, 'v> {
                         !tuples && self.settled_as(Asked::Keyed, &args[0], frames, next)
                     }
                 }
+                // SetToBag lists the members of its set as the domain, with a count of 1
+                B::BagMethod(BagCheck::Set) => match self.asked {
+                    Asked::Records => false,
+                    Asked::Graph => true,
+                    Asked::Tuples => self.no_sequence(&args[0]) && of(&args[0]),
+                    Asked::Unique
+                    | Asked::FewRepeats
+                    | Asked::EmptyReduced
+                    | Asked::Computed
+                    | Asked::Keyed
+                    | Asked::Built
+                    | Asked::Listed
+                    | Asked::EnumSets
+                    | Asked::NonInterval => self.settled_parts(&args[0], frames, next),
+                },
                 // the definition's own body gives a bag operation's result
                 B::BagMethod(_) if built => all(&args[..args.len() - 1]),
                 B::BagMethod(_) => args.last().is_some_and(of),

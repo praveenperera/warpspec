@@ -4,7 +4,7 @@
 //! stored, the check stops with an error rather than taking it to be `<<>>`, and staging runs
 //! again until the forms it read are the forms it stored
 
-use crate::support::{Verdict, assert_verdict};
+use crate::support::{Verdict, assert_interpreted_verdict, assert_verdict};
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
@@ -12,54 +12,63 @@ fn spec(body: &str) -> String {
     format!("---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n")
 }
 
-/// Each TLC 2.19 stops: exit 75 on the initial state, or 76 on the successor for the
+/// TLC stops each: exit 75 on the initial state, or 76 on the successor for the
 /// record field. The empty interval reaches the function's domain through a state variable,
 /// a quantifier, a function value, `CHOOSE` or a record field. A singleton set
-/// that holds the function itself preserves its form
+/// that holds the function itself preserves its form. The interpreter keeps the form and
+/// answers as TLC does, and the compiled searches decline
 #[test]
 fn a_dropped_interval_form_never_passes() {
-    for (what, body) in [
+    for (what, body, want) in [
         (
             "state variable set",
             "VARIABLE x\nInit == x = 2..1\nNext == x' = x\nInv == [i \\in x |-> 0] \\notin [a: {0}]",
+            Verdict::ErrorTrace(75, "x", &["{}"]),
         ),
         (
             "quantified set",
             "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == \\A s \\in {2..1} : [i \\in s |-> 0] \\notin [a: {0}]",
+            FIRST,
         ),
         (
             "function value set",
             "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == [i \\in ([j \\in {0} |-> 2..1])[0] |-> 0] \\notin [a: {0}]",
+            FIRST,
         ),
         (
             "chosen set",
             "VARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == [i \\in (CHOOSE s \\in {2..1} : TRUE) |-> 0] \\notin [a: {0}]",
+            FIRST,
         ),
         (
             "record field switching to an interval",
             "VARIABLES x, r\nInit == x = 0 /\\ r = [f |-> {}]\nNext == x' = 1 /\\ r' = [f |-> 2..1]\nInv == [i \\in r.f |-> 0] \\notin [a: {0}]",
+            Verdict::ErrorTrace(76, "x", &["0", "1"]),
         ),
     ] {
-        assert_verdict(what, &spec(body), CFG, &[], Verdict::Refused);
+        assert_interpreted_verdict(what, &spec(body), CFG, want);
     }
-    assert_verdict(
+    assert_interpreted_verdict(
         "interval-domain function in a stored set",
         &spec(
             "VARIABLES f\nInit == f = {[i \\in 2..1 |-> 0]}\nNext == f' = f\nInv == \\A x \\in f : x \\notin [a: {0}]",
         ),
         CFG,
-        &[],
-        Verdict::Refused,
+        Verdict::ErrorTrace(75, "f", &["{<<>>}"]),
     );
 }
 
 /// Copying an interval-domain function one variable further per step reaches the invariant
-/// only after four passes have each found a new form. TLC 2.19 stops with exit 76 after 5
+/// only after four passes have each found a new form. TLC stops with exit 76 after 5
 /// generated states (9 for eight links); the copies hold `<<>>` or the interval form by step,
-/// so the check is refused, and never passes on a model staged before the forms settle
+/// which the interpreter follows and the compiled searches decline, and none passes on a model
+/// staged before the forms settle
 #[test]
 fn a_copy_chain_settles_before_a_model_is_returned() {
-    for links in [4usize, 8] {
+    for (links, steps) in [
+        (4usize, &["0", "1", "2", "3", "4"][..]),
+        (8, &["0", "1", "2", "3", "4", "5", "6", "7", "8"]),
+    ] {
         let vars: Vec<String> = (0..=links).map(|i| format!("v{i}")).collect();
         let init: Vec<String> = std::iter::once("v0 = [i \\in 2..1 |-> 0]".to_string())
             .chain(vars[1..].iter().map(|v| format!("{v} = <<>>")))
@@ -73,20 +82,19 @@ fn a_copy_chain_settles_before_a_model_is_returned() {
             init.join(" /\\ "),
             next.join(" /\\ "),
         );
-        assert_verdict(
+        assert_interpreted_verdict(
             &format!("{links}-link copy chain"),
             &spec(&body),
             CFG,
-            &[],
-            Verdict::Refused,
+            Verdict::ErrorTrace(76, "step", steps),
         );
     }
 }
 
-/// Where every value stored at a place has one form, its reads keep it: TLC 2.19 passes the
+/// Where every value stored at a place has one form, its reads keep it: TLC passes the
 /// listed `DOMAIN` of a named or stored `[i \in {} |-> 0]` (2 distinct, 3 generated with `x`,
 /// 1 and 2 with `v`), and stops with exit 75 on an interval-domain function stored as a
-/// record's field
+/// record's field, which only the interpreter answers
 #[test]
 fn a_form_stored_alone_is_read_back() {
     assert_verdict(
@@ -107,14 +115,13 @@ fn a_form_stored_alone_is_read_back() {
         &[],
         Verdict::Ok(1, 2),
     );
-    assert_verdict(
+    assert_interpreted_verdict(
         "interval-domain function under a string key",
         &spec(
             "VARIABLE f\nInit == f = [k \\in {\"a\", \"b\"} |-> [i \\in 2..1 |-> 0]]\nNext == f' = f\nInv == f[\"a\"] \\notin [a: {0}]",
         ),
         CFG,
-        &[],
-        Verdict::Refused,
+        Verdict::ErrorTrace(75, "f", &["[a |-> <<>>, b |-> <<>>]"]),
     );
 }
 
@@ -122,7 +129,8 @@ fn a_form_stored_alone_is_read_back() {
 /// constructors, empty-domain function sets, and `<<>> @@ <<>>` (each confirmed against TLC):
 /// `Permutations({})`, `[i, j \in 2..1 |-> i]`, `[{} -> {0}]`, and `<<>> @@ <<>>` build listed
 /// `FcnRcdValue`s (exit 0, 2 distinct, 3 generated), whereas `[<<i, j>> \in (2..1) |-> i]` and
-/// `[2..1 -> {0}]` keep an `IntervalValue` domain so `toRcd()` stops with exit 75
+/// `[2..1 -> {0}]` keep an `IntervalValue` domain so `toRcd()` stops with exit 75, which the
+/// interpreter gives and the compiled searches decline
 #[test]
 fn empty_function_domain_provenance_matches_tlc() {
     let model = |expr: &str| {
@@ -139,7 +147,7 @@ fn empty_function_domain_provenance_matches_tlc() {
         (
             "forms_domain_of_function_tuple_bound",
             "DOMAIN [<<i, j>> \\in (2..1) |-> i]",
-            Verdict::Refused,
+            FIRST,
         ),
         (
             "forms_domain_of_function_multi_bound",
@@ -154,7 +162,7 @@ fn empty_function_domain_provenance_matches_tlc() {
         (
             "forms_domain_of_empty_funcset_interval",
             "DOMAIN (CHOOSE f \\in [2..1 -> {0}]: TRUE)",
-            Verdict::Refused,
+            FIRST,
         ),
         (
             "forms_domain_of_empty_atat",
@@ -162,15 +170,15 @@ fn empty_function_domain_provenance_matches_tlc() {
             Verdict::Ok(2, 3),
         ),
     ] {
-        assert_verdict(what, &model(expr), CFG, &[], want);
+        assert_form(what, &model(expr), want);
     }
 }
 
 /// `\cap` and `\` keep the form of the empty function the set they keep members of holds:
 /// `[{} -> {0}]`'s and `[i \in {} |-> 0]`'s have a listed domain (exit 0, 2 distinct, 3
 /// generated), while `[1..0 -> {0}]`'s and `<<>>` have an interval one whose `toRcd()` stops
-/// TLC (exit 75, trace `x = 0`). A second `\cap` or `\` keeps the form the first one kept.
-/// Each confirmed with TLC 2026.11.28
+/// TLC (exit 75, trace `x = 0`), which only the interpreter answers. A second `\cap` or `\`
+/// keeps the form the first one kept
 #[test]
 fn intersection_and_difference_keep_the_empty_function_form() {
     let model = |set: &str| {
@@ -194,20 +202,12 @@ fn intersection_and_difference_keep_the_empty_function_form() {
             r"[{} -> {0}] \ {<<1>>}",
             Verdict::Ok(2, 3),
         ),
-        (
-            "cap_interval_form",
-            r"[1..0 -> {0}] \cap {<<>>}",
-            Verdict::Refused,
-        ),
-        (
-            "diff_interval_form",
-            r"[1..0 -> {0}] \ {<<1>>}",
-            Verdict::Refused,
-        ),
+        ("cap_interval_form", r"[1..0 -> {0}] \cap {<<>>}", FIRST),
+        ("diff_interval_form", r"[1..0 -> {0}] \ {<<1>>}", FIRST),
         (
             "cap_keeps_the_listed_right_members",
             r"[{} -> {0}] \cap {<<>>}",
-            Verdict::Refused,
+            FIRST,
         ),
         (
             "cap_twice_keeps_the_listed_form",
@@ -227,16 +227,22 @@ fn intersection_and_difference_keep_the_empty_function_form() {
         (
             "diff_twice_keeps_the_interval_form",
             r"([1..0 -> {0}] \ {<<1>>}) \ {<<1>>}",
-            Verdict::Refused,
+            FIRST,
         ),
     ] {
-        assert_verdict(
-            what,
-            &model(set),
-            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n",
-            &[],
-            want,
-        );
+        assert_form(what, &model(set), want);
+    }
+}
+
+/// An error on the initial state `x = 0`
+const FIRST: Verdict = Verdict::ErrorTrace(75, "x", &["0"]);
+
+/// Every run passes, or TLC's stop converting an interval-domain function, which only the
+/// interpreter gives
+fn assert_form(what: &str, tla: &str, want: Verdict) {
+    match want {
+        Verdict::Ok(..) => assert_verdict(what, tla, CFG, &[], want),
+        _ => assert_interpreted_verdict(what, tla, CFG, want),
     }
 }
 
@@ -244,10 +250,9 @@ fn intersection_and_difference_keep_the_empty_function_form() {
 #[derive(Clone, Copy)]
 enum FormResult {
     Pass,
-    /// TLC raises exit 75 on the first tuple lookup. Only the interpreter retains its form
-    TupleKey,
-    /// TLC raises exit 75 converting an interval-domain function. Neither tier can answer
-    Interval,
+    /// TLC raises exit 75 looking up a tuple's key or converting an interval-domain function.
+    /// Only the interpreter retains the form
+    Stops,
     /// TLC raises exit 75 choosing from an empty difference
     EmptyChoice,
 }
@@ -264,8 +269,8 @@ fn check_form(body: &str, expected: FormResult) {
             let at = format!("{body} on {backend} {mode:?}");
             let want = match expected {
                 FormResult::Pass => Tlc::Passed((2, 3, 2)),
-                FormResult::TupleKey if backend == AUTO_COLD && mode.is_empty() => Tlc::Evaluation,
-                FormResult::TupleKey | FormResult::Interval => Tlc::Unsupported,
+                FormResult::Stops if backend == AUTO_COLD && mode.is_empty() => Tlc::Evaluation,
+                FormResult::Stops => Tlc::Unsupported,
                 FormResult::EmptyChoice => Tlc::Evaluation,
             };
             let (code, report) = check(&spec, &cfg, backend, &mode);
@@ -286,39 +291,36 @@ fn check_form(body: &str, expected: FormResult) {
 
 #[test]
 fn except_selects_from_the_result_of_earlier_updates() {
-    use FormResult::{Interval, Pass, TupleKey};
+    use FormResult::{Pass, Stops};
     for (inv, expected) in [
         (
             r#"[<<[i \in {} |-> x]>> EXCEPT ![1] = <<>>, ![1]["a"] = x] = << <<>> >>"#,
-            TupleKey,
+            Stops,
         ),
         (
             r#"[<<[i \in {} |-> x]>> EXCEPT ![1]["a"] = x] = << <<>> >>"#,
             Pass,
         ),
-        (
-            r#"[<< <<>> >> EXCEPT ![1]["a"] = x] = << <<>> >>"#,
-            TupleKey,
-        ),
+        (r#"[<< <<>> >> EXCEPT ![1]["a"] = x] = << <<>> >>"#, Stops),
         (
             r#"[[a |-> [i \in {} |-> x]] EXCEPT !.a = <<>>, !.a["a"] = x] = [a |-> <<>>]"#,
-            TupleKey,
+            Stops,
         ),
         (
             r#"[[j \in {1} |-> [i \in {} |-> x]] EXCEPT ![1] = <<>>, ![1]["a"] = x] = << <<>> >>"#,
-            TupleKey,
+            Stops,
         ),
         (
             r#"[<< <<[i \in {} |-> x]>> >> EXCEPT ![1] = << <<>> >>, ![1][1]["a"] = x] = << << <<>> >> >>"#,
-            TupleKey,
+            Stops,
         ),
         (
             r#"[[<<[i \in {} |-> x]>> EXCEPT ![1] = <<>>] EXCEPT ![1]["a"] = x] = << <<>> >>"#,
-            TupleKey,
+            Stops,
         ),
         (
             r#"[<<[i \in {} |-> x]>> EXCEPT ![1] = <<>>, ![1] = [@ EXCEPT !["a"] = x]] = << <<>> >>"#,
-            TupleKey,
+            Stops,
         ),
         (
             r#"[<<[i \in {} |-> x]>> EXCEPT ![1] = [@ EXCEPT !["a"] = x]] = << <<>> >>"#,
@@ -326,15 +328,15 @@ fn except_selects_from_the_result_of_earlier_updates() {
         ),
         (
             r"[<<{}>> EXCEPT ![1] = 1..0, ![1] = [i \in @ |-> x]][1] \notin [a: {0}]",
-            Interval,
+            Stops,
         ),
         (
             r"[[a |-> [i \in {} |-> x]] EXCEPT !.a = <<>>, !.a = [i \in DOMAIN @ |-> x]].a \notin [a: {0}]",
-            Interval,
+            Stops,
         ),
         (
             r"[i \in (<<DOMAIN <<>> >>)[1] |-> x] \notin [a: {0}]",
-            Interval,
+            Stops,
         ),
     ] {
         check_form(
@@ -346,7 +348,7 @@ fn except_selects_from_the_result_of_earlier_updates() {
 
 #[test]
 fn stored_forms_follow_all_arguments_and_domains() {
-    use FormResult::{Interval, Pass, TupleKey};
+    use FormResult::{Pass, Stops};
 
     let choose = r"t = (CHOOSE f \in (S \cap {[i \in 1..0 |-> 0]}) : TRUE)";
     let from_domain = r"t = (CHOOSE f \in [DOMAIN S -> {0}] : TRUE)";
@@ -359,27 +361,27 @@ fn stored_forms_follow_all_arguments_and_domains() {
     let domain = r"[i \in t |-> x] \notin [a: {0}]";
     let update = r#"[t EXCEPT !["a"] = x] = <<>>"#;
     for (selection, argument, inv, expected) in [
-        (choose, lazy, converts, Interval),
+        (choose, lazy, converts, Stops),
         (choose, listed, converts, Pass),
         (
             r"t \in (S \cap {[i \in 1..0 |-> 0]})",
             lazy,
             converts,
-            Interval,
+            Stops,
         ),
         (
             r"t = (CHOOSE f \in ((DOMAIN S) \cap {[i \in 1..0 |-> 0]}) : TRUE)",
             r"[j \in [{} -> {0}] |-> 0]",
             converts,
-            Interval,
+            Stops,
         ),
-        ("t = DOMAIN S", "<<>>", domain, Interval),
+        ("t = DOMAIN S", "<<>>", domain, Stops),
         ("t = DOMAIN S", function, domain, Pass),
-        (from_domain, "<<>>", converts, Interval),
+        (from_domain, "<<>>", converts, Stops),
         (from_domain, function, converts, Pass),
-        (from_set, "1..0", converts, Interval),
+        (from_set, "1..0", converts, Stops),
         (from_set, "{}", converts, Pass),
-        (tuple, lazy, update, TupleKey),
+        (tuple, lazy, update, Stops),
         (tuple, listed, update, Pass),
     ] {
         check_form(
@@ -404,10 +406,10 @@ Init == x = 0 /\ Pass({lazy})
 Next == x' = 1 /\ UNCHANGED t
 Inv == {converts}"
         ),
-        Interval,
+        Stops,
     );
 
-    for (set, expected) in [(lazy, Interval), (listed, Pass)] {
+    for (set, expected) in [(lazy, Stops), (listed, Pass)] {
         check_form(
             &format!(
                 r"VARIABLES x, s, t
@@ -422,23 +424,20 @@ Inv == {converts}"
 
 #[test]
 fn stored_intersections_and_differences_keep_the_enumerated_members() {
-    use FormResult::{EmptyChoice, Interval, Pass};
+    use FormResult::{EmptyChoice, Pass, Stops};
     for (set, expected) in [
-        (r"[{} -> {0}] \cap {[i \in 1..0 |-> 0]}", Interval),
-        (r"{[i \in 1..0 |-> 0]} \cap [{} -> {0}]", Interval),
+        (r"[{} -> {0}] \cap {[i \in 1..0 |-> 0]}", Stops),
+        (r"{[i \in 1..0 |-> 0]} \cap [{} -> {0}]", Stops),
         (r"[1..0 -> {0}] \cap {[i \in {} |-> 0]}", Pass),
         (r"{[i \in {} |-> 0]} \cap {[i \in 1..0 |-> 0]}", Pass),
-        (r"{[i \in 1..0 |-> 0]} \cap {[i \in {} |-> 0]}", Interval),
+        (r"{[i \in 1..0 |-> 0]} \cap {[i \in {} |-> 0]}", Stops),
         (r"[{} -> {0}] \cap [1..0 -> {0}]", Pass),
-        (r"[1..0 -> {0}] \cap [{} -> {0}]", Interval),
-        (
-            r"((<<[{} -> {0}]>>)[1]) \cap {[i \in 1..0 |-> 0]}",
-            Interval,
-        ),
+        (r"[1..0 -> {0}] \cap [{} -> {0}]", Stops),
+        (r"((<<[{} -> {0}]>>)[1]) \cap {[i \in 1..0 |-> 0]}", Stops),
         (r"[{} -> {0}] \ {[i \in 1..0 |-> 0]}", EmptyChoice),
         (r"{[i \in 1..0 |-> 0]} \ [{} -> {0}]", EmptyChoice),
         (r"[{} -> {0}] \ {<<1>>}", Pass),
-        (r"{[i \in 1..0 |-> 0]} \ {<<1>>}", Interval),
+        (r"{[i \in 1..0 |-> 0]} \ {<<1>>}", Stops),
     ] {
         check_form(
             &format!(
@@ -452,6 +451,6 @@ fn stored_intersections_and_differences_keep_the_enumerated_members() {
 Init == x = 0 /\ s = ((SUBSET {}) \cap {1..0})
 Next == x' = 1 /\ UNCHANGED s
 Inv == [i \in (CHOOSE d \in s : x = x) |-> x] \notin [a: {0}]",
-        Interval,
+        Stops,
     );
 }
