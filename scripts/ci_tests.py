@@ -3,7 +3,9 @@
 
 The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
 
-  crates             cargo test for every workspace crate but warpspec, doc tests included
+  crates             cargo test, doc tests included, for every workspace crate but warpspec
+                     and those CRATE_JOBS runs, so a new crate joins it
+  crates-gen         the same for warpspec-gen, which takes as long as the others together
   cli K/4            the Kth quarter of warpspec's unsharded CPU integration suites, whole
                      suites balanced by recorded duration; the first runs the unit tests too
   widen, cache_eviction  paired CLI suites, each with its own cache
@@ -63,6 +65,10 @@ ALL_SHARDED = {**SHARDED, **RELEASE_ONLY_SHARDED}
 # jobs the suites outside every other group share. One job running them all ran past 90
 # minutes on hosted runners
 CLI_SHARDS = 4
+
+# library crates whose tests run in their own job; `crates` runs every other one. One job running
+# them all ran past 60 minutes on hosted runners, 38 of them in warpspec-gen
+CRATE_JOBS = {"crates-gen": ("warpspec-gen",)}
 
 # Windows splits tlc independently of the Linux cli jobs
 WINDOWS_TLC_SHARDS = 6
@@ -174,6 +180,9 @@ def validate_groups():
     if separate_overlap:
         fail("suites in both sharded groups and CLI_JOBS: "
              + ", ".join(sorted(separate_overlap)))
+    crates = [crate for group in CRATE_JOBS.values() for crate in group]
+    if len(set(crates)) != len(crates) or "warpspec" in crates:
+        fail(f"CRATE_JOBS must name library crates once each, not {', '.join(crates)}")
     for suite, n in [*SHARDED_PARTS.values(), ("cli", CLI_SHARDS)]:
         if n < 1:
             fail(f"{suite} must have at least 1 shard, not {n}")
@@ -240,9 +249,10 @@ def matrix(include_soundness=False, soundness_only=False, ids=""):
     parts = []
     if not soundness_only:
         # each cache key is saved by one job only; the shards and separate CLI suites
-        # restore what the first `cli` shard saves
-        parts.append({"name": "crates", "part": "crates", "shard": "",
-                      "cache": "crates", "save": True})
+        # restore what the first `cli` shard saves, and the crate jobs what `crates` saves
+        for part in ["crates", *CRATE_JOBS]:
+            parts.append({"name": part, "part": part, "shard": "",
+                          "cache": "crates", "save": part == "crates"})
         for k in range(1, CLI_SHARDS + 1):
             shard = f"{k}/{CLI_SHARDS}"
             parts.append({"name": f"cli {shard}", "part": "cli", "shard": shard,
@@ -465,7 +475,12 @@ def run(part, shard, extra):
         check_shard_args(extra)
         run_fixed("tlc", WINDOWS_TLC_SMOKE, extra)
     elif part == "crates":
-        cargo("test", "--locked", "--workspace", "--exclude", "warpspec", *tail)
+        elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
+        cargo("test", "--locked", "--workspace",
+              *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail)
+    elif part in CRATE_JOBS:
+        cargo("test", "--locked", *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)),
+              *tail)
     elif part in CLI_JOBS:
         cli_suites()
         root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")

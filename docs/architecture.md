@@ -1308,7 +1308,7 @@ Both commands use this rule. With both `VIEW` and active `SYMMETRY`, removing sy
 
 Every pull request to `master`, merge group and push to `master` runs `.github/workflows/ci.yml` on Linux. CI checks formatting, Clippy with warnings denied and the lockfiles for the workspace, `xtask/` and the standalone host crate.
 
-`scripts/ci_tests.py` plans parallel jobs for the crates, the CLI and `xtask/`. The Linux `cache_eviction` + `upgrade` and `widen` + `cross_product` pairs each run in their own job. Linux splits `tests/check.rs` across eight timing-weighted jobs and `tests/tlc.rs` across three. Each test belongs to exactly one shard of its suite. A shard fails if libtest runs a different set of tests.
+`scripts/ci_tests.py` plans parallel jobs for the crates, the CLI and `xtask/`. `warpspec-gen` has its own job, and `crates` runs every other library crate. The Linux `cache_eviction` + `upgrade` and `widen` + `cross_product` pairs each run in their own job. Linux splits `tests/check.rs` across eight timing-weighted jobs and `tests/tlc.rs` across three. Each test belongs to exactly one shard of its suite. A shard fails if libtest runs a different set of tests.
 
 The syntax tests use pinned versions of tlaplus/Examples, CommunityModules and the TLAPS library. The `xtask` job skips the two suites that need TLC, `trace_validate` and `fuzz_diff`. The host runs its unit tests and chaos-sizing suite in a release build. Pull requests and merge groups plan affected audit workers in `audit-plan` and run fast soundness tests plus the affected audit modules across those workers. The nightly run checks all 18 soundness shards and runs differential fuzzing.
 
