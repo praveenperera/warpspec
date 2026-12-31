@@ -1658,6 +1658,29 @@ impl<'a> Prod<'a> {
         }
     }
 
+    fn fairness(&self, b: &mut Body, f: Reg, disc: Reg, prune: Reg) {
+        for (j, fair) in self.live.fair.iter().enumerate() {
+            let open = eq32(b, disc, 0);
+            when(b, open, |b| {
+                let taken = flag(b, f, self.fb(j, 2));
+                unless(b, taken, |b| {
+                    if fair.strong {
+                        let enabled = flag(b, f, self.fb(j, 0));
+                        let fb = self.fb(j, 3);
+                        when(b, enabled, |b| {
+                            set_flag(b, f, fb);
+                            mov(b, prune, 1u64);
+                        });
+                    } else {
+                        // A is enabled throughout and never taken: no cycle here is fair
+                        let disabled = flag(b, f, self.fb(j, 1));
+                        unless(b, disabled, |b| mov(b, disc, 1u64));
+                    }
+                });
+            });
+        }
+    }
+
     fn verdict(&self, b: &mut Body, p: &Pp, row: &Row) {
         let comp = Self::at(b, p.comp, row);
         for q in 0..self.k {
@@ -1676,26 +1699,7 @@ impl<'a> Prod<'a> {
                 }
                 let disc = b.selp(It::U32, 1u64, 0u64, discard);
                 let prune = b.imm(Class::B32, 0);
-                for (j, fair) in self.live.fair.iter().enumerate() {
-                    let open = eq32(b, disc, 0);
-                    when(b, open, |b| {
-                        let taken = flag(b, f, self.fb(j, 2));
-                        unless(b, taken, |b| {
-                            if fair.strong {
-                                let enabled = flag(b, f, self.fb(j, 0));
-                                let fb = self.fb(j, 3);
-                                when(b, enabled, |b| {
-                                    set_flag(b, f, fb);
-                                    mov(b, prune, 1u64);
-                                });
-                            } else {
-                                // A is enabled throughout and never taken: no cycle here is fair
-                                let disabled = flag(b, f, self.fb(j, 1));
-                                unless(b, disabled, |b| mov(b, disc, 1u64));
-                            }
-                        });
-                    });
-                }
+                self.fairness(b, f, disc, prune);
                 let discarded = ne32(b, disc, 0);
                 if_else(
                     b,

@@ -591,6 +591,17 @@ fn plain_bfs_frontier_overflow_restarts_with_larger_frontier() {
     assert_eq!(out.frontier_restarts[0][1], 32);
     assert_eq!(out.frontier, 64);
 
+    let mut ordered = meta.clone();
+    ordered.symmetry = true;
+    let restarted = run_plain(&dev, &ordered, &cfg, Instant::now()).unwrap();
+    assert_eq!(restarted.stop, None);
+    assert_eq!(restarted.frontier_restarts.len(), 1);
+    assert_eq!(restarted.totals.init, 1);
+    assert_eq!(restarted.totals.distinct, 21);
+    assert_eq!(restarted.totals.gen_all, 41);
+    assert_eq!(restarted.totals.widest, 20);
+    assert_eq!(restarted.totals.depth, 2);
+
     // With frontier=4, front_at(4, 64)=1, so level 0 proactively grows the frontier in place.
     let proactive = PlainConfig { frontier: 4, ..cfg };
     let out2 = run_plain(&dev, &meta, &proactive, Instant::now()).unwrap();
@@ -2646,17 +2657,19 @@ impl LiveDevice for MockLiveModel {
                             if r == NONE || !self.step_ok(q as usize, e) {
                                 continue;
                             }
-                            for &q2 in &chk.nodes[q as usize].succ {
-                                let v = (t * k + q2) as usize;
-                                if self.comp[v] == r && self.state_ok(q2 as usize, t) {
-                                    let base = (r * fw) as usize;
-                                    self.flags[base] |= 1 << F_CYCLIC;
-                                    for (j, f) in fair.iter().enumerate() {
-                                        if (eb >> f.step) & 1 != 0 {
-                                            let b = fair_bit(n_acc, j as u32, 2);
-                                            self.flags[base + (b / 32) as usize] |= 1 << (b % 32);
-                                        }
-                                    }
+                            let internal = chk.nodes[q as usize].succ.iter().any(|&q2| {
+                                self.comp[(t * k + q2) as usize] == r
+                                    && self.state_ok(q2 as usize, t)
+                            });
+                            if !internal {
+                                continue;
+                            }
+                            let base = (r * fw) as usize;
+                            self.flags[base] |= 1 << F_CYCLIC;
+                            for (j, f) in fair.iter().enumerate() {
+                                if (eb >> f.step) & 1 != 0 {
+                                    let b = fair_bit(n_acc, j as u32, 2);
+                                    self.flags[base + (b / 32) as usize] |= 1 << (b % 32);
                                 }
                             }
                         }
@@ -2685,14 +2698,15 @@ impl LiveDevice for MockLiveModel {
                                 let taken = flag(fair_bit(n_acc, j as u32, 2));
                                 let en = flag(fair_bit(n_acc, j as u32, 0));
                                 let dis = flag(fair_bit(n_acc, j as u32, 1));
-                                if !taken {
-                                    if f.strong && en {
-                                        bad_sf = true;
-                                        let b = fair_bit(n_acc, j as u32, 3);
-                                        self.flags[base + (b / 32) as usize] |= 1 << (b % 32);
-                                    } else if !f.strong && !dis {
-                                        bad_wf = true;
-                                    }
+                                if taken {
+                                    continue;
+                                }
+                                if f.strong && en {
+                                    bad_sf = true;
+                                    let b = fair_bit(n_acc, j as u32, 3);
+                                    self.flags[base + (b / 32) as usize] |= 1 << (b % 32);
+                                } else if !f.strong && !dis {
+                                    bad_wf = true;
                                 }
                             }
                             if !bad_sf && !bad_wf {

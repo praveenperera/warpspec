@@ -873,161 +873,28 @@ fn run_plain_ordered<D: BfsDevice>(
     let mut frontier_grows = Vec::new();
     let mut frontier_restarts = Vec::new();
 
-    #[allow(clippy::too_many_arguments)]
-    let finish = |dev: &D,
-                  totals: Totals,
-                  err: u64,
-                  inv: u32,
-                  override_stop: Option<Stop>,
-                  slots: u64,
-                  frontier: u64,
-                  gpu_s: f64,
-                  per_level: Vec<Value>,
-                  table_grows: Vec<Value>,
-                  frontier_grows: Vec<Value>,
-                  frontier_restarts: Vec<Value>|
-     -> Result<PlainOutcome, D::Error> {
-        let stop = match override_stop {
-            Some(s) => Some(s),
-            None if err == 0 => None,
-            None => Some(level_stop(
-                meta,
-                totals.depth,
-                Stop::new(err, inv),
-                |init| dev.eval_init(init),
-            )?),
-        };
-        Ok(PlainOutcome {
-            totals,
-            stop,
-            device: device.clone(),
-            setup_s,
-            seconds: start.elapsed().as_secs_f64(),
-            gpu_s,
-            slots,
-            frontier,
-            per_level,
-            table_grows,
-            frontier_grows,
-            frontier_restarts,
-        })
-    };
-
-    'restart: loop {
-        // ---- Level 0: ordered Init seeding ----
-        let (
-            init_distinct,
-            mut gen_all,
-            mut gen_in,
-            mut distinct,
-            mut depth,
-            mut widest,
-            mut cur_n,
-        ) = loop {
-            let cur_grow_at = grow_at_load(slots, max_slots, cfg.grow_load);
-            let cur_front_at = front_at(frontier, max_frontier);
-            let t_seed = Instant::now();
-            let cb = dev.submit_batch(&state, 0, 1, n_init, true, cur_grow_at, cur_front_at)?;
-            gpu_s += dev.wait_batch(cb)?;
-            let c = dev.read_control(&state)?;
-            let st = dev.read_stats(&state)?;
-            if cfg.levels && cfg.log_post_level {
-                let ms = t_seed.elapsed().as_secs_f64() * 1e3;
-                eprintln!("level {} states {} ms {ms:.3}", c.depth, c.n);
-                per_level.push(json!([c.depth, c.n, ms]));
-            }
-            if init_only && st.err == 0 {
-                let tot = Totals {
-                    init: c.n,
-                    gen_all: st.gen_all.saturating_add(meta.init_generated),
-                    gen_in: st.gen_in,
-                    distinct: st.added,
-                    depth: c.depth,
-                    widest: c.widest,
-                };
-                let cut = InitCutoff {
-                    generated: meta.init_generated,
-                    distinct: st.added,
-                };
-                return finish(
-                    dev,
-                    tot,
-                    0,
-                    0,
-                    Some(Stop::init_view(cut)),
-                    slots,
-                    frontier,
-                    gpu_s,
-                    per_level,
-                    table_grows,
-                    frontier_grows,
-                    frontier_restarts,
-                );
-            }
-            let action = retry(st.err, (slots, max_slots), (frontier, max_frontier));
-            if action == Next::Restart {
-                let from = frontier;
-                let to = grown_frontier(from, max_frontier);
-                let t_grow = Instant::now();
-                drop(state);
-                let fit = first_fit(growth_sizes(from, to), |f| {
-                    match dev.init_state(slots, f, meta) {
-                        Ok(s) => Ok(Some(s)),
-                        Err(e) if D::is_capacity_error(&e) => Ok(None),
-                        Err(e) => Err(e),
-                    }
-                })?;
-                let Some((f, fresh)) = fit else {
-                    let tot = Totals {
-                        init: c.n,
-                        gen_all: st.gen_all.saturating_add(meta.init_generated),
-                        gen_in: st.gen_in,
-                        distinct: st.added,
-                        depth: c.depth,
-                        widest: c.widest,
-                    };
-                    return finish(
-                        dev,
-                        tot,
-                        st.err,
-                        st.inv,
-                        None,
-                        slots,
-                        frontier,
-                        gpu_s,
-                        per_level,
-                        table_grows,
-                        frontier_grows,
-                        frontier_restarts,
-                    );
-                };
-                state = fresh;
-                frontier = f;
-                frontier_restarts.push(json!([from, f, t_grow.elapsed().as_secs_f64() * 1e3]));
-                continue 'restart;
-            }
-            if action == Next::Refill {
-                let t_grow = Instant::now();
-                let was = slots;
-                let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                if let Some((to, g_s)) = dev.grow_table(&mut state, target, st.added)? {
-                    gpu_s += g_s;
-                    slots = to;
-                    record_table_grow(
-                        &mut table_grows,
-                        was,
-                        slots,
-                        t_grow.elapsed().as_secs_f64() * 1e3,
-                        true,
-                        cfg.log2_grows,
-                    );
-                    dev.resume(&mut state, &c, true)?;
-                    continue;
+    enum Ordered {
+        Seed,
+        Expand { totals: Totals, parents: u64 },
+    }
+    let mut phase = Ordered::Seed;
+    let (totals, stop) = loop {
+        let (totals, err, inv) = match phase {
+            Ordered::Seed => {
+                let cur_grow_at = grow_at_load(slots, max_slots, cfg.grow_load);
+                let cur_front_at = front_at(frontier, max_frontier);
+                let t_seed = Instant::now();
+                let cb = dev.submit_batch(&state, 0, 1, n_init, true, cur_grow_at, cur_front_at)?;
+                gpu_s += dev.wait_batch(cb)?;
+                let c = dev.read_control(&state)?;
+                let st = dev.read_stats(&state)?;
+                if cfg.levels && cfg.log_post_level {
+                    let ms = t_seed.elapsed().as_secs_f64() * 1e3;
+                    eprintln!("level {} states {} ms {ms:.3}", c.depth, c.n);
+                    per_level.push(json!([c.depth, c.n, ms]));
                 }
-                max_slots = slots;
-            }
-            if st.err != 0 || c.n == 0 {
-                let tot = Totals {
+
+                let totals = Totals {
                     init: c.n,
                     gen_all: st.gen_all.saturating_add(meta.init_generated),
                     gen_in: st.gen_in,
@@ -1035,104 +902,121 @@ fn run_plain_ordered<D: BfsDevice>(
                     depth: c.depth,
                     widest: c.widest,
                 };
-                return finish(
-                    dev,
-                    tot,
-                    st.err,
-                    st.inv,
-                    None,
-                    slots,
-                    frontier,
-                    gpu_s,
-                    per_level,
-                    table_grows,
-                    frontier_grows,
-                    frontier_restarts,
-                );
-            }
-            break (c.n, st.gen_all, st.gen_in, st.added, c.depth, c.widest, c.n);
-        };
-
-        let mut cur_idx = (depth % 2) as usize;
-        // Proactive table/frontier growth right after seeding if Init already crossed thresholds.
-        {
-            let t_grow = Instant::now();
-            let was = (slots, frontier);
-            if distinct >= grow_at_load(slots, max_slots, cfg.grow_load) {
-                let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                match dev.grow_table(&mut state, target, distinct)? {
-                    Some((to, g_s)) => {
+                if init_only && st.err == 0 {
+                    let cut = InitCutoff {
+                        generated: meta.init_generated,
+                        distinct: st.added,
+                    };
+                    break (totals, Some(Stop::init_view(cut)));
+                }
+                let action = retry(st.err, (slots, max_slots), (frontier, max_frontier));
+                if action == Next::Refill {
+                    let t_grow = Instant::now();
+                    let was = slots;
+                    let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
+                    if let Some((to, g_s)) = dev.grow_table(&mut state, target, st.added)? {
                         gpu_s += g_s;
                         slots = to;
+                        record_table_grow(
+                            &mut table_grows,
+                            was,
+                            slots,
+                            t_grow.elapsed().as_secs_f64() * 1e3,
+                            true,
+                            cfg.log2_grows,
+                        );
+                        dev.resume(&mut state, &c, true)?;
+                        continue;
                     }
-                    None => max_slots = slots,
+                    max_slots = slots;
                 }
-            }
-            if cur_n >= front_at(frontier, max_frontier) {
-                let target = grown_frontier(frontier, max_frontier);
-                match dev.grow_frontier(&mut state, target, cur_idx, cur_n)? {
-                    Some(to) => frontier = to,
-                    None => max_frontier = frontier,
-                }
-            }
-            let ms = t_grow.elapsed().as_secs_f64() * 1e3;
-            if slots != was.0 {
-                record_table_grow(&mut table_grows, was.0, slots, ms, false, cfg.log2_grows);
-            }
-            if frontier != was.1 {
-                frontier_grows.push(json!([was.1, frontier, ms]));
-            }
-        }
 
-        // ---- Levels 1, 2, ...: ordered span expand + winner selection + commit ----
-        loop {
-            if let Some(hook) = cfg.progress {
-                hook(
+                if st.err == 0 && c.n != 0 {
+                    phase = Ordered::Expand {
+                        totals,
+                        parents: c.n,
+                    };
+                    continue;
+                }
+                (totals, st.err, st.inv)
+            }
+            Ordered::Expand {
+                totals,
+                parents: cur_n,
+            } => {
+                let Totals {
+                    init,
+                    mut gen_all,
+                    mut gen_in,
+                    mut distinct,
                     depth,
-                    gen_all.saturating_add(meta.init_generated),
-                    distinct,
-                    cur_n,
-                );
-            }
-            let t_level = Instant::now();
-            let next_idx = 1 - cur_idx;
-            let mut next_offset = 0u64;
-            let mut level_err = 0u64;
-            let mut level_inv = 0u32;
+                    widest,
+                } = totals;
+                let cur_idx = (depth % 2) as usize;
+                let t_grow = Instant::now();
+                let was = (slots, frontier);
+                if distinct >= grow_at_load(slots, max_slots, cfg.grow_load) {
+                    let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
+                    match dev.grow_table(&mut state, target, distinct)? {
+                        Some((to, g_s)) => {
+                            gpu_s += g_s;
+                            slots = to;
+                        }
+                        None => max_slots = slots,
+                    }
+                }
+                if cur_n >= front_at(frontier, max_frontier) {
+                    let target = grown_frontier(frontier, max_frontier);
+                    match dev.grow_frontier(&mut state, target, cur_idx, cur_n)? {
+                        Some(to) => frontier = to,
+                        None => max_frontier = frontier,
+                    }
+                }
+                let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+                if slots != was.0 {
+                    record_table_grow(&mut table_grows, was.0, slots, ms, false, cfg.log2_grows);
+                }
+                if frontier != was.1 {
+                    frontier_grows.push(json!([was.1, frontier, ms]));
+                }
 
-            let mut a = 0u64;
-            let mut span = cur_n.min(u64::from(u32::MAX));
-            while a < cur_n {
-                let b = (a + span).min(cur_n);
-                let count = b - a;
-                let exp = dev.sym_expand_span(&mut state, cur_idx, a, count)?;
-                gpu_s += exp.gpu_s_nanos as f64 * 1e-9;
-                let cand_cap = dev.sym_cand_cap(&state);
-                let full = span_full(exp.err, exp.n_cand, cand_cap.min(u64::from(u32::MAX)));
-                if full != 0 {
-                    if count > 1 {
-                        // Candidate staging overflowed; retry a smaller span cleanly since
-                        // `sym_expand_span` did not mutate `table` or `next`.
+                if let Some(hook) = cfg.progress {
+                    hook(depth, gen_all, distinct, cur_n);
+                }
+                let t_level = Instant::now();
+                let next_idx = 1 - cur_idx;
+                let mut next_offset = 0u64;
+                let mut level_err = 0u64;
+                let mut level_inv = 0u32;
+
+                let mut a = 0u64;
+                let mut span = cur_n.min(u64::from(u32::MAX));
+                while a < cur_n {
+                    let b = (a + span).min(cur_n);
+                    let count = b - a;
+                    let exp = dev.sym_expand_span(&mut state, cur_idx, a, count)?;
+                    gpu_s += exp.gpu_s_nanos as f64 * 1e-9;
+                    let cand_cap = dev.sym_cand_cap(&state);
+                    let full = span_full(exp.err, exp.n_cand, cand_cap.min(u64::from(u32::MAX)));
+                    if full != 0 && count > 1 {
+                        // Staging has changed neither the table nor the frontier.
                         span = count / 2;
                         continue;
                     }
-                    // Single state overflowed the candidate staging buffer.
-                    // Under SYMMETRY or VIEW, never check invariants on dropped copies and never
-                    // let a spec error from this incomplete expansion mask the capacity overflow
-                    // (earlier completed spans' errors in `level_err` still precede it).
                     gen_all = gen_all.saturating_add(exp.gen_all);
                     gen_in = gen_in.saturating_add(exp.gen_in);
-                    level_err |= full;
-                    break;
-                }
-
-                gen_all = gen_all.saturating_add(exp.gen_all);
-                gen_in = gen_in.saturating_add(exp.gen_in);
-
-                if exp.n_cand > 0 {
-                    let (fps, keys) = dev.sym_read_candidates(&state, exp.n_cand)?;
-                    let winners = crate::symmetry::read_winners(exp.n_cand, &fps, &keys)
-                        .map_err(D::stopped_error)?;
+                    if full != 0 {
+                        // A partial expansion cannot establish a violation.
+                        level_err |= full;
+                        break;
+                    }
+                    let winners = if exp.n_cand == 0 {
+                        Vec::new()
+                    } else {
+                        let (fps, keys) = dev.sym_read_candidates(&state, exp.n_cand)?;
+                        crate::symmetry::read_winners(exp.n_cand, &fps, &keys)
+                            .map_err(D::stopped_error)?
+                    };
                     let n_win = winners.len() as u64;
                     if n_win > 0 {
                         // Proactively grow the table before committing if this batch would push
@@ -1177,32 +1061,30 @@ fn run_plain_ordered<D: BfsDevice>(
                             gpu_s += cm.gpu_s_nanos as f64 * 1e-9;
                             distinct += cm.added;
                             commit_inv = first_failure(commit_inv, cm.inv);
-                            if cm.err & ERR_TABLE_FULL != 0 && slots < max_slots {
-                                // Preserve any non-table-full faults (e.g. invariant or frontier
-                                // overflow) observed on the partial commit before retrying.
-                                commit_err |= cm.err & !ERR_TABLE_FULL;
-                                let t_grow = Instant::now();
-                                let was = slots;
-                                let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                                if let Some((to, g_s)) =
-                                    dev.grow_table(&mut state, target, distinct)?
-                                {
-                                    gpu_s += g_s;
-                                    slots = to;
-                                    record_table_grow(
-                                        &mut table_grows,
-                                        was,
-                                        slots,
-                                        t_grow.elapsed().as_secs_f64() * 1e3,
-                                        true,
-                                        cfg.log2_grows,
-                                    );
-                                    continue;
-                                }
-                                max_slots = slots;
+                            if cm.err & ERR_TABLE_FULL == 0 || slots >= max_slots {
+                                commit_err |= cm.err;
+                                break;
                             }
-                            commit_err |= cm.err;
-                            break;
+                            let t_grow = Instant::now();
+                            let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
+                            let Some((to, g_s)) = dev.grow_table(&mut state, target, distinct)?
+                            else {
+                                max_slots = slots;
+                                commit_err |= cm.err;
+                                break;
+                            };
+                            // Retrying repairs capacity only. Other errors still count.
+                            commit_err |= cm.err & !ERR_TABLE_FULL;
+                            record_table_grow(
+                                &mut table_grows,
+                                slots,
+                                to,
+                                t_grow.elapsed().as_secs_f64() * 1e3,
+                                true,
+                                cfg.log2_grows,
+                            );
+                            slots = to;
+                            gpu_s += g_s;
                         }
 
                         next_offset += n_win;
@@ -1211,17 +1093,16 @@ fn run_plain_ordered<D: BfsDevice>(
                         // equivalence class. If this span also had expansion-phase faults (e.g. a
                         // deadlock), we cannot order them against the partial commit's invariants,
                         // so report capacity alone.
-                        if commit_err & ERR_TABLE_FULL != 0 {
-                            if exp.err == 0 {
-                                level_err |= commit_err;
-                                level_inv = first_failure(level_inv, commit_inv);
-                            } else {
-                                level_err |= ERR_TABLE_FULL;
-                            }
+                        let full = commit_err & ERR_TABLE_FULL != 0;
+                        if full && exp.err != 0 {
+                            level_err |= ERR_TABLE_FULL;
                             break;
                         }
                         level_err |= commit_err;
                         level_inv = first_failure(level_inv, commit_inv);
+                        if full {
+                            break;
+                        }
                         if next_offset > frontier {
                             level_err |= ERR_FRONTIER_FULL;
                             level_err |= exp.err;
@@ -1229,154 +1110,92 @@ fn run_plain_ordered<D: BfsDevice>(
                             break;
                         }
                     }
-                }
-                level_err |= exp.err;
-                level_inv = first_failure(level_inv, exp.inv);
-                // spans are in parent order, so later capacity loss cannot invalidate a
-                // failure already found in a complete prefix
-                if matches!(
-                    LevelStop::try_from(Stop::new(level_err, level_inv)),
-                    Ok(LevelStop::Replay(_))
-                ) {
-                    break;
-                }
-                a = b;
-            }
-
-            if cfg.levels {
-                let ms = t_level.elapsed().as_secs_f64() * 1e3;
-                if cfg.log_post_level {
-                    eprintln!("level {} states {} ms {ms:.3}", depth + 1, next_offset);
-                    per_level.push(json!([depth + 1, next_offset, ms]));
-                } else {
-                    eprintln!("level {depth} states {cur_n} ms {ms:.3}");
-                    per_level.push(json!([depth, cur_n, ms]));
-                }
-            }
-
-            if level_err != 0 {
-                if retry(level_err, (slots, max_slots), (frontier, max_frontier)) == Next::Restart {
-                    let from = frontier;
-                    let to = grown_frontier(from, max_frontier);
-                    let t_grow = Instant::now();
-                    drop(state);
-                    let fit = first_fit(growth_sizes(from, to), |f| {
-                        match dev.init_state(slots, f, meta) {
-                            Ok(s) => Ok(Some(s)),
-                            Err(e) if D::is_capacity_error(&e) => Ok(None),
-                            Err(e) => Err(e),
-                        }
-                    })?;
-                    let Some((f, fresh)) = fit else {
-                        let tot = Totals {
-                            init: init_distinct,
-                            gen_all: gen_all.saturating_add(meta.init_generated),
-                            gen_in,
-                            distinct,
-                            depth,
-                            widest,
-                        };
-                        return finish(
-                            dev,
-                            tot,
-                            level_err,
-                            level_inv,
-                            None,
-                            slots,
-                            frontier,
-                            gpu_s,
-                            per_level,
-                            table_grows,
-                            frontier_grows,
-                            frontier_restarts,
-                        );
-                    };
-                    state = fresh;
-                    frontier = f;
-                    frontier_restarts.push(json!([from, f, t_grow.elapsed().as_secs_f64() * 1e3]));
-                    continue 'restart;
-                }
-                let tot = Totals {
-                    init: init_distinct,
-                    gen_all: gen_all.saturating_add(meta.init_generated),
-                    gen_in,
-                    distinct,
-                    depth,
-                    widest,
-                };
-                return finish(
-                    dev,
-                    tot,
-                    level_err,
-                    level_inv,
-                    None,
-                    slots,
-                    frontier,
-                    gpu_s,
-                    per_level,
-                    table_grows,
-                    frontier_grows,
-                    frontier_restarts,
-                );
-            }
-
-            if next_offset == 0 {
-                let tot = Totals {
-                    init: init_distinct,
-                    gen_all: gen_all.saturating_add(meta.init_generated),
-                    gen_in,
-                    distinct,
-                    depth,
-                    widest,
-                };
-                return finish(
-                    dev,
-                    tot,
-                    0,
-                    0,
-                    None,
-                    slots,
-                    frontier,
-                    gpu_s,
-                    per_level,
-                    table_grows,
-                    frontier_grows,
-                    frontier_restarts,
-                );
-            }
-
-            depth += 1;
-            widest = widest.max(next_offset);
-            cur_n = next_offset;
-            cur_idx = next_idx;
-
-            // Proactive frontier/table growth between levels.
-            let t_grow = Instant::now();
-            let was = (slots, frontier);
-            if distinct >= grow_at_load(slots, max_slots, cfg.grow_load) {
-                let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
-                match dev.grow_table(&mut state, target, distinct)? {
-                    Some((to, g_s)) => {
-                        gpu_s += g_s;
-                        slots = to;
+                    level_err |= exp.err;
+                    level_inv = first_failure(level_inv, exp.inv);
+                    // spans are in parent order, so later capacity loss cannot invalidate a
+                    // failure already found in a complete prefix
+                    if matches!(
+                        LevelStop::try_from(Stop::new(level_err, level_inv)),
+                        Ok(LevelStop::Replay(_))
+                    ) {
+                        break;
                     }
-                    None => max_slots = slots,
+                    a = b;
                 }
-            }
-            if cur_n >= front_at(frontier, max_frontier) {
-                let target = grown_frontier(frontier, max_frontier);
-                match dev.grow_frontier(&mut state, target, cur_idx, cur_n)? {
-                    Some(to) => frontier = to,
-                    None => max_frontier = frontier,
+
+                if cfg.levels {
+                    let ms = t_level.elapsed().as_secs_f64() * 1e3;
+                    if cfg.log_post_level {
+                        eprintln!("level {} states {} ms {ms:.3}", depth + 1, next_offset);
+                        per_level.push(json!([depth + 1, next_offset, ms]));
+                    } else {
+                        eprintln!("level {depth} states {cur_n} ms {ms:.3}");
+                        per_level.push(json!([depth, cur_n, ms]));
+                    }
                 }
+
+                let totals = Totals {
+                    init,
+                    gen_all,
+                    gen_in,
+                    distinct,
+                    depth,
+                    widest,
+                };
+                if level_err == 0 && next_offset != 0 {
+                    phase = Ordered::Expand {
+                        totals: Totals {
+                            depth: depth + 1,
+                            widest: widest.max(next_offset),
+                            ..totals
+                        },
+                        parents: next_offset,
+                    };
+                    continue;
+                }
+                (totals, level_err, level_inv)
             }
-            let ms = t_grow.elapsed().as_secs_f64() * 1e3;
-            if slots != was.0 {
-                record_table_grow(&mut table_grows, was.0, slots, ms, false, cfg.log2_grows);
-            }
-            if frontier != was.1 {
-                frontier_grows.push(json!([was.1, frontier, ms]));
+        };
+        if err == 0 {
+            break (totals, None);
+        }
+        if retry(err, (slots, max_slots), (frontier, max_frontier)) == Next::Restart {
+            let to = grown_frontier(frontier, max_frontier);
+            let t_grow = Instant::now();
+            // Release the smaller buffers before attempting the larger allocation.
+            drop(state);
+            let fit = first_fit(growth_sizes(frontier, to), |f| {
+                match dev.init_state(slots, f, meta) {
+                    Ok(s) => Ok(Some(s)),
+                    Err(e) if D::is_capacity_error(&e) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            })?;
+            if let Some((f, fresh)) = fit {
+                state = fresh;
+                frontier_restarts.push(json!([frontier, f, t_grow.elapsed().as_secs_f64() * 1e3]));
+                frontier = f;
+                phase = Ordered::Seed;
+                continue;
             }
         }
-    }
+        let stop = level_stop(meta, totals.depth, Stop::new(err, inv), |init| {
+            dev.eval_init(init)
+        })?;
+        break (totals, Some(stop));
+    };
+    Ok(PlainOutcome {
+        totals,
+        stop,
+        device,
+        setup_s,
+        seconds: start.elapsed().as_secs_f64(),
+        gpu_s,
+        slots,
+        frontier,
+        per_level,
+        table_grows,
+        frontier_grows,
+        frontier_restarts,
+    })
 }
