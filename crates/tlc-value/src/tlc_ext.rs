@@ -3,9 +3,8 @@
 
 use warpspec_modules::fp64::Fp64;
 
-use crate::diagnostic::{Position, argument};
 use crate::{Budget, Lazy, Value};
-use warpspec_value::error::{Fault, MessageProvenance, R};
+use warpspec_value::error::{Fault, R};
 
 /// TLC's value fingerprints under the polynomial of one `-fp N`
 #[derive(Clone, Debug)]
@@ -17,11 +16,6 @@ impl ValueFp64 {
         Fp64::new(index)
             .map(Self)
             .ok_or_else(|| Fault::unsupported("unknown TLC fingerprint polynomial"))
-    }
-
-    /// TLCFP returns the signed low word of the fingerprint
-    pub fn tlc_fp(&self, v: &Value, b: Budget<'_>) -> R<Value> {
-        Ok(Value::Int(i64::from(self.fingerprint(v, b)? as i32)))
     }
 
     /// Computes TLC's 64-bit `Value.fingerPrint(FP64.New())` for `v`.
@@ -115,51 +109,6 @@ fn size(n: impl TryInto<i32>, budget: Budget<'_>) -> R<i32> {
     budget.java_int(n, || {
         Fault::overflow("TLCFP: more members than a Java int counts")
     })
-}
-
-/// TLCModelValue constructs the value without mutating the engine's model registry
-pub fn model_value(name: &Value, b: Budget<'_>) -> R<Value> {
-    match name {
-        Value::Str(s) => Ok(Value::Model(s.clone())),
-        _ => Err(argument(Position::Only, "ModelValue", "string", name, b)),
-    }
-}
-
-/// AssertError compares a completed evaluation with the expected TLC message
-pub fn assert_error(expected: &str, result: R<Value>) -> R<bool> {
-    match result {
-        Ok(_) => Ok(false),
-        Err(f) if f.is_refusal() => Err(f),
-        Err(f) => match f.message_provenance() {
-            MessageProvenance::Exact(text) => Ok(text == expected),
-            MessageProvenance::Diagnostic => Err(Fault::unsupported(
-                "cannot establish the exact TLC exception text",
-            )),
-        },
-    }
-}
-/// ToTrace for the numbered states of a native counterexample supplied by the engine
-pub fn to_trace(states: &Value, b: Budget<'_>) -> R<Value> {
-    let invalid = || argument(Position::Only, "ToTrace", "CounterExample", states, b);
-    if !crate::tlc_enumerable(states) {
-        return Err(invalid());
-    }
-    let mut numbered = Vec::new();
-    for pair in states.members(b)?.iter() {
-        b.tick()?;
-        let Value::Seq(xs, _) = pair else {
-            return Err(invalid());
-        };
-        let [Value::Int(n), state] = &xs[..] else {
-            return Err(invalid());
-        };
-        b.push(&mut numbered, (*n, state.clone()))?;
-    }
-    numbered.sort_by_key(|(i, _)| *i);
-    Ok(Value::tuple(b.items_from(
-        numbered.len(),
-        numbered.into_iter().map(|(_, x)| x),
-    )?))
 }
 
 #[cfg(test)]

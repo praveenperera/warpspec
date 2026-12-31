@@ -3,10 +3,10 @@
 //!
 //! A function graph is stored with its keys in TLC's normalized order whenever TLC has one:
 //! - [`DomainOrder::Normalized`]: TLC holds the function normalized and a constructor checked
-//!   the storage order against TLC's comparisons ([`Items::normalized_graph`])
+//!   the storage order against TLC's comparisons
 //! - [`DomainOrder::Insertion`]: TLC still holds the construction order, which the graph keeps
 //!   as a permutation, and running TLC's own normalization on it succeeds
-//!   ([`Items::insertion_graph`])
+//!   ([`Value::insertion_function`])
 //! - [`DomainOrder::Failed`]: TLC's normalization of the construction order raises, so the
 //!   graph keeps that order and the deferred error
 //! - [`DomainOrder::Unchecked`]: a constructor whose keys came from a domain TLC already
@@ -49,13 +49,6 @@ pub enum FcnKind {
     IntervalFcn,
     /// `FcnRcdValue` with an explicit key array
     DomainFcn,
-}
-
-impl FcnKind {
-    /// Whether `toFcnRcd()` carries an `IntervalValue` domain, which compares only integers
-    pub fn has_interval(self) -> bool {
-        matches!(self, Self::Tuple | Self::IntervalFcn)
-    }
 }
 
 /// The receiver class of a function and the evidence about its domain order
@@ -169,12 +162,6 @@ impl LookupStrategy {
 }
 
 impl<T> Items<T> {
-    /// Entries already in the order `cmp` sorted them into inside this crate
-    pub(crate) fn normalized_domain(entries: Vec<T>, b: Budget<'_>) -> R<Self> {
-        let n = entries.len();
-        b.entries(entries, Order::written_normalized(n))
-    }
-
     /// The evidence this graph carries about its domain order
     pub fn domain_order(&self) -> DomainOrder {
         self.order().domain_order()
@@ -182,42 +169,13 @@ impl<T> Items<T> {
 }
 
 impl<T: Clone> Items<(Value, T)> {
-    /// A graph whose keys come from a domain TLC normalized, stored in the order TLC's
-    /// comparisons give them. A pair TLC compares in only one direction is ordered by that
-    /// direction; a pair neither direction orders, or two that disagree, leaves the order
-    /// unknown and refuses rather than guess
-    pub fn normalized_graph(entries: Vec<(Value, T)>, b: Budget<'_>) -> R<Self> {
-        let keys: Vec<&Value> = entries.iter().map(|(k, _)| k).collect();
-        let order = tlc_order(&keys, b)?;
-        let sorted = b.collect(order.into_iter().map(|i| entries[i].clone()))?;
-        Self::normalized_domain(sorted, b)
-    }
-
-    /// A graph TLC holds in construction order (`@@`, `:>`, `EXCEPT` of such a function),
-    /// stored sorted by TLC's own normalization with the construction order kept, or in
-    /// construction order with the error that normalization raises
-    pub fn insertion_graph(entries: Vec<(Value, T)>, b: Budget<'_>) -> R<Self> {
-        match prepare_insertion(entries, b)? {
-            PreparedGraph::Failed(kv) => Ok(kv),
-            PreparedGraph::Sorted(kv, slots) => {
-                let order = graph_order(&kv, slots);
-                b.entries(kv, order)
-            }
-        }
-    }
-
     /// How TLC's `select` visits this graph
     pub fn lookup_strategy(&self) -> LookupStrategy {
         LookupStrategy::of(self.len(), self.domain_order())
     }
 
-    /// TLC's `select` of `key`: the image of the key it finds, None outside the domain, and
-    /// the error TLC raises comparing `key` with the keys it visits
-    pub fn apply_const(&self, key: &Value, b: Budget<'_>) -> R<Option<&T>> {
-        Ok(self.lookup_slot(key, b)?.map(|i| &self[i].1))
-    }
-
-    /// [`Items::apply_const`] as the storage position of the entry TLC finds
+    /// TLC's `select` of `key`: the storage position of the entry it finds, None outside the
+    /// domain, and the error TLC raises comparing `key` with the keys it visits
     pub fn lookup_slot(&self, key: &Value, b: Budget<'_>) -> R<Option<usize>> {
         self.lookup_strategy().find(
             self.len(),
@@ -226,49 +184,6 @@ impl<T: Clone> Items<(Value, T)> {
             key,
             b,
         )
-    }
-}
-
-/// The positions of `keys` in the order TLC's comparisons give them, refusing where TLC's
-/// order is not determined: a pair neither direction compares, two directions that disagree,
-/// or two keys TLC finds equal
-pub fn tlc_order(keys: &[&Value], b: Budget<'_>) -> R<Vec<usize>> {
-    // establishing an order must not publish normalization TLC performed elsewhere
-    let b = b.for_storage();
-    let mut order = b.collect(0..keys.len())?;
-    let homogeneous = keys.iter().all(|k| matches!(k, Value::Int(_)))
-        || keys.iter().all(|k| matches!(k, Value::Bool(_)))
-        || keys.iter().all(|k| matches!(k, Value::Str(_)));
-    try_sort_by(&mut order, b, |&i, &j| {
-        if homogeneous {
-            return cmp(keys[i], keys[j], b);
-        }
-        directed(keys[i], keys[j], b)
-    })?;
-    for w in order.windows(2) {
-        b.tick()?;
-        if directed(keys[w[0]], keys[w[1]], b)? != Ordering::Less {
-            return Err(Fault::unsupported(
-                "two keys of a function domain that TLC finds equal",
-            ));
-        }
-    }
-    Ok(order)
-}
-
-// the order of a pair TLC may have compared in either direction
-fn directed(x: &Value, y: &Value, b: Budget<'_>) -> R<Ordering> {
-    let unknown = || Fault::unsupported("TLC's order of two function keys is not determined");
-    let settle = |r: R<Ordering>| match r {
-        Ok(o) => Ok(Some(o)),
-        Err(f) if f.is_tlc_error() => Ok(None),
-        Err(f) => Err(f),
-    };
-    match (settle(cmp(x, y, b))?, settle(cmp(y, x, b))?) {
-        (Some(o), Some(r)) if o == r.reverse() => Ok(o),
-        (Some(o), None) => Ok(o),
-        (None, Some(r)) => Ok(r.reverse()),
-        _ => Err(unknown()),
     }
 }
 

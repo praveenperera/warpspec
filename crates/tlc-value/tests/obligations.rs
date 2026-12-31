@@ -1,5 +1,5 @@
 //! Value-carried obligations: `Carried` and `ObligationSet` keep every obligation across
-//! `map`, `bind`, `zip_with` and rebinding, and shed one only by forcing a lazy value or by
+//! `map`, `bind` and rebinding, and shed one only by forcing a lazy value or by
 //! finishing with nothing owed.
 
 use std::cell::RefCell;
@@ -54,9 +54,9 @@ fn combinators_never_drop_obligations() {
     assert_eq!(*mapped.value(), 10);
     assert_eq!(owed(&mapped), left);
 
-    let zipped = a.clone().zip_with(b.clone(), |x, y| x + y);
-    assert_eq!(*zipped.value(), 3);
-    assert_eq!(owed(&zipped), all, "left's obligations first, then right's");
+    let sum = a.clone().bind(|x| b.clone().map(|y| x + y));
+    assert_eq!(*sum.value(), 3);
+    assert_eq!(owed(&sum), all, "left's obligations first, then right's");
 
     // rebinding: the continuation's obligations add to, never replace, the source's
     let bound = a.clone().bind(|x| b.clone().map(|y| (x, y)));
@@ -65,7 +65,7 @@ fn combinators_never_drop_obligations() {
     let rebound = a.clone().bind(Carried::pure);
     assert_eq!(owed(&rebound), left);
 
-    let view = zipped.as_ref().map(|x| x + 1);
+    let view = sum.as_ref().map(|x| x + 1);
     assert_eq!(*view.value(), 4);
     assert_eq!(owed(&view), all);
 
@@ -81,10 +81,11 @@ fn combinators_never_drop_obligations() {
 
     let added = Carried::pure("v")
         .with_obligation(all[0].clone())
-        .with_obligations(all.iter().cloned().collect());
-    assert_eq!(owed(&added), all);
+        .with_obligation(all[0].clone())
+        .with_obligation(all[1].clone());
+    assert_eq!(owed(&added), all[..2]);
 
-    let (v, rest) = zipped.into_parts();
+    let (v, rest) = sum.into_parts();
     assert_eq!(v, 3);
     assert_eq!(rest.iter().cloned().collect::<Vec<_>>(), all);
 }
@@ -199,7 +200,7 @@ fn sites_that_read_alike_are_distinct_subjects() {
 
     let a = Carried::pure(1).with_obligation(Obligation::Forced(first.clone()));
     let b = Carried::pure(2).with_obligation(Obligation::Forced(second.clone()));
-    let both = a.zip_with(b, |x, y| (x, y));
+    let both = a.bind(|x| b.map(|y| (x, y)));
     assert_eq!(
         owed(&both),
         vec![

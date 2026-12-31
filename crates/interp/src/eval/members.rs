@@ -169,9 +169,7 @@ impl Members {
                 Lazy::Subset(s) => {
                     // `SubsetValue.elementsNormalized` lists its base with `toSetEnum`, whose
                     // growing vector -maxSetSize bounds
-                    let base = s
-                        .normalized_members(budget)
-                        .map_err(|f| l.caught(f, budget))?;
+                    let base = s.members(budget).map_err(|f| l.caught(f, budget))?;
                     if base.len() < 63 {
                         let len = 1u128 << base.len();
                         return Ok(Self::Subset(base, len));
@@ -186,7 +184,7 @@ impl Members {
                     }
                     // `SetOfFcnsValue$Enumerator` lists its domain with `toSetEnum`, whose growing
                     // vector -maxSetSize bounds, and walks its range raw
-                    let dom = d.normalized_members(budget)?;
+                    let dom = d.members(budget)?;
                     if dom.is_empty() {
                         return Ok(Self::Listed(Items::small(vec![value::fun_sorted(
                             Vec::new(),
@@ -484,7 +482,7 @@ impl Members {
                 _ => {}
             }
         }
-        Ok(Self::Listed(set.normalized_members(budget)?))
+        Ok(Self::Listed(set.members(budget)?))
     }
 
     /// The set of `picked`, members taken from these in order: sorted as they are, unless
