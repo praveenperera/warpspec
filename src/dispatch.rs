@@ -1,7 +1,7 @@
 //! Decide which search can run before it can produce any effects
 use crate::{
     progress, report,
-    request::{Backend, Cpu, Features, Mode, Request, Table},
+    request::{Backend, Cpu, CpuChoice, Features, Mode, Request, Table},
     runner::{
         TakeLine, dfid,
         jit::{JitError, JitRun},
@@ -489,8 +489,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 if !matches!(r.mode, Mode::Continue)
                     && output.tlc.is_some()
                     && ready.needs_tlc_runtime()
-                    && (plan.depth.is_none()
-                        || matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp)))
+                    && (matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp))
+                        || plan.depth.is_none() && r.cpu_choice == CpuChoice::Preferred)
                 {
                     race.give_up();
                     return interpret(ready, &plan, None, &mut output);
@@ -1096,6 +1096,14 @@ fn execute(
             tier0,
             output,
         );
+    }
+    // DFID's compiled search declines an effect itself
+    if output.tlc.is_some() && plan.depth.is_none() && ready.needs_tlc_runtime() {
+        let why = match ready.snapshot() {
+            Ok(_) => "TLC's output for temporal properties, prints, registers, host reads and random draws requires the interpreter".into(),
+            Err(e) => e.to_string(),
+        };
+        return fallback(ready, why, tier0, output);
     }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),

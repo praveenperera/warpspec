@@ -597,6 +597,7 @@ fn parse(
             .is_some_and(|n| n.to_string_lossy().contains("_TTrace"));
     let cfg = config.map_or_else(|| spec.with_extension("cfg"), |c| config_path(&c, &spec));
     let env = |key: &str| std::env::var_os(key);
+    let cpu_choice = request::CpuChoice::of_tlc(cpu);
     let cpu = request::cpu_backend(cpu, &env).map_err(ArgError::Tlc)?;
     let live_spill_ram = request::live_spill_ram(&env).map_err(ArgError::Tlc)?;
     let cache = request::Cache::parse(None, None, false, &env).map_err(ArgError::Tlc)?;
@@ -610,6 +611,7 @@ fn parse(
             live_spill_ram,
         },
         backend: Backend::Cpu(cpu),
+        cpu_choice,
         effects: Effects {
             output: Output::new(false, true),
             no_trace: false,
