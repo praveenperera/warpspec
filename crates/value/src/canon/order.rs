@@ -85,11 +85,7 @@ impl<'s, S: Read + ?Sized> Fcn<'s, S> {
 
     /// The value at the `i`th key
     pub fn val(self, s: &'s S, i: usize) -> S::Ref<'s> {
-        match self {
-            Fcn::Seq(xs) => s.child(&xs[i]),
-            Fcn::Rec(fs) => s.child(&fs[i].1),
-            Fcn::Fun(kv) => s.child(&kv[i].1),
-        }
+        s.child(self.val_child(i))
     }
 
     /// The part holding the value at the `i`th key
@@ -377,6 +373,11 @@ pub(crate) fn identical_nodes<'s, S: Read + ?Sized>(
     }
 }
 
+pub(crate) enum Collection<T> {
+    Set(T),
+    Graph(T),
+}
+
 /// A value proven comparable with every member of a checked collection, whose members join
 /// to the collection's sort: the probe of a membership test or a function lookup
 pub(crate) struct Probe<'s, S: Store + ?Sized> {
@@ -385,51 +386,33 @@ pub(crate) struct Probe<'s, S: Store + ?Sized> {
 }
 
 impl<'s, S: Store + ?Sized> Probe<'s, S> {
-    /// `x` as a probe of the nonempty set `set`
-    pub(crate) fn for_set(
-        store: &'s S,
-        op: &'static str,
-        x: S::Ref<'s>,
-        set: S::Ref<'s>,
-    ) -> Result<Self, CheckError> {
-        if !store.owns(x) || !store.owns(set) {
-            return Err(Decline::Layout("a part of another store".into()).into());
-        }
-        let members = store
-            .sorts()
-            .elem(store.sort(set))
-            .expect("a set's sort is a set sort");
-        Self::check(store, op, x, members, set)
-    }
-
-    /// `x` as a probe of the keys of the nonempty function graph `fun`
-    pub(crate) fn for_fun_keys(
-        store: &'s S,
-        op: &'static str,
-        x: S::Ref<'s>,
-        fun: S::Ref<'s>,
-    ) -> Result<Self, CheckError> {
-        if !store.owns(x) || !store.owns(fun) {
-            return Err(Decline::Layout("a part of another store".into()).into());
-        }
-        let keys = store
-            .sorts()
-            .fun_key(store.sort(fun))
-            .expect("a graph's sort is a function sort");
-        Self::check(store, op, x, keys, fun)
-    }
-
     /// `x` as a probe of a collection `of` whose members or keys join to `members`; when `x`
     /// is not comparable with them, TLC's error naming `op` and `of` only if their top-level
     /// kinds clash (`Sorts::clash`), since TLC compares `x` with a member whatever form it
     /// holds `of` in, and a decline otherwise
-    fn check(
+    pub(crate) fn check(
         store: &'s S,
         op: &'static str,
         x: S::Ref<'s>,
-        members: SortId,
-        of: S::Ref<'s>,
+        collection: Collection<S::Ref<'s>>,
     ) -> Result<Self, CheckError> {
+        let of = match collection {
+            Collection::Set(v) | Collection::Graph(v) => v,
+        };
+        if !store.owns(x) || !store.owns(of) {
+            return Err(Decline::Layout("a part of another store".into()).into());
+        }
+        let sort = store.sort(of);
+        let members = match collection {
+            Collection::Set(_) => store
+                .sorts()
+                .elem(sort)
+                .expect("a set's sort is a set sort"),
+            Collection::Graph(_) => store
+                .sorts()
+                .fun_key(sort)
+                .expect("a graph's sort is a function sort"),
+        };
         let sx = store.sort(x);
         if store.sorts().join(sx, members).is_some() {
             return Ok(Probe { store, x });

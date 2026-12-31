@@ -25,6 +25,8 @@
 //! - [`memory`]: memory admission gate (`Gate`, `MemoryLimit`) and budgeted heap containers
 //!   (`BudgetedVec`, `BudgetedDeque`)
 
+#![warn(clippy::fn_params_excessive_bools, clippy::struct_excessive_bools)]
+
 pub mod bags;
 pub mod canon;
 pub mod cbor;

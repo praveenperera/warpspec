@@ -2302,43 +2302,7 @@ impl Value {
     /// Whether formatting `self` with [`Self::write_tla`] or [`Self::to_json`] would emit a
     /// placeholder (`<function>` or `<filter>`) instead of TLC's value text
     pub fn has_opaque_lazy(&self) -> bool {
-        match self {
-            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
-            Value::LazyFun(_) => true,
-            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(Value::has_opaque_lazy),
-            Value::Rec(fs, _) => fs.iter().any(|(_, v)| v.has_opaque_lazy()),
-            Value::Fun(kv, _) => kv
-                .iter()
-                .any(|(k, v)| k.has_opaque_lazy() || v.has_opaque_lazy()),
-            Value::Lazy(l) => match &**l {
-                Lazy::Filter(_) => true,
-                Lazy::Any => false,
-                Lazy::Perms(base) => base.has_opaque_lazy(),
-                Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
-                Lazy::Unreduced(xs, _, origin) => {
-                    xs.iter().any(Value::has_opaque_lazy)
-                        || match origin {
-                            Origin::Filter(s, _) => s.has_opaque_lazy(),
-                            Origin::Cap(a, b) | Origin::Diff(a, b) => {
-                                a.has_opaque_lazy() || b.has_opaque_lazy()
-                            }
-                            Origin::Enum => false,
-                        }
-                }
-                Lazy::Held(xs, base) => {
-                    xs.iter().any(Value::has_opaque_lazy) || base.has_opaque_lazy()
-                }
-                Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => s.has_opaque_lazy(),
-                Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
-                    a.has_opaque_lazy() || b.has_opaque_lazy()
-                }
-                Lazy::RecSet(fs) => fs.iter().any(|(_, s)| s.has_opaque_lazy()),
-                Lazy::Product(ss) => ss.iter().any(Value::has_opaque_lazy),
-                Lazy::FailedFilter(base, passed, _) => {
-                    base.has_opaque_lazy() || passed.iter().any(Value::has_opaque_lazy)
-                }
-            },
-        }
+        contains_lazy(self, LazyQuery::Opaque)
     }
 }
 
@@ -2604,36 +2568,23 @@ fn non_overridden(a: &Value, b: &Value, budget: Budget<'_>) -> R<Fault> {
     )))
 }
 
-/// Whether TLC's `equals` and `compareTo` on `l` convert `l` before checking for a right-hand
-/// `ModelValue`
-fn left_lazy_converts_before_model(l: &Lazy) -> bool {
-    matches!(
-        l,
-        Lazy::Interval(..)
-            | Lazy::Filter(_)
-            | Lazy::FailedFilter(..)
-            | Lazy::Subset(_)
-            | Lazy::Cap(..)
-            | Lazy::Cup(..)
-            | Lazy::Diff(..)
-            | Lazy::Union(_)
-            | Lazy::FunSet(..)
-            | Lazy::RecSet(_)
-            | Lazy::Product(_)
-    )
-}
-
-/// Converts a left-hand lazy set before comparing it against a `ModelValue`, matching TLC's
-/// left-operand dispatch order
-fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Option<Value>> {
+/// Both equals and compareTo convert the receiver before inspecting a model value.
+/// In the reverse direction an untyped model value can skip conversion entirely.
+fn comparison_receiver(a: &Value, b: &Value, budget: Budget<'_>) -> R<Option<Value>> {
+    let l = match a {
+        Value::LazyFun(id) => return budget.lazy_eval()?.fun_materialize(*id).map(Some),
+        Value::Lazy(l) if !b.is_set() => &**l,
+        _ => return Ok(None),
+    };
     match l {
+        Lazy::Filter(id) => budget.lazy_eval()?.filter_materialize(*id).map(Some),
+        _ if !matches!(b, Value::Model(_)) => Ok(None),
         Lazy::Any | Lazy::Perms(_) => Ok(None),
         Lazy::Interval(..) => {
             // TLC's `IntervalValue.toSetEnum` sizes the interval first, failing past 2^31 - 1
             let _ = tlc_size(a, budget)?;
             Ok(None)
         }
-        Lazy::Filter(id) => budget.lazy_eval()?.filter_materialize(*id).map(Some),
         Lazy::FailedFilter(_, _, err) => Err(err.raise(budget)),
         Lazy::Subset(_) => {
             let _ = tlc_size(a, budget)?;
@@ -2693,10 +2644,7 @@ fn cmp_prepared(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
         (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(y)),
         (Value::Int(x), Value::Int(y)) => Ok(x.cmp(y)),
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
-        (Value::Seq(x, _), Value::Seq(y, _)) => match x.len().cmp(&y.len()) {
-            Ordering::Equal => cmp_list(x, y, budget),
-            o => Ok(o),
-        },
+        (Value::Seq(x, _), Value::Seq(y, _)) => cmp_list(x, y, budget),
         (Value::Rec(x, _), Value::Rec(y, _)) => {
             match x.len().cmp(&y.len()) {
                 Ordering::Equal => {}
@@ -2737,38 +2685,15 @@ fn received_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<Ordering> {
             }
         }
         (Value::Lazy(l), Value::Model(_)) if matches!(**l, Lazy::Any) => Ok(Ordering::Greater),
-        // TLC's `FcnLambdaValue.compareTo` materializes `this` before inspecting `obj`, so
-        // comparing `[n \in Nat |-> n]` against an untyped model value raises, whereas the
-        // reverse dispatches `ModelValue.compareTo` and returns `Less`
-        (Value::LazyFun(id), _) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+        (Value::LazyFun(_) | Value::Lazy(_), _)
+            if let Some(mat) = comparison_receiver(a, b, budget)? =>
+        {
             Ok(cmp(&mat, b, budget)?)
-        }
-        // TLC's `SetPredValue.compareTo` converts `this` before inspecting `obj`
-        (Value::Lazy(l), _) if !b.is_set() && matches!(**l, Lazy::Filter(_)) => {
-            let Lazy::Filter(id) = **l else {
-                unreachable!()
-            };
-            let mat = budget.lazy_eval()?.filter_materialize(id)?;
-            Ok(cmp(&mat, b, budget)?)
-        }
-        (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
-            if let Some(mat) = convert_left_lazy_for_model(a, l, budget)? {
-                return Ok(cmp(&mat, b, budget)?);
-            }
-            if model_type(m).is_none() {
-                Ok(Ordering::Greater)
-            } else {
-                raise(clash("compare", a, b))
-            }
         }
         (Value::Model(m), _) if model_type(m).is_none() => Ok(Ordering::Less),
         (_, Value::Model(m)) if model_type(m).is_none() => Ok(Ordering::Greater),
         // TLC's `SetEnumValue.compareTo` sorts both sets before sizing them
-        (Value::Set(x), Value::Set(y)) => match x.len().cmp(&y.len()) {
-            Ordering::Equal => Ok(cmp_list(x, y, budget)?),
-            o => Ok(o),
-        },
+        (Value::Set(x), Value::Set(y)) => Ok(cmp_list(x, y, budget)?),
         // TLC's IntervalValue.compareTo sizes both intervals, which stops it past 2^31 - 1
         // members, then orders them by size and then by their lower bounds, empty ones equal
         (Value::Lazy(x), Value::Lazy(y))
@@ -2782,15 +2707,7 @@ fn received_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<Ordering> {
             })
         }
         // TLC's UserValue.compareTo orders Nat < Int, equal same-kind UserValues, and Seq(S) by S
-        (Value::Lazy(x), Value::Lazy(y))
-            if matches!(
-                (&**x, &**y),
-                (
-                    Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_),
-                    Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
-                )
-            ) =>
-        {
+        (Value::Lazy(x), Value::Lazy(y)) if is_user_value(a) && is_user_value(b) => {
             match (&**x, &**y) {
                 (Lazy::Nat, Lazy::Nat)
                 | (Lazy::Int, Lazy::Int)
@@ -2885,6 +2802,9 @@ fn check_record_conversion(a: &Value, b: &Value, operation: &str) -> R<()> {
 }
 
 fn cmp_list(a: &[Value], b: &[Value], budget: Budget<'_>) -> R<Ordering> {
+    if a.len() != b.len() {
+        return Ok(a.len().cmp(&b.len()));
+    }
     for (x, y) in a.iter().zip(b) {
         budget.tick()?;
         match cmp(x, y, budget)? {
@@ -2892,13 +2812,26 @@ fn cmp_list(a: &[Value], b: &[Value], budget: Budget<'_>) -> R<Ordering> {
             o => return Ok(o),
         }
     }
-    Ok(a.len().cmp(&b.len()))
+    Ok(Ordering::Equal)
 }
 
 /// TLC's `equals`: values of one kind compared part by part, an untyped model value unequal
 /// to anything else, and an error for any other pair of kinds
 pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
     a.receive(budget, unrecorded, || received_eq(a, b, budget))
+}
+
+fn equal_parts<'a>(
+    pairs: impl Iterator<Item = (&'a Value, &'a Value)>,
+    budget: Budget<'_>,
+) -> R<bool> {
+    for (p, q) in pairs {
+        budget.tick()?;
+        if !eq(p, q, budget)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `a.equals(b)` inside `a`
@@ -2923,30 +2856,10 @@ fn received_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
                 _ => Ok(false),
             }
         }
-        // TLC's `FcnLambdaValue.equals` materializes `this` before inspecting `obj`, so
-        // `[n \in Nat |-> n] = M` raises even when `M` is an untyped model value, whereas
-        // `M = [n \in Nat |-> n]` dispatches `ModelValue.equals` and returns `FALSE`
-        (Value::LazyFun(id), _) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+        (Value::LazyFun(_) | Value::Lazy(_), _)
+            if let Some(mat) = comparison_receiver(a, b, budget)? =>
+        {
             Ok(eq(&mat, b, budget)?)
-        }
-        // TLC's `SetPredValue.equals` converts `this` before inspecting `obj`
-        (Value::Lazy(l), _) if !b.is_set() && matches!(**l, Lazy::Filter(_)) => {
-            let Lazy::Filter(id) = **l else {
-                unreachable!()
-            };
-            let mat = budget.lazy_eval()?.filter_materialize(id)?;
-            Ok(eq(&mat, b, budget)?)
-        }
-        (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
-            if let Some(mat) = convert_left_lazy_for_model(a, l, budget)? {
-                return Ok(eq(&mat, b, budget)?);
-            }
-            if model_type(m).is_none() {
-                Ok(false)
-            } else {
-                raise(clash("check equality of", a, b))
-            }
         }
         (Value::Model(m), _) | (_, Value::Model(m)) => {
             if model_type(m).is_none() {
@@ -2958,42 +2871,18 @@ fn received_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
         // TLC's `SetEnumValue.equals` sorts both sets before sizing them and then compares
         // every pair of members, even of one set compared with itself, whose members can
         // still fail to compare
-        (Value::Set(x), Value::Set(y)) => {
-            if x.len() != y.len() {
-                return Ok(false);
-            }
-            for (p, q) in x.iter().zip(y.iter()) {
-                budget.tick()?;
-                if !eq(p, q, budget)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+        (Value::Set(x), Value::Set(y)) | (Value::Seq(x, _), Value::Seq(y, _)) => {
+            Ok(x.len() == y.len() && equal_parts(x.iter().zip(y.iter()), budget)?)
         }
         _ if a.is_set() && b.is_set() => lazy_eq(a, b, budget),
-        (Value::Seq(x, _), Value::Seq(y, _)) => {
-            if x.len() != y.len() {
-                return Ok(false);
-            }
-            for (p, q) in x.iter().zip(y.iter()) {
-                budget.tick()?;
-                if !eq(p, q, budget)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
         (Value::Rec(x, _), Value::Rec(y, _)) => {
             if x.len() != y.len() || x.iter().zip(y.iter()).any(|(p, q)| p.0 != q.0) {
                 return Ok(false);
             }
-            for ((_, p), (_, q)) in x.iter().zip(y.iter()) {
-                budget.tick()?;
-                if !eq(p, q, budget)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            Ok(equal_parts(
+                x.iter().zip(y.iter()).map(|(p, q)| (&p.1, &q.1)),
+                budget,
+            )?)
         }
         (_, Value::LazyFun(id)) if a.is_fcn() => {
             let mat = comparison_operand(a, *id, budget)?;
@@ -3013,13 +2902,10 @@ fn received_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
                     return Ok(false);
                 }
             }
-            for ((_, p), (_, q)) in g.iter().zip(h.iter()) {
-                budget.tick()?;
-                if !eq(p, q, budget)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            Ok(equal_parts(
+                g.iter().zip(h.iter()).map(|(p, q)| (&p.1, &q.1)),
+                budget,
+            )?)
         }
         _ if is_user_value(a) => raise(non_overridden(a, b, budget)?),
         _ => raise(clash("check equality of", a, b)),
@@ -4665,28 +4551,54 @@ pub fn unsorted_enum(v: &Value) -> Option<&Items<Value>> {
 /// `swallow` in TLC and throws an uncaught `RuntimeException` when TLC formats an initial
 /// state error (exit 255)
 pub fn holds_unlisted_union(v: &Value) -> bool {
-    let contains = holds_unlisted_union;
+    contains_lazy(v, LazyQuery::UnlistedUnion)
+}
+
+#[derive(Clone, Copy)]
+enum LazyQuery {
+    Opaque,
+    UnlistedUnion,
+    FailedFilter,
+}
+
+fn contains_lazy(v: &Value, query: LazyQuery) -> bool {
+    let contains = |x: &Value| contains_lazy(x, query);
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
-            false
-        }
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::LazyFun(_) => matches!(query, LazyQuery::Opaque),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains),
         Value::Rec(fs, _) => fs.iter().any(|(_, x)| contains(x)),
         Value::Fun(kv, _) => kv.iter().any(|(k, x)| contains(k) || contains(x)),
-        Value::Lazy(l) if matches!(&**l, Lazy::Union(_)) && is_unlisted(l) => true,
         Value::Lazy(l) => match &**l {
-            Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) => contains(s),
+            Lazy::Union(_) if matches!(query, LazyQuery::UnlistedUnion) && is_unlisted(l) => true,
+            Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => contains(s),
             Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 contains(a) || contains(b)
             }
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| contains(s)),
             Lazy::Product(ss) => ss.iter().any(contains),
-            Lazy::Unreduced(xs, ..) => xs.iter().any(contains),
-            Lazy::Held(xs, held) => xs.iter().any(contains) || contains(held),
-            Lazy::FailedFilter(base, passed, _) => contains(base) || passed.iter().any(contains),
-            Lazy::Any => false,
-            Lazy::Perms(base) => holds_unlisted_union(base),
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
+            Lazy::Unreduced(xs, _, origin) => {
+                xs.iter().any(contains)
+                    || matches!(query, LazyQuery::Opaque)
+                        && match origin {
+                            Origin::Filter(s, _) => contains(s),
+                            Origin::Cap(a, b) | Origin::Diff(a, b) => contains(a) || contains(b),
+                            Origin::Enum => false,
+                        }
+            }
+            Lazy::Held(xs, held) => {
+                xs.iter().any(contains)
+                    || matches!(query, LazyQuery::UnlistedUnion | LazyQuery::Opaque)
+                        && contains(held)
+            }
+            Lazy::FailedFilter(base, passed, _) => match query {
+                LazyQuery::FailedFilter => true,
+                LazyQuery::UnlistedUnion | LazyQuery::Opaque => {
+                    contains(base) || passed.iter().any(contains)
+                }
+            },
+            Lazy::Filter(_) => matches!(query, LazyQuery::Opaque),
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
         },
     }
 }
@@ -4857,33 +4769,36 @@ pub fn unprintable_initial(v: &Value, budget: Budget<'_>) -> Option<Fault> {
     matches!(fault, Fault::Eval(_)).then_some(fault)
 }
 
-fn sort_failure<'a>(v: &'a Value, budget: Budget<'_>) -> Option<(&'a LazySet, Fault)> {
+// Fingerprinting visits concrete children in order. A model union hides its source,
+// a literal sorts after its children, and a failed filter precedes its base.
+fn listing_failure<'a, T>(v: &'a Value, check: &impl Fn(&'a LazySet) -> Option<T>) -> Option<T> {
+    let visit = |x| listing_failure(x, check);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             None
         }
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(|x| sort_failure(x, budget)),
-        Value::Rec(fs, _) => fs.iter().find_map(|(_, x)| sort_failure(x, budget)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .find_map(|(k, x)| sort_failure(k, budget).or_else(|| sort_failure(x, budget))),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(visit),
+        Value::Rec(fs, _) => fs.iter().find_map(|(_, x)| visit(x)),
+        Value::Fun(kv, _) => kv.iter().find_map(|(k, x)| visit(k).or_else(|| visit(x))),
         Value::Lazy(l) if matches!(l.0.listing, ListingState::ModelUnion { .. }) => None,
         Value::Lazy(l) => match &**l {
-            Lazy::Unreduced(xs, _, Origin::Enum) => {
-                xs.iter().find_map(|x| sort_failure(x, budget)).or_else(|| {
-                    l.normalize_literal(xs, budget.for_storage())
-                        .err()
-                        .map(|f| (l, f))
-                })
-            }
-            Lazy::Union(s) => sort_failure(s, budget),
-            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
-                xs.iter().find_map(|x| sort_failure(x, budget))
-            }
-            Lazy::FailedFilter(base, _, _) => sort_failure(base, budget),
+            Lazy::Union(s) => visit(s),
+            Lazy::Unreduced(xs, ..) => xs.iter().find_map(visit).or_else(|| check(l)),
+            Lazy::Held(xs, _) => xs.iter().find_map(visit),
+            Lazy::FailedFilter(base, _, _) => check(l).or_else(|| visit(base)),
             _ => None,
         },
     }
+}
+
+fn sort_failure<'a>(v: &'a Value, budget: Budget<'_>) -> Option<(&'a LazySet, Fault)> {
+    listing_failure(v, &|l| match &**l {
+        Lazy::Unreduced(xs, _, Origin::Enum) => l
+            .normalize_literal(xs, budget.for_storage())
+            .err()
+            .map(|f| (l, f)),
+        _ => None,
+    })
 }
 
 /// The deferred error TLC raises fingerprinting `v` when `v` holds a lazy filter whose
@@ -4894,56 +4809,16 @@ pub fn failed_filter_error(v: &Value, budget: Budget<'_>) -> Option<Fault> {
 
 /// The failure [`failed_filter_error`] raises
 pub fn filter_failure(v: &Value) -> Option<&FilterFailure> {
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
-            None
-        }
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(filter_failure),
-        Value::Rec(fs, _) => fs.iter().find_map(|(_, x)| filter_failure(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .find_map(|(k, x)| filter_failure(k).or_else(|| filter_failure(x))),
-        Value::Lazy(l) if matches!(l.0.listing, ListingState::ModelUnion { .. }) => None,
-        Value::Lazy(l) => match &**l {
-            Lazy::FailedFilter(_, _, err) => Some(err),
-            Lazy::Union(s) => filter_failure(s),
-            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => xs.iter().find_map(filter_failure),
-            _ => None,
-        },
-    }
+    listing_failure(v, &|l| match &**l {
+        Lazy::FailedFilter(_, _, err) => Some(err),
+        _ => None,
+    })
 }
 
 /// Whether `v` contains any [`Lazy::FailedFilter`] at any depth, including inside lazy set
 /// combinators (`\cup`, `\cap`, `\`, etc.) whose listing would hit the deferred predicate error
 pub fn contains_failed_filter(v: &Value) -> bool {
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
-            false
-        }
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains_failed_filter),
-        Value::Rec(fs, _) => fs.iter().any(|(_, x)| contains_failed_filter(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .any(|(k, x)| contains_failed_filter(k) || contains_failed_filter(x)),
-        Value::Lazy(l) => match &**l {
-            Lazy::FailedFilter(..) => true,
-            Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => {
-                contains_failed_filter(s)
-            }
-            Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) | Lazy::FunSet(a, b) => {
-                contains_failed_filter(a) || contains_failed_filter(b)
-            }
-            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| contains_failed_filter(s)),
-            Lazy::Product(ss) => ss.iter().any(contains_failed_filter),
-            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => xs.iter().any(contains_failed_filter),
-            Lazy::Any
-            | Lazy::Interval(..)
-            | Lazy::Nat
-            | Lazy::Int
-            | Lazy::Strings
-            | Lazy::Filter(_) => false,
-        },
-    }
+    contains_lazy(v, LazyQuery::FailedFilter)
 }
 
 /// Marks a union as converted and cached in place after TLC calls
