@@ -1,8 +1,8 @@
 use std::process::ExitCode;
 
-use clap::Parser;
 use xtask::bench::host::ChildFailed;
-use xtask::cli::{Cli, run};
+
+mod sentinel;
 
 fn main() -> ExitCode {
     if let Err(report) = color_eyre::install() {
@@ -10,7 +10,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match run(Cli::parse()) {
+    match sentinel::run() {
         Ok(code) => code,
         // a failed child keeps its own exit status, as the scripts' `set -e` and `exec` did
         Err(report) => match report.downcast_ref::<ChildFailed>() {

@@ -1,0 +1,19 @@
+{
+  "models": [
+    {"name":"Triple", "owner":"crates/gen/specialize", "area":"core", "max_state_words":1, "expected":{"result":"ok","generated":9,"distinct":4,"depth":3}},
+    {"name":"Status", "owner":"crates/gen/specialize", "area":"core", "max_state_words":1, "expected":{"result":"ok","generated":9,"distinct":6,"depth":5}},
+    {"name":"Eager", "owner":"crates/gen/analysis", "area":"core", "max_state_words":1, "expected":{"result":"ok","generated":545,"distinct":136,"depth":9}},
+    {"name":"Empty", "owner":"crates/gen/specialize", "area":"core", "max_state_words":1, "expected":{"result":"ok","generated":3,"distinct":2,"depth":2}},
+    {"name":"ViewAction", "owner":"src/dispatch", "area":"projection", "max_state_words":1, "expected":{"result":"ok","generated":17,"distinct":2,"depth":2}},
+    {"name":"ViewAlias", "owner":"src/report", "area":"projection", "max_state_words":1, "expected":{"result":"violation","generated":3,"distinct":3,"depth":3,"property":"Safe","trace":[{"step":"10"},{"step":"11"},{"step":"12"}]}},
+    {"name":"Orbit", "owner":"crates/interp/symmetry", "area":"symmetry", "max_state_words":1, "expected":{"result":"ok","generated":2,"distinct":1,"depth":1}},
+    {"name":"Live", "owner":"crates/tableau", "area":"temporal", "max_state_words":1, "expected":{"result":"ok","generated":7,"distinct":2,"depth":2}},
+    {"name":"Post", "owner":"src/dispatch", "area":"finalize", "max_state_words":1, "expected":{"result":"violation","generated":3,"distinct":3,"depth":3,"property":"Safe","trace":[{"x":"0"},{"x":"1"},{"x":"2"}],"postcondition":"Done"}}
+  ],
+  "scaling": {
+    "name":"Closures", "owner":"crates/interp/closures",
+    "small":{"cfg":"Closures250","generated":251,"distinct":251,"depth":251},
+    "large":{"cfg":"Closures2000","generated":2001,"distinct":2001,"depth":2001},
+    "max_time_ratio":16, "max_rss_growth_kib":24576
+  }
+}
