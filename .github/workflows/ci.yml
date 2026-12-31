@@ -1,5 +1,6 @@
 # Checks for pull requests to master, merge groups, pushes to master, and manual runs
 #
+#   preflight checks script, workflow and audit exclusion rules before starting builds
 #   lint     internal-ID lint, the architecture rules (cargo xtask check-arch), formatting,
 #            clippy with warnings denied, and lockfiles that match the manifests (the
 #            workspace, xtask and the standalone host crate), on Linux
@@ -59,7 +60,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  # Windows runs both groups together. Hosted macOS runs them in parallel
+  # Hosted macOS splits these groups. Windows runs them separately from the generator.
   CLI_TESTS_CORE_FAST: --test alias --test cache_doctor --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary --test warm_traced_cache
   CLI_TESTS_CORE_SLOW: --test cache_eviction --test upgrade
   # the tests named real_rustc compile a runner with cargo from a cold cache, which takes
@@ -67,6 +68,18 @@ env:
   SKIP_SLOW: --skip real_rustc
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Validate CI configuration and audit attributes
+        run: python3 scripts/ci_tests.py validate
+      - name: Check CI scripts
+        run: python3 -m unittest discover -s scripts
+
   choose-runner:
     runs-on: ubuntu-24.04
     permissions: {}
@@ -105,7 +118,7 @@ jobs:
           fi >> "$GITHUB_OUTPUT"
 
   lint:
-    needs: choose-runner
+    needs: [preflight, choose-runner]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
     timeout-minutes: 15
     steps:
@@ -132,9 +145,6 @@ jobs:
 
       - name: Check the architecture rules
         run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-arch
-
-      - name: Check CI scripts
-        run: python3 -m unittest discover -s scripts
 
       - name: Check PR commits and title for internal IDs
         if: github.event_name == 'pull_request'
@@ -179,7 +189,7 @@ jobs:
 
   # the parts and shards the test jobs run, from scripts/ci_tests.py, which owns them
   test-plan:
-    needs: choose-runner
+    needs: [preflight, choose-runner]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -211,7 +221,7 @@ jobs:
 
   tests:
     name: test (${{ matrix.name }})
-    needs: [test-plan, choose-runner]
+    needs: [preflight, test-plan, choose-runner]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
@@ -272,6 +282,7 @@ jobs:
           python3 scripts/ci_tests.py run "$PART" $SHARD
 
   audit-plan:
+    needs: preflight
     env:
       AFFECTED: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'cloudlease-ci')) }}
     runs-on: ubuntu-24.04
@@ -306,7 +317,7 @@ jobs:
           python3 scripts/ci_tests.py audit-matrix "$RUNNER_TEMP/modules" >> "$GITHUB_OUTPUT"
 
   soundness:
-    needs: [choose-runner, audit-plan]
+    needs: [preflight, choose-runner, audit-plan]
     name: soundness (${{ matrix.shard }})
     strategy:
       fail-fast: false
@@ -361,7 +372,7 @@ jobs:
           diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
 
   host:
-    needs: choose-runner
+    needs: [preflight, choose-runner]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
     timeout-minutes: 60
     steps:
@@ -391,7 +402,7 @@ jobs:
           cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test chaos --test perf_worker_liveness
 
   macos:
-    needs: choose-runner
+    needs: [preflight, choose-runner]
     name: macos (${{ matrix.part }})
     strategy:
       fail-fast: false
@@ -493,14 +504,14 @@ jobs:
           cargo test --locked -p warpspec --test check metal:: -- --test-threads 2
 
   windows:
-    needs: [choose-runner, test-plan]
+    needs: [preflight, choose-runner, test-plan]
     name: windows (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.test-plan.outputs.windows_matrix) }}
     runs-on: windows-latest
-    timeout-minutes: ${{ matrix.part == 'core' && 120 || 60 }}
+    timeout-minutes: ${{ matrix.part == 'tlc' && 60 || 90 }}
     defaults:
       run:
         shell: bash
@@ -531,9 +542,11 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          if [ "$PART" = "core" ]; then
+          # The generator alone took an hour on Windows. Keep the CLI build on the other runner.
+          if [ "$PART" = "core-slow" ]; then
             cargo test --locked -p warpspec-gen --no-fail-fast
             cargo test --locked -p warpspec-cachefile --no-fail-fast
+          elif [ "$PART" = "core-fast" ]; then
             # shellcheck disable=SC2086 # the lists are words
             cargo test --locked -p warpspec --no-fail-fast --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW
           elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
@@ -545,7 +558,7 @@ jobs:
   # the action as a workflow uses it, from this checkout: it installs the release matching
   # the workspace version (or the latest one before that version is released), and runs it
   action:
-    needs: choose-runner
+    needs: [preflight, choose-runner]
     strategy:
       fail-fast: false
       matrix:
@@ -615,11 +628,11 @@ jobs:
         run: '[ "$OUTCOME" = failure ]'
 
   ci-required:
-    needs: [choose-runner, lint, test-plan, tests, audit-plan, soundness, host, macos, windows, action]
+    needs: [preflight, choose-runner, lint, test-plan, tests, audit-plan, soundness, host, macos, windows, action]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          jq -e 'length == 10 and all(.[]; .result == "success")' <<< "$RESULTS"
+          jq -e 'length == 11 and all(.[]; .result == "success")' <<< "$RESULTS"

@@ -26,11 +26,13 @@ fails the job, and refuses libtest arguments that could change which tests run (
 to SHARDED, RELEASE_ONLY_SHARDED, CLI_JOBS, or GPU_ONLY_SUITES. The GPU queue runs the
 prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored --test-threads=1`).
 
+  ci_tests.py validate                      checks CI wiring, timings and audit skip policy
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
   ci_tests.py matrix --soundness-only [IDS] only audit shards, optionally by number (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
   ci_tests.py windows-matrix [--pull-request]  Windows jobs as `windows_matrix=<json>`
+  ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
   ci_tests.py fast-audit                    runs fixed soundness regressions
@@ -55,8 +57,7 @@ TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
 # (8 timing-weighted check shards cap every shard at the single longest test, ~19.5 min)
 SHARDED = {"check": 8, "tlc": 3}
 
-# the release audit has over 800 tests. Some take 15 to 30 minutes across backends,
-# so use 18 shards to leave time for compilation and the other tests in each job
+# Keep the full CI audit at 18 shards, including retries.
 RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
 
 # Linux suites excluded from cli because they run in their own shards
@@ -188,6 +189,47 @@ def validate_groups():
             fail(f"{suite} must have at least 1 shard, not {n}")
 
 
+def validate_workflow(source):
+    """Check the job dependencies in ci.yml's single-line needs lists."""
+    blocks = re.split(r"^  ([\w-]+):$", source.split("\njobs:\n", 1)[-1], flags=re.M)
+    jobs = dict(zip(blocks[1::2], blocks[2::2]))
+
+    def needs(job):
+        match = re.search(r"^    needs: (.+)$", jobs[job], re.M)
+        return [v.strip() for v in match[1].strip("[]").split(",")] if match else []
+
+    if not {"preflight", "ci-required"} <= jobs.keys():
+        fail("missing preflight or ci-required")
+    for job in jobs.keys() - {"preflight", "choose-runner", "ci-required"}:
+        if "preflight" not in needs(job):
+            fail(f"{job} must depend on preflight")
+    expected = jobs.keys() - {"ci-required"}
+    if sorted(needs("ci-required")) != sorted(expected):
+        fail("ci-required must require every other job exactly once")
+    required = jobs["ci-required"]
+    check = f'length == {len(expected)} and all(.[]; .result == "success")'
+    command = f"jq -e '{check}' <<< \"$RESULTS\""
+    if "    if: always()\n" not in required or command not in map(str.strip, required.splitlines()):
+        fail("ci-required must always check every job for success")
+
+
+def validate_audit(root):
+    """Catch ignored audit cases before compiling, including conditional attributes."""
+    pattern = re.compile(r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^\]]*,\s*)?ignore\b")
+    for path in [root / "soundness_audit.rs", *sorted((root / "soundness_audit").rglob("*.rs"))]:
+        if pattern.search(path.read_text()):
+            fail(f"ignored soundness audit test in {path}")
+
+
+def validate():
+    validate_groups()
+    for suite in ("check", "cli", "soundness_audit"):
+        if not load_timings(suite):
+            fail(f"missing timings for {suite}")
+    validate_audit(ROOT / "tests")
+    validate_workflow((ROOT / ".github/workflows/ci.yml").read_text())
+
+
 def cli_suites():
     """warpspec's integration suites, refusing any configured suite that no longer exists,
     whose tests would otherwise run nowhere"""
@@ -282,7 +324,8 @@ def matrix(include_soundness=False, soundness_only=False, ids=""):
 
 def windows_matrix(pull_request=False):
     validate_groups()
-    parts = [{"name": "core", "part": "core", "save": True}]
+    parts = [{"name": part, "part": part, "save": part == "core-fast"}
+             for part in ("core-fast", "core-slow")]
     if pull_request:
         parts.append({"name": "tlc", "part": "tlc", "save": False})
     else:
@@ -310,6 +353,12 @@ def load_timings(suite, path=None):
     raw = json.loads(source.read_text())
     if not isinstance(raw, dict):
         fail(f"{source} must contain a JSON object keyed by suite name")
+    # The Rust release inventory hashes the partition under "soundness_audit".
+    # CI timings must not change those evidence shards. Hosted run 52979622573
+    # supplies CLI summary seconds and audit times inferred from two libtest
+    # workers (each completion starts the next listed test), floored at 0.01s.
+    if suite == "soundness_audit" and "ci_soundness_audit" in raw:
+        suite = "ci_soundness_audit"
     suite_map = raw.get(suite)
     if suite_map is None:
         return {}
@@ -329,7 +378,7 @@ def load_timings(suite, path=None):
     return timings
 
 
-def shards(names, n, timings=None):
+def shards(names, n, timings=None, *, threads=1):
     """`names` split into `n` shards: LPT-balanced by `timings` when recorded, else round-robin"""
     if len(set(names)) != len(names):
         fail("duplicate test name")
@@ -343,6 +392,14 @@ def shards(names, n, timings=None):
     default_weight = values[mid] + values[(len(values) - 1) // 2]
     weights = {name: 2 * w for name, w in micros.items()}
     ordered = sorted(names, key=lambda name: (-weights.get(name, default_weight), name))
+    # libtest starts cases alphabetically, so a very long test can start late.
+    # Reserve a worker job when that test alone outlasts the other jobs at
+    # full parallelism. Otherwise use ordinary longest-first packing.
+    if threads > 1 and n > 1 and len(names) >= n:
+        longest, *rest = ordered
+        other_work = sum(weights.get(name, default_weight) for name in rest)
+        if weights.get(longest, default_weight) * threads * (n - 1) >= other_work:
+            return [[longest], *shards(rest, n - 1, timings, threads=threads)]
     buckets = [[] for _ in range(n)]
     loads = [0] * n
     for name in ordered:
@@ -350,6 +407,10 @@ def shards(names, n, timings=None):
         buckets[idx].append(name)
         loads[idx] += weights.get(name, default_weight)
     return [sorted(bucket) for bucket in buckets]
+
+
+def suite_shards(suite, names, n, timings):
+    return shards(names, n, timings, threads=SHARD_THREADS.get(suite, 1))
 
 
 def parse_shard(part, shard, expected):
@@ -398,7 +459,7 @@ def run_shard(part, shard, extra):
         extra = [*extra, f"--test-threads={threads}"]
     names, total = shard_names(part, suite)
     timings = load_timings(suite)
-    mine = shards(names, n, timings)[k - 1]
+    mine = suite_shards(suite, names, n, timings)[k - 1]
     print(f"{suite} shard {k}/{n}: {len(mine)} of {len(names)} tests", file=sys.stderr, flush=True)
     if not mine:
         fail(f"empty shard {shard}")
@@ -435,11 +496,14 @@ def run_exact(suite, names, total, extra):
         sys.exit(status)
 
 
-def cli_shards():
-    """The suites of each `cli` shard, with every suite no other group runs in exactly one"""
+def cli_names():
+    """The integration suites no other group runs."""
     elsewhere = set(ALL_SHARDED) | SEPARATE_CLI | GPU_ONLY_SUITES
-    suites = [s for s in cli_suites() if s not in elsewhere]
-    return shards(suites, CLI_SHARDS, load_timings("cli"))
+    return [s for s in cli_suites() if s not in elsewhere]
+
+
+def cli_shards():
+    return shards(cli_names(), CLI_SHARDS, load_timings("cli"))
 
 
 def run_cli(shard, extra):
@@ -505,26 +569,30 @@ def run(part, shard, extra):
 def plan(part):
     """Prints the shards of a part and checks that every test is in exactly one"""
     validate_groups()
-    if part not in SHARDED_PARTS:
+    if part == "cli":
+        suite, n, names = part, CLI_SHARDS, cli_names()
+    elif part in SHARDED_PARTS:
+        suite, n = SHARDED_PARTS[part]
+        names, _ = shard_names(part, suite)
+    else:
         fail(f"{part} is not sharded")
-    suite, n = SHARDED_PARTS[part]
-    names, _ = shard_names(part, suite)
+    unit = "suites" if part == "cli" else "tests"
     timings = load_timings(suite)
     use_timings = bool(timings) and any(name in timings for name in names)
     default_weight = statistics.median(timings.values()) if use_timings else 0.0
-    split = shards(names, n, timings)
+    split = suite_shards(suite, names, n, timings)
     seen = [name for shard in split for name in shard]
     if sorted(seen) != names or len(set(seen)) != len(seen):
         fail(f"{suite}'s shards do not cover its {len(names)} tests exactly once")
     for k, shard in enumerate(split, 1):
         if use_timings:
             est = sum(timings.get(name, default_weight) for name in shard)
-            print(f"{suite} {k}/{len(split)}: {len(shard)} tests (~{est:.1f}s)")
+            print(f"{suite} {k}/{len(split)}: {len(shard)} {unit} (~{est:.1f}s)")
         else:
-            print(f"{suite} {k}/{len(split)}: {len(shard)} tests")
+            print(f"{suite} {k}/{len(split)}: {len(shard)} {unit}")
         for name in shard:
             print(f"  {name}")
-    print(f"{suite}: {len(names)} tests in {len(split)} shards, each in exactly one")
+    print(f"{suite}: {len(names)} {unit} in {len(split)} shards, each in exactly one")
 
 
 FAST_AUDIT = {
@@ -578,6 +646,10 @@ def audit_matrix(modules):
         size = max(audit_test_count(module), len(recorded))
         tests += size
         duration += sum(recorded) + max(0, size - len(recorded)) * fallback
+    # Even a small selection may contain one case longer than a worker's
+    # wall-time budget. Leave another worker for the rest of the module.
+    longest = max((max(times) for times in costs.values() if times), default=0)
+    duration = max(duration, longest * SHARD_THREADS["soundness_audit"])
     n = max(1, min(limit, tests, math.ceil(duration / target)))
     print("audit_shards=" + json.dumps([f"{k}/{n}" for k in range(1, n + 1)]))
     print("audit_modules=" + json.dumps(requested))
@@ -597,7 +669,7 @@ def audit(modules, shard=None):
             fail(f"a shard is K/N, not {shard!r}")
         if n < 1 or not 1 <= k <= n:
             fail(f"no shard {k} of {n}")
-        mine = shards(selected, n, load_timings("soundness_audit"))[k - 1]
+        mine = suite_shards("soundness_audit", selected, n, load_timings("soundness_audit"))[k - 1]
         print(
             f"soundness_audit affected shard {k}/{n}: {len(mine)} of {len(selected)} selected tests",
             file=sys.stderr,
@@ -615,6 +687,10 @@ def main(argv):
         i = argv.index("--")
         args, extra = argv[:i], argv[i + 1:]
     match args:
+        case ["--help"] | ["-h"] if not extra:
+            print(__doc__)
+        case ["validate"] if not extra:
+            validate()
         case ["audit-matrix", modules] if not extra:
             audit_matrix(modules)
         case ["fast-audit"] if not extra:

@@ -3,6 +3,7 @@
 import io
 import json
 import re
+import statistics
 import tomllib
 import unittest
 import tempfile
@@ -43,7 +44,51 @@ class AuditReceipts(unittest.TestCase):
                 summary("4")
 
 
+class Preflight(unittest.TestCase):
+    def test_workflow_requires_preflight_and_every_job(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        preflight = workflow.split("\n  preflight:\n")[1].split("\n  choose-runner:\n")[0]
+        self.assertIn("runs-on: ubuntu-latest", preflight)
+        self.assertIn("run: python3 -m unittest discover -s scripts\n", preflight)
+        self.assertIn("run: python3 scripts/ci_tests.py validate\n", preflight)
+        self.assertNotIn("continue-on-error", preflight)
+        with patch.object(ci, "cargo") as cargo:
+            ci.main(["validate"])
+            cargo.assert_not_called()
+        for old, new in [
+            ("needs: [preflight, choose-runner", "needs: [choose-runner"),
+            ("needs: preflight", "needs: choose-runner"),
+            ("macos, windows, action]", "macos, action]"),
+            ("length == 11", "length == 10"),
+            ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
+            ("if: always()\n", "if: success()\n"),
+        ]:
+            with self.subTest(old=old), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ci.validate_workflow(workflow.replace(old, new, 1))
+
+    def test_audit_skip_policy_includes_nested_modules_and_conditional_attributes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "soundness_audit.rs").touch()
+            nested = root / "soundness_audit" / "nested" / "case.rs"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("#[cfg_attr(unix, allow(dead_code))]")
+            ci.validate_audit(root)
+            for attr in ["#[ignore]", '#[ignore = "slow"]', "#[cfg_attr(unix, ignore)]",
+                         '# [ cfg_attr( all(unix, test),\n ignore = "slow" ) ]']:
+                nested.write_text(attr)
+                with self.subTest(attr=attr), redirect_stderr(io.StringIO()) as err, \
+                        self.assertRaises(SystemExit):
+                    ci.validate_audit(root)
+                self.assertIn("case.rs", err.getvalue())
+
+
 class WindowsShards(unittest.TestCase):
+    core = [
+        {"name": "core-fast", "part": "core-fast", "save": True},
+        {"name": "core-slow", "part": "core-slow", "save": False},
+    ]
+
     def matrix(self, *args):
         with redirect_stdout(io.StringIO()) as output:
             ci.main(["windows-matrix", *args])
@@ -53,7 +98,7 @@ class WindowsShards(unittest.TestCase):
 
     def test_pull_request_runs_core_and_one_smoke_job(self):
         self.assertEqual(self.matrix("--pull-request"), [
-            {"name": "core", "part": "core", "save": True},
+            *self.core,
             {"name": "tlc", "part": "tlc", "save": False},
         ])
 
@@ -154,8 +199,8 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual(users & elsewhere, set())
 
     def test_full_matrix_runs_the_six_planned_shards_once(self):
-        core, *jobs = self.matrix()
-        self.assertEqual(core, {"name": "core", "part": "core", "save": True})
+        fast, slow, *jobs = self.matrix()
+        self.assertEqual([fast, slow], self.core)
         self.assertEqual(jobs, [
             {"name": f"tlc {k}/6", "part": "tlc", "shard": f"{k}/6", "save": False}
             for k in range(1, 7)
@@ -174,12 +219,32 @@ class WindowsShards(unittest.TestCase):
                 expected = f"tlc {job['shard']}: {len(mine)} tests\n"
                 self.assertIn(expected + "".join(f"  {name}\n" for name in mine), plan.getvalue())
 
+    def test_windows_core_runs_the_original_commands_once(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        windows = workflow.split("\n  windows:\n")[1].split("\n  action:\n")[0]
+        self.assertIn("include: ${{ fromJSON(needs.test-plan.outputs.windows_matrix) }}", windows)
+        self.assertIn("  SKIP_SLOW: --skip real_rustc\n", workflow)
+        branches = re.split(r'(?:if|elif) \[ "\$PART" = "(core-\w+)" \]; then', windows)
+        self.assertCountEqual(branches[1::2], [job["part"] for job in self.core])
+        commands = []
+        for body in branches[2::2]:
+            calls = re.findall(r"^ +(cargo test .+)$", body, re.M)
+            self.assertTrue(calls)
+            commands.extend(calls)
+        self.assertCountEqual(commands, [
+            "cargo test --locked -p warpspec-gen --no-fail-fast",
+            "cargo test --locked -p warpspec-cachefile --no-fail-fast",
+            "cargo test --locked -p warpspec --no-fail-fast --bins "
+            "$CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW",
+        ])
+
     def test_macos_core_covers_windows_suites_and_routes_metal_tests(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
         groups = {}
         for line in workflow.splitlines():
             if line.startswith("  CLI_TESTS_CORE_"):
                 key, args = line.strip().split(": ")
+                self.assertEqual(set(args.split()[::2]), {"--test"})
                 groups[key] = args.split()[1::2]
         fast = groups["CLI_TESTS_CORE_FAST"]
         slow = groups["CLI_TESTS_CORE_SLOW"]
@@ -376,13 +441,51 @@ class TimingWeightedShards(unittest.TestCase):
             ci.run_exact("soundness_audit", ["a::case"], 1, [])
 
     def test_soundness_audit_has_no_ignored_tests(self):
-        ignored = []
-        pattern = re.compile(r"#\[(?:cfg_attr\([^]]*,\s*)?ignore\b")
-        for path in sorted((ci.ROOT / "tests/soundness_audit").rglob("*.rs")):
-            if pattern.search(path.read_text()):
-                ignored.append(path.relative_to(ci.ROOT).as_posix())
-        self.assertEqual(ignored, [])
+        ci.validate_audit(ci.ROOT / "tests")
 
+    def test_cli_measured_loads_stay_balanced(self):
+        timings = ci.load_timings("cli")
+        suites = sorted(p.stem for p in (ci.ROOT / "tests").glob("*.rs"))
+        with patch.object(ci, "test_targets", return_value=suites):
+            split = ci.cli_shards()
+            with redirect_stdout(io.StringIO()) as output:
+                ci.main(["plan", "cli"])
+            listed = [line.strip() for line in output.getvalue().splitlines() if line.startswith("  ")]
+            self.assertEqual(listed, [name for group in split for name in group])
+        self.assertEqual(len(split), 4)
+        self.assertGreater(timings["generate_mode"], 800)
+        self.assertEqual(len({i for i, group in enumerate(split)
+                              if set(group) & {"generate_mode", "view_identity", "display_matrix"}}), 3)
+        fallback = statistics.median(timings.values())
+        loads = [sum(timings.get(name, fallback) for name in group)
+                 for group in split]
+        self.assertLess(max(loads), 1.05 * min(loads))
+
+    def test_audit_isolates_the_longest_case_and_balances_the_rest(self):
+        suite = "soundness_audit"
+        longest = "startup_scope::interval_difference_at_endpoints_matches_exact_set"
+        timings = ci.load_timings(suite)
+        self.assertGreaterEqual(timings[longest], 49 * 60)
+        fallback = statistics.median(timings.values())
+        names = sorted([*timings, *(f"new::{i}" for i in range(600))])
+        split = ci.suite_shards(suite, names, ci.ALL_SHARDED[suite], timings)
+        self.assertEqual(len(split), 18)
+        self.assertEqual(sorted(n for shard in split for n in shard), names)
+        self.assertIn([longest], split)
+        loads = [sum(timings.get(n, fallback) for n in group)
+                 for group in split if longest not in group]
+        self.assertLess(max(loads), 1.05 * min(loads))
+        self.assertLess(max(loads), 2 * timings[longest])
+        with tempfile.TemporaryDirectory() as tmp:
+            modules = Path(tmp) / "modules"
+            modules.write_text("startup_scope\n")
+            with redirect_stdout(io.StringIO()) as output:
+                ci.audit_matrix(modules)
+            workers = json.loads(output.getvalue().splitlines()[0].split("=", 1)[1])
+            self.assertGreaterEqual(len(workers), 2)
+            with patch.object(ci, "listed", return_value=names), patch.object(ci, "run_exact") as run:
+                ci.audit(modules, workers[0])
+                run.assert_called_once_with(suite, [longest], len(names), ["--test-threads=2"])
 
     def test_lpt_isolates_heavy_tests_and_covers_all_once(self):
         names = ["a_heavy", "b_heavy", "c_med", "d_med", "e_fast", "f_fast", "g_new"]
