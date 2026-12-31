@@ -892,13 +892,16 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             }) => {
                 let (coverage, dump) = match graph {
                     Some(graph) => graph.graph(&self.m),
-                    None if prog.coverage || prog.dump.is_some() => {
-                        Err(crate::error::Fault::Internal(
-                            "a compiled search that recorded no state graph".into(),
-                        ))
-                    }
-                    None => Ok((None, None)),
+                    None if prog.coverage || prog.dump.is_some() => Ok(None),
+                    None => Ok(Some((None, None))),
                 }
+                .and_then(|recorded| {
+                    recorded.ok_or_else(|| {
+                        crate::error::Fault::Internal(
+                            "a compiled search that recorded no state graph".into(),
+                        )
+                    })
+                })
                 .map_err(|f| after_startup(&self.m, stop(f)))?;
                 self.m.output.prints.enter(PrintPhase::Search);
                 lookups
@@ -925,11 +928,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 ))
             }
             SearchInput::Compiled(BoundEvidence::Witness(w)) => {
-                let (coverage, dump) = w
+                let history = w
                     .graph(&self.m)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
                 run(*self.phase.started, finalizing, SearchInput::Compiled(w)).map(
-                    |((verdict, stats, trace, symmetry, _, _), ending)| {
+                    |((verdict, stats, trace, symmetry, coverage, dump), ending)| {
+                        let (coverage, dump) = history.unwrap_or((coverage, dump));
                         ((verdict, stats, trace, symmetry, coverage, dump), ending)
                     },
                 )

@@ -298,6 +298,20 @@ impl Graph {
         Ok(())
     }
 
+    /// An error stopped the search in Init, which had kept `states`
+    pub(crate) fn init_raised<'s>(
+        &mut self,
+        m: &Machine<'_>,
+        states: impl Iterator<Item = &'s [Value]>,
+    ) -> R<()> {
+        if let Some(w) = &mut self.dump {
+            for s in states {
+                w.init(m.prog, m.budget(), s)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The next step's state is another one
     pub(crate) fn expand(&mut self) {
         self.from = None;
