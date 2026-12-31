@@ -1042,9 +1042,7 @@ mod tests {
                 at: 0,
                 site: SiteRef::Fork,
             })),
-            DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::Trapped {
-                at: 0,
-            })),
+            DeviceStop::Evidence(Evidence::Trapped),
             DeviceStop::Claim(ClaimError::Evidence),
             DeviceStop::Request(Mismatch::Model),
             DeviceStop::Request(Mismatch::Liveness),

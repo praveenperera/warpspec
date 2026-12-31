@@ -36,6 +36,7 @@ pub use search::{
     FirstInvariant, Goal, Initial, Keep, Last, Missed, OrderedEnd, OrderedGraph, OrderedPath, Path,
     PrunedEnd, PrunedKid, Reached, Row, Seen, States, Target, label, pruned_init, reconstruct,
     reconstruct_first_invariant, reconstruct_goals, reconstruct_graph, reconstruct_ordered,
+    trapped,
 };
 pub use value::Val;
 

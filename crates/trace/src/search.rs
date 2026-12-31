@@ -70,6 +70,15 @@ pub enum Candidate<K = u128> {
     },
     /// A generated state with unassigned words
     Incomplete(Vec<Option<u64>>),
+    /// A state the constraints keep whose fingerprint or invariants trapped. It has no key: any
+    /// it came with may be another state's, so no search looks it up or goes past it
+    Trapped(Vec<u64>),
+}
+
+/// Whether an invariant `code` names no invariant, which marks a state whose fingerprint or
+/// invariants trapped ([`Candidate::Trapped`])
+pub const fn trapped(code: u32) -> bool {
+    code == warpspec_abi::INV_OVERFLOW
 }
 
 /// The result of looking up a kept key in discovery order
@@ -222,7 +231,8 @@ pub struct States {
     /// Each state's key: its 64-bit fingerprint, or its 128-bit one where the model keys on
     /// 128 bits, never cut to 64
     pub fingerprints: Vec<u128>,
-    /// Each state's invariant code: 0, or the code of the first invariant that fails
+    /// Each state's invariant code: 0, or the code of the first invariant that fails. A state
+    /// whose code is [`trapped`] has no key, whatever `fingerprints` holds for it
     pub codes: Vec<u32>,
 }
 
@@ -333,8 +343,8 @@ pub trait Expand {
 
     /// `expand` for a display search, which holds the keys `seen` already: the backend may
     /// leave out a successor whose key `seen` holds, counting only the successors it returns
-    /// in a pruned successor's `after_kids`, and may give such a successor any invariant code,
-    /// as the search never checks it again
+    /// in a pruned successor's `after_kids`, and may give such a successor any invariant code
+    /// that is not [`trapped`], as the search never checks it again
     fn expand_unseen(
         &mut self,
         states: &[u64],
@@ -1102,6 +1112,13 @@ impl DisplaySearch<'_, '_> {
         }
     }
 
+    fn all_met(&self) -> bool {
+        self.found
+            .iter()
+            .zip(&self.done)
+            .all(|(found, done)| found.is_some() || done.is_some())
+    }
+
     fn reached(q: &Queue<Display>, hit: Hit, path: bool) -> Reached {
         if let End::Pruned(PrunedEnd::Init(j)) = hit.end {
             return Reached {
@@ -1328,6 +1345,16 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
                         || parent_hit(i, end.clone(), Some(p.code)),
                     );
                 } else if out.parents.get(k).is_some_and(|&p| p as usize == i) {
+                    if trapped(out.kids.codes[k]) {
+                        // only a goal met before it can stand
+                        return if self.all_met() {
+                            Ok(out.done)
+                        } else {
+                            Err(Error::Evidence(
+                                "the trace search reached a state whose fingerprint or invariants trapped",
+                            ))
+                        };
+                    }
                     let id = q.history.count;
                     if q.discover(
                         out.kids.fingerprints[k],
@@ -1458,7 +1485,8 @@ impl Candidate {
             Self::Intermediate => return Err(Error::Evidence("intermediate in Init")),
             Self::Kept { state, .. }
             | Self::Pruned { state, .. }
-            | Self::BeforeInsertion { state, .. } => state.len(),
+            | Self::BeforeInsertion { state, .. }
+            | Self::Trapped(state) => state.len(),
             Self::Fault { state, .. } | Self::Overflow { state, .. } | Self::Incomplete(state) => {
                 state.len()
             }
@@ -1517,6 +1545,7 @@ impl Candidate {
             },
             Self::Intermediate => unreachable!(),
             Self::Incomplete(state) => Candidate::Incomplete(state),
+            Self::Trapped(state) => Candidate::Trapped(state),
         })
     }
 }
@@ -1536,7 +1565,8 @@ impl Candidate<Admission> {
             Self::Pruned { .. }
             | Self::BeforeInsertion { .. }
             | Self::Fault { .. }
-            | Self::Overflow { .. } => Some(VisitEnd::Settled),
+            | Self::Overflow { .. }
+            | Self::Trapped(_) => Some(VisitEnd::Settled),
         }
     }
 
@@ -1547,7 +1577,8 @@ impl Candidate<Admission> {
             Self::Intermediate
             | Self::Kept { .. }
             | Self::Pruned { .. }
-            | Self::BeforeInsertion { .. } => InitEnd::Check,
+            | Self::BeforeInsertion { .. }
+            | Self::Trapped(_) => InitEnd::Check,
         }
     }
 }
@@ -1746,6 +1777,8 @@ mod tests {
         prune: Option<(u64, Option<u32>)>,
         /// The state whose slot 1 overflows
         over: Option<u64>,
+        /// The successor that trapped, which comes with state 0's fingerprint
+        trap: Option<u64>,
         init_pruned: Vec<u32>,
         init_at: Vec<u32>,
     }
@@ -1811,8 +1844,13 @@ mod tests {
                     }
                     kept_of_parent += 1;
                     e.kids.words.push(t);
-                    e.kids.fingerprints.push(t.into());
-                    e.kids.codes.push(u32::from(t == self.bad));
+                    let trap = self.trap == Some(t);
+                    e.kids.fingerprints.push(if trap { 0 } else { t.into() });
+                    e.kids.codes.push(if trap {
+                        warpspec_abi::INV_OVERFLOW
+                    } else {
+                        u32::from(t == self.bad)
+                    });
                     e.parents.push(i as u32);
                     e.slots.push(slot);
                 }
@@ -1843,8 +1881,36 @@ mod tests {
             copies: 1,
             prune: None,
             over: None,
+            trap: None,
             init_pruned: Vec::new(),
             init_at: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_search_stops_at_a_trapped_successor_unless_its_goal_came_first() {
+        let find = |trap, bad, target| {
+            let mut c = Counter {
+                trap: Some(trap),
+                ..counter(&[0], 9, bad, 2)
+            };
+            reconstruct(&mut c, target, 100)
+        };
+        // 0 steps to 1, then to 2
+        let before = find(2, 1, Target::Invariant(1)).unwrap();
+        assert_eq!(
+            (before.states, before.end),
+            (vec![vec![0], vec![1]], End::Last)
+        );
+        for (trap, bad, target) in [
+            (1, 2, Target::Invariant(1)),
+            (2, 3, Target::Invariant(1)),
+            (2, 99, Target::Deadlock),
+        ] {
+            assert!(
+                matches!(find(trap, bad, target), Err(Error::Evidence(_))),
+                "{trap} {bad}"
+            );
         }
     }
 

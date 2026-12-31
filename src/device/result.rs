@@ -246,6 +246,7 @@ impl DeviceStop {
                 Evidence::DisplayOnly
                 | Evidence::Ordered(_)
                 | Evidence::OrderedRecord(_)
+                | Evidence::Trapped
                 | Evidence::Unreached(_)
                 | Evidence::Broken(_)
                 | Evidence::Trace(_)
@@ -320,6 +321,9 @@ pub enum Evidence {
     Ordered(&'static str),
     /// Decoding the device's ordered records failed with a typed reason
     OrderedRecord(OrderedRecordError),
+    /// The ordered walk reached a state whose fingerprint or invariants trapped, before any
+    /// failure TLC reports
+    Trapped,
     /// The ordered walk needed more states than it may keep, so which failure TLC meets
     /// first is unknown, though the device's evidence is sound
     TraceLimit(u64),
@@ -364,6 +368,9 @@ impl fmt::Display for Evidence {
             Self::DisplayOnly => f.write_str("the tracer has no ordered evidence to settle a run"),
             Self::Ordered(m) => write!(f, "the ordered trace refused the device's evidence: {m}"),
             Self::OrderedRecord(e) => write!(f, "{e}"),
+            Self::Trapped => f.write_str(
+                "the ordered walk reached a state whose fingerprint or invariants trapped",
+            ),
             Self::TraceLimit(n) => {
                 write!(
                     f,
@@ -817,7 +824,8 @@ where
             | Candidate::BeforeInsertion { .. }
             | Candidate::Fault { .. }
             | Candidate::Overflow { .. }
-            | Candidate::Incomplete(_) => return Err(failed.into()),
+            | Candidate::Incomplete(_)
+            | Candidate::Trapped(_) => return Err(failed.into()),
         }
     }
     let roots = keys.len() as u64;
@@ -1102,7 +1110,8 @@ fn passed(c: &Candidate<Admission>) -> Result<ClaimCandidate, DeviceStop> {
         | Candidate::BeforeInsertion { .. }
         | Candidate::Fault { .. }
         | Candidate::Overflow { .. }
-        | Candidate::Incomplete(_) => return Err(Disagreement::EarlyFailure.into()),
+        | Candidate::Incomplete(_)
+        | Candidate::Trapped(_) => return Err(Disagreement::EarlyFailure.into()),
     };
     Ok(ClaimCandidate {
         state: state.clone(),
@@ -1272,6 +1281,7 @@ fn init_failure(
             }),
             bits: ERR_ENCODING,
         },
+        Candidate::Trapped(_) => return Err(Evidence::Trapped.into()),
         Candidate::Intermediate | Candidate::Kept { .. } | Candidate::Pruned { .. } => {
             return Err(Evidence::Ordered("Init ended at a state that passed").into());
         }
@@ -1452,6 +1462,7 @@ fn successor(
             },
             bits: ERR_ENCODING,
         },
+        Candidate::Trapped(_) => return Err(Evidence::Trapped.into()),
         Candidate::Intermediate | Candidate::Kept { .. } | Candidate::Pruned { .. } => {
             return Err(Evidence::Ordered("the walk ended at a successor that passed").into());
         }

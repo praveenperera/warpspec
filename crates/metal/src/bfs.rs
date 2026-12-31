@@ -1247,10 +1247,8 @@ bool fingerprint(thread const State& st, thread ulong& key) {
     /// fingerprints stops at it and none takes it for a repeat of Init's state
     #[test]
     fn metal_stops_at_a_successor_whose_fingerprint_traps() {
-        use warpspec_gpu::error::SearchError;
         use warpspec_gpu::live::Verdict;
-        use warpspec_gpu::trace::OrderedRecordError;
-        use warpspec_trace::search::Expand;
+        use warpspec_trace::{Candidate, OrderedEnd, Target, reconstruct, reconstruct_ordered};
 
         let model = crate::test_support::trapped_key(false);
         let group = crate::DEFAULT_GROUP;
@@ -1265,14 +1263,13 @@ bool fingerprint(thread const State& st, thread ulong& key) {
             spill: None,
         };
         let compact = crate::compact::run(&model, &compact).expect("the compact search");
-        for (search, stop, distinct) in [
-            ("exact", exact.stop, exact.totals.distinct),
-            ("compact", compact.stop, compact.totals.distinct),
-        ] {
+        for (search, stop) in [("exact", exact.stop), ("compact", compact.stop)] {
             let stop = stop.unwrap_or_else(|| panic!("the {search} search passed"));
             assert_eq!(stop.err, warpspec_abi::ERR_ENCODING, "{search}");
-            assert_eq!(distinct, 1, "{search}");
         }
+        assert_eq!(exact.totals.distinct, 1);
+        // a stopped compact search reports no totals
+        assert_eq!(compact.totals, Totals::default());
 
         let live = crate::live::Options {
             slots_log2: MIN_SLOTS_LOG2,
@@ -1288,13 +1285,15 @@ bool fingerprint(thread const State& st, thread ulong& key) {
         assert_eq!(stop.err, warpspec_abi::ERR_ENCODING);
 
         let mut tracer = crate::trace::Tracer::new(&model).expect("the trace kernels");
-        let refused = SearchError::OrderedRecord(OrderedRecordError::Trapped { at: 0 });
-        let shown = tracer.expand(&[0]).expect_err("a display expansion");
-        assert_eq!(shown.to_string(), refused.to_string());
-        let ordered = tracer
-            .ordered_expand(&[0])
-            .expect_err("an ordered expansion");
-        assert_eq!(ordered.to_string(), refused.to_string());
+        let shown = reconstruct(&mut tracer, Target::Invariant(1), 100);
+        assert!(matches!(
+            shown,
+            Err(warpspec_trace::search::Error::Evidence(_))
+        ));
+        let path = reconstruct_ordered(&mut tracer, 100).expect("the ordered replay");
+        assert_eq!(path.end, OrderedEnd::Successor);
+        let results: Vec<_> = path.edges().map(|e| e.result.clone()).collect();
+        assert_eq!(results, [Candidate::Trapped(vec![1])]);
     }
 
     #[test]
