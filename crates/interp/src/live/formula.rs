@@ -155,13 +155,14 @@ impl From<Fault> for PlanError {
 /// order after startup definitions have been evaluated
 pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, StartupFail> {
     let mut out = ResolvedProps::default();
-    for (n, e) in &m.prog.plan.invariants {
-        if !matches!(e.kind, ExprKind::Call(id,_) if m.root_written(id)) {
-            out.invariant(n, e);
-        }
-    }
+    let mut invariants = m.prog.plan.invariants.iter();
     for step in &m.prog.plan.startup.steps {
-        if let warpspec_sema::plan::StartupStep::Property(r, range) = step
+        if let warpspec_sema::plan::StartupStep::Invariant(r) = step {
+            let (name, expr) = invariants.next().expect("one expression per invariant");
+            if crate::startup::predicate(m, r, "invariant")? {
+                out.invariant(name, expr);
+            }
+        } else if let warpspec_sema::plan::StartupStep::Property(r, range) = step
             && !m.root_written(r.op)
         {
             out.property(m, range.clone())?;

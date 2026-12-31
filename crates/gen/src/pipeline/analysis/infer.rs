@@ -828,11 +828,11 @@ impl<'a> Infer<'a, '_> {
                 self.tuple(xs)
             }
             ExprKind::Product(xs) => {
-                let mut parts = Vec::with_capacity(xs.len());
-                for x in xs {
-                    let set = self.eval(x, cx);
-                    parts.push(self.s.elem(set));
+                let sets: Vec<_> = xs.iter().map(|x| self.eval(x, cx)).collect();
+                if let Some(product) = self.known_product(&sets) {
+                    return self.s.value(product);
                 }
+                let parts = sets.into_iter().map(|set| self.s.elem(set)).collect();
                 let t = self.tuple(parts);
                 self.s.set(t, None)
             }
@@ -845,6 +845,27 @@ impl<'a> Infer<'a, '_> {
             | ExprKind::Enabled(_)
             | ExprKind::Temporal(..) => self.s.booleans(),
         }
+    }
+
+    fn known_product(&self, sets: &[ShapeId]) -> Option<CanonValue> {
+        let factors = sets
+            .iter()
+            .map(|&set| match self.s.known(set)?.node() {
+                Node::Set(xs) => Some(xs),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let rows = warpspec_value::canon::ops::product_rows(
+            factors,
+            EACH_MEMBER,
+            "constant product in layout inference",
+        )
+        .ok()?;
+        let members = rows
+            .map(|row| self.s.tree.seq(row))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        self.s.tree.set(members).ok()
     }
 
     fn string(&mut self, text: &str) -> ShapeId {

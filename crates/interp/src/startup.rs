@@ -93,7 +93,7 @@ impl StartupFail {
 }
 
 /// Read a root-table entry, never a declaration memo or an estimate of what might fold
-fn predicate(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<bool, Stop> {
+pub(crate) fn predicate(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<bool, Stop> {
     let shown = match m.root_entry(r.op) {
         RootEntry::Definition => return Ok(true),
         RootEntry::Value(Value::Bool(true)) => return Ok(false),

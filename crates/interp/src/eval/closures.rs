@@ -54,11 +54,7 @@ impl<T> Closures<T> {
     }
 
     fn sweep(&mut self, live: &[bool]) {
-        for (slot, keep) in self.slots.iter_mut().zip(live) {
-            if !keep {
-                *slot = None;
-            }
-        }
+        self.sweep_tail(0, live);
         self.next = 0;
     }
 
@@ -357,6 +353,14 @@ impl<'p> Machine<'p> {
         Ok(live.functions[id.0 as usize])
     }
 
+    /// Between serialized batches no state can carry a worker-local handle.
+    pub(crate) fn reclaim_worker_closures(&self, props: &ResolvedProps<'p>) -> R<()> {
+        if self.lazy.funs.borrow().len() + self.lazy.filters.borrow().len() < 256 {
+            return Ok(());
+        }
+        self.reclaim_closures(&[], props)
+    }
+
     /// A trace boundary has no active evaluation stack or pending successor
     pub(crate) fn reclaim_closures(
         &self,
@@ -636,6 +640,30 @@ mod tests {
 
         // without the tower only Prop's and Saved's closures survive
         m.reclaim_closures(&[state.to_vec()], &props).unwrap();
+        assert_eq!(live_slots(&m.lazy.funs.borrow()), 2);
+        assert_eq!(live_slots(&m.lazy.filters.borrow()), 2);
+    }
+
+    #[test]
+    fn worker_batches_reuse_slots_and_preserve_property_captures() {
+        let prog = sim_closures();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        let props = resolve_props(&m).unwrap_or_else(|_| panic!("SimClosures props resolve"));
+        let inv = &props.invariants[0];
+        let state = [Value::Int(0)];
+        for _ in 0..512 {
+            let holds = m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&state)));
+            assert!(matches!(holds, Ok(Value::Bool(true))));
+            m.reclaim_worker_closures(&props).unwrap();
+        }
+        assert!(m.lazy.funs.borrow().len() + m.lazy.filters.borrow().len() <= 260);
+        m.reclaim_closures(&[], &props).unwrap();
         assert_eq!(live_slots(&m.lazy.funs.borrow()), 2);
         assert_eq!(live_slots(&m.lazy.filters.borrow()), 2);
     }

@@ -16,6 +16,10 @@ The compiler starts Init with the full unroll limit and a 250,000-node expansion
 
 For membership in a function set, the compiler can list products of finite scalar sets and constant integer intervals. Each factor and the whole product must fit the enumeration limit. It checks domain equality before it tests the values in key order.
 
+Layout inference keeps the exact keys of a small Cartesian product when each factor is known. The checked store still validates every assignment. A separate analysis follows function constructors through assignments, calls and `EXCEPT` to establish when a lazy receiver consumes the whole tuple key. A multi-bound lambda can read only a prefix, so an unknown receiver retains the arity guard.
+
+Parallel interpreter workers resolve invariants from the same configuration references and startup table as the coordinator. This keeps invariant indices aligned when startup has already settled a constant. Between batches of serialized successors, workers without a temporal reader trace live evaluator and property references and reuse unreachable closure slots.
+
 Compiled counts distinguish assignments from distinct states. A lazy union returned by an operator can assign the same successor twice. In contrast, TLC flattens an enumeration of enumerated sets under `UNION` and removes duplicates before assignment.
 
 `bind_claim` checks the request and binds the registers and seen states to the run. Each table needs either data from the same name store or proof that the finalizers and trace recovery cannot read it. A supplied seen set must contain exactly one row per distinct state.
