@@ -6,8 +6,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::gen_error_class::forced;
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, Tlc, arg, assert_report, write_spec};
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
@@ -64,10 +65,28 @@ fn assert_refused(module: &str, (code, v): (Option<i32>, Value), reason: &str, b
         v["error"]["kind"], "generation",
         "{module} on {backend}: {v}"
     );
+    assert_eq!(
+        v["error"]["reason"], "unsupported",
+        "{module} on {backend}: {v}"
+    );
     let message = v["error"]["message"].as_str().expect("a message");
     assert!(
-        message.contains(&format!("{module}.tla: {reason}")),
+        message.contains(&format!(
+            "the local copy of the standard module {module}: {reason}"
+        )),
         "{module} on {backend}: {message}"
+    );
+}
+
+/// A check refused for the local copy of `module`, some of whose operators TLC computes in Java
+fn assert_java_copy_refused(module: &str, (code, v): (Option<i32>, Value), backend: &str) {
+    let at = format!("{module} on {backend}");
+    let v = assert_report(&at, code, v, &Tlc::Unsupported);
+    assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+    let message = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains(&format!("the local copy of the module {module}, ")),
+        "{at}: {message}"
     );
 }
 
@@ -357,6 +376,11 @@ fn startup_constants_follow_tlcs_level_bound() {
                 "--json",
             ]);
             let v = json(&out);
+            if *exit == 0 && forced(backend) {
+                // no initial state gives the compiled model a layout for x
+                assert_report(backend, out.status.code(), v, &Tlc::Unsupported);
+                continue;
+            }
             assert_eq!(out.status.code(), Some(*exit), "{tla} on {backend}: {v}");
             match exit {
                 151 => assert_eq!(v["error"]["kind"], "config", "{tla} on {backend}: {v}"),
@@ -377,8 +401,9 @@ fn startup_constants_follow_tlcs_level_bound() {
 
 /// A local copy of a module whose operators TLC replaces with Java, `Bags` from tla2tools or
 /// `Functions` from CommunityModules: TLC binds the Java by module and operator name, so it
-/// ignores the copy's definitions. A copy that changes one is refused; one that keeps every
-/// built-in definition and adds its own checks as TLC does
+/// ignores the copy's definitions. A copy that changes one is refused, and so is one that
+/// keeps every built-in definition and adds its own, on which TLC exits 12; an unmodified copy
+/// checks as TLC does
 #[test]
 fn local_copies_of_java_modules_keep_tlcs_operators() {
     let functions = std::fs::read_to_string(
@@ -401,7 +426,6 @@ fn local_copies_of_java_modules_keep_tlcs_operators() {
                 1,
             ),
             bag_spec,
-            "Bags!SetToBag",
         ),
         (
             "Functions",
@@ -411,38 +435,24 @@ fn local_copies_of_java_modules_keep_tlcs_operators() {
                 1,
             ),
             func_spec,
-            "Functions!IsInjective",
         ),
     ];
     for backend in BACKENDS {
-        for (module, text, tla, op) in &refused {
+        for (module, text, tla) in &refused {
             let base = if *module == "Bags" {
                 bags
             } else {
                 functions.as_str()
             };
             assert_ne!(text, base, "{module} defines the replaced operator");
-            let (code, v) = beside(module, text, tla, backend);
-            assert_eq!(code, Some(1), "{module} on {backend}: {v}");
-            assert_eq!(
-                v["error"]["kind"], "generation",
-                "{module} on {backend}: {v}"
-            );
-            let message = v["error"]["message"].as_str().expect("a message");
-            assert!(
-                message.contains(&format!("{op} is implemented by TLC in Java")),
-                "{module} on {backend}: {message}"
-            );
+            assert_java_copy_refused(module, beside(module, text, tla, backend), backend);
         }
         let end = bags.find("\n====").expect("the module's end");
         let extended = format!("{}\nOwnHelper == 1{}", &bags[..end], &bags[end..]);
-        let (code, v) = beside("Bags", &extended, bag_spec, backend);
-        assert_eq!(code, Some(12), "extended Bags on {backend}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
-        assert_eq!(
-            v["trace"].as_array().map(Vec::len),
-            Some(1),
-            "{backend}: {v}"
+        assert_java_copy_refused(
+            "Bags",
+            beside("Bags", &extended, bag_spec, backend),
+            backend,
         );
         let (code, v) = beside("Functions", &functions, func_spec, backend);
         assert_eq!(code, Some(0), "unmodified Functions on {backend}: {v}");
@@ -481,44 +491,21 @@ fn java_module_with_changed_imports_or_modified_dependency_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("Functions.tla"), &rewired).unwrap();
         std::fs::write(dir.path().join("ReviewFolds.tla"), review_folds).unwrap();
-        let (code, v) = check(dir.path(), fold_spec, backend);
-        assert_eq!(code, Some(1), "rewired Functions on {backend}: {v}");
-        assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("Functions!FoldFunction is implemented by TLC in Java")),
-            "{backend}: {v}"
-        );
+        assert_java_copy_refused("Functions", check(dir.path(), fold_spec, backend), backend);
 
         // bundled Functions.tla with modified local Folds.tla
-        let (code, v) = beside("Folds", fake_folds, fold_spec, backend);
-        assert_eq!(code, Some(1), "modified Folds on {backend}: {v}");
-        assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("Functions!FoldFunction is implemented by TLC in Java")),
-            "{backend}: {v}"
+        assert_java_copy_refused(
+            "Folds",
+            beside("Folds", fake_folds, fold_spec, backend),
+            backend,
         );
 
         // SequencesExt @Evaluation Java overrides
-        for (mod_text, spec, op) in [
-            (
-                seq_first_mod,
-                seq_first_spec,
-                "SequencesExt!ReplaceFirstSubSeq",
-            ),
-            (seq_all_mod, seq_all_spec, "SequencesExt!ReplaceAllSubSeqs"),
-        ] {
-            let (code, v) = beside("SequencesExt", mod_text, spec, backend);
-            assert_eq!(code, Some(1), "{op} on {backend}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{op} on {backend}: {v}");
-            assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains(&format!("{op} is implemented by TLC in Java"))),
-                "{op} on {backend}: {v}"
+        for (mod_text, spec) in [(seq_first_mod, seq_first_spec), (seq_all_mod, seq_all_spec)] {
+            assert_java_copy_refused(
+                "SequencesExt",
+                beside("SequencesExt", mod_text, spec, backend),
+                backend,
             );
         }
     }

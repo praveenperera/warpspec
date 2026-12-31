@@ -868,6 +868,42 @@ impl<'a> Spec<'a> {
         self.check_set_size(fits, id)
     }
 
+    /// Stops the run where a vector TLC grows one entry at a time passes `-maxSetSize`
+    pub(super) fn check_vector(&mut self, len: CoreVal, id: Option<ExprId>) -> R<()> {
+        let limit = self.vector_limit();
+        let Ok(max) = i32::try_from(limit) else {
+            return Ok(());
+        };
+        let entries = static_int(&len).and_then(|n| u64::try_from(n).ok());
+        if entries.is_some_and(|n| n > limit) {
+            return Err(DeclineReason::UnboundedSet {
+                expr: id,
+                entries,
+                limit,
+            }
+            .into());
+        }
+        let max = CoreVal::Static(self.tree.int(max));
+        let fits = self.compare(CoreBinOp::Le, len, max, id)?;
+        self.trap_unless(
+            fits,
+            TrapReason::SetCharge,
+            "a vector growing past -maxSetSize",
+            id,
+        )
+    }
+
+    /// Stops the run where the keys of a function TLC lists into a growing vector pass
+    /// `-maxSetSize`
+    pub(super) fn check_keys(&mut self, keys: &CoreVal, id: Option<ExprId>) -> R<()> {
+        let most = self.most(keys).map(u64::from);
+        if most.is_some_and(|n| n <= self.vector_limit()) {
+            return Ok(());
+        }
+        let count = self.set_count(keys, id)?;
+        self.check_vector(count, id)
+    }
+
     pub(super) fn check_materialized(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<()> {
         let count = self.set_count(set, id)?;
         self.check_count(count, id)

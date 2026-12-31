@@ -10,7 +10,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::evaluation::FunctionTarget;
+use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, JavaNative, LocalSlot};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::StartupRegister;
@@ -27,8 +27,8 @@ use super::sets::TupleWidth;
 use super::value::{Demand, SEQ_ROOM, all_static, comparable};
 use super::varying::ModelTypes;
 use crate::pipeline::analysis::{
-    BagCall, BitCall, FoldMethod, FuncKind, MAX_SET_BITS, SetClass, ShapeId, Shapes, Span,
-    over_interval, unplanned_builtin,
+    Application, BagCall, BitCall, FoldMethod, FuncKind, MAX_SET_BITS, SetClass, ShapeId, Shapes,
+    Span, application, over_interval, unplanned_builtin,
 };
 
 use super::{
@@ -273,18 +273,12 @@ impl<'a> Spec<'a> {
             }
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
-            B::ColonGt | B::AtAt if all_static(&vals).is_none() => {
-                let op = match b == B::AtAt {
-                    true => ArenaOp::Merge,
-                    false => ArenaOp::Single,
-                };
-                self.on_arena(op, [arg(0), arg(1)], id)
+            B::AtAt => self.merge(args, [arg(0), arg(1)], id),
+            B::ColonGt if all_static(&vals).is_none() => {
+                self.on_arena(ArenaOp::Single, [arg(0), arg(1)], id)
             }
             B::ColonGt => self.folded(&vals, "a function of one key", id, |s, v| {
                 ops::single::<_, OpError>(s.tree, &v[0], &v[1])
-            }),
-            B::AtAt => self.folded(&vals, "a merge of functions", id, |s, v| {
-                ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1])
             }),
             B::SubSeq => self.sub_seq(arg(0), arg(1), arg(2), id),
             B::Print => {
@@ -1635,6 +1629,112 @@ impl<'a> Spec<'a> {
         };
         let r = f(self, &cs);
         self.op(r, id).map(CoreVal::Static)
+    }
+
+    /// `f @@ g`, whose keys TLC lists into a growing vector: each of `f`, then each `f` lacks.
+    /// Where the two together may pass `-maxSetSize`, TLC may reach that before it compares
+    /// keys that fail
+    fn merge(&mut self, args: &'a [Expr], [f, g]: [CoreVal; 2], id: Option<ExprId>) -> R<CoreVal> {
+        let limit = self.vector_limit();
+        if let (CoreVal::Static(left), CoreVal::Static(right)) = (&f, &g) {
+            let size = |v: &CanonValue| {
+                let keys = ops::domain::<_, OpError>(self.tree, v).ok()?;
+                members(&keys).map(|xs| xs.len() as u64)
+            };
+            let most = size(left).zip(size(right)).map(|(n, m)| n + m);
+            if most.is_some_and(|n| n > limit) {
+                let merged = ops::merge_fcn::<_, OpError>(self.tree, left, right).ok();
+                let entries = merged.as_ref().and_then(size);
+                if entries.is_none_or(|n| n > limit) {
+                    return Err(DeclineReason::UnboundedSet {
+                        expr: id,
+                        entries,
+                        limit,
+                    }
+                    .into());
+                }
+            }
+            return self.folded(&[f, g], "a merge of functions", id, |s, v| {
+                ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1])
+            });
+        }
+        let Some(entries) = self.merged_most(args, [&f, &g], id)? else {
+            return self.on_arena(ArenaOp::Merge, [f, g], id);
+        };
+        let max = self.int(usize::try_from(limit).unwrap_or(usize::MAX))?;
+        let fits = self.compare(CoreBinOp::Le, entries, max, id)?;
+        self.cond(
+            fits,
+            |s| s.on_arena(ArenaOp::Merge, [f.clone(), g.clone()], id),
+            |s| {
+                let merged = s.on_arena_or_trap(ArenaOp::Merge, [f.clone(), g.clone()], id)?;
+                let keys = s.domain(merged.clone(), id)?;
+                s.check_keys(&keys, id)?;
+                Ok(merged)
+            },
+        )
+    }
+
+    /// The keys of `f` and of `g` counted together, none where that is certainly within
+    /// `-maxSetSize`
+    fn merged_most(
+        &mut self,
+        args: &'a [Expr],
+        operands: [&CoreVal; 2],
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let limit = self.vector_limit();
+        let written: Vec<_> = args.iter().map(|e| self.written_keys(e)).collect();
+        if limit > i32::MAX as u64
+            || written
+                .iter()
+                .copied()
+                .sum::<Option<u64>>()
+                .is_some_and(|n| n <= limit)
+        {
+            return Ok(None);
+        }
+        let mut most = Some(0u64);
+        let mut entries = self.int(0)?;
+        for (written, v) in written.into_iter().zip(operands) {
+            let (n, count) = match written {
+                Some(n) => (Some(n), self.int(usize::try_from(n).unwrap_or(usize::MAX))?),
+                None => {
+                    let keys = match sorts::of(v) {
+                        Sort::Dynamic => self.on_arena(ArenaOp::ModuleDomain, [v.clone()], id)?,
+                        sort if sort.is_function() => self.domain(v.clone(), id)?,
+                        // the merge itself raises TLC's error
+                        Sort::Bottom
+                        | Sort::Bool
+                        | Sort::Int
+                        | Sort::Str
+                        | Sort::Model
+                        | Sort::Symbol
+                        | Sort::Set(_)
+                        | Sort::Seq(_)
+                        | Sort::Tuple(_)
+                        | Sort::Record(_)
+                        | Sort::Variants(_)
+                        | Sort::Function { .. } => return Ok(None),
+                    };
+                    (self.most(&keys).map(u64::from), self.set_count(&keys, id)?)
+                }
+            };
+            most = most.zip(n).and_then(|(m, n)| m.checked_add(n));
+            entries = self.arith(CoreBinOp::Add, entries, count, id)?;
+        }
+        Ok(most.is_none_or(|n| n > limit).then_some(entries))
+    }
+
+    /// The most keys `e` has as a chain of `:>` and `@@`
+    fn written_keys(&self, e: &'a Expr) -> Option<u64> {
+        match application(self.input, e, Entry::Value) {
+            Ok(Application::Builtin(BuiltinId::ColonGt, [_, _])) => Some(1),
+            Ok(Application::Builtin(BuiltinId::AtAt, [l, r])) => {
+                self.written_keys(l)?.checked_add(self.written_keys(r)?)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn static_power(&mut self, set: &CanonValue, id: Option<ExprId>) -> R<CanonValue> {

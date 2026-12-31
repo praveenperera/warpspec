@@ -92,8 +92,8 @@ fn java_with(dir: &Path, backend: &str, jvm: &[&str], spec: &str, env: &[(&str, 
 /// with `=true` passes (1 distinct of 2 generated). A property only the command line sets
 /// reads as given, and without it the ASSUME reading it fails (exit 10), as in TLC. With
 /// the cdot property off or unset, `Cdot`'s ASSUME on it fails first, as TLC's does (exit
-/// 10). A spec that writes `\cdot` with no such guard, which TLC then refuses to evaluate
-/// (exit 75), stops with exit 1 rather than composing as with the property on
+/// 10). A spec that composes with no such guard raises TLC's error on the initial state's
+/// first step (exit 75, 1 state generated) rather than composing as with the property on
 #[test]
 fn warpspec_java_reads_the_command_lines_system_properties() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -161,15 +161,21 @@ fn warpspec_java_reads_the_command_lines_system_properties() {
             let bare = java(dir.path(), backend, jvm, "Bare.tla");
             assert_eq!(
                 bare.status.code(),
-                Some(1),
+                Some(75),
                 "{backend} {jvm:?}: {}",
                 text(&bare)
             );
-            assert!(
-                text(&bare).contains("action composition"),
-                "{backend} {jvm:?}: {}",
-                text(&bare)
-            );
+            for part in [
+                "The current version of TLC does not support action composition",
+                "State 1: <Initial predicate>\nx = 0",
+                "1 states generated, 1 distinct states found, 0 states left on queue.",
+            ] {
+                assert!(
+                    text(&bare).contains(part),
+                    "{backend} {jvm:?} {part}: {}",
+                    text(&bare)
+                );
+            }
         }
         let cdot_on = java(
             dir.path(),

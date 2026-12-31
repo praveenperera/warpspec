@@ -481,11 +481,31 @@ impl<'a> Spec<'a> {
                     return unsupported("a function action on an intermediate state");
                 }
                 let built = self.constructor(f, env);
-                self.applied_once(f, env, built.as_ref(), &st)?;
+                let target = entry.function_target();
+                let whole = match &built {
+                    Some(c) => self.built_before_key(c, target, &st)?,
+                    None => false,
+                };
+                if !(whole && built.as_ref().is_some_and(|c| c.anew)) {
+                    self.applied_once(f, env, built.as_ref(), &st)?;
+                }
                 let Some(c) = built else {
                     return self.guard_value(e, env, k, st);
                 };
-                let entry = self.entry(c, entry.function_target(), args, env, &st, id)?;
+                if whole {
+                    // an earlier use of a shared name may have kept it unbuilt, where an entry
+                    // no key asks for never fails
+                    let raising = match c.anew {
+                        true => self.raising,
+                        false => self.raising.entry(),
+                    };
+                    let holds = self.raising(raising, |s| {
+                        s.with_target(target, |s| s.applied_built(f, args, env, &st, id))
+                    })?;
+                    let holds = self.boolean(holds, "an action", id)?;
+                    return self.guarded(holds, k, st);
+                }
+                let entry = self.entry(c, target, args, env, &st, id)?;
                 let at = st.clone();
                 return self.entered(&entry, &at, |s, body, env| s.act(body, env, k, st));
             }

@@ -4,7 +4,9 @@
 //! `[0..2147483647 -> {0}]` does. The interpreter and the generator once counted such a set
 //! mathematically, returning 1 where TLC stops
 
-use crate::support::{Expect, Tlc, assert_every_run, assert_report, check_fixture_env};
+use crate::support::{
+    Ends, Expect, Tlc, assert_every_run, assert_report, check_fixture_env, every_run_ends,
+};
 
 #[test]
 fn a_part_whose_size_overflows_is_tlcs_error_before_any_shortcut() {
@@ -17,7 +19,10 @@ fn a_part_whose_size_overflows_is_tlcs_error_before_any_shortcut() {
         assert_every_run(
             module,
             &["--tlc-ints"],
-            &Expect::everywhere(Tlc::Evaluation),
+            &Expect {
+                tier0: Tlc::Evaluation,
+                ..Expect::everywhere(Tlc::TooLarge)
+            },
         );
         let args = ["--cpu-backend", crate::harness::AUTO_COLD, "--tlc-ints"].map(String::from);
         let (code, v) = check_fixture_env(module, &args, &[("WARPSPEC_TIER0_MAX_STATES", "0")]);
@@ -29,4 +34,69 @@ fn a_part_whose_size_overflows_is_tlcs_error_before_any_shortcut() {
         &["--tlc-ints"],
         &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
+}
+
+/// `@@` lists the keys of both functions and `SelectSeq` what it keeps, each in a vector that
+/// grows an entry at a time up to `-maxSetSize`. A key both functions have is listed once, so
+/// a merge past the limit can follow one that fit
+#[test]
+fn a_vector_grown_past_the_limit_stops_the_run() {
+    let fits = Ends::Passes(4, 4, 4);
+    let grows = |n: u64| Ends::Fails {
+        code: 75,
+        kind: "next_evaluation",
+        counts: (n, n, n),
+    };
+    let shifted = r"[i \in 1..10 |-> i + n]";
+    for (what, guard, want, refused) in [
+        (
+            "a key the first function comes to lack",
+            format!(r"({shifted} @@ ((10 + n) :> 0)) # <<>>"),
+            grows(2),
+            Some("runner"),
+        ),
+        (
+            "a key the first function always has",
+            format!(r"({shifted} @@ ((1 + n) :> 0)) # <<>>"),
+            fits,
+            None,
+        ),
+        (
+            "equal domains",
+            format!(r"DOMAIN ({shifted} @@ [i \in 1..10 |-> n]) # {{}}"),
+            fits,
+            None,
+        ),
+        (
+            "a constant merge past the limit",
+            r"DOMAIN ([i \in 1..10 |-> i] @@ (11 :> 0)) = 1..11".into(),
+            grows(1),
+            Some("runner"),
+        ),
+        (
+            "a merge applied to a key",
+            r"([i \in 1..10 |-> 1 + n] @@ (11 :> 1))[11] = 1".into(),
+            grows(1),
+            Some("runner"),
+        ),
+        (
+            "ten entries kept",
+            r"Len(SelectSeq([i \in 1..12 |-> i + n], LAMBDA a: a > n + 2)) = 10".into(),
+            fits,
+            None,
+        ),
+        (
+            "an eleventh entry kept",
+            r"Len(SelectSeq([i \in 1..12 |-> i + n], LAMBDA a: a > 5 - n)) < 12".into(),
+            grows(3),
+            Some("runner"),
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, Sequences, TLC\nVARIABLE n\nInit == n = 0\n\
+             Next == n < 3 /\\ ({guard}) /\\ n' = n + 1\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        every_run_ends(what, (&tla, cfg, &["--max-set-size", "10"]), want, refused);
+    }
 }

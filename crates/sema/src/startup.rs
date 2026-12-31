@@ -605,6 +605,9 @@ pub enum TemporalTest<X> {
     },
     /// An action or stuttering step inside a temporal formula
     Square { act: X, sub: X },
+    /// An action a formula gives no subscript, evaluated alone. Only the formulas a violated
+    /// lasso evaluates again hold one
+    Bare(X),
     /// An action property checked on each generated transition
     Implied { act: X, sub: X },
 }

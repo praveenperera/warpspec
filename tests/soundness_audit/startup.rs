@@ -267,7 +267,7 @@ fn a_set_holding_any_still_finds_its_member() {
             u,
             tla,
             &cfg(u),
-            Stop::Runner("unsupported construct in compiled model"),
+            Stop::Runner("unsupported builtin in compiled model"),
             audit::Answer::violated("Inv", (2, 2, 2), trace),
         );
     }
@@ -816,7 +816,7 @@ fn init_control_distinguishes_level_zero_from_the_initial_state() {
     use InitResult::{Pass, ViolatesAt};
 
     let prime = "unsupported feature: a primed expression outside an action";
-    let compose = "unsupported feature: an action-level or temporal form as a value";
+    let compose = EFFECTFUL_COMPOSITION;
     let enabled = "unsupported feature: an ENABLED outside a predicate over a stored state";
     for (init, want, decline) in [
         (
@@ -889,6 +889,7 @@ Inv == x < 2
 
 const EFFECTFUL_ARGUMENT: &str =
     "unsupported effect: an argument with effects, which TLC evaluates at each use";
+const EFFECTFUL_COMPOSITION: &str = "unsupported effect: effects during action composition";
 const INTERPRETED_WALK: &str =
     "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
 
@@ -935,14 +936,14 @@ P(l) == l /\ SelectSeq(<<1>>, LAMBDA e: l) = <<1>>",
             level,
             "x = 0",
             ViolatesAt("1", 2),
-            argument,
+            EFFECTFUL_COMPOSITION,
         ),
         (
             r"P(l) == l = 0 /\ ((l = 1 /\ x' = 2) \cdot (x = 2))",
             level,
             "x = 0",
             Pass(&[]),
-            argument,
+            EFFECTFUL_COMPOSITION,
         ),
         // an ENABLED witness cannot reuse the argument, and a fresh callback
         // read has no cached argument. Both see the initial state's level
@@ -988,19 +989,19 @@ fn init_predicates_reuse_values_but_enabled_walks_the_body() {
             r"P(l) == l /\ ((l /\ x' = 2) \cdot (x = 2))",
             r#"x = 0 \/ (x = 1 /\ P(TLCGet("level") = 0))"#,
             ViolatesAt("1", 2),
-            EFFECTFUL_ARGUMENT,
+            EFFECTFUL_COMPOSITION,
         ),
         (
             r"P(l) == ~l /\ ((l /\ x' = 2) \cdot (x = 2))",
             r#"x = 0 \/ (x = 1 /\ P(TLCGet("level") = 1))"#,
             Pass(&[]),
-            EFFECTFUL_ARGUMENT,
+            EFFECTFUL_COMPOSITION,
         ),
         (
             r"P(l) == l /\ ((l /\ x' = 0) \cdot (x = 0))",
             r#"x = 0 /\ P(PrintT("hit"))"#,
             Pass(once),
-            EFFECTFUL_ARGUMENT,
+            EFFECTFUL_COMPOSITION,
         ),
         (
             r"P(l) == LET g == l IN g = TRUE /\ g /\ x = 0",
@@ -1085,7 +1086,7 @@ Inv == x < 1"#,
             &[0, 1][..],
             (2, 3, 2),
             Some((2, 2, 2)),
-            EFFECTFUL_ARGUMENT,
+            EFFECTFUL_COMPOSITION,
         ),
     ] {
         let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{body}\n====\n");
@@ -1288,7 +1289,13 @@ VARIABLE x
 Init == ((x' = 1) \cdot (x = 1)) /\ x = 0
 Next == UNCHANGED x
 ====";
-    check_init_modes(compose, cfg, Pass(&[]), action, INTERPRETED_WALK);
+    check_init_modes(
+        compose,
+        cfg,
+        Pass(&[]),
+        "unsupported feature: no state the search generates gives variable x a value",
+        INTERPRETED_WALK,
+    );
 }
 
 /// A value read under ENABLED keeps Enabled when primed. The witness

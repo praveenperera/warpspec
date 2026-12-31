@@ -26,7 +26,10 @@ fn assert_bound(name: &str, inv: &str, tier0: &Tlc, compiled: &Tlc) {
     );
     for backend in ["interp", "jit", "rustc", AUTO_COLD] {
         let (code, v): (Option<i32>, Value) = check(&spec, &cfg, backend, &[]);
-        let want = if backend == "interp" { tier0 } else { compiled };
+        let want = match (backend, compiled) {
+            ("interp", _) | (AUTO_COLD, Tlc::Unsupported) => tier0,
+            _ => compiled,
+        };
         assert_report(&format!("{name} on {backend}"), code, v, want);
     }
 }
@@ -72,7 +75,8 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
             }
         }
     }
-    let stop = Tlc::InitEvaluation;
+    // a compiled backend holds neither an infinite set nor one TLC cannot sort
+    let stop = Tlc::Unsupported;
     assert_bound(
         "PastEmptyNat",
         "\\A i \\in {}, j \\in Nat : TRUE",
@@ -227,21 +231,41 @@ fn unchanged_vars_keep_exact_init_bounds_while_primed_vars_widen() {
     for backend in ["interp", "jit", "rustc", AUTO_COLD] {
         let (code, v) = check(&spec, &cfg, backend, &["--tlc-ints".to_string()]);
         assert_eq!(code, Some(0), "UnchangedInitRange on {backend}: {v}");
-        assert_eq!(v["exit_code"], 0, "UnchangedInitRange on {backend}: {v}");
-        if backend == "jit" {
-            let notes: Vec<&str> = v["notes"]
-                .as_array()
-                .expect("notes")
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            assert!(
-                notes
-                    .iter()
-                    .any(|n| n.contains("u_ini: ") && n.contains("(1..8)")),
-                "expected exact 1..8 bound for unchanged u_ini, got {notes:?}"
-            );
-        }
+        assert_eq!(crate::harness::counts(&v), (396, 460, 11), "{backend}: {v}");
+    }
+
+    // Fourteen variables of three bits fit in two words beside u and v; of eight bits or more
+    // they do not
+    let copies: Vec<String> = (1..=14).map(|i| format!("w{i}")).collect();
+    let vars = copies.join(", ");
+    let init: String = copies.iter().map(|w| format!(" /\\ {w} = u")).collect();
+    let primed: Vec<String> = copies.iter().map(|w| format!("{w}' = u")).collect();
+    for (name, step, words, want) in [
+        (
+            "UnchangedPacked",
+            format!("UNCHANGED <<{vars}>>"),
+            2,
+            (183, 247, 8),
+        ),
+        ("PrimedPacked", primed.join(" /\\ "), 8, (136, 200, 3)),
+    ] {
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\n\
+                 EXTENDS Naturals\n\
+                 VARIABLES u, v, {vars}\n\
+                 Init == u \\in 1..8 /\\ v \\in 1..8{init}\n\
+                 Next == (IF u # 0 THEN IF u < v THEN u' = v /\\ v' = u ELSE u' = u - v /\\ v' = v ELSE u' = u /\\ v' = v) /\\ {step}\n\
+                 ====\n"
+            ),
+            "INIT Init\nNEXT Next\n",
+        );
+        let (code, v) = check(&spec, &cfg, "jit", &["--tlc-ints".to_string()]);
+        let v = assert_report(name, code, v, &Tlc::Passed(want));
+        let model = v["model"].as_str().expect("a model summary");
+        assert!(model.starts_with(&format!("{words} words, ")), "{model}");
     }
 
     // Soundness guard: a variable primed indirectly through an operator parameter MUST NOT

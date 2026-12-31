@@ -3,7 +3,7 @@
 //! and `SetPredValue`, matching TLC's Java rules across `interp`, `auto-cold`, `jit`, and `rustc`
 
 use crate::harness::AUTO_COLD;
-use crate::support::{check, write_spec};
+use crate::support::{Tlc, assert_report, check, write_spec};
 
 const ALL_BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
 
@@ -115,12 +115,12 @@ fn isfiniteset_enforces_32bit_size_and_empty_product_semantics() {
                 let at = format!("{name} {backend} {flags:?}: {v}");
                 // a compiled backend may decline a set of functions it does not hold exactly
                 if compiled && code == Some(1) {
-                    assert_eq!(v["result"], "stopped", "{at}");
-                    assert!(
-                        matches!(v["error"]["kind"].as_str(), Some("runner" | "capacity")),
-                        "{at}"
-                    );
-                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+                    let refusal = if v["error"]["kind"] == "capacity" {
+                        Tlc::TooLarge
+                    } else {
+                        Tlc::Unsupported
+                    };
+                    assert_report(&at, code, v, &refusal);
                     continue;
                 }
                 assert_eq!(code, Some(want), "{at}");
@@ -240,6 +240,11 @@ fn lazy_set_constructors_do_not_trigger_isfiniteset_errors() {
     for backend in ALL_BACKENDS {
         let (code, v) = check(&fn_tla, &fn_cfg, backend, &[]);
         let at = format!("LazyFuncEmptyDomSeqIntv {backend}: {v}");
+        // a compiled backend holds no infinite set as a value
+        if matches!(backend, "jit" | "rustc") {
+            assert_report(&at, code, v, &Tlc::Unsupported);
+            continue;
+        }
         assert_eq!(code, Some(0), "{at}");
         assert_eq!(v["result"], "ok", "{at}");
         assert_eq!(v["stats"]["distinct"], 1, "{at}");

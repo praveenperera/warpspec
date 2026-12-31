@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::gen_error_class::{check_every_mode, forced_run};
 use crate::harness::counts;
-use crate::support::stopped_counts;
+use crate::support::{Ends, every_run_ends, stopped_counts};
 
 const CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
 
@@ -446,4 +446,66 @@ fn proven_empty_cap_and_diff_membership_compiles() {
             assert_eq!(counts(v), (3, 3, 3), "{at}: {v}");
         },
     );
+}
+
+/// `SelectSeq` converts its argument to a tuple before it looks at its length, so the empty
+/// string is no empty sequence, whether the argument is known before the search or not
+#[test]
+fn select_seq_takes_an_empty_sequence_and_no_empty_string() {
+    let fails = |distinct, generated| Ends::Fails {
+        code: 255,
+        kind: "next_evaluation",
+        counts: (distinct, generated, 1),
+    };
+    for (what, init, next, want, refused) in [
+        (
+            "a literal string",
+            "x = 0",
+            r#"Len(SelectSeq("", LAMBDA v: x = v)) = 0"#,
+            fails(1, 1),
+            None,
+        ),
+        (
+            "a string in a variable",
+            r#"x = <<1>> \/ x = """#,
+            "SelectSeq(x, LAMBDA v: v > 0) # <<0>>",
+            fails(2, 3),
+            Some("encoding_overflow"),
+        ),
+        (
+            "a string beside a number",
+            r#"x = "" \/ x = 5"#,
+            "Len(SelectSeq(x, LAMBDA v: TRUE)) < 5",
+            fails(2, 2),
+            None,
+        ),
+        (
+            "an empty tuple",
+            "x = 0",
+            "Len(SelectSeq(<<>>, LAMBDA v: x = v)) = 0",
+            Ends::Passes(1, 2, 1),
+            None,
+        ),
+        (
+            "an empty function",
+            "x = 0",
+            r"Len(SelectSeq([i \in {} |-> i], LAMBDA v: x = v)) = 0",
+            Ends::Passes(1, 2, 1),
+            None,
+        ),
+        (
+            "an empty tuple in a variable",
+            r"x = <<1>> \/ x = <<>>",
+            "SelectSeq(x, LAMBDA v: v > 0) # <<0>>",
+            Ends::Passes(2, 4, 1),
+            None,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == {init}\n\
+             Next == {next} /\\ x' = x\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        every_run_ends(what, (&tla, cfg, &[]), want, refused);
+    }
 }

@@ -1,7 +1,7 @@
 //! Set enumeration, normalization and fault order under TLC's minimum vector capacity.
 #[path = "support/parity.rs"]
 mod parity;
-use parity::{Case, Decline, End, rustc_agrees};
+use parity::{Case, Compiled, Decline, End, rustc_agrees};
 use warpspec_abi::{FaultCause, TrapReason};
 
 const CFG: &str = "INIT Init NEXT Next CHECK_DEADLOCK FALSE";
@@ -278,6 +278,7 @@ fn chosen_folded_and_united_sets_keep_their_entry_bounds() {
             traps.iter().any(|at| at.reason == TrapReason::SetCharge),
             "{name}: {traps:?}"
         );
+        rustc_agrees(&[&model]);
     }
 }
 
@@ -299,4 +300,142 @@ Inv == \A p \in 1..2 : \A i \in 1..Len(queue[p]) : queue[p][i] \in {n}"#,
     )
     .compiles(End::Pass, (3, 3, 3));
     rustc_agrees(&[&model]);
+}
+
+/// Exits and counts are those of TLC 2026.11.28 with `-maxSetSize 10`. `SelectSeq` lists what
+/// it keeps, and `@@` the keys of both functions, in a vector that grows an entry at a time
+#[test]
+fn vectors_module_operators_grow_stop_past_the_limit() {
+    let step = |name: &str, guard: &str| {
+        Case::new(
+            name,
+            &format!(
+                r"EXTENDS Naturals, Sequences, TLC
+VARIABLE n
+Init == n = 0
+Next == n < 3 /\ ({guard}) /\ n' = n + 1"
+            ),
+            CFG,
+        )
+        .max_set_size(10)
+    };
+    let models: Vec<Compiled> = [
+        (
+            "KeptFits",
+            r"Len(SelectSeq([i \in 1..12 |-> i + n], LAMBDA a: a > n + 2)) = 10",
+        ),
+        (
+            "MergeFits",
+            r"DOMAIN ([i \in 1..9 |-> i + n] @@ ((11 + n) :> 0)) # {}",
+        ),
+        (
+            "MergeSame",
+            r"DOMAIN ([i \in 1..10 |-> i] @@ (10 :> 0)) = 1..10",
+        ),
+        (
+            "MergeKeyHeld",
+            r"([i \in 1..10 |-> i + n] @@ ((1 + n) :> 0)) # <<>>",
+        ),
+        (
+            "MergeEqualDomains",
+            r"DOMAIN ([i \in 1..10 |-> i + n] @@ [i \in 1..10 |-> n]) # {}",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, guard)| step(name, guard).compiles(End::Pass, (4, 4, 4)))
+    .collect();
+    let arena_free: Vec<_> = (models.iter())
+        .filter(|m| !m.lir().meta.runtime && m.lir().intern.is_none())
+        .collect();
+    assert!(!arena_free.is_empty());
+    rustc_agrees(&arena_free);
+    for (name, guard, reached) in [
+        (
+            "KeptOver",
+            r"Len(SelectSeq([i \in 1..12 |-> i + n], LAMBDA a: a > 5 - n)) < 12",
+            3,
+        ),
+        (
+            "MergeOver",
+            r"DOMAIN ([i \in 1..(8 + n) |-> i] @@ (0 :> 1)) # {}",
+            3,
+        ),
+        (
+            "MergeKeyLost",
+            r"([i \in 1..10 |-> i + n] @@ ((10 + n) :> 0)) # <<>>",
+            2,
+        ),
+        (
+            "MergeApplied",
+            r"([i \in 1..10 |-> 1 + n] @@ (11 :> 1))[11] = 1",
+            1,
+        ),
+        (
+            "MergeAppliedElsewhere",
+            r"([i \in 1..10 |-> 1 + n] @@ (11 :> 1))[1] > 0",
+            1,
+        ),
+        (
+            "KeptNow",
+            r"Len(SelectSeq(<<1,2,3,4,5,6,7,8,9,10,11>>, LAMBDA a: TRUE)) = 11",
+            1,
+        ),
+        (
+            "MergeNow",
+            r"DOMAIN ([i \in 1..10 |-> i] @@ (11 :> 0)) = 1..11",
+            1,
+        ),
+        (
+            "MergeNowCompared",
+            r"([i \in 1..10 |-> 1] @@ (11 :> 1)) # <<>>",
+            1,
+        ),
+        (
+            "MergeNowApplied",
+            r"([i \in 1..10 |-> 1] @@ (11 :> 1))[11] = 1",
+            1,
+        ),
+    ] {
+        let model = step(name, guard).compiles(End::NextError, (reached, reached, reached));
+        let traps = model.package.traps();
+        assert!(
+            traps.iter().any(|at| at.reason == TrapReason::SetCharge),
+            "{name}: {traps:?}"
+        );
+    }
+}
+
+/// Counts are those of TLC 2026.11.28. `TLCEval` lists a powerset, so a union of two such sets
+/// is one enumeration, while a union with a set TLC keeps lazily gives each side's members
+#[test]
+fn a_union_of_converted_sets_gives_each_member_once() {
+    let choosing = |name: &str, set: &str| {
+        Case::new(
+            name,
+            &format!(
+                r"EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = {{}}
+Next == x' \in ({set})"
+            ),
+            CFG,
+        )
+    };
+    for (name, set, generated) in [
+        ("One", r"(SUBSET {1,2}) \cup TLCEval(SUBSET {1,2})", 33),
+        ("Neither", r"(SUBSET {1,2}) \cup (SUBSET {1,2})", 33),
+        ("Whole", r"TLCEval((SUBSET {1,2}) \cup (SUBSET {1,2}))", 17),
+        (
+            "Listed",
+            r"TLCEval({{}, {1}}) \cup TLCEval({{}, {1}, {2}, {1,2}})",
+            17,
+        ),
+    ] {
+        choosing(name, set).compiles(End::Pass, (4, generated, 2));
+    }
+    choosing("Both", r"TLCEval(SUBSET {1,2}) \cup TLCEval(SUBSET {1,2})").declines(
+        End::Pass,
+        (4, 17, 2),
+        Decline::Set,
+    );
 }

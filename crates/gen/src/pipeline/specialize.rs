@@ -1600,6 +1600,7 @@ impl<'a> Spec<'a> {
                     TemporalTest::Pred(_)
                     | TemporalTest::Enabled { .. }
                     | TemporalTest::Square { .. }
+                    | TemporalTest::Bare(_)
                     | TemporalTest::Implied { .. } => None,
                 },
             });
@@ -1673,6 +1674,10 @@ impl<'a> Spec<'a> {
                     sub: sub.id(),
                 },
                 self.atom(mode, |s, st| s.square(act, sub, &env, st))?,
+            ),
+            TemporalTest::Bare(act) => (
+                TemporalTest::Bare(act.id()),
+                self.atom(mode, |s, st| s.truth(act, &env, st, "an action"))?,
             ),
             TemporalTest::Implied { act, sub } => (
                 TemporalTest::Implied {

@@ -124,6 +124,10 @@ fn assert_case(c: &Case, counts: Option<(u64, u64)>) {
         if want == b'R' {
             assert_eq!(code, Some(1), "{at}: {v}");
             assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            for answer in ["stats", "stopped_bfs", "violation", "trace"] {
+                assert!(v[answer].is_null(), "{answer}: {at}: {v}");
+            }
             continue;
         }
         assert_eq!(code, Some(c.tlc.0), "{at}: {v}");
@@ -535,7 +539,8 @@ fn an_error_computing_a_later_successor_raises_in_the_replay() {
 
 /// With nothing else in the replay, breadth-first search exits 76 for an invariant's error
 /// on a later state, and `-continue` with the error's own class: 14 for a false `Assert`, 255
-/// for any other
+/// for any other. A forced compiled search declines the cardinality of an infinite set and an
+/// invariant that is not a Boolean, which the default backend answers on the interpreter
 #[test]
 fn continue_exits_with_the_errors_own_class() {
     let errors = [
@@ -558,7 +563,11 @@ fn continue_exits_with_the_errors_own_class() {
         ("OwnNotBoolean", "1", (76, 255)),
     ];
     for (name, e, tlc) in errors {
-        assert_case(&case(name, "x' = 1", &[e], tlc), Some((2, 2)));
+        let mut own = case(name, "x' = 1", &[e], tlc);
+        if matches!(name, "OwnInfinite" | "OwnNotBoolean") {
+            own.runs = ("TTRRRR", "TTRR");
+        }
+        assert_case(&own, Some((2, 2)));
     }
 }
 

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::evaluation_order::{self, assert_declined_after};
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, Tlc, arg, assert_report, write_spec};
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`, with
 /// `extra` flags
@@ -54,10 +54,6 @@ fn trace(v: &Value) -> Vec<Value> {
         .map(|s| s["vars"].clone())
         .collect()
 }
-
-/// A compiled search asked for by name is granted no register reads
-const REGISTER_READ: evaluation_order::Decline =
-    evaluation_order::Decline::Runner("the compilation is granted no effects");
 
 /// Asserts automatic selection declined a storage mode only a compiled search has, on a model
 /// whose effects no compiled search may run
@@ -282,8 +278,7 @@ fn a_printing_state_predicate_replays_on_the_lasso() {
 
 /// Init prints 100 + x while the initial tableau atom for `P` divides by zero at x = 0.
 /// TLC prints 100, reports the error, computes Init again (printing 100 and stopping on
-/// `Inv`, or printing 100, 101 and 102 with no invariant), and exits 255. warpspec writes
-/// its errors after its prints, so it stops before printing anything
+/// `Inv`, 1 state) or, with no invariant, printing 100, 101 and 102 (3 states), and exits 255
 const INIT_EFFECT_REPLAY: &str = r"---- MODULE InitEffectReplay ----
 EXTENDS Integers, TLC
 VARIABLE x
@@ -295,12 +290,20 @@ P == <>((1 \div x) = 0)
 ";
 
 #[test]
-fn init_effects_with_failing_initial_tableau_atom_are_refused() {
+fn init_effects_with_a_failing_initial_tableau_atom_print_both_passes() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill);
     for b in BACKENDS {
-        for inv in ["INVARIANT Inv\n", ""] {
+        for (inv, violated, states, printed) in [
+            (
+                "INVARIANT Inv\n",
+                json!({"property": "Inv"}),
+                1,
+                &["100", "100"][..],
+            ),
+            ("", Value::Null, 3, &["100", "100", "101", "102"]),
+        ] {
             for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
                 let cfg = format!("INIT Init\nNEXT Next\n{inv}PROPERTY P\n");
                 let (code, v) = check(
@@ -316,11 +319,23 @@ fn init_effects_with_failing_initial_tableau_atom_are_refused() {
                     Decline::Effects.assert(&at, code, &v);
                     continue;
                 }
-                assert_eq!(code, Some(1), "{at}");
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert!(prints(&v).is_empty(), "{at}");
-                let m = v["error"]["message"].as_str().unwrap_or_default();
-                assert!(m.contains("does its prints a second time"), "{at}");
+                // a spill budget needs a compiled search, which grants no effects
+                if !extra.is_empty() {
+                    assert_report(&at, code, v, &Tlc::Unsupported);
+                    continue;
+                }
+                assert_eq!(code, Some(255), "{at}");
+                assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+                assert_eq!(
+                    v["error"]["message"], r"The second argument of \div is 0.",
+                    "{at}"
+                );
+                assert_eq!(v["violation"], violated, "{at}");
+                let stopped = &v["stopped_bfs"];
+                assert_eq!(stopped["generated"], states, "{at}");
+                assert_eq!(stopped["distinct"], states, "{at}");
+                assert_eq!(stopped["depth"], 1, "{at}");
+                assert_eq!(prints(&v), printed, "{at}");
             }
         }
     }
@@ -357,7 +372,7 @@ Goal == <>(x = 0)
             let refused = |at: &str, code, v: &Value| {
                 let refused = forced(b) || !extra.is_empty();
                 if refused {
-                    assert_declined_after(at, code, v, REGISTER_READ, &["\"assumed\""]);
+                    Decline::Effects.assert_after(at, code, v, &["\"assumed\""]);
                 }
                 refused
             };

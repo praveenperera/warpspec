@@ -1,10 +1,17 @@
 //! Property checks across substituted module boundaries, compared with single-worker TLC
 
-use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::harness::{closing, counts, json, run};
+use crate::support::{BACKENDS, Tlc, arg, assert_report, write_spec};
 use serde_json::{Value, json};
 
 fn check(main: &str, base: &str, cfg: &str, code: i32, verify: impl Fn(&Value)) {
+    check_each(main, base, cfg, |backend, exit, v| {
+        assert_eq!(exit, Some(code), "{backend}: {v}");
+        verify(&v);
+    });
+}
+
+fn check_each(main: &str, base: &str, cfg: &str, verify: impl Fn(&str, Option<i32>, Value)) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("Base.tla"), base).unwrap();
     std::fs::write(
@@ -23,15 +30,13 @@ fn check(main: &str, base: &str, cfg: &str, code: i32, verify: impl Fn(&Value)) 
             backend,
             "--json",
         ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(code), "{backend}: {v}");
-        verify(&v);
+        verify(backend, out.status.code(), json(&out));
     }
 }
 
 #[test]
 fn a_parameterized_call_under_substitution_stays_temporal() {
-    check(
+    check_each(
         r"---- MODULE Main ----
 EXTENDS Naturals
 VARIABLE s
@@ -49,14 +54,19 @@ Box(op(_), a) == [](op(a))
 Double(op(_), a) == Box(op, a)
 ====",
         "INIT Init\nNEXT Next\nPROPERTY Prop\nPROPERTY Tautology\n",
-        12,
-        |v| {
+        |backend, code, v| {
+            // compiled liveness takes no operator as an atom's parameter
+            if matches!(backend, "jit" | "rustc") {
+                assert_report(backend, code, v, &Tlc::Unsupported);
+                return;
+            }
+            assert_eq!(code, Some(12), "{backend}: {v}");
             assert_eq!(
                 v["violation"],
                 json!({"kind":"safety_temporal","property":"Prop"})
             );
-            assert_eq!(counts(v), (7, 7, 7));
-            assert_eq!(v["stats"]["queue"], 1);
+            assert_eq!(counts(&v), (7, 7, 7));
+            assert_eq!(closing(&v)["queue"], 1);
             let values: Vec<_> = v["trace"]
                 .as_array()
                 .unwrap()
@@ -89,7 +99,10 @@ Spec == Start /\ [][UNCHANGED x]_x
         13,
         |v| {
             assert_eq!(v["violation"], json!({"kind":"initial","property":"Start"}));
-            assert_eq!(counts(v), (1, 1, 1));
+            // TLC closes with no counts
+            for totals in ["stats", "stopped_bfs", "compiled_bfs"] {
+                assert!(v[totals].is_null(), "{totals}: {v}");
+            }
             assert_eq!(v["trace"][0]["vars"], json!({"x": false}));
         },
     );

@@ -80,7 +80,7 @@ impl<'a> Bindings<'a> {
     /// Give implicit arguments the same caller-owned substitution site as explicit WITH
     pub(super) fn implicit(&self, inst: &mut Instance, group: &[Module]) {
         for m in group {
-            for n in &m.constants {
+            for n in m.constants.iter().chain(&m.variables) {
                 if inst.params.iter().any(|(p, _)| p == n) {
                     continue;
                 }

@@ -1049,7 +1049,7 @@ fn lazy_set_ops_and_membership_match_tlc() {
             Verdict::Violated(code, _) | Verdict::Error(code) | Verdict::ErrorTrace(code, ..) => {
                 code
             }
-            Verdict::Refused => 1,
+            Verdict::Refused | Verdict::Unsupported => 1,
         };
         assert_eq!(interp_exit(tla, cfg), Some(want_interp), "{name} on interp");
     }

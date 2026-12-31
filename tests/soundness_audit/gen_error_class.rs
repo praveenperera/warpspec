@@ -32,12 +32,8 @@ pub(crate) const EVERY_BACKEND: [&str; 4] = ["jit", "rustc", AUTO_COLD, "interp"
 /// internals, or from the order it explores states in, which the interpreter alone follows
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Decline {
-    /// It reads TLC's registers, level or statistics as the search runs
-    RegisterOrder,
     /// It prints, sets a register or writes a file as the search runs
     Effects,
-    /// It shows the text of a value, which TLC builds from its Java class
-    JavaText,
     /// It calls TLCSet where the search evaluates no action
     RegisterOutsideWalk,
     /// The compiler has no plan for the ToString operator
@@ -53,18 +49,11 @@ impl Decline {
     /// What the refusal says
     fn message(self) -> String {
         match self {
-            Self::RegisterOrder => {
-                "TLCGet reads TLC's registers or statistics, whose order no compiled search fixes"
-                    .to_string()
-            }
             Self::Effects => "the compilation is granted no effects".to_string(),
             Self::RegisterOutsideWalk => {
                 "TLCSet in an invariant, a PROPERTY or the VIEW".to_string()
             }
             Self::ToString => "unsupported feature: the operator ToString".to_string(),
-            Self::JavaText => "shows a set, sequence, record or function, whose text TLC builds \
-                               from its Java class"
-                .to_string(),
             Self::JavaMethod(name) => {
                 format!("{name}, a Java method without a proven operand plan")
             }

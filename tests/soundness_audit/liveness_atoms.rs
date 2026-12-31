@@ -6,7 +6,10 @@
 //! recursion, so its level is the level of what it returns
 
 use crate::harness::{AUTO_COLD, SelectCpu, counts, json, repo, run};
-use crate::support::{BACKENDS, arg, left_to_interpreter, stop_totals, write_spec};
+use crate::support::{
+    BACKENDS, Run, arg, assert_refused, check_every_run, left_to_interpreter, stop_totals,
+    write_spec,
+};
 
 /// The first action of the composition leaves y unassigned, so comparing the subscript
 /// <<x, y>> in the state between the two actions reads an undefined y
@@ -2599,6 +2602,73 @@ P == [](ENABLED (x' = 1 /\ {action}) ~> x = 1)
             let t = stop_totals(&v);
             let got = ["generated", "distinct"].map(|k| t[k].as_u64());
             assert_eq!(got, [1, 1].map(Some), "{at}");
+        }
+    }
+}
+
+/// TLC takes an action with no subscript where the formula it stands in simplifies away, and
+/// evaluates it as it stands on each step of the lasso that violates another property. The
+/// replay once gave it its own body for a subscript, so a step it is false on, the cycle's
+/// stutter included, evaluated that body again on each side. A compiled search
+/// refuses to replay a lasso whose formulas print, and the default check answers where its
+/// interpreter finishes first
+#[test]
+fn an_action_with_no_subscript_is_evaluated_alone_on_a_lasso() {
+    for (stated, property, prints) in [
+        (
+            r"([]Below(2)) \/ TRUE",
+            "Late",
+            &["<<0>>", "<<1>>", "<<2>>"][..],
+        ),
+        (
+            r"([]Below(3)) \/ TRUE",
+            "Late",
+            &["<<0>>", "<<1>>", "<<2>>", "<<3>>"],
+        ),
+        (
+            r"([]<>Below(9)) \/ TRUE",
+            "Late",
+            &["<<0>>", "<<1>>", "<<2>>", "<<3>>"],
+        ),
+        (
+            r"([]Below(3) /\ FALSE) \/ <>(x = 0)",
+            "Late",
+            &["<<0>>", "<<1>>", "<<2>>", "<<3>>"],
+        ),
+        (
+            r"([]Below(3) /\ FALSE) \/ <>(x = 8)",
+            "Stated",
+            &["<<0>>", "<<1>>", "<<2>>", "<<3>>"],
+        ),
+        (r"TRUE \/ []Below(2)", "Late", &[]),
+    ] {
+        for (print, prints) in [(r"PrintT(<<x>>) /\ ", prints), ("", &[])] {
+            let tla = format!(
+                r"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Ignore(a) == TRUE
+Below(n) == {print}x < n /\ Ignore(x')
+Stated == {stated}
+Late == <>(x = 9)
+====
+"
+            );
+            let cfg = "INIT Init\nNEXT Next\nPROPERTIES Stated Late\nCHECK_DEADLOCK FALSE\n";
+            for (run, code, v) in check_every_run(&tla, cfg, &[], &[]) {
+                let at = format!("{run:?} {print}{stated}");
+                if code == Some(1) && !print.is_empty() && !matches!(run, Run::Interp) {
+                    assert_refused(&at, code, &v, "runner");
+                    continue;
+                }
+                assert_eq!(code, Some(13), "{at}: {v}");
+                assert_eq!(counts(&v), (4, 4, 4), "{at}: {v}");
+                assert_eq!(v["violation"]["kind"], "temporal", "{at}: {v}");
+                assert_eq!(v["violation"]["property"], property, "{at}: {v}");
+                assert_eq!(v["prints"], serde_json::json!(prints), "{at}: {v}");
+            }
         }
     }
 }

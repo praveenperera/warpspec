@@ -76,6 +76,8 @@ pub enum Tlc<'a> {
     /// An error computing a successor: TLC's exit code, the report's error kind
     /// (`next_evaluation`, `assert`) and each state's variables up to the failing one
     Successor(i32, &'a str, &'a [Value]),
+    /// Exit 255 with this message, before any state: a cfg value TLC cannot build
+    ConfigValue(&'a str),
     /// Exit 151 with TLC's message
     Config(&'a str),
     /// Exit 1, refused before the search
@@ -86,6 +88,9 @@ pub enum Tlc<'a> {
     Unsupported,
     /// Exit 1, stopped with an error of this kind, such as `capacity` for a full table
     Stopped(&'a str),
+    /// A compiled search's stop before it starts, on a value too large for it to hold, with no
+    /// part of an answer
+    TooLarge,
 }
 
 /// One way the audit checks a fixture: a CPU backend and its storage
@@ -169,7 +174,14 @@ impl<'a> Expect<'a> {
             Run::AutoCold => self.tier0,
             Run::Jit | Run::Rustc => self.compiled,
             Run::JitCompact | Run::JitSpill => self.compact,
-            Run::AutoWarm if matches!(self.compiled, Tlc::Refused | Tlc::Unsupported) => self.tier0,
+            Run::AutoWarm
+                if matches!(
+                    self.compiled,
+                    Tlc::Refused | Tlc::Unsupported | Tlc::TooLarge
+                ) =>
+            {
+                self.tier0
+            }
             Run::AutoWarm => self.compiled,
         }
     }
@@ -378,6 +390,14 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
             assert_eq!(v["error"]["kind"], *kind, "{at}");
             assert_eq!(states(), *trace, "{at}");
         }
+        Tlc::ConfigValue(m) => {
+            assert_eq!(code, Some(255), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["message"], *m, "{at}");
+            for answer in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
+                assert!(v[answer].is_null(), "{answer}: {at}");
+            }
+        }
         Tlc::Config(m) => {
             assert_eq!(code, Some(151), "{at}");
             assert_eq!(v["error"]["message"], *m, "{at}");
@@ -389,6 +409,15 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
         Tlc::Stopped(kind) => {
             assert_eq!(code, Some(1), "{at}");
             assert_eq!(v["error"]["kind"], *kind, "{at}");
+        }
+        Tlc::TooLarge => {
+            assert_eq!(code, Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert_eq!(v["error"]["kind"], "capacity", "{at}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+            for part in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
+                assert!(v[part].is_null(), "{part} is part of an answer: {at}");
+            }
         }
         Tlc::Unsupported => {
             assert_eq!(code, Some(1), "{at}");
@@ -550,6 +579,8 @@ pub enum Verdict {
     /// TLC stops with an error warpspec does not reproduce, so it refuses (exit 1) rather
     /// than answer
     Refused,
+    /// [`Tlc::Unsupported`], a typed refusal with no part of an answer
+    Unsupported,
 }
 
 /// Check a startup-dependent verdict across every backend and storage mode
@@ -604,6 +635,18 @@ pub fn assert_verdict_past(
     });
 }
 
+/// Asserts the default check gives TLC's answer `want` through the interpreter, and that each
+/// forced backend and each storage only a compiled search has refuses with no part of one
+pub fn assert_interpreted_verdict(what: &str, tla: &str, cfg: &str, want: Verdict) {
+    assert_each(what, tla, cfg, &[], |b, at| {
+        if b == AUTO_COLD && at.ends_with("exact") {
+            want
+        } else {
+            Verdict::Unsupported
+        }
+    });
+}
+
 /// Asserts each backend and storage mode's run gives `want(backend, mode)`
 fn assert_each(
     what: &str,
@@ -643,6 +686,9 @@ fn assert_each(
                     assert_eq!(trace, states, "{at}: {v}");
                 }
                 Verdict::Refused => assert_eq!(code, Some(1), "{at}: {v}"),
+                Verdict::Unsupported => {
+                    assert_report(&at, code, v, &Tlc::Unsupported);
+                }
             }
         }
     }
@@ -805,10 +851,14 @@ pub fn steps_follow_tlc(dir: &Path, cases: &[Step<'_>]) {
 /// The totals where a check stopped: a fallback's supersede the refused runner's partial
 /// checkpoint, and a search that gave an answer has them in its stats
 pub fn stop_totals(v: &Value) -> &Value {
-    [&v["stopped_bfs"], &v["runner"]["stopped_bfs"]]
-        .into_iter()
-        .find(|t| t.is_object())
-        .unwrap_or(&v["stats"])
+    [
+        &v["stopped_bfs"],
+        &v["runner"]["stopped_bfs"],
+        &v["compiled_bfs"],
+    ]
+    .into_iter()
+    .find(|t| t.is_object())
+    .unwrap_or(&v["stats"])
 }
 
 /// Whether run `v` on backend `b` with `extra` flags needs a compiled search of a spec only
@@ -935,5 +985,42 @@ pub fn ends_as(at: &str, code: Option<i32>, v: &Value, want: Ends) {
             assert_eq!(v["result"], "stopped", "{at}: {v}");
             assert!(v["stats"].is_null(), "{at}: {v}");
         }
+    }
+}
+
+/// Asserts every [`Run`] of module `M` ends as TLC's `want`. Where `refused` names an error
+/// kind, a forced compiled run stops by that kind with no part of an answer instead
+pub fn every_run_ends(
+    what: &str,
+    (tla, cfg, extra): (&str, &str, &[&str]),
+    want: Ends,
+    refused: Option<&str>,
+) {
+    for (run, code, v) in check_every_run(tla, cfg, &[], extra) {
+        let at = format!("{what} {run:?}");
+        match (run, refused) {
+            (Run::Interp | Run::AutoCold | Run::AutoWarm, _) | (_, None) => {
+                ends_as(&at, code, &v, want)
+            }
+            (Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc, Some(kind)) => {
+                assert_refused(&at, code, &v, kind)
+            }
+        }
+    }
+}
+
+/// Asserts the check labeled `at` stopped by the error `kind` with no part of an answer
+pub fn assert_refused(at: &str, code: Option<i32>, v: &Value, kind: &str) {
+    ends_as(at, code, v, Ends::Stops);
+    assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+    assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
+    for part in [
+        "stopped_bfs",
+        "violation",
+        "trace",
+        "lasso_trace",
+        "simulation",
+    ] {
+        assert!(v[part].is_null(), "{part} is part of an answer: {at}: {v}");
     }
 }

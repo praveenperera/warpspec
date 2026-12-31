@@ -41,7 +41,7 @@ pub(in crate::pipeline) struct SearchPlan<'a> {
 /// The expressions a liveness atom evaluates
 pub(super) fn tested<'a>(test: &TemporalTest<&'a Expr>) -> Vec<&'a Expr> {
     match *test {
-        TemporalTest::Pred(p) => vec![p],
+        TemporalTest::Pred(p) | TemporalTest::Bare(p) => vec![p],
         TemporalTest::Enabled { act, sub }
         | TemporalTest::Angle { act, sub, .. }
         | TemporalTest::Square { act, sub }

@@ -9,6 +9,7 @@
 
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
+use crate::startup_checks::assert_unsupported;
 use crate::support::{
     BACKENDS, Run, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdict_past,
     check_every_run, tlc, write_spec,
@@ -158,19 +159,21 @@ fn a_folded_named_write_has_no_checker() {
             let v = register_case(backend, &body, NO_INV_CFG, 10);
             assert_eq!(v["error"]["kind"], "assumption", "{v}");
             let message = v["error"]["message"].as_str().unwrap();
-            assert!(
-                message.starts_with("ASSUME at ") && message.contains("s:d"),
-                "{v}"
-            );
-            assert!(!message.contains('\u{1f}'), "{v}");
-            assert!(message.ends_with('.') && !message.ends_with(".."), "{v}");
+            let (at, why) = message
+                .strip_prefix("ASSUME at ")
+                .and_then(|m| m.split_once(": "))
+                .unwrap_or_else(|| panic!("{v}"));
+            assert_eq!(why, "TLCGet(s:d) was undefined.", "{v}");
             assert!(v["trace"].is_null(), "{v}");
             let dir = tempfile::tempdir().unwrap();
             write_spec(dir.path(), "M", &register_spec(&body), NO_INV_CFG);
             let (exit, text) = tlc(dir.path(), backend, &["-tool", "M"]);
             assert_eq!(exit, Some(10), "{text}");
             assert!(text.contains("@!@!@STARTMSG 2105:"), "{text}");
-            assert!(text.lines().any(|line| line == message), "{text}");
+            assert!(
+                text.contains(&format!("\nEvaluating assumption {at} failed.\n{why}\n")),
+                "{text}"
+            );
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -203,7 +206,7 @@ Inv == Dropped /\ TLCGetOrDefault("s:d", 0) = 0"#;
 
 /// An inline write runs after the checker starts. A numeric write fails to fold, so
 /// TLC retries its whole definition at each use, including preceding named writes. A compiled
-/// search is granted no writes, so it declines an invariant that makes one
+/// search declines an invariant that makes one
 #[test]
 fn a_register_write_at_use_reaches_the_checker() {
     for backend in BACKENDS.into_iter().chain(["interp"]) {
@@ -225,7 +228,7 @@ Inv == Write /\ FALSE";
         if forced(backend) {
             for body in [body, violating] {
                 let v = register_case(backend, body, INV_CFG, 1);
-                Decline::Effects.assert(&format!("{backend}: {body}"), Some(1), &v);
+                Decline::RegisterOutsideWalk.assert(&format!("{backend}: {body}"), Some(1), &v);
             }
             continue;
         }
@@ -265,8 +268,9 @@ Start == Write /\ x = 0 /\ PrintT(TLCGetOrDefault({key}, 0))"
     }
 }
 
-/// The interpreter can discharge a constant SPECIFICATION conjunct only when it has
-/// its startup value. A failed numeric write cannot be retried while reading the cfg
+/// TLC passes both specifications (exit 0, 1 distinct, 2 generated). A check can discharge a
+/// constant SPECIFICATION conjunct only when it has its startup value, and a numeric write that
+/// failed then cannot be retried while reading the cfg, so every backend refuses it
 #[test]
 fn a_specification_requires_a_folded_conjunct() {
     for (key, refused) in [("1", true), (r#""s:d""#, false)] {
@@ -275,14 +279,9 @@ fn a_specification_requires_a_folded_conjunct() {
 Spec == Write /\ Init /\ [][Next]_x"
         );
         for backend in BACKENDS.into_iter().chain(["interp"]) {
-            let unsupported = backend == "interp" && refused;
-            let v = register_case(
-                backend,
-                &body,
-                "SPECIFICATION Spec\n",
-                i32::from(unsupported),
-            );
-            if unsupported {
+            let v = register_case(backend, &body, "SPECIFICATION Spec\n", i32::from(refused));
+            if refused {
+                let v = assert_report(backend, Some(1), v, &Tlc::Unsupported);
                 assert_eq!(v["error"]["kind"], "generation", "{v}");
                 assert!(
                     v["error"]["message"]
@@ -764,8 +763,7 @@ fn statement_write_spec(decl: &str, call: &str, key: &str) -> String {
 /// TLC never computes a named theorem's or assumption's statement, or a subexpression of
 /// a definition, at startup, so each use writes the register again (exit 0, 5 distinct, 10
 /// generated, TLC 2026.11.28). A numeric write in an operator definition fails to fold and
-/// writes at each use too. The compiled checks track a numeric register as the CPU explores
-/// states and refuse a named one at runtime
+/// writes at each use too. The compiled checks refuse every register written during the search
 #[test]
 fn a_statement_writes_its_register_at_each_use() {
     for (decl, call, key) in [
@@ -777,7 +775,6 @@ fn a_statement_writes_its_register_at_each_use() {
         ("ASSUME A == TLCSet(\"s:d\", 1)", "A", "\"s:d\""),
         ("Op == TLCSet(\"s:d\", 1) /\\ TRUE", "Op!1", "\"s:d\""),
     ] {
-        let named = key.starts_with('"');
         for (run, code, v) in check_every_run(
             &statement_write_spec(decl, call, key),
             NO_INV_CFG,
@@ -785,17 +782,12 @@ fn a_statement_writes_its_register_at_each_use() {
             &["--threads", "1"],
         ) {
             let at = format!("{decl} on {run:?}: {v}");
-            let refused = match run {
-                Run::Interp | Run::AutoCold | Run::AutoWarm => None,
-                _ if named => Some("generation"),
-                // a register write checks each successor as Next generates it
-                Run::JitCompact | Run::JitSpill => Some("generation"),
-                Run::Jit | Run::Rustc => None,
-            };
-            if let Some(kind) = refused {
-                assert_eq!(code, Some(1), "{at}");
-                assert_eq!(v["error"]["kind"], kind, "{at}");
-                continue;
+            match run {
+                Run::Interp | Run::AutoCold | Run::AutoWarm => {}
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
+                    assert_report(&at, code, v, &Tlc::Unsupported);
+                    continue;
+                }
             }
             assert_eq!(code, Some(0), "{at}");
             let (d, g, _) = counts(&v);
@@ -869,6 +861,7 @@ fn non_boolean_init_keeps_prints_in_check_reports() {
         "SPECIFICATION Spec\n",
     );
     for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let compiled = matches!(backend, "jit" | "rustc");
         for as_json in [true, false] {
             let mut args = vec![
                 "check",
@@ -883,6 +876,20 @@ fn non_boolean_init_keeps_prints_in_check_reports() {
             }
             let out = run(&args);
             let text = String::from_utf8_lossy(&out.stdout);
+            if compiled {
+                if as_json {
+                    assert_unsupported(
+                        out.status.code(),
+                        &json(&out),
+                        "unsupported effect: the compilation is granted no effects",
+                        &[],
+                    );
+                } else {
+                    assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+                    assert!(!text.contains("\"hello\""), "{backend}: {text}");
+                }
+                continue;
+            }
             assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
             if as_json {
                 assert_eq!(
@@ -1083,8 +1090,8 @@ Post == PrintT(<<TLCGet("diameter"), SetToSeq({"a" \o "1", "z" \o "1"})>>)
 /// reading `x` fails at every use (exit 75, 1 distinct, 1 generated), where evaluating the
 /// body in the state of the use once passed. The interpreter gives TLC's answers, which a
 /// default check falls back to, and the compiled backends decline with no answer. TLC keeps
-/// nothing where the body reads `x` itself or never applies `f`, and a kept function nothing
-/// uses stops no check (exit 0, 1 distinct, 2 generated)
+/// nothing where the body reads `x` itself or never applies `f`, which every backend checks,
+/// and a kept function nothing uses stops no check (exit 0, 1 distinct, 2 generated)
 #[test]
 fn a_recursive_function_kept_from_startup_never_reads_a_later_state() {
     let passed = "App(LAMBDA n : x)";
@@ -1168,6 +1175,17 @@ fn a_recursive_function_kept_from_startup_never_reads_a_later_state() {
         }
         for b in ["jit", "rustc"] {
             let (code, v) = check_kept(b, &tla);
+            if [
+                "DirectStateRead",
+                "PlainDomainOnly",
+                "PlainConstantEntry",
+                "PlainRead",
+            ]
+            .contains(&name)
+            {
+                assert_report(&format!("{name} on {b}"), code, v, &Tlc::Passed(totals));
+                continue;
+            }
             assert_eq!(code, Some(1), "{name} on {b}: {v}");
             assert_eq!(v["result"], "stopped", "{name} on {b}: {v}");
             assert_eq!(v["error"]["reason"], "unsupported", "{name} on {b}: {v}");

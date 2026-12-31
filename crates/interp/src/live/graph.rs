@@ -1826,7 +1826,10 @@ fn state_value<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, A
             }
         }
         AtomKind::Enabled { act, sub } => enabled(m, act, sub, &env, s).map_err(AtomFault::Raised),
-        AtomKind::Angle { .. } | AtomKind::Square { .. } | AtomKind::Implied { .. } => {
+        AtomKind::Angle { .. }
+        | AtomKind::Square { .. }
+        | AtomKind::Bare(_)
+        | AtomKind::Implied { .. } => {
             unreachable!("a step atom among the state atoms")
         }
     }
@@ -1835,7 +1838,7 @@ fn state_value<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, A
 /// The value of step atom `a` on the step from `s` to `t`, in TLC's order: `<<A>>_v` compares
 /// v first, so a step that leaves it unchanged is false without evaluating A, while `[A]_v`
 /// evaluates A first and compares v only where A is false, so an error in A is met on every
-/// step
+/// step. An action with no subscript is A alone
 fn eval_step<'p>(m: &Machine<'p>, plan: &Plan<'p>, k: usize, s: &[Value], t: &[Value]) -> R<bool> {
     let a = &plan.step[k];
     if let Some(en) = a.kind.guard()
@@ -1884,6 +1887,7 @@ fn step_value<'p>(
             }
             same(m, sub, &env, St::Full(s), St::Full(t)).map_err(AtomFault::Raised)
         }
+        AtomKind::Bare(e) => value(e)?.as_bool().map_err(AtomFault::AfterEval),
         // tier 0 checks a PROPERTY's top-level [][A]_v as an action property, never as an
         // atom
         AtomKind::Pred(_) | AtomKind::Enabled { .. } | AtomKind::Implied { .. } => {
@@ -1960,40 +1964,103 @@ mod tests {
     use crate::load::{LoadMode, Options, Program, load};
     use crate::memory::{Gate, MemoryLimit};
 
-    /// The grid's side, for 10,201 states
-    const SIDE: i64 = 101;
-
-    /// Two counters that each step to `SIDE - 1`, under a property and a fairness condition
-    fn grid(tag: &str) -> Program {
+    /// Module `name` loaded from files only `tag` writes
+    fn loaded(tag: &str, name: &str, spec: &str, cfg: &str) -> Program {
         let dir = std::env::temp_dir().join(format!(
             "warpspec-interp-graph-{tag}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create tempdir");
-        let (spec, cfg) = (dir.join("Grid.tla"), dir.join("Grid.cfg"));
+        let path = |ext: &str| dir.join(format!("{name}.{ext}"));
+        std::fs::write(path("tla"), spec).expect("write spec");
+        std::fs::write(path("cfg"), cfg).expect("write cfg");
+        let prog = load(
+            &path("tla"),
+            &path("cfg"),
+            &Options::default(),
+            LoadMode::Bfs,
+        )
+        .expect("load the module");
+        let _ = std::fs::remove_dir_all(&dir);
+        prog
+    }
+
+    /// The grid's side, for 10,201 states
+    const SIDE: i64 = 101;
+
+    /// Two counters that each step to `SIDE - 1`, under a property and a fairness condition
+    fn grid(tag: &str) -> Program {
         let top = SIDE - 1;
-        std::fs::write(
-            &spec,
-            format!(
-                "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLES x, y\n\
+        let spec = format!(
+            "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLES x, y\n\
                  Init == x = 0 /\\ y = 0\n\
                  IncX == x < {top} /\\ x' = x + 1 /\\ y' = y\n\
                  IncY == y < {top} /\\ y' = y + 1 /\\ x' = x\n\
                  Next == IncX \\/ IncY\n\
                  Spec == Init /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(Next)\n\
                  Done == <>(x = {top} /\\ y = {top})\n====\n"
-            ),
-        )
-        .expect("write spec");
-        std::fs::write(
-            &cfg,
+        );
+        loaded(
+            tag,
+            "Grid",
+            &spec,
             "SPECIFICATION Spec\nPROPERTY Done\nCHECK_DEADLOCK FALSE\n",
         )
-        .expect("write cfg");
-        let prog = load(&spec, &cfg, &Options::default(), LoadMode::Bfs).expect("load the grid");
-        let _ = std::fs::remove_dir_all(&dir);
-        prog
+    }
+
+    /// A counter to 3 whose `Stated` a violated `Late` has evaluated again beside it
+    fn counter(stated: &str) -> Program {
+        let spec = format!(
+            "---- MODULE Counter ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\n\
+             Next == x < 3 /\\ x' = x + 1\nIgnore(a) == TRUE\n\
+             Below(n) == PrintT(x) /\\ x < n /\\ Ignore(x')\n\
+             Stated == {stated}\nLate == <>(x = 9)\n====\n"
+        );
+        loaded(
+            "counter",
+            "Counter",
+            &spec,
+            "INIT Init\nNEXT Next\nPROPERTIES Stated Late\nCHECK_DEADLOCK FALSE\n",
+        )
+    }
+
+    /// TLC reads an action with no subscript as it stands, where a subscript would evaluate
+    /// its body again on each side of a step the body is false on
+    #[test]
+    fn a_lasso_evaluates_an_action_with_no_subscript_once_a_step() {
+        for (stated, prints) in [
+            ("([]Below(2)) \\/ TRUE", &["0", "1", "2"][..]),
+            ("([]Below(3)) \\/ TRUE", &["0", "1", "2", "3"]),
+            ("([]<>Below(9)) \\/ TRUE", &["0", "1", "2", "3"]),
+            (
+                "([]Below(3) /\\ FALSE) \\/ <>(x = 0)",
+                &["0", "1", "2", "3"],
+            ),
+            ("TRUE \\/ []Below(2)", &[]),
+        ] {
+            let prog = counter(stated);
+            let m = Machine::with_limits(
+                &prog,
+                crate::capability::grant(crate::capability::Recorded::default()),
+                Default::default(),
+                Default::default(),
+                stack_for(None),
+            );
+            let props = resolve_props(&m).unwrap_or_else(|_| panic!("{stated}: the props resolve"));
+            let plan = Plan::new(&m, &props.temporal)
+                .unwrap_or_else(|_| panic!("{stated}: the plan"))
+                .expect("a temporal property");
+            let states: Vec<List<Value>> =
+                (0..4).map(|x| [Value::Int(x)].as_slice().into()).collect();
+            plan.attribute(&m, &states, &[0, 1, 2, 3], 3)
+                .unwrap_or_else(|f| panic!("{stated}: {f}"));
+            assert_eq!(
+                m.output.prints.take().into_values().concat(),
+                prints,
+                "{stated}"
+            );
+        }
     }
 
     /// What recording the grid's liveness graph held as it ended
