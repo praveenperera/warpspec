@@ -204,12 +204,18 @@ const AFTER_STOP: &[Case] = &[
         cfg: "INIT Init\nNEXT Next\nALIAS A\nPROPERTY Prop\n",
         answer: exit(255, 3, 4, Some("[0,1,2]"), "[]"),
     },
-    // TLC's retry of Init prints I0 again, which shows once, then reaches I1
+    // TLC reports the error on x = 0, then computes Init again, printing I0 again, then I1
     Case {
         name: "InitRetryPrints",
         body: "VARIABLE x\nInit == x \\in 0..1 /\\ PrintT(<<\"I\",x>>)\nNext == x'=x\nProp == <>(1 \\div x=0)\n",
         cfg: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
-        answer: exit(255, 2, 2, None, r#"["<<\"I\", 0>>","<<\"I\", 1>>"]"#),
+        answer: exit(
+            255,
+            2,
+            2,
+            None,
+            r#"["<<\"I\", 0>>","<<\"I\", 0>>","<<\"I\", 1>>"]"#,
+        ),
     },
     Case {
         name: "StepPrintsOnce",
