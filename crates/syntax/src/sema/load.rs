@@ -224,6 +224,7 @@ struct Spec<'a> {
 }
 
 /// What the next pass of `loadSpec`'s loop resolves
+#[derive(Clone, Copy)]
 enum Next {
     Extension,
     Instantiation,
@@ -265,18 +266,11 @@ impl Spec<'_> {
                 range,
             });
         }
-        loop {
-            let (name, extender, next) = if let Some((name, extender)) =
-                self.unresolved_extension(root_mod, &mut HashSet::new())
-            {
-                (name, extender, Next::Extension)
-            } else if let Some((name, instancer)) =
-                self.unresolved_instantiation(root_mod, &mut HashSet::new())
-            {
-                (name, instancer, Next::Instantiation)
-            } else {
-                break;
-            };
+        // SANY exhausts extensions across the whole graph before each INSTANCE.
+        while let Some((name, extender, next)) = [Next::Extension, Next::Instantiation]
+            .into_iter()
+            .find_map(|next| self.unresolved(root_mod, next, &mut HashSet::new()))
+        {
             let unit = match self.by_name.get(&name) {
                 Some(&unit) => unit,
                 None => self.find_unit(&name, extender).map_err(|e| vec![e])?,
@@ -292,15 +286,10 @@ impl Spec<'_> {
             self.non_circularity(unit).map_err(|e| vec![e])?;
             let unit_root = self.units[unit].root;
             let unit_name = self.units[unit].file.name.clone();
-            match next {
-                Next::Extension => {
-                    bind_if_not_bound(&mut self.mods[extender].context, &unit_name, unit_root);
-                    for module in self.modules_extending(extender) {
-                        self.bind_extended_inner_modules(module, unit_root);
-                    }
-                }
-                Next::Instantiation => {
-                    bind_if_not_bound(&mut self.mods[extender].context, &unit_name, unit_root);
+            bind_if_not_bound(&mut self.mods[extender].context, &unit_name, unit_root);
+            if let Next::Extension = next {
+                for module in self.modules_extending(extender) {
+                    self.bind_extended_inner_modules(module, unit_root);
                 }
             }
         }
@@ -516,66 +505,44 @@ impl Spec<'_> {
         }
     }
 
-    /// `findNextUnresolvedExtentionBody`: the first EXTENDS name no context resolves, in
-    /// SANY's search order, with the module that names it
-    fn unresolved_extension(
+    /// Find the first unresolved name in SANY order. Only an INSTANCE can
+    /// resolve to an earlier inner module outside the current context.
+    fn unresolved(
         &self,
         current: ModId,
+        next: Next,
         visited: &mut HashSet<ModId>,
-    ) -> Option<(Rc<str>, ModId)> {
+    ) -> Option<(Rc<str>, ModId, Next)> {
         if !visited.insert(current) {
             return None;
         }
         let module = &self.mods[current];
-        if let Some(name) = module
-            .extends
-            .iter()
-            .find(|name| !module.context.contains_key(*name))
-        {
-            return Some((name.clone(), current));
-        }
-        let resolved = |name: &Rc<str>| module.context.get(name).copied();
-        let next: Vec<ModId> = module
-            .extends
-            .iter()
-            .filter_map(resolved)
-            .chain(module.instances.iter().filter_map(resolved))
-            .chain(module.inner.iter().copied())
-            .collect();
-        next.into_iter()
-            .find_map(|next| self.unresolved_extension(next, visited))
-    }
-
-    /// `findNextUnresolvedInstantiationBody`: the first INSTANCE name that neither a context
-    /// nor an earlier inner module resolves, in SANY's search order
-    fn unresolved_instantiation(
-        &self,
-        current: ModId,
-        visited: &mut HashSet<ModId>,
-    ) -> Option<(Rc<str>, ModId)> {
-        if !visited.insert(current) {
-            return None;
-        }
-        let module = &self.mods[current];
-        if let Some(name) = module.instances.iter().find(|name| {
-            !module.context.contains_key(*name)
-                && !module
+        let names = match next {
+            Next::Extension => &module.extends,
+            Next::Instantiation => &module.instances,
+        };
+        for name in names {
+            if module.context.contains_key(name) {
+                continue;
+            }
+            if let Next::Instantiation = next
+                && module
                     .internal_instances
                     .iter()
-                    .any(|(seen, internal)| seen == *name && *internal)
-        }) {
-            return Some((name.clone(), current));
+                    .any(|(seen, internal)| seen == name && *internal)
+            {
+                continue;
+            }
+            return Some((name.clone(), current, next));
         }
-        let resolved = |name: &Rc<str>| module.context.get(name).copied();
-        let next: Vec<ModId> = module
+        let resolved = module
             .extends
             .iter()
-            .filter_map(resolved)
-            .chain(module.instances.iter().filter_map(resolved))
-            .chain(module.inner.iter().copied())
-            .collect();
-        next.into_iter()
-            .find_map(|next| self.unresolved_instantiation(next, visited))
+            .chain(&module.instances)
+            .filter_map(|name| module.context.get(name));
+        resolved
+            .chain(&module.inner)
+            .find_map(|&id| self.unresolved(id, next, visited))
     }
 
     /// `getModulesIndirectlyExtending`: `module` and every module that extends it, directly or

@@ -337,7 +337,6 @@ pub fn parse_with_range(
         integers,
         tokens,
         pos: 0,
-        config: Config::default(),
     }
     .config();
     // TLC lexes as it parses, so an error before the one the lexer meets is the one it
@@ -611,72 +610,23 @@ fn operator_at(chars: &[char], i: usize) -> Option<&'static str> {
         .filter(|op| op.chars().count() > symbol)
 }
 
-/// The sections a keyword opens
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
+/// What can follow the last keyword. A list holds its destination directly.
+enum Entries<'a> {
+    Start,
     Constants,
-    Init,
-    Next,
-    Specification,
-    Invariants,
-    Properties,
-    Constraints,
-    ActionConstraints,
-    Symmetry,
-    View,
-    Alias,
-    Postcondition,
-    Periodic,
-    RlReward,
-    Possible,
-    CheckDeadlock,
+    Names(&'a mut Vec<Name>),
+    Closed(String),
 }
 
-impl Section {
-    /// Whether the section holds one name and may be given once
-    fn takes_one(self) -> bool {
-        matches!(
-            self,
-            Section::Init
-                | Section::Next
-                | Section::Specification
-                | Section::Symmetry
-                | Section::View
-                | Section::Alias
-                | Section::Periodic
-                | Section::RlReward
-                | Section::CheckDeadlock
-        )
-    }
-}
-
-fn section(keyword: &str) -> Option<Section> {
-    Some(match keyword {
-        "CONSTANT" | "CONSTANTS" => Section::Constants,
-        "INIT" => Section::Init,
-        "NEXT" => Section::Next,
-        "SPECIFICATION" => Section::Specification,
-        "INVARIANT" | "INVARIANTS" => Section::Invariants,
-        "PROPERTY" | "PROPERTIES" => Section::Properties,
-        "CONSTRAINT" | "CONSTRAINTS" => Section::Constraints,
-        "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => Section::ActionConstraints,
-        "SYMMETRY" => Section::Symmetry,
-        "VIEW" => Section::View,
-        "ALIAS" => Section::Alias,
-        "POSTCONDITION" | "POSTCONDITIONS" => Section::Postcondition,
-        "_PERIODIC" => Section::Periodic,
-        "_RL_REWARD" => Section::RlReward,
-        "_POSSIBLE" => Section::Possible,
-        "CHECK_DEADLOCK" => Section::CheckDeadlock,
-        _ => return None,
-    })
+enum Single<'a> {
+    Name(&'a mut Option<Name>),
+    Deadlock(&'a mut Option<bool>),
 }
 
 struct Parser {
     integers: std::ops::RangeInclusive<i64>,
     tokens: Vec<Token>,
     pos: usize,
-    config: Config,
 }
 
 impl Parser {
@@ -737,111 +687,84 @@ impl Parser {
     }
 
     fn config(mut self) -> Result<Config, Fault> {
-        let mut current: Option<Section> = None;
-        let mut given: Vec<Section> = Vec::new();
-        // the single-name section just read, after which only a keyword may follow
-        let mut closed: Option<String> = None;
+        let mut config = Config::default();
+        let mut entries = Entries::Start;
         loop {
-            let token = self.peek();
-            let range = token.range;
-            match &token.tok {
-                Tok::Eof => return Ok(self.config),
-                Tok::Ident(word) if section(word).is_some() => {
-                    let opened = section(word).expect("checked above");
-                    let keyword = word.clone();
-                    self.bump();
-                    if opened.takes_one() {
-                        // TLC reads the section's value before it finds the section repeated,
-                        // so a bad value is the error it reports
-                        self.single(opened, &keyword)?;
-                        if given.contains(&opened) {
-                            return Err(fault(
-                                range,
-                                format!("the section {keyword} is given twice"),
-                                ErrorKind::Twice,
-                            ));
-                        }
-                        given.push(opened);
-                        current = None;
-                        closed = Some(keyword);
-                    } else {
-                        current = Some(opened);
-                        closed = None;
-                    }
+            let range = self.peek().range;
+            let word = match &self.peek().tok {
+                Tok::Eof => return Ok(config),
+                Tok::Ident(word) => word.as_str(),
+                _ => return self.unexpected("a name or a section keyword"),
+            };
+            entries = match word {
+                "CONSTANT" | "CONSTANTS" => Entries::Constants,
+                "INVARIANT" | "INVARIANTS" => Entries::Names(&mut config.invariants),
+                "PROPERTY" | "PROPERTIES" => Entries::Names(&mut config.properties),
+                "CONSTRAINT" | "CONSTRAINTS" => Entries::Names(&mut config.constraints),
+                "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => {
+                    Entries::Names(&mut config.action_constraints)
                 }
-                Tok::Ident(word) if word == "TYPE" || word == "TYPE_CONSTRAINT" => {
-                    // TLC no longer reads it as a keyword
+                "POSTCONDITION" | "POSTCONDITIONS" => Entries::Names(&mut config.postconditions),
+                "_POSSIBLE" => Entries::Names(&mut config.possible),
+                "TYPE" | "TYPE_CONSTRAINT" => {
                     return Err(fault(
                         range,
                         format!("the {word} section is not supported"),
                         ErrorKind::Expected,
                     ));
                 }
-                Tok::Ident(_) => match current {
-                    None => {
-                        return match &closed {
-                            Some(k) if k == "CHECK_DEADLOCK" => {
-                                self.unexpected("a section keyword after CHECK_DEADLOCK's value")
-                            }
-                            Some(k) => {
-                                self.unexpected(&format!("a section keyword after {k}'s name"))
-                            }
-                            None => self.unexpected("a section keyword such as INIT or CONSTANTS"),
-                        };
-                    }
-                    Some(Section::Constants) => {
-                        let entry = self.constant()?;
-                        self.config.constants.push(entry);
-                    }
-                    Some(s) => {
-                        let name = self.name()?;
-                        let config = &mut self.config;
-                        match s {
-                            Section::Invariants => config.invariants.push(name),
-                            Section::Properties => config.properties.push(name),
-                            Section::Constraints => config.constraints.push(name),
-                            Section::ActionConstraints => config.action_constraints.push(name),
-                            Section::Postcondition => config.postconditions.push(name),
-                            Section::Possible => config.possible.push(name),
-                            _ => unreachable!("a single-name section is read whole"),
+                "INIT" => self.single(Single::Name(&mut config.init))?,
+                "NEXT" => self.single(Single::Name(&mut config.next))?,
+                "SPECIFICATION" => self.single(Single::Name(&mut config.specification))?,
+                "SYMMETRY" => self.single(Single::Name(&mut config.symmetry))?,
+                "VIEW" => self.single(Single::Name(&mut config.view))?,
+                "ALIAS" => self.single(Single::Name(&mut config.alias))?,
+                "_PERIODIC" => self.single(Single::Name(&mut config.periodic))?,
+                "_RL_REWARD" => self.single(Single::Name(&mut config.rl_reward))?,
+                "CHECK_DEADLOCK" => self.single(Single::Deadlock(&mut config.deadlock))?,
+                _ => {
+                    match &mut entries {
+                        Entries::Constants => config.constants.push(self.constant()?),
+                        Entries::Names(names) => names.push(self.name()?),
+                        Entries::Start => {
+                            return self.unexpected("a section keyword such as INIT or CONSTANTS");
+                        }
+                        Entries::Closed(k) if k == "CHECK_DEADLOCK" => {
+                            return self
+                                .unexpected("a section keyword after CHECK_DEADLOCK's value");
+                        }
+                        Entries::Closed(k) => {
+                            return self.unexpected(&format!("a section keyword after {k}'s name"));
                         }
                     }
-                },
-                _ => return self.unexpected("a name or a section keyword"),
+                    continue;
+                }
+            };
+            if !matches!(entries, Entries::Closed(_)) {
+                self.bump();
             }
         }
     }
 
-    /// The one entry of a single-name section, after its keyword
-    fn single(&mut self, section: Section, keyword: &str) -> Result<(), Fault> {
-        // TLC takes the next name even when it is a keyword, as in `INIT NEXT`
-        let name = match &self.peek().tok {
-            Tok::Ident(_) => self.name()?,
-            // TLC wants TRUE or FALSE after CHECK_DEADLOCK, and a name after the rest
-            Tok::Eof => {
-                return self
-                    .unexpected_as(&format!("a name after {keyword}"), ErrorKind::MissingName);
-            }
-            _ if section == Section::CheckDeadlock => {
-                return self.unexpected(&format!("a name after {keyword}"));
-            }
-            _ => {
-                return self
-                    .unexpected_as(&format!("a name after {keyword}"), ErrorKind::MissingName);
-            }
-        };
-        let config = &mut self.config;
-        match section {
-            Section::Init => config.init = Some(name),
-            Section::Next => config.next = Some(name),
-            Section::Specification => config.specification = Some(name),
-            Section::Symmetry => config.symmetry = Some(name),
-            Section::View => config.view = Some(name),
-            Section::Alias => config.alias = Some(name),
-            Section::Periodic => config.periodic = Some(name),
-            Section::RlReward => config.rl_reward = Some(name),
-            Section::CheckDeadlock => {
-                config.deadlock = Some(match name.as_str() {
+    /// TLC reads even a keyword as the value and validates it before
+    /// diagnosing a duplicate section.
+    fn single(&mut self, slot: Single<'_>) -> Result<Entries<'static>, Fault> {
+        let Name {
+            name: keyword,
+            range,
+        } = self.name()?;
+        if !matches!(self.peek().tok, Tok::Ident(_)) {
+            let kind = match (&slot, &self.peek().tok) {
+                (Single::Name(_), _) | (_, Tok::Eof) => ErrorKind::MissingName,
+                (Single::Deadlock(_), _) => ErrorKind::Expected,
+            };
+            return self.unexpected_as(&format!("a name after {keyword}"), kind);
+        }
+        let name = self.name()?;
+        let duplicate = match slot {
+            Single::Name(slot) => slot.replace(name).is_some(),
+            Single::Deadlock(slot) => {
+                let value = match name.as_str() {
                     "TRUE" => true,
                     "FALSE" => false,
                     _ => {
@@ -851,11 +774,18 @@ impl Parser {
                             ErrorKind::Expected,
                         ));
                     }
-                });
+                };
+                slot.replace(value).is_some()
             }
-            _ => unreachable!("only single-name sections are read here"),
+        };
+        if duplicate {
+            return Err(fault(
+                range,
+                format!("the section {keyword} is given twice"),
+                ErrorKind::Twice,
+            ));
         }
-        Ok(())
+        Ok(Entries::Closed(keyword))
     }
 
     /// `[M]` before a value or a replacement's name

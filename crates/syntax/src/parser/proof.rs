@@ -55,10 +55,7 @@ impl<'a> Parser<'a> {
             _ => return self.unexpected("ASSUME"),
         };
         self.bump();
-        let mut assumes = vec![self.assumption_item()?];
-        while self.eat(Tk::Comma).is_some() {
-            assumes.push(self.assumption_item()?);
-        }
+        let assumes = self.comma_list(Self::assumption_item)?;
         let box_prove = match self.kind() {
             Tk::Kw(Kw::Prove) => false,
             Tk::Kw(Kw::BoxProve) => true,
@@ -374,10 +371,7 @@ impl<'a> Parser<'a> {
                 }
                 Tk::Kw(Kw::Witness) => {
                     self.bump();
-                    let mut exprs = vec![self.expression()?];
-                    while self.eat(Tk::Comma).is_some() {
-                        exprs.push(self.expression()?);
-                    }
+                    let exprs = self.comma_list(Self::expression)?;
                     StepBody::Witness(exprs)
                 }
                 Tk::Kw(Kw::Pick) => {
@@ -444,10 +438,7 @@ impl<'a> Parser<'a> {
         if bounded {
             Ok(TakeOrPick::Bounded(self.quant_bounds()?))
         } else {
-            let mut names = vec![self.identifier()?];
-            while self.eat(Tk::Comma).is_some() {
-                names.push(self.identifier()?);
-            }
+            let names = self.comma_list(Self::identifier)?;
             Ok(TakeOrPick::Unbounded(names))
         }
     }

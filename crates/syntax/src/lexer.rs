@@ -560,6 +560,14 @@ fn symbol_tokens_by_first_byte() -> &'static [Vec<(&'static str, Tk)>] {
     })
 }
 
+/// JavaCC advances the line on the next unit, treating CRLF as one break.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Previous {
+    Cr,
+    Lf,
+    Other,
+}
+
 #[derive(Clone)]
 struct Cursor<'a> {
     src: &'a str,
@@ -567,8 +575,7 @@ struct Cursor<'a> {
     /// JavaCC's `SimpleCharStream` state: the position of the last char read
     line: u32,
     column: u32,
-    prev_lf: bool,
-    prev_cr: bool,
+    previous: Previous,
 }
 
 impl<'a> Cursor<'a> {
@@ -578,8 +585,7 @@ impl<'a> Cursor<'a> {
             pos: 0,
             line: 1,
             column: 0,
-            prev_lf: false,
-            prev_cr: false,
+            previous: Previous::Other,
         }
     }
 
@@ -589,29 +595,23 @@ impl<'a> Cursor<'a> {
 
     /// SANY's `UpdateLineColumn` for one UTF-16 unit
     fn update(&mut self, ch: char) {
-        self.column += 1;
-        if self.prev_lf {
-            self.prev_lf = false;
-            self.line += 1;
-            self.column = 1;
-        } else if self.prev_cr {
-            self.prev_cr = false;
-            if ch == '\n' {
-                self.prev_lf = true;
-            } else {
+        match (self.previous, ch) {
+            (Previous::Other, _) | (Previous::Cr, '\n') => self.column += 1,
+            (Previous::Lf | Previous::Cr, _) => {
                 self.line += 1;
                 self.column = 1;
             }
         }
-        match ch {
-            '\r' => self.prev_cr = true,
-            '\n' => self.prev_lf = true,
+        self.previous = match ch {
+            '\r' => Previous::Cr,
+            '\n' => Previous::Lf,
             '\t' => {
                 self.column -= 1;
                 self.column += 8 - (self.column % 8);
+                Previous::Other
             }
-            _ => {}
-        }
+            _ => Previous::Other,
+        };
     }
 
     /// Reads one char and returns it with the (line, column) it occupies
@@ -641,7 +641,7 @@ impl<'a> Cursor<'a> {
 
     /// Where the next char will be reported, for errors and the end-of-file token
     fn next_pos(&self) -> (u32, u32) {
-        if self.prev_lf || self.prev_cr {
+        if self.previous != Previous::Other {
             (self.line + 1, 1)
         } else {
             (self.line, self.column + 1)
@@ -908,7 +908,7 @@ fn lex_into(src: &str, tokens: &mut Vec<Token>) -> Result<(), LexError> {
                     while at.pos <= cur.pos + bad && at.bump().is_some() {}
                     let (line, col) = if at.pos < src.len() {
                         (at.line, at.column)
-                    } else if at.prev_lf || at.prev_cr {
+                    } else if at.previous != Previous::Other {
                         (at.line + 1, 0)
                     } else {
                         (at.line, at.column + 1)
@@ -1090,6 +1090,21 @@ mod tests {
         let x = lexed.tokens[3];
         assert_eq!(x.text(src), "x");
         assert_eq!((x.begin_line, x.begin_col), (3, 9));
+    }
+
+    #[test]
+    fn mixed_line_breaks_advance_once_per_crlf() {
+        let src = "---- MODULE M ----\r\nA\rB\nC\r\r\n\tD\n====";
+        let lexed = lex(src);
+        assert_eq!(lexed.error, None);
+        let positions: Vec<_> = lexed.tokens[3..7]
+            .iter()
+            .map(|t| (t.text(src), t.begin_line, t.begin_col))
+            .collect();
+        assert_eq!(
+            positions,
+            [("A", 2, 1), ("B", 3, 1), ("C", 4, 1), ("D", 6, 9)]
+        );
     }
 
     #[test]

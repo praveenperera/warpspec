@@ -247,6 +247,15 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A nonempty list. A comma commits to another item.
+    fn comma_list<T>(&mut self, mut item: impl FnMut(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
+        let mut items = vec![item(self)?];
+        while self.eat(Tk::Comma).is_some() {
+            items.push(item(self)?);
+        }
+        Ok(items)
+    }
+
     fn eat(&mut self, kind: Tk) -> Option<Token> {
         (self.kind() == kind).then(|| self.bump())
     }
@@ -444,10 +453,7 @@ impl<'a> Parser<'a> {
         self.expect(Tk::Separator, "----")?;
         let mut extends = Vec::new();
         if self.eat(Tk::Kw(Kw::Extends)).is_some() {
-            extends.push(self.name_or_field_keyword()?);
-            while self.eat(Tk::Comma).is_some() {
-                extends.push(self.name_or_field_keyword()?);
-            }
+            extends = self.comma_list(Self::name_or_field_keyword)?;
         }
         self.instantiated.push(Vec::new());
         let units = self.body()?;
@@ -472,19 +478,13 @@ impl<'a> Parser<'a> {
                 }
                 Tk::Kw(Kw::Variable) => {
                     let keyword = self.bump().range();
-                    let mut names = vec![self.identifier()?];
-                    while self.eat(Tk::Comma).is_some() {
-                        names.push(self.identifier()?);
-                    }
+                    let names = self.comma_list(Self::identifier)?;
                     let range = span(keyword, names[names.len() - 1].range);
                     Unit::Variables { names, range }
                 }
                 Tk::Kw(Kw::Constant) => {
                     let keyword = self.bump().range();
-                    let mut decls = vec![self.constant_decl()?];
-                    while self.eat(Tk::Comma).is_some() {
-                        decls.push(self.constant_decl()?);
-                    }
+                    let decls = self.comma_list(Self::constant_decl)?;
                     let range = span(keyword, decls[decls.len() - 1].range);
                     Unit::Constants { decls, range }
                 }
@@ -527,11 +527,7 @@ impl<'a> Parser<'a> {
 
     fn recursive(&mut self) -> PResult<Vec<Decl>> {
         self.expect(Tk::Kw(Kw::Recursive), "RECURSIVE")?;
-        let mut decls = vec![self.constant_decl()?];
-        while self.eat(Tk::Comma).is_some() {
-            decls.push(self.constant_decl()?);
-        }
-        Ok(decls)
+        self.comma_list(Self::constant_decl)
     }
 
     /// `ConstantDeclarationItems`: `x`, `F(_, _)`, `-. _`, `_ + _`, `_ ^+`
@@ -545,12 +541,18 @@ impl<'a> Parser<'a> {
 
     /// `IdentDecl`: `x` or `F(_, _)`
     fn ident_decl(&mut self) -> PResult<Decl> {
+        self.declared_name(DeclSite::Declaration)
+    }
+
+    fn declared_name(&mut self, site: DeclSite) -> PResult<Decl> {
         let name = self.identifier()?;
         let mut arity = 0;
         let mut end = name.range;
-        if self.kind() == Tk::LParen && self.kind_at(1) == Tk::Us {
+        if self.kind() == Tk::LParen
+            && (matches!(site, DeclSite::Parameter) || self.kind_at(1) == Tk::Us)
+        {
             self.bump();
-            self.bump();
+            self.expect(Tk::Us, "_")?;
             arity = 1;
             while self.eat(Tk::Comma).is_some() {
                 self.expect(Tk::Us, "_")?;
@@ -661,10 +663,7 @@ impl<'a> Parser<'a> {
         if first.kind == Tk::Ident && next == Tk::LSb {
             let name = self.identifier()?;
             self.bump();
-            let mut bounds = vec![self.quant_bound()?];
-            while self.eat(Tk::Comma).is_some() {
-                bounds.push(self.quant_bound()?);
-            }
+            let bounds = self.comma_list(Self::quant_bound)?;
             let close = self.expect(Tk::RSb, "]")?.range();
             self.expect(Tk::Def, "==")?;
             self.belch_def();
@@ -717,10 +716,7 @@ impl<'a> Parser<'a> {
             let mut params = Vec::new();
             let mut head = name.range;
             if self.eat(Tk::LParen).is_some() {
-                params.push(self.param_decl()?);
-                while self.eat(Tk::Comma).is_some() {
-                    params.push(self.param_decl()?);
-                }
+                params = self.comma_list(Self::param_decl)?;
                 head = span(head, self.expect(Tk::RParen, ")")?.range());
             }
             self.expect(Tk::Def, "==")?;
@@ -782,25 +778,7 @@ impl<'a> Parser<'a> {
     /// `IdentDecl | SomeFixDecl` in a definition's parameter list
     fn param_decl(&mut self) -> PResult<Decl> {
         if self.kind() == Tk::Ident {
-            let name = self.identifier()?;
-            let mut arity = 0;
-            let mut end = name.range;
-            if self.eat(Tk::LParen).is_some() {
-                self.expect(Tk::Us, "_")?;
-                arity = 1;
-                while self.eat(Tk::Comma).is_some() {
-                    self.expect(Tk::Us, "_")?;
-                    arity += 1;
-                }
-                end = self.expect(Tk::RParen, ")")?.range();
-            }
-            Ok(Decl {
-                range: span(name.range, end),
-                raw_name: name.name.clone(),
-                kind: DeclKind::Ident,
-                name,
-                arity,
-            })
+            self.declared_name(DeclSite::Parameter)
         } else {
             self.some_fix_decl()
         }
@@ -812,10 +790,7 @@ impl<'a> Parser<'a> {
         let (names, tuple) = if self.kind() == Tk::Lab {
             (self.identifier_tuple()?.0, true)
         } else {
-            let mut names = vec![self.identifier()?];
-            while self.eat(Tk::Comma).is_some() {
-                names.push(self.identifier()?);
-            }
+            let names = self.comma_list(Self::identifier)?;
             (names, false)
         };
         if !self.kind().is_op("\\in") {
@@ -836,10 +811,7 @@ impl<'a> Parser<'a> {
         let open = self.expect(Tk::Lab, "<<")?;
         let mut names = Vec::new();
         if self.kind() == Tk::Ident {
-            names.push(self.identifier()?);
-            while self.eat(Tk::Comma).is_some() {
-                names.push(self.identifier()?);
-            }
+            names = self.comma_list(Self::identifier)?;
         }
         let close = self.expect(Tk::Rab, ">>")?;
         Ok((names, span(open.range(), close.range())))
@@ -931,10 +903,7 @@ impl<'a> Parser<'a> {
 
     fn lambda(&mut self) -> PResult<Lambda> {
         let start = self.expect(Tk::Kw(Kw::Lambda), "LAMBDA")?;
-        let mut params = vec![self.identifier()?];
-        while self.eat(Tk::Comma).is_some() {
-            params.push(self.identifier()?);
-        }
+        let params = self.comma_list(Self::identifier)?;
         self.expect(Tk::Colon, ":")?;
         let body = self.expression()?;
         Ok(Lambda {
@@ -991,17 +960,11 @@ impl<'a> Parser<'a> {
         let mut end = self.toks[self.pos - 1].range();
         let mut facts = Vec::new();
         if self.kind() != Tk::Kw(Kw::Df) && self.starts_fact() {
-            facts.push(self.fact()?);
-            while self.eat(Tk::Comma).is_some() {
-                facts.push(self.fact()?);
-            }
+            facts = self.comma_list(Self::fact)?;
         }
         let mut defs = Vec::new();
         if self.eat(Tk::Kw(Kw::Df)).is_some() {
-            defs.push(self.fact()?);
-            while self.eat(Tk::Comma).is_some() {
-                defs.push(self.fact()?);
-            }
+            defs = self.comma_list(Self::fact)?;
         }
         if self.pos > 0 {
             end = span(end, self.toks[self.pos - 1].range());
@@ -1082,4 +1045,9 @@ pub(crate) fn span(a: Range, b: Range) -> Range {
 /// A string literal's value, its quotes stripped and escapes resolved as SANY does
 pub(crate) fn unescape_str(literal: &str) -> String {
     expr::unescape(literal)
+}
+
+enum DeclSite {
+    Declaration,
+    Parameter,
 }
