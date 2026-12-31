@@ -462,9 +462,10 @@ TypeOK == x \\in 0..N /\\ Assert(TRUE, ToString(x))
     spec
 }
 
-/// Extend the cycle so that even optimized builds report progress after Init
+/// Hold the first expansion until the reporter has shown a nonzero depth.
 fn live_tlc(name: &str, tool: bool, user_file: bool) -> (String, String) {
     use std::fs::{File, copy, read_to_string, write};
+    use std::time::Instant;
 
     let dir = tempfile::tempdir().unwrap();
     let fixtures = repo().join("tests/specs/tlc");
@@ -475,13 +476,19 @@ fn live_tlc(name: &str, tool: bool, user_file: bool) -> (String, String) {
     };
     copy(fixtures.join(cfg), dir.path().join(cfg)).unwrap();
     let tla = format!("{name}.tla");
-    let source = read_to_string(fixtures.join(&tla)).unwrap();
+    let source = read_to_string(fixtures.join(&tla))
+        .unwrap()
+        .replace("EXTENDS Naturals", "EXTENDS Naturals, CSV");
     let (before, next) = source.split_once("Next == ").unwrap();
     let (_, after) = next.split_once('\n').unwrap();
     let after = after.replace("Inv == x < 5", "Inv == x # 5");
     write(
         dir.path().join(tla),
-        format!("{before}Next == x' = (x + 1) % 10000\n{after}"),
+        format!(
+            r#"{before}Next == x' = IF x # 0 \/ (\E i \in 1..1000000 : CSVRecords("resume.csv") > 0)
+             THEN (x + 1) % 10000 ELSE x
+{after}"#
+        ),
     )
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
@@ -506,7 +513,22 @@ fn live_tlc(name: &str, tool: bool, user_file: bool) -> (String, String) {
         .stdout(File::create(&output).unwrap())
         .spawn()
         .unwrap();
-    let status = wait_for_exit(&mut child, Duration::from_secs(20));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        if read_to_string(&output)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("Progress(1)"))
+        {
+            write(dir.path().join("resume.csv"), "ready\n").unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let status = wait_for_exit(
+        &mut child,
+        deadline.saturating_duration_since(Instant::now()),
+    );
     let text = read_to_string(output).unwrap();
     assert_eq!(status.code(), Some(0), "{text}");
     let (live, _) = text

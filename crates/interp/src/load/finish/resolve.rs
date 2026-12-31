@@ -20,7 +20,7 @@ use super::super::{
     L, Loader, distinct_declarations, locations, mentions, refused_reference, unsupported,
 };
 use super::index::{Indexed, Substitution};
-use crate::eval::{CachePlan, MemoShape};
+use crate::eval::{CachePlan, MemoShape, PredicatePlan};
 use crate::tlc_eval::Detached;
 
 /// Output of stage 2 (`resolve`), consumed by stage 3 (`check`)
@@ -292,26 +292,33 @@ impl<'a> Indexed<'a> {
                         | ExprKind::Const(_)
                 )
                 && cache_plan[i].substitution;
-            // A pure state-level 0-arg set-building operator that depends only on a proper
-            // subset of state variables (e.g. `totalOpOrder` depending only on `opQ`) can
-            // safely memoize its last value by those variables' identities.
-            if !cache_plan[i].subst
-                && !op.constant
-                && !op.rec_fn
-                && op.params.is_empty()
-                && i < loader.defs.len()
-                && !effectful[i]
-                && !makes_strings[i]
-                && l == Level::State
-                && !read_vars[i].is_empty()
-                && read_vars[i].len() < total_vars
+            let plan = &mut cache_plan[i];
+            if plan.subst
+                || op.rec_fn
+                || !op.params.is_empty()
+                || i >= loader.defs.len()
+                || effectful[i]
+                || makes_strings[i]
             {
-                let vars: Vec<VarId> = read_vars[i].iter().copied().collect();
-                if let Some(shape) = MemoShape::of(&op.body.kind) {
-                    cache_plan[i].state_memo = Some((vars.clone(), shape));
-                }
-                cache_plan[i].passed = Some(vars);
+                continue;
             }
+            let reads = &read_vars[i];
+            plan.predicate = match l {
+                Level::Constant
+                    if reads.is_empty() && !java_operators.contains(&OpId::from_index(i)) =>
+                {
+                    PredicatePlan::Once(Vec::new())
+                }
+                Level::State if !reads.is_empty() && reads.len() < total_vars => {
+                    let vars: Vec<_> = reads.iter().copied().collect();
+                    plan.state_memo =
+                        MemoShape::of(&op.body.kind).map(|shape| (vars.clone(), shape));
+                    PredicatePlan::PassedStates(vars)
+                }
+                Level::Constant | Level::State | Level::Action | Level::Temporal => {
+                    PredicatePlan::Every
+                }
+            };
         }
         let wrapped = |id: OpId| op_wrapped.get(id.index()).copied().unwrap_or(false);
         if let Some(detached) = Detached::new(&ops, &[], wrapped) {

@@ -1,18 +1,64 @@
-//! The states a costly invariant is known to hold in, by the values of the variables it reads
+//! Invariant results retained by one machine. A constant can reuse either Boolean once
+//! its inputs are fixed. A state predicate remembers only states in which it passed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
-use warpspec_sema::hir::{Expr, ExprKind, VarId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, VarId};
 
 use crate::error::R;
-use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::Env;
 use crate::eval::state_memo::MemoKey;
+use crate::eval::{Machine, PredicatePlan};
 use crate::reach::Reached;
 use crate::value::Value;
+
+pub(super) struct ConstantInvariants {
+    sites: HashMap<ExprId, Cell<Constant>>,
+}
+
+#[derive(Clone, Copy)]
+enum Constant {
+    Unchecked,
+    Mutable,
+    Answer(bool),
+}
+
+impl ConstantInvariants {
+    pub(super) fn new(prog: &crate::load::Program) -> Self {
+        let mut sites = HashMap::new();
+        for plan in &prog.cache_plan {
+            match &plan.predicate {
+                PredicatePlan::Once(ids) => {
+                    sites.extend(ids.iter().map(|&id| (id, Cell::new(Constant::Unchecked))))
+                }
+                PredicatePlan::Every | PredicatePlan::PassedStates(_) => {}
+            }
+        }
+        Self { sites }
+    }
+
+    fn judge<'p>(&self, m: &Machine<'p>, e: &'p Expr, cx: &Ctx) -> Option<R<Value>> {
+        let slot = self.sites.get(&e.id())?;
+        match slot.get() {
+            Constant::Answer(answer) => Some(Ok(Value::Bool(answer))),
+            Constant::Mutable => None,
+            Constant::Unchecked => {
+                if !Reached::from(m.prog, [e]).fixed(m.prog) {
+                    slot.set(Constant::Mutable);
+                    return None;
+                }
+                let result = m.eval(e, &None, cx);
+                if let Ok(Value::Bool(answer)) = result {
+                    slot.set(Constant::Answer(answer));
+                }
+                Some(result)
+            }
+        }
+    }
+}
 
 /// The evaluation steps past which reading a key costs far less than evaluating again
 const COSTLY_STEPS: u32 = 256;
@@ -177,10 +223,14 @@ impl<'p> Machine<'p> {
     /// hold in where it has one. A diagnostic pass evaluates it again, as TLC's call stack shows
     /// every expression it enters
     pub(crate) fn invariant(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        if env.is_some() || self.in_diagnostic() {
+            return self.eval(e, env, cx);
+        }
+        if let Some(result) = self.constant_invariants.judge(self, e, cx) {
+            return result;
+        }
         if let ExprKind::Call(id, args) = &e.kind
             && args.is_empty()
-            && env.is_none()
-            && !self.in_diagnostic()
             && let Some(passed) = &self.prog.cache(*id).passed
         {
             return passed.judge(self, e, env, cx);
@@ -209,6 +259,10 @@ mod tests {
     }
 
     fn program(invariant: &str) -> Program {
+        program_with("", invariant)
+    }
+
+    fn program_with(defs: &str, invariant: &str) -> Program {
         let dir = std::env::temp_dir().join(format!(
             "warpspec-passed-{}-{:?}",
             std::process::id(),
@@ -217,8 +271,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("a spec directory");
         let (spec, cfg) = (dir.join("M.tla"), dir.join("M.cfg"));
         let text = format!(
-            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n\
-             Next == UNCHANGED <<x, y>>\nInv == {invariant}\n====\n"
+            "---- MODULE M ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n\
+             Next == UNCHANGED <<x, y>>\n{defs}\nInv == {invariant}\n====\n"
         );
         std::fs::write(&spec, text).expect("a spec");
         std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("a cfg");
@@ -237,6 +291,51 @@ mod tests {
         );
         run_startup(&m, &mut Vec::new()).expect("startup");
         m
+    }
+
+    #[test]
+    fn constant_body_reuses_only_a_successful_boolean_on_the_same_machine() {
+        let prog = program(r"Cardinality({k \in 1..8 : k + 1 > 1}) = 8");
+        for _ in 0..2 {
+            let m = started(&prog);
+            assert!(matches!(judged(&m, 0, 0), (Ok(Value::Bool(true)), n) if n > 0));
+            assert!(matches!(judged(&m, 1, 2), (Ok(Value::Bool(true)), 0)));
+        }
+        let prog = program("1 % 0 = 1");
+        let m = started(&prog);
+        for x in 0..2 {
+            assert!(matches!(judged(&m, x, 0), (Err(_), n) if n > 0));
+        }
+    }
+
+    #[test]
+    fn a_shared_lazy_function_keeps_its_invariant_live() {
+        let prog = program_with(r"G == [k \in Nat |-> k + 1]", "G[0] = 1");
+        let m = started(&prog);
+        for x in 0..2 {
+            assert!(matches!(judged(&m, x, 0), (Ok(Value::Bool(true)), n) if n > 0));
+        }
+    }
+
+    #[test]
+    fn run_observers_and_string_creation_never_get_constant_slots() {
+        for expr in [
+            "Print(0, TRUE)",
+            "PrintT(1)",
+            "TLCSet(1, 1)",
+            "TLCGet(1) = 1",
+            "RandomElement(1..2) > 0",
+            r#"ToString(42) = "42""#,
+        ] {
+            let prog = program(expr);
+            let (_, body) = &prog.plan.invariants[0];
+            assert!(
+                !ConstantInvariants::new(&prog)
+                    .sites
+                    .contains_key(&body.id()),
+                "{expr}"
+            );
+        }
     }
 
     #[test]
