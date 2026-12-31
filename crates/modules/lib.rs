@@ -1,3 +1,10 @@
+#![warn(
+    clippy::fn_params_excessive_bools,
+    clippy::match_wildcard_for_single_variants,
+    clippy::wildcard_in_or_patterns,
+    clippy::unneeded_field_pattern
+)]
+
 //! The TLA+ modules warpspec builds in, so specs that extend CommunityModules, TLC's extra
 //! modules or the TLAPS proof modules check without `--lib`. The generator (`warpspec-gen`)
 //! and `warpspec sany` add them to their search path with [`add_to`], so both find the same
@@ -84,7 +91,7 @@ pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
 
 /// The built-in source of module `name`
 pub fn source(name: &str) -> Option<&'static str> {
-    SOURCES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+    all().find_map(|(n, source)| (n == name).then_some(source))
 }
 
 /// Which text a standard module that is also built in here takes: `Bags`, which the

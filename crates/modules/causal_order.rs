@@ -66,7 +66,8 @@ pub fn causal_order(
     }
     // B) each line's parents: for each host its clock knows a later time of than the lines
     // before it on its own host, the line of that host at that time
-    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); lines.len()];
+    let mut children = vec![Vec::new(); lines.len()];
+    let mut waiting = vec![0; lines.len()];
     for (host, list) in lists.iter().enumerate() {
         let mut global = vec![0i64; hosts];
         for &i in list {
@@ -88,8 +89,10 @@ pub fn causal_order(
                                 "with a clock time {time} past the lines of its host, where the Java fails"
                             )
                         })?;
-                    if !parents[i].contains(parent) {
-                        parents[i].push(*parent);
+                    // Each line is visited once, so duplicate links to it are adjacent.
+                    if children[*parent].last() != Some(&i) {
+                        children[*parent].push(i);
+                        waiting[i] += 1;
                     }
                 }
             }
@@ -97,7 +100,7 @@ pub fn causal_order(
     }
     let mut first: Option<Vec<usize>> = None;
     for order in &orders {
-        let sorted = take_roots(lines.len(), &lists, &parents, order);
+        let sorted = take_roots(&lists, &children, waiting.clone(), order);
         if sorted.len() != lines.len() {
             return Err(
                 "of a log whose clocks link its lines in a cycle, where the Java returns fewer lines than it was given".to_string(),
@@ -116,25 +119,19 @@ pub fn causal_order(
     Ok(first.unwrap_or_default())
 }
 
-/// C) the lines in the order the Java takes them with the hosts visited in `order`: as many
-/// passes as there are lines, each taking the head of each host's list that has no parent
-/// left, and removing it from the parents of the lines after it
+/// C) Visit hosts in Java order, taking at most one ready line per host per pass.
+/// A pass that makes no progress leaves a cycle.
 fn take_roots(
-    n: usize,
     lists: &[Vec<usize>],
-    parents: &[Vec<usize>],
+    children: &[Vec<usize>],
+    mut waiting: Vec<usize>,
     order: &[usize],
 ) -> Vec<usize> {
-    let mut waiting: Vec<usize> = parents.iter().map(Vec::len).collect();
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, ps) in parents.iter().enumerate() {
-        for &p in ps {
-            children[p].push(i);
-        }
-    }
+    let n = waiting.len();
     let mut heads = vec![0usize; lists.len()];
     let mut sorted = Vec::with_capacity(n);
-    for _ in 0..n {
+    while sorted.len() < n {
+        let before = sorted.len();
         for &h in order {
             let Some(&i) = lists[h].get(heads[h]) else {
                 continue;
@@ -146,6 +143,9 @@ fn take_roots(
                     waiting[c] -= 1;
                 }
             }
+        }
+        if sorted.len() == before {
+            break;
         }
     }
     sorted
@@ -171,6 +171,13 @@ mod tests {
         // host 1 receives what host 0 sent at its time 1, logged first
         let lines = [line(1, &[(0, 1), (1, 1)]), line(0, &[(0, 1)])];
         assert_eq!(causal_order(&lines, &TWO, None), Ok(vec![1, 0]));
+    }
+
+    #[test]
+    fn mutual_dependencies_stop_without_a_partial_order() {
+        let lines = [line(0, &[(0, 1), (1, 1)]), line(1, &[(0, 1), (1, 1)])];
+        let error = causal_order(&lines, &TWO, None).unwrap_err();
+        assert!(error.contains("cycle"), "{error}");
     }
 
     #[test]
