@@ -11,8 +11,11 @@ use harness::{json, repo, stdout, wait_for_exit, warpspec};
 
 /// The compiled Plane search can finish in 4 ms
 const INTERVAL: &str = "0.0001";
-/// Plane's 61 * 61 states, each stepping to 61 states by x and 61 by y
-const PLANE: (u64, u64) = (453_963, 3_721);
+/// WidePlane's 401 * 401 states, each stepping to 401 states by x and 401 by y
+const WIDE_PLANE: (u64, u64) = (128_962_403, 160_801);
+/// WidePlane's search outlasts many of these, though Windows wakes a timed wait only at its
+/// next 15.6 ms tick
+const WIDE_INTERVAL: &str = "0.01";
 
 fn tlc(args: &[&str], interval: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -82,8 +85,8 @@ fn progress_counts(text: &str) -> (u64, u64, u64) {
 #[test]
 fn tool_reports_progress_in_tlcs_frames_and_order() {
     let out = tlc(
-        &["-tool", "-workers", "1", "tests/specs/tlc/Plane"],
-        INTERVAL,
+        &["-tool", "-workers", "1", "tests/specs/tlc/WidePlane"],
+        WIDE_INTERVAL,
     );
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
@@ -132,7 +135,7 @@ fn tool_reports_progress_in_tlcs_frames_and_order() {
             "{generated} states generated, {distinct} distinct states found, 0 states left on queue."
         )
     );
-    assert_eq!((generated, distinct), PLANE);
+    assert_eq!((generated, distinct), WIDE_PLANE);
 }
 
 #[test]
@@ -170,7 +173,10 @@ fn tool_reports_dfid_progress_after_the_initial_states() {
 
 #[test]
 fn plain_tlc_prints_progress_lines_before_the_verdict() {
-    let out = tlc(&["-workers", "1", "tests/specs/tlc/Plane"], INTERVAL);
+    let out = tlc(
+        &["-workers", "1", "tests/specs/tlc/WidePlane"],
+        WIDE_INTERVAL,
+    );
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     let lines: Vec<&str> = text.lines().collect();
@@ -196,7 +202,7 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
     let cache = tempfile::tempdir().expect("a temporary directory");
     let args = [
         "check",
-        "tests/specs/tlc/Plane.tla",
+        "tests/specs/tlc/WidePlane.tla",
         "--cpu",
         "--threads",
         "1",
@@ -205,7 +211,7 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
     ];
     let run = |extra: &[&str]| {
         warpspec(&[&args[..], extra].concat())
-            .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
+            .env("WARPSPEC_PROGRESS_INTERVAL", WIDE_INTERVAL)
             .output()
             .expect("run warpspec check")
     };
@@ -238,7 +244,7 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("progress:"), "{quiet}: {err}");
         if quiet == "--json" {
-            assert_eq!(json(&out)["stats"]["distinct"], PLANE.1);
+            assert_eq!(json(&out)["stats"]["distinct"], WIDE_PLANE.1);
         }
     }
 }
