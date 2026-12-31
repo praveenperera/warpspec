@@ -316,62 +316,48 @@ impl<C: Claim> Shapes<'_, C> {
                     len: len.map(|n| n.saturating_sub(1)),
                 })
             }
-            (B::SubSeq, [x, m, n]) => {
+            (B::SubSeq, [x, bounds @ ..]) => {
                 if xs.contains(&Shapes::BOTTOM) {
                     return Shapes::BOTTOM;
                 }
                 if self.may_be_str(*x) {
                     return Shapes::DYNAMIC;
                 }
-                if let (Some(lo), Some(hi)) = (self.span(*m), self.span(*n))
-                    && let (Some(lo_min), Some(lo_max), Some(hi_min), Some(hi_max)) =
-                        (lo.lo, lo.hi, hi.lo, hi.hi)
-                    && lo_min == lo_max
-                    && hi_min == hi_max
+                let exact = |s: Span| s.lo.filter(|_| s.lo == s.hi);
+                if let [m, n] = bounds
+                    && let (Some(lo), Some(hi)) =
+                        (self.span(*m).and_then(exact), self.span(*n).and_then(exact))
                 {
                     let opened = self.open(*x);
                     if let Shape::Atoms(vs) = self.get(opened).clone()
                         && vs.len() <= 64
                     {
-                        let mut out = Vec::new();
-                        for v in vs.iter() {
-                            if let Node::Seq(elems) = v.node() {
-                                if lo_min > hi_min {
-                                    if let Ok(empty) = self.tree.seq(Vec::new()) {
-                                        out.push(empty);
-                                    }
-                                } else if lo_min >= 1
-                                    && let (Ok(start), Ok(end)) =
-                                        (usize::try_from(lo_min - 1), usize::try_from(hi_min))
-                                    && end <= elems.len()
-                                    && let Ok(slice) = self.tree.seq(elems[start..end].to_vec())
-                                {
-                                    out.push(slice);
-                                }
-                            }
-                        }
+                        let out = vs
+                            .iter()
+                            .filter_map(|v| {
+                                let Node::Seq(elems) = v.node() else {
+                                    return None;
+                                };
+                                let slice = if lo > hi {
+                                    Vec::new()
+                                } else {
+                                    let start = usize::try_from(lo.checked_sub(1)?).ok()?;
+                                    let end = usize::try_from(hi).ok()?;
+                                    elems.get(start..end)?.to_vec()
+                                };
+                                self.tree.seq(slice).ok()
+                            })
+                            .collect::<Vec<_>>();
                         return self.join_values(&out);
                     }
-                    if lo_min <= hi_min {
-                        let max_len = match self.get(opened) {
-                            Shape::Tuple(es) => i64::try_from(es.len()).ok(),
-                            Shape::Seq { len: Some(n), .. } => Some(i64::from(*n)),
-                            _ => None,
-                        };
-                        if max_len.is_some_and(|len| lo_min < 1 || hi_min > len) {
-                            return Shapes::BOTTOM;
-                        }
+                    let max_len = match self.get(opened) {
+                        Shape::Tuple(es) => i64::try_from(es.len()).ok(),
+                        Shape::Seq { len: Some(n), .. } => Some(i64::from(*n)),
+                        _ => None,
+                    };
+                    if lo <= hi && max_len.is_some_and(|len| lo < 1 || hi > len) {
+                        return Shapes::BOTTOM;
                     }
-                }
-                let (elem, len) = self.run(*x);
-                self.add(Shape::Seq { elem, len })
-            }
-            (B::SubSeq, [x, ..]) => {
-                if xs.contains(&Shapes::BOTTOM) {
-                    return Shapes::BOTTOM;
-                }
-                if self.may_be_str(*x) {
-                    return Shapes::DYNAMIC;
                 }
                 let (elem, len) = self.run(*x);
                 self.add(Shape::Seq { elem, len })
@@ -562,21 +548,20 @@ impl<C: Claim> Shapes<'_, C> {
                     let mut kept = Vec::new();
                     let mut hit = Vec::new();
                     for v in vs.iter() {
-                        if matches!(v.node(), Node::Seq(_) | Node::Rec(_) | Node::Fun(_)) {
-                            let mut kept_v = false;
-                            for k in &ks {
-                                match ops::except_value::<_, OpError>(self.tree, v, k) {
-                                    Ok(None) | Err(OpError::Decline(_)) => {
-                                        if !kept_v {
-                                            kept.push(v.clone());
-                                            kept_v = true;
-                                        }
-                                    }
-                                    Ok(Some(_)) => hit.push((v, k)),
-                                    Err(OpError::Tlc(_)) => {}
-                                    Err(OpError::Stop(_)) => return Shapes::DYNAMIC,
-                                }
+                        if !matches!(v.node(), Node::Seq(_) | Node::Rec(_) | Node::Fun(_)) {
+                            continue;
+                        }
+                        let mut keep = false;
+                        for k in &ks {
+                            match ops::except_value::<_, OpError>(self.tree, v, k) {
+                                Ok(None) | Err(OpError::Decline(_)) => keep = true,
+                                Ok(Some(_)) => hit.push((v, k)),
+                                Err(OpError::Tlc(_)) => {}
+                                Err(OpError::Stop(_)) => return Shapes::DYNAMIC,
                             }
+                        }
+                        if keep {
+                            kept.push(v.clone());
                         }
                     }
                     if hit.is_empty() || new == Shapes::BOTTOM {

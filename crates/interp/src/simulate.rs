@@ -705,9 +705,8 @@ fn walk<'a>(
 
             let mut kept_succs = BudgetedVec::new();
             let endpoint = witness.filter(|w| step == w.steps.len() as u64);
-            let mut step_fail: Option<(Verdict, Trace)> = None;
+            let mut step_fail = None;
             let mut step_emitted: u64 = 0;
-            let mut failed_walk = Walked::Nothing;
 
             let step_res = {
                 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -716,84 +715,82 @@ fn walk<'a>(
                     Kept,
                     Failed,
                 }
-                let mut visit = |next_vals: Vec<Value>, act: &Act, emission: u64| {
-                    (|| -> Result<VisitStep, Fault> {
-                        m.budget().tick()?;
-                        let position = Position {
-                            action: act.split(),
-                            emission,
-                        };
-                        if let Some(w) = endpoint {
-                            w.successor(m, step_emitted, position, &next_vals)?;
+                let mut visit = |next_vals: Vec<Value>,
+                                 act: &Act,
+                                 emission: u64|
+                 -> Result<VisitStep, Fault> {
+                    m.budget().tick()?;
+                    let position = Position {
+                        action: act.split(),
+                        emission,
+                    };
+                    if let Some(w) = endpoint {
+                        w.successor(m, step_emitted, position, &next_vals)?;
+                    }
+                    step_emitted += 1;
+                    states_generated = states_generated.checked_add(1).ok_or_else(|| {
+                        Fault::unsupported("simulation state count exceeds 64 bits")
+                    })?;
+                    // TLC draws an action before checking its successors in generation order
+                    if sim.refuse_draws && multi_action && step_emitted > 1 {
+                        return Err(Fault::unsupported(
+                            "warpspec does not reproduce the draws of TLC's simulator for -seed: a step choice that depends on TLC's RNG",
+                        ));
+                    }
+                    let label = act.label();
+                    // TLC's simulator checks the successor's invariants and `[][A]_v`
+                    // conjuncts before its CONSTRAINT and ACTION_CONSTRAINT
+                    // (`CheckMode::Simulate`), and stops at the first that fails
+                    let mut checks = SimStep {
+                        m,
+                        props: &props,
+                        cur: &cur,
+                        next: &next_vals,
+                        level: cur_depth,
+                    };
+                    let fail = match walk_successor(mode, &mut checks) {
+                        Ok(Fate::Kept) => {
+                            kept_succs.push(
+                                (next_vals, label, position),
+                                Some(&m.limits.memory),
+                                || "simulation step successors".into(),
+                            )?;
+                            return Ok(VisitStep::Kept);
                         }
-                        step_emitted += 1;
-                        states_generated = states_generated.checked_add(1).ok_or_else(|| {
-                            Fault::unsupported("simulation state count exceeds 64 bits")
-                        })?;
-                        // TLC draws an action before checking its successors in generation order
-                        if sim.refuse_draws && multi_action && step_emitted > 1 {
-                            return Err(Fault::unsupported(
-                                "warpspec does not reproduce the draws of TLC's simulator for -seed: a step choice that depends on TLC's RNG",
-                            ));
+                        Ok(Fate::Pruned) => return Ok(VisitStep::Pruned),
+                        Ok(Fate::Seen) => {
+                            unreachable!("TLC's simulator puts no state in a fingerprint set")
                         }
-                        let label = act.label();
-                        // TLC's simulator checks the successor's invariants and `[][A]_v`
-                        // conjuncts before its CONSTRAINT and ACTION_CONSTRAINT
-                        // (`CheckMode::Simulate`), and stops at the first that fails
-                        let mut checks = SimStep {
-                            m,
-                            props: &props,
-                            cur: &cur,
-                            next: &next_vals,
-                            level: cur_depth,
-                        };
-                        let fail = match walk_successor(mode, &mut checks) {
-                            Ok(Fate::Kept) => None,
-                            Ok(Fate::Pruned) => return Ok(VisitStep::Pruned),
-                            Ok(Fate::Seen) => {
-                                unreachable!("TLC's simulator puts no state in a fingerprint set")
-                            }
-                            Err((_, SimFail::Fault(f))) => return Err(f),
-                            Err((_, fail)) => Some(fail),
-                        };
-                        if let Some(fail) = fail {
-                            if step_fail.is_none() {
-                                let mut fail_path = path.as_slice().to_vec();
-                                // TLC's simulator traces a constraint's error up to the
-                                // successor's source, and any other failure through it
-                                let successor = !matches!(fail, SimFail::Constraint(..));
-                                // a pure constraint can annotate the witness but cannot replace the first failure
-                                let pruned = successor
-                                    && pure_constraints
-                                    && matches!(
-                                        checks.constraint().and_then(|kept| if kept {
-                                            checks.action_constraint()
-                                        } else {
-                                            Ok(false)
-                                        }),
-                                        Ok(false)
-                                    );
-                                if successor {
-                                    fail_path.push((next_vals, Some(label)));
-                                }
-                                failed_walk = Walked::finite(&fail_path);
-                                let (verdict, mut trace) =
-                                    step_failure(m, &props, act, fail, &fail_path)?;
-                                if pruned {
-                                    trace.json["trace"][fail_path.len() - 1]["pruned"] =
-                                        json!(true);
-                                }
-                                step_fail = Some((verdict, trace));
-                            }
-                            return Ok(VisitStep::Failed);
+                        Err((_, SimFail::Fault(f))) => return Err(f),
+                        Err((_, fail)) => fail,
+                    };
+                    if step_fail.is_none() {
+                        let mut fail_path = path.as_slice().to_vec();
+                        // TLC's simulator traces a constraint's error up to the
+                        // successor's source, and any other failure through it
+                        let successor = !matches!(fail, SimFail::Constraint(..));
+                        // a pure constraint can annotate the witness but cannot replace the first failure
+                        let pruned = successor
+                            && pure_constraints
+                            && matches!(
+                                checks.constraint().and_then(|kept| if kept {
+                                    checks.action_constraint()
+                                } else {
+                                    Ok(false)
+                                }),
+                                Ok(false)
+                            );
+                        if successor {
+                            fail_path.push((next_vals, Some(label)));
                         }
-                        kept_succs.push(
-                            (next_vals, label, position),
-                            Some(&m.limits.memory),
-                            || "simulation step successors".into(),
-                        )?;
-                        Ok(VisitStep::Kept)
-                    })()
+                        let walked = Walked::finite(&fail_path);
+                        let (verdict, mut trace) = step_failure(m, &props, act, fail, &fail_path)?;
+                        if pruned {
+                            trace.json["trace"][fail_path.len() - 1]["pruned"] = json!(true);
+                        }
+                        step_fail = Some((verdict, trace, walked));
+                    }
+                    Ok(VisitStep::Failed)
                 };
                 if generate {
                     let mut visit_bool = |vals: Vec<Value>, act: &Act, emission: u64| {
@@ -947,7 +944,7 @@ fn walk<'a>(
                 ));
             }
 
-            if let Some((verdict, trace)) = step_fail {
+            if let Some((verdict, trace, walked)) = step_fail {
                 let secs = start.elapsed().as_secs_f64();
                 return Ok(WalkResult {
                     verdict,
@@ -963,7 +960,7 @@ fn walk<'a>(
                         states_per_s: rate(states_generated, secs),
                     },
                     trace: Some(trace),
-                    walked: failed_walk,
+                    walked,
                 });
             }
             if sim.refuse_draws && step_emitted > 1 {

@@ -674,6 +674,22 @@ A startup constant the compiler reads is the value startup admitted (`Value::to_
 
 Tier 0 follows the same operations: a powerset's or function set's base is listed as TLC normalizes it, a set predicate, `\cap` or `\` walks its operand raw with repeats, `SelectSeq` and function sets check the limit as their vectors grow, and `TLCEval` follows TLC's rule for when it caches. With a quantifier's or operator's binding in scope, or a LET met while evaluating an expression or an `ENABLED`, TLC's context is not empty and it converts the argument afresh: an enumeration stays as written, with its repeats, and a union, filter, `\cap` or `\` is walked raw with its repeats. A LET that `Init` or `Next` crosses as an action is not in TLC's context, so there the argument converts and normalizes as for a constant. A product, record set or function set converted afresh walks each factor's own walk, repeats included, as TLC's enumerators do, and keeps what that walk meets, so a conversion that never sorts keeps members TLC cannot compare. A function set's domain and a powerset's base are normalized first, so members there that TLC cannot compare are its evaluation error (exit 75). A cached conversion is normalized afterwards as TLC's `deepNormalize` does, so members it cannot compare are TLC's evaluation error too. One conversion, `to_set_enum` in `warpspec-tlc-value`, owns that walk for every lazy form. A `\cap` or `\` whose operand holds members TLC cannot compare stops as unsettled (exit 1) where the interpreter's listing of it fails as it builds the set, since TLC lists it only when something forces it. A product or record set whose factors repeat past the limit, which TLC reports with exit 255 by the phase that lists it, stops as unsupported, and so does a walk whose count depends on TLC's shared conversion cache. The trace replay compares a replayed successor with the decoded state without listing or normalizing the replayed value in place, so the constraints read it as its step built it.
 
+### Structural checks
+
+`cargo xtask check-arch` checks crate dependencies and the owners of operations
+such as decoding a packed build result. Clippy checks nesting above eight levels
+and flags functions with more than three Boolean parameters in crates that
+inherit the workspace lints. The LIR optimizer, analysis and shared traversal
+also check function length and Boolean field counts. The traversal requires
+explicit enum variants so a new operand cannot disappear behind a wildcard.
+Run `just clippy` to check all targets with warnings denied.
+
+The shared GPU search handles ordered SYMMETRY and VIEW in two steps. Seeding
+counts Init once. Expansion carries the totals and parent count for the next
+level. A lost frontier restarts at seeding with fresh buffers and fresh counts.
+A table refill retries the affected work while retaining previously observed
+faults. The same stop handler resolves failures at either step.
+
 ## One emit site
 
 Before checking assumptions, the interpreter and generator use `warpspec_sema::actions` to split `Next` in TLC order. Each action has an ID. Several slots can belong to one action, and two actions can have the same name. The ID determines where trace recovery resets its successor count. A constant existential domain can produce one action per binding. The generator checks its branch and statement limits after each action. A trace shows operator arguments as TLC prints them, for example `Do(<Operator K>)`. An uncaught error during the split stops startup with exit 255.
