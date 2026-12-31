@@ -47,6 +47,14 @@ gates base="origin/master":
 touched-crates base="origin/master":
     #!/usr/bin/env bash
     set -euo pipefail
+    # pre-push already holds a private target for its entire run.
+    if [[ -z "${WARPSPEC_PRE_PUSH_TARGET:-}" ]]; then
+      parent="${CARGO_TARGET_DIR:-$PWD/target}"
+      mkdir -p "$parent"
+      target=$(mktemp -d "$parent/touched.XXXXXXXX")
+      trap 'rm -rf -- "$target"' EXIT
+      export CARGO_TARGET_DIR="$target" CARGO_BUILD_BUILD_DIR="$target"
+    fi
     changed=$(
       git diff --name-only "{{base}}...HEAD"
       git diff --cached --name-only
@@ -76,20 +84,14 @@ touched-crates base="origin/master":
     fi
 
 # Run affected soundness_audit modules relative to base ref
+[positional-arguments]
 audit base="origin/master":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    tmp=$(mktemp)
-    trap 'rm -f "$tmp"' EXIT
-    cargo xtask select-audit --base "{{base}}" > "$tmp"
-    if [ -s "$tmp" ]; then
-      python3 scripts/ci_tests.py affected-audit "$tmp"
-    else
-      echo "no affected soundness_audit modules"
-    fi
+    python3 scripts/ci_tests.py audit "$1"
 
-# Single local pre-push gate (fmt, clippy, static gates, touched crates, affected audit)
-pre-push base="origin/master": fmt-check clippy (gates base) (touched-crates base) (audit base)
+# Preflight the audit before fmt, clippy, static checks, touched crates and affected tests
+[positional-arguments]
+pre-push base="origin/master":
+    python3 scripts/ci_tests.py pre-push "$1"
 
 # Run a quick TLC oracle probe against tools/tla2tools.jar
 [positional-arguments]
