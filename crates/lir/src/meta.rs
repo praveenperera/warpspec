@@ -339,6 +339,11 @@ pub enum Liveness {
     Unsupported(String),
 }
 
+/// What a liveness atom returns in place of its error code when it trapped and its backend has no
+/// trap to stop with, as MSL has none. It is past every atom's code, so the host must refuse it
+/// before it reads a code as an atom's error
+pub const LIVE_TRAPPED: u32 = u32::MAX;
+
 /// The `live` module's tables (`crates/lir/src/rust_emit/runner.rs` `live`), as the liveness
 /// kernels read them; [`crate::ir::Live`] serializes as this
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

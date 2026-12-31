@@ -37,6 +37,23 @@ outright rather than falling back to safety-only checking. Use
 still keeping every active `INVARIANT` and `PROPERTY` check and refusing
 unsupported or `SYMMETRY`-paired liveness passes.
 
+An operation that Rust panics on traps in every backend: an index that is not
+`0 <= i < n`, whatever its integer type and at its full width, a zero divisor,
+`MIN / -1` and `MIN % -1` (`/`, `%`, `div_euclid` and `rem_euclid` alike), and the
+end of a function, block or switch that owes a value. The absolute value of
+`MIN` wraps and a shift masks its amount, so neither traps. A trap in code that
+is not reached never fires, and a literal operand that rules it out needs no
+check. The interpreter reports a trap as an error, `rust_emit` output panics, and
+Cranelift, PTX and CUDA C++ use a trap instruction, which ends the process or
+fails the kernel launch.
+
+MSL has no trap instruction. Its functions set a flag instead, after which loops
+end and nothing reaches the sink, and the functions the kernels call answer with
+a code the host refuses, so the check stops without a verdict: an encoding
+overflow from `successors`, a saturated count from the trace walks, a code that
+names no check from `invariants_hold`, and `meta::LIVE_TRAPPED` from the liveness
+atoms.
+
 `wire` serializes the module, including liveness tables, arena seeds and trace
 decoders, without the trace walks. A reader rejects an incompatible IR version
 or a different companion Rust output, and verifies what it reads as a verdict
@@ -44,7 +61,8 @@ module. It does not recover code from source text.
 
 Run `cargo test --locked -p warpspec-lir` for builder, interpreter, optimizer,
 wire and emitter checks. The differential tests compare typed programs with
-independent native Rust functions and host builds of both GPU dialects.
+independent native Rust functions and host builds of both GPU dialects. `tests/support/trap_cases.rs` is the catalog of calls that must trap, beside
+neighbors that must not, which the tests of every backend run.
 
 Cranelift and direct PTX compile recursive and large shared helpers as private
 functions. Small helpers and mutable references stay inline. A recursive cycle

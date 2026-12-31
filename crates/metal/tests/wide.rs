@@ -240,7 +240,7 @@ kernel void ws_wide_cases(device const ulong* rows [[buffer(0)]], device ulong* 
     };
     for (c, case) in CASES.iter().enumerate() {
         k.push_str(&format!(
-            "    {{\n        ws_u128 v = ws_bits(m_{}({}, {}));\n        out[2 * ({n} * tid + {c})] = v.lo;\n        out[2 * ({n} * tid + {c}) + 1] = v.hi;\n    }}\n",
+            "    {{\n        uint ws_trap = 0u;\n        ws_u128 v = ws_bits(m_{}({}, {}, ws_trap));\n        if (ws_trap != 0u) {{ v = ws_u128(~0ul, ~0ul); }}\n        out[2 * ({n} * tid + {c})] = v.lo;\n        out[2 * ({n} * tid + {c}) + 1] = v.hi;\n    }}\n",
             case.name,
             arg(case.params[0], 0),
             arg(case.params[1], 2),

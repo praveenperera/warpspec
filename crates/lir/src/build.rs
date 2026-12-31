@@ -132,7 +132,7 @@ pub enum BuildError {
         index: u64,
         len: u64,
     },
-    /// A literal zero divisor, which the IR leaves undefined
+    /// A literal zero divisor, which would trap whenever it ran
     DivisionByZero(&'static str),
     /// A literal shift amount outside `0..bits`, which the IR would silently mask
     ShiftOutOfRange {
@@ -4921,7 +4921,7 @@ pub(crate) fn func_has_sink_pruned(f: &Func) -> bool {
     found
 }
 
-fn block_diverges(b: &Block) -> bool {
+pub(crate) fn block_diverges(b: &Block) -> bool {
     !Flow::block(b).falls_through
 }
 

@@ -650,10 +650,10 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
         Ok(v)
     }
 
-    fn index(&mut self, fr: &mut Frame<'m>, i: &'m Expr) -> R<i128> {
+    fn index(&mut self, fr: &mut Frame<'m>, i: &'m Expr) -> R<(Int, i128)> {
         match self.expr(fr, i)? {
-            Value::Int(Int::U64, v) => Ok(v),
-            v => malformed(format!("an index of {v:?}, not a u64")),
+            Value::Int(i, v) => Ok((i, v)),
+            v => malformed(format!("an index of {v:?}, not an integer")),
         }
     }
 
@@ -1199,13 +1199,20 @@ fn child(v: &Value, k: usize) -> R<&Value> {
     }
 }
 
-/// Index `i` into an array of `n`, as Rust checks it
-fn bounded(i: i128, n: usize) -> R<usize> {
-    match usize::try_from(i) {
+/// Index `x` of type `i` into an array of `n`. A u128 above i128::MAX is negative here, as its
+/// twin, and so out of range as its value is
+fn bounded((i, x): (Int, i128), n: usize) -> R<usize> {
+    match usize::try_from(x) {
         Ok(k) if k < n => Ok(k),
-        _ => Err(Error::Panic(format!(
-            "index out of bounds: the len is {n} but the index is {i}"
-        ))),
+        _ => {
+            let shown = match i {
+                Int::U128 => (x as u128).to_string(),
+                _ => x.to_string(),
+            };
+            Err(Error::Panic(format!(
+                "index out of bounds: the len is {n} but the index is {shown}"
+            )))
+        }
     }
 }
 

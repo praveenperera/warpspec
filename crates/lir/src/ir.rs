@@ -234,6 +234,7 @@ pub struct Block {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Place {
     Local(Local),
+    /// An element, whose index follows the rule of [`ExprKind::Index`]
     Index(Box<Place>, Box<Expr>),
     Field(Box<Place>, u32),
 }
@@ -319,7 +320,8 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
-    /// Truncating division and remainder, divisor nonzero
+    /// Truncating division and remainder. Both trap on a zero divisor and on `MIN / -1`, as
+    /// [`Intrinsic::DivEuclid`] and [`Intrinsic::RemEuclid`] do
     Div,
     Rem,
     /// Bitwise on integers, non-short-circuit on bools
@@ -955,6 +957,9 @@ pub enum ExprKind {
     /// A conversion to the expression's type, as `as` converts: integers truncate or extend,
     /// a bool becomes 0 or 1
     Cast(Box<Expr>),
+    /// Element `i` of an array of `n`, where `i` has any integer type. The index is compared at
+    /// its full width: every backend traps unless `0 <= i < n`, so a negative index and one past
+    /// 64 bits trap rather than wrap onto an element
     Index(Box<Expr>, Box<Expr>),
     Field(Box<Expr>, u32),
     Call {
@@ -1024,6 +1029,17 @@ impl Expr {
                 Arg::Value(x) => x.any(f),
                 Arg::Place(p) => p.any(f),
             }),
+        }
+    }
+}
+
+impl Func {
+    /// The type of the value at `p`, a place in this function
+    pub(crate) fn place_ty(&self, p: &Place) -> Option<&Ty> {
+        match p {
+            Place::Local(l) => self.locals.get(l.0 as usize).map(|d| &d.ty),
+            Place::Index(b, _) => self.place_ty(b)?.array().map(|(t, _)| t),
+            Place::Field(b, j) => self.place_ty(b)?.tuple()?.get(*j as usize),
         }
     }
 }

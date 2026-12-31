@@ -94,6 +94,7 @@ fn scalar(v: &Value) -> u64 {
 }
 
 mod trace_sim;
+mod trap_parity;
 
 /// One sink event recorded by [`Rec`] in emission order, paired with `Rec::generated`
 #[derive(Clone, Copy)]

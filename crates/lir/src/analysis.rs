@@ -74,10 +74,12 @@ pub fn is_const_index(e: &Expr) -> bool {
 /// Whether `a[i]` can never panic: `i` a literal within the length of `a`, an array; a literal
 /// out of range still panics whenever it runs, so it is no more safe to speculate or drop
 pub fn index_in_bounds(a: &Expr, i: &Expr) -> bool {
-    match (&i.kind, a.ty.array()) {
-        (ExprKind::Int(k), Some((_, n))) => (0..i128::from(n)).contains(k),
-        _ => false,
-    }
+    a.ty.array().is_some_and(|(_, n)| index_below(i, n))
+}
+
+/// Whether index `i` into an array of `n` is a literal that can never trap
+pub(crate) fn index_below(i: &Expr, n: u64) -> bool {
+    matches!(i.kind, ExprKind::Int(k) if (0..i128::from(n)).contains(&k))
 }
 
 impl Analysis<'_, '_> {
@@ -270,7 +272,7 @@ pub fn pure_within(e: &Expr, budget: &mut u32) -> bool {
 }
 
 /// A literal divisor that is neither zero nor, for a signed type, -1 (`MIN / -1` overflows)
-fn safe_divisor(d: &Expr, i: Option<Int>) -> bool {
+pub(crate) fn safe_divisor(d: &Expr, i: Option<Int>) -> bool {
     match (&d.kind, i) {
         (ExprKind::Int(v), Some(i)) => *v != 0 && !(i.signed() && *v == -1),
         _ => false,
