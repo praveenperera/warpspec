@@ -7,9 +7,10 @@
 #            corpus, CommunityModules and the TLAPS library the syntax tests parse, pinned to
 #            the commits the checked-in results were made with; xtask's TLC-backed suites
 #            (trace validation and fuzz diff) need java and tla2tools.jar and stay out. It
-#            runs as parts side by side (scripts/ci_tests.py): the crates, warpspec's suites
-#            (cache_eviction+upgrade and widen+cross_product run beside cli), xtask, and
-#            shards of check.rs and tlc.rs, with each test in exactly one shard
+#            runs as parts side by side (scripts/ci_tests.py): warpspec-gen, the other crates,
+#            warpspec's suites (four cli shards, with cache_eviction+upgrade and
+#            widen+cross_product beside them), xtask, and shards of check.rs and tlc.rs, with
+#            each test in exactly one shard
 #   audit-plan chooses affected soundness_audit modules and worker count for PRs and merge groups
 #   soundness runs fixed regressions and, for PRs and merge groups, affected modules
 #   ci-required requires all jobs to succeed
@@ -220,7 +221,7 @@ jobs:
             needs.choose-runner.outputs.small ||
             needs.choose-runner.outputs.runs-on
           ) }}
-    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || (matrix.part == 'cli' || matrix.part == 'check') && 90 || 60 }}
+    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || (startsWith(matrix.part, 'crates') || matrix.part == 'cli' || matrix.part == 'check') && 90 || 60 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -245,7 +246,7 @@ jobs:
             probe
           fi
 
-      # one cache per build: the warpspec suites' shards restore what the cli part saves
+      # one cache per build: the warpspec suites' shards restore what the first cli shard saves
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
@@ -499,7 +500,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.test-plan.outputs.windows_matrix) }}
     runs-on: windows-latest
-    timeout-minutes: ${{ matrix.part == 'core' && 90 || 60 }}
+    timeout-minutes: ${{ matrix.part == 'core' && 120 || 60 }}
     defaults:
       run:
         shell: bash

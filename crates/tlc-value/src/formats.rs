@@ -893,13 +893,8 @@ fn ln_gamma(x: f64) -> f64 {
 }
 
 /// SVG's SVGElemToString: the element's tag with its attributes in the order TLC holds
-/// them, its inner text with `<<` and `>>` escaped, then its children
-pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
-    svg_elem_made(e, b, &|_| ())
-}
-
-/// [`svg_elem`], where `made` sees each child's text as that child returns, before its
-/// parent's: the Java builds a `StringValue` for each, which interns it then
+/// them, its inner text with `<<` and `>>` escaped, then its children. `made` sees each
+/// child's text as that child returns, before its parent's: the Java builds a `StringValue` for each, which interns it then
 pub fn svg_elem_made(e: &Value, b: Budget<'_>, made: &impl Fn(&str)) -> R<String> {
     let bad = |m: String| Fault::eval(format!("SVGElemToString: {m}"));
     let Value::Rec(fs, RecordForm::Record) = e else {
@@ -1412,48 +1407,6 @@ pub fn csv_names_shared(names: &[Atom], rows: usize) -> R<()> {
     )))
 }
 
-/// CSVRead consumes supplied file contents, with None for a missing file
-pub fn csv_read(
-    columns: &Value,
-    delim: &str,
-    text: Option<&str>,
-    i: &Interner,
-    b: Budget<'_>,
-) -> R<Value> {
-    let Some(cols) = columns.tuple_items(b)? else {
-        return Err(argument(Position::Only, "CSVRead", "sequence", columns, b));
-    };
-    let Some(text) = text else {
-        return Ok(Value::empty_seq());
-    };
-    let names = b.try_collect(cols.iter().map(|c| match c {
-        Value::Str(n) => Ok(n.clone()),
-        _ => Err(Method::CsvRead.cast(c)),
-    }))?;
-    let lines = java_lines(text);
-    csv_names_shared(&names, lines.len())?;
-    let mut out = Vec::new();
-    for line in lines {
-        b.tick()?;
-        let vals = java_split(line, delim)?;
-        if vals.len() != names.len() {
-            return Err(Fault::unsupported("CSVRead produced a malformed record"));
-        }
-        b.push(
-            &mut out,
-            Value::insertion_record(
-                b.collect(
-                    names
-                        .iter()
-                        .cloned()
-                        .zip(vals.iter().map(|v| Value::Str(i.atom(v)))),
-                )?,
-                b,
-            )?,
-        )?;
-    }
-    Ok(Value::tuple(b.items(out)?))
-}
 /// The length Java's UTF-8 decoder (`String.decodeUTF8_UTF16`) reports in the
 /// MalformedInputException for the first malformed sequence of `b`, which is not valid
 /// UTF-8: the whole sequence where all its bytes are there, else 1, or 2 for a three-byte
@@ -1966,7 +1919,7 @@ mod tests {
         );
         let g = elem("g", Value::empty_seq(), "", seq(vec![circle.clone()]));
         assert_eq!(
-            svg_elem(&g, Budget::TLC32_TEST).unwrap(),
+            svg_elem_made(&g, Budget::TLC32_TEST, &|_| ()).unwrap(),
             "<g><circle cx='1' stroke-width='2'>a&lt;&lt;b&gt;&gt;</circle></g>"
         );
         let bad = elem(
@@ -1976,11 +1929,11 @@ mod tests {
             Value::empty_seq(),
         );
         assert_eq!(
-            eval_msg(svg_elem(&bad, Budget::TLC32_TEST)),
+            eval_msg(svg_elem_made(&bad, Budget::TLC32_TEST, &|_| ())),
             "SVGElemToString: the attribute cx is 1, not a string"
         );
         assert_eq!(
-            eval_msg(svg_elem(&Value::Int(3), Budget::TLC32_TEST)),
+            eval_msg(svg_elem_made(&Value::Int(3), Budget::TLC32_TEST, &|_| ())),
             "SVGElemToString: an SVG element must be a record, not 3"
         );
     }

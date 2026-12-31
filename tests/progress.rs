@@ -11,8 +11,11 @@ use harness::{json, repo, stdout, wait_for_exit, warpspec};
 
 /// The compiled Plane search can finish in 4 ms
 const INTERVAL: &str = "0.0001";
-/// Plane's 61 * 61 states, each stepping to 61 states by x and 61 by y
-const PLANE: (u64, u64) = (453_963, 3_721);
+/// WidePlane's 401 * 401 states, each stepping to 401 states by x and 401 by y
+const WIDE_PLANE: (u64, u64) = (128_962_403, 160_801);
+/// WidePlane's search outlasts many of these, though Windows wakes a timed wait only at its
+/// next 15.6 ms tick
+const WIDE_INTERVAL: &str = "0.01";
 
 fn tlc(args: &[&str], interval: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -82,8 +85,8 @@ fn progress_counts(text: &str) -> (u64, u64, u64) {
 #[test]
 fn tool_reports_progress_in_tlcs_frames_and_order() {
     let out = tlc(
-        &["-tool", "-workers", "1", "tests/specs/tlc/Plane"],
-        INTERVAL,
+        &["-tool", "-workers", "1", "tests/specs/tlc/WidePlane"],
+        WIDE_INTERVAL,
     );
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
@@ -132,7 +135,7 @@ fn tool_reports_progress_in_tlcs_frames_and_order() {
             "{generated} states generated, {distinct} distinct states found, 0 states left on queue."
         )
     );
-    assert_eq!((generated, distinct), PLANE);
+    assert_eq!((generated, distinct), WIDE_PLANE);
 }
 
 #[test]
@@ -170,7 +173,10 @@ fn tool_reports_dfid_progress_after_the_initial_states() {
 
 #[test]
 fn plain_tlc_prints_progress_lines_before_the_verdict() {
-    let out = tlc(&["-workers", "1", "tests/specs/tlc/Plane"], INTERVAL);
+    let out = tlc(
+        &["-workers", "1", "tests/specs/tlc/WidePlane"],
+        WIDE_INTERVAL,
+    );
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     let lines: Vec<&str> = text.lines().collect();
@@ -196,7 +202,7 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
     let cache = tempfile::tempdir().expect("a temporary directory");
     let args = [
         "check",
-        "tests/specs/tlc/Plane.tla",
+        "tests/specs/tlc/WidePlane.tla",
         "--cpu",
         "--threads",
         "1",
@@ -205,7 +211,7 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
     ];
     let run = |extra: &[&str]| {
         warpspec(&[&args[..], extra].concat())
-            .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
+            .env("WARPSPEC_PROGRESS_INTERVAL", WIDE_INTERVAL)
             .output()
             .expect("run warpspec check")
     };
@@ -238,7 +244,7 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("progress:"), "{quiet}: {err}");
         if quiet == "--json" {
-            assert_eq!(json(&out)["stats"]["distinct"], PLANE.1);
+            assert_eq!(json(&out)["stats"]["distinct"], WIDE_PLANE.1);
         }
     }
 }
@@ -318,16 +324,20 @@ fn the_rustc_runner_reports_through_its_stderr() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_stderr_pipe_does_not_hold_back_the_report() {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     use std::process::Stdio;
 
+    // of the pipe's one page, room for a few progress lines and fewer than any search reports
+    const PIPE: usize = 4096;
+    const ROOM: usize = 400;
+
     for (backend, engine) in [("jit", "Cranelift JIT"), ("interp", "interpreter")] {
-        let (mut unread, err) = std::io::pipe().expect("a pipe");
-        // a page of room fills after a few dozen progress lines
+        let (mut unread, mut err) = std::io::pipe().expect("a pipe");
         // SAFETY: fcntl on a pipe descriptor this function owns
-        let sized = unsafe { libc::fcntl(err.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
-        assert!(sized >= 4096, "F_SETPIPE_SZ failed");
+        let sized = unsafe { libc::fcntl(err.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE as i32) };
+        assert_eq!(sized, PIPE as i32, "F_SETPIPE_SZ failed");
+        err.write_all(&[b'\n'; PIPE - ROOM]).unwrap();
         let mut child = warpspec(&[
             "check",
             "tests/specs/tlc/Plane.tla",
@@ -355,8 +365,15 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
         assert_eq!(status.code(), Some(0), "{backend}: {text}\n{log}");
         assert!(text.contains("No error has been found"), "{text}");
         assert!(text.contains("3721 distinct states found"), "{text}");
-        assert!(log.len() >= 3900, "{backend}: {log}");
-        assert!(log.contains(&format!("[{engine}]")), "{log}");
+        let lines: Vec<&str> = log.trim_start_matches('\n').lines().collect();
+        assert!(
+            lines.iter().all(|l| l.ends_with(&format!("[{engine}]"))),
+            "{backend}: {log}"
+        );
+        // a write no longer than the room blocks until all of it fits, so the pipe was full to
+        // the reporter once less than a line of room was left
+        let line = lines.iter().map(|l| l.len() + 1).max().expect("a line");
+        assert!(PIPE - log.len() < line, "{backend}: {log}");
     }
 }
 

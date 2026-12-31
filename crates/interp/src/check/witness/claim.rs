@@ -491,19 +491,26 @@ impl WireReplay {
     }
 
     /// The coverage and state dump of the claimed search, from the history it was admitted
-    /// with
+    /// with. None where it stopped in Init, which the confirming run writes itself
+    /// ([`Evidence::feeds_graph`](crate::check::witness::Evidence::feeds_graph))
     pub(crate) fn graph(
         &self,
         m: &Machine<'_>,
-    ) -> R<(
-        Option<crate::diag::CoverageReport>,
-        Option<crate::diag::DumpReport>,
-    )> {
+    ) -> R<
+        Option<(
+            Option<crate::diag::CoverageReport>,
+            Option<crate::diag::DumpReport>,
+        )>,
+    > {
+        let terminal = self.terminal()?;
+        if let Terminal::Init(_) = terminal {
+            return Ok(None);
+        }
         let Some(mut graph) = crate::diag::Graph::new(m)? else {
-            return Ok((None, None));
+            return Ok(Some((None, None)));
         };
         let decode = |words: &[u64]| self.decode(words);
-        match self.terminal()? {
+        match terminal {
             Terminal::Pass(Some(h)) => graph.replay(m, h, false, decode)?,
             Terminal::Expansion {
                 source: ExpansionSource::History(h),
@@ -522,8 +529,8 @@ impl WireReplay {
                 source: ExpansionSource::History(h),
                 ..
             } => graph.replay(m, h, false, decode)?,
-            Terminal::Init(_) => {}
-            Terminal::Pass(None)
+            Terminal::Init(_)
+            | Terminal::Pass(None)
             | Terminal::Expansion {
                 source: ExpansionSource::StopPath(_),
                 ..
@@ -545,7 +552,7 @@ impl WireReplay {
                 ));
             }
         }
-        graph.finish(m.prog, &self.expected)
+        graph.finish(m.prog, &self.expected).map(Some)
     }
 
     pub(super) fn decode(&self, words: &[u64]) -> R<Vec<Value>> {

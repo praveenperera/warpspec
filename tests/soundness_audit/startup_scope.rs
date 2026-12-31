@@ -7,7 +7,7 @@
 //! `RandomElement` of a constant definition once there. Every verdict, count and print here
 //! was confirmed with TLC 2026.11.28
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced, transcript};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::startup_checks::assert_unsupported;
 use crate::support::{
@@ -928,7 +928,15 @@ Post == PrintT(<<Low, High, TLCGet("generated")>>)
         let cfg = format!("INIT Init\nNEXT Next\n{projection}\nPOSTCONDITION Post\n");
         write_spec(dir.path(), "M", tla, &cfg);
         for backend in BACKENDS.into_iter().chain(["interp"]) {
-            let (code, text) = tlc(dir.path(), backend, args);
+            // the VIEW reads the drawn definitions on every state the search meets
+            let (code, text) = if projection == "VIEW V" {
+                let Some(ran) = transcript(dir.path(), backend, args) else {
+                    continue;
+                };
+                ran
+            } else {
+                tlc(dir.path(), backend, args)
+            };
             assert_eq!(code, Some(11), "{backend}: {text}");
             assert!(
                 text.contains(

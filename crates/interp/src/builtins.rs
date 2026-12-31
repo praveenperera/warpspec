@@ -1300,7 +1300,7 @@ impl<'p> Machine<'p> {
                         "Permutations expects a finite set",
                     ));
                 }
-                let s = set.normalized_members(self.budget())?;
+                let s = set.members(self.budget())?;
                 let n = s.len();
                 if n > 9 {
                     return Err(Fault::unsupported(format!(

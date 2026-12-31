@@ -213,8 +213,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         }
     };
     let cont = prog.continue_search.map(crate::diag::ContinueTracker::new);
-    // a claim's own history gives the graph, which its last expansion alone cannot
-    let graph = match E::LIVE {
+    let graph = match evidence.feeds_graph().map_err(stop)? {
         true => crate::diag::Graph::new(m).map_err(stop)?,
         false => None,
     };

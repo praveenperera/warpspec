@@ -124,9 +124,6 @@ pub enum Order {
     Sorted,
     /// TLC holds the entries as built until something normalizes the object in place
     Written(Written),
-    /// The order a trace or another search observed TLC holding the entries in, which
-    /// nothing here normalizes again
-    Observed(Slots),
     /// A function on strings TLC holds unbuilt (`FcnLambdaValue`), which it lists in the
     /// order of the set it was built on whenever it builds it
     Unbuilt,
@@ -161,19 +158,17 @@ impl Order {
         match self {
             Order::Sorted => Order::Sorted,
             Order::Written(w) => Order::Written(w.copied()),
-            Order::Observed(s) => Order::Observed(s.clone()),
             Order::Unbuilt => Order::Unbuilt,
             Order::Unsortable(f) => Order::Unsortable(f.clone()),
         }
     }
 
     /// The order of a list rebuilt from one TLC has normalized for good: a written order is
-    /// sorted from then on and no comparison can revert it, while an observed order and an
-    /// unbuilt domain keep what normalization does not erase
+    /// sorted from then on and no comparison can revert it, while an unbuilt domain keeps what
+    /// normalization does not erase
     pub fn settled(&self) -> Self {
         match self {
             Order::Sorted | Order::Written(_) => Order::Sorted,
-            Order::Observed(s) => Order::Observed(s.clone()),
             Order::Unbuilt => Order::Unbuilt,
             Order::Unsortable(f) => Order::Unsortable(f.clone()),
         }
@@ -183,7 +178,6 @@ impl Order {
     pub fn visiting(&self) -> Option<&[usize]> {
         match self {
             Order::Written(w) if !w.normalized() => Some(w.slots.as_slice()),
-            Order::Observed(s) => Some(s.as_slice()),
             Order::Written(_) | Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => None,
         }
     }
@@ -192,7 +186,7 @@ impl Order {
     pub fn is_written(&self) -> bool {
         match self {
             Order::Written(_) => true,
-            Order::Sorted | Order::Observed(_) | Order::Unbuilt | Order::Unsortable(_) => false,
+            Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => false,
         }
     }
 
@@ -200,7 +194,7 @@ impl Order {
     pub fn is_pending(&self) -> bool {
         match self {
             Order::Written(w) => !w.normalized(),
-            Order::Sorted | Order::Observed(_) | Order::Unbuilt | Order::Unsortable(_) => false,
+            Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => false,
         }
     }
 
@@ -208,7 +202,7 @@ impl Order {
     pub fn sort_fault(&self) -> Option<&TlcError> {
         match self {
             Order::Unsortable(f) => Some(f),
-            Order::Sorted | Order::Written(_) | Order::Observed(_) | Order::Unbuilt => None,
+            Order::Sorted | Order::Written(_) | Order::Unbuilt => None,
         }
     }
 
@@ -216,7 +210,7 @@ impl Order {
     pub fn is_sorted(&self) -> bool {
         match self {
             Order::Sorted => true,
-            Order::Written(_) | Order::Observed(_) | Order::Unbuilt | Order::Unsortable(_) => false,
+            Order::Written(_) | Order::Unbuilt | Order::Unsortable(_) => false,
         }
     }
 
@@ -224,15 +218,7 @@ impl Order {
     pub fn is_unbuilt(&self) -> bool {
         match self {
             Order::Unbuilt => true,
-            Order::Sorted | Order::Written(_) | Order::Observed(_) | Order::Unsortable(_) => false,
-        }
-    }
-
-    /// Whether the order came from a trace or another search
-    pub fn is_observed(&self) -> bool {
-        match self {
-            Order::Observed(_) => true,
-            Order::Sorted | Order::Written(_) | Order::Unbuilt | Order::Unsortable(_) => false,
+            Order::Sorted | Order::Written(_) | Order::Unsortable(_) => false,
         }
     }
 
@@ -240,7 +226,7 @@ impl Order {
     pub fn is_normalized(&self) -> bool {
         match self {
             Order::Written(w) => w.normalized(),
-            Order::Sorted | Order::Observed(_) | Order::Unbuilt | Order::Unsortable(_) => false,
+            Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => false,
         }
     }
 
@@ -248,7 +234,6 @@ impl Order {
     pub(crate) fn placed_len(&self) -> Option<usize> {
         match self {
             Order::Written(w) => Some(w.slots.as_slice().len()),
-            Order::Observed(s) => Some(s.as_slice().len()),
             Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => None,
         }
     }
@@ -259,7 +244,7 @@ impl Order {
         match self {
             Order::Unsortable(_) => DomainOrder::Failed,
             Order::Written(w) if w.normalized() => DomainOrder::Normalized,
-            Order::Written(_) | Order::Observed(_) => DomainOrder::Insertion,
+            Order::Written(_) => DomainOrder::Insertion,
             Order::Sorted | Order::Unbuilt => DomainOrder::Unchecked,
         }
     }
@@ -268,10 +253,7 @@ impl Order {
     fn boxed(self) -> Option<Box<Order>> {
         match self {
             Order::Sorted => None,
-            o
-            @ (Order::Written(_) | Order::Observed(_) | Order::Unbuilt | Order::Unsortable(_)) => {
-                Some(Box::new(o))
-            }
+            o @ (Order::Written(_) | Order::Unbuilt | Order::Unsortable(_)) => Some(Box::new(o)),
         }
     }
 }
@@ -285,7 +267,6 @@ impl std::fmt::Debug for Order {
                 .field("slots", &w.slots.as_slice())
                 .field("normalized", &w.normalized())
                 .finish(),
-            Order::Observed(s) => f.debug_tuple("Observed").field(&s.as_slice()).finish(),
             Order::Unbuilt => f.write_str("Unbuilt"),
             Order::Unsortable(e) => f.debug_tuple("Unsortable").field(e).finish(),
         }
@@ -405,11 +386,7 @@ impl<'a> Normalizer<'a> {
                 }
                 Ok(())
             }
-            Order::Written(_)
-            | Order::Sorted
-            | Order::Observed(_)
-            | Order::Unbuilt
-            | Order::Unsortable(_) => Ok(()),
+            Order::Written(_) | Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => Ok(()),
         }
     }
 }
@@ -620,7 +597,6 @@ impl StampWalk {
                 self.pending = self.pending.saturating_add(1);
                 (1u8, Some(&w.slots))
             }
-            Order::Observed(s) => (2, Some(s)),
             Order::Unbuilt => (3, None),
             Order::Unsortable(_) => (4, None),
         };
@@ -912,7 +888,6 @@ fn listed_lazy(v: &mut Value, l: &LazySet, n: Normalizer<'_>, b: Budget<'_>) -> 
 const WIRE_SORTED: u8 = 0;
 const WIRE_WRITTEN: u8 = 1;
 const WIRE_WRITTEN_NORMALIZED: u8 = 2;
-const WIRE_OBSERVED: u8 = 3;
 const WIRE_UNBUILT: u8 = 4;
 const WIRE_UNSORTABLE: u8 = 5;
 
@@ -944,10 +919,6 @@ pub fn encode_order(order: &Order, out: &mut Vec<u8>) {
             out.push(WIRE_WRITTEN);
             slots(out, &w.slots);
         }
-        Order::Observed(s) => {
-            out.push(WIRE_OBSERVED);
-            slots(out, s);
-        }
         Order::Unbuilt => out.push(WIRE_UNBUILT),
         Order::Unsortable(fault) => {
             out.push(WIRE_UNSORTABLE);
@@ -970,7 +941,6 @@ pub fn decode_order(input: &mut &[u8], len: usize, b: Budget<'_>) -> R<Order> {
         WIRE_SORTED => Order::Sorted,
         WIRE_WRITTEN => Order::written(slots(input)?),
         WIRE_WRITTEN_NORMALIZED => Order::written_normalized(len),
-        WIRE_OBSERVED => Order::Observed(slots(input)?),
         WIRE_UNBUILT => Order::Unbuilt,
         WIRE_UNSORTABLE => Order::Unsortable(decode_tlc_error(input)?),
         tag => return Err(corrupt(format!("order tag {tag}"))),
@@ -983,7 +953,7 @@ pub fn skip_order(input: &mut &[u8], len: usize) -> R<bool> {
     let tag = read_u8(input)?;
     match tag {
         WIRE_SORTED | WIRE_WRITTEN_NORMALIZED | WIRE_UNBUILT => {}
-        WIRE_WRITTEN | WIRE_OBSERVED => {
+        WIRE_WRITTEN => {
             take(input, len.saturating_mul(4))?;
         }
         WIRE_UNSORTABLE => {
@@ -1209,13 +1179,12 @@ mod tests {
     }
 
     // what a holder of the order can observe of it
-    fn observable(o: &Order) -> (Option<Vec<usize>>, bool, bool, bool, bool, bool, String) {
+    fn observable(o: &Order) -> (Option<Vec<usize>>, bool, bool, bool, bool, String) {
         (
             o.visiting().map(<[usize]>::to_vec),
             o.is_sorted(),
             o.is_written(),
             o.is_pending(),
-            o.is_observed(),
             o.is_unbuilt(),
             format!("{:?}", o.sort_fault()),
         )
@@ -1236,7 +1205,6 @@ mod tests {
             Order::Sorted,
             Order::written(slots()),
             normalized,
-            Order::Observed(slots()),
             Order::Unbuilt,
         ];
         orders.extend(
@@ -1260,13 +1228,12 @@ mod tests {
                 Order::Sorted => 0,
                 Order::Written(w) if w.normalized() => 1,
                 Order::Written(_) => 2,
-                Order::Observed(_) => 3,
-                Order::Unbuilt => 4,
-                Order::Unsortable(_) => 5,
+                Order::Unbuilt => 3,
+                Order::Unsortable(_) => 4,
             })
             .collect::<Vec<_>>();
         kinds.dedup();
-        assert_eq!(kinds, [0, 2, 1, 3, 4, 5]);
+        assert_eq!(kinds, [0, 2, 1, 3, 4]);
         let mut wire = Vec::new();
         for o in &orders {
             encode_order(o, &mut wire);
@@ -1282,7 +1249,7 @@ mod tests {
         }
         assert!(input.is_empty());
         // a decoded order is checked to be a permutation
-        let mut bad = vec![WIRE_OBSERVED];
+        let mut bad = vec![WIRE_WRITTEN];
         for slot in [0u32, 0, 1] {
             bad.extend_from_slice(&slot.to_le_bytes());
         }

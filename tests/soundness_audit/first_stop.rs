@@ -14,6 +14,7 @@
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{Answer, assert_answer, forces_compiled};
+use crate::gen_error_class::transcript;
 use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -524,15 +525,18 @@ fn same_action_fault_stops_before_printing_the_last_step() {
 
             let dump = d.join(format!("{name}.{b}.trace.json"));
             let _ = std::fs::remove_file(&dump);
-            let (code, text) = crate::support::tlc(d, b, &["-dumpTrace", "json", arg(&dump), name]);
+            let answer = transcript(d, b, &["-dumpTrace", "json", arg(&dump), name]);
+            assert!(
+                !dump.exists(),
+                "{b} {name}: dump written after a failed rebuild"
+            );
+            let Some((code, text)) = answer else {
+                continue;
+            };
             assert_eq!(code, Some(12), "{b} {name}: {text}");
             assert!(
                 text.contains("State 1:") && text.contains("x = 0"),
                 "{text}"
-            );
-            assert!(
-                !dump.exists(),
-                "{b} {name}: dump written after a failed rebuild"
             );
             assert!(
                 !text.contains("State 2:")
@@ -576,33 +580,34 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
 
         let dump = d.join(format!("WitnessBeforeRebuild.{b}.trace.json"));
         let _ = std::fs::remove_file(&dump);
-        let (code, text) = crate::support::tlc(
+        let answer = transcript(
             d,
             b,
             &["-dumpTrace", "json", arg(&dump), "WitnessBeforeRebuild"],
         );
         assert!(!dump.exists(), "{b} WitnessBeforeRebuild: dump written");
-        assert!(
-            !text.contains("Invariant I is violated.") && !text.contains("[P |->"),
-            "{b} WitnessBeforeRebuild tlc: {text}"
-        );
-        // a compiled backend that declines leaves the answer to the interpreter
-        assert_eq!(code, Some(14), "{b} WitnessBeforeRebuild tlc: {text}");
-        let (first, rebuilt) = text
-            .split_once("Error: TLC threw an unexpected exception.")
-            .unwrap_or_else(|| panic!("{b} WitnessBeforeRebuild tlc: {text}"));
-        assert!(
-            first.contains("first witness fault")
-                && first.contains("State 1:")
-                && !first.contains("State 2:")
-                && !first.contains("late Next fault")
-                && rebuilt.contains("tlc2.tool.EvalException")
-                && rebuilt.contains("late Next fault")
-                && rebuilt.contains(
-                    "2 states generated, 1 distinct states found, 0 states left on queue."
-                ),
-            "{b} WitnessBeforeRebuild tlc: {text}"
-        );
+        if let Some((code, text)) = answer {
+            assert!(
+                !text.contains("Invariant I is violated.") && !text.contains("[P |->"),
+                "{b} WitnessBeforeRebuild tlc: {text}"
+            );
+            assert_eq!(code, Some(14), "{b} WitnessBeforeRebuild tlc: {text}");
+            let (first, rebuilt) = text
+                .split_once("Error: TLC threw an unexpected exception.")
+                .unwrap_or_else(|| panic!("{b} WitnessBeforeRebuild tlc: {text}"));
+            assert!(
+                first.contains("first witness fault")
+                    && first.contains("State 1:")
+                    && !first.contains("State 2:")
+                    && !first.contains("late Next fault")
+                    && rebuilt.contains("tlc2.tool.EvalException")
+                    && rebuilt.contains("late Next fault")
+                    && rebuilt.contains(
+                        "2 states generated, 1 distinct states found, 0 states left on queue."
+                    ),
+                "{b} WitnessBeforeRebuild tlc: {text}"
+            );
+        }
 
         let (code, v) = check(
             d,
@@ -636,7 +641,9 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
             assert_eq!(v["trace"], Value::Null, "{b} WitnessInitBeforeRebuild: {v}");
         }
 
-        let (code, text) = crate::support::tlc(d, b, &["WitnessInitBeforeRebuild"]);
+        let Some((code, text)) = transcript(d, b, &["WitnessInitBeforeRebuild"]) else {
+            continue;
+        };
         assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild tlc: {text}");
         assert!(
             !text.contains("Invariant I is violated.")
@@ -779,7 +786,9 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
                     "{b} {name}: {v}"
                 );
             }
-            let (code, text) = crate::support::tlc(d, b, &[name]);
+            let Some((code, text)) = transcript(d, b, &[name]) else {
+                continue;
+            };
             assert_eq!(code, Some(12), "{b} {name} tlc: {text}");
             assert!(
                 text.contains("State 2: <Next>\nx = 1")
@@ -815,7 +824,9 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
                 "{b} RebuildPruneThenNext: {v}"
             );
         }
-        let (code, text) = crate::support::tlc(d, b, &["RebuildPruneThenNext"]);
+        let Some((code, text)) = transcript(d, b, &["RebuildPruneThenNext"]) else {
+            continue;
+        };
         assert_eq!(code, Some(12), "{b} RebuildPruneThenNext tlc: {text}");
         assert!(
             text.contains("State 1:") && text.contains("x = 0"),

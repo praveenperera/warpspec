@@ -88,7 +88,12 @@ fn check_fixtures(root: &Path, source: &Path, tokens: TokenStream) -> Result<()>
 }
 
 // exercise fixture loading, tier selection and storage modes when the harness changes
-const SHARED_TESTS: &[&str] = &["let_effects", "symmetry_storage", "unfiltered_guard"];
+const SHARED_TESTS: &[&str] = &[
+    "let_effects",
+    "symmetry_storage",
+    "unfiltered_guard",
+    "warm_cache",
+];
 
 // these owners share value evaluation, ordering and printable representations
 const RECORDS: &[&str] = &["hostile_text", "trace_validation"];
@@ -531,7 +536,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/src/java.rs", RECORDS),
     ("crates/interp/src/java.rs", &["startup_effects"]),
     ("src/report/dump", &["startup_effects"]),
-    ("src/cache", &["continue_invariants"]),
+    ("src/cache", &["continue_invariants", "warm_cache"]),
     ("crates/interp/src/level", &["level_bounds", "tlc_eval"]),
     (
         "crates/interp/src/live",
@@ -1098,7 +1103,7 @@ mod tests {
                 "crates/gen/src/pipeline/analysis/shape.rs",
                 &["continue_invariants"],
             ),
-            ("src/cache/key.rs", &["continue_invariants"]),
+            ("src/cache/key.rs", &["continue_invariants", "warm_cache"]),
             ("crates/interp/src/check/store.rs", &["first_failure"]),
             (
                 "crates/interp/src/check/witness/path.rs",

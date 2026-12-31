@@ -416,14 +416,15 @@ fn refuses_a_target_nvrtc_does_not_support() {
 
 /// A model whose CONSTRAINT prunes states TLC still checks compiles as the generator lowers
 /// it: the search's sink folds `sink.pruned`, the trace kernels record the failing pruned
-/// successors with their cursors, and the walks rank a pruned failure against the kept ones
+/// successors with their cursors, and the walks rank a pruned failure against the kept ones.
+/// Where no successor can break the CONSTRAINT, only Init's codes are left to check
 #[test]
 fn compiles_a_model_that_checks_its_pruned_states() {
     let compiler = nvrtc();
-    for (name, init, next, init_codes) in [
-        ("PrunedStep", "x = 0", "x' = (x + 1) % 4", &[][..]),
-        ("PrunedInit", "x \\in 0..3", "x' = (x + 1) % 3", &[1]),
-        ("PrunedBoth", "x \\in 0..3", "x' = (x + 1) % 4", &[1]),
+    for (name, init, next, init_codes, prunes_successors) in [
+        ("PrunedStep", "x = 0", "x' = (x + 1) % 4", &[][..], true),
+        ("PrunedInit", "x \\in 0..3", "x' = (x + 1) % 3", &[1], false),
+        ("PrunedBoth", "x \\in 0..3", "x' = (x + 1) % 4", &[1], true),
     ] {
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == {init}\nNext == {next}\nSmall == x < 3\nInv == x # 3\n===="
@@ -446,7 +447,7 @@ fn compiles_a_model_that_checks_its_pruned_states() {
         .unwrap_or_else(|b| panic!("{name}: {b}"));
         let codes = low.meta().pruned.codes().expect("checked pruned states");
         assert_eq!(codes.init, init_codes, "{name}");
-        assert!(low.code().contains(".pruned("), "{name}");
+        assert_eq!(low.code().contains(".pruned("), prunes_successors, "{name}");
         let Some(nvrtc) = &compiler else { continue };
         let (_, virt) = targets(nvrtc);
         let model = Model::from_runnable(&low.into_runnable()).unwrap();

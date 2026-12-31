@@ -406,7 +406,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         if let Some((cause, claimed)) = replay_check {
             E::initial_check(self, claimed)?;
-            let result = self.replay_init(cause, &mut level)?;
+            let result = self.initial_error(cause, &mut level)?;
             return self.initial_result(result);
         }
         if let Some(message) = unprintable {
@@ -426,7 +426,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         if let Some(error) = live_init_err {
             E::initial_atom(self, &error)?;
-            return self.replay_init(InitReplay::Live(error), &mut level);
+            return self.initial_error(InitReplay::Live(error), &mut level);
         }
         if let Some(f) = found {
             return self.failed(f);
@@ -663,8 +663,48 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<(Verdict, Option<Trace>)> {
         E::initial_raised(self, &fault)?;
         let fault = fault.into_deferred().map_err(|r| r.into_fault())?;
-        let result = self.replay_init(InitReplay::Evaluation(fault), level)?;
+        let result = self.initial_error(InitReplay::Evaluation(fault), level)?;
         self.initial_result(result)
+    }
+
+    /// Places the error `cause` with TLC's second pass over Init, then dumps the states Init
+    /// kept in `level`. TLC writes each as it keeps it, but only an error it reports with its
+    /// totals closes the dump: a violation or an uncaught exception leaves them unwritten
+    fn initial_error(
+        &mut self,
+        cause: InitReplay,
+        level: &mut BudgetedVec<u32>,
+    ) -> R<(Verdict, Option<Trace>)> {
+        let result = self.replay_init(cause, level)?;
+        let closed = match &result.0 {
+            Verdict::InitError { at, .. } => match at {
+                InitStep::Predicate | InitStep::State(_) => true,
+                InitStep::Incomplete | InitStep::Unprintable => false,
+            },
+            Verdict::InvariantError { at, .. } => match at {
+                InvariantErrorAt::Initial(_) => true,
+                InvariantErrorAt::Successor(_) => false,
+            },
+            Verdict::InitPropertyError { .. } | Verdict::InitTemporalError { .. } => true,
+            Verdict::Passed
+            | Verdict::NoNextAction
+            | Verdict::Violated { .. }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::Continued(_) => false,
+        };
+        if closed && let Some(g) = &mut self.graph {
+            let states = level.iter().map(|&id| &*self.nodes[id as usize].state);
+            g.init_raised(self.m, states)?;
+        }
+        Ok(result)
     }
 
     fn initial_result(&mut self, result: (Verdict, Option<Trace>)) -> R<(Verdict, Option<Trace>)> {

@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde_json::Value;
 
@@ -108,8 +109,8 @@ pub enum Run {
     JitSpill,
     /// The rustc runner
     Rustc,
-    /// The default backend after [`Run::Jit`] with tier 0 off, as a check whose cache holds the
-    /// model's image runs
+    /// The default backend after [`Run::Jit`], as a check whose cache holds the model's image
+    /// runs: where that run left an image, [`RunCache::settle`] requires this one to use it
     AutoWarm,
 }
 
@@ -187,6 +188,129 @@ impl<'a> Expect<'a> {
     }
 }
 
+/// What a [`Run::Jit`] check left in its cache, read from its report
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JitImage {
+    /// The code its answer came from, under this cache key
+    Held(String),
+    /// None: startup settled the check, or the JIT gave no answer
+    Absent,
+}
+
+impl JitImage {
+    /// Reads the report of a check forced onto the JIT
+    pub fn of(jit: &Value) -> Self {
+        match &jit["cache"] {
+            Value::Null => Self::Absent,
+            cache => {
+                assert_eq!(jit["cpu_backend"], "jit", "{jit}");
+                Self::Held(cache["key"].as_str().expect("a cache key").to_string())
+            }
+        }
+    }
+
+    /// Whether `warm`, a default check run after the JIT's on the same cache, used what that
+    /// run left: the very image where there is one, and no compiled code where there is none.
+    /// A check that compiled again, or fell back to the interpreter, did not
+    pub fn proves_warm(&self, warm: &Value) -> Result<(), String> {
+        let (cache, ran) = (&warm["cache"], &warm["cpu_backend"]);
+        let proven = match self {
+            Self::Held(key) => cache["hit"] == true && cache["key"] == **key && ran == "jit",
+            Self::Absent => cache.is_null(),
+        };
+        proven
+            .then_some(())
+            .ok_or_else(|| format!("{self:?}, but the warm check on {ran} reports cache {cache}"))
+    }
+
+    /// Whether `next`, a default check run after the JIT's on the same cache, compiled an image
+    /// of its own beside the one that run left, as a model that holds new draws must
+    pub fn proves_redrawn(&self, next: &Value) -> Result<(), String> {
+        let (cache, ran) = (&next["cache"], &next["cpu_backend"]);
+        let proven = match self {
+            Self::Held(key) => {
+                cache["hit"] == false
+                    && cache["key"].as_str().is_some_and(|k| k != key)
+                    && ran == "jit"
+            }
+            Self::Absent => false,
+        };
+        proven
+            .then_some(())
+            .ok_or_else(|| format!("{self:?}, but the next check on {ran} reports cache {cache}"))
+    }
+}
+
+/// What [`Run::AutoWarm`] must do with the image [`Run::Jit`] left
+#[derive(Clone, Copy, Debug)]
+enum Warm {
+    /// Answer from it
+    Reuses,
+    /// Compile its own: the model holds what its startup drew, which `check` cannot seed
+    Redraws,
+}
+
+/// The cache of one spec's runs in [`Run::ALL`]'s order, removed once they are done, so none
+/// reads an image from another test or the user, or leaves one behind
+pub struct RunCache {
+    home: tempfile::TempDir,
+    image: Option<JitImage>,
+    warm: Warm,
+}
+
+impl RunCache {
+    pub fn new() -> Self {
+        Self::expecting(Warm::Reuses)
+    }
+
+    fn expecting(warm: Warm) -> Self {
+        Self {
+            home: tempfile::tempdir().expect("a cache directory"),
+            image: None,
+            warm,
+        }
+    }
+
+    /// Points `cmd`, which checks the spec as `run`, at this cache. [`Run::Rustc`] keeps the
+    /// shared one, which holds the runner's compiled dependencies
+    pub fn select<'c>(&self, cmd: &'c mut Command, run: Run) -> &'c mut Command {
+        match run {
+            Run::Rustc => cmd,
+            Run::Interp
+            | Run::AutoCold
+            | Run::Jit
+            | Run::JitCompact
+            | Run::JitSpill
+            | Run::AutoWarm => cmd.env("XDG_CACHE_HOME", self.home.path()),
+        }
+    }
+
+    /// Notes what [`Run::Jit`]'s report says it left here, and requires [`Run::AutoWarm`]'s to
+    /// have used it, or to have compiled its own where the model holds new draws
+    pub fn settle(&mut self, run: Run, v: &Value) {
+        match run {
+            Run::Jit => self.image = Some(JitImage::of(v)),
+            Run::AutoWarm => {
+                let image = self
+                    .image
+                    .as_ref()
+                    .expect("the JIT ran before the warm check");
+                match self.warm {
+                    Warm::Reuses => image.proves_warm(v),
+                    Warm::Redraws => image.proves_redrawn(v),
+                }
+                .unwrap_or_else(|e| panic!("{e}: {v}"));
+            }
+            Run::Interp | Run::AutoCold | Run::JitCompact | Run::JitSpill | Run::Rustc => {}
+        }
+    }
+
+    /// Where the image `key` names is kept
+    pub fn image_path(&self, key: &str) -> PathBuf {
+        (self.home.path()).join(format!("warpspec/v1/code/{key}.wscode"))
+    }
+}
+
 /// `warpspec check --cpu --json` of the fixture `module` with `args`
 pub fn check_fixture_with(module: &str, args: &[String]) -> (Option<i32>, Value) {
     check_fixture_env(module, args, &[])
@@ -199,16 +323,23 @@ pub fn check_fixture_env(
     args: &[String],
     env: &[(&str, &str)],
 ) -> (Option<i32>, Value) {
+    report_of(fixture_command(module, args).envs(env.iter().copied()))
+}
+
+/// `warpspec check --cpu --json` of the fixture `module` with `args`, tier 0 on
+fn fixture_command(module: &str, args: &[String]) -> Command {
     let (s, c) = (
         format!("{TIER0_SPECS}/{module}.tla"),
         format!("{TIER0_SPECS}/{module}.cfg"),
     );
     let mut all = vec!["check", &s, &c, "--cpu", "--json"];
     all.extend(args.iter().map(String::as_str));
-    let out = tier0(&all)
-        .envs(env.iter().copied())
-        .output()
-        .expect("run warpspec");
+    tier0(&all)
+}
+
+/// The exit code and JSON report of `cmd`
+fn report_of(cmd: &mut Command) -> (Option<i32>, Value) {
+    let out = cmd.output().expect("run warpspec");
     (out.status.code(), json(&out))
 }
 
@@ -273,7 +404,17 @@ pub fn assert_tlc(module: &str, backend: &str, want: &Tlc) -> Value {
 /// Asserts the fixture `module`, checked with the extra flags `extra`, reports what `want`
 /// says on every [`Run`]
 pub fn assert_every_run(module: &str, extra: &[&str], want: &Expect) {
-    for_each_fixture_run(module, extra, |run, code, v| {
+    assert_runs(module, extra, Warm::Reuses, want);
+}
+
+/// [`assert_every_run`] for a fixture whose compiled model holds values its startup drew, so
+/// each check draws and compiles its own and none can run warm
+pub fn assert_every_redrawn_run(module: &str, want: &Expect) {
+    assert_runs(module, &[], Warm::Redraws, want);
+}
+
+fn assert_runs(module: &str, extra: &[&str], warm: Warm, want: &Expect) {
+    visit_fixture_runs(module, extra, warm, |run, code, v| {
         assert_report(
             &format!("{module} {extra:?} on {run:?}"),
             code,
@@ -287,13 +428,24 @@ pub fn assert_every_run(module: &str, extra: &[&str], want: &Expect) {
 pub(crate) fn for_each_fixture_run(
     module: &str,
     extra: &[&str],
+    inspect: impl FnMut(Run, Option<i32>, Value),
+) {
+    visit_fixture_runs(module, extra, Warm::Reuses, inspect);
+}
+
+fn visit_fixture_runs(
+    module: &str,
+    extra: &[&str],
+    warm: Warm,
     mut inspect: impl FnMut(Run, Option<i32>, Value),
 ) {
     let spill = tempfile::tempdir().expect("a spill directory");
+    let mut cache = RunCache::expecting(warm);
     for run in Run::ALL {
         let mut args = run.args(&spill.path().join("spill"));
         args.extend(extra.iter().map(|s| s.to_string()));
-        let (code, v) = check_fixture_with(module, &args);
+        let (code, v) = report_of(cache.select(&mut fixture_command(module, &args), run));
+        cache.settle(run, &v);
         inspect(run, code, v);
     }
 }
@@ -313,6 +465,7 @@ pub fn check_every_run(
     }
     let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
     let spill = dir.path().join("spill");
+    let mut cache = RunCache::new();
     Run::ALL
         .into_iter()
         .map(|r| {
@@ -321,10 +474,10 @@ pub fn check_every_run(
                 .to_vec();
             args.extend(r.args(&spill));
             args.extend(extra.iter().map(|s| s.to_string()));
-            let out = tier0(&args.iter().map(String::as_str).collect::<Vec<_>>())
-                .output()
-                .expect("run warpspec");
-            (r, out.status.code(), json(&out))
+            let mut cmd = tier0(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            let (code, v) = report_of(cache.select(&mut cmd, r));
+            cache.settle(r, &v);
+            (r, code, v)
         })
         .collect()
 }

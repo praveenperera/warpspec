@@ -28,3 +28,6 @@ warpspec-modules = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 # the table of kept states, probed by a successor's hash before the state is built
 hashbrown = { version = "0.16", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

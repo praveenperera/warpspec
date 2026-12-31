@@ -85,6 +85,15 @@ impl Held {
     }
 }
 
+fn unplanned(b: BuiltinId, id: Option<ExprId>) -> Halt {
+    Halt::Decline(super::Doubt {
+        trap: Some((TrapReason::UnsupportedBuiltin, id)),
+        reason: DeclineReason::UnsupportedFeature {
+            why: unplanned_builtin(b),
+        },
+    })
+}
+
 impl<'a> Spec<'a> {
     pub(super) fn builtin(
         &mut self,
@@ -96,14 +105,6 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(e.id());
         use BuiltinId as B;
-        let unplanned = || {
-            Halt::Decline(super::Doubt {
-                trap: Some((TrapReason::UnsupportedBuiltin, id)),
-                reason: DeclineReason::UnsupportedFeature {
-                    why: unplanned_builtin(b),
-                },
-            })
-        };
         if let Some(method) = FoldMethod::of(b) {
             return self
                 .fold(method, args, env, st, e.id())
@@ -133,19 +134,10 @@ impl<'a> Spec<'a> {
             return self.value_by(operand, env, st, Demand::Injectivity(e.id()));
         }
         if let (B::Permutations, [set]) = (b, args) {
-            let v = self.value(set, env, st)?;
-            if let CoreVal::Static(c) = &v
-                && matches!(c.node(), Node::Set(xs) if xs.is_empty())
-            {
-                let empty_fn = self.op(self.tree.seq(Vec::new()), id)?;
-                return self
-                    .op(self.tree.set(vec![empty_fn]), id)
-                    .map(CoreVal::Static);
-            }
-            return Err(unplanned());
+            return self.permutations(set, env, st, id);
         }
         if arity(b, args) != Some(args.len()) {
-            return Err(unplanned());
+            return Err(unplanned(b, id));
         }
         // a subset test against a non-reducible set, an interval, or of a set TLC lists in an
         // order of its own, walks the left set's members one at a time in TLC's order through
@@ -167,6 +159,40 @@ impl<'a> Spec<'a> {
                 self.value(a, env, st)?
             });
         }
+        self.builtin_of(b, args, vals, env, st, id)
+    }
+
+    /// `Permutations(set)`, which has a plan only for the empty set
+    fn permutations(
+        &mut self,
+        set: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let v = self.value(set, env, st)?;
+        if let CoreVal::Static(c) = &v
+            && matches!(c.node(), Node::Set(xs) if xs.is_empty())
+        {
+            let empty_fn = self.op(self.tree.seq(Vec::new()), id)?;
+            return self
+                .op(self.tree.set(vec![empty_fn]), id)
+                .map(CoreVal::Static);
+        }
+        Err(unplanned(BuiltinId::Permutations, id))
+    }
+
+    /// The built-in `b` of `vals`, the values of `args`
+    fn builtin_of(
+        &mut self,
+        b: BuiltinId,
+        args: &'a [Expr],
+        vals: Vec<CoreVal>,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        use BuiltinId as B;
         let arg = |i: usize| vals[i].clone();
         match b {
             B::Java(JavaNative::IsPrefix) => self.is_prefix(arg(0), arg(1), id),
@@ -193,7 +219,7 @@ impl<'a> Spec<'a> {
                         }
                         expr
                     }
-                    None => return Err(unplanned()),
+                    None => return Err(unplanned(b, id)),
                 };
                 Ok(self.bind(expr, Sort::Int))
             }
@@ -303,7 +329,7 @@ impl<'a> Spec<'a> {
                 op: None,
                 why: "RandomElement draws from the run's random stream".into(),
             })),
-            B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => Err(unplanned()),
+            B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => Err(unplanned(b, id)),
             B::JavaTime
             | B::TlcEval
             | B::Any
@@ -327,7 +353,7 @@ impl<'a> Spec<'a> {
             | B::RemoveFirstMatch
             | B::FoldBag
             | B::DotDiGraph
-            | B::BagMethod(_) => Err(unplanned()),
+            | B::BagMethod(_) => Err(unplanned(b, id)),
         }
     }
 
@@ -2105,6 +2131,18 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(p), CoreVal::Static(q)) = (&x, &y) {
+            let added = if append {
+                Ok(1)
+            } else {
+                ops::len(self.tree, q)
+            };
+            // doubling a constant a few times over fills memory. an operand that has no
+            // length fails below
+            if let (Ok(n), Ok(added)) = (ops::len(self.tree, p), added)
+                && n + added > super::MAX_UNROLL
+            {
+                return super::too_large("a sequence", Some(n + added), id);
+            }
             let r = if append {
                 ops::append::<_, OpError>(self.tree, p, q)
             } else {

@@ -7,7 +7,7 @@
 //! Every step TLC recovers by fingerprint is now checked, and a recovery whose outcome is
 //! not known is refused
 
-use crate::gen_error_class::{Answer, Decline, forced};
+use crate::gen_error_class::{Answer, Decline, forced, transcript};
 use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, check, tlc, write_spec};
 
@@ -723,7 +723,9 @@ fn tlc_holds_an_initial_state_it_prints_a_successor_s_trace_from() {
         cfg,
     );
     for b in CONTINUE {
-        let (code, text) = tlc(d, b, &[name]);
+        let Some((code, text)) = transcript(d, b, &[name]) else {
+            continue;
+        };
         assert_eq!(code, Some(12), "{name} on {b}: {text}");
         assert!(
             text.contains("State 1: <Initial predicate>\nx = 0")
@@ -758,11 +760,15 @@ Keep == x # 1
             &format!("INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n{constraint}\n"),
         );
         for b in CONTINUE {
-            let (code, text) = tlc(
+            let answer = transcript(
                 dir.path(),
                 b,
                 &["-dumpTrace", "json", "out.json", "HeldPruned"],
             );
+            assert!(!dir.path().join("out.json").exists(), "{b}");
+            let Some((code, text)) = answer else {
+                continue;
+            };
             assert_eq!(code, Some(12), "{b}: {text}");
             assert!(
                 text.contains(&format!(
@@ -791,7 +797,6 @@ Keep == x # 1
                 expected,
                 "{text}"
             );
-            assert!(!dir.path().join("out.json").exists(), "{text}");
         }
     }
 }
@@ -1247,15 +1252,16 @@ Inv == x # 1
             );
         }
         for b in CONTINUE {
-            let (code, text) = tlc(dir.path(), b, &[name]);
-            assert_eq!(code, Some(12), "{name} {b}: {text}");
-            assert_eq!(
-                text.lines()
-                    .filter(|l| l.starts_with("x = "))
-                    .collect::<Vec<_>>(),
-                ["x = 0"],
-                "{b}: {text}"
-            );
+            if let Some((code, text)) = transcript(dir.path(), b, &[name]) {
+                assert_eq!(code, Some(12), "{name} {b}: {text}");
+                assert_eq!(
+                    text.lines()
+                        .filter(|l| l.starts_with("x = "))
+                        .collect::<Vec<_>>(),
+                    ["x = 0"],
+                    "{b}: {text}"
+                );
+            }
             for flags in [vec![], vec!["--no-trace".into()]] {
                 let (code, v) = check(&p, &c, b, &flags);
                 if forced(b) {
@@ -1863,7 +1869,9 @@ Con == PrintT(<<"con", x>>)
                 assert_eq!(code, Some(14), "{backend}: {v}");
                 assert_eq!(v["prints"], serde_json::json!(prints), "{backend}: {v}");
             }
-            let (code, text) = tlc(dir.path(), backend, &["ReplayCon"]);
+            let Some((code, text)) = transcript(dir.path(), backend, &["ReplayCon"]) else {
+                continue;
+            };
             assert_eq!(code, Some(14), "{backend}: {text}");
             let (worker, replay) = text
                 .split_once("State 1:")
@@ -2161,7 +2169,11 @@ After == PrintT(<<"AFTER", TLCGet(0), TLCGet("level")>>)
     );
     for b in CONTINUE {
         let dump = format!("{b}.json");
-        let (code, text) = tlc(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
+        let Some((code, text)) = transcript(dir.path(), b, &["-dumpTrace", "json", &dump, name])
+        else {
+            assert!(!dir.path().join(dump).exists(), "{b}");
+            continue;
+        };
         assert_eq!(code, Some(12), "{b}: {text}");
         assert_eq!(
             text.lines()
@@ -2201,7 +2213,11 @@ After == PrintT(<<"AFTER", TLCGet(0), TLCGet("level")>>)
     );
     for b in CONTINUE {
         let dump = format!("{b}.json");
-        let (code, text) = tlc(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
+        let answer = transcript(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
+        assert!(!dir.path().join(dump).exists(), "{b}");
+        let Some((code, text)) = answer else {
+            continue;
+        };
         assert_eq!(code, Some(12), "{b}: {text}");
         assert_eq!(
             text.lines()
@@ -2210,7 +2226,6 @@ After == PrintT(<<"AFTER", TLCGet(0), TLCGet("level")>>)
             ["x = 0"],
             "{b}: {text}"
         );
-        assert!(!dir.path().join(dump).exists(), "{b}: {text}");
     }
 }
 
@@ -2235,7 +2250,11 @@ After == PrintT(<<"AFTER", TLCGet("level")>>)
     );
     for b in CONTINUE {
         let dump = format!("{b}.json");
-        let (code, text) = tlc(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
+        let answer = transcript(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
+        assert!(!dir.path().join(dump).exists(), "{b}");
+        let Some((code, text)) = answer else {
+            continue;
+        };
         assert_eq!(code, Some(12), "{b}: {text}");
         assert_eq!(
             text.lines()
@@ -2255,7 +2274,6 @@ After == PrintT(<<"AFTER", TLCGet("level")>>)
             text.contains("2 states generated, 2 distinct states found, 0 states left on queue."),
             "{b}: {text}"
         );
-        assert!(!dir.path().join(dump).exists(), "{b}: {text}");
     }
 }
 

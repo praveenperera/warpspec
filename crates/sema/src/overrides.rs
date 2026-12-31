@@ -785,10 +785,11 @@ impl<'a> StartupLiteral<'a> {
     }
 }
 
-/// Java conversions performed before evaluating the corresponding Bags definition
+/// The Bags operators TLC computes with a Java method in place of their definitions, by what
+/// each method does with its operands
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BagCheck {
-    /// Convert the bag to a function without inspecting its counts
+    /// Convert the bag to a function and give its domain, without inspecting its counts
     Function,
     /// Map each domain element and combine counts only for equal images
     Image,
@@ -796,7 +797,7 @@ pub enum BagCheck {
     Difference,
     /// Compare counts with Java's signed 32-bit subtraction
     Subset,
-    /// Convert the input to a set enumeration
+    /// List and normalize the set, and count each member once
     Set,
     /// Normalize the enumeration and return a sole member unchanged
     Union,
@@ -811,7 +812,7 @@ impl BagCheck {
         }
     }
 
-    /// The Java contract for a Bags operation whose result uses the TLA+ body
+    /// The Java method TLC runs for the Bags operator `name`, where it is one of these
     pub fn of(name: &str) -> Option<Self> {
         Some(match JavaOverride::lookup("Bags", name)? {
             JavaOverride::BagToSet => Self::Function,

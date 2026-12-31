@@ -700,7 +700,7 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
 /// The crates whose every `pub fn` production code must reach, by directory
 ///
 /// The compiler reports an unused private function but not an unused public one
-pub const REACHABLE_CRATES: &[&str] = &["crates/abi"];
+pub const REACHABLE_CRATES: &[&str] = &["crates/abi", "crates/tlc-value"];
 
 /// A `pub fn` of a crate in [`REACHABLE_CRATES`] kept only for another crate's tests or proofs
 pub struct TestHelper {
@@ -712,7 +712,8 @@ pub struct TestHelper {
 }
 
 /// The reference decoder of a packed `build` result, which backend tests and proofs compare
-/// generated code with, and a predicate a host test applies to reported records
+/// generated code with, a predicate a host test applies to reported records, and the small caps
+/// and readings of the memory gate, which the interpreter's tests check its graph charges by
 pub const TEST_HELPERS: &[TestHelper] = &[
     TestHelper {
         function: "decode_build",
@@ -737,6 +738,18 @@ pub const TEST_HELPERS: &[TestHelper] = &[
     TestHelper {
         function: "PropertyStatus::placed_failure",
         used_by: "crates/host/src/generated.rs",
+    },
+    TestHelper {
+        function: "Gate::with_byte_cap",
+        used_by: "crates/interp/src/live/graph.rs",
+    },
+    TestHelper {
+        function: "Gate::readings",
+        used_by: "crates/interp/src/live/graph.rs",
+    },
+    TestHelper {
+        function: "Gate::tracked_bytes",
+        used_by: "crates/interp/src/live/graph.rs",
     },
 ];
 
@@ -3776,18 +3789,18 @@ mod tests {
                 pub struct NormFlag(bool);
                 pub enum Order { Written(NormFlag), Sorted }
                 impl Order {
-                    pub fn is_written(&self) -> bool { matches!(self, Order::Written(_)) }
+                    pub(crate) fn is_written(&self) -> bool { matches!(self, Order::Written(_)) }
                 }
-                pub fn mark_normalized(o: &Order) -> bool { o.is_written() }
-                pub fn settle(v: u8) -> u8 { v }
-                pub fn settle_listed(v: u8) -> u8 { settle(v) }
+                pub(crate) fn mark_normalized(o: &Order) -> bool { o.is_written() }
+                pub(crate) fn settle(v: u8) -> u8 { v }
+                pub(crate) fn settle_listed(v: u8) -> u8 { settle(v) }
                 "#,
             );
             f.write(
                 "crates/tlc-value/src/list.rs",
                 r#"
                 /// Order::Written, NormFlag and mark_normalized in a doc comment never match
-                pub fn written(o: &crate::order::Order) -> bool { o.is_written() }
+                pub(crate) fn written(o: &crate::order::Order) -> bool { o.is_written() }
                 pub const NOTE: &str = "Order::Written NormFlag";
                 "#,
             );
@@ -5164,7 +5177,7 @@ fn cli_matches_tlc() {
             (
                 "record-order",
                 "crates/tlc-value/src/list.rs",
-                "pub fn w(o: &Order) -> bool { matches!(o, Order::Written(_)) }",
+                "fn w(o: &Order) -> bool { matches!(o, Order::Written(_)) }",
             ),
             (
                 "state-settle",
@@ -5401,9 +5414,11 @@ fn cli_matches_tlc() {
 
     #[test]
     fn a_reachable_crate_that_moved_fails() {
-        let f = Fixture::clean();
-        fs::remove_dir_all(f.root().join("crates/abi")).unwrap();
-        assert!(f.kinds().contains(&RuleKind::MissingSource));
+        for crate_dir in REACHABLE_CRATES {
+            let f = Fixture::clean();
+            fs::remove_dir_all(f.root().join(crate_dir)).unwrap();
+            assert!(f.kinds().contains(&RuleKind::MissingSource), "{crate_dir}");
+        }
     }
 
     #[test]

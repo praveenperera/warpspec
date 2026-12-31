@@ -379,6 +379,99 @@ fn a_postcondition_reads_live_dump_file_after_startup_snapshot() {
     }
 }
 
+/// TLC (2026.11.28, 1 worker) writes each initial state to its dump as it keeps it, and closes
+/// the dump on an error it reports there, whichever part of the check raises it: the states
+/// kept before it stand, with the one an invariant or a PROPERTY fails on. A violation there
+/// leaves the dump empty
+#[test]
+fn an_error_in_init_dumps_the_states_kept_before_it() {
+    let states = |xs: &[i64]| -> String {
+        let state = |(i, x): (usize, &i64)| format!("State {}:\nx = {x}\n\n", i + 1);
+        xs.iter().enumerate().map(state).collect()
+    };
+    let raises = r"1 \div (3 - x) >= 0";
+    for (at, init, check, code, kept) in [
+        (
+            "VIEW",
+            r"x \in 1..4",
+            "VIEW V\n".to_owned(),
+            75,
+            &[1, 2][..],
+        ),
+        (
+            "CONSTRAINT",
+            r"x \in 1..4",
+            "CONSTRAINT Raises\n".into(),
+            75,
+            &[1, 2],
+        ),
+        (
+            "pruned",
+            r"x \in 1..4",
+            "VIEW V\nCONSTRAINT Pruned\n".into(),
+            75,
+            &[2],
+        ),
+        (
+            "INVARIANT",
+            r"x \in 1..4",
+            "INVARIANT Raises\n".into(),
+            75,
+            &[1, 2, 3],
+        ),
+        (
+            "PROPERTY",
+            r"x \in 1..4",
+            "PROPERTY Raises\n".into(),
+            75,
+            &[1, 2, 3],
+        ),
+        (
+            "Init",
+            r"\E y \in 1..3 : x = 6 \div (3 - y)",
+            String::new(),
+            75,
+            &[3, 6],
+        ),
+        (
+            "violation",
+            r"x \in 1..4",
+            "INVARIANT Small\n".into(),
+            12,
+            &[],
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let tla = format!(
+            "---- MODULE InitDump ----\nEXTENDS Naturals\nVARIABLE x\nInit == {init}\n\
+             Next == x' = x\nV == 6 \\div (3 - x)\nRaises == {raises}\nPruned == x # 1\n\
+             Small == x < 3\n====\n"
+        );
+        write_spec(
+            d,
+            "InitDump",
+            &tla,
+            &format!("INIT Init\nNEXT Next\n{check}"),
+        );
+        for backend in BACKENDS.iter().copied().chain(["interp"]) {
+            let (exit, v) = check_in(d, "InitDump", backend, &["--dump-states", "states.dump"]);
+            assert_eq!(exit, Some(code), "{at} on {backend}: {v}");
+            let dump = std::fs::read_to_string(d.join("states.dump")).unwrap();
+            assert_eq!(dump, states(kept), "{at} on {backend}");
+            let (exit, v) = check_in(d, "InitDump", backend, &["--dump-dot", "graph.dot"]);
+            assert_eq!(exit, Some(code), "{at} on {backend}: {v}");
+            let graph = std::fs::read_to_string(d.join("graph.dot")).unwrap();
+            let shown: Vec<_> = graph
+                .lines()
+                .filter_map(|l| l.split_once("[label=\"x = ")?.1.split_once('"'))
+                .map(|(x, _)| x.parse::<i64>().unwrap())
+                .collect();
+            assert_eq!(shown, kept, "{at} on {backend}: {graph}");
+        }
+    }
+}
+
 /// A symlink still names the staged destination, but a neighboring input
 /// remains readable and the completed dump replaces the old file
 #[cfg(unix)]

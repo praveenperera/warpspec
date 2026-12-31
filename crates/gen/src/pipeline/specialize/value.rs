@@ -17,7 +17,8 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::builtin::Replay;
 use warpspec_sema::evaluation::{Constructor, Entry, FunctionTarget, OperatorSource};
 use warpspec_sema::hir::{
-    Bind, BuiltinId, ConstId, Expr, ExprId, ExprKind, Literal, LocalSlot, Name, PathEl, VarId,
+    Bind, BuiltinId, ConstId, Expr, ExprId, ExprKind, LetGroup, Literal, LocalSlot, Name, OpId,
+    PathEl, VarId,
 };
 use warpspec_value::canon::ops::{self, FunctionParts};
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree};
@@ -102,6 +103,77 @@ impl Demand {
                 self == needed || sorts::of(val) == Sort::Bool
             }
         }
+    }
+}
+
+/// A form whose value is that of the arm or body it enters, under the same demand
+enum Entered<'a> {
+    Body(&'a Expr),
+    Let(&'a LetGroup, &'a Expr),
+    If(&'a Expr, &'a Expr, &'a Expr),
+    Case(&'a [(Expr, Expr)], Option<&'a Expr>),
+    Local(LocalSlot),
+    Prime(&'a Expr),
+    Application,
+}
+
+impl<'a> Entered<'a> {
+    fn of(e: &'a Expr, st: &St) -> Option<Self> {
+        Some(match &e.kind {
+            ExprKind::Label(x) => Self::Body(x),
+            ExprKind::Let(g, body) => Self::Let(g, body),
+            ExprKind::If(c, a, b) => Self::If(c, a, b),
+            ExprKind::Case(arms, other) => Self::Case(arms, other.as_deref()),
+            ExprKind::Local(slot) => Self::Local(*slot),
+            ExprKind::Prime(x) => Self::Prime(x),
+            ExprKind::Call(..)
+            | ExprKind::CallLocal(..)
+            | ExprKind::App(..)
+            | ExprKind::Builtin(..) => Self::Application,
+            ExprKind::Fresh(f)
+                if !(matches!(st.mode, Mode::Primed | Mode::WitnessPrime)
+                    && (f.slot as usize) < st.primed.len()) =>
+            {
+                Self::Body(&f.sub)
+            }
+            ExprKind::Fresh(_)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetFilter(..)
+            | ExprKind::SetMap(..)
+            | ExprKind::Tuple(_)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Lit(_)
+            | ExprKind::Const(_)
+            | ExprKind::EvalError(_)
+            | ExprKind::Unsupported(_)
+            | ExprKind::Var(_)
+            | ExprKind::Primed(_)
+            | ExprKind::And(_)
+            | ExprKind::Or(_)
+            | ExprKind::Not(_)
+            | ExprKind::Implies(..)
+            | ExprKind::Equiv(..)
+            | ExprKind::Eq(..)
+            | ExprKind::Neq(..)
+            | ExprKind::In(..)
+            | ExprKind::NotIn(..)
+            | ExprKind::Quant(..)
+            | ExprKind::Choose(..)
+            | ExprKind::FuncCons(..)
+            | ExprKind::Record(_)
+            | ExprKind::Except(..)
+            | ExprKind::Field(..)
+            | ExprKind::FuncSet(..)
+            | ExprKind::Product(_)
+            | ExprKind::Unchanged(_)
+            | ExprKind::SquareAct(..)
+            | ExprKind::AngleAct(..)
+            | ExprKind::Enabled(_)
+            | ExprKind::Lambda(_)
+            | ExprKind::OpRef(_)
+            | ExprKind::Compose(..)
+            | ExprKind::Temporal(..) => return None,
+        })
     }
 }
 
@@ -199,42 +271,73 @@ impl<'a> Spec<'a> {
         {
             return unsupported("a lazy set that may repeat members inside an assignment value");
         }
+        match Entered::of(e, st) {
+            Some(entered) => self.entered_value(entered, e, env, st, d),
+            None => self.form_value(e, env, st, d),
+        }
+    }
+
+    /// The value of a form whose arms or body take the demand. An unfolded recursion nests
+    /// these, so none of them holds room for what [`Self::form_value`] computes
+    fn entered_value(
+        &mut self,
+        entered: Entered<'a>,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<Evaluated> {
+        match entered {
+            Entered::Body(x) => self.evaluated(x, env, st, d),
+            Entered::Let(g, body) => {
+                let env = self.let_env(g, env);
+                self.evaluated(body, &env, st, d)
+            }
+            Entered::If(c, a, b) => self.if_value(c, [a, b], env, st, d),
+            Entered::Case(arms, other) => self.case(arms, other, env, st, e, d),
+            Entered::Local(slot) => self.local(slot, env, st, d),
+            Entered::Prime(x) => self.primed_value(x, env, st, d),
+            Entered::Application => self.application_value(e, env, st, d),
+        }
+    }
+
+    fn if_value(
+        &mut self,
+        c: &'a Expr,
+        [a, b]: [&'a Expr; 2],
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<Evaluated> {
+        let c = self.truth(c, env, st, "an IF condition")?;
+        self.conditional_value(
+            c,
+            |s| s.evaluated(a, env, st, d),
+            |s| s.evaluated(b, env, st, d),
+        )
+    }
+
+    fn primed_value(&mut self, x: &'a Expr, env: &Env<'a>, st: &St, d: Demand) -> R<Evaluated> {
+        let next = st.successor()?;
+        self.evaluated(x, env, &next, d)
+    }
+
+    /// The value of a form that has it whole, before the demand
+    fn form_value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St, d: Demand) -> R<Evaluated> {
         let id = Some(e.id());
         let made = match &e.kind {
-            // forms whose arms or body take the demand
-            ExprKind::Label(x) => return self.evaluated(x, env, st, d),
-            ExprKind::Let(g, body) => {
-                let env = self.let_env(g, env);
-                return self.evaluated(body, &env, st, d);
-            }
-            ExprKind::If(c, a, b) => {
-                let c = self.truth(c, env, st, "an IF condition")?;
-                return self.conditional_value(
-                    c,
-                    |s| s.evaluated(a, env, st, d),
-                    |s| s.evaluated(b, env, st, d),
-                );
-            }
-            ExprKind::Case(arms, other) => {
-                return self.case(arms, other.as_deref(), env, st, e, d);
-            }
-            ExprKind::Local(slot) => return self.local(*slot, env, st, d),
-            ExprKind::Prime(x) => {
-                let next = st.successor()?;
-                return self.evaluated(x, env, &next, d);
-            }
-            ExprKind::Call(..)
+            ExprKind::Label(_)
+            | ExprKind::Let(..)
+            | ExprKind::If(..)
+            | ExprKind::Case(..)
+            | ExprKind::Local(_)
+            | ExprKind::Prime(_)
+            | ExprKind::Call(..)
             | ExprKind::CallLocal(..)
             | ExprKind::App(..)
-            | ExprKind::Builtin(..) => return self.application_value(e, env, st, d),
+            | ExprKind::Builtin(..) => unreachable!("a form Entered names"),
             // an ENABLED's witness holds the variables it primes apart after the state's own
-            ExprKind::Fresh(f)
-                if matches!(st.mode, Mode::Primed | Mode::WitnessPrime)
-                    && (f.slot as usize) < st.primed.len() =>
-            {
-                self.assigned(VarId::from_index(f.slot as usize), st, e)
-            }
-            ExprKind::Fresh(f) => return self.evaluated(&f.sub, env, st, d),
+            ExprKind::Fresh(f) => self.assigned(VarId::from_index(f.slot as usize), st, e),
             // sets whose entries their form tells of
             ExprKind::SetEnum(xs) => return self.set_literal(xs, env, st, d, id),
             ExprKind::SetFilter(b, p) => {
@@ -315,55 +418,91 @@ impl<'a> Spec<'a> {
         d: Demand,
     ) -> R<Evaluated> {
         let id = Some(e.id());
-        let made: Evaluated = match application(self.input, e, Entry::Value)? {
-            Application::Kept(v) => CoreVal::Static(v.clone()).into(),
-            Application::Function(f, args) => match self.selected_constructor(f, env, st)? {
-                Some(c) => {
-                    let entry = self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
-                    return self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d));
-                }
-                None => self.applied(f, args, env, st, id)?.into(),
-            },
+        match application(self.input, e, Entry::Value)? {
+            Application::Kept(v) => self.demanded(CoreVal::Static(v.clone()).into(), d, id),
+            Application::Function(f, args) => self.function_entry(f, args, env, st, d, id),
             Application::KeptDomain {
                 op,
                 owner,
                 key,
                 body,
-            } => {
-                let entry = self.kept_entry((op, owner), key, body, env, st, id)?;
-                return self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d));
-            }
+            } => self.kept_value((op, owner), (key, body), env, st, d, id),
             Application::Operator(OperatorCall::Global(op, args)) => {
-                return self.call(&Callable::Global(op), args, env, st, d);
+                self.call(&Callable::Global(op), args, env, st, d)
             }
             Application::Operator(OperatorCall::Local(slot, args)) => {
-                return self.call_local(slot, args, env, st, d);
+                self.call_local(slot, args, env, st, d)
             }
-            Application::Builtin(
-                op @ (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus),
-                [a, b],
-            ) => self.combine_sets(op, [a, b], env, st, id)?,
-            Application::Builtin(BuiltinId::BigUnion, [sets]) => {
-                self.union_of(sets, env, st, id)?
+            Application::Builtin(b, args) => self.builtin_value(b, args, env, st, d, e),
+            Application::Walk | Application::Predicate | Application::Value => {
+                unsupported("a call with no value entry")
             }
-            Application::Builtin(b, args) if let Some(method) = FoldMethod::of(b) => {
-                self.fold(method, args, env, st, e.id())?
+        }
+    }
+
+    /// The entry of a recursive function whose domain startup kept
+    fn kept_value(
+        &mut self,
+        owned: (OpId, OpId),
+        (key, body): (&'a Expr, &'a Expr),
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let entry = self.kept_entry(owned, key, body, env, st, id)?;
+        self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
+    }
+
+    /// `f[args]`: the one entry of a constructor TLC holds unbuilt, or the function applied
+    fn function_entry(
+        &mut self,
+        f: &'a Expr,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        match self.selected_constructor(f, env, st)? {
+            Some(c) => {
+                let entry = self.entry(c, Entry::Value.function_target(), args, env, st, id)?;
+                self.entered(&entry, st, |s, body, env| s.evaluated(body, env, st, d))
             }
-            Application::Builtin(BuiltinId::TlcEval, [operand]) => {
-                self.tlc_eval(operand, env, st)?
+            None => {
+                let applied = self.applied(f, args, env, st, id)?;
+                self.demanded(applied.into(), d, id)
             }
+        }
+    }
+
+    /// The value of a built-in, with the entries TLC gives a set it combines
+    fn builtin_value(
+        &mut self,
+        b: BuiltinId,
+        args: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        e: &'a Expr,
+    ) -> R<Evaluated> {
+        let id = Some(e.id());
+        let made = match (b, args) {
+            (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus, [x, y]) => {
+                self.combine_sets(b, [x, y], env, st, id)
+            }
+            (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, id),
+            _ if let Some(method) = FoldMethod::of(b) => self.fold(method, args, env, st, e.id()),
+            (BuiltinId::TlcEval, [operand]) => self.tlc_eval(operand, env, st),
             // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
-            Application::Builtin(b, args) if b.facts().replay() == Replay::ReadRegister => self
+            _ if b.facts().replay() == Replay::ReadRegister => self
                 .raising(self.raising.caught().source_demoted(), |s| {
                     s.builtin(b, args, env, st, e)
-                })?
-                .into(),
-            Application::Builtin(b, args) => self.builtin(b, args, env, st, e)?.into(),
-            Application::Walk | Application::Predicate | Application::Value => {
-                return unsupported("a call with no value entry");
-            }
+                })
+                .map(Evaluated::from),
+            _ => self.builtin(b, args, env, st, e).map(Evaluated::from),
         };
-        self.demanded(made, d, id)
+        self.demanded(made?, d, id)
     }
 
     fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St) -> R<Vec<CoreVal>> {
@@ -1079,19 +1218,25 @@ impl<'a> Spec<'a> {
     fn arm(&mut self, f: impl FnOnce(&mut Self) -> R<CoreVal>) -> R<Arm> {
         self.conditional(|s| {
             s.open();
-            let r = match f(s) {
-                Ok(v) => Ok(v),
-                Err(h) => Err(s.closed(h)),
-            };
-            let stmts = s.close();
-            match r {
-                Ok(v) => Ok(Arm::Yields(stmts, v)),
-                Err(fails) => Ok(Arm::Fails(Failing {
-                    stmts,
-                    fails: fails?,
-                })),
-            }
+            let r = f(s);
+            s.end_arm(r)
         })
+    }
+
+    /// Closes the scope of an arm that ended with `r`
+    fn end_arm(&mut self, r: R<CoreVal>) -> R<Arm> {
+        let r = match r {
+            Ok(v) => Ok(v),
+            Err(h) => Err(self.closed(h)),
+        };
+        let stmts = self.close();
+        match r {
+            Ok(v) => Ok(Arm::Yields(stmts, v)),
+            Err(fails) => Ok(Arm::Fails(Failing {
+                stmts,
+                fails: fails?,
+            })),
+        }
     }
 
     /// `IF c THEN a ELSE b` over values, each arm evaluated only where TLC evaluates it
@@ -1108,6 +1253,11 @@ impl<'a> Spec<'a> {
         }
         let x = self.arm(a)?;
         let y = self.arm(b)?;
+        self.join_arms(c, x, y)
+    }
+
+    /// The value `IF c` leaves with from arms already walked
+    fn join_arms(&mut self, c: CoreVal, x: Arm, y: Arm) -> R<CoreVal> {
         match (x, y) {
             (Arm::Fails(fx), Arm::Fails(fy)) => Err(Halt::Fails(Fails::If {
                 cond: c,
@@ -1380,44 +1530,79 @@ impl<'a> Spec<'a> {
             let item = self.comparison_value(b, env, st)?;
             return self.compare_value(x, item, id);
         }
-        if let Some([x, y]) = self.power_bases([a, b], env, st) {
-            let x = self.value(x.0, &x.1, st)?;
-            let y = self.value(y.0, &y.1, st)?;
-            self.compared(&sorts::of(&x), &sorts::of(&y), id, |_| false)?;
-            return self.eq(x, y, id);
+        if let Some(bases) = self.power_bases([a, b], env, st) {
+            return self.equal_powersets(bases, st, id);
         }
         // TLC evaluates both operands before equality forces a lazy function.
         // forcing happens outside the eager constructor's source wrapper
-        let (x, y) = if let Some(c) = self.constructor(a, env)
-            && !self
-                .construction(c.recursive, c.binds, &c.env, st)
-                .builds(self.target)
-        {
-            let sets = self.bind_sets(c.binds, &c.env, st, id)?;
-            let y = self.value(b, env, st)?;
-            if !sorts::of(&y).is_function() {
-                return unsupported("a lazy function compared to a possible non-function");
-            }
-            let Some(keys) = all_static(&sets) else {
-                return unsupported("lazy function equality with varying domains");
-            };
-            let entry = (TupleWidth::AtLeast, self.raising);
-            let x = self.function_entries(c.binds, c.body, &c.env, st, &keys, entry)?;
-            (x, y)
+        let (x, y) = if let Some(c) = self.unbuilt(a, env, st) {
+            self.forced_operands(&c, b, env, st, id)?
         } else {
             let x = self.value(a, env, st)?;
             if sorts::of(&x) == Sort::Model
                 && model_member(&x, self.types.typed()) == Some(false)
-                && let Some(c) = self.constructor(b, env)
-                && !self
-                    .construction(c.recursive, c.binds, &c.env, st)
-                    .builds(self.target)
+                && let Some(c) = self.unbuilt(b, env, st)
             {
                 self.bind_sets(c.binds, &c.env, st, id)?;
                 return Ok(self.bool(false));
             }
             (x, self.value(b, env, st)?)
         };
+        self.equal_values([a, b], [x, y], env, st, id)
+    }
+
+    /// The function constructor `e` stands for, where TLC still holds it unbuilt
+    fn unbuilt(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> Option<Lambda<'a>> {
+        self.constructor(e, env).filter(|c| {
+            !self
+                .construction(c.recursive, c.binds, &c.env, st)
+                .builds(self.target)
+        })
+    }
+
+    fn equal_powersets(
+        &mut self,
+        [x, y]: [(&'a Expr, Env<'a>); 2],
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let x = self.value(x.0, &x.1, st)?;
+        let y = self.value(y.0, &y.1, st)?;
+        self.compared(&sorts::of(&x), &sorts::of(&y), id, |_| false)?;
+        self.eq(x, y, id)
+    }
+
+    /// The function `c`, built once the other operand `b` is evaluated, and that operand
+    fn forced_operands(
+        &mut self,
+        c: &Lambda<'a>,
+        b: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<(CoreVal, CoreVal)> {
+        let sets = self.bind_sets(c.binds, &c.env, st, id)?;
+        let y = self.value(b, env, st)?;
+        if !sorts::of(&y).is_function() {
+            return unsupported("a lazy function compared to a possible non-function");
+        }
+        let Some(keys) = all_static(&sets) else {
+            return unsupported("lazy function equality with varying domains");
+        };
+        let entry = (TupleWidth::AtLeast, self.raising);
+        let x = self.function_entries(c.binds, c.body, &c.env, st, &keys, entry)?;
+        Ok((x, y))
+    }
+
+    /// Whether `x` and `y`, the values of `a` and `b`, are equal
+    fn equal_values(
+        &mut self,
+        [a, b]: [&'a Expr; 2],
+        [x, y]: [CoreVal; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         if sorts::of(&y).is_function() && self.func_kind(st, a, env) == FuncKind::Record {
             match self.func_kind(st, b, env).converts_empty_to_record() {
                 Some(true) => {}

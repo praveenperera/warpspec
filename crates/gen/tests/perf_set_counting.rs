@@ -409,7 +409,7 @@ Next == n < 3 /\ ({guard}) /\ n' = n + 1"
 /// is one enumeration, while a union with a set TLC keeps lazily gives each side's members
 #[test]
 fn a_union_of_converted_sets_gives_each_member_once() {
-    let choosing = |name: &str, set: &str| {
+    let choosing = |name: &str, set: &str, generated| {
         Case::new(
             name,
             &format!(
@@ -420,10 +420,16 @@ Next == x' \in ({set})"
             ),
             CFG,
         )
+        .compiles(End::Pass, (4, generated, 2));
     };
     for (name, set, generated) in [
         ("One", r"(SUBSET {1,2}) \cup TLCEval(SUBSET {1,2})", 33),
         ("Neither", r"(SUBSET {1,2}) \cup (SUBSET {1,2})", 33),
+        (
+            "Both",
+            r"TLCEval(SUBSET {1,2}) \cup TLCEval(SUBSET {1,2})",
+            17,
+        ),
         ("Whole", r"TLCEval((SUBSET {1,2}) \cup (SUBSET {1,2}))", 17),
         (
             "Listed",
@@ -431,11 +437,6 @@ Next == x' \in ({set})"
             17,
         ),
     ] {
-        choosing(name, set).compiles(End::Pass, (4, generated, 2));
+        choosing(name, set, generated);
     }
-    choosing("Both", r"TLCEval(SUBSET {1,2}) \cup TLCEval(SUBSET {1,2})").declines(
-        End::Pass,
-        (4, 17, 2),
-        Decline::Set,
-    );
 }

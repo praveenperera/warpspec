@@ -179,7 +179,7 @@ impl<'p> Elements<'p> {
                 if is_empty(m, set).map_err(|f| caught(l, f, budget))? {
                     return Ok(Self::none());
                 }
-                let keys = domain.normalized_members(budget)?;
+                let keys = domain.members(budget)?;
                 let ranges = std::iter::repeat_n(range, keys.len());
                 Self::parts(m, l, ranges, Form::Function(keys, Dom::of(domain)))
             }

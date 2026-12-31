@@ -62,17 +62,6 @@ impl<T> crate::Items<(Value, T)> {
         }
         Ok(())
     }
-
-    /// Normalize the listed domain of a graph with staged images as TLC's getDomain does
-    pub fn listed_domain(&self, b: Budget<'_>) -> R<Value> {
-        let n = Normalizer::of(b);
-        self.normalize_keys(n, b)?;
-        n.normalize(self.order())?;
-        Ok(Value::set_sorted(b.items_from(
-            self.len(),
-            self.iter().map(|(k, _)| k.clone()),
-        )?))
-    }
 }
 
 /// The values whose functions TLC converts when it prints a lazy set
@@ -216,11 +205,6 @@ impl Value {
         })
     }
 
-    /// A record in the field order a search recorded, whose interner is no longer available
-    pub fn replayed_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
-        Self::ordered_record(fields, b, Order::Observed)
-    }
-
     fn ordered_record(
         fields: Vec<(crate::Atom, Self)>,
         b: Budget<'_>,
@@ -284,15 +268,6 @@ impl Value {
         };
         let order = crate::function::graph_order(&sorted, slots);
         crate::val::fun_in_order(sorted, Dom::Listed, order, b)
-    }
-
-    /// The graph in display order, including TLC's integer key sort during the tuple test
-    pub fn print_graph(&self, b: Budget<'_>) -> R<Option<Vec<(Self, Self)>>> {
-        match self {
-            Self::Fun(kv, _) => b.collect(self.print_entries(kv, false)?.cloned()).map(Some),
-            Self::Seq(..) => self.graph(b),
-            _ => self.snapshot(b),
-        }
     }
 
     // the tuple test sorts a copy only after all keys pass its integer check

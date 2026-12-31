@@ -279,7 +279,7 @@ fn listed(op: &str, s: &Value, b: Budget<'_>) -> R<crate::Items<Value>> {
     if !tlc_enumerable(s) {
         return Err(module_argument(op, "a finite enumerable set", s, b));
     }
-    s.normalized_members(b)
+    s.members(b)
 }
 
 /// BagUnion normalizes the outer set and returns a singleton's member verbatim
@@ -366,7 +366,7 @@ pub fn set_to_bag(set: &Value, b: Budget<'_>) -> R<Value> {
             b,
         ));
     }
-    let xs = set.normalized_members(b)?;
+    let xs = set.members(b)?;
     let ones = xs.iter().cloned().map(|k| (k, Value::Int(1)));
     fun_sorted(b.collect(ones)?, Dom::Listed, b)
 }

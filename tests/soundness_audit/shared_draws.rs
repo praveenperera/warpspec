@@ -8,17 +8,16 @@
 //! refused, is drawn from
 
 use crate::gen_error_class::{Answer, forced};
-use crate::support::{BACKENDS, Expect, Tlc, assert_every_run, assert_report, check, write_spec};
+use crate::support::{
+    BACKENDS, Expect, Tlc, assert_every_redrawn_run, assert_every_run, assert_report, check,
+    write_spec,
+};
 
 #[test]
 fn shared_sets_and_call_arguments_draw_once() {
     // the ASSUMEs, the constant definitions computed at startup and the constant-level
     // invariant each read the draw twice; TLC passes them all
-    assert_every_run(
-        "SharedDraw",
-        &[],
-        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
-    );
+    assert_every_redrawn_run("SharedDraw", &Expect::everywhere(Tlc::Passed((1, 2, 1))));
 }
 
 #[test]

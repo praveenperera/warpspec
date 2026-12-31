@@ -250,14 +250,6 @@ impl<T> Carried<T> {
         }
     }
 
-    /// The same value, also owing every obligation of `more`.
-    pub fn with_obligations(self, more: ObligationSet) -> Self {
-        Carried {
-            value: self.value,
-            obligations: self.obligations.union(more),
-        }
-    }
-
     /// The value, to read without giving it up.
     pub fn value(&self) -> &T {
         &self.value
@@ -281,14 +273,6 @@ impl<T> Carried<T> {
         Carried {
             value: f(self.value),
             obligations: self.obligations,
-        }
-    }
-
-    /// `f` of this value and `other`'s, owing what both owe, this one's first.
-    pub fn zip_with<U, V>(self, other: Carried<U>, f: impl FnOnce(T, U) -> V) -> Carried<V> {
-        Carried {
-            value: f(self.value, other.value),
-            obligations: self.obligations.union(other.obligations),
         }
     }
 

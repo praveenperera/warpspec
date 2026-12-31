@@ -2,6 +2,8 @@
 
 import io
 import json
+import re
+import tomllib
 import unittest
 import tempfile
 from pathlib import Path
@@ -60,13 +62,21 @@ class WindowsShards(unittest.TestCase):
             ci.main(["matrix"])
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         self.assertEqual([job["part"] for job in jobs],
-                         ["crates", "cli", "cache_eviction", "widen", "xtask",
+                         ["crates", "crates-gen", *["cli"] * 4, "cache_eviction", "widen", "xtask",
                           *["check"] * 8, *["tlc"] * 3])
+        cli = [job for job in jobs if job["part"] == "cli"]
+        self.assertEqual([job["shard"] for job in cli], ["1/4", "2/4", "3/4", "4/4"])
+        self.assertEqual([job["name"] for job in jobs if job["cache"] == "cli" and job["save"]],
+                         ["cli 1/4"])
+        for key in {job["cache"] for job in jobs}:
+            savers = [job["name"] for job in jobs if job["cache"] == key and job["save"]]
+            self.assertEqual(len(savers), 1, f"{key}: {savers}")
         suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen",
                   "cross_product", "upgrade", "cuda_matrix", "metal_matrix"]
         with patch.object(ci, "test_targets", return_value=suites), \
                 patch.object(ci, "cargo") as cargo:
-            ci.main(["run", "cli"])
+            with redirect_stderr(io.StringIO()):
+                ci.main(["run", "cli", "1/4"])
             cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
                                           "--test", "alias")
             for job, suites in [("widen", ["widen", "cross_product"]),
@@ -78,6 +88,70 @@ class WindowsShards(unittest.TestCase):
                 self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 2)
                 if job == "cache_eviction":
                     self.assertIn("--test-threads=1", calls[0].args)
+
+    def test_cli_shards_run_every_other_suite_once(self):
+        elsewhere = {"check", "tlc", "soundness_audit", "cache_eviction", "upgrade", "widen",
+                     "cross_product", "cuda_matrix", "metal_matrix"}
+        suites = sorted(p.stem for p in (ci.ROOT / "tests").glob("*.rs"))
+        recorded = set(ci.load_timings("cli"))
+        self.assertLessEqual(recorded, set(suites) - elsewhere)
+        suites = sorted([*suites, "a_new_suite"])
+        ran, bins = [], 0
+        with patch.object(ci, "test_targets", return_value=suites), \
+                patch.object(ci, "cargo") as cargo, redirect_stderr(io.StringIO()):
+            for k in range(1, 5):
+                cargo.reset_mock()
+                ci.main(["run", "cli", f"{k}/4"])
+                cargo.assert_called_once()
+                args = list(cargo.call_args.args)
+                self.assertIn("--test", args)
+                bins += args.count("--bins")
+                ran += [args[i + 1] for i, arg in enumerate(args) if arg == "--test"]
+            for shard in ([], ["5/4"], ["1/3"]):
+                with self.assertRaises(SystemExit):
+                    ci.main(["run", "cli", *shard])
+        self.assertEqual(sorted(ran), sorted(set(suites) - elsewhere))
+        self.assertEqual(bins, 1)
+
+    def test_crate_jobs_run_every_library_crate_once(self):
+        workspace = tomllib.loads((ci.ROOT / "Cargo.toml").read_text())["workspace"]
+        manifests = {m for pattern in workspace["members"]
+                     for m in ci.ROOT.glob(f"{pattern}/Cargo.toml")}
+        manifests -= {ci.ROOT / path / "Cargo.toml" for path in workspace.get("exclude", [])}
+        members = {tomllib.loads(m.read_text())["package"]["name"] for m in manifests}
+        members |= {"warpspec", "warpspec-new-crate"}
+        with redirect_stdout(io.StringIO()) as output:
+            ci.main(["matrix"])
+        jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
+        ran = []
+        for job in (job for job in jobs if job["cache"] == "crates"):
+            with patch.object(ci, "cargo") as cargo:
+                ci.main(["run", job["part"]])
+            cargo.assert_called_once()
+            args = list(cargo.call_args.args)
+            self.assertEqual(args[:2], ["test", "--locked"])
+            named = {flag: {args[i + 1] for i, arg in enumerate(args) if arg == flag}
+                     for flag in ("-p", "--exclude")}
+            self.assertLessEqual(named["-p"] | named["--exclude"], members)
+            self.assertNotEqual("--workspace" in args, bool(named["-p"]))
+            ran += named["-p"] or members - named["--exclude"]
+        self.assertEqual(sorted(ran), sorted(members - {"warpspec"}))
+        for groups in ({"a": ("warpspec-gen",), "b": ("warpspec-gen",)}, {"a": ("warpspec",)}):
+            with patch.object(ci, "CRATE_JOBS", groups), redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                ci.validate_groups()
+
+    def test_address_sanitizer_is_set_up_where_its_tests_run(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        step = workflow.split("- name: Ensure Clang can link AddressSanitizer\n")[1]
+        self.assertEqual(step.splitlines()[0].strip(), "if: matrix.part == 'crates'")
+        elsewhere = {crate for group in ci.CRATE_JOBS.values() for crate in group}
+        users = {tomllib.loads((path / "Cargo.toml").read_text())["package"]["name"]
+                 for path in (ci.ROOT / "crates").iterdir()
+                 for source in (path / "tests").rglob("*.rs")
+                 if "-fsanitize=" in source.read_text()}
+        self.assertIn("warpspec-lir", users)
+        self.assertEqual(users & elsewhere, set())
 
     def test_full_matrix_runs_the_six_planned_shards_once(self):
         core, *jobs = self.matrix()
@@ -123,6 +197,19 @@ class WindowsShards(unittest.TestCase):
             source = (ci.ROOT / "tests" / f"{suite}.rs").read_text()
             self.assertNotRegex(source, r"(?m)^\s*(?:fn|mod)\s+\w*metal\w*\b", suite)
         self.assertIn("matrix.part == 'metal' && needs.choose-runner.outputs.macos", mac)
+
+    def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("cargo test --locked -p warpspec-metal --lib -- --skip metal\n", workflow)
+        self.assertIn("cargo test --locked -p warpspec-metal --lib\n", workflow)
+        opens = []
+        for path in sorted((ci.ROOT / "crates/metal/src").rglob("*.rs")):
+            for test in path.read_text().split("#[test]\n")[1:]:
+                body = test.split("\n    }\n")[0]
+                if "Gpu::new()" in body:
+                    opens.append(re.search(r"fn (\w+)", body)[1])
+        self.assertIn("metal_clears_every_piece", opens)
+        self.assertEqual([name for name in opens if "metal" not in name], [])
 
     def test_macos_runs_every_eligible_tlc_test_once(self):
         names = list("abcdefg")
@@ -287,6 +374,14 @@ class TimingWeightedShards(unittest.TestCase):
             ]
             process.return_value.wait.return_value = 0
             ci.run_exact("soundness_audit", ["a::case"], 1, [])
+
+    def test_soundness_audit_has_no_ignored_tests(self):
+        ignored = []
+        pattern = re.compile(r"#\[(?:cfg_attr\([^]]*,\s*)?ignore\b")
+        for path in sorted((ci.ROOT / "tests/soundness_audit").rglob("*.rs")):
+            if pattern.search(path.read_text()):
+                ignored.append(path.relative_to(ci.ROOT).as_posix())
+        self.assertEqual(ignored, [])
 
 
     def test_lpt_isolates_heavy_tests_and_covers_all_once(self):

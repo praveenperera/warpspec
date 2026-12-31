@@ -10,6 +10,7 @@
 #[path = "support/harness.rs"]
 mod harness;
 
+use std::path::Path;
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -40,6 +41,17 @@ fn cold(name: &str, env: &[(&str, &str)]) -> Output {
 
 fn outcome(v: &Value) -> &str {
     v["tier0"]["outcome"].as_str().unwrap_or("none")
+}
+
+/// How many native code images the code cache under `dir` holds
+fn code_images(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir.join("v1/code")) else {
+        return 0;
+    };
+    entries
+        .map(|entry| entry.expect("a cache entry").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "wscode"))
+        .count()
 }
 
 /// Checks that the interpreter gave the answer of a check [`tier0`] bounds: it finished, or the
@@ -1953,19 +1965,21 @@ fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
 #[test]
 fn a_warm_check_never_skips_tier0_where_the_tiers_disagreed() {
     let dir = tempfile::tempdir().expect("a cache directory");
-    let check = |spec: &str, backend: &str| {
+    let check_in = |dir: &Path, spec: &str, backend: &str, env: &[(&str, &str)]| {
         let spec = format!("crates/interp/tests/specs/{spec}.tla");
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args(["check", &spec, "--cpu", "--json", "--cpu-backend", backend])
             .arg("--cache-dir")
-            .arg(dir.path())
+            .arg(dir)
             .env_remove("WARPSPEC_TIER0")
             .env_remove("WARPSPEC_CACHE_DIR")
+            .envs(env.iter().copied())
             .current_dir(harness::repo())
             .output()
             .expect("run warpspec");
         (out.status.code(), json(&out))
     };
+    let check = |spec: &str, backend: &str| check_in(dir.path(), spec, backend, &[]);
     // TLC sorts {x, s} and stops (exit 75 on the initial state, 76 on the next), which every
     // check on one cache keeps, cold and warm
     for (spec, exit) in [("SortFalsePass", 75), ("SortFalsePassLate", 76)] {
@@ -1982,26 +1996,43 @@ fn a_warm_check_never_skips_tier0_where_the_tiers_disagreed() {
     let (code, v) = check("FiniteDisagrees", "auto");
     assert_eq!(code, Some(12), "FiniteDisagrees auto: {v}");
     assert_eq!(v["violation"]["property"], "Inv", "FiniteDisagrees: {v}");
-    // tier 0 stops as unsettled on FilterCapUnsettled, so the default backend stops without a
-    // verdict; neither a second check nor a compiled record an explicit backend leaves in the
-    // cache lets a warm check publish an answer
-    let unsettled = |at: &str, (code, v): (Option<i32>, Value), expect_declined: bool| {
+    // tier 0 and the JIT both stop as unsettled on FilterCapUnsettled, so no check of it gives
+    // an answer, whichever engine it takes
+    let unsettled = |at: &str, (code, v): (Option<i32>, Value)| {
         assert_eq!(code, Some(1), "{at}: {v}");
         assert_eq!(v["result"], "stopped", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "runner", "{at}: {v}");
         assert_eq!(v["error"]["reason"], "unsettled", "{at}: {v}");
-        assert!(v["violation"].is_null(), "{at}: {v}");
-        assert!(v["trace"].is_null(), "{at}: {v}");
-        if expect_declined {
-            assert_eq!(outcome(&v), "declined", "{at}: {v}");
+        for part in ["stats", "violation", "trace", "stopped_bfs", "compiled_bfs"] {
+            assert!(v[part].is_null(), "{part}: {at}: {v}");
         }
+        outcome(&v).to_owned()
     };
-    unsettled("cold", check("FilterCapUnsettled", "auto"), true);
-    unsettled("again", check("FilterCapUnsettled", "auto"), true);
-    let (code, v) = check("FilterCapUnsettled", "jit");
-    assert_eq!(code, Some(1), "jit: {v}");
-    assert_eq!(v["error"]["reason"], "unsettled", "jit: {v}");
-    unsettled("after jit", check("FilterCapUnsettled", "auto"), false);
+    // a cold check that waits for the probe stops on its finding before it builds native code,
+    // so it leaves no image and the next check asks tier 0 again
+    let settled = tempfile::tempdir().expect("a cache directory");
+    let waits = |backend: &str| {
+        let wait = [("WARPSPEC_TIER0_MAX_MS", "600000")];
+        check_in(settled.path(), "FilterCapUnsettled", backend, &wait)
+    };
+    for at in ["cold", "again"] {
+        assert_eq!(unsettled(at, waits("auto")), "declined", "{at}");
+        assert_eq!(code_images(settled.path()), 0, "{at}");
+    }
+    // an image makes the next check warm: it gives the probe up at once, the image stops as
+    // unsettled, and so does the check's own interpreter run, which `tier0` does not name
+    assert_eq!(unsettled("jit", waits("jit")), "none");
+    assert_eq!(code_images(settled.path()), 1);
+    assert_eq!(unsettled("after jit", waits("auto")), "none");
+    // with the default head start the build can end before the probe does and leave an image, so
+    // timing decides which engine stops each check, but never whether it stops
+    for round in 0..3 {
+        let raced = tempfile::tempdir().expect("a cache directory");
+        for at in ["cold", "again"] {
+            let found = check_in(raced.path(), "FilterCapUnsettled", "auto", &[]);
+            unsettled(&format!("raced {at} {round}"), found);
+        }
+    }
 }
 
 #[test]

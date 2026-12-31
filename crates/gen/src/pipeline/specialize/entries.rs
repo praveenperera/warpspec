@@ -40,6 +40,26 @@ pub(super) enum RawEntries {
     Unknown,
 }
 
+/// What a conditional learns of the entries of the set one of its arms yields
+struct ArmEntries {
+    raw: RawEntries,
+    repeats: Repeats,
+    most: Option<u64>,
+    reduces: bool,
+    func: FuncKind,
+}
+
+impl ArmEntries {
+    /// An arm that always fails gives the conditional nothing
+    const FAILS: Self = Self {
+        raw: RawEntries::Distinct,
+        repeats: Repeats::None,
+        most: Some(0),
+        reduces: true,
+        func: FuncKind::NotFunction,
+    };
+}
+
 impl From<CoreVal> for Evaluated {
     fn from(value: CoreVal) -> Self {
         Self::new(value, RawEntries::Unknown)
@@ -74,10 +94,19 @@ impl Evaluated {
     }
 
     /// The set enumeration TLC converts this value to, whose entries are the ones it has now
-    /// where it is one already and `as_listed`, and otherwise may have lost their repeats
+    /// where it is one already and `as_listed`, and otherwise may have lost their repeats. A
+    /// set TLC holds lazily is listed into it, which repeats a member only where the listing
+    /// does
     pub(super) fn converted(mut self, as_listed: bool) -> Self {
         if !self.reduces {
-            self.raw = RawEntries::Unknown;
+            self.raw = match self.raw {
+                RawEntries::Distinct => RawEntries::Distinct,
+                RawEntries::Listed(_)
+                | RawEntries::Exact(..)
+                | RawEntries::FewRepeats(_)
+                | RawEntries::Bounded(_)
+                | RawEntries::Unknown => RawEntries::Unknown,
+            };
         } else if !as_listed {
             self.raw = match self.repeats() {
                 Repeats::None => RawEntries::Distinct,
@@ -278,43 +307,43 @@ impl<'a> Spec<'a> {
             Some(false) => return no(self),
             None => {}
         }
-        // Only constants can leave an arm without their own join temporary.
-        let outside = |s: &mut Self, v: Evaluated| -> R<_> {
-            let (repeats, most) = (v.repeats(), v.upper(s));
-            let raw = match v.raw {
-                RawEntries::Listed(items) => RawEntries::Exact(s.int(items.len())?, repeats),
-                RawEntries::Exact(CoreVal::Dynamic(..), _) => RawEntries::Unknown,
-                other => other,
-            };
-            Ok((v.value, (raw, repeats, most, v.reduces, v.func)))
-        };
-        // an arm that always fails gives the conditional nothing
-        let nothing = (
-            RawEntries::Distinct,
-            Repeats::None,
-            Some(0),
-            true,
-            FuncKind::NotFunction,
-        );
-        let (mut a, mut b) = (nothing.clone(), nothing);
+        let mut arms = [ArmEntries::FAILS, ArmEntries::FAILS];
+        let [a, b] = &mut arms;
         let value = self.cond(
             cond.clone(),
-            |s| {
-                let x = yes(s)?;
-                let (v, raw) = outside(s, x)?;
-                a = raw;
-                Ok(v)
-            },
-            |s| {
-                let x = no(s)?;
-                let (v, raw) = outside(s, x)?;
-                b = raw;
-                Ok(v)
-            },
+            |s| yes(s).and_then(|v| s.leave_arm(v, a)),
+            |s| no(s).and_then(|v| s.leave_arm(v, b)),
         )?;
-        let ((a, few_a, most_a, reduces_a, func_a), (b, few_b, most_b, reduces_b, func_b)) = (a, b);
-        let most = most_a.zip(most_b).map(|(x, y)| x.max(y));
-        let raw = match (a, b, few_a.max(few_b)) {
+        self.join_entries(cond, value, arms)
+    }
+
+    /// The value of `v`, an arm's, with what the conditional learns of its entries in `kept`
+    fn leave_arm(&mut self, v: Evaluated, kept: &mut ArmEntries) -> R<CoreVal> {
+        let (repeats, most) = (v.repeats(), v.upper(self));
+        // only constants can leave an arm without their own join temporary
+        let raw = match v.raw {
+            RawEntries::Listed(items) => RawEntries::Exact(self.int(items.len())?, repeats),
+            RawEntries::Exact(CoreVal::Dynamic(..), _) => RawEntries::Unknown,
+            other => other,
+        };
+        *kept = ArmEntries {
+            raw,
+            repeats,
+            most,
+            reduces: v.reduces,
+            func: v.func,
+        };
+        Ok(v.value)
+    }
+
+    fn join_entries(
+        &mut self,
+        cond: CoreVal,
+        value: CoreVal,
+        [a, b]: [ArmEntries; 2],
+    ) -> R<Evaluated> {
+        let most = a.most.zip(b.most).map(|(x, y)| x.max(y));
+        let raw = match (a.raw, b.raw, a.repeats.max(b.repeats)) {
             (RawEntries::Distinct, RawEntries::Distinct, _) => RawEntries::Distinct,
             (RawEntries::Exact(x, _), RawEntries::Exact(y, _), repeats) => {
                 RawEntries::Exact(self.select(cond, x, y)?, repeats)
@@ -325,8 +354,8 @@ impl<'a> Spec<'a> {
         Ok(Evaluated {
             value,
             raw,
-            reduces: reduces_a && reduces_b,
-            func: func_a.join(func_b),
+            reduces: a.reduces && b.reduces,
+            func: a.func.join(b.func),
         })
     }
 

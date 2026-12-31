@@ -1319,7 +1319,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     /// the existing table; when 4x exceeds capacity and 2x fits, it steps down cleanly to 2x;
     /// and `run_plain` caps `max_slots` and finishes with exact counts in both cases
     #[test]
-    fn grow_table_falls_back_on_capacity_and_steps_down_from_4x_to_2x() {
+    fn metal_grow_table_falls_back_on_capacity_and_steps_down_from_4x_to_2x() {
         let gpu = Gpu::new().expect("a Metal device");
         let model = ring16();
         let meta = model.meta();

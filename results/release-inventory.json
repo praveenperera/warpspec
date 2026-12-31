@@ -1,9 +1,12 @@
 {
   "cross_product": [
+    "dfid_and_seeded_simulation_reach_the_recorded_violation",
     "every_rep_and_backend_has_a_cell_test",
+    "four_workers_keep_the_recorded_first_failure",
     "interned_on_auto_cold",
     "interned_on_jit",
     "interned_on_rustc",
+    "interpreter_workers_check_the_level_in_each_init_window",
     "lasso_validator_rejects_malformed_and_unfair_lassos",
     "nullable_on_auto_cold",
     "nullable_on_jit",
@@ -97,76 +100,76 @@
     ],
     "linux": [
       {
-        "passed": 88,
-        "tests_sha256": "997cb87fb4dd17ee7feffb77909430d7a54986bac12344486f64a592845677db"
+        "passed": 105,
+        "tests_sha256": "89ea07f90111619207604fb189a1c1ee768c906bc5480835e7aa21f492cbec1e"
       },
       {
-        "passed": 88,
-        "tests_sha256": "4b97ca48940f9dcf63f76f28de91843c670972ff90b5a2fbec0580a15459dca1"
+        "passed": 105,
+        "tests_sha256": "e9c7f3b707813969ae7a6abed67e0b1b25e8fcfd631a3af1b41c663fec2b1f41"
       },
       {
-        "passed": 88,
-        "tests_sha256": "f06cf3a6cc950b1f4db4ccc8b7fd7a84e330e74ced92741891110a3dacdcd3ce"
+        "passed": 105,
+        "tests_sha256": "290da8489c426ea4aa0f48d728aa0136e6f3410d75892ca30e4de950beb06e0f"
       },
       {
-        "passed": 88,
-        "tests_sha256": "1e780d1fddc3150df90ad6fd3eca87bfb95d32325798eb0d43ee9355b3018adc"
+        "passed": 105,
+        "tests_sha256": "f0d5484ad8b2441b02460d48d7baf949403744e4ec618a410ef8b28412218451"
       },
       {
-        "passed": 88,
-        "tests_sha256": "83f28dab48c87f11bf596025fb20af738fef9337f0620ef0acdc1ed06aa00cb0"
+        "passed": 105,
+        "tests_sha256": "92021da443efb24f70c06f61a02d7f28ce66c346f370b1702882bccb8acc4d3c"
       },
       {
-        "passed": 88,
-        "tests_sha256": "a512a5ee7ce6a3a88ddebf5586072d8d14c9ad2d0f5f3100a305f5ce2082a10b"
+        "passed": 104,
+        "tests_sha256": "15fd456772a20bf3deb7ed7599cc5f967d9c44c972ca0c383a5c10cc8f10c699"
       },
       {
-        "passed": 88,
-        "tests_sha256": "69ae6752d0d4f41a85088f70352d6110257e8db44de2331255d86140434caa63"
+        "passed": 104,
+        "tests_sha256": "f90add473d7872c0d7e609d40fac400a103d6093ebb716a8e4a38693e1b18c53"
       },
       {
-        "passed": 87,
-        "tests_sha256": "58355276d45dc42fc3c04a7044817156365f73ae76413f0c731a5795a84b25f7"
+        "passed": 104,
+        "tests_sha256": "1b29030d8574effafe4220c33cc9da7534654c4abfc1ef077cdae54153430858"
       },
       {
-        "passed": 87,
-        "tests_sha256": "064f7a710ebf88430a1e6cd8f275baa91a5c977ff8b5bf2d85aae1f022907cca"
+        "passed": 104,
+        "tests_sha256": "b224b7871f12d014a0f29339a3225abd6ba03a36ce4cdcc3417e8ef1d5d77a56"
       },
       {
-        "passed": 87,
-        "tests_sha256": "a4bf31463994710e2ed48ba84cc35532da4f9385a7adecec15940d0aba50cab6"
+        "passed": 104,
+        "tests_sha256": "00214cf76ad7239406a9834e28e62df28034951a1d792785254890fde21978f2"
       },
       {
-        "passed": 87,
-        "tests_sha256": "f031d767e1bee73fbb168c154ac88e79e89083da3fec8b5b35a1d90994631258"
+        "passed": 104,
+        "tests_sha256": "a02438739d067bb185fe24835f815efca0730630716ba0e6629b7322c18103e5"
       },
       {
-        "passed": 87,
-        "tests_sha256": "40de0641808223a437d1b3dada75ee735002e72ba5a4e40eec59b733d3d8abaf"
+        "passed": 104,
+        "tests_sha256": "8156f8264e39b1ceb5252a8e1f2d08c93863e233bfe732e759c3db58850b2ed8"
       },
       {
-        "passed": 87,
-        "tests_sha256": "c9cfb0d4ce068f88fc9233b5ee7cd242b4e4eded4255625a4be25210dd385054"
+        "passed": 104,
+        "tests_sha256": "605476222869807504ce1eaa16f5798852e3ae17130717e11e3c0992821fccac"
       },
       {
-        "passed": 87,
-        "tests_sha256": "d4eb6966a41c4daabf4d8ebe6076b47d6bbc83eec0007c93a10c8cc12573b255"
+        "passed": 104,
+        "tests_sha256": "e06d27455316e87ec438d33dbf184e8e18aff6e71e7bd42f0926186cfb7311cd"
       },
       {
-        "passed": 87,
-        "tests_sha256": "d3cfbfe298f1ac234bb50eff50b3324cd6c4bcb27a847a3f58a481b98d0503c8"
+        "passed": 104,
+        "tests_sha256": "3ba61a3988d5c310791fb3947b4685bab481afee2aae321d3422f403b1b49311"
       },
       {
-        "passed": 87,
-        "tests_sha256": "99d868932ea84501ac7903dae569b426667ca38b2c0a08bd0297007f260612f8"
+        "passed": 104,
+        "tests_sha256": "109d251cd590d763cab1809b69bdc0453d459c9703a9cfefa04a5602d66fc5f8"
       },
       {
-        "passed": 87,
-        "tests_sha256": "8ee19b5efb7fe47a3b147fff9bc8986217202705eaea4bfe651f2222eb9def9f"
+        "passed": 104,
+        "tests_sha256": "236b198f35a83da05494c6e4bed1ce486fd4f0545b5da2bbe963758499d6a398"
       },
       {
-        "passed": 87,
-        "tests_sha256": "eff42de256ecd5d710f5417d793d396ce3df19053ea58724b2f4b507b585c6bb"
+        "passed": 104,
+        "tests_sha256": "a44ead528d1616b8d50ead9cf48cc3b1643fe64112c92940c2d066a716137136"
       }
     ]
   }

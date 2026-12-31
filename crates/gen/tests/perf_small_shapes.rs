@@ -1387,7 +1387,7 @@ View == <<m, t>>
             assert_eq!(tlc.exit, 0);
             (tlc.distinct, tlc.generated, tlc.depth)
         } else {
-            (108, 1261, 4)
+            (108, 1261, 5)
         };
         let case = Case::new("ViewMixedMap", body, cfg);
         case.with_input(parity::CPU, |input| {

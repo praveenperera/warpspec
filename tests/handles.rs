@@ -437,6 +437,33 @@ fn wait_until(
     }
 }
 
+/// Whether `parent` has started a checkpointing runner, the only child it starts with SIGTERM
+/// blocked. `parent` passes signals on by then, while the SIGTERM handler it installs at startup
+/// ends it
+#[cfg(target_os = "linux")]
+fn runner_holds_sigterm(parent: i32) -> bool {
+    let term_bit = 1u64 << (libc::SIGTERM - 1);
+    let Ok(threads) = fs::read_dir(format!("/proc/{parent}/task")) else {
+        return false;
+    };
+    threads
+        .flatten()
+        .filter_map(|thread| fs::read_to_string(thread.path().join("children")).ok())
+        .flat_map(|pids| {
+            pids.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter_map(|pid| fs::read_to_string(format!("/proc/{pid}/status")).ok())
+        .filter_map(|status| {
+            let blocked = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigBlk:\t"))?;
+            u64::from_str_radix(blocked.trim(), 16).ok()
+        })
+        .any(|blocked| blocked & term_bit != 0)
+}
+
 #[cfg(unix)]
 #[test]
 fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
@@ -566,8 +593,8 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         assert_eq!(resumed["trace"], expected["trace"]);
     }
 
-    // end-to-end early SIGTERM delivery once the parent installs its handler; the unit test in
-    // runner::pause::tests proves deterministic delivery before child handler installation
+    // end-to-end early SIGTERM delivery once the parent passes signals on to its runner; the unit
+    // test in runner::pause::tests proves deterministic delivery before child handler installation
     #[cfg(target_os = "linux")]
     {
         let ck_dir = tempfile::tempdir().unwrap();
@@ -585,22 +612,11 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
                 .unwrap(),
         );
         let pid = i32::try_from(child.as_mut().id()).unwrap();
-        let status_path = format!("/proc/{pid}/status");
-        let term_bit = 1u64 << (libc::SIGTERM - 1);
         if let Err(err) = wait_until(
             &mut child,
             Duration::from_secs(60),
-            "parent SIGTERM handler",
-            || {
-                fs::read_to_string(&status_path)
-                    .ok()
-                    .and_then(|text| {
-                        text.lines()
-                            .find_map(|line| line.strip_prefix("SigCgt:\t"))
-                            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
-                    })
-                    .is_some_and(|mask| (mask & term_bit) != 0)
-            },
+            "a runner holding SIGTERM",
+            || runner_holds_sigterm(pid) || ck_dir.path().join("lock").exists(),
         ) {
             panic!("{err}");
         }

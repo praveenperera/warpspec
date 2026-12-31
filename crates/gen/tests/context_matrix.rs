@@ -2073,14 +2073,14 @@ fn known_master_bug_set_error_class_and_refusal_parity() {
     const EXPECTED_DECLINED: &[(&str, Decline)] = &[
         ("ViewMerge_BigUnionNonSetWrongType", Decline::Interned),
         ("ViewMerge_BigUnionWrongType", Decline::Interned),
+        ("ViewMerge_SetCupWrongType", Decline::Interned),
+        ("ViewMerge_SubsetWrongType", Decline::Interned),
     ];
     const EXPECTED_STOPPED: &[&str] = &[
         "InNextPrimed_BigUnionNonSetWrongType",
         "InNextPrimed_BigUnionWrongType",
         "PrunedConstraint_BigUnionNonSetWrongType",
         "PrunedConstraint_BigUnionWrongType",
-        "ViewMerge_SetCupWrongType",
-        "ViewMerge_SubsetWrongType",
     ];
     on_checker_stack(|| {
         let mut stats = MatrixStats::default();

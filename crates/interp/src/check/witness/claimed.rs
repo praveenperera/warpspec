@@ -245,6 +245,17 @@ impl Evidence for Claimed {
         matches!(self.0.claim.request().search, claim::Search::Dfid { .. })
     }
 
+    fn feeds_graph(&self) -> R<bool> {
+        Ok(match self.0.terminal()? {
+            Terminal::Init(_) => true,
+            Terminal::Pass(_)
+            | Terminal::Expansion { .. }
+            | Terminal::TemporalNext { .. }
+            | Terminal::SafetyTemporal { .. }
+            | Terminal::Cycle { .. } => false,
+        })
+    }
+
     fn begin_row(&mut self, parent: u32) -> R<()> {
         self.0.begin_row(parent)
     }

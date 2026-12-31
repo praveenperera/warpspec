@@ -181,7 +181,7 @@ pub trait LazyEval {
             ));
         }
         let mut items = Vec::new();
-        for (i, key) in domain.normalized_members(b)?.iter().enumerate() {
+        for (i, key) in domain.members(b)?.iter().enumerate() {
             if !matches!(key, Value::Int(n) if *n > 0 && usize::try_from(*n).ok() == i.checked_add(1))
             {
                 return Ok(None);
@@ -240,7 +240,6 @@ pub struct Budget<'a> {
     pub max_set_size: u64,
     size_check: SizeCheck,
     comparison: Comparison,
-    listed: ListedSets,
     sources: ValueSources,
     /// What the check may hold in memory, which a large value is admitted against
     memory: Option<&'a Gate>,
@@ -288,15 +287,6 @@ enum Comparison {
     Storage,
 }
 
-/// How the caller holds the members of a listed set
-#[derive(Clone, Copy)]
-enum ListedSets {
-    /// Sorted in TLC's order, as the evaluator builds them
-    Tlc,
-    /// Sorted by `Ord`, as the generator holds its constants, so TLC's sort has yet to run
-    Storage,
-}
-
 #[derive(Clone, Copy)]
 enum SizeCheck {
     Evaluation,
@@ -323,13 +313,6 @@ impl<'a> Budget<'a> {
         self
     }
 
-    /// Refuse in-place normalization of any unnormalized insertion-order value whose order is
-    /// observable, keeping static staging pure and path-independent
-    pub fn immutable_order(mut self) -> Self {
-        self.immutable_order = true;
-        self
-    }
-
     pub(crate) fn with_mutable_order(mut self) -> Self {
         self.immutable_order = false;
         self
@@ -341,7 +324,6 @@ impl<'a> Budget<'a> {
             integers,
             size_check: SizeCheck::Evaluation,
             comparison: Comparison::Tlc,
-            listed: ListedSets::Tlc,
             sources: ValueSources::Tracked,
             cutoff: None,
             ticks: None,
@@ -397,23 +379,6 @@ impl<'a> Budget<'a> {
         }
     }
 
-    /// For a caller that holds each listed set sorted by `Ord` rather than in TLC's order:
-    /// every set comparison first sorts both sets as TLC's `SetEnumValue.normalize` does,
-    /// which may stop where two members do not compare
-    pub fn with_storage_sets(mut self) -> Self {
-        self.listed = ListedSets::Storage;
-        self
-    }
-
-    /// The members of the listed set `xs` in TLC's order, sorted as TLC normalizes it where
-    /// the caller holds them by `Ord` (see `storage_set_order`)
-    pub fn normalized_set(self, xs: &Items<Value>) -> R<Items<Value>> {
-        match self.listed {
-            ListedSets::Tlc => Ok(xs.clone()),
-            ListedSets::Storage => self.items(storage_set_order(xs, self)?),
-        }
-    }
-
     fn compare_function(self, v: &Value) -> R<()> {
         match self.comparison {
             Comparison::Tlc => v.normalize_order_in(self),
@@ -449,14 +414,6 @@ impl<'a> Budget<'a> {
         self.eval.ok_or_else(|| {
             Fault::unsupported("evaluating an opaque lazy value outside the interpreter")
         })
-    }
-
-    /// Apply a memory limit without changing the integer policy
-    pub fn with_memory(self, memory: &'a Gate) -> Self {
-        Budget {
-            memory: Some(memory),
-            ..self
-        }
     }
 
     #[inline]
@@ -740,11 +697,6 @@ impl<T> Items<T> {
         b.entries(entries, self.order().copied())
     }
 
-    /// Whether the trace supplied the order of these entries after normalization
-    pub fn has_observed_order(&self) -> bool {
-        self.order().is_observed()
-    }
-
     /// No entries
     pub fn empty() -> Self {
         Items(List::from(Vec::new()))
@@ -1020,14 +972,6 @@ impl LazySet {
         let mut value = Self::new(set);
         Rc::get_mut(&mut value.0).expect("new description").order = Some(order);
         value
-    }
-
-    /// Rebuild a description in the same comparison domain
-    pub fn described_like(&self, set: Lazy) -> Self {
-        match &self.0.order {
-            Some(order) => Self::staged(set, order.clone()),
-            None => Self::new(set),
-        }
     }
 
     /// Source status used when TLC catches a fault on this object
@@ -1663,27 +1607,6 @@ impl Value {
         fun_sorted(kv, dom, budget)
     }
 
-    /// A merged graph must support comparisons in both directions before binary search
-    pub fn merged_function(entries: Vec<(Value, Value)>, budget: Budget<'_>) -> R<Value> {
-        for pair in entries.windows(2) {
-            budget.tick()?;
-            let [(a, _), (b, _)] = pair else {
-                unreachable!()
-            };
-            // TLC can defer normalization. A lazy key may fail to compare to a
-            // model value even when the model value compares to it successfully
-            let check = || {
-                if cmp(a, b, budget)? == Ordering::Less && cmp(b, a, budget)? == Ordering::Greater {
-                    Ok(())
-                } else {
-                    Err(Fault::unsupported("inconsistent function key order"))
-                }
-            };
-            unsorted(check(), "a merged function's keys")?;
-        }
-        fun_sorted(entries, Dom::Listed, budget)
-    }
-
     /// A record from its fields, in any order and distinct
     pub fn rec(fs: Vec<(Atom, Value)>, budget: Budget<'_>) -> R<Value> {
         Self::rec_with_form(fs, RecordForm::Record, budget)
@@ -1736,11 +1659,6 @@ impl Value {
     /// [`Value::members`] for an operand of the operation a receiver is running
     fn to_set_enum(&self, budget: Budget<'_>) -> Raised<Items<Value>> {
         Ok(self.members(budget)?)
-    }
-
-    /// TLC's elements(NORMALIZED) calls toSetEnum directly, outside a sourced value operation
-    pub fn normalized_members(&self, budget: Budget<'_>) -> R<Items<Value>> {
-        self.members_inner(budget, Listing::Normalized)
     }
 
     /// The members of a set for lazy iteration (`.elements()` in TLC), which does not grow a
@@ -2535,158 +2453,6 @@ fn lists_interval(v: &Value, a: i64, b: i64) -> bool {
     }
 }
 
-/// Whether TLC's sort of the set `xs`, held sorted by `Ord` in an insertion order the caller
-/// no longer has, stops on two members it cannot compare: refuses where that order decides
-/// (see `storage_set_order`)
-pub fn storage_sort_stops(xs: &[Value], b: Budget<'_>) -> R<bool> {
-    match storage_set_order(xs, b) {
-        Ok(_) => Ok(false),
-        Err(f) if f.is_tlc_error() => Ok(true),
-        Err(f) => Err(f),
-    }
-}
-
-/// TLC's normalization of a set held sorted by `Ord`, whose insertion order, which TLC's sort
-/// starts from, is unknown: an answer only where every insertion order gives it. Members
-/// that each compare in both directions alike sort the same way from any order; a pair that
-/// neither direction compares stops every sort, since only an untyped model value compares
-/// with both and so could lie between them; anything else refuses
-fn storage_set_order(xs: &[Value], b: Budget<'_>) -> R<Vec<Value>> {
-    let scalar = |k: fn(&Value) -> bool| xs.iter().all(k);
-    if scalar(|x| matches!(x, Value::Int(_)))
-        || scalar(|x| matches!(x, Value::Bool(_)))
-        || scalar(|x| matches!(x, Value::Str(_)))
-    {
-        return b.collect(xs.iter().cloned());
-    }
-    let settle = |r: R<Ordering>| match r {
-        Ok(o) => Ok(Some(o)),
-        Err(f) if f.is_tlc_error() => Ok(None),
-        Err(f) => Err(f),
-    };
-    let depends = || {
-        let members: Vec<String> = xs.iter().map(ToString::to_string).collect();
-        Fault::unsupported(format!(
-            "TLC's sort of {{{}}} depends on the order it holds its members in",
-            members.join(", ")
-        ))
-    };
-    // members of one structure compare alike both ways, as do records of different field
-    // names, so only pairs across other groups are asked
-    let mut groups: Vec<(Option<Sig>, Vec<&Value>)> = Vec::new();
-    for x in xs {
-        b.tick()?;
-        let sig = Sig::of(x);
-        match groups.iter_mut().find(|(s, _)| sig.is_some() && *s == sig) {
-            Some((_, members)) => members.push(x),
-            None => groups.push((sig, vec![x])),
-        }
-    }
-    let cmp_b = b.for_storage();
-    let mut clash = None;
-    for (i, (s, xs)) in groups.iter().enumerate() {
-        for (t, ys) in &groups[i + 1..] {
-            if let (Some(Sig::Rec(f)), Some(Sig::Rec(g))) = (s, t)
-                && !f.iter().map(|(n, _)| n).eq(g.iter().map(|(n, _)| n))
-            {
-                continue;
-            }
-            for x in xs {
-                for y in ys {
-                    b.tick()?;
-                    match (settle(cmp(x, y, cmp_b))?, settle(cmp(y, x, cmp_b))?) {
-                        (Some(o), Some(r)) if o == r.reverse() => {}
-                        (None, None) => {
-                            clash.get_or_insert((*x, *y));
-                        }
-                        _ => return Err(depends()),
-                    }
-                }
-            }
-        }
-    }
-    if let Some((x, y)) = clash {
-        if xs.iter().any(holds_untyped_model) {
-            return Err(depends());
-        }
-        // the pair raises TLC's own error, which neither direction escapes
-        return Err(cmp(x, y, cmp_b).err().unwrap_or_else(depends));
-    }
-    let mut members = b.collect(xs.iter().cloned())?;
-    try_sort_by(&mut members, b, |x, y| cmp(x, y, cmp_b))?;
-    members.dedup_by(|x, y| matches!(cmp(x, y, cmp_b), Ok(Ordering::Equal)));
-    Ok(members)
-}
-
-/// The structure of a value whose comparison with any value of the same structure succeeds
-/// in both directions alike: scalars of one kind, tuples of one length, records of one set of
-/// field names, and non-empty sets, each over parts of one structure
-#[derive(PartialEq)]
-enum Sig {
-    Int,
-    Bool,
-    Str,
-    Tuple(Vec<Sig>),
-    Rec(Vec<(Atom, Sig)>),
-    Set(Box<Sig>),
-}
-
-impl Sig {
-    fn of(v: &Value) -> Option<Self> {
-        Some(match v {
-            Value::Int(_) => Self::Int,
-            Value::Bool(_) => Self::Bool,
-            Value::Str(_) => Self::Str,
-            Value::Seq(xs, _) => Self::Tuple(xs.iter().map(Self::of).collect::<Option<_>>()?),
-            Value::Rec(fs, _) => Self::Rec(
-                fs.iter()
-                    .map(|(n, x)| Some((n.clone(), Self::of(x)?)))
-                    .collect::<Option<_>>()?,
-            ),
-            Value::Set(xs) => {
-                let first = Self::of(xs.iter().next()?)?;
-                if !xs
-                    .iter()
-                    .skip(1)
-                    .all(|x| Self::of(x).as_ref() == Some(&first))
-                {
-                    return None;
-                }
-                Self::Set(Box::new(first))
-            }
-            _ => return None,
-        })
-    }
-}
-
-/// Whether `v` may hold an untyped model value, which compares with every value
-fn holds_untyped_model(v: &Value) -> bool {
-    match v {
-        Value::Model(_) => untyped_model(v),
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) => false,
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_untyped_model),
-        Value::Rec(fs, _) => fs.iter().any(|(_, x)| holds_untyped_model(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .any(|(k, x)| holds_untyped_model(k) || holds_untyped_model(x)),
-        Value::Lazy(l) => match &**l {
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
-            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => {
-                holds_untyped_model(s)
-            }
-            Lazy::FunSet(d, r) | Lazy::Cup(d, r, _) | Lazy::Cap(d, r) | Lazy::Diff(d, r) => {
-                holds_untyped_model(d) || holds_untyped_model(r)
-            }
-            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| holds_untyped_model(s)),
-            Lazy::Product(ss) => ss.iter().any(holds_untyped_model),
-            Lazy::Unreduced(xs, ..) => xs.iter().any(holds_untyped_model),
-            Lazy::Held(xs, s) => xs.iter().any(holds_untyped_model) || holds_untyped_model(s),
-            Lazy::Any | Lazy::Filter(_) | Lazy::FailedFilter(..) => true,
-        },
-        Value::LazyFun(_) => true,
-    }
-}
-
 /// Whether `a` and `b` are equal as TLC's `equals` finds them, the same where TLC cannot
 /// compare them being unequal
 pub fn same(a: &Value, b: &Value, budget: Budget<'_>) -> bool {
@@ -2999,13 +2765,10 @@ fn received_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<Ordering> {
         (Value::Model(m), _) if model_type(m).is_none() => Ok(Ordering::Less),
         (_, Value::Model(m)) if model_type(m).is_none() => Ok(Ordering::Greater),
         // TLC's `SetEnumValue.compareTo` sorts both sets before sizing them
-        (Value::Set(x), Value::Set(y)) => {
-            let (x, y) = (budget.normalized_set(x)?, budget.normalized_set(y)?);
-            match x.len().cmp(&y.len()) {
-                Ordering::Equal => Ok(cmp_list(&x, &y, budget)?),
-                o => Ok(o),
-            }
-        }
+        (Value::Set(x), Value::Set(y)) => match x.len().cmp(&y.len()) {
+            Ordering::Equal => Ok(cmp_list(x, y, budget)?),
+            o => Ok(o),
+        },
         // TLC's IntervalValue.compareTo sizes both intervals, which stops it past 2^31 - 1
         // members, then orders them by size and then by their lower bounds, empty ones equal
         (Value::Lazy(x), Value::Lazy(y))
@@ -3196,7 +2959,6 @@ fn received_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
         // every pair of members, even of one set compared with itself, whose members can
         // still fail to compare
         (Value::Set(x), Value::Set(y)) => {
-            let (x, y) = (&budget.normalized_set(x)?, &budget.normalized_set(y)?);
             if x.len() != y.len() {
                 return Ok(false);
             }
@@ -5686,7 +5448,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         Lazy::Subset(s) => {
             // `SubsetValue.size` and `elementsNormalized` list the base with `toSetEnum`
             let base = if check_bound {
-                s.normalized_members(budget)?
+                s.members(budget)?
             } else {
                 s.members_for_enum(budget)?
             };
@@ -5702,7 +5464,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             // `SetOfFcnsValue$Enumerator` lists the domain with `toSetEnum` and walks the range's
             // elements(), repeats included, once per key
             let dom = if check_bound {
-                d.normalized_members(budget)?
+                d.members(budget)?
             } else {
                 d.members_for_enum(budget)?
             };
@@ -6110,7 +5872,7 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
             check_enumerator_init(b, budget)
         }
         // `SubsetValue$Enumerator.<init>` calls `this.set.toSetEnum()` and `normalize()`
-        Lazy::Subset(s) => s.normalized_members(budget).map(drop),
+        Lazy::Subset(s) => s.members(budget).map(drop),
         // `UnionValue$Enumerator.<init>` initializes `set.elements()`, pulls its first member
         // with `nextElement()`, and initializes that member's enumerator
         Lazy::Union(s) => {
@@ -6179,7 +5941,7 @@ fn funset_domain_len(dom: &Value, budget: Budget<'_>) -> R<u64> {
     if matches!(dom, Value::Lazy(l) if matches!(**l, Lazy::Interval(..))) {
         return tlc_size(dom, budget);
     }
-    Ok(dom.normalized_members(budget)?.len() as u64)
+    Ok(dom.members(budget)?.len() as u64)
 }
 
 /// Whether no later `nextElement()` or `reset()` of `set`'s open enumerator can raise an error
@@ -6265,7 +6027,7 @@ fn has_second_member(set: &Value, budget: Budget<'_>) -> R<bool> {
         Value::Set(xs) => Ok(xs.len() > 1),
         Value::Lazy(l) => match &**l {
             Lazy::Interval(lo, hi) => Ok(lo < hi),
-            Lazy::Subset(base) => Ok(!base.normalized_members(budget)?.is_empty()),
+            Lazy::Subset(base) => Ok(!base.members(budget)?.is_empty()),
             Lazy::Unreduced(xs, Walk::Sorted, _) => Ok(xs.len() > 1),
             Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => {
                 Ok(set.members_for_enum(budget)?.len() > 1)
@@ -6447,7 +6209,7 @@ fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
                 has_element_after_init(b, budget)
             }
             Lazy::Subset(s) => {
-                s.normalized_members(budget)?;
+                s.members(budget)?;
                 Ok(true)
             }
             Lazy::Union(inner) => {
@@ -6556,7 +6318,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 first_element_of(b, budget)
             }
             Lazy::Subset(s) => {
-                s.normalized_members(budget)?;
+                s.members(budget)?;
                 Ok(Some(Value::empty_set()))
             }
             Lazy::Union(inner) => {
@@ -6575,7 +6337,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 if !has_element_after_init(v, budget)? {
                     return Ok(None);
                 }
-                let ds = dom.normalized_members(budget)?;
+                let ds = dom.members(budget)?;
                 if ds.is_empty() {
                     return Ok(Some(fun_sorted(Vec::new(), Dom::of(dom), budget)?));
                 }
@@ -7295,10 +7057,122 @@ fn interval_within(p: i64, q: i64, s: &Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::function::{DomainOrder, LINEAR_SEARCH_THRESHOLD};
     use crate::order::fingerprinted;
     use warpspec_sema::Interner;
 
     const B: Budget<'static> = Budget::TLC32_TEST;
+
+    /// [`B`] under the memory limit `gate` keeps
+    fn limited(gate: &Gate) -> Budget<'_> {
+        Budget {
+            memory: Some(gate),
+            ..B
+        }
+    }
+
+    /// Immutable-order budgets allow normalizing canonical small containers and refuse observable
+    /// insertion-order mutations without modifying any container in place
+    #[test]
+    fn immutable_order_refuses_observable_normalization() {
+        let imm = Budget {
+            immutable_order: true,
+            ..B
+        };
+        let i = Interner::default();
+        let rec = Value::rec(vec![(i.atom("a"), Value::Int(1))], B).unwrap();
+        let empty_tup = Value::tuple(Items::small(vec![]));
+        let empty_int = Value::fun(vec![], Dom::Interval, B).unwrap();
+
+        // small functions and records already in canonical order stay normalized from construction
+        let canonical_fun = Value::insertion_function(
+            vec![
+                (Value::Int(1), Value::Int(10)),
+                (Value::Int(2), Value::Int(20)),
+            ],
+            B,
+        )
+        .unwrap();
+        assert_eq!(
+            canonical_fun.fcn_spec().unwrap().order,
+            DomainOrder::Normalized
+        );
+        canonical_fun.domain(imm).unwrap();
+        let canonical_rec = Value::insertion_record(
+            vec![(i.atom("a"), Value::Int(1)), (i.atom("b"), Value::Int(2))],
+            B,
+        )
+        .unwrap();
+        canonical_rec.force(imm).unwrap();
+
+        // an out-of-order function can still be applied in insertion order, but refuses normalization
+        let f = Value::insertion_function(
+            vec![(rec, Value::Int(1)), (empty_tup.clone(), Value::Int(2))],
+            B,
+        )
+        .unwrap();
+        assert_eq!(f.fcn_spec().unwrap().order, DomainOrder::Insertion);
+        assert_eq!(f.select_slot(&empty_tup, imm).unwrap(), Some(0));
+        assert!(f.select_slot(&empty_int, imm).unwrap_err().is_tlc_error());
+        assert!(f.domain(imm).unwrap_err().is_refusal());
+        assert!(f.force(imm).unwrap_err().is_refusal());
+        // refusing normalization leaves the function unnormalized for later reads
+        assert_eq!(f.fcn_spec().unwrap().order, DomainOrder::Insertion);
+        assert!(f.select_slot(&empty_int, imm).unwrap_err().is_tlc_error());
+
+        // printing a plain copy deep-copies the function without mutating the original, whereas
+        // printing a set containing it refuses because SetEnumValue.deepCopy shares the set
+        f.with_print_copy(imm, |copy, _| {
+            assert_eq!(copy.fcn_spec().unwrap().order, DomainOrder::Normalized);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(f.fcn_spec().unwrap().order, DomainOrder::Insertion);
+        let wrapped = Value::Set(Items::small(vec![f.clone()]));
+        assert!(
+            wrapped
+                .with_print_copy(imm, |_, _| Ok(()))
+                .unwrap_err()
+                .is_refusal()
+        );
+
+        // a canonical-order function at the binary-search threshold still changes lookup strategy
+        // on normalization, so immutable_order refuses it too
+        let wide = Value::insertion_function(
+            (0..LINEAR_SEARCH_THRESHOLD as i64)
+                .map(|k| (Value::Int(k), Value::Int(k)))
+                .collect(),
+            B,
+        )
+        .unwrap();
+        assert_eq!(wide.fcn_spec().unwrap().order, DomainOrder::Insertion);
+        assert!(wide.domain(imm).unwrap_err().is_refusal());
+
+        // an out-of-order record refuses normalization under immutable_order without mutating
+        let r = Value::insertion_record(
+            vec![(i.atom("b"), Value::Int(1)), (i.atom("a"), Value::Int(2))],
+            B,
+        )
+        .unwrap();
+        assert!(r.force(imm).unwrap_err().is_refusal());
+        assert_eq!(r.to_tla_string(imm).unwrap(), "[b |-> 1, a |-> 2]");
+    }
+
+    #[test]
+    fn json_obeys_the_value_memory_budget() {
+        let i = Interner::default();
+        let gate = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), 32);
+        let v = Value::Str(i.atom(&"x".repeat(128)));
+        assert!(matches!(
+            crate::formats::to_json(&v, limited(&gate)),
+            Err(Fault::Unsupported(_))
+        ));
+        let gate = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), 32);
+        assert!(matches!(
+            crate::formats::json_file_value("[1,2,3,4,5]", "input", &i, limited(&gate)),
+            Err(Fault::Unsupported(_))
+        ));
+    }
 
     #[test]
     fn diagnostics_distinguish_set_operators_and_opaque_values() {
@@ -7498,7 +7372,7 @@ mod tests {
         let nested = lazy(Lazy::cup(cup.clone(), Value::empty_set()));
         let union = lazy(Lazy::Union(Value::set_sorted(Items::small(vec![filter]))));
         for set in [cup, nested, union] {
-            assert_eq!(set.normalized_members(B).err(), Some(fault.to_fault()));
+            assert_eq!(set.members(B).err(), Some(fault.to_fault()));
             assert_eq!(set.members_for_enum(B).err(), Some(fault.to_fault()));
             assert_eq!(tlc_size(&set, B), Err(Fault::Sourced("division".into())));
         }
@@ -7799,7 +7673,7 @@ mod tests {
     #[test]
     fn budget_with_memory_charges_aggregate_value_allocations() {
         let gate = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), 100);
-        let budget = Budget::TLC32_TEST.with_memory(&gate);
+        let budget = limited(&gate);
         let v1 = budget.vec::<u8>(64).expect("first 64-byte vec fits in 100");
         assert!(v1.capacity() >= 64);
         assert!(
@@ -7812,14 +7686,14 @@ mod tests {
         // overflowing layouts without panicking.
         let header = List::<u8>::allocation_bytes(0).unwrap();
         let gate2 = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), header + 16);
-        let budget2 = Budget::TLC32_TEST.with_memory(&gate2);
+        let budget2 = limited(&gate2);
         let _empty = budget2.items::<u8>(Vec::new()).expect("one header fits");
         assert!(
             budget2.items::<u8>(Vec::new()).is_err(),
             "second List header must exceed cap"
         );
         let gate3 = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), 128);
-        let budget3 = Budget::TLC32_TEST.with_memory(&gate3);
+        let budget3 = limited(&gate3);
         assert!(
             budget3
                 .items_from(usize::MAX, std::iter::repeat_n(0u64, usize::MAX))

@@ -19,7 +19,7 @@ use crate::evaluation_order::{self, assert_declined};
 use crate::harness::AUTO_COLD;
 use crate::support::{
     Expect, Tlc, Verdict, arg, assert_every_run, assert_verdict_past, check, check_all_modes,
-    check_fixture_with, check_modes, write_spec,
+    check_fixture_with, check_modes, tlc, write_spec,
 };
 
 const ALL_BACKENDS: [&str; 4] = [AUTO_COLD, "jit", "rustc", "interp"];
@@ -34,6 +34,9 @@ pub(crate) const EVERY_BACKEND: [&str; 4] = ["jit", "rustc", AUTO_COLD, "interp"
 pub(crate) enum Decline {
     /// It prints, sets a register or writes a file as the search runs
     Effects,
+    /// TLC's output reports events of the search, such as prints, registers or temporal checks,
+    /// which `warpspec tlc` takes from the interpreter alone
+    Transcript,
     /// It calls TLCSet where the search evaluates no action
     RegisterOutsideWalk,
     /// The compiler has no plan for the ToString operator
@@ -50,6 +53,9 @@ impl Decline {
     fn message(self) -> String {
         match self {
             Self::Effects => "the compilation is granted no effects".to_string(),
+            Self::Transcript => {
+                "TLC's output for temporal properties, prints, registers, host reads and random draws requires the interpreter".to_string()
+            }
             Self::RegisterOutsideWalk => {
                 "TLCSet in an invariant, a PROPERTY or the VIEW".to_string()
             }
@@ -86,7 +92,12 @@ impl Decline {
     pub(crate) fn assert_tlc(self, at: &str, code: Option<i32>, text: &str) {
         assert_eq!(code, Some(1), "{at}: {text}");
         assert!(text.contains(&self.message()), "{at}: {self:?}: {text}");
-        for part in ["states generated", "is violated", "State 1:"] {
+        for part in [
+            "states generated",
+            "No error has been found",
+            "is violated",
+            "State 1:",
+        ] {
             assert!(!text.contains(part), "{at}: {part}: {text}");
         }
     }
@@ -197,6 +208,21 @@ impl<'a> Answer<'a> {
 /// Whether a test names `backend` as a compiled search, which never falls back
 pub(crate) fn forced(backend: &str) -> bool {
     matches!(backend, "jit" | "rustc")
+}
+
+/// The exit code and output of [`tlc`] on a model whose TLC output reports events of the search,
+/// or `None` where `backend` names a compiled search, asserted to decline it with no answer
+pub(crate) fn transcript(
+    dir: &std::path::Path,
+    backend: &str,
+    args: &[&str],
+) -> Option<(Option<i32>, String)> {
+    let (code, text) = tlc(dir, backend, args);
+    if forced(backend) {
+        Decline::Transcript.assert_tlc(&format!("{backend} {args:?}"), code, &text);
+        return None;
+    }
+    Some((code, text))
 }
 
 /// Whether `at`, a run as [`check_every_mode`] names it, is a compiled search asked for by name

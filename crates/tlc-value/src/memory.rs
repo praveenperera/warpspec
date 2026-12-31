@@ -158,12 +158,6 @@ impl Gate {
         g
     }
 
-    /// Whether this gate enforces any memory limit or byte cap.
-    #[inline]
-    pub fn is_bounded(&self) -> bool {
-        self.limit != MemoryLimit::default() || self.byte_cap.is_some()
-    }
-
     /// Why the check stopped short of the memory it may hold, if it did.
     pub fn stopped(&self) -> Option<String> {
         self.stopped.borrow().clone()

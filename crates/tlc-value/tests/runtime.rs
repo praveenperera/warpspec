@@ -166,7 +166,7 @@ fn snapshots_and_normalized_identity_are_distinct() {
                     .unwrap();
             entries.push((rec, Int(99)));
         }
-        let f = Value::Fun(Items::normalized_graph(entries, B).unwrap(), Dom::Listed);
+        let f = Value::on_normalized_domain(entries, Dom::Listed, B).unwrap();
         let last = Int(tuples - 1);
         assert_eq!(f.apply(&tuple(vec![last.clone()]), B).unwrap(), Some(last));
     }
@@ -416,26 +416,11 @@ fn pure_java_conversions() {
     assert_eq!(Bitwise::And(3, 6).eval(), Int(2));
     assert_eq!(Bitwise::Or(3, 6).eval(), Int(7));
     assert_eq!(Bitwise::Xor(3, 6).eval(), Int(5));
-    let i = Interner::default();
-    let name = Value::Str(i.atom("a"));
-    assert_eq!(
-        tlc_ext::model_value(&name, B).unwrap(),
-        Value::Model(i.atom("a"))
-    );
-    assert!(
-        tlc_ext::assert_error("expected", Err(Fault::eval("expected")))
-            .unwrap_err()
-            .is_refusal()
-    );
     assert!(tlc_ext::ValueFp64::new(usize::MAX).is_err());
-    let columns = tuple(vec![name]);
+    let i = Interner::default();
+    let row = Value::rec(vec![(i.atom("a"), Value::Str(i.atom("test")))], B).unwrap();
     assert_eq!(
-        formats::csv_read(&columns, ",", None, &i, B).unwrap(),
-        Value::empty_seq()
-    );
-    let rows = formats::csv_read(&columns, ",", Some("test\r\n"), &i, B).unwrap();
-    assert_eq!(
-        formats::csv_write_record(&rows.apply(&Int(1), B).unwrap().unwrap(), ",", true, B).unwrap(),
+        formats::csv_write_record(&row, ",", true, B).unwrap(),
         format!("a{NEWLINE}\"test\"{NEWLINE}")
     );
     assert_eq!(
@@ -508,14 +493,6 @@ fn subset_and_sequence_listings_preserve_order_and_remove_duplicates() {
     let short = stdlib::remove_first(&xs, &Int(1), B).unwrap();
     assert!(stdlib::is_prefix(&short, &xs, B).unwrap());
     assert_eq!(stdlib::anti_function(&xs, B).unwrap(), graph(&[(1, 1)]));
-    let states = set(vec![
-        tuple(vec![Int(2), Int(11)]),
-        tuple(vec![Int(1), Int(12)]),
-    ]);
-    assert_eq!(
-        tlc_ext::to_trace(&states, B).unwrap(),
-        tuple(vec![Int(12), Int(11)])
-    );
 }
 
 #[test]
@@ -573,7 +550,6 @@ fn module_errors_preserve_printing_faults_and_overflow() {
         bags::bag_cup(&tuple(vec![union.clone()]), &bags::empty_bag(), B),
         Err(Fault::Eval(_) | Fault::Sourced(_))
     ));
-    let i = Interner::default();
     for v in [&Int(1), &union] {
         for f in [
             bags::bag_in(&Int(1), v, B).unwrap_err(),
@@ -589,9 +565,6 @@ fn module_errors_preserve_printing_faults_and_overflow() {
             formats::nd_json_file_text(v, B).unwrap_err(),
             formats::csv_write("%s", v, B).unwrap_err(),
             formats::csv_write_record(v, ",", true, B).unwrap_err(),
-            formats::csv_read(v, ",", None, &i, B).unwrap_err(),
-            tlc_ext::model_value(v, B).unwrap_err(),
-            tlc_ext::to_trace(v, B).unwrap_err(),
         ];
         for f in faults {
             if v == &Int(1) {
@@ -921,29 +894,27 @@ fn svg_requires_record_elements_but_file_operators_convert_functions() {
         r#"[{"a":1}]"#
     );
     assert_eq!(
-        formats::svg_elem(&root, b).unwrap(),
+        formats::svg_elem_made(&root, b, &|_| ()).unwrap(),
         "<g id='g'><y id='y'></y><x id='x'></x></g>"
     );
     assert_eq!(keys(&children), [Int(2), Int(1)]);
     let function = Value::insertion_function(root.snapshot(b).unwrap().unwrap(), b).unwrap();
     for v in [function, handle(2)] {
-        assert!(matches!(formats::svg_elem(&v, b), Err(Fault::Eval(_))));
+        assert!(matches!(
+            formats::svg_elem_made(&v, b, &|_| ()),
+            Err(Fault::Eval(_))
+        ));
     }
 }
 
 #[test]
 fn empty_records_convert_without_losing_their_class() {
-    let i = Interner::default();
     let e = Value::insertion_record(Vec::new(), B).unwrap();
     assert_eq!(formats::json_file_text(&e, B).unwrap(), "{}");
     assert_eq!(formats::nd_json_file_text(&e, B).unwrap(), "");
     assert_eq!(
         formats::csv_write("empty", &e, B).unwrap(),
         format!("empty{NEWLINE}")
-    );
-    assert_eq!(
-        formats::csv_read(&e, ",", None, &i, B).unwrap(),
-        Value::empty_seq()
     );
     assert!(!stdlib::contains_in_seq(&e, &Int(1), B).unwrap());
     let one = set(vec![Int(1)]);
@@ -972,27 +943,18 @@ fn file_records_preserve_order_until_csv_deep_normalizes_nested_values() {
         formats::csv_write_record(&outer, ";", true, B).unwrap(),
         format!("a;b{NEWLINE}0;[a |-> 2, b |-> 1]{NEWLINE}")
     );
-    let read = |cols| formats::csv_read(&tuple(cols), ",", Some("1,2"), &i, B);
-    let rows = read(vec![s("b"), s("a")]).unwrap();
-    assert_eq!(
-        formats::to_json(&rows, B).unwrap(),
-        r#"[{"b":"1","a":"2"}]"#
-    );
-    assert!(matches!(
-        read(vec![s("a"), s("a")]),
-        Err(Fault::Unsupported(_))
-    ));
     // TLC's rows share one array of names, so normalizing the first sorts the second's
     // names under its values: TLC reads `Rows[2].a` as the file's `b` column
-    let two = |cols| formats::csv_read(&tuple(cols), ",", Some("x,y\nu,v"), &i, B);
+    let (a, b) = (i.atom("a"), i.atom("b"));
     assert!(matches!(
-        two(vec![s("b"), s("a")]),
+        formats::csv_names_shared(&[b.clone(), a.clone()], 2),
         Err(Fault::Unsupported(m)) if m.contains("sharing one array of names")
     ));
     assert_eq!(
-        formats::to_json(&two(vec![s("a"), s("b")]).unwrap(), B).unwrap(),
-        r#"[{"a":"x","b":"y"},{"a":"u","b":"v"}]"#
+        formats::csv_names_shared(&[b.clone(), a.clone()], 1),
+        Ok(())
     );
+    assert_eq!(formats::csv_names_shared(&[a, b], 2), Ok(()));
     let attrs = formats::json_file_value(r#"{"b":"1","a":"2"}"#, "attrs", &i, B).unwrap();
     let root = Value::rec(
         vec![
@@ -1004,7 +966,10 @@ fn file_records_preserve_order_until_csv_deep_normalizes_nested_values() {
         B,
     )
     .unwrap();
-    assert_eq!(formats::svg_elem(&root, B).unwrap(), "<g b='1' a='2'></g>");
+    assert_eq!(
+        formats::svg_elem_made(&root, B, &|_| ()).unwrap(),
+        "<g b='1' a='2'></g>"
+    );
     assert_eq!(attrs.normalization(), Normalization::Insertion);
 }
 
@@ -1106,28 +1071,6 @@ fn canonical_storage_never_publishes_comparison_side_effects() {
 }
 
 #[test]
-fn json_obeys_the_value_memory_budget() {
-    use warpspec_tlc_value::{Gate, MemoryLimit};
-    let i = Interner::default();
-    let gate = Gate::with_byte_cap(MemoryLimit::default(), 32);
-    let v = Value::Str(i.atom(&"x".repeat(128)));
-    assert!(matches!(
-        formats::to_json(&v, Budget::TLC32_TEST.with_memory(&gate)),
-        Err(Fault::Unsupported(_))
-    ));
-    let gate = Gate::with_byte_cap(MemoryLimit::default(), 32);
-    assert!(matches!(
-        formats::json_file_value(
-            "[1,2,3,4,5]",
-            "input",
-            &i,
-            Budget::TLC32_TEST.with_memory(&gate)
-        ),
-        Err(Fault::Unsupported(_))
-    ));
-}
-
-#[test]
 fn module_errors_use_tlc_argument_and_membership_messages() {
     let i = Interner::default();
     let r = Value::rec(vec![(i.atom("a"), Int(1))], B).unwrap();
@@ -1214,10 +1157,10 @@ fn svg_points_preserve_field_order_and_children_fail_before_text() {
         .unwrap()
     };
     assert!(
-        matches!(formats::svg_elem(&elem(interval, Value::empty_seq()), B),Err(Fault::Eval(m)) if m.contains("attributes"))
+        matches!(formats::svg_elem_made(&elem(interval, Value::empty_seq()), B, &|_| ()),Err(Fault::Eval(m)) if m.contains("attributes"))
     );
     assert!(
-        matches!(formats::svg_elem(&elem(Value::empty_seq(), tuple(vec![Int(1)])), B),Err(Fault::Eval(m)) if m.contains("element must be a record"))
+        matches!(formats::svg_elem_made(&elem(Value::empty_seq(), tuple(vec![Int(1)])), B, &|_| ()),Err(Fault::Eval(m)) if m.contains("element must be a record"))
     );
 }
 
@@ -1390,13 +1333,6 @@ fn java_override_failures_distinguish_casts_from_null_dereferences() {
         Err(Fault::Eval(m) | Fault::Sourced(m)) if m.contains("SequencesExt.longestCommonPrefix") && m.ends_with("Attempted to enumerate UNION(s), but some element of s is nonenumerable.")
     ));
     assert!(
-        matches!(formats::csv_read(&one,",",Some("1\n"),&i,B),Err(Fault::Eval(m)) if m.contains("IntValue cannot be cast to class tlc2.value.impl.StringValue"))
-    );
-    assert_eq!(
-        formats::csv_read(&one, ",", None, &i, B).unwrap(),
-        Value::empty_seq()
-    );
-    assert!(
         matches!(cmp(&lazy(Lazy::Nat),&lazy(Lazy::Any),B), Err(Fault::Module(m)) if m == "Attempted to compare Nat with the value\nANY")
     );
 }
@@ -1547,29 +1483,6 @@ fn duplicate_keys_cannot_hide_behind_incomparable_keys() {
 }
 
 #[test]
-fn assert_error_requires_verified_operation_text() {
-    use warpspec_value::integer::{Division, power};
-    let division = Division::Quotient.eval(1, 0).unwrap_err();
-    let text = r"The second argument of \div is 0.";
-    assert!(tlc_ext::assert_error(text, Err(division.clone())).unwrap());
-    assert!(!tlc_ext::assert_error("Division by zero", Err(division)).unwrap());
-    assert!(tlc_ext::assert_error("0^0 is undefined.", power(0, 0).map(Int)).unwrap());
-    assert!(!tlc_ext::assert_error("expected", Ok(Int(1))).unwrap());
-    for f in [
-        Fault::module(text),
-        Fault::eval("expected"),
-        formats::svg_elem(&Int(1), B).unwrap_err(),
-        Fault::unsupported("no result"),
-    ] {
-        assert!(
-            tlc_ext::assert_error(f.message(), Err(f.clone()))
-                .unwrap_err()
-                .is_refusal()
-        );
-    }
-}
-
-#[test]
 fn module_argument_diagnostics_retain_tlc_operator_names() {
     let three = Int(3);
     for (error, expected) in [
@@ -1678,7 +1591,7 @@ fn fingerprint_checks_interval_size_before_iteration() {
     let fp = tlc_ext::ValueFp64::new(0).unwrap();
     let interval = lazy(Lazy::Interval(0, i32::MAX.into()));
     assert!(
-        matches!(fp.tlc_fp(&interval,B), Err(Fault::Eval(m)) if m == "Size of interval value exceeds the maximum representable size (32bits): 0..2147483647.")
+        matches!(fp.fingerprint(&interval, B), Err(Fault::Eval(m)) if m == "Size of interval value exceeds the maximum representable size (32bits): 0..2147483647.")
     );
 }
 
@@ -1986,7 +1899,6 @@ fn file_operators_check_tuple_domains_before_materialization() {
     let f = Value::LazyFun(LazyFunId(4));
     for fault in [
         formats::csv_write("%s", &f, b).unwrap_err(),
-        formats::csv_read(&f, ",", None, &Interner::default(), b).unwrap_err(),
         formats::json_file_text(&f, b).unwrap_err(),
         formats::nd_json_file_text(&f, b).unwrap_err(),
     ] {

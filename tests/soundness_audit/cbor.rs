@@ -1,8 +1,8 @@
 //! CommunityModules CBOR decoding across CPU engines and storage modes
-use crate::gen_error_class::{Answer, Decline, assert_verdict_declined, forced_run};
-use crate::support::{
-    BACKENDS, Verdict, assert_verdict_past, check_all_modes, check_modes, tlc, write_spec,
+use crate::gen_error_class::{
+    Answer, Decline, EVERY_BACKEND, assert_verdict_declined, forced_run, transcript,
 };
+use crate::support::{Verdict, assert_verdict_past, check_all_modes, check_modes, write_spec};
 use serde_json::Value;
 
 /// TLC rejects the first incomparable pair while checking the initial invariant, and names no
@@ -43,8 +43,11 @@ Inv == Cardinality(FromCBOR(<<217,1,2,139,0,1,2,3,4,5,6,7,8,9,10>>)) = x + 11
 ",
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
-    for backend in BACKENDS {
-        let (code, text) = tlc(dir.path(), backend, &["-maxSetSize", "10", "M"]);
+    for backend in EVERY_BACKEND {
+        let Some((code, text)) = transcript(dir.path(), backend, &["-maxSetSize", "10", "M"])
+        else {
+            continue;
+        };
         assert_eq!(code, Some(0), "{backend}: {text}");
         assert!(
             text.contains("2 states generated, 1 distinct states found"),

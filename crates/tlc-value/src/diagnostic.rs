@@ -42,7 +42,6 @@ pub(crate) enum Method {
     IsFiniteSet,
     LongestCommonPrefix,
     Cardinality,
-    CsvRead,
     SetToSeq,
     IsPrefix,
     ChiSquare,
@@ -75,11 +74,6 @@ impl Method {
                 const R: &str = "tlc2.value.impl.RecordValue";
                 return format!(
                     "{V} tlc2.overrides.SVG.pointOnLine({R},{R},tlc2.value.impl.IntValue) throws java.lang.Exception"
-                );
-            }
-            Self::CsvRead => {
-                return format!(
-                    "{V} tlc2.overrides.CSV.read({V},tlc2.value.impl.StringValue,tlc2.value.impl.StringValue) throws java.io.IOException"
                 );
             }
         };
@@ -144,11 +138,7 @@ impl Method {
 
     pub(crate) fn cast(self, v: &Value) -> Fault {
         let from = Self::class(v);
-        let to = if matches!(self, Self::CsvRead) {
-            "tlc2.value.impl.StringValue"
-        } else {
-            "tlc2.value.impl.IntValue"
-        };
+        let to = "tlc2.value.impl.IntValue";
         self.core(&format!("class {from} cannot be cast to class {to} ({from} and {to} are in unnamed module of loader 'app')"))
     }
 }

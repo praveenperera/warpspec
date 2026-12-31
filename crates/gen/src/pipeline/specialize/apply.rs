@@ -413,12 +413,16 @@ impl<'a> Spec<'a> {
         f: impl FnOnce(&mut Self, &'a Expr, &Env<'a>) -> R<T>,
     ) -> R<T> {
         let (body, inner) = self.call_frame(c, args, env)?;
-        let plan = match c {
+        let plan = self.recursion_plan(c);
+        self.recurse(plan, body, &inner, st, f)
+    }
+
+    fn recursion_plan(&self, c: &Callable<'a>) -> Option<RecursionPlan> {
+        match c {
             Callable::Global(op) => self.facts.recursion.op(*op),
             Callable::Let(def, _) => self.facts.recursion.local(def),
             Callable::Lambda(..) => None,
-        };
-        self.recurse(plan, body, &inner, st, f)
+        }
     }
 
     fn recurse<T>(
@@ -432,14 +436,17 @@ impl<'a> Spec<'a> {
         let Some(plan) = plan else {
             return self.unfold(|s| f(s, body, env));
         };
-        let left = self.next_level(plan, body.id(), env, st)?;
-        self.levels.push(Level {
-            body: body.id(),
-            left,
-        });
+        self.enter_level(plan, body.id(), env, st)?;
         let r = self.unfold(|s| f(s, body, env));
         self.levels.pop();
         r
+    }
+
+    /// Counts the call that enters the body `id` with the arguments in `env`
+    fn enter_level(&mut self, plan: RecursionPlan, id: ExprId, env: &Env<'a>, st: &St) -> R<()> {
+        let left = self.next_level(plan, id, env, st)?;
+        self.levels.push(Level { body: id, left });
+        Ok(())
     }
 
     /// How many more calls the body `id` may make, entered now with the arguments in `env`

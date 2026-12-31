@@ -864,6 +864,11 @@ pub(super) trait Evidence: Sized {
     /// Whether the claimed search deepened iteratively
     fn deepened(&self) -> bool;
 
+    /// Whether the run feeds the state dump and coverage as it goes. A claimed search's
+    /// history gives them instead, but holds nothing of one that stopped in Init, which the
+    /// run repeats whole
+    fn feeds_graph(&self) -> R<bool>;
+
     /// Goes on to the next expanded state, kept state `parent`
     fn begin_row(&mut self, parent: u32) -> R<()>;
 
@@ -956,6 +961,11 @@ impl Evidence for Live {
     #[inline]
     fn deepened(&self) -> bool {
         false
+    }
+
+    #[inline]
+    fn feeds_graph(&self) -> R<bool> {
+        Ok(true)
     }
 
     #[inline]
