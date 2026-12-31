@@ -263,11 +263,7 @@ impl<'a> Gen<'a> {
             self.add_token(&sb);
         } else if num_unchanged == 1 {
             let u = c.unchanged();
-            if jlen(&u) > 5 {
-                self.add_token(&format!("{}/\\ UNCHANGED {u}", nspaces(col)));
-            } else {
-                self.add_token(&format!("{}/\\ {u}' = {u}", nspaces(col)));
-            }
+            self.add_token(&format!("{}/\\ {}", nspaces(col), single_unchanged(&u)));
         } else if ast.stmts.len() == 1 {
             // a single conjunct needs no `/\`, so drop it and move the lines under it left
             for i in def_start_line..self.tlacode.len() {
@@ -514,8 +510,9 @@ impl<'a> Gen<'a> {
             self.gen_stmt(stmt, &mut c_then, context, &sb, here + 3)?;
             sb = format!("{}/\\ ", nspaces(here));
         }
-        let mut line_unc_then = self.tlacode.len();
-        self.add_one_line(&sb);
+        let then_prefix = sb;
+        self.end_line();
+        let then_end = self.tlacode.len();
         sb = format!("{}ELSE ", nspaces(here - jlen("THEN ")));
         here = jlen(&sb);
         if ast.else_.is_empty() {
@@ -529,54 +526,10 @@ impl<'a> Gen<'a> {
                 sb = format!("{}/\\ ", nspaces(here));
             }
         }
-        let num_else = c_else.num_unchanged_rel(&c_then);
-        if num_else > 1 {
-            let unc_else = c_else.unchanged_rel_wrapped(
-                &c_then,
-                self.wrap_column - jlen(&sb) - jlen("UNCHANGED << "),
-            );
-            sb.push_str("UNCHANGED << ");
-            let cc = jlen(&sb);
-            sb.push_str(&unc_else[0]);
-            for u in &unc_else[1..] {
-                self.add_one_line(&sb);
-                sb = format!("{}{u}", nspaces(cc));
-            }
-            sb.push_str(" >>");
-            self.add_token(&sb);
-            self.end_line();
-        } else if num_else == 1 {
-            sb.push_str(&single_unchanged(&c_else.unchanged_rel(&c_then)));
-            self.add_token(&sb);
-            self.end_line();
-        }
-        // the THEN clause's UNCHANGED replaces the line left for it
-        if line_unc_then >= self.tlacode.len() {
-            return Err(PcalError::bug(
-                "ArrayIndexOutOfBoundsException: GenIf lost the THEN clause's UNCHANGED line",
-            ));
-        }
-        sb = self.tlacode.remove(line_unc_then);
-        let num_then = c_then.num_unchanged_rel(&c_else);
-        if num_then > 1 {
-            let unc_then = c_then.unchanged_rel_wrapped(
-                &c_else,
-                self.wrap_column - jlen(&sb) - jlen("UNCHANGED << "),
-            );
-            sb.push_str("UNCHANGED << ");
-            let cc = jlen(&sb);
-            sb.push_str(&unc_then[0]);
-            for u in &unc_then[1..] {
-                self.tlacode.insert(line_unc_then, sb);
-                line_unc_then += 1;
-                sb = format!("{}{u}", nspaces(cc));
-            }
-            sb.push_str(" >>");
-            self.tlacode.insert(line_unc_then, sb);
-        } else if num_then == 1 {
-            sb.push_str(&single_unchanged(&c_then.unchanged_rel(&c_else)));
-            self.tlacode.insert(line_unc_then, sb);
-        }
+        let otherwise = c_else.branch_lines(&c_then, sb, self.wrap_column);
+        self.tlacode.extend(otherwise);
+        let then = c_then.branch_lines(&c_else, then_prefix, self.wrap_column);
+        self.tlacode.splice(then_end..then_end, then);
         c.merge(&c_then);
         c.merge(&c_else);
         Ok(())
@@ -591,8 +544,7 @@ impl<'a> Gen<'a> {
         prefix: &str,
     ) -> PcalResult<()> {
         let mut all_c = c.clone();
-        let mut c_ors = Vec::with_capacity(ast.ors.len());
-        let mut uc_locs = Vec::with_capacity(ast.ors.len());
+        let mut branches = Vec::with_capacity(ast.ors.len());
         let mut sb = prefix.to_string();
         let prefix_indent = jlen(&sb);
         sb.push_str("\\/ ");
@@ -608,25 +560,19 @@ impl<'a> Gen<'a> {
                 sb = format!("{}/\\ ", nspaces(here));
             }
             all_c.merge(&c_c);
-            c_ors.push(c_c);
-            uc_locs.push(self.tlacode.len());
-            self.add_one_line("Replace by UNCHANGED");
+            self.end_line();
+            branches.push((self.tlacode.len(), c_c));
         }
-        for i in (0..ast.ors.len()).rev() {
-            self.tlacode.remove(uc_locs[i]);
-            let num_unchanged = c_ors[i].num_unchanged_rel(&all_c);
-            let not_changed = c_ors[i].unchanged_rel(&all_c);
-            if num_unchanged > 1 {
-                self.tlacode.insert(
-                    uc_locs[i],
-                    format!("{}/\\ UNCHANGED <<{not_changed}>>", nspaces(here)),
-                );
-            } else if num_unchanged == 1 {
-                self.tlacode.insert(
-                    uc_locs[i],
-                    format!("{}/\\ {}", nspaces(here), single_unchanged(&not_changed)),
-                );
-            }
+        // Insert from the end so earlier positions stay valid.
+        for (at, branch) in branches.into_iter().rev() {
+            let vars = branch.unchanged_vars(Some(&all_c)).collect::<Vec<_>>();
+            let clause = match vars.as_slice() {
+                [] => continue,
+                [one] => single_unchanged(one),
+                many => format!("UNCHANGED <<{}>>", many.join(", ")),
+            };
+            self.tlacode
+                .insert(at, format!("{}/\\ {clause}", nspaces(here)));
         }
         c.merge(&all_c);
         Ok(())
@@ -1706,9 +1652,27 @@ impl Changed {
         self.unchanged_vars(None).collect::<Vec<_>>().join(", ")
     }
 
-    /// `Unchanged(c)`: the variables unchanged here that `c` changes, comma-separated
-    fn unchanged_rel(&self, c: &Changed) -> String {
-        self.unchanged_vars(Some(c)).collect::<Vec<_>>().join(", ")
+    /// An IF branch leaves the variables changed only by its sibling unchanged.
+    fn branch_lines(&self, other: &Self, mut prefix: String, width: i32) -> Vec<String> {
+        let vars = self.unchanged_vars(Some(other)).collect::<Vec<_>>();
+        match vars.as_slice() {
+            [] => Vec::new(),
+            [one] => vec![format!("{prefix}{}", single_unchanged(one))],
+            _ => {
+                prefix.push_str("UNCHANGED << ");
+                let indent = jlen(&prefix);
+                let mut lines = wrap_unchanged(vars.into_iter(), width - indent);
+                lines[0].insert_str(0, &prefix);
+                for line in &mut lines[1..] {
+                    line.insert_str(0, &nspaces(indent));
+                }
+                lines
+                    .last_mut()
+                    .expect("multiple variables")
+                    .push_str(" >>");
+                lines
+            }
+        }
     }
 
     /// `Unchanged(ch)`: the unchanged variables in lines of about `ch` characters. Like
@@ -1717,19 +1681,9 @@ impl Changed {
         wrap_unchanged(self.unchanged_vars(None), ch)
     }
 
-    /// `Unchanged(c, ch)`
-    fn unchanged_rel_wrapped(&self, c: &Changed, ch: i32) -> Vec<String> {
-        wrap_unchanged(self.unchanged_vars(Some(c)), ch)
-    }
-
     /// `NumUnchanged()`
     fn num_unchanged(&self) -> usize {
         self.unchanged_vars(None).count()
-    }
-
-    /// `NumUnchanged(c)`
-    fn num_unchanged_rel(&self, c: &Changed) -> usize {
-        self.unchanged_vars(Some(c)).count()
     }
 }
 
