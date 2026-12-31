@@ -1606,8 +1606,9 @@ fn a_constraint_over_a_scoped_binding_another_reference_reads_is_refused() {
 /// its trace modules or by a `LOCAL INSTANCE Sequences`) takes its cfg value or table where
 /// the spec reads it, though the method sits over it in TLC's root table: TLC 2026.11.28
 /// passes each with 1 distinct and 2 generated states, and stops on an INVARIANT naming it,
-/// which reads the root table's method (exit 151). A definition of such a name beside that
-/// INSTANCE stays refused, as the one namespace of definitions cannot hold both
+/// which reads the root table's method (exit 151). A definition of such a name is read alike:
+/// expressions of its module take it, those of the module with the INSTANCE take the method,
+/// and a cfg entry naming it takes the method too, whatever the definition holds
 #[test]
 fn a_constant_named_like_a_loaded_java_method_takes_its_cfg_value() {
     let module = |decl: &str, init: &str, inv: &str| {
@@ -1647,12 +1648,41 @@ fn a_constant_named_like_a_loaded_java_method_takes_its_cfg_value() {
     assert_tlc_or_stop_showing("INVARIANT Head", head, invariant, &[], stopped, method);
     let what = "INVARIANT Head beside a LOCAL INSTANCE Sequences";
     assert_tlc_or_stop_showing(what, &extending(head), invariant, &a, stopped, method);
-    assert_refused_everywhere(
-        "a definition of Head beside a LOCAL INSTANCE Sequences",
-        "---- MODULE M ----\nEXTENDS A\nVARIABLE x\nHead == 1\nInit == x = Head\nNext == x' = x\n====\n",
-        "INIT Init\nNEXT Next\n",
-        &a,
-    );
+
+    let using = [(
+        "A",
+        "---- MODULE A ----\nLOCAL INSTANCE Sequences\nUse == Head(<<9>>)\n====\n",
+    )];
+    let defining = |head: &str, value: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS A\nVARIABLE x\n{head}\nInit == x = {value}\n\
+             Next == x' = x\nIsOne == x = 1\nIsNine == x = 9\nIsBoth == x = <<1, 9>>\n====\n"
+        )
+    };
+    for (head, value, inv, others) in [
+        ("Head == 1", "Head", "IsOne", &a),
+        ("Head == 1", "Use", "IsNine", &using),
+        ("Head == 1", "<<Head, Use>>", "IsBoth", &using),
+        ("Head(s) == 1", "<<Head(<<9>>), Use>>", "IsBoth", &using),
+    ] {
+        assert_tlc_or_stop(
+            &format!("{head} read as {value} beside a LOCAL INSTANCE Sequences"),
+            &defining(head, value),
+            &format!("INIT Init\nNEXT Next\nINVARIANT {inv}\n"),
+            others,
+            Answer::Ok(1, 2),
+        );
+    }
+    for head in ["Head == TRUE", "Head == FALSE", "Head == x = 0"] {
+        assert_tlc_or_stop_showing(
+            &format!("INVARIANT Head with {head} beside a LOCAL INSTANCE Sequences"),
+            &defining(head, "0"),
+            "INIT Init\nNEXT Next\nINVARIANT Head\n",
+            &a,
+            stopped,
+            method,
+        );
+    }
 }
 
 /// TLC sorts a declared constant's cfg value, dropping its repeats, before the search. It keeps

@@ -2,6 +2,7 @@
 //! on values it holds unlisted, properties that are no Boolean, DFID's second pass over Init,
 //! the simulator's POSTCONDITION, and a cfg substitution that writes a file
 
+use crate::gen_error_class::Decline;
 use crate::harness::AUTO_COLD;
 use crate::support::{arg, case_tests, check, tlc};
 
@@ -272,31 +273,57 @@ P(a) == a + x
 App == P(1)
 If == IF x > 0 THEN x ELSE TRUE";
 
-fn no_boolean((name, at): (&str, &str)) {
-    Answer {
+/// One of [`PREDICATES`] as a PROPERTY
+#[derive(Clone, Copy)]
+enum Property<'a> {
+    /// Checked on the initial states alone
+    Predicate(&'a str),
+    /// With a temporal part, whose events a compiled search lacks for `warpspec tlc`'s messages
+    Temporal(&'a str),
+}
+
+fn no_boolean((property, at): (Property<'_>, &str)) {
+    let (Property::Predicate(name) | Property::Temporal(name)) = property;
+    let why = format!("TLC expected a boolean value, but did not find one. {at}");
+    let answer = Answer {
         body: PREDICATES,
         cfg: &format!("PROPERTY {name}\n"),
         args: &[],
         exit: 75,
-        has: &[&format!(
-            "TLC expected a boolean value, but did not find one. {at}"
-        )],
+        has: &[&why],
+    };
+    match property {
+        Property::Predicate(_) => answer.assert_everywhere(),
+        Property::Temporal(_) => {
+            for backend in ["interp", AUTO_COLD] {
+                answer.assert_on(backend);
+            }
+            for backend in ["jit", "rustc"] {
+                let dir = module(answer.body, answer.cfg);
+                let at = |file: &str| dir.path().join(file);
+                let (code, v) = check(&at("M.tla"), &at("M.cfg"), backend, &[]);
+                assert_eq!(code, Some(answer.exit), "{name} on {backend}: {v}");
+                assert_eq!(v["error"]["message"], why, "{name} on {backend}: {v}");
+                let (code, text) = tlc(dir.path(), backend, &["-deadlock", "M"]);
+                Decline::Transcript.assert_tlc(&format!("{name} on {backend}"), code, &text);
+                assert!(!text.contains(&why), "{name} on {backend}: {text}");
+            }
+        }
     }
-    .assert_everywhere();
 }
 
 case_tests! {
     /// TLC evaluates each conjunct of a PROPERTY that is a state predicate on the initial
     /// states, and names the conjunct that is no Boolean
     properties_that_are_no_boolean, no_boolean;
-    a_sum => ("Q", "line 7, col 6 to line 7, col 10 of module M"),
-    a_conjunct => ("Two", "line 8, col 17 to line 8, col 17 of module M"),
-    a_definition => ("Ref", "line 7, col 6 to line 7, col 10 of module M"),
-    a_conjunct_naming_one => ("RefConj", "line 7, col 6 to line 7, col 10 of module M"),
-    a_let => ("Wrap", "line 11, col 18 to line 11, col 18 of module M"),
-    beside_a_temporal_one => ("Mixed", "line 12, col 10 to line 12, col 10 of module M"),
-    an_application => ("App", "line 13, col 9 to line 13, col 13 of module M"),
-    an_if => ("If", "line 15, col 7 to line 15, col 31 of module M"),
+    a_sum => (Property::Predicate("Q"), "line 7, col 6 to line 7, col 10 of module M"),
+    a_conjunct => (Property::Predicate("Two"), "line 8, col 17 to line 8, col 17 of module M"),
+    a_definition => (Property::Predicate("Ref"), "line 7, col 6 to line 7, col 10 of module M"),
+    a_conjunct_naming_one => (Property::Predicate("RefConj"), "line 7, col 6 to line 7, col 10 of module M"),
+    a_let => (Property::Predicate("Wrap"), "line 11, col 18 to line 11, col 18 of module M"),
+    beside_a_temporal_one => (Property::Temporal("Mixed"), "line 12, col 10 to line 12, col 10 of module M"),
+    an_application => (Property::Predicate("App"), "line 13, col 9 to line 13, col 13 of module M"),
+    an_if => (Property::Predicate("If"), "line 15, col 7 to line 15, col 31 of module M"),
 }
 
 const DFID: &str = r#"VARIABLE x

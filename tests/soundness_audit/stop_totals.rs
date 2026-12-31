@@ -375,6 +375,7 @@ P == [][Assert(x' # 1, \"action fault\")]_x
         (
             "ActionEarly",
             action_early,
+            "Error: Action property P is violated.",
             13,
             json!([2, 2, 0, 2]),
             "2 states generated, 2 distinct states found, 0 states left on queue.",
@@ -384,6 +385,7 @@ P == [][Assert(x' # 1, \"action fault\")]_x
         (
             "ActionDup",
             action_dup,
+            "Error: Action property P is violated.",
             13,
             json!([4, 2, 0, 2]),
             "4 states generated, 2 distinct states found, 0 states left on queue.",
@@ -393,6 +395,7 @@ P == [][Assert(x' # 1, \"action fault\")]_x
         (
             "ActionEarlyErr",
             action_err,
+            "Error: Evaluating action property P failed.",
             14,
             json!([2, 2, 0, 2]),
             "2 states generated, 2 distinct states found, 0 states left on queue.",
@@ -401,7 +404,7 @@ P == [][Assert(x' # 1, \"action fault\")]_x
         ),
     ];
     let cfg = "INIT Init\nNEXT Next\nPROPERTY P\n";
-    for (name, tla, code, totals, counts_line, depth_line, xs) in cases {
+    for (name, tla, error, code, totals, counts_line, depth_line, xs) in cases {
         write_spec(d, name, tla, cfg);
         for b in BACKENDS {
             let spill = d.join(format!("live-spill-{name}-{b}"));
@@ -418,14 +421,16 @@ P == [][Assert(x' # 1, \"action fault\")]_x
                 let got_xs: Vec<Value> = trace(&v).into_iter().map(|(x, _)| x).collect();
                 assert_eq!(got_xs, xs, "{at}: {v}");
             }
-            let Some((got, text)) = transcript(d, b, &[name]) else {
-                continue;
-            };
+            // the property's action is checked as the search runs, which every backend does
+            let (got, text) = tlc(d, b, &[name]);
             assert_eq!(got, Some(code), "{name} {b} tlc: {text}");
             assert!(
-                text.contains(counts_line) && text.contains(depth_line),
+                text.contains(error) && text.contains(counts_line) && text.contains(depth_line),
                 "{name} {b} tlc: {text}"
             );
+            let shown: Vec<&str> = text.lines().filter(|l| l.starts_with("x = ")).collect();
+            let want: Vec<String> = xs.iter().map(|x| format!("x = {x}")).collect();
+            assert_eq!(shown, want, "{name} {b} tlc: {text}");
         }
     }
 }
