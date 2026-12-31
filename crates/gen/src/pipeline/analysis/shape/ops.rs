@@ -745,8 +745,12 @@ impl<C: Claim> Shapes<'_, C> {
             (B::Len, [x]) => count(ops::len(t, x).ok()?),
             (B::Head, [x]) => ops::head::<_, OpError>(t, x).ok(),
             (B::Tail, [x]) => ops::tail::<_, OpError>(t, x).ok(),
-            (B::Append, [x, y]) => ops::append::<_, OpError>(t, x, y).ok(),
-            (B::Concat, [x, y]) => ops::concat::<_, OpError>(t, x, y).ok(),
+            (B::Append, [x, y]) if ops::len(t, x).ok()? < MAX_SET_BITS => {
+                ops::append::<_, OpError>(t, x, y).ok()
+            }
+            (B::Concat, [x, y]) if ops::len(t, x).ok()? + ops::len(t, y).ok()? <= MAX_SET_BITS => {
+                ops::concat::<_, OpError>(t, x, y).ok()
+            }
             (B::ColonGt, [x, y]) => t.function(vec![(x.clone(), y.clone())]).ok(),
             (B::AtAt, [x, y]) => ops::merge_fcn::<_, OpError>(t, x, y).ok(),
             _ => None,

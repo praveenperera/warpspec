@@ -806,7 +806,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "E7",
@@ -836,7 +836,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "Attempted to construct a set with too many elements (>10).",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "E9",

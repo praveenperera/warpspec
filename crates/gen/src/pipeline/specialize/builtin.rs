@@ -2105,6 +2105,18 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let (CoreVal::Static(p), CoreVal::Static(q)) = (&x, &y) {
+            let added = if append {
+                Ok(1)
+            } else {
+                ops::len(self.tree, q)
+            };
+            // doubling a constant a few times over fills memory. an operand that has no
+            // length fails below
+            if let (Ok(n), Ok(added)) = (ops::len(self.tree, p), added)
+                && n + added > super::MAX_UNROLL
+            {
+                return super::too_large("a sequence", Some(n + added), id);
+            }
             let r = if append {
                 ops::append::<_, OpError>(self.tree, p, q)
             } else {

@@ -2595,7 +2595,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x' = TLCEval([a : SUBSET (1..y)]) \\cup {[a |-> {7}], [a |-> {8}], [a |-> {9}]}"
                 .into(),
             Answer::passed((2, 3, 2)),
-            Some(size_limit),
+            None,
         ),
         // a record set inside a union walks its field's repeats, which TLC keeps
         (
@@ -2616,7 +2616,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
              [a |-> {14}]}"
                 .into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Generation("set size: building 18 entries may pass TLC's limit of 10")),
+            Some(Decline::Generation("set size: no bound proves a set build stays within TLC's limit of 10")),
         ),
         (
             "LetConst",

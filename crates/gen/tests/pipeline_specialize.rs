@@ -3885,6 +3885,13 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
         large("[a : 1 .. 100, b : 1 .. 100]"),
         large("(1 .. 100) \\X (1 .. 100)"),
     );
+    let doubled = LARGE_SUBSET
+        .replace("FiniteSets", "FiniteSets, Sequences")
+        .replace(
+            "VARIABLE x",
+            "VARIABLE x\nRECURSIVE D(_, _)\nD(s, n) == IF n = 0 THEN s ELSE D(s \\o s, n - 1)",
+        )
+        .replace("Cardinality(SUBSET (1 .. 17))", "Len(D(<<1>>, 13))");
     for (name, spec, what, size) in [
         ("large_subset", LARGE_SUBSET, "SUBSET of a set", 17),
         ("large_interval", interval.as_str(), "an interval", 5000),
@@ -3894,6 +3901,7 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
             "a set of records",
             10_000,
         ),
+        ("large_sequence", doubled.as_str(), "a sequence", 8192),
         (
             "large_product",
             product.as_str(),

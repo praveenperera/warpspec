@@ -74,10 +74,19 @@ impl Evaluated {
     }
 
     /// The set enumeration TLC converts this value to, whose entries are the ones it has now
-    /// where it is one already and `as_listed`, and otherwise may have lost their repeats
+    /// where it is one already and `as_listed`, and otherwise may have lost their repeats. A
+    /// set TLC holds lazily is listed into it, which repeats a member only where the listing
+    /// does
     pub(super) fn converted(mut self, as_listed: bool) -> Self {
         if !self.reduces {
-            self.raw = RawEntries::Unknown;
+            self.raw = match self.raw {
+                RawEntries::Distinct => RawEntries::Distinct,
+                RawEntries::Listed(_)
+                | RawEntries::Exact(..)
+                | RawEntries::FewRepeats(_)
+                | RawEntries::Bounded(_)
+                | RawEntries::Unknown => RawEntries::Unknown,
+            };
         } else if !as_listed {
             self.raw = match self.repeats() {
                 Repeats::None => RawEntries::Distinct,

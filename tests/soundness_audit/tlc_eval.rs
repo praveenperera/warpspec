@@ -373,7 +373,7 @@ fn a_union_of_sets_it_lists_gives_each_member_once() {
     let (lazy, listed) = ("(SUBSET {1,2})", "TLCEval(SUBSET {1,2})");
     let ends = |generated| Ends::Passes(4, generated, 2);
     for (what, set, want, refused) in [
-        ("two listed", [listed, listed], ends(17), Some("generation")),
+        ("two listed", [listed, listed], ends(17), None),
         ("one listed", [lazy, listed], ends(33), None),
         ("none listed", [lazy, lazy], ends(33), None),
     ] {
