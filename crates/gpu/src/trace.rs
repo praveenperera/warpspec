@@ -1479,16 +1479,25 @@ mod tests {
         assert!(counts(1, 1, NO_SLOT, NO_SITE).agrees(0, &row, flags));
         assert!(!counts(1, 1, 2, 5).agrees(0, &row, flags));
         // the overflow of a named invariant is that invariant's, whose state has a key
-        r.inv[..2].fill(TRAPPED | 1);
+        const NAMED: u32 = TRAPPED | 1;
+        r.inv[..2].fill(NAMED);
         assert!(matches!(
             r.row(0..2, 2, 1).unwrap()[..],
             [
                 Build {
-                    result: Candidate::Kept { key: 77, .. },
+                    result: Candidate::Kept {
+                        key: 77,
+                        code: NAMED,
+                        ..
+                    },
                     ..
                 },
                 Build {
-                    result: Candidate::Kept { key: 77, .. },
+                    result: Candidate::Kept {
+                        key: 77,
+                        code: NAMED,
+                        ..
+                    },
                     ..
                 },
             ]
