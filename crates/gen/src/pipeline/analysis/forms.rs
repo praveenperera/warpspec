@@ -2862,7 +2862,22 @@ pub(crate) enum Given {
     Part,
 }
 
+/// Init binds unprimed names. Next can also bind variables primed
+/// apart by an enclosing ENABLED, up to the available witness slots.
+#[derive(Clone, Copy)]
+pub(crate) enum Assignment {
+    Init,
+    Next { slots: usize },
+}
+
+impl Assignment {
+    pub(crate) fn is_apart(self, fresh: &FreshVar) -> bool {
+        matches!(self, Self::Next {slots} if (fresh.slot as usize) < slots)
+    }
+}
+
 struct FormsHost<'a, F> {
+    assignment: Assignment,
     input: &'a CompilerInput<'a>,
     _frames: std::marker::PhantomData<F>,
 }
@@ -2911,22 +2926,28 @@ impl<'a, F: ShapeFrames<'a>> AliasHost<'a> for FormsHost<'a, F> {
         Ok(kept(self.input, op))
     }
 
-    fn is_apart(&self, _fresh: &FreshVar) -> bool {
-        false
+    fn is_apart(&self, fresh: &FreshVar) -> bool {
+        self.assignment.is_apart(fresh)
     }
 }
 
-fn scan_target<'a, F: ShapeFrames<'a>>(
+pub(crate) fn scan_target<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
     lhs: &'a Expr,
-    init: bool,
+    assignment: Assignment,
     frames: &F,
 ) -> AliasTarget<'a, F> {
     let mut host = FormsHost {
+        assignment,
         input,
         _frames: std::marker::PhantomData,
     };
-    match alias::target(&mut host, lhs, init, frames.clone()) {
+    match alias::target(
+        &mut host,
+        lhs,
+        matches!(assignment, Assignment::Init),
+        frames.clone(),
+    ) {
         Ok(t) => t,
     }
 }
@@ -2934,7 +2955,7 @@ fn scan_target<'a, F: ShapeFrames<'a>>(
 struct Scan<'a, 'r> {
     recursion: &'r RecursionPlans,
     input: &'a CompilerInput<'a>,
-    init: bool,
+    assignment: Assignment,
     sites: Vec<(VarId, Given, &'a Expr, Scope<'a>)>,
     writes: Vec<FormalWrite<'a>>,
     /// What each call gives a parameter
@@ -2971,7 +2992,7 @@ pub(super) fn variables<'a>(
     let mut scan = Scan {
         input,
         recursion,
-        init: true,
+        assignment: Assignment::Init,
         sites: Vec::new(),
         writes: Vec::new(),
         passed: Vec::new(),
@@ -2991,7 +3012,7 @@ pub(super) fn variables<'a>(
         }
         counts
     };
-    scan.init = false;
+    scan.assignment = Assignment::Next { slots: 0 };
     scan.seen.fill(false);
     for a in &search.actions {
         let scope = a.frames.iter().fold(Scope(None), |s, f| match f {
@@ -3390,7 +3411,7 @@ impl<'a> Scan<'a, '_> {
     }
 
     fn assigned(&mut self, lhs: &'a Expr, given: Given, x: &'a Expr, scope: &Scope<'a>) {
-        let v = match scan_target(self.input, lhs, self.init, scope) {
+        let v = match scan_target(self.input, lhs, self.assignment, scope) {
             AliasTarget::Variable(v) => v,
             AliasTarget::Argument
                 if let ExprKind::Prime(arg) = &lhs.kind
@@ -3412,7 +3433,7 @@ impl<'a> Scan<'a, '_> {
             AliasTarget::Apart(..) | AliasTarget::NotAVariable => return,
         };
         let same = matches!((given, &x.kind), (Given::Value, ExprKind::Var(w)) if *w == v);
-        if !self.init && !same {
+        if matches!(self.assignment, Assignment::Next { .. }) && !same {
             self.changed[v.index()] = true;
         }
         self.sites.push((v, given, x, scope.clone()));
@@ -3424,7 +3445,9 @@ impl<'a> Scan<'a, '_> {
         for write in self.writes.drain(..) {
             let mut found = false;
             for (_, arg, scope) in self.passed.iter().filter(|(p, ..)| *p == write.parameter) {
-                let AliasTarget::Variable(v) = scan_target(self.input, arg, true, scope) else {
+                let AliasTarget::Variable(v) =
+                    scan_target(self.input, arg, Assignment::Init, scope)
+                else {
                     self.indirect = true;
                     return;
                 };
@@ -3498,12 +3521,14 @@ impl<'a> Scan<'a, '_> {
             }
             ExprKind::Call(_, args) | ExprKind::CallLocal(_, args) => {
                 for a in args {
-                    match scan_target(self.input, a, self.init, scope) {
+                    match scan_target(self.input, a, self.assignment, scope) {
                         AliasTarget::Variable(v) => self.escaped[v.index()] = true,
                         AliasTarget::Argument | AliasTarget::Unresolved(_) => self.indirect = true,
                         AliasTarget::Apart(..) | AliasTarget::NotAVariable => {}
                     }
-                    if let AliasTarget::Variable(v) = scan_target(self.input, a, true, scope) {
+                    if let AliasTarget::Variable(v) =
+                        scan_target(self.input, a, Assignment::Init, scope)
+                    {
                         self.named.push(v);
                     }
                 }

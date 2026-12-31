@@ -44,6 +44,7 @@ mod weight;
 pub use self::stop::LowerError;
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use warpspec_abi::InitEffect;
 use warpspec_lir::budget::NodeBudget;
@@ -65,8 +66,8 @@ use self::rep::{CompoundKeys, Rep, Universes};
 use self::state::Field;
 use self::stop::{LR, Stop, bug, carry};
 use self::walk::{
-    Ctx, Cursor, FAULT_SHIFT, Lowering, Meter, PRUNED_PROPERTIES, PrunedChecks as EdgeChecks, Role,
-    SinkWalk, ViewKey, ViewShape, stopped, write_text,
+    Ctx, Cursor, Delivery, FAULT_SHIFT, Lowering, Measurement, Meter, PRUNED_PROPERTIES,
+    PrunedChecks as EdgeChecks, Role, SinkWalk, ViewKey, ViewShape, stopped, write_text,
 };
 pub(super) use self::weight::Weight;
 use super::analysis::{temporal_plan, uncompiled_checks};
@@ -681,7 +682,7 @@ fn initial_views(
             let s = f.param("s", words_ty(words), Pass::Ref)?;
             let mut b = f.body();
             let s = l.keyed(&mut b, s)?;
-            let mut cx = Ctx::new(l, Role::InitialView, s, None, None);
+            let mut cx = Ctx::new(l, Role::InitialView, s, None);
             k.hold(cx.view_fault(&mut b))?;
             b.ret(StagedVal::u32(0))
         })
@@ -1208,6 +1209,26 @@ fn slot_parts(slots: usize, outlined: bool, gpu: bool) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// Search and measurement visit every slot with a fresh successor and
+/// a single count or budget shared across the row.
+fn walk_slots(
+    b: &mut BlockBuilder<'_, '_>,
+    l: &Lowering<'_>,
+    slots: &[ExecutableSlot<'_>],
+    s: &StagedLocal,
+    delivery: Delivery,
+    held: &stop::Carry,
+) -> BuildResult<()> {
+    for slot in slots {
+        b.block(|b| {
+            let t = b.let_val("t", s.get())?;
+            let mut cx = Ctx::successor(l, s.clone(), t, delivery.clone());
+            held.hold(cx.slot(b, &slot.prefix, &slot.body))
+        })?;
+    }
+    Ok(())
+}
+
 /// Whether every candidate the row of `s` keeps fits `storage`. The ordered walk restarts the
 /// slot at each ordinal, so this checks room before it does, without retaining any candidates
 fn batch_fits(
@@ -1224,17 +1245,17 @@ fn batch_fits(
             out.func(name(g), Meter::measured_ty(), false, |f| {
                 let s = f.param("s", words_ty(words), Pass::Value)?;
                 let used = f.param_typed("retained", Pass::Value)?;
-                let meter = Meter::resume(storage, used);
+                let meter = Rc::new(Meter::resume(storage, used));
                 let mut b = f.body();
-                for slot in &slots[part.clone()] {
-                    b.block(|b| {
-                        let t = b.let_val("t", s.get())?;
-                        let mut cx = Ctx::new(l, Role::Measure, s.clone(), Some(t), None);
-                        cx.meter = Some(meter.clone());
-                        held.hold(cx.slot(b, &slot.prefix, &slot.body))
-                    })?;
-                }
-                b.ret(meter.measured(false, true))
+                walk_slots(
+                    &mut b,
+                    l,
+                    &slots[part.clone()],
+                    &s,
+                    Delivery::Measure(meter.clone()),
+                    held,
+                )?;
+                b.ret(meter.measured(Measurement::More))
             })
         })?;
     }
@@ -1273,37 +1294,31 @@ fn slot_fn(
                      t: &StagedLocal,
                      it: &StagedLocal,
                      mark: &StagedLocal,
-                     role: Role,
                      held: &stop::Carry|
      -> warpspec_lir::build::BuildResult<()> {
         for (i, slot) in part.clone().zip(&slots[part]) {
-            let (s, t, it, mark, role) = (
-                s.clone(),
-                t.clone(),
-                it.clone(),
-                Some(mark.clone()),
-                role.clone(),
-            );
             sw.arm(&[i as i128], |b| {
                 let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
                 let at = b.let_val("at", StagedVal::u64(0))?;
-                let cursor = Cursor {
+                let meter = match batch {
+                    Batch::Inline(storage) => Some(Meter::new(b, storage)?),
+                    Batch::Measure(..) | Batch::Unchecked => None,
+                };
+                let delivery = Delivery::Build(Rc::new(Cursor {
                     it: it.clone(),
                     want,
                     at,
-                    mark_site: mark,
-                };
-                let mut cx = Ctx::new(l, role.clone(), s.clone(), Some(t.clone()), Some(cursor));
-                if let Batch::Inline(storage) = batch {
-                    cx.meter = Some(Meter::new(b, storage)?);
-                }
+                    mark_site: mark.clone(),
+                    meter,
+                }));
+                let mut cx = Ctx::successor(l, s.clone(), t.clone(), delivery);
                 if let Some(ordinal) = batch.check_at(i) {
                     b.if_then(
                         it.get()
                             .index(StagedVal::u64(0))?
                             .eq(StagedVal::u64(ordinal))?,
                         |b| {
-                            let fits = b.call("batch_fits", vec![StagedArg::local_ref(&s)])?;
+                            let fits = b.call("batch_fits", vec![StagedArg::local_ref(s)])?;
                             b.guard(fits, |b| held.hold(cx.batch_stop(b)))
                         },
                     )?;
@@ -1311,10 +1326,7 @@ fn slot_fn(
                 let exhausted = |b: &mut BlockBuilder<'_, '_>| {
                     b.assign(it.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
                     let ended = StagedVal::u64(warpspec_abi::DISABLED.into());
-                    match role {
-                        Role::BuildValue => b.ret(StagedVal::tuple(vec![ended, t.get(), it.get()])),
-                        _ => b.ret(ended),
-                    }
+                    b.ret(l.build_result(ended, t, it))
                 };
                 // a failed guard ends this slot, so later checks need no nested block
                 for part in slot.prefix.iter() {
@@ -1351,7 +1363,7 @@ fn slot_fn(
                     let t = b.let_val("t_mut", t_in.get())?;
                     let it = b.let_val("it_mut", it_in.get())?;
                     b.switch(k.get(), |sw| {
-                        emit_arms(sw, part.clone(), &s, &t, &it, &mark, Role::BuildValue, held)?;
+                        emit_arms(sw, part.clone(), &s, &t, &it, &mark, held)?;
                         sw.default(|b| {
                             b.ret(StagedVal::tuple(vec![
                                 stopped(warpspec_abi::FAULT_OVERFLOW),
@@ -1410,7 +1422,7 @@ fn slot_fn(
                 let it = f.param("it", words_ty(1), Pass::RefMut)?;
                 let mark = f.param("mark", Ty::Bool, Pass::Value)?;
                 f.body().switch(k.get(), |sw| {
-                    emit_arms(sw, 0..slots.len(), &s, &t, &it, &mark, Role::Build, held)?;
+                    emit_arms(sw, 0..slots.len(), &s, &t, &it, &mark, held)?;
                     sw.default(|b| b.ret(stopped(warpspec_abi::FAULT_OVERFLOW)))
                 })
             })
@@ -1562,21 +1574,14 @@ fn successors_fn(
                         .transpose()?;
                     let mut b = f.body();
                     let count = b.let_typed("count", TypedVal::<u32>::from_val(count_in.get())?)?;
-                    let sink = SinkWalk {
+                    let sink = Rc::new(SinkWalk {
                         count,
                         pruned,
+                        meter,
                         chunked: true,
-                    };
-                    for slot in chunk {
-                        let s = s.clone();
-                        b.block(|b| {
-                            let t = b.let_val("t", s.get())?;
-                            let mut cx = Ctx::search(l, s, t, sink.clone());
-                            cx.meter = meter.clone();
-                            held.hold(cx.slot(b, &slot.prefix, &slot.body))
-                        })?;
-                    }
-                    b.ret(sink.chunk_result(false, meter.as_ref()))
+                    });
+                    walk_slots(&mut b, l, chunk, &s, Delivery::Search(sink.clone()), held)?;
+                    b.ret(sink.result(false))
                 })
             })?;
         }
@@ -1608,22 +1613,14 @@ fn successors_fn(
             let mut b = f.body();
             let count = b.let_typed("count", TypedVal::lit(0u32))?;
             let meter = begin(&mut b)?;
-            for slot in slots {
-                let s = s.clone();
-                let count = count.clone();
-                b.block(|b| {
-                    let t = b.let_val("t", s.get())?;
-                    let sink = SinkWalk {
-                        count,
-                        pruned,
-                        chunked: false,
-                    };
-                    let mut cx = Ctx::search(l, s, t, sink);
-                    cx.meter = meter.clone();
-                    held.hold(cx.slot(b, &slot.prefix, &slot.body))
-                })?;
-            }
-            b.ret(count.get())
+            let sink = Rc::new(SinkWalk {
+                count,
+                pruned,
+                meter,
+                chunked: false,
+            });
+            walk_slots(&mut b, l, slots, &s, Delivery::Search(sink.clone()), held)?;
+            b.ret(sink.result(false))
         })
     })
 }
@@ -1648,13 +1645,13 @@ fn fingerprints(
                 let mut b = f.body();
                 let s = l.keyed(&mut b, s)?;
                 if !high && l.view.is_some() {
-                    let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
+                    let mut cx = Ctx::new(l, Role::Fingerprint, s, None);
                     held.hold(cx.view_hash(&mut b))?;
                     return Ok(());
                 }
                 let key = if l.view.is_some() {
                     let key = b.let_val("key", StagedVal::fill(StagedVal::u64(0), n))?;
-                    let mut cx = Ctx::new(l, Role::Fingerprint, s, None, None);
+                    let mut cx = Ctx::new(l, Role::Fingerprint, s, None);
                     held.hold(cx.view_key(&mut b, &key))?;
                     key
                 } else {

@@ -212,7 +212,7 @@ fn define_atom(
                 false => None,
             };
             let mut b = f.body();
-            let mut cx = Ctx::new(l, Role::LiveAtom(stopped.clone()), s, t, None);
+            let mut cx = Ctx::new(l, Role::LiveAtom(stopped.clone()), s, t);
             held.hold(cx.truth(&mut b, body, &|b, x| {
                 let (no, yes) = (StagedVal::u32(DECIDED), StagedVal::u32(DECIDED | 1));
                 b.ret(StagedVal::select(x, yes, no)?)
@@ -429,7 +429,7 @@ impl<'m> Atoms<'m> {
                 })
             }
             StateValue::Eval(e) => {
-                let mut cx = Ctx::new(self.l, Role::Atom(code(k)?), s.clone(), None, None);
+                let mut cx = Ctx::new(self.l, Role::Atom(code(k)?), s.clone(), None);
                 carry(|held| {
                     b.block(|b| held.hold(cx.truth(b, &e.body, &|b, x| set_bit(b, bits, k, x))))
                 })
@@ -621,7 +621,7 @@ impl<'m> Atoms<'m> {
                 );
             }
             let t = Some(edge.t.clone());
-            let mut cx = Ctx::new(self.l, role.clone(), edge.s.clone(), t, None);
+            let mut cx = Ctx::new(self.l, role.clone(), edge.s.clone(), t);
             cx.truth(b, &self.live.step[k].eval.body, then)
         };
         let guard = self.guarded(b, &edge.s, role, k)?;

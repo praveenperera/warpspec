@@ -42,6 +42,9 @@
 pub(crate) mod emission;
 mod unread;
 mod verify;
+pub(crate) mod visit;
+
+use visit::{Seen, Visit};
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1308,123 +1311,48 @@ pub struct CoreParts {
 
 /// Calls `f` on each operand of `expr`, in order
 pub fn each_operand<'a>(expr: &'a CoreExpr, f: &mut dyn FnMut(&'a CoreVal)) {
-    match expr {
-        CoreExpr::Val(v) | CoreExpr::Unary(_, v) => f(v),
-        CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {}
-        CoreExpr::Binary(_, a, b) => {
-            f(a);
-            f(b);
-        }
-        CoreExpr::Select {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            f(cond);
-            f(then_val);
-            f(else_val);
-        }
-        CoreExpr::First(v) => f(v),
-        CoreExpr::Set(set) => match &set.source {
-            SetSource::Listed(xs) => xs.iter().for_each(f),
-            SetSource::Combine(_, x, y) => {
-                f(x);
-                f(y);
+    struct Operands<'f, 'a>(&'f mut dyn FnMut(&'a CoreVal));
+    impl<'a> Visit<'a> for Operands<'_, 'a> {
+        fn seen(&mut self, event: Seen<'a>) {
+            if let Seen::Val(v, _) = event {
+                (self.0)(v);
             }
-            SetSource::Power(x) | SetSource::Flatten(x) | SetSource::Image { base: x, .. } => f(x),
-            SetSource::Comprehension { plan, .. } => {
-                (plan.bounds.iter().flat_map(|b| b.domain.operands())).for_each(f);
-            }
-        },
-        CoreExpr::MakeSeq(xs) => xs.iter().for_each(f),
-        CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(_, v)| f(v)),
-        CoreExpr::Except { base, key, value } => {
-            f(base);
-            f(key);
-            f(value);
         }
-        CoreExpr::Insert {
-            base,
-            key: _,
-            value,
-        } => {
-            f(base);
-            f(value);
+
+        // A comprehension binds its body in a separate scope.
+        fn block(&mut self, _: &'a Block) {}
+    }
+    Operands(f).expr(expr);
+}
+
+struct Statements<'f, 'a>(&'f mut dyn FnMut(&'a Stmt));
+impl<'a> Visit<'a> for Statements<'_, 'a> {
+    fn stmts(&mut self, stmts: &'a [Stmt]) {
+        for s in stmts {
+            (self.0)(s);
+            self.inside(s);
         }
-        CoreExpr::Convert { value, .. } => f(value),
-        CoreExpr::Arena { args, .. } => args.iter().for_each(f),
     }
 }
 
 /// Calls `f` on every statement of `stmts`, nested ones included, in order
 pub fn each_stmt<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Stmt)) {
-    for s in stmts {
-        f(s);
-        match s {
-            Stmt::If { then, els, .. } => {
-                each_block_stmt(then, f);
-                each_block_stmt(els, f);
-            }
-            Stmt::Fold { body, .. } => each_block_stmt(body, f),
-            Stmt::Witness { search, .. } => each_action_stmt(&search.body, f),
-            Stmt::Let {
-                def: Def::Expr(CoreExpr::Set(set)),
-                ..
-            } => {
-                if let SetSource::Comprehension { body, .. } = &set.source {
-                    each_block_stmt(body, f);
-                }
-            }
-            Stmt::Let { .. } | Stmt::Check { .. } | Stmt::Effect { .. } => {}
-        }
-    }
+    Statements(f).stmts(stmts);
 }
 
 /// Calls `f` on every statement of a block, those of a conditional end included, in order
 pub fn each_block_stmt<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
-    each_stmt(&b.stmts, f);
-    match &b.end {
-        End::Yield(_) | End::Raise(_) => {}
-        End::If { then, els, .. } => {
-            each_block_stmt(then, f);
-            each_block_stmt(els, f);
-        }
-    }
+    Statements(f).block(b);
 }
 
 /// Calls `f` on every statement of an action, its judges included, in walk order
 pub fn each_action_stmt<'a>(a: &'a Action, f: &mut dyn FnMut(&'a Stmt)) {
-    match a {
-        Action::Disabled | Action::Raise(_) | Action::Found => {}
-        Action::Do(stmts, rest) => {
-            each_stmt(stmts, f);
-            each_action_stmt(rest, f);
-        }
-        Action::Choose(xs) => xs.iter().for_each(|x| each_action_stmt(x, f)),
-        Action::If { then, els, .. } => {
-            each_action_stmt(then, f);
-            each_action_stmt(els, f);
-        }
-        Action::ForEach { body, .. } => each_action_stmt(body, f),
-        Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => {}
-        Action::Generate(Generated::Complete { judge, .. }) => each_judge_stmt(judge, f),
-    }
+    Statements(f).action(a);
 }
 
 /// Calls `f` on every statement of a judge, in walk order
 pub fn each_judge_stmt<'a>(j: &'a Judge, f: &mut dyn FnMut(&'a Stmt)) {
-    match j {
-        Judge::Constraint { check, .. } => each_judge_stmt(check, f),
-        Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
-        Judge::Do(stmts, rest) => {
-            each_stmt(stmts, f);
-            each_judge_stmt(rest, f);
-        }
-        Judge::If { then, els, .. } => {
-            each_judge_stmt(then, f);
-            each_judge_stmt(els, f);
-        }
-    }
+    Statements(f).judge(j);
 }
 
 /// Whether some path of `a` prunes a candidate
@@ -1451,91 +1379,23 @@ pub fn prunes(a: &Action) -> bool {
 
 /// Visit statements executed by search workers, including successor constraints
 pub fn each_search_stmt<'a>(p: &'a CoreProgram, f: &mut dyn FnMut(&'a Stmt)) {
-    for slot in &p.next {
-        each_action_stmt(&slot.body, f);
-    }
-    for inv in &p.invariants {
-        each_block_stmt(&inv.body, f);
-    }
-    if let Some(v) = &p.view {
-        each_block_stmt(v, f);
-    }
-    if let Some(live) = &p.live {
-        for body in live.blocks() {
-            each_block_stmt(body, f);
-        }
-    }
+    Statements(f).search(p);
 }
 
-/// Whether walking an action stops at a check on some path
+/// Whether walking an action stops at a check before it generates a candidate
 pub(super) fn action_raises(a: &Action) -> bool {
-    Raises(&|_| true).action(a)
-}
-
-/// The stops a region may reach whose sites a test counts
-struct Raises<'t>(&'t dyn Fn(FaultSiteId) -> bool);
-
-impl Raises<'_> {
-    fn block(&self, b: &Block) -> bool {
-        self.stmts(&b.stmts) || self.end(&b.end)
-    }
-
-    fn stmts(&self, xs: &[Stmt]) -> bool {
-        let mut found = false;
-        each_stmt(xs, &mut |s| {
-            found |= match s {
-                Stmt::Check { site, .. } => (self.0)(*site),
-                Stmt::Witness { search, .. } => self.action(&search.body),
-                Stmt::If { then, els, .. } => self.end(&then.end) || self.end(&els.end),
-                Stmt::Fold { plan, body, .. } => {
-                    self.end(&body.end)
-                        || matches!(
-                            plan,
-                            FoldPlan::Value {
-                                source: FoldSource::Copies { invalid, .. },
-                                ..
-                            } if (self.0)(*invalid)
-                        )
-                }
-                Stmt::Let {
-                    def: Def::Expr(CoreExpr::Set(set)),
-                    ..
-                } => match &set.source {
-                    SetSource::Comprehension { body, .. } => self.end(&body.end),
-                    SetSource::Listed(_)
-                    | SetSource::Combine(..)
-                    | SetSource::Power(_)
-                    | SetSource::Image { .. }
-                    | SetSource::Flatten(_) => false,
-                },
-                Stmt::Let {
-                    def: Def::Expr(CoreExpr::Convert { site, .. } | CoreExpr::Arena { site, .. }),
-                    ..
-                } => (self.0)(*site),
-                Stmt::Let { .. } | Stmt::Effect { .. } => false,
-            }
-        });
-        found
-    }
-
-    fn end(&self, e: &End) -> bool {
-        match e {
-            End::Yield(_) => false,
-            End::Raise(site) => (self.0)(*site),
-            End::If { then, els, .. } => self.block(then) || self.block(els),
+    struct Raises(bool);
+    impl Visit<'_> for Raises {
+        fn fault(&mut self) {
+            self.0 = true;
         }
-    }
 
-    fn action(&self, a: &Action) -> bool {
-        match a {
-            Action::Raise(site) => (self.0)(*site),
-            Action::Disabled | Action::Found | Action::Generate(_) => false,
-            Action::Do(xs, rest) => self.stmts(xs) || self.action(rest),
-            Action::Choose(xs) => xs.iter().any(|x| self.action(x)),
-            Action::If { then, els, .. } => self.action(then) || self.action(els),
-            Action::ForEach { body, .. } => self.action(body),
-        }
+        // Successor constraints run after generation.
+        fn judge(&mut self, _: &Judge) {}
     }
+    let mut raises = Raises(false);
+    raises.action(a);
+    raises.0
 }
 
 fn calls_runtime(stmt: &Stmt) -> bool {
@@ -1634,6 +1494,67 @@ mod tests {
                 }
             )))
         ));
+    }
+
+    #[test]
+    fn action_faults_include_nested_witnesses_but_end_before_constraints() {
+        let site = FaultSiteId(0);
+        let generated = Action::Generate(Generated::Complete {
+            state: vec![],
+            judge: Judge::Raise(site),
+        });
+        assert!(!action_raises(&generated));
+        let witness = Stmt::Witness {
+            dst: TempId(0),
+            search: WitnessPlan {
+                seek: Seek::Any,
+                body: Box::new(Action::Raise(site)),
+            },
+        };
+        assert!(action_raises(&Action::Do(
+            vec![witness],
+            Box::new(generated)
+        )));
+    }
+
+    #[test]
+    fn direct_operands_stop_at_comprehension_scope_but_statement_walks_enter_it() {
+        let set = Sort::Set(Box::new(Sort::Int));
+        let source = CoreVal::Dynamic(TempId(0), set.clone());
+        let bound = CoreVal::Dynamic(TempId(1), Sort::Int);
+        let inner = Stmt::Let {
+            dst: TempId(2),
+            sort: Sort::Int,
+            def: Def::Expr(CoreExpr::Val(bound)),
+        };
+        let expr = CoreExpr::Set(Box::new(SetExpr {
+            capacity: 1,
+            source: SetSource::Comprehension {
+                kind: Collect::Map,
+                plan: IterPlan {
+                    bounds: vec![Bound {
+                        elem: TempId(1),
+                        sort: Sort::Int,
+                        domain: Domain::Set(source.clone()),
+                    }],
+                },
+                body: Block {
+                    stmts: vec![inner],
+                    end: End::Yield(CoreVal::Dynamic(TempId(2), Sort::Int)),
+                },
+            },
+        }));
+        let mut reads = vec![];
+        each_operand(&expr, &mut |v| reads.push(v));
+        assert_eq!(reads, [&source]);
+        let outer = Stmt::Let {
+            dst: TempId(3),
+            sort: set,
+            def: Def::Expr(expr),
+        };
+        let mut ids = vec![];
+        each_stmt(&[outer], &mut |s| ids.push(s.binds().unwrap()));
+        assert_eq!(ids, [TempId(3), TempId(2)]);
     }
 
     fn x() -> CoreVal {
