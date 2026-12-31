@@ -116,7 +116,7 @@ use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
 
 use crate::load::{LoadMode, Program, load};
-use crate::par::{expr_reaches_pred, ops_reaching_pred};
+use crate::reach;
 use crate::snapshot::{
     CompileDecline, CompilerInput, StartupOutput, StartupRegister, StartupSnapshot,
 };
@@ -749,15 +749,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         {
             return true;
         }
-        let runtime = |e: &Expr| match &e.kind {
-            ExprKind::Builtin(b, _) => b.impure(),
-            _ => false,
-        };
-        let hit = ops_reaching_pred(self.prog.hir.ops.defs(), &runtime);
-        self.m
-            .checked_exprs()
-            .chain(self.prog.prop_parts.iter().map(|p| p.expr()))
-            .any(|e| expr_reaches_pred(e, &hit, &runtime))
+        reach::observes_runtime(&self.m)
     }
 
     /// Bind a detached projection only if this machine ran its startup
@@ -794,13 +786,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .is_some_and(|id| <K as sealed::Kind>::makes(id) || unknown(id)),
             _ => false,
         };
-        let hit = ops_reaching_pred(prog.hir.ops.defs(), &makes);
         let mut roots = Finalizers::resolved_roots(prog)?;
         roots.extend(self.m.recovery_reads());
-        roots
-            .into_iter()
-            .all(|e| !expr_reaches_pred(e, &hit, &makes))
-            .then_some(proof)
+        (!reach::roots_reach(prog.hir.ops.defs(), roots, makes)).then_some(proof)
     }
 
     /// TLC's search from where startup ended, on the run's own machine

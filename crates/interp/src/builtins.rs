@@ -16,8 +16,8 @@ use crate::check::POSSIBLE_REGISTER;
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::{
-    Binding, Closure, Ctx, Deferral, Effects, Elements, Env, Machine, Members, Register, lookup,
-    undefined_java_operand,
+    Binding, Closure, Ctx, Deferral, Effects, Elements, Env, Keeps, Machine, Members, Register,
+    lookup, undefined_java_operand,
 };
 use crate::execution::Context;
 use crate::value::Atom;
@@ -685,8 +685,9 @@ impl<'p> Machine<'p> {
         // EvaluatingValue wraps errors from Tool.eval inside TLCGetEval, unlike TLCSet
         let get_key = || ev(0).map_err(Fault::wrapped);
         match (bi.facts().replay(), self.effects()) {
-            (_, Effects::Run) | (Replay::Direct | Replay::Native, _) => {}
-            (Replay::ReadRegister, Effects::Deferred(Deferral::FixedRegisters)) => {}
+            (_, Effects::Run)
+            | (Replay::Direct | Replay::Native, _)
+            | (Replay::ReadRegister, Effects::Deferred(Deferral::FixedRegisters)) => {}
             (replay, Effects::Deferred(at)) => {
                 // Arguments can fail before the effect. Nested effects remain deferred.
                 if matches!(at, Deferral::Verification | Deferral::FixedRegisters) {
@@ -831,75 +832,54 @@ impl<'p> Machine<'p> {
                     let source = self.receiver(&args[0], &a, env, cx);
                     return self.builtin_set_minus_vals(a, b, source);
                 }
-                // TLC's SetEnumValue.cup lists the other side's members with elements(), which
-                // sorts an unsorted enumeration and fails where its members do not compare, and
-                // otherwise keeps the enumeration's members in the order written
-                if value::unsorted_enum(&a).is_some() || value::unsorted_enum(&b).is_some() {
+                // The standard implementation owns lazy dispatch and the written order
+                // of set literals. For two reducible operands, keep intervals unlisted
+                // until both size checks pass, before comparing members.
+                if !is_reducible(&a)
+                    || !is_reducible(&b)
+                    || value::unsorted_enum(&a).is_some()
+                    || value::unsorted_enum(&b).is_some()
+                {
                     return warpspec_tlc_value::stdlib::cup(a, b, self.budget());
                 }
-                // TLC dispatches \cup on the first Reducible operand (SetEnumValue or
-                // IntervalValue): an empty Reducible returns the other operand untouched; two
-                // Reducibles materialize eagerly; otherwise SetCupValue puts the Reducible
-                // side first so `Nat \cup {"hello"}` checks `{"hello"}` before `Nat`
                 if is_empty_reducible(&a) {
                     return Ok(b);
                 }
-                if !is_reducible(&a) && is_empty_reducible(&b) {
-                    return Ok(a);
+                let budget = self.budget();
+                let ma = Members::of(&a, budget)?;
+                let mb = Members::of(&b, budget)?;
+                // union's distinct count is at least max(|a|, |b|), so reject huge sides early
+                budget.check_set_size(ma.len().min(u64::MAX as u128) as u64)?;
+                budget.check_set_size(mb.len().min(u64::MAX as u128) as u64)?;
+                let mut xs =
+                    Vec::with_capacity((ma.len().saturating_add(mb.len())).min(16_384) as usize);
+                for i in 0..ma.len() {
+                    budget.tick()?;
+                    budget.push(&mut xs, ma.get(i, budget)?)?;
                 }
-                if is_reducible(&a) && is_reducible(&b) {
-                    let budget = self.budget();
-                    let ma = Members::of(&a, budget)?;
-                    let mb = Members::of(&b, budget)?;
-                    // union's distinct count is at least max(|a|, |b|), so reject huge sides early
-                    budget.check_set_size(ma.len().min(u64::MAX as u128) as u64)?;
-                    budget.check_set_size(mb.len().min(u64::MAX as u128) as u64)?;
-                    let mut xs = Vec::with_capacity(
-                        (ma.len().saturating_add(mb.len())).min(16_384) as usize,
-                    );
-                    for i in 0..ma.len() {
-                        budget.tick()?;
-                        budget.push(&mut xs, ma.get(i, budget)?)?;
+                for i in 0..mb.len() {
+                    budget.tick()?;
+                    let x = mb.get(i, budget)?;
+                    // TLC's Reducible.cup checks `!this.member(elem)` before adding,
+                    // raising cross-kind comparison errors when both sides are nonempty
+                    if !value::member(&x, &a, budget)
+                        .map_err(budget.on_source(Fault::demote_module))?
+                    {
+                        budget.push(&mut xs, x)?;
+                        budget.check_set_size(xs.len() as u64)?;
                     }
-                    for i in 0..mb.len() {
-                        budget.tick()?;
-                        let x = mb.get(i, budget)?;
-                        // TLC's Reducible.cup checks `!this.member(elem)` before adding,
-                        // raising cross-kind comparison errors when both sides are nonempty
-                        if !value::member(&x, &a, budget)
-                            .map_err(budget.on_source(Fault::demote_module))?
-                        {
-                            budget.push(&mut xs, x)?;
-                            budget.check_set_size(xs.len() as u64)?;
-                        }
-                    }
-                    return Value::enumeration(xs, budget);
                 }
-                // TLC's `SetEnumValue.cup` returns `b` directly when `this` is empty, and
-                // `OPCODE_cup` dispatches to `val2.cup(val1)` when only `val2` is Reducible, so
-                // `{} \cup s` and `s \cup {}` preserve `s`'s object identity (and `Listed` cell)
-                if !is_reducible(&a) && is_reducible(&b) {
-                    if matches!(&b, Value::Set(xs) if xs.is_empty()) && a.is_set() {
-                        return Ok(a);
-                    }
-                    return Ok(Value::Lazy(LazySet::new(Lazy::cup(b, a))));
-                }
-                if matches!(&a, Value::Set(xs) if xs.is_empty()) && b.is_set() {
-                    return Ok(b);
-                }
-                Ok(Value::Lazy(LazySet::new(Lazy::cup(a, b))))
+                Value::enumeration(xs, budget)
             }
-            BuiltinId::Intersect => {
-                let (a, b) = (ev(0)?, ev(1)?);
+            BuiltinId::Intersect | BuiltinId::Subseteq => {
+                let (a, b) = both()?;
                 let sources =
                     [(&args[0], &a), (&args[1], &b)].map(|(e, v)| self.receiver(e, v, env, cx));
-                self.builtin_intersect_vals(a, b, sources)
-            }
-            BuiltinId::Subseteq => {
-                let (a, b) = (ev(0)?, ev(1)?);
-                let sources =
-                    [(&args[0], &a), (&args[1], &b)].map(|(e, v)| self.receiver(e, v, env, cx));
-                self.builtin_subseteq_vals(&a, &b, sources).map(Value::Bool)
+                if bi == BuiltinId::Intersect {
+                    self.builtin_intersect_vals(a, b, sources)
+                } else {
+                    self.builtin_subseteq_vals(&a, &b, sources).map(Value::Bool)
+                }
             }
             BuiltinId::Subset => subset_of(ev(0)?),
             BuiltinId::BigUnion => self.big_union(&args[0], env, cx),
@@ -1709,42 +1689,23 @@ impl<'p> Machine<'p> {
                         "Quantify of the non-enumerable set {set}"
                     )));
                 }
-                // TLC lists the set with `toSetEnum` and walks it sorted: an interval, a set
-                // enumeration and a SUBSET list into an array of their exact size, which
-                // -maxSetSize does not bound, any other set into a growing `ValueVec`, which
-                // it does, as `members` lists them. Walk an interval directly without allocating
-                // millions of boxed Values while preserving the LIST_LIMIT guard
-                if let Value::Lazy(l) = set
-                    && let Lazy::Interval(lo, hi) = &**l
-                {
-                    let len = if *hi >= *lo {
-                        hi.abs_diff(*lo).saturating_add(1)
-                    } else {
-                        0
-                    };
+                // Only intervals can skip toSetEnum's ordering and size checks.
+                let xs = if matches!(set, Value::Lazy(l) if matches!(**l, Lazy::Interval(..))) {
+                    let interval = Members::of(set, budget)?;
+                    let len = interval.len().min(u128::from(u64::MAX)) as u64;
                     if len > value::LIST_LIMIT {
                         return Err(Fault::unsupported(format!(
                             "listing a set of {len} members, more than the interpreter lists"
                         )));
                     }
-                    let mut n: u64 = 0;
-                    for i in *lo..=*hi {
-                        budget.tick()?;
-                        if self.java_test(op, Value::Int(i), name, cx)? {
-                            n += 1;
-                        }
-                    }
-                    return self
-                        .prog
-                        .integers
-                        .checked(i64::try_from(n).ok(), || "Quantify".into())
-                        .map(Value::Int);
-                }
-                let xs = set.members(budget)?;
+                    interval
+                } else {
+                    Members::Listed(set.members(budget)?)
+                };
                 let mut n: u64 = 0;
-                for x in xs.iter() {
+                for i in 0..xs.len() {
                     budget.tick()?;
-                    if self.java_test(op, x.clone(), name, cx)? {
+                    if self.java_test(op, xs.get(i, budget)?, name, cx)? {
                         n += 1;
                     }
                 }
@@ -1905,37 +1866,7 @@ impl<'p> Machine<'p> {
         } else {
             ((b, sb), (a, sa))
         };
-        let budget = self.budget();
-        let written = value::unsorted_enum(&small).cloned();
-        let ms = match &written {
-            Some(xs) => Members::Walk(xs.clone()),
-            None if !reducible && matches!(&small, Value::Lazy(l) if is_unlisted(l)) => {
-                return Err(Fault::unsupported(format!(
-                    "listing S \\cap T over the non-enumerable set {small}"
-                )));
-            }
-            None => listing(Members::of(&small, budget), reducible, "S \\cap T")?,
-        };
-        let mut out = Vec::new();
-        for i in 0..ms.len() {
-            budget.tick()?;
-            let x = listing(ms.get(i, budget), reducible, "S \\cap T")?;
-            let r = self
-                .member_in(&x, &other, tested)
-                .map_err(budget.on_source(Fault::demote_module))
-                .inspect_err(|f| self.raised_on(receiver, &[], f));
-            if listing(r, reducible, "S \\cap T")? {
-                budget.push(&mut out, x)?;
-                if reducible {
-                    budget.check_set_size(out.len() as u64)?;
-                }
-            }
-        }
-        match origin {
-            Some(origin) => ms.unreduced(out, origin, budget),
-            None if written.is_some() => Value::enumeration(out, budget),
-            None => ms.subset(out, budget),
-        }
+        self.narrow((small, receiver), (other, tested), Keeps::Inside, origin)
     }
 
     /// `S \ T` on evaluated operands `a`, built at `receiver`, and `b`
@@ -1956,34 +1887,55 @@ impl<'p> Machine<'p> {
         if listed_when_asked(&a) || !reducible && self.holds_filter_effect(&b) {
             return Ok(Value::Lazy(LazySet::new(Lazy::Diff(a, b))));
         }
-        let written = value::unsorted_enum(&a).cloned();
+        let origin = (!reducible).then(|| Origin::Diff(a.clone(), b.clone()));
+        self.narrow(
+            (a, receiver),
+            (b, ValueSource::Unknown),
+            Keeps::Outside,
+            origin,
+        )
+    }
+
+    /// Both set operations walk the receiver in its original order and test
+    /// membership on the other operand. Only a lazy result retains its origin.
+    fn narrow(
+        &self,
+        (walked, receiver): (Value, ValueSource),
+        (other, tested): (Value, ValueSource),
+        keeps: Keeps,
+        origin: Option<Origin>,
+    ) -> R<Value> {
+        let what = match keeps {
+            Keeps::Inside => "S \\cap T",
+            Keeps::Outside => "S \\ T",
+        };
         let budget = self.budget();
-        let ma = match &written {
+        let reducible = origin.is_none();
+        let written = value::unsorted_enum(&walked);
+        let ms = match written {
             Some(xs) => Members::Walk(xs.clone()),
-            None => listing(Members::of(&a, budget), reducible, "S \\ T")?,
+            None => listing(Members::of(&walked, budget), reducible, what)?,
         };
         let mut out = Vec::new();
-        for i in 0..ma.len() {
+        for i in 0..ms.len() {
             budget.tick()?;
-            let x = listing(ma.get(i, budget), reducible, "S \\ T")?;
-            let r = self
-                .member_in(&x, &b, ValueSource::Unknown)
+            let x = listing(ms.get(i, budget), reducible, what)?;
+            let inside = self
+                .member_in(&x, &other, tested)
                 .map_err(budget.on_source(Fault::demote_module))
                 .inspect_err(|f| self.raised_on(receiver, &[], f));
-            if !listing(r, reducible, "S \\ T")? {
+            if keeps.accepts(listing(inside, reducible, what)?) {
                 budget.push(&mut out, x)?;
                 if reducible {
                     budget.check_set_size(out.len() as u64)?;
                 }
             }
         }
-        if written.is_some() {
-            return Value::enumeration(out, budget);
+        match origin {
+            Some(origin) => ms.unreduced(out, origin, budget),
+            None if written.is_some() => Value::enumeration(out, budget),
+            None => ms.subset(out, budget),
         }
-        if reducible {
-            return ma.subset(out, budget);
-        }
-        ma.unreduced(out, Origin::Diff(a, b), budget)
     }
 
     /// `S \subseteq T` on evaluated operands `a` and `b`, built at `sources`

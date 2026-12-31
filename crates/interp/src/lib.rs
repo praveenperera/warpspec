@@ -30,6 +30,15 @@
 //! println!("{:?}", report.map(|r| r.verdict));
 //! ```
 
+#![warn(
+    clippy::dbg_macro,
+    clippy::fn_params_excessive_bools,
+    clippy::match_wildcard_for_single_variants,
+    clippy::option_option,
+    clippy::todo,
+    clippy::unimplemented
+)]
+
 mod action;
 mod builtins;
 mod bundled;

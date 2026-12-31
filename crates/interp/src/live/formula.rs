@@ -588,7 +588,7 @@ fn split_prop<'p>(
                         _ => {}
                     }
                 }
-                _ => {}
+                Binding::Let(..) => {}
             }
         }
         ExprKind::CallLocal(s, args) if scope.unfolds(args.len()) => {
@@ -945,7 +945,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
             ExprKind::Local(s) => match lookup(env, *s).0 {
                 Binding::Thunk(..) | Binding::Arg(..) => Shape::Param,
                 Binding::Let(..) | Binding::Op(_) => Shape::Local(&[]),
-                _ => Shape::Other,
+                Binding::Val(_) => Shape::Other,
             },
             ExprKind::CallLocal(_, args) => Shape::Local(args),
             _ => Shape::Other,

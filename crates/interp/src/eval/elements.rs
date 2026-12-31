@@ -43,6 +43,15 @@ pub(crate) enum Keeps {
     Outside,
 }
 
+impl Keeps {
+    pub(crate) fn accepts(self, inside: bool) -> bool {
+        match self {
+            Self::Inside => inside,
+            Self::Outside => !inside,
+        }
+    }
+}
+
 /// One member of each part, the last part fastest. TLC draws the next combination before it
 /// returns the one it holds
 pub(crate) struct Combined<'p> {
@@ -274,7 +283,7 @@ impl<'p> Elements<'p> {
             } => {
                 while let Some(x) = walked.next(m)? {
                     let inside = m.member_in(&x, other, ValueSource::Unknown)?;
-                    if inside == matches!(keeps, Keeps::Inside) {
+                    if keeps.accepts(inside) {
                         return Ok(Some(x));
                     }
                 }

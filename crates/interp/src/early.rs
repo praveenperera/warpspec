@@ -23,7 +23,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::load::Program;
 use crate::value::Value;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef, OpId, VarId};
+use warpspec_sema::hir::{Expr, ExprKind, OpDef, OpId, VarId};
 
 /// One conjunct of the active CONSTRAINTs, in the order TLC asks them
 pub(crate) struct Conjunct {
@@ -136,89 +136,27 @@ pub(crate) enum Decided {
     Failed(Fault),
 }
 
-/// Whether a builtin's value or effect is the same wherever it is evaluated
-pub(crate) fn pure(bi: BuiltinId) -> bool {
-    bi.facts().early()
-}
-
-/// What an expression reads, through the operators it calls
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Reads {
-    /// The variables, or None for every one (ENABLED, a prime)
-    vars: Option<BTreeSet<VarId>>,
-    pure: bool,
-}
-
-impl Reads {
-    const NONE: Reads = Reads {
-        vars: Some(BTreeSet::new()),
-        pure: true,
-    };
-
-    fn join(&mut self, o: &Reads) {
-        self.pure &= o.pure;
-        match (&mut self.vars, &o.vars) {
-            (Some(a), Some(b)) => a.extend(b.iter().copied()),
-            (a, _) => *a = None,
+/// Variables needed to ask one conjunct early. A prime, an action or an
+/// observable effect anywhere in its call graph defers the entire conjunct.
+fn early_reads(e: &Expr, ops: &[OpDef]) -> Option<Vec<VarId>> {
+    let mut vars = BTreeSet::new();
+    let defer = crate::reach::roots_reach(ops, [e], |node| match node.kind {
+        ExprKind::Var(i) => {
+            vars.insert(i);
+            false
         }
-    }
-}
-
-fn reads(e: &Expr, ops: &[Reads]) -> Reads {
-    let mut r = match &e.kind {
-        ExprKind::Var(i) => Reads {
-            vars: Some(BTreeSet::from([*i])),
-            pure: true,
-        },
         ExprKind::Primed(_)
         | ExprKind::Prime(_)
         | ExprKind::Enabled(_)
-        | ExprKind::Unchanged(_) => Reads {
-            vars: None,
-            pure: true,
-        },
-        ExprKind::SquareAct(..)
+        | ExprKind::Unchanged(_)
+        | ExprKind::SquareAct(..)
         | ExprKind::AngleAct(..)
         | ExprKind::Compose(..)
-        | ExprKind::Temporal(..) => Reads {
-            vars: None,
-            pure: false,
-        },
-        ExprKind::Builtin(bi, _) => Reads {
-            vars: Some(BTreeSet::new()),
-            pure: pure(*bi),
-        },
-        ExprKind::Call(id, _) | ExprKind::OpRef(id) => ops[id.index()].clone(),
-        _ => Reads::NONE,
-    };
-    // ENABLED reads every variable whatever its action names
-    if !matches!(&e.kind, ExprKind::Enabled(_)) {
-        e.each_child(&mut |c| r.join(&reads(c, ops)));
-    }
-    r
-}
-
-/// What each operator reads, through the ones it calls
-fn op_reads(ops: &[OpDef]) -> Vec<Reads> {
-    let mut out = vec![Reads::NONE; ops.len()];
-    // the sets only grow, and purity only falls, so this reaches a fixed point
-    loop {
-        let mut changed = false;
-        for (i, op) in ops.iter().enumerate() {
-            let r = reads(&op.body, &out);
-            if r != out[i] {
-                let mut j = out[i].clone();
-                j.join(&r);
-                if j != out[i] {
-                    out[i] = j;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            return out;
-        }
-    }
+        | ExprKind::Temporal(..) => true,
+        ExprKind::Builtin(bi, _) => !bi.facts().early(),
+        _ => false,
+    });
+    (!defer).then(|| vars.into_iter().collect())
 }
 
 /// Split constraint calls, each at its place, into conjuncts where possible and mark what
@@ -227,12 +165,7 @@ pub(crate) fn conjuncts<'e>(
     ops: &[OpDef],
     constraints: impl Iterator<Item = (usize, &'e Expr)>,
 ) -> Vec<Conjunct> {
-    let all = op_reads(ops);
     let mut out = Vec::new();
-    let early = |e: &Expr| {
-        let r = reads(e, &all);
-        r.vars.filter(|_| r.pure).map(|v| v.into_iter().collect())
-    };
     for (predicate, (j, c)) in constraints.enumerate() {
         if let ExprKind::Call(id, args) = &c.kind
             && args.is_empty()
@@ -245,14 +178,14 @@ pub(crate) fn conjuncts<'e>(
                 out.push(Conjunct {
                     predicate,
                     at: ConjunctAt::Part(*id, k),
-                    early: early(x),
+                    early: early_reads(x, ops),
                 });
             }
         } else {
             out.push(Conjunct {
                 predicate,
                 at: ConjunctAt::Whole(j),
-                early: early(c),
+                early: early_reads(c, ops),
             });
         }
     }

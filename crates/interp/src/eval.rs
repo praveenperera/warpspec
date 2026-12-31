@@ -45,7 +45,7 @@ pub(crate) use call::{ActionApplication, undefined_java_operand};
 pub(crate) use closures::Handle;
 pub(crate) use context::{Control, Ctx, St};
 pub use effects::{Deferral, Effects};
-pub(crate) use elements::Elements;
+pub(crate) use elements::{Elements, Keeps};
 pub(crate) use env::{
     Binding, Closure, Env, Frame, LetFrom, bind_slots, let_frame, lookup, push, reentered,
 };

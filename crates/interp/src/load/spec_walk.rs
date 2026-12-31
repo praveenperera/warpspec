@@ -2,7 +2,6 @@
 //! constant conjuncts, and property parts
 
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use warpspec_sema::MAX_SPLIT_DEPTH;
@@ -314,257 +313,190 @@ impl Loader<'_> {
     /// terminate, and reaching the call depth or step limit without confirming a cycle returns a
     /// refusal rather than a false exit 255.
     pub(super) fn subscript_cycles(&self, sub: &Ast) -> L<bool> {
-        const MAX_SUBSCRIPT_STEPS: u32 = 4096;
-
         #[derive(Clone, Copy, PartialEq, Eq)]
-        enum SubTarget {
+        enum Target {
             Op(OpId),
             Let(*const Def),
         }
-        #[derive(Clone, PartialEq, Eq)]
-        struct SubActive {
-            target: SubTarget,
-            /// Resolved operator targets for higher-order parameters in scope (both the callee's
-            /// own `op_arity[i] > 0` arguments and any enclosing operator parameters for a `LET`)
-            op_args: Vec<Option<SubTarget>>,
+
+        // A call's identity includes its enclosing operator arguments, followed
+        // by its own. Value parameters never enter the key.
+        struct Active<'a> {
+            target: Target,
+            operators: Vec<Option<Target>>,
+            previous: Option<&'a Active<'a>>,
         }
-        enum SubFrame<'b> {
-            Param {
-                name: &'b str,
-                arg: &'b Ast,
-                arg_scope: SubScope<'b>,
-                caller_active: Rc<[SubActive]>,
-                /// `Some(target)` when this parameter has operator arity `> 0`
-                op_target: Option<Option<SubTarget>>,
-                up: SubScope<'b>,
+
+        enum Scope<'a> {
+            Root,
+            Let(&'a [Arc<Def>], &'a Scope<'a>),
+            Call {
+                def: &'a Def,
+                args: &'a [Ast],
+                caller: &'a Scope<'a>,
+                active: &'a Active<'a>,
+                up: &'a Scope<'a>,
             },
-            Let(&'b [Arc<Def>], SubScope<'b>),
-        }
-        type SubScope<'b> = Option<Rc<SubFrame<'b>>>;
-
-        enum Found<'a, 'b> {
-            Param(&'b Ast, &'a SubScope<'b>, &'a Rc<[SubActive]>),
-            Let(&'b Arc<Def>, SubScope<'b>),
         }
 
-        fn lookup<'a, 'b>(mut s: &'a SubScope<'b>, name: &str) -> Option<Found<'a, 'b>> {
-            while let Some(node) = s {
-                match &**node {
-                    SubFrame::Param {
-                        name: p,
-                        arg,
-                        arg_scope,
-                        caller_active,
-                        up,
-                        ..
-                    } => {
-                        if *p == name {
-                            return Some(Found::Param(arg, arg_scope, caller_active));
-                        }
-                        s = up;
+        struct Definition<'a>(&'a Def, &'a Scope<'a>, Target);
+
+        enum Found<'a> {
+            Argument(&'a Ast, &'a Scope<'a>, Option<&'a Active<'a>>),
+            Operator(Option<Definition<'a>>),
+        }
+
+        fn lookup<'a>(
+            loader: &'a Loader<'_>,
+            mut scope: &'a Scope<'a>,
+            name: &lower::Name,
+        ) -> L<Found<'a>> {
+            loop {
+                match scope {
+                    Scope::Root => {
+                        let def = loader.site_def(name).map_err(refused_reference)?;
+                        return Ok(Found::Operator(
+                            def.map(|(id, d)| Definition(d, scope, Target::Op(id))),
+                        ));
                     }
-                    SubFrame::Let(defs, up) => {
-                        if let Some(d) = defs.iter().rev().find(|d| d.name == name) {
-                            return Some(Found::Let(d, Some(node.clone())));
-                        }
-                        s = up;
-                    }
-                }
-            }
-            None
-        }
-
-        /// Collects all enclosing higher-order operator parameter bindings from `scope`
-        fn scope_op_args(mut scope: &SubScope<'_>, out: &mut Vec<Option<SubTarget>>) {
-            while let Some(node) = scope {
-                match &**node {
-                    SubFrame::Param { op_target, up, .. } => {
-                        if let Some(t) = op_target {
-                            out.push(*t);
+                    Scope::Let(defs, up) => {
+                        if let Some(d) = defs.iter().rev().find(|d| d.name == *name) {
+                            return Ok(Found::Operator(Some(Definition(
+                                d,
+                                scope,
+                                Target::Let(Arc::as_ptr(d)),
+                            ))));
                         }
                         scope = up;
                     }
-                    SubFrame::Let(_, up) => scope = up,
-                }
-            }
-        }
-
-        fn extend_active(active: &[SubActive], item: SubActive) -> Rc<[SubActive]> {
-            let mut next = Vec::with_capacity(active.len() + 1);
-            next.extend_from_slice(active);
-            next.push(item);
-            Rc::from(next)
-        }
-
-        /// Resolves an operator name `n` in `scope`, chasing operator-parameter bindings
-        fn resolve_op<'b>(
-            loader: &'b Loader<'_>,
-            mut name: &'b lower::Name,
-            mut scope: SubScope<'b>,
-            steps: &mut u32,
-        ) -> L<Option<(&'b Arc<Def>, SubScope<'b>, SubTarget)>> {
-            loop {
-                *steps += 1;
-                if *steps > MAX_SUBSCRIPT_STEPS {
-                    return Err(cyclic("SPECIFICATION"));
-                }
-                match lookup(&scope, name) {
-                    Some(Found::Let(d, s)) => {
-                        return Ok(Some((d, s, SubTarget::Let(Arc::as_ptr(d)))));
-                    }
-                    Some(Found::Param(arg, arg_scope, _)) => match arg {
-                        Ast::Ident(next_name) => {
-                            name = next_name;
-                            scope = arg_scope.clone();
+                    Scope::Call {
+                        def,
+                        args,
+                        caller,
+                        active,
+                        up,
+                    } => {
+                        if let Some(i) = def.params.iter().rposition(|p| p == name) {
+                            return Ok(Found::Argument(&args[i], caller, active.previous));
                         }
-                        _ => {
-                            return Err(unsupported(
-                                "a higher-order operator argument in the SPECIFICATION subscript",
-                            ));
-                        }
-                    },
-                    None => {
-                        return Ok(loader
-                            .site_def(name)
-                            .map_err(refused_reference)?
-                            .map(|(id, d)| (d, None, SubTarget::Op(id))));
+                        scope = up;
                     }
                 }
             }
         }
 
-        /// Resolves a higher-order operator argument expression in `scope`
-        fn resolve_op_arg<'b>(
-            loader: &'b Loader<'_>,
-            arg: &'b Ast,
-            scope: &SubScope<'b>,
-            steps: &mut u32,
-        ) -> L<Option<SubTarget>> {
+        fn step(steps: &mut u32) -> L<()> {
+            *steps += 1;
+            if *steps > 4096 {
+                return Err(cyclic("SPECIFICATION"));
+            }
+            Ok(())
+        }
+
+        fn operator_name(arg: &Ast) -> L<&lower::Name> {
             match arg {
-                Ast::Ident(name) => Ok(
-                    resolve_op(loader, name, scope.clone(), steps)?.map(|(_, _, target)| target)
-                ),
+                Ast::Ident(n) => Ok(n),
                 _ => Err(unsupported(
                     "a higher-order operator argument in the SPECIFICATION subscript",
                 )),
             }
         }
 
-        fn walk<'b>(
-            loader: &'b Loader<'_>,
-            a: &'b Ast,
-            scope: &SubScope<'b>,
-            active: &Rc<[SubActive]>,
-            call_depth: u32,
+        fn operator<'a>(
+            loader: &'a Loader<'_>,
+            mut name: &'a lower::Name,
+            mut scope: &'a Scope<'a>,
+            steps: &mut u32,
+        ) -> L<Option<Definition<'a>>> {
+            loop {
+                step(steps)?;
+                match lookup(loader, scope, name)? {
+                    Found::Argument(arg, caller, _) => {
+                        name = operator_name(arg)?;
+                        scope = caller;
+                    }
+                    Found::Operator(def) => return Ok(def),
+                }
+            }
+        }
+
+        fn walk(
+            loader: &Loader<'_>,
+            a: &Ast,
+            scope: &Scope<'_>,
+            active: Option<&Active<'_>>,
+            depth: u32,
             steps: &mut u32,
         ) -> L<bool> {
-            *steps += 1;
-            if call_depth > MAX_SPLIT_DEPTH || *steps > MAX_SUBSCRIPT_STEPS {
+            step(steps)?;
+            if depth > MAX_SPLIT_DEPTH {
                 return Err(cyclic("SPECIFICATION"));
             }
-            match a {
+            let (resolved, args) = match a {
                 Ast::Tuple(xs) => {
                     for x in xs {
-                        if walk(loader, x, scope, active, call_depth, steps)? {
+                        if walk(loader, x, scope, active, depth, steps)? {
                             return Ok(true);
                         }
                     }
-                    Ok(false)
+                    return Ok(false);
                 }
-                Ast::Label(body) => walk(loader, body, scope, active, call_depth, steps),
+                Ast::Label(body) => return walk(loader, body, scope, active, depth, steps),
                 Ast::Let(defs, body) => {
-                    let inner = Some(Rc::new(SubFrame::Let(defs, scope.clone())));
-                    walk(loader, body, &inner, active, call_depth, steps)
+                    return walk(loader, body, &Scope::Let(defs, scope), active, depth, steps);
                 }
-                Ast::Ident(n) => {
-                    if let Some(bound) = lookup(scope, n) {
-                        return match bound {
-                            Found::Param(arg, s, caller_active) => {
-                                walk(loader, arg, s, caller_active, call_depth, steps)
-                            }
-                            Found::Let(d, s) if d.params.is_empty() => {
-                                let mut op_args = Vec::new();
-                                scope_op_args(&s, &mut op_args);
-                                let key = SubActive {
-                                    target: SubTarget::Let(Arc::as_ptr(d)),
-                                    op_args,
-                                };
-                                if active.contains(&key) {
-                                    return Ok(true);
-                                }
-                                let next_active = extend_active(active, key);
-                                walk(loader, &d.body, &s, &next_active, call_depth + 1, steps)
-                            }
-                            Found::Let(..) => Ok(false),
-                        };
+                Ast::Ident(n) => match lookup(loader, scope, n)? {
+                    Found::Argument(arg, caller, saved) => {
+                        return walk(loader, arg, caller, saved, depth, steps);
                     }
-                    let Some((id, d)) = loader.site_def(n).map_err(refused_reference)? else {
-                        return Ok(false);
-                    };
-                    if !d.params.is_empty() {
-                        return Ok(false);
-                    }
-                    let key = SubActive {
-                        target: SubTarget::Op(id),
-                        op_args: Vec::new(),
-                    };
-                    if active.contains(&key) {
-                        return Ok(true);
-                    }
-                    let next_active = extend_active(active, key);
-                    walk(loader, &d.body, &None, &next_active, call_depth + 1, steps)
-                }
-                Ast::Apply(n, args) => {
-                    let Some((d, s, target)) = resolve_op(loader, n, scope.clone(), steps)? else {
-                        return Ok(false);
-                    };
-                    if d.params.len() != args.len() {
-                        return Ok(false);
-                    }
-                    let mut op_args = Vec::new();
-                    if matches!(target, SubTarget::Let(_)) {
-                        scope_op_args(&s, &mut op_args);
-                    }
-                    let mut bound_op_targets: Vec<Option<Option<SubTarget>>> =
-                        Vec::with_capacity(args.len());
-                    for (arg, arity) in args
-                        .iter()
-                        .zip(d.op_arity.iter().copied().chain(std::iter::repeat(0usize)))
-                    {
-                        if arity > 0 {
-                            let resolved = resolve_op_arg(loader, arg, scope, steps)?;
-                            op_args.push(resolved);
-                            bound_op_targets.push(Some(resolved));
-                        } else {
-                            bound_op_targets.push(None);
-                        }
-                    }
-                    let key = SubActive { target, op_args };
-                    if active.contains(&key) {
-                        return Ok(true);
-                    }
-                    let next_active = extend_active(active, key);
-                    let inner = d.params.iter().zip(args).zip(bound_op_targets).fold(
-                        s,
-                        |up, ((p, arg), op_target)| {
-                            Some(Rc::new(SubFrame::Param {
-                                name: p.as_str(),
-                                arg,
-                                arg_scope: scope.clone(),
-                                caller_active: active.clone(),
-                                op_target,
-                                up,
-                            }))
-                        },
-                    );
-                    walk(loader, &d.body, &inner, &next_active, call_depth + 1, steps)
-                }
-                _ => Ok(false),
+                    Found::Operator(def) => (def, &[][..]),
+                },
+                Ast::Apply(n, args) => (operator(loader, n, scope, steps)?, args.as_slice()),
+                _ => return Ok(false),
+            };
+            let Some(Definition(def, up, target)) = resolved else {
+                return Ok(false);
+            };
+            if def.params.len() != args.len() {
+                return Ok(false);
             }
+            // A LET captures the nearest call's complete operator environment.
+            let mut outer = up;
+            while let Scope::Let(_, parent) = outer {
+                outer = parent;
+            }
+            let mut operators = match outer {
+                Scope::Call { active, .. } => active.operators.clone(),
+                _ => Vec::new(),
+            };
+            for (arg, &arity) in args.iter().zip(&def.op_arity) {
+                if arity > 0 {
+                    let found = operator(loader, operator_name(arg)?, scope, steps)?;
+                    operators.push(found.map(|def| def.2));
+                }
+            }
+            let mut ancestor = active;
+            while let Some(call) = ancestor {
+                if call.target == target && call.operators == operators {
+                    return Ok(true);
+                }
+                ancestor = call.previous;
+            }
+            let call = Active {
+                target,
+                operators,
+                previous: active,
+            };
+            let inner = Scope::Call {
+                def,
+                args,
+                caller: scope,
+                active: &call,
+                up,
+            };
+            walk(loader, &def.body, &inner, Some(&call), depth + 1, steps)
         }
-        let empty: Rc<[SubActive]> = Rc::from([]);
-        let mut steps = 0u32;
-        walk(self, sub, &None, &empty, 0, &mut steps)
+        walk(self, sub, &Scope::Root, None, 0, &mut 0)
     }
 
     /// The conjunct `a` of a SPECIFICATION as `SpecProcessor.processConfigSpec` reads it: it

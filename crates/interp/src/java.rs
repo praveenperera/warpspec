@@ -17,7 +17,7 @@
 
 mod trace_dump;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use warpspec_tlc_value::{RecordForm, draw::DrawCall};
 use warpspec_tlc_value::{
@@ -37,9 +37,10 @@ use crate::finalize::ClosingAction;
 use crate::host::{CommandRunner, GrantedWrite, HostReads, HostServices, WriteMode};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::load::{SpecEntry, SpecLoc};
-use crate::value::{Atom, Budget, Dom, Value, fun_sorted};
+use crate::reach::{self, ScopedUse};
+use crate::value::{Atom, Budget, Dom, Lazy, Value, fun_sorted};
 use crate::{cbor, formats};
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, LocalSlot, PathEl};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Literal, OpDef, PathEl};
 
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
 use warpspec_tlc_value::file::{self, FileWas, FileWriter, Unopened, Update};
@@ -522,8 +523,9 @@ impl<'p> Machine<'p> {
                     // reads TLC's own lookup of the state
                     Context::Alias(frame) => {
                         let records = match &frame.trace {
-                            TraceBinding::Supplied(records) => records.clone(),
-                            TraceBinding::Lookup(Ok(records)) => records.clone(),
+                            TraceBinding::Supplied(records) | TraceBinding::Lookup(Ok(records)) => {
+                                records.clone()
+                            }
                             TraceBinding::Lookup(Err(why)) => {
                                 frame.lookup_raised.set(true);
                                 return Err(Fault::unsupported(format!(
@@ -2781,11 +2783,11 @@ impl<'p> Machine<'p> {
         };
         if !matches!(
             **l,
-            crate::value::Lazy::Interval(..)
-                | crate::value::Lazy::Product(_)
-                | crate::value::Lazy::FunSet(..)
-                | crate::value::Lazy::RecSet(_)
-                | crate::value::Lazy::Subset(_)
+            Lazy::Interval(..)
+                | Lazy::Product(_)
+                | Lazy::FunSet(..)
+                | Lazy::RecSet(_)
+                | Lazy::Subset(_)
         ) {
             return Ok(None);
         }
@@ -2796,32 +2798,29 @@ impl<'p> Machine<'p> {
         }
         let size = |v: &Value| crate::value::tlc_size(v, budget).map(|_| ());
         match &**l {
-            crate::value::Lazy::Subset(_) | crate::value::Lazy::Interval(..) => size(s)?,
-            crate::value::Lazy::FunSet(d, r) => {
+            Lazy::Subset(_) | Lazy::Interval(..) => size(s)?,
+            Lazy::FunSet(d, r) => {
                 size(d)?;
                 size(r)?;
             }
-            crate::value::Lazy::RecSet(fields) => fields.iter().try_for_each(|(_, v)| size(v))?,
-            crate::value::Lazy::Product(sets) => sets.iter().try_for_each(size)?,
+            Lazy::RecSet(fields) => fields.iter().try_for_each(|(_, v)| size(v))?,
+            Lazy::Product(sets) => sets.iter().try_for_each(size)?,
             _ => return Ok(None),
         }
-        let Some(card) = lazy_card_u128(s, budget)? else {
-            return Ok(None);
+        let reserve = |take: usize| {
+            if take as u64 > self.prog.max_set_size {
+                return Err(Fault::eval(format!(
+                    "Attempted to construct a set with too many elements (>{}).",
+                    self.prog.max_set_size
+                )));
+            }
+            Ok(Vec::with_capacity(take))
         };
-        if k == 0 {
-            return Value::set(Vec::new(), budget, false).map(Some);
-        }
-        match card {
-            LazyCard::Exact(0) => Value::set(Vec::new(), budget, false).map(Some),
+        let out = match lazy_card(s, budget)? {
+            LazyCard::Unknown => return Ok(None),
             LazyCard::Exact(n) => {
-                let take = (k as u128).min(n);
-                if take > u128::from(self.prog.max_set_size) {
-                    return Err(Fault::eval(format!(
-                        "Attempted to construct a set with too many elements (>{}).",
-                        self.prog.max_set_size
-                    )));
-                }
-                let take = take as usize;
+                let take = (k as u128).min(n) as usize;
+                let mut out = reserve(take)?;
                 // Floyd's algorithm: exact uniform sample of `take` distinct indices in `0..n`.
                 let mut chosen = std::collections::HashSet::with_capacity(take);
                 for j in (n - take as u128)..n {
@@ -2831,114 +2830,105 @@ impl<'p> Machine<'p> {
                         chosen.insert(j);
                     }
                 }
-                let mut out = Vec::with_capacity(take);
                 for idx in chosen {
                     budget.tick()?;
-                    budget.push(&mut out, unrank_value(s, idx, budget)?)?;
+                    budget.push(&mut out, self.sample(s, Sample::Rank(idx), budget)?)?;
                 }
-                Value::set(out, budget, false).map(Some)
+                out
             }
             LazyCard::Huge => {
-                if (k as u64) > self.prog.max_set_size {
-                    return Err(Fault::eval(format!(
-                        "Attempted to construct a set with too many elements (>{}).",
-                        self.prog.max_set_size
-                    )));
-                }
-                // |S| > 2^128, so independent uniform draws collide with negligible probability.
-                let mut out: Vec<Value> = Vec::with_capacity(k);
-                while out.len() < k {
+                let mut out = reserve(k)?;
+                // |S| >= 2^128, so independent uniform draws collide with negligible probability.
+                'draw: while out.len() < k {
                     budget.tick()?;
-                    let v = self.draw_lazy_one(s, budget)?;
-                    let mut dup = false;
+                    let v = self.sample(s, Sample::Draw, budget)?;
                     for existing in &out {
                         if crate::value::eq(existing, &v, budget)? {
-                            dup = true;
-                            break;
+                            continue 'draw;
                         }
                     }
-                    if !dup {
-                        budget.push(&mut out, v)?;
-                    }
+                    budget.push(&mut out, v)?;
                 }
-                Value::set(out, budget, false).map(Some)
+                out
             }
-        }
+        };
+        Value::set(out, budget, false).map(Some)
     }
 
-    /// Draws one element uniformly at random from finite lazy set `s`.
-    fn draw_lazy_one(&self, s: &Value, budget: Budget<'_>) -> R<Value> {
-        match s {
-            Value::Set(xs) => {
-                if xs.is_empty() {
-                    return Err(Fault::eval("RandomSubset of an empty set"));
-                }
-                Ok(xs[self.draw_below(xs.len() as u64) as usize].clone())
+    /// The first component consumes the least significant digit of a rank.
+    /// For sets too large to rank, draw independently at the same leaves.
+    fn sample(&self, s: &Value, mut pick: Sample, budget: Budget<'_>) -> R<Value> {
+        let listed = |xs: &[Value]| match pick {
+            Sample::Rank(i) => Ok(xs[i as usize].clone()),
+            Sample::Draw if xs.is_empty() => Err(Fault::eval("RandomSubset of an empty set")),
+            Sample::Draw => Ok(xs[self.draw_below(xs.len() as u64) as usize].clone()),
+        };
+        let lazy = match s {
+            Value::Set(xs) => return listed(xs),
+            Value::Lazy(l) => &**l,
+            _ => {
+                return Err(Fault::eval(format!(
+                    "RandomSubset of {s}, which is not a set"
+                )));
             }
-            Value::Lazy(l) => match &**l {
-                crate::value::Lazy::Interval(lo, hi) if hi >= lo => {
-                    let span = (*hi as i128 - *lo as i128 + 1) as u128;
-                    let off = self.draw_below_u128(span);
-                    Ok(Value::Int((*lo as i128 + off as i128) as i64))
+        };
+        match lazy {
+            Lazy::Interval(lo, hi) if hi >= lo => {
+                let offset = match pick {
+                    Sample::Rank(i) => i,
+                    Sample::Draw => self.draw_below_u128(u128::from(hi.abs_diff(*lo)) + 1),
+                };
+                Ok(Value::Int((*lo as i128 + offset as i128) as i64))
+            }
+            Lazy::Product(sets) => {
+                let mut elems = Vec::with_capacity(sets.len());
+                for set in sets {
+                    budget.tick()?;
+                    let part = pick.parts(set, "component", budget)?();
+                    elems.push(self.sample(set, part, budget)?);
                 }
-                crate::value::Lazy::Product(ss) => {
-                    let mut elems = Vec::with_capacity(ss.len());
-                    for comp in ss {
-                        budget.tick()?;
-                        elems.push(self.draw_lazy_one(comp, budget)?);
-                    }
-                    Ok(Value::tuple(budget.items(elems)?))
+                Ok(Value::tuple(budget.items(elems)?))
+            }
+            Lazy::RecSet(fields) => {
+                let mut pairs = Vec::with_capacity(fields.len());
+                for (name, set) in fields {
+                    budget.tick()?;
+                    let part = pick.parts(set, "field set", budget)?();
+                    pairs.push((name.clone(), self.sample(set, part, budget)?));
                 }
-                crate::value::Lazy::FunSet(dom, rng) => {
-                    let keys = dom.members(budget)?;
-                    if keys.is_empty() {
-                        return fun_sorted(Vec::new(), Dom::of(dom), budget);
-                    }
-                    let mut pairs = Vec::with_capacity(keys.len());
-                    for k in keys.iter() {
-                        budget.tick()?;
-                        pairs.push((k.clone(), self.draw_lazy_one(rng, budget)?));
-                    }
-                    let dom_form = if matches!(
-                        dom,
-                        Value::Lazy(dl) if matches!(**dl, crate::value::Lazy::Interval(..))
-                    ) {
-                        crate::value::Dom::Interval
-                    } else {
-                        crate::value::Dom::Listed
-                    };
-                    Value::fun(pairs, dom_form, budget)
+                Value::rec(pairs, budget)
+            }
+            Lazy::FunSet(dom, range) => {
+                let keys = dom.members(budget)?;
+                if keys.is_empty() {
+                    return fun_sorted(Vec::new(), Dom::of(dom), budget);
                 }
-                crate::value::Lazy::RecSet(fs) => {
-                    let mut pairs = Vec::with_capacity(fs.len());
-                    for (name, set) in fs {
-                        budget.tick()?;
-                        pairs.push((name.clone(), self.draw_lazy_one(set, budget)?));
-                    }
-                    Value::rec(pairs, budget)
+                let mut next = pick.parts(range, "codomain", budget)?;
+                let mut pairs = Vec::with_capacity(keys.len());
+                for key in keys.iter() {
+                    budget.tick()?;
+                    pairs.push((key.clone(), self.sample(range, next(), budget)?));
                 }
-                crate::value::Lazy::Subset(inner) => {
-                    let elems = inner.members(budget)?;
-                    let mut out = Vec::new();
-                    for x in elems.iter() {
-                        budget.tick()?;
-                        if self.draw_u64() >> 63 == 1 {
-                            out.push(x.clone());
+                Value::fun(pairs, Dom::of(dom), budget)
+            }
+            Lazy::Subset(inner) => {
+                let elems = inner.members(budget)?;
+                let mut out = Vec::new();
+                for (i, x) in elems.iter().enumerate() {
+                    let bit = match pick {
+                        Sample::Rank(rank) => (rank >> i) & 1,
+                        Sample::Draw => {
+                            budget.tick()?;
+                            u128::from(self.draw_u64() >> 63)
                         }
+                    };
+                    if bit == 1 {
+                        out.push(x.clone());
                     }
-                    Value::set(out, budget, false)
                 }
-                _ => {
-                    let xs = s.members(budget)?;
-                    if xs.is_empty() {
-                        return Err(Fault::eval("RandomSubset of an empty set"));
-                    }
-                    Ok(xs[self.draw_below(xs.len() as u64) as usize].clone())
-                }
-            },
-            _ => Err(Fault::eval(format!(
-                "RandomSubset of {s}, which is not a set"
-            ))),
+                Value::set(out, budget, false)
+            }
+            _ => listed(&s.members(budget)?),
         }
     }
 
@@ -3039,7 +3029,6 @@ impl<'p> Machine<'p> {
         Value::set(out, budget, false)
     }
 
-    /// The greatest common divisor helper is below; keep `Machine::java_gated` clean.
     pub(crate) fn java_gated(
         &self,
         op: JavaNative,
@@ -3070,439 +3059,141 @@ impl<'p> Machine<'p> {
 
 /// Whether `e` transitively references any global or local LET operator whose body resolved
 /// a cfg replacement/override (so TLC's pre-replacement SANY level can differ).
-fn expr_reaches_cfg_replace<'p>(
-    e: &'p Expr,
-    env: &Env<'p>,
-    ops: &[warpspec_sema::hir::OpDef],
-) -> bool {
+fn expr_reaches_cfg_replace<'p>(e: &'p Expr, env: &Env<'p>, ops: &[OpDef]) -> bool {
     let any_op = ops.iter().any(|op| op.uses_cfg_replace);
     if !any_op && env.is_none() {
         return false;
     }
-    let mut op_hit: Vec<bool> = ops.iter().map(|op| op.uses_cfg_replace).collect();
-    if any_op {
-        loop {
-            let mut changed = false;
-            for (i, op) in ops.iter().enumerate() {
-                if !op_hit[i] && expr_mentions_op(&op.body, &op_hit) {
-                    op_hit[i] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
-    let mut seen_lets = std::collections::HashSet::new();
-    let mut memo = HashMap::new();
-    let mut hit_cycle = false;
-    expr_mentions_op_with_env(
-        e,
-        env,
-        0,
-        &op_hit,
-        &mut seen_lets,
-        &mut memo,
-        &mut hit_cycle,
-    )
-}
+    let globals = reach::least(ops.len(), |i, hit| {
+        any_op && (ops[i].uses_cfg_replace || reach::reaches_expr(&ops[i].body, hit, |_| false))
+    });
 
-fn expr_mentions_op(e: &Expr, op_hit: &[bool]) -> bool {
-    match &e.kind {
-        ExprKind::Call(id, args) => {
-            op_hit[id.index()] || args.iter().any(|a| expr_mentions_op(a, op_hit))
-        }
-        ExprKind::OpRef(id) => op_hit[id.index()],
-        _ => {
-            let mut hit = false;
-            e.each_child(&mut |c| {
-                if !hit && expr_mentions_op(c, op_hit) {
-                    hit = true;
-                }
-            });
-            hit
-        }
-    }
-}
-
-fn expr_mentions_op_with_env<'p>(
-    e: &'p Expr,
-    env: &Env<'p>,
-    inner: u32,
-    op_hit: &[bool],
-    seen_lets: &mut std::collections::HashSet<*const warpspec_sema::hir::LetDef>,
-    memo: &mut HashMap<(*const warpspec_sema::hir::LetDef, usize), bool>,
-    hit_cycle: &mut bool,
-) -> bool {
-    match &e.kind {
-        ExprKind::Call(id, args) => {
-            op_hit[id.index()]
-                || args.iter().any(|a| {
-                    expr_mentions_op_with_env(a, env, inner, op_hit, seen_lets, memo, hit_cycle)
-                })
-        }
-        ExprKind::OpRef(id) => op_hit[id.index()],
-        ExprKind::Local(s) | ExprKind::CallLocal(s, _) => {
-            let mut hit = false;
-            if s.depth >= inner {
-                let outer = LocalSlot {
-                    depth: s.depth - inner,
-                    idx: s.idx,
+    // One existential query needs only one visit per binding. Its frame fixes
+    // every outer reference, and a back edge cannot add a new path to a hit.
+    fn replaced<'p>(
+        e: &'p Expr,
+        env: &Env<'p>,
+        inner: u32,
+        globals: &[bool],
+        seen: &mut HashSet<*const Binding<'p>>,
+    ) -> bool {
+        reach::any_use(e, inner, &mut |usage| match usage {
+            ScopedUse::Global(id) => globals[id.index()],
+            ScopedUse::Definition(d) => d.uses_cfg_replace,
+            ScopedUse::Builtin(_) => false,
+            ScopedUse::Outer(slot) => {
+                let (binding, frame) = lookup(env, slot);
+                let Binding::Let(d, ..) = binding else {
+                    return false;
                 };
-                let (b, frame) = lookup(env, outer);
-                if let Binding::Let(d, ..) = b {
-                    if d.uses_cfg_replace {
-                        hit = true;
-                    } else {
-                        let ptr = std::ptr::from_ref(*d);
-                        let key = (ptr, std::rc::Rc::as_ptr(frame) as usize);
-                        if let Some(&cached) = memo.get(&key) {
-                            hit = cached;
-                        } else if seen_lets.insert(ptr) {
-                            let ps = u32::from(!d.params.is_empty());
-                            let mut local_cycle = false;
-                            hit = expr_mentions_op_with_env(
-                                &d.body,
-                                &Some(frame.clone()),
-                                ps,
-                                op_hit,
-                                seen_lets,
-                                memo,
-                                &mut local_cycle,
-                            );
-                            seen_lets.remove(&ptr);
-                            if local_cycle {
-                                *hit_cycle = true;
-                            } else {
-                                memo.insert(key, hit);
-                            }
-                        } else {
-                            *hit_cycle = true;
-                        }
-                    }
-                }
-            }
-            if !hit && let ExprKind::CallLocal(_, args) = &e.kind {
-                hit = args.iter().any(|a| {
-                    expr_mentions_op_with_env(a, env, inner, op_hit, seen_lets, memo, hit_cycle)
-                });
-            }
-            hit
-        }
-        ExprKind::Let(g, body) => {
-            g.defs.iter().any(|d| {
                 d.uses_cfg_replace
-                    || expr_mentions_op_with_env(
-                        &d.body,
-                        env,
-                        inner + 1 + u32::from(!d.params.is_empty()),
-                        op_hit,
-                        seen_lets,
-                        memo,
-                        hit_cycle,
-                    )
-            }) || expr_mentions_op_with_env(
-                body,
-                env,
-                inner + 1,
-                op_hit,
-                seen_lets,
-                memo,
-                hit_cycle,
-            )
-        }
-        ExprKind::Lambda(lam) => expr_mentions_op_with_env(
-            &lam.body,
-            env,
-            inner + 1,
-            op_hit,
-            seen_lets,
-            memo,
-            hit_cycle,
-        ),
-        ExprKind::Quant(_, bs, body)
-        | ExprKind::FuncCons(bs, body)
-        | ExprKind::SetMap(body, bs) => {
-            bs.iter().any(|b| {
-                expr_mentions_op_with_env(&b.set, env, inner, op_hit, seen_lets, memo, hit_cycle)
-            }) || expr_mentions_op_with_env(
-                body,
-                env,
-                inner + bs.len() as u32,
-                op_hit,
-                seen_lets,
-                memo,
-                hit_cycle,
-            )
-        }
-        ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
-            expr_mentions_op_with_env(&b.set, env, inner, op_hit, seen_lets, memo, hit_cycle)
-                || expr_mentions_op_with_env(
-                    body,
-                    env,
-                    inner + 1,
-                    op_hit,
-                    seen_lets,
-                    memo,
-                    hit_cycle,
-                )
-        }
-        ExprKind::Except(g, ups) => {
-            expr_mentions_op_with_env(g, env, inner, op_hit, seen_lets, memo, hit_cycle)
-                || ups.iter().any(|(path, x)| {
-                    path.iter().any(|el| match el {
-                        PathEl::Idx(ix) => ix.iter().any(|i| {
-                            expr_mentions_op_with_env(
-                                i, env, inner, op_hit, seen_lets, memo, hit_cycle,
-                            )
-                        }),
-                        PathEl::Field(_) => false,
-                    }) || expr_mentions_op_with_env(
-                        x,
-                        env,
-                        inner + 1,
-                        op_hit,
-                        seen_lets,
-                        memo,
-                        hit_cycle,
-                    )
-                })
-        }
-        _ => {
-            let mut hit = false;
-            e.each_child(&mut |c| {
-                if !hit
-                    && expr_mentions_op_with_env(c, env, inner, op_hit, seen_lets, memo, hit_cycle)
-                {
-                    hit = true;
-                }
-            });
-            hit
-        }
+                    || seen.insert(std::ptr::from_ref(binding))
+                        && replaced(
+                            &d.body,
+                            &Some(frame.clone()),
+                            u32::from(!d.params.is_empty()),
+                            globals,
+                            seen,
+                        )
+            }
+        })
+    }
+    replaced(e, env, 0, &globals, &mut HashSet::new())
+}
+
+#[derive(Clone, Copy)]
+enum Sample {
+    Rank(u128),
+    Draw,
+}
+
+impl Sample {
+    /// Split off successive digits for a factor. A function uses the same radix
+    /// for every key, so determine it only once, before walking the domain.
+    fn parts(&mut self, set: &Value, what: &str, budget: Budget<'_>) -> R<impl FnMut() -> Self> {
+        let mut digits = match self {
+            Self::Draw => None,
+            Self::Rank(rank) => {
+                let LazyCard::Exact(size) = lazy_card(set, budget)? else {
+                    return Err(Fault::eval(format!(
+                        "RandomSubset: {what} cardinality unavailable"
+                    )));
+                };
+                Some((rank, size))
+            }
+        };
+        Ok(move || match digits {
+            None => Self::Draw,
+            Some((ref mut rank, size)) => {
+                let digit = **rank % size;
+                **rank /= size;
+                Self::Rank(digit)
+            }
+        })
     }
 }
 
-/// Exact finite cardinality of a lazy set for `RandomSubset` unranking.
-#[derive(Clone, Copy, Debug)]
+/// Unknown requests enumeration. Huge still permits drawing without listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LazyCard {
     Exact(u128),
     Huge,
+    Unknown,
 }
 
-fn lazy_card_u128(s: &Value, budget: Budget<'_>) -> R<Option<LazyCard>> {
-    match s {
-        Value::Set(xs) => Ok(Some(LazyCard::Exact(xs.len() as u128))),
-        Value::Lazy(l) => match &**l {
-            crate::value::Lazy::Interval(lo, hi) => {
-                if hi < lo {
-                    Ok(Some(LazyCard::Exact(0)))
-                } else {
-                    Ok(Some(LazyCard::Exact(
-                        (*hi as i128 - *lo as i128 + 1) as u128,
-                    )))
-                }
-            }
-            crate::value::Lazy::Product(ss) => {
-                let mut prod: u128 = 1;
-                let mut huge = false;
-                let mut unknown = false;
-                for comp in ss {
-                    budget.tick()?;
-                    match lazy_card_u128(comp, budget)? {
-                        Some(LazyCard::Exact(0)) => return Ok(Some(LazyCard::Exact(0))),
-                        None => unknown = true,
-                        Some(LazyCard::Exact(c)) => match prod.checked_mul(c) {
-                            Some(p) => prod = p,
-                            None => huge = true,
-                        },
-                        Some(LazyCard::Huge) => huge = true,
-                    }
-                }
-                if unknown {
-                    return Ok(None);
-                }
-                Ok(Some(if huge {
-                    LazyCard::Huge
-                } else {
-                    LazyCard::Exact(prod)
-                }))
-            }
-            crate::value::Lazy::FunSet(dom, rng) => {
-                let rng_card = lazy_card_u128(rng, budget)?;
-                if matches!(rng_card, Some(LazyCard::Exact(0))) {
-                    match lazy_card_u128(dom, budget)? {
-                        Some(LazyCard::Exact(0)) => return Ok(Some(LazyCard::Exact(1))),
-                        Some(_) => return Ok(Some(LazyCard::Exact(0))),
-                        None => {
-                            let nonempty = matches!(
-                                dom,
-                                Value::Lazy(dl)
-                                    if matches!(
-                                        **dl,
-                                        crate::value::Lazy::Nat
-                                            | crate::value::Lazy::Int
-                                            | crate::value::Lazy::Strings
-                                            | crate::value::Lazy::Seq(_)
-                                            | crate::value::Lazy::Subset(_)
-                                    )
-                            );
-                            return Ok(nonempty.then_some(LazyCard::Exact(0)));
-                        }
-                    }
-                }
-                let d_card = match lazy_card_u128(dom, budget)? {
-                    None => return Ok(None),
-                    Some(LazyCard::Exact(0)) => return Ok(Some(LazyCard::Exact(1))),
-                    Some(LazyCard::Exact(d)) => d,
-                    Some(LazyCard::Huge) => {
-                        return match rng_card {
-                            None => Ok(None),
-                            Some(LazyCard::Exact(0)) => Ok(Some(LazyCard::Exact(0))),
-                            Some(LazyCard::Exact(1)) => Ok(Some(LazyCard::Exact(1))),
-                            Some(_) => Ok(Some(LazyCard::Huge)),
-                        };
-                    }
-                };
-                match rng_card {
-                    None => Ok(None),
-                    Some(LazyCard::Exact(0)) => Ok(Some(LazyCard::Exact(0))),
-                    Some(LazyCard::Exact(1)) => Ok(Some(LazyCard::Exact(1))),
-                    Some(LazyCard::Huge) => Ok(Some(LazyCard::Huge)),
-                    Some(LazyCard::Exact(r)) => {
-                        if let Ok(exp) = u32::try_from(d_card)
-                            && let Some(p) = r.checked_pow(exp)
-                        {
-                            Ok(Some(LazyCard::Exact(p)))
-                        } else {
-                            Ok(Some(LazyCard::Huge))
-                        }
-                    }
-                }
-            }
-            crate::value::Lazy::RecSet(fs) => {
-                let mut prod: u128 = 1;
-                let mut huge = false;
-                let mut unknown = false;
-                for (_, set) in fs {
-                    budget.tick()?;
-                    match lazy_card_u128(set, budget)? {
-                        Some(LazyCard::Exact(0)) => return Ok(Some(LazyCard::Exact(0))),
-                        None => unknown = true,
-                        Some(LazyCard::Exact(c)) => match prod.checked_mul(c) {
-                            Some(p) => prod = p,
-                            None => huge = true,
-                        },
-                        Some(LazyCard::Huge) => huge = true,
-                    }
-                }
-                if unknown {
-                    return Ok(None);
-                }
-                Ok(Some(if huge {
-                    LazyCard::Huge
-                } else {
-                    LazyCard::Exact(prod)
-                }))
-            }
-            crate::value::Lazy::Subset(inner) => match lazy_card_u128(inner, budget)? {
-                None => Ok(None),
-                Some(LazyCard::Exact(n)) if n < 128 => Ok(Some(LazyCard::Exact(1u128 << n))),
-                Some(_) => Ok(Some(LazyCard::Huge)),
-            },
-            _ => Ok(None),
-        },
-        _ => Ok(None),
+fn lazy_card(s: &Value, budget: Budget<'_>) -> R<LazyCard> {
+    use LazyCard::{Exact, Huge, Unknown};
+    fn product<'a>(sets: impl Iterator<Item = &'a Value>, budget: Budget<'_>) -> R<LazyCard> {
+        let mut size = Exact(1);
+        for set in sets {
+            budget.tick()?;
+            size = match (size, lazy_card(set, budget)?) {
+                (_, Exact(0)) => return Ok(Exact(0)),
+                (Unknown, _) | (_, Unknown) => Unknown,
+                (Huge, _) | (_, Huge) => Huge,
+                (Exact(a), Exact(b)) => a.checked_mul(b).map_or(Huge, Exact),
+            };
+        }
+        Ok(size)
     }
-}
 
-/// Unranks the `idx`-th element (0-based) of finite set `s` without enumerating `s`.
-fn unrank_value(s: &Value, idx: u128, budget: Budget<'_>) -> R<Value> {
-    match s {
-        Value::Set(xs) => Ok(xs[idx as usize].clone()),
-        Value::Lazy(l) => match &**l {
-            crate::value::Lazy::Interval(lo, _) => {
-                Ok(Value::Int((*lo as i128 + idx as i128) as i64))
-            }
-            crate::value::Lazy::Product(ss) => {
-                let mut rem = idx;
-                let mut elems = Vec::with_capacity(ss.len());
-                for comp in ss {
-                    budget.tick()?;
-                    let Some(LazyCard::Exact(c)) = lazy_card_u128(comp, budget)? else {
-                        return Err(Fault::eval(
-                            "RandomSubset: component cardinality unavailable",
-                        ));
-                    };
-                    let sub = rem % c;
-                    rem /= c;
-                    elems.push(unrank_value(comp, sub, budget)?);
+    let lazy = match s {
+        Value::Set(xs) => return Ok(Exact(xs.len() as u128)),
+        Value::Lazy(l) => &**l,
+        _ => return Ok(Unknown),
+    };
+    Ok(match lazy {
+        Lazy::Interval(lo, hi) if hi < lo => Exact(0),
+        Lazy::Interval(lo, hi) => Exact(u128::from(hi.abs_diff(*lo)) + 1),
+        Lazy::Product(sets) => return product(sets.iter(), budget),
+        Lazy::RecSet(fields) => return product(fields.iter().map(|(_, set)| set), budget),
+        Lazy::FunSet(dom, range) => {
+            // Evaluate the range first. The empty domain always has one function.
+            match (lazy_card(range, budget)?, lazy_card(dom, budget)?) {
+                (_, Exact(0)) => Exact(1),
+                (Exact(0), Unknown)
+                    if matches!(dom, Value::Lazy(d) if matches!(
+                        **d, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Subset(_)
+                    )) =>
+                {
+                    Exact(0)
                 }
-                Ok(Value::tuple(budget.items(elems)?))
+                (Unknown, _) | (_, Unknown) => Unknown,
+                (r @ Exact(0 | 1), _) => r,
+                (Huge, _) | (_, Huge) => Huge,
+                (Exact(r), Exact(d)) => u32::try_from(d)
+                    .ok()
+                    .and_then(|exp| r.checked_pow(exp))
+                    .map_or(Huge, Exact),
             }
-            crate::value::Lazy::FunSet(dom, rng) => {
-                let keys = dom.members(budget)?;
-                if keys.is_empty() {
-                    return fun_sorted(Vec::new(), Dom::of(dom), budget);
-                }
-                let Some(LazyCard::Exact(c_rng)) = lazy_card_u128(rng, budget)? else {
-                    return Err(Fault::eval(
-                        "RandomSubset: codomain cardinality unavailable",
-                    ));
-                };
-                let mut rem = idx;
-                let mut pairs = Vec::with_capacity(keys.len());
-                for k in keys.iter() {
-                    budget.tick()?;
-                    let sub = rem % c_rng;
-                    rem /= c_rng;
-                    pairs.push((k.clone(), unrank_value(rng, sub, budget)?));
-                }
-                let dom_form = if matches!(
-                    dom,
-                    Value::Lazy(dl) if matches!(**dl, crate::value::Lazy::Interval(..))
-                ) {
-                    crate::value::Dom::Interval
-                } else {
-                    crate::value::Dom::Listed
-                };
-                Value::fun(pairs, dom_form, budget)
-            }
-            crate::value::Lazy::RecSet(fs) => {
-                let mut rem = idx;
-                let mut pairs = Vec::with_capacity(fs.len());
-                for (name, set) in fs {
-                    budget.tick()?;
-                    let Some(LazyCard::Exact(c)) = lazy_card_u128(set, budget)? else {
-                        return Err(Fault::eval(
-                            "RandomSubset: field set cardinality unavailable",
-                        ));
-                    };
-                    let sub = rem % c;
-                    rem /= c;
-                    pairs.push((name.clone(), unrank_value(set, sub, budget)?));
-                }
-                Value::rec(pairs, budget)
-            }
-            crate::value::Lazy::Subset(inner) => {
-                let elems = inner.members(budget)?;
-                let mut out = Vec::new();
-                for (i, x) in elems.iter().enumerate() {
-                    if (idx >> i) & 1 == 1 {
-                        out.push(x.clone());
-                    }
-                }
-                Value::set(out, budget, false)
-            }
-            _ => {
-                let xs = s.members(budget)?;
-                Ok(xs[idx as usize].clone())
-            }
+        }
+        Lazy::Subset(inner) => match lazy_card(inner, budget)? {
+            Unknown => Unknown,
+            Exact(n) if n < 128 => Exact(1u128 << n),
+            Exact(_) | Huge => Huge,
         },
-        _ => Err(Fault::eval(format!(
-            "RandomSubset of {s}, which is not a set"
-        ))),
-    }
+        _ => Unknown,
+    })
 }
 
 /// The greatest common divisor of `a` and `b`, 0 for two zeros
@@ -3573,3 +3264,98 @@ pub struct HeldWrite {
 /// Why a counterexample whose ALIAS raised is refused
 const UNREADABLE: &str = "a counterexample on whose state the worker's ALIAS raised, which TLC \
                           keeps as an _ALIASEvalError record";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::LazySet;
+    use LazyCard::{Exact, Huge, Unknown};
+
+    fn lazy(set: Lazy) -> Value {
+        Value::Lazy(LazySet::new(set))
+    }
+
+    #[test]
+    fn an_empty_factor_decides_even_an_unknown_or_overflowed_product() {
+        let card = |s| lazy_card(&lazy(s), Budget::TLC32_TEST).unwrap();
+        let wide = lazy(Lazy::Interval(i64::MIN, i64::MAX));
+        let huge = lazy(Lazy::Product(vec![wide.clone(), wide.clone()]));
+        let nat = lazy(Lazy::Nat);
+        let empty = Value::empty_set();
+        assert_eq!(card(Lazy::Product(vec![wide])), Exact(1u128 << 64));
+        assert_eq!(card(Lazy::Product(vec![huge.clone()])), Huge);
+        assert_eq!(
+            card(Lazy::Product(vec![huge.clone(), nat.clone()])),
+            Unknown
+        );
+        assert_eq!(
+            card(Lazy::Product(vec![huge, nat.clone(), empty.clone()])),
+            Exact(0)
+        );
+        assert_eq!(card(Lazy::FunSet(empty.clone(), nat.clone())), Exact(1));
+        assert_eq!(card(Lazy::FunSet(nat, empty)), Exact(0));
+        assert_eq!(
+            card(Lazy::Subset(lazy(Lazy::Interval(1, 127)))),
+            Exact(1u128 << 127)
+        );
+        assert_eq!(card(Lazy::Subset(lazy(Lazy::Interval(1, 128)))), Huge);
+    }
+
+    #[test]
+    fn a_rank_varies_the_first_component_fastest() {
+        let budget = Budget::TLC32_TEST;
+        let mut rank = Sample::Rank(17);
+        let two = lazy(Lazy::Interval(1, 2));
+        let three = lazy(Lazy::Interval(1, 3));
+        assert!(matches!(
+            rank.parts(&two, "component", budget).unwrap()(),
+            Sample::Rank(1)
+        ));
+        let mut next = rank.parts(&three, "codomain", budget).unwrap();
+        assert!(matches!(next(), Sample::Rank(2)));
+        assert!(matches!(next(), Sample::Rank(2)));
+        assert!(matches!(next(), Sample::Rank(0)));
+    }
+
+    #[test]
+    fn sampling_and_enumeration_use_opposite_product_orders() {
+        use crate::load::{LoadMode, Options, load};
+        use crate::value::{Items, member};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SimClosures");
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &Options::default(),
+            LoadMode::Bfs,
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            crate::eval::stack_for(None),
+        );
+        let budget = m.budget();
+        let two = lazy(Lazy::Interval(1, 2));
+        let product = lazy(Lazy::Product(vec![two.clone(), lazy(Lazy::Interval(4, 6))]));
+        let pair = |y| Value::tuple(Items::small(vec![Value::Int(2), Value::Int(y)]));
+        assert_eq!(
+            m.sample(&product, Sample::Rank(3), budget).unwrap(),
+            pair(5)
+        );
+        let all = crate::eval::Members::of(&product, budget).unwrap();
+        assert_eq!(all.get(3, budget).unwrap(), pair(4));
+
+        // A function with 128 binary entries cannot be indexed by its cardinality.
+        let functions = lazy(Lazy::FunSet(lazy(Lazy::Interval(1, 128)), two));
+        let sample = m
+            .lazy_random_subset(2, &functions, budget)
+            .unwrap()
+            .unwrap();
+        let drawn = sample.members(budget).unwrap();
+        assert_eq!(drawn.len(), 2);
+        assert!(drawn.iter().all(|f| member(f, &functions, budget).unwrap()));
+    }
+}
