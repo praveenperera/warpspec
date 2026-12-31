@@ -69,9 +69,9 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
 use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
-use crate::load::{FrozenProgram, PropPart};
+use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value};
-use crate::reach::Reached;
+use crate::reach::{Reached, searched_exprs};
 use crate::startup::{FrozenChecks, Started, program_nodes};
 use crate::tlc_eval::{ContextUse, Detached};
 use crate::value::{self, Budget, Value, visit_lazy_values};
@@ -82,7 +82,7 @@ use crate::value::{self, Budget, Value, visit_lazy_values};
 pub enum CompileDecline {
     /// Startup interned strings in an order the interpreter cannot carry to another machine
     InternOrder,
-    /// A value startup kept, or a register, holds a lazy function or filter, which lives in
+    /// A reachable startup definition or register holds a lazy function or filter that lives in
     /// one machine's arena
     OpaqueValue,
     /// A register holds an unbuilt union a constant definition shares, whose sharing a copy
@@ -229,13 +229,16 @@ pub(crate) enum Holding<'a> {
     /// Those the search can use, for its workers. The store marks a closure's value kept for
     /// another as withheld, and a use of it is refused
     Reached(&'a Reached),
+    /// The definitions reachable from the check and its finalizers.
+    Compiled(&'a Reached),
 }
 
 impl Holding<'_> {
-    fn needs(self, op: usize) -> bool {
+    fn withholds(self, op: usize, value: &Value) -> bool {
         match self {
-            Self::All => true,
-            Self::Reached(reached) => reached.holds(op),
+            Self::All => false,
+            Self::Reached(reached) => !reached.holds(op) && value.has_opaque_lazy(),
+            Self::Compiled(reached) => !reached.holds(op),
         }
     }
 }
@@ -288,7 +291,7 @@ impl FrozenSemanticStore {
         let mut roots = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
-            let withheld = |v: &Value| !holding.needs(idx) && v.has_opaque_lazy();
+            let withheld = |v: &Value| holding.withholds(idx, v);
             memos.push(match &*op.memo.borrow() {
                 Fold::Folded(v) if withheld(v) => Fold::Withheld,
                 memo => memo.try_map(|v| {
@@ -635,8 +638,7 @@ const _: () = {
 /// it is written for ([`crate::tlc_eval`])
 fn reaches_detached_eval(m: &Machine<'_>) -> bool {
     let prog = m.prog;
-    let parts = prog.prop_parts.iter().map(PropPart::expr);
-    let roots: Vec<_> = m.checked_exprs().chain(parts).collect();
+    let roots: Vec<_> = searched_exprs(m).collect();
     let substituted = |id: OpId| prog.cache_plan[id.index()].context == ContextUse::Substituted;
     Detached::new(prog.hir.ops.defs(), &roots, substituted)
         .is_some_and(|detached| roots.iter().any(|e| detached.expr(e)))
@@ -659,7 +661,10 @@ impl StartupSnapshot {
         if reaches_detached_eval(m) {
             return Err(CompileDecline::DetachedEval);
         }
-        let store = FrozenSemanticStore::freeze(m, Holding::All)?;
+        let reached = crate::finalize::Finalizers::resolved_roots(prog)
+            .map(|roots| Reached::from(prog, searched_exprs(m).chain(roots)));
+        let holding = reached.as_ref().map_or(Holding::All, Holding::Compiled);
+        let store = FrozenSemanticStore::freeze(m, holding)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
         let permutations = started
             .perms

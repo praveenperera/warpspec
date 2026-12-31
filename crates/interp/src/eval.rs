@@ -55,7 +55,7 @@ pub(crate) use levels::Callback;
 pub(crate) use members::{AssignmentWalk, Members};
 pub(crate) use memo::Memo;
 pub(crate) use node::temporal_formula_error;
-pub(crate) use op_cache::{CachePlan, Fold, OpCache, RootEntry};
+pub(crate) use op_cache::{CachePlan, Fold, OpCache, PredicatePlan, RootEntry};
 #[cfg(test)]
 pub(crate) use recursion::STACK;
 pub(crate) use recursion::stack_for;
@@ -83,6 +83,7 @@ pub(crate) struct Machine<'p> {
     pub(crate) startup: StartupState,
     pub(crate) lazy: LazyArena<'p>,
     pub(crate) tlc_cache: TlcCache,
+    constant_invariants: passed::ConstantInvariants,
     /// Whether a builtin with an effect or a varying value may run where it is evaluated
     effects: Cell<Effects>,
     /// Whether TLC is still computing what it computes once at startup, where a file write
@@ -147,6 +148,7 @@ impl<'p> Machine<'p> {
             startup: StartupState::default(),
             lazy: LazyArena::default(),
             tlc_cache: TlcCache::default(),
+            constant_invariants: passed::ConstantInvariants::new(prog),
             effects: Cell::new(Effects::Run),
             stage: StageCell::default(),
             context: RefCell::new(crate::execution::Context::Running),

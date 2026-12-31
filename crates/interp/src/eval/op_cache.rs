@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use warpspec_sema::hir::VarId;
+use warpspec_sema::hir::{ExprId, VarId};
 
 use crate::error::{Fault, R};
 use crate::eval::context::Ctx;
@@ -24,10 +24,18 @@ pub(crate) struct CachePlan {
     pub(crate) substitution: bool,
     /// The state variables a state-level definition's kept value is keyed by ([`StateMemo`])
     pub(crate) state_memo: Option<(Vec<VarId>, MemoShape)>,
-    /// The state variables the states an invariant holds in are told apart by ([`PassedStates`])
-    pub(crate) passed: Option<Vec<VarId>>,
+    pub(crate) predicate: PredicatePlan,
     /// What the definition's body needs to know of TLC's `Context` where it is used
     pub(crate) context: ContextUse,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum PredicatePlan {
+    #[default]
+    Every,
+    /// The cfg can name a definition more than once, each with its own written body.
+    Once(Vec<ExprId>),
+    PassedStates(Vec<VarId>),
 }
 
 /// What TLC's `SpecProcessor` holds of a definition it computes at startup. TLC computes each
@@ -159,7 +167,10 @@ impl OpCache {
                 .state_memo
                 .clone()
                 .map(|(vars, shape)| StateMemo::new(vars, shape)),
-            passed: plan.passed.clone().map(PassedStates::new),
+            passed: match &plan.predicate {
+                PredicatePlan::PassedStates(vars) => Some(PassedStates::new(vars.clone())),
+                PredicatePlan::Once(_) | PredicatePlan::Every => None,
+            },
             rec_dom: RefCell::default(),
         }
     }
