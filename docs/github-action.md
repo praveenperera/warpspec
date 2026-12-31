@@ -1,14 +1,18 @@
 # GitHub Action
 
-The repository root is a composite action. It downloads a `warpspec` release archive for the runner, checks it against the SHA-256 file published with the release, keeps it in the runner's tool cache, puts `warpspec` on `PATH`, and can run `warpspec` once or several times.
+The [composite action](../action.yml) installs a release of `warpspec` on `PATH`. It verifies the archive against the release’s SHA-256 file and caches the binary. Leave both `args` and `spec` empty to install only.
+
+The examples pin the action to `v0.4.0`. Use paths from your own checkout.
+
+On Linux x64, check the release assets before pinning a version. The action looks for `warpspec-<tag>-x86_64-unknown-linux-gnu.sha256`. The current [release workflow](../.github/workflows/release.yml) uploads `.tar.gz.sha256` for that target. If only the latter exists, a fresh install with an explicit tag fails. Use a release with the expected checksum file or a different supported runner.
 
 ```yaml
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: praveenperera/warpspec@v0.5.0
+      - uses: praveenperera/warpspec@v0.4.0
         with:
           args: |
             pcal --check specs/Lock.tla
@@ -16,49 +20,51 @@ jobs:
             check specs/Queue.tla specs/Queue_small.cfg --cpu --threads 4
 ```
 
-To check one spec, name it with `spec`, and optionally its cfg with `config` and more flags with `check-args`. These inputs require v0.4.0 or later. With an older action, use `args` to run the check.
+For a single check, set `spec`. Use `config` to select a different configuration and `check-args` for extra flags. The action passes each path as a single argument, so paths can contain spaces. These inputs require action v0.4.0 or later.
 
 ```yaml
-      - uses: praveenperera/warpspec@v0.5.0
+      - uses: praveenperera/warpspec@v0.4.0
         with:
           spec: specs/Queue.tla
           config: specs/Queue_small.cfg
           check-args: --cpu --threads 4
 ```
 
-That runs `warpspec check specs/Queue.tla specs/Queue_small.cfg --cpu --threads 4` and fails the step with its exit code. It runs after any `args` runs, so the two can be combined. `config` and `check-args` without `spec` fail the step before anything is downloaded.
+This runs `warpspec check specs/Queue.tla specs/Queue_small.cfg --cpu --threads 4` after any commands in `args`. `config` and `check-args` without `spec` fail the step before anything is downloaded.
 
-Each non-empty line of `args` is one run, split on whitespace (no shell quoting). The step fails on the first run that exits nonzero, with warpspec's exit code, so a violated invariant (exit 12), a deadlock (exit 11) or a PlusCal translation that is out of date (`pcal --check`, exit 1) fails the job. For anything more involved, install only and call `warpspec` from your own steps:
+Each nonblank line of `args` runs one command. All lines of `check-args` supply flags for one check. Both split on whitespace without shell quoting. The first nonzero exit stops the step with that code, including invariant violations (12), deadlocks (11) and stale PlusCal translations (1).
+
+For shell quoting or redirection, install first and run your own steps.
 
 ```yaml
       - id: warpspec
-        uses: praveenperera/warpspec@v0.5.0
+        uses: praveenperera/warpspec@v0.4.0
       - run: warpspec check Spec.tla --cpu --json > result.json
       - run: echo "installed ${{ steps.warpspec.outputs.version }}"
 ```
 
-Runners: Linux x64 and arm64, macOS on Apple silicon and Intel, and Windows x64. Every step runs in bash, which Windows runners also have.
+The action runs in Bash on Linux x64 and arm64, macOS on Apple silicon and Intel, and Windows x64.
 
-The install goes into the runner's tool cache (`RUNNER_TOOL_CACHE`, or `RUNNER_TEMP` where that is unset) under `warpspec/<tag>/`, so a later use of the action in the same job, or in a later job on a self-hosted runner, finds it there and downloads nothing. An install counts only once it has been checked and unpacked in full; one cut short is done again from the start. Each install unpacks into a directory of its own and is published by renaming its marker into place, so jobs sharing a tool cache never see a partial install and never remove one another is running from.
+The cache lives under `warpspec/<tag>/` in `RUNNER_TOOL_CACHE`, falling back to `RUNNER_TEMP`. Jobs sharing the cache can reuse a verified install for the same tag and target. The action publishes a cache entry only after it unpacks the archive and runs `warpspec --version`.
 
-To check whether a spec can run on a GPU without one on the runner, add `--gpu-report` to `check-args` or to a line of `args` ([cli.md](cli.md#can-it-run-on-the-gpu)). `--gpu-report` requires warpspec v0.4.0 or later.
-
-GitHub-hosted runners have no NVIDIA GPU, and their macOS virtual GPU may not be one the Metal backend accepts, so pass `--cpu` to keep a check on the CPU, as the examples do. Without it, warpspec still checks on the CPU when no GPU is usable, with a note saying why.
+Use `--cpu` for a CPU check. To [report GPU eligibility](cli.md#can-it-run-on-the-gpu) without running a check or needing a GPU, run `check specs/Lock.tla --gpu-report` on its own line in `args`, or set `check-args: --gpu-report` with `spec`. This requires WarpSpec v0.4.0 or later and conflicts with `--cpu`, `--cpu-backend` and `--gpu`.
 
 ## Inputs
 
 | Input | Default | Meaning |
 |---|---|---|
-| `version` | the action's version | The release to install: a tag such as `v0.5.0` (or `0.5.0`), no older than `v0.3.0`, or `latest`. By default it is the version of the commit the action runs from, so `@v0.5.0` installs v0.5.0; a ref whose version is not released yet (GitHub answers 404), such as a commit on master, installs the latest release with a warning, and any other failed lookup fails the step |
-| `args` | empty | warpspec arguments, one run per line, such as `check Spec.tla --cpu`. Empty only installs |
+| `version` | empty | Install the workspace version in the action’s `Cargo.toml`. To override it, set a tag (`v0.4.0` or `0.4.0`, minimum `v0.3.0`) or `latest` |
+| `args` | empty | Run one command per nonblank line before the optional `spec` check |
 | `spec` | empty | A root module to check after the `args` runs, as `warpspec check <spec> [<config>] <check-args>` |
-| `config` | the `.cfg` beside the spec | The cfg for `spec`; needs `spec` |
-| `check-args` | empty | More `warpspec check` flags for `spec`, such as `--cpu --threads 4`, split on whitespace (no shell quoting); needs `spec` |
-| `working-directory` | `.` | The directory the runs start in |
+| `config` | empty | Configuration for `spec`. If omitted, WarpSpec uses the adjacent `.cfg` |
+| `check-args` | empty | Extra flags for the `spec` check, such as `--cpu --threads 4` |
+| `working-directory` | `.` | Working directory for both `args` and the `spec` check |
+
+Only an empty `version` allows fallback. If GitHub returns 404 for the uncached version’s target checksum, the action warns and tries the latest release. Other lookup errors fail the step.
 
 ## Outputs
 
 | Output | Meaning |
 |---|---|
-| `version` | The installed release tag, such as `v0.5.0` |
+| `version` | The installed release tag, such as `v0.4.0` |
 | `path` | Absolute path of the `warpspec` binary (with forward slashes on Windows) |
