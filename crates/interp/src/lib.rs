@@ -68,6 +68,7 @@ mod uses;
 mod value;
 
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use config::AdmittedStack;
 use warpspec_abi::effect_gate::StartupOutcome as StartupStatus;
@@ -173,7 +174,19 @@ pub enum ProbeFailure {
     /// the search, or during either
     Cancelled,
     /// Evaluation stopped for another reason
-    Stopped(Stop),
+    Stopped {
+        stop: Stop,
+        /// What the probe loaded, none where it stopped before it had loaded the spec
+        sources: Option<Arc<SourceDeps>>,
+    },
+}
+
+/// A complete effect-free evaluation, with the sources it answers for
+#[derive(Debug)]
+pub struct Probed {
+    pub proof: SpeculativeReuseProof,
+    pub answer: ProbeAnswer,
+    pub sources: Arc<SourceDeps>,
 }
 
 /// The complete result of an effect-free evaluation
@@ -187,13 +200,14 @@ pub enum ProbeAnswer {
 
 /// Run an effect-free check whose refusals go to `ledger`, which names the check's gate and
 /// the kind of speculative run. A denied operation disqualifies even a completed report. A
-/// stopped or cancelled evaluation never receives a proof
+/// stopped or cancelled evaluation never receives a proof. It opens only regular files, so it
+/// never drains a pipe the check's own run reads
 pub fn probe(
     ledger: ProbeLedger,
     spec: &Path,
     cfg: &Path,
     config: RunConfig<NoEffects>,
-) -> Result<(SpeculativeReuseProof, ProbeAnswer), ProbeFailure> {
+) -> Result<Probed, ProbeFailure> {
     let cancel = config.limits.cancel.clone();
     let cancelled = || cancel.as_ref().is_some_and(Cancel::cancelled);
     if cancelled() {
@@ -208,8 +222,9 @@ pub fn probe(
     // the probe loads the spec beside the check's own run, so it numbers its nodes apart and
     // leaves the check's numbering, which its compiled model and code cache key read, as a
     // check with no probe has it
+    let loaded = OnceLock::new();
     let result = IdSpace::Speculative.enter(|| {
-        startup(spec, cfg, config, |outcome| match outcome {
+        run::startup_beside(spec, cfg, config, &loaded, |outcome| match outcome {
             StartupOutcome::Settled(report) => Ok(Some(ProbeAnswer::Settled(Box::new(report)))),
             // a probe given up during startup starts no search
             StartupOutcome::Ready(_) if cancelled() => Ok(None),
@@ -219,22 +234,36 @@ pub fn probe(
             }
         })
     });
+    let sources = loaded.into_inner();
     let ledger = probe.into_ledger();
-    let answer = match (result, ledger.refusal()) {
+    let (answer, sources) = match (result, ledger.refusal()) {
         (_, Some(reason)) => return Err(ProbeFailure::Reuse(reason)),
         // a result reached once its caller gave the probe up may have been cut short, so it
         // never earns a proof
         (_, None) if cancelled() => return Err(ProbeFailure::Cancelled),
-        (Ok(Some(answer)), None) => answer,
         (Ok(None), None) => return Err(ProbeFailure::Cancelled),
-        (Err(stop), None) => return Err(ProbeFailure::Stopped(stop)),
+        (Err(stop), None) => return Err(ProbeFailure::Stopped { stop, sources }),
+        (Ok(Some(answer)), None) => match sources {
+            Some(sources) => (answer, sources),
+            None => {
+                let stop = Stop::Fault("the probe answered without loading the spec".into());
+                return Err(ProbeFailure::Stopped {
+                    stop,
+                    sources: None,
+                });
+            }
+        },
     };
     let status = match answer {
         ProbeAnswer::Settled(_) => StartupStatus::Failed,
         ProbeAnswer::Finished(_) => StartupStatus::Evaluated,
     };
     let proof = can_reuse_speculative(ledger.complete(status)).map_err(ProbeFailure::Reuse)?;
-    Ok((proof, answer))
+    Ok(Probed {
+        proof,
+        answer,
+        sources,
+    })
 }
 
 /// Loads and checks the spec `spec` under the cfg `cfg` with `opts` and `limits`, keeping its
@@ -387,10 +416,7 @@ mod tests {
             &self,
             workers: u32,
             after: Option<Duration>,
-        ) -> (
-            Result<(SpeculativeReuseProof, ProbeAnswer), ProbeFailure>,
-            Duration,
-        ) {
+        ) -> (Result<Probed, ProbeFailure>, Duration) {
             self.probe_within(workers, after, None)
         }
 
@@ -400,10 +426,7 @@ mod tests {
             workers: u32,
             after: Option<Duration>,
             max_elapsed: Option<Duration>,
-        ) -> (
-            Result<(SpeculativeReuseProof, ProbeAnswer), ProbeFailure>,
-            Duration,
-        ) {
+        ) -> (Result<Probed, ProbeFailure>, Duration) {
             let gate = EffectGate::new(AfterSearch::Nothing).unwrap();
             let cancel = Cancel::default();
             let config = RunConfig {
@@ -509,14 +532,20 @@ mod tests {
         assert!(
             matches!(given_up, Err(ProbeFailure::Cancelled)),
             "{:?}",
-            given_up.map(|(_, answer)| answer)
+            given_up.map(|probed| probed.answer)
         );
         assert!(took < Duration::from_secs(30), "{took:?}");
         let (late, took) = spec.probe_within(1, None, Some(Duration::from_millis(200)));
         assert!(
-            matches!(late, Err(ProbeFailure::Stopped(Stop::Limit(_)))),
+            matches!(
+                late,
+                Err(ProbeFailure::Stopped {
+                    stop: Stop::Limit(_),
+                    ..
+                })
+            ),
             "{:?}",
-            late.map(|(_, answer)| answer)
+            late.map(|probed| probed.answer)
         );
         assert!(took < Duration::from_secs(30), "{took:?}");
     }
@@ -593,7 +622,7 @@ mod tests {
             limits: Limits::default(),
         };
         probe(ledger, &spec.0.join("M.tla"), &spec.0.join("M.cfg"), config)
-            .map(|(_, answer)| answer)
+            .map(|probed| probed.answer)
             .unwrap_or_else(|failure| panic!("{failure:?}"))
     }
 }

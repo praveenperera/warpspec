@@ -20,7 +20,7 @@ use warpspec_gen::pipeline::{
     CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
     SuccessorSink, types::StartupIdentity,
 };
-use warpspec_interp::{CompilerInput, PackedModel};
+use warpspec_interp::{CompilerInput, PackedModel, SourceDeps};
 use warpspec_lir::{
     VerifiedModule,
     cpu::lower_cpu_module,
@@ -680,9 +680,6 @@ pub(crate) struct Store {
     spec: PathBuf,
     cfg: PathBuf,
     options: warpspec_interp::Options,
-    /// Digest of every source file snapshotted before startup, so mid-run edits on disk disable
-    /// cache reads and writes instead of keying stale artifacts under edited sources
-    initial_digest: Option<[u8; 32]>,
     limits: Limits,
 }
 
@@ -746,33 +743,14 @@ impl Store {
         self.limits.enabled()
     }
 
-    /// Whether `request` may read or write any cached code or runner artifact, so a pre-startup
-    /// source digest is needed before startup runs
-    pub(crate) fn wants_digest(request: &Request) -> bool {
-        let Some((_, limits)) = cache_policy_parts(&request.effects.cache) else {
-            return false;
-        };
-        needs_code_key(request.backend, limits)
-    }
-
     /// The cache a check reads and writes, none under `--no-cache`; the pin keeps an upgrade
     /// from replacing this warpspec while the check writes there
-    pub(crate) fn for_check(
-        request: &Request,
-        digest: SourceDigest,
-        pinned: &Pinned,
-    ) -> Result<Option<Self>> {
-        let digest = if Self::wants_digest(request) {
-            digest
-        } else {
-            SourceDigest::Known(None)
-        };
-        Self::for_model_with_digest(
+    pub(crate) fn for_check(request: &Request, pinned: &Pinned) -> Result<Option<Self>> {
+        Self::for_model(
             &request.spec,
             &request.cfg,
             &request.options,
             &request.effects.cache,
-            digest,
             pinned,
         )
     }
@@ -785,20 +763,9 @@ impl Store {
         cfg: &Path,
         options: &warpspec_interp::Options,
         cache: &crate::request::Cache,
-        pinned: &Pinned,
-    ) -> Result<Option<Self>> {
-        Self::for_model_with_digest(spec, cfg, options, cache, SourceDigest::ReadNow, pinned)
-    }
-
-    fn for_model_with_digest(
-        spec: &Path,
-        cfg: &Path,
-        options: &warpspec_interp::Options,
-        cache: &crate::request::Cache,
-        digest: SourceDigest,
         _pinned: &Pinned,
     ) -> Result<Option<Self>> {
-        Self::for_model_unpinned(spec, cfg, options, cache, digest)
+        Self::for_model_unpinned(spec, cfg, options, cache)
     }
 
     fn for_model_unpinned(
@@ -806,45 +773,39 @@ impl Store {
         cfg: &Path,
         options: &warpspec_interp::Options,
         cache: &crate::request::Cache,
-        digest: SourceDigest,
     ) -> Result<Option<Self>> {
         let Some((dir, limits)) = cache_policy_parts(cache) else {
             return Ok(None);
-        };
-        let initial_digest = if !limits.enabled() {
-            None
-        } else {
-            match digest {
-                SourceDigest::Known(known) => known,
-                SourceDigest::ReadNow => key::Sources::read_rereadable(spec, cfg, options)
-                    .ok()
-                    .map(|sources| sources.digest()),
-            }
         };
         Ok(Some(Self {
             root: resolve(dir)?,
             spec: spec.to_owned(),
             cfg: cfg.to_owned(),
             options: options.clone(),
-            initial_digest,
             limits,
         }))
     }
 
-    /// This check's pre-compile cache key for `input` and `plan`, none when its key cannot be
-    /// computed or when any source file changed on disk since startup began, which leaves the
-    /// check uncached
+    /// The pre-compile cache key of `input` and `plan` for the run whose startup loaded
+    /// `sources`, none when it cannot be computed or an input can be read only once, which
+    /// leaves the check uncached. It hashes the text that run loaded, whatever the files hold
+    /// by now
     pub(crate) fn input_key(
         &self,
+        sources: &SourceDeps,
         input: &CompilerInput<'_>,
         plan: CompilePlan,
     ) -> Option<InputKey<'_>> {
-        let initial = self.initial_digest?;
-        let sources = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options).ok()?;
-        if sources.digest() != initial {
+        let rereadable = [&self.spec, &self.cfg]
+            .into_iter()
+            .chain(sources.files.iter().map(|(path, _)| path))
+            .all(|path| warpspec_syntax::is_rereadable(path));
+        if !rereadable {
             return None;
         }
-        let key = sources.input_key(input, plan).ok()?;
+        let key = key::Sources::of(&self.spec, sources, &self.options)
+            .input_key(input, plan)
+            .ok()?;
         // feed_compiler_input hashes CheckerOptions, including expansion policy
         // bind this lookup to that snapshot, not another run of the same sources
         Some(InputKey {
@@ -855,20 +816,21 @@ impl Store {
         })
     }
 
-    /// This check's entry for `package`, none when its key cannot be computed or when any source
-    /// file changed on disk since startup began, which leaves the check uncached
+    /// The entry of `package` for the run whose startup loaded `sources`, none when its key
+    /// cannot be computed, which leaves the check uncached
     pub(crate) fn keyed<'s>(
         &'s self,
+        sources: &SourceDeps,
         input: &CompilerInput<'_>,
         plan: CompilePlan,
         package: &'s CompiledPackage,
     ) -> Option<Keyed<'s>> {
-        self.input_key(input, plan)?.bind(input, package)
+        self.input_key(sources, input, plan)?.bind(input, package)
     }
 
     /// Persists a lazily compiled `traced` image into the existing cached `.wscode` entry under
-    /// `key` and refreshes its paired `.wsmeta` checksum, respecting cache limits, source
-    /// immutability, and atomic replacement. Returns `true` when the on-disk `.wscode` entry now
+    /// `key` and refreshes its paired `.wsmeta` checksum, respecting cache limits and atomic
+    /// replacement. Returns `true` when the on-disk `.wscode` entry now
     /// carries compiled trace walks (whether newly upgraded or already present)
     pub(crate) fn persist_traced(
         &self,
@@ -876,14 +838,7 @@ impl Store {
         traced: warpspec_cranelift::TracedImage,
         package: Option<&CompiledPackage>,
     ) -> bool {
-        if !self.limits.keeps_images() || self.initial_digest.is_none() {
-            return false;
-        }
-        let Ok(sources) = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options)
-        else {
-            return false;
-        };
-        if Some(sources.digest()) != self.initial_digest {
+        if !self.limits.keeps_images() {
             return false;
         }
         let upgraded = {
@@ -977,23 +932,10 @@ impl Store {
         &self,
         flags: CompileOptions,
         code_key: &Key,
-        deps: &warpspec_interp::SourceDeps,
+        deps: &SourceDeps,
         mut meta: WarmStartupMeta,
     ) {
-        if !self.limits.keeps_images() || self.initial_digest.is_none() {
-            return;
-        }
-        let Ok(sources) = key::Sources::read_rereadable(&self.spec, &self.cfg, &self.options)
-        else {
-            return;
-        };
-        if Some(sources.digest()) != self.initial_digest {
-            return;
-        }
-        // bind the pre-startup key to the exact bytes startup loaded, and require everything it
-        // depended on to match the verified snapshot so no mid-run edit can key an old pass
-        // under new bytes
-        if key::Sources::of(&self.spec, deps, &self.options).digest() != sources.digest() {
+        if !self.limits.keeps_images() {
             return;
         }
         let Ok(source_key) = key::pre_startup_key_from_bytes(
@@ -1113,37 +1055,7 @@ fn cache_policy_parts(cache: &crate::request::Cache) -> Option<(Option<PathBuf>,
     Some((dir, Limits::new(limit, cache.code_limit)))
 }
 
-/// Whether `backend` may read or write a code or runner cache entry under `limits`, so a
-/// pre-startup source digest is needed before startup runs
-fn needs_code_key(backend: crate::request::Backend, limits: Limits) -> bool {
-    use crate::request::{Backend, Cpu};
-    match backend {
-        Backend::Cpu(Cpu::Interp)
-        | Backend::Automatic {
-            cpu: Cpu::Interp, ..
-        }
-        | Backend::Gpu { .. } => false,
-        Backend::Cpu(Cpu::Auto | Cpu::Jit)
-        | Backend::Automatic {
-            cpu: Cpu::Auto | Cpu::Jit,
-            ..
-        } => limits.keeps_images(),
-        Backend::Cpu(Cpu::Rustc)
-        | Backend::Automatic {
-            cpu: Cpu::Rustc, ..
-        } => limits.enabled(),
-    }
-}
-
-/// How a [`Store`] receives its pre-startup source digest
-pub(crate) enum SourceDigest {
-    /// Reuse a digest already snapshotted before startup (or skip when none is available)
-    Known(Option<[u8; 32]>),
-    /// Read the sources once on demand if the cache keeps images or runners
-    ReadNow,
-}
-
-/// One check's pre-compile cache key, computed once from its verified pre-startup sources and
+/// One check's pre-compile cache key, computed once from the sources its startup loaded and
 /// startup input so a warm JIT cache hit can skip racing tier 0 and later bind the compiled
 /// package without rereading the source files
 pub(crate) struct InputKey<'s> {
@@ -1751,27 +1663,18 @@ pub(crate) struct ScratchRunner {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{Result, SourceDigest, Store};
+    use super::{Result, Store};
     use crate::request::Request;
     use std::path::Path;
 
     /// Constructs a cache store for unit tests without holding the process-wide upgrade lock
     /// on the test binary directory, which `install::tests` acquires exclusively
-    pub(crate) fn store_for_check(
-        request: &Request,
-        digest: SourceDigest,
-    ) -> Result<Option<Store>> {
-        let digest = if Store::wants_digest(request) {
-            digest
-        } else {
-            SourceDigest::Known(None)
-        };
-        Store::for_model_unpinned(
+    pub(crate) fn store_for_check(request: &Request) -> Result<Option<Store>> {
+        store_for_model(
             &request.spec,
             &request.cfg,
             &request.options,
             &request.effects.cache,
-            digest,
         )
     }
 
@@ -1781,7 +1684,7 @@ pub(crate) mod test_support {
         options: &warpspec_interp::Options,
         cache: &crate::request::Cache,
     ) -> Result<Option<Store>> {
-        Store::for_model_unpinned(spec, cfg, options, cache, SourceDigest::ReadNow)
+        Store::for_model_unpinned(spec, cfg, options, cache)
     }
 }
 
@@ -1847,7 +1750,6 @@ mod tests {
             spec: PathBuf::new(),
             cfg: PathBuf::new(),
             options: Default::default(),
-            initial_digest: None,
             limits: Limits::new(Some(CacheLimit::Bytes(0)), None),
         };
         assert!(store.cuda_session(CudaCompiler::DirectPtx).is_none());
@@ -1885,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn mid_run_source_edit_disables_cache_keys_without_failing_in_memory_compile() {
+    fn cache_keys_name_the_sources_startup_loaded_whatever_the_files_hold_later() {
         use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
         use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
 
@@ -1895,7 +1797,6 @@ mod tests {
         let cfg = root.join("M.cfg");
         let original = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 2) % 10\nInv == x # 5\n====\n";
         let edited = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 5) % 10\nInv == x # 5\n====\n";
-        std::fs::write(&tla, original).unwrap();
         std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
 
         let cache = crate::request::Cache {
@@ -1906,51 +1807,45 @@ mod tests {
             },
             code_limit: None,
         };
-        let store = test_support::store_for_model(&tla, &cfg, &Options::default(), &cache)
-            .unwrap()
-            .expect("cache enabled");
-        let effects = crate::dispatch::CheckEffects::new().unwrap();
-        startup(
-            &tla,
-            &cfg,
-            RunConfig {
-                grant: effects.grant(),
-                limits: Default::default(),
-                options: Options::default(),
-            },
-            |outcome| {
+        // the key of a run that loads `loads`, computed once the file holds `later`
+        let key = |loads: &str, later: &str| {
+            std::fs::write(&tla, loads).unwrap();
+            let store = test_support::store_for_model(&tla, &cfg, &Options::default(), &cache)
+                .unwrap()
+                .expect("cache enabled");
+            let config = RunConfig::recorded(Options::default(), Default::default());
+            startup(&tla, &cfg, config, |outcome| {
                 let StartupOutcome::Ready(ready) = outcome else {
                     panic!("expected ready run");
                 };
+                std::fs::write(&tla, later).unwrap();
+                let sources = ready.source_deps();
                 let snap = ready.snapshot().unwrap().clone();
-                let input = snap
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                        EffectGrant::Denied,
-                    )))
-                    .unwrap();
+                let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+                let input = snap.compiler_input(request).unwrap();
                 let plan = CompilePlan::default();
-                let package = plan.compile(&input).unwrap();
-
-                // unchanged sources produce both pre-compile and package-bound keys
-                assert!(store.input_key(&input, plan).is_some());
-                assert!(store.keyed(&input, plan, &package).is_some());
                 let streaming = CompilePlan {
                     successor_sink: SuccessorSink::Streaming,
                     ..Default::default()
                 };
-                assert!(store.keyed(&input, streaming, &package).is_none());
+                let package = plan.compile(&input).unwrap();
                 let streamed = streaming.compile(&input).unwrap();
-                assert!(store.keyed(&input, streaming, &streamed).is_some());
-                assert!(store.keyed(&input, plan, &streamed).is_none());
-
-                // modifying the spec mid-run disables cache reads and writes for this run
-                std::fs::write(&tla, edited).unwrap();
-                assert!(store.input_key(&input, plan).is_none());
-                assert!(store.keyed(&input, plan, &package).is_none());
-                Ok(())
-            },
-        )
-        .unwrap();
+                assert!(store.keyed(sources, &input, plan, &package).is_some());
+                assert!(store.keyed(sources, &input, streaming, &package).is_none());
+                assert!(store.keyed(sources, &input, streaming, &streamed).is_some());
+                assert!(store.keyed(sources, &input, plan, &streamed).is_none());
+                let key = store.input_key(sources, &input, plan).unwrap();
+                Ok(key.key().to_string())
+            })
+            .unwrap()
+        };
+        let first = key(original, original);
+        assert_eq!(key(original, edited), first);
+        // a run that loaded the edited text never gets the original's key, even once the file
+        // holds the original again
+        let other = key(edited, original);
+        assert_ne!(other, first);
+        assert_eq!(key(edited, edited), other);
     }
 
     #[test]
@@ -2001,7 +1896,7 @@ mod tests {
                     .unwrap();
                 let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
                 let package = plan.compile(&input).unwrap();
-                let key = store.input_key(&input, plan).unwrap();
+                let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
                 assert!(!key.has_cached_image(CompileOptions::default()));
 
                 // a corrupt or truncated .wscode file must not report as a valid warm image
@@ -2015,7 +1910,7 @@ mod tests {
                 let keyed = key.bind(&input, &package).unwrap();
                 let (_, used) = keyed.image().unwrap();
                 assert!(!used.hit);
-                let key2 = store.input_key(&input, plan).unwrap();
+                let key2 = store.input_key(ready.source_deps(), &input, plan).unwrap();
                 assert!(key2.has_cached_image(CompileOptions::default()));
                 Ok(())
             },
@@ -2072,7 +1967,7 @@ mod tests {
                     .unwrap();
                 let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
                 let package = plan.compile(&input).unwrap();
-                let key = store.input_key(&input, plan).unwrap();
+                let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
                 let key_hex = key.key.to_string();
                 let keyed = key.bind(&input, &package).unwrap();
                 let (_, used) = keyed.image().unwrap();
@@ -2094,7 +1989,7 @@ mod tests {
                     ..CompileOptions::default()
                 };
 
-                let key2 = store.input_key(&input, plan).unwrap();
+                let key2 = store.input_key(ready.source_deps(), &input, plan).unwrap();
 
                 // valid .wscode + valid .wsmeta within budget returns true
                 assert!(key2.has_cached_image(within_auto));
@@ -2123,140 +2018,6 @@ mod tests {
             },
         )
         .unwrap();
-    }
-
-    #[test]
-    fn disabled_cache_skips_pre_startup_source_parsing() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let pinned = crate::install::Pinned::acquire().unwrap();
-        let zero = crate::request::Cache {
-            policy: CachePolicy::Directory {
-                dir: root.join("cache"),
-                dir_origin: crate::request::CacheOrigin::Flag,
-                limit: Some((CacheLimit::Bytes(0), crate::request::CacheOrigin::Flag)),
-            },
-            code_limit: None,
-        };
-        let store = Store::for_model(
-            &root.join("Missing.tla"),
-            &root.join("Missing.cfg"),
-            &warpspec_interp::Options::default(),
-            &zero,
-            &pinned,
-        )
-        .unwrap()
-        .expect("store constructed");
-        assert!(store.initial_digest.is_none());
-    }
-
-    #[test]
-    fn wants_digest_and_for_check_skip_backends_and_limits_without_code_keys() {
-        use crate::request::{Backend, CacheOrigin, Cpu};
-        use clap::Parser;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let pinned = crate::install::Pinned::acquire().unwrap();
-        let make_request = |args: &[&str], vars: &[(&str, &str)]| {
-            let cli = crate::request::Cli::try_parse_from(
-                ["warpspec", "check", "Missing.tla"]
-                    .into_iter()
-                    .chain(args.iter().copied()),
-            )
-            .unwrap();
-            let crate::request::Cmd::Check(c) = cli.cmd else {
-                panic!("expected check");
-            };
-            let mut req = c
-                .try_into_request_with(|key| {
-                    vars.iter()
-                        .find(|(k, _)| *k == key)
-                        .map(|(_, v)| std::ffi::OsString::from(*v))
-                })
-                .unwrap();
-            req.spec = root.join("Missing.tla");
-            req.cfg = root.join("Missing.cfg");
-            req.effects.cache.policy = match req.effects.cache.policy {
-                CachePolicy::Bypass => CachePolicy::Bypass,
-                CachePolicy::Default => CachePolicy::Directory {
-                    dir: root.join("cache"),
-                    dir_origin: CacheOrigin::Flag,
-                    limit: None,
-                },
-                CachePolicy::Limit { limit, origin } => CachePolicy::Directory {
-                    dir: root.join("cache"),
-                    dir_origin: CacheOrigin::Flag,
-                    limit: Some((limit, origin)),
-                },
-                other => other,
-            };
-            req
-        };
-
-        // Backend::Cpu(Cpu::Interp) and Backend::Automatic { cpu: Cpu::Interp, .. }
-        for req in [
-            make_request(&["--cpu", "--cpu-backend", "interp"], &[]),
-            make_request(&["--cpu-backend", "interp"], &[]),
-            make_request(&[], &[("WARPSPEC_CPU_BACKEND", "interp")]),
-        ] {
-            assert!(!Store::wants_digest(&req), "{:?}", req.backend);
-            let store = Store::for_check(&req, SourceDigest::ReadNow, &pinned)
-                .unwrap()
-                .expect("store constructed");
-            assert!(store.initial_digest.is_none());
-        }
-
-        // forced Backend::Gpu never calls Store::input_key, though it still builds a Store for
-        // cuda_session
-        let gpu_req = make_request(&["--gpu"], &[]);
-        assert!(matches!(gpu_req.backend, Backend::Gpu { .. }));
-        assert!(!Store::wants_digest(&gpu_req));
-        let gpu_store = Store::for_check(&gpu_req, SourceDigest::ReadNow, &pinned)
-            .unwrap()
-            .expect("gpu store constructed");
-        assert!(gpu_store.initial_digest.is_none());
-
-        // JIT and Automatic(Auto/Jit) with WARPSPEC_CODE_CACHE_MAX=0 skip code keys
-        for args in [
-            &["--cpu", "--cpu-backend", "jit"][..],
-            &["--cpu-backend", "jit"][..],
-            &["--cpu"][..],
-            &[][..],
-        ] {
-            let req = make_request(args, &[("WARPSPEC_CODE_CACHE_MAX", "0")]);
-            assert!(!Store::wants_digest(&req), "{args:?}");
-            let store = Store::for_check(&req, SourceDigest::ReadNow, &pinned)
-                .unwrap()
-                .expect("store constructed");
-            assert!(store.initial_digest.is_none());
-        }
-
-        // rustc still needs a code key when only WARPSPEC_CODE_CACHE_MAX=0 disables JIT images
-        let rustc_req = make_request(
-            &["--cpu", "--cpu-backend", "rustc"],
-            &[("WARPSPEC_CODE_CACHE_MAX", "0")],
-        );
-        assert!(matches!(rustc_req.backend, Backend::Cpu(Cpu::Rustc)));
-        assert!(Store::wants_digest(&rustc_req));
-
-        // disabled caches and zero cache limits never want a digest
-        let bypass = make_request(&["--no-cache"], &[]);
-        assert!(!Store::wants_digest(&bypass));
-        assert!(
-            Store::for_check(&bypass, SourceDigest::ReadNow, &pinned)
-                .unwrap()
-                .is_none()
-        );
-        let zero_limit = make_request(
-            &["--cpu", "--cpu-backend", "rustc", "--cache-max", "0"],
-            &[],
-        );
-        assert!(!Store::wants_digest(&zero_limit));
-
-        // default JIT / Automatic(Auto) with cache enabled wants a digest
-        let default_req = make_request(&[], &[]);
-        assert!(Store::wants_digest(&default_req));
     }
 
     #[test]
@@ -2319,7 +2080,7 @@ Inv == x # 1
                     .unwrap();
                 let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
                 let package = plan.compile(&input).unwrap();
-                let key = store.input_key(&input, plan).unwrap();
+                let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
                 let key_hex = key.key.to_string();
                 assert!(matches!(
                     key.warm_jit(&input, CompileOptions::default()),
@@ -2335,7 +2096,7 @@ Inv == x # 1
                 assert!(meta_path.is_file());
                 assert!(code_path.is_file());
 
-                let key2 = store.input_key(&input, plan).unwrap();
+                let key2 = store.input_key(ready.source_deps(), &input, plan).unwrap();
                 let WarmLookup::Hit(warm) = key2.warm_jit(&input, CompileOptions::default()) else {
                     panic!("expected warm JIT cache hit");
                 };
@@ -2534,7 +2295,7 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                 let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
                 let package = plan.compile(&input).unwrap();
                 let module = package.lir().expect("verdict LIR");
-                let input_key = store.input_key(&input, plan).unwrap();
+                let input_key = store.input_key(ready.source_deps(), &input, plan).unwrap();
                 let key = input_key.key().clone();
                 let keyed = input_key.bind(&input, &package).unwrap();
                 let (bare, used) = keyed.image().unwrap();
@@ -2572,7 +2333,7 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                     assert_eq!(std::fs::read(&meta_path).unwrap(), bare_meta_bytes);
                     assert!(matches!(
                         tight
-                            .input_key(&input, plan)
+                            .input_key(ready.source_deps(), &input, plan)
                             .unwrap()
                             .warm_jit(&input, CompileOptions::default()),
                         WarmLookup::Hit(_)
@@ -2592,7 +2353,7 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                 let upgraded_meta_bytes = std::fs::read(&meta_path).unwrap();
                 assert!(upgraded_bytes.len() > bare_bytes.len());
                 let WarmLookup::Hit(warm) = store
-                    .input_key(&input, plan)
+                    .input_key(ready.source_deps(), &input, plan)
                     .unwrap()
                     .warm_jit(&input, CompileOptions::default())
                 else {
@@ -2649,9 +2410,11 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                 assert!(meta_path.is_file());
                 assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
 
-                // editing the source file mid-run disables persist_traced
+                // the key names the text startup loaded, so a later edit changes neither
                 std::fs::write(&tla, format!("{body}\n(* edited *)\n")).unwrap();
-                assert!(!store.persist_traced(&key, traced, Some(&package)));
+                let after = store.input_key(ready.source_deps(), &input, plan).unwrap();
+                assert_eq!(after.key().to_string(), key.to_string());
+                assert!(store.persist_traced(&key, traced, Some(&package)));
                 Ok(())
             },
         )

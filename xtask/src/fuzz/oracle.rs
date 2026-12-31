@@ -2195,6 +2195,53 @@ mod tests {
     }
 
     #[test]
+    fn a_later_failed_possible_never_stands_in_for_the_first() {
+        let tlc = parse_tlc(
+            "Error: The _POSSIBLE predicate P at line 4, col 6 to line 4, col 10 of module Fuzz was never witnessed.\n\
+             2 states generated, 1 distinct states found, 0 states left on queue.\n\
+             The depth of the complete state graph search is 1.\n",
+            Some(10),
+            TlcMode::Bfs,
+        );
+        assert_eq!(tlc.evidence.unwitnessed(), Some("P"));
+        let row = |name: &str, outcome: &str| {
+            serde_json::json!({"name":name,"location":"line 4, col 6 to line 4, col 10 of module Fuzz",
+                "kind":"possible","outcome":outcome,"message":null})
+        };
+        let run = |rows: &[Value], violation: Value| {
+            let report = serde_json::json!({
+                "result":"violation", "exit_code":10, "cpu_backend":"interp", "violation":violation,
+                "threads":1,"workers_ran":1,"parallel_batches":0,
+                "stats":{"generated":2,"distinct":1,"depth":1}, "prints":[],
+                "postcondition":{"checked":rows,"printed":[],"error":null}
+            });
+            parse_report_value(&report, Some(10), CpuBackend::Interp)
+        };
+        for violation in [
+            Value::Null,
+            serde_json::json!({"kind":"possible","property":"P"}),
+            serde_json::json!({"kind":"possible","property":"Q"}),
+        ] {
+            let ws = run(&[row("Q", "false"), row("P", "false")], violation.clone());
+            assert_eq!(ws.outcome, Outcome::Fault, "{violation}");
+            assert_ne!(ws.evidence.unwitnessed(), Some("P"), "{violation}");
+        }
+        // Q alone is a valid report that names another predicate than TLC does
+        let ws = run(&[row("Q", "false")], Value::Null);
+        assert_eq!(ws.outcome, Outcome::Postcondition);
+        assert_ne!(
+            ws.evidence.postcondition_failure,
+            tlc.evidence.postcondition_failure
+        );
+        let ws = run(&[row("Q", "true"), row("P", "false")], Value::Null);
+        assert_eq!(ws.outcome, Outcome::Postcondition);
+        assert_eq!(
+            ws.evidence.postcondition_failure,
+            tlc.evidence.postcondition_failure
+        );
+    }
+
+    #[test]
     fn dfid_worker_failure_is_not_an_assumption_verdict() {
         let assumption =
             "Error: Evaluating assumption line 4, col 8 to line 4, col 19 of module Fuzz failed.";

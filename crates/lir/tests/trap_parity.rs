@@ -10,6 +10,9 @@ pub mod fixtures;
 mod harness;
 #[path = "support/trap_cases.rs"]
 mod trap_cases;
+#[cfg(unix)]
+#[path = "support/trapped_key.rs"]
+mod trapped_key;
 
 use std::fmt::Write as _;
 
@@ -261,7 +264,9 @@ int main() {
         printf(\" \");
         uint n = successors(s, k);
         uint inv = invariants_hold(s);
-        printf(\" n=%u ovf=%u inv=%u key=%lu\\n\", n, k.ovf, inv, fingerprint(s));
+        ulong key = 0;
+        bool keyed = fingerprint(s, key);
+        printf(\" n=%u ovf=%u inv=%u keyed=%d key=%lu\\n\", n, k.ovf, inv, keyed, keyed ? key : 0ul);
     }
     return 0;
 }
@@ -271,25 +276,187 @@ int main() {
         let lines: Vec<&str> = out.lines().collect();
         let refused = warpspec_abi::INV_OVERFLOW;
         let want = [
-            " 10,0, n=2 ovf=0 inv=0 key=0".to_string(),
-            " 10, n=1 ovf=1 inv=0 key=0".into(),
-            format!(" 10,60, n=2 ovf=0 inv={refused} key=0"),
-            // the key is new to the visited set, so the kernel asks `invariants_hold`
-            format!(" 10,30, n=2 ovf=0 inv={refused} key="),
-            " 10,20, n=2 ovf=0 inv=0 key=60".into(),
-            " 10,15, n=2 ovf=0 inv=1 key=30".into(),
+            " 10,0, n=2 ovf=0 inv=0 keyed=1 key=0".to_string(),
+            " 10, n=1 ovf=1 inv=0 keyed=1 key=0".into(),
+            format!(" 10,60, n=2 ovf=0 inv={refused} keyed=1 key=0"),
+            " 10,30, n=2 ovf=0 inv=0 keyed=0 key=0".into(),
+            " 10,20, n=2 ovf=0 inv=0 keyed=1 key=60".into(),
+            " 10,15, n=2 ovf=0 inv=1 keyed=1 key=30".into(),
         ];
-        assert_eq!(lines.len(), want.len(), "{out}");
-        for (x, (got, want)) in lines.iter().zip(&want).enumerate() {
-            if x == 3 {
-                let key = got
-                    .strip_prefix(want.as_str())
-                    .unwrap_or_else(|| panic!("{got}"));
-                assert_ne!(key.parse::<u64>().unwrap(), 0, "{got}");
-            } else {
-                assert_eq!(got, want);
-            }
+        assert_eq!(lines, want);
+    }
+
+    /// Runs metal/msl's kernels, one thread at a time, on the model whose second state has no
+    /// key and whose first holds the key a stand-in for it would take
+    fn trapped_key_kernels(tag: &str, live: bool, kernels: &[&str], main: &str) -> String {
+        let model = harness::host_source(&trapped_key::module(live), Dialect::Msl);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut tu = model;
+        writeln!(
+            tu,
+            "#include \"{}\"",
+            root.join("tests/host/msl_kernels.h").display()
+        )
+        .unwrap();
+        for name in kernels {
+            tu += &std::fs::read_to_string(root.join("../metal/msl").join(name)).unwrap();
         }
+        writeln!(
+            tu,
+            "static const ulong COLLIDING = {}ul;",
+            trapped_key::COLLIDING_KEY
+        )
+        .unwrap();
+        tu.push_str(main);
+        sanitized(tag, &tu)
+    }
+
+    /// The plain and ordered searches stop with the encoding error at the state without a key,
+    /// never passing it as a repeat of Init's
+    #[test]
+    fn msl_searches_stop_at_a_state_without_a_key() {
+        let out = trapped_key_kernels(
+            "msl-key-bfs",
+            false,
+            &["bfs.metal"],
+            "
+int main() {
+    const uint k = 18u;
+    std::vector<atomic_uint> table(2ul << k), stats(8), len(1), cands(1);
+    std::vector<ulong> cur{0ul}, next(4), cand(4), cand_fp(4), cand_key(4), fp(2);
+    std::vector<uint> ctl(8), code(2);
+    Args a{1ul, 4ul, k, 0u, 0u, 0u};
+    ws_seed(cur.data(), next.data(), len.data(), table.data(), stats.data(), a, 0u);
+    printf(\"seed err=%u added=%u held=%d\\n\", stats[ST_ERR].v, stats[ST_ADDED].v, ws_contains(table.data(), k, COLLIDING));
+    ctl[CTL_N] = 1u;
+    ws_expand(cur.data(), next.data(), len.data(), table.data(), stats.data(), a, ctl.data(), 0u);
+    printf(\"expand err=%u added=%u\\n\", stats[ST_ERR].v, stats[ST_ADDED].v);
+    stats.assign(8, atomic_uint{0u});
+    SymExpandArgs sym{0ul, 1ul, 4ul, k, 0u};
+    ws_expand_sym(cur.data(), cand.data(), cand_fp.data(), cand_key.data(), cands.data(), table.data(), stats.data(), sym, 0u);
+    printf(\"ordered err=%u candidates=%u\\n\", stats[ST_ERR].v, cands[0].v);
+    std::vector<ulong> init{0ul, 1ul};
+    for (uint tid = 0; tid < 2; tid++) {
+        ws_init_eval(init.data(), fp.data(), code.data(), 2ul, tid);
+    }
+    printf(\"init codes=%u,%u\\n\", code[0], code[1]);
+    return 0;
+}
+",
+        );
+        let encoding = warpspec_abi::ERR_ENCODING;
+        let refused = warpspec_abi::INV_OVERFLOW;
+        assert_eq!(
+            out,
+            format!(
+                "seed err=0 added=1 held=1\nexpand err={encoding} added=1\nordered err={encoding} candidates=0\ninit codes=0,{refused}\n"
+            )
+        );
+    }
+
+    /// The compact search's level table, its filter and its ordered expansion all record the
+    /// encoding error, and none of them keeps the state
+    #[test]
+    fn msl_compact_searches_stop_at_a_state_without_a_key() {
+        let out = trapped_key_kernels(
+            "msl-key-compact",
+            false,
+            &["bfs.metal", "compact.metal"],
+            "
+int main() {
+    std::vector<ulong> cur{0ul}, cand{1ul, 0ul}, miss(4), miss_fp(4), cand_fp(4), cand_key(4);
+    std::vector<uint> cand_len{1u};
+    std::vector<atomic_uint> miss_len(1), stats(8), cands(1);
+    CGeo g{16ul, 52u, 60u, 8u, 0u};
+    std::vector<ulong> set(16 * 8);
+    ws_cfilter(cand.data(), cand_len.data(), miss.data(), miss_fp.data(), miss_len.data(), set.data(), g, stats.data(), 0u);
+    printf(\"filter err=%u misses=%u\\n\", stats[ST_ERR].v, miss_len[0].v);
+    stats.assign(8, atomic_uint{0u});
+    CSymExpandArgs a{1ul, 4ul, 0u, 0u};
+    ws_cexpand_sym(cur.data(), cand.data(), cand_fp.data(), cand_key.data(), cands.data(), set.data(), g, stats.data(), a, 0u);
+    printf(\"ordered err=%u candidates=%u\\n\", stats[ST_ERR].v, cands[0].v);
+    return 0;
+}
+",
+        );
+        let encoding = warpspec_abi::ERR_ENCODING;
+        assert_eq!(
+            out,
+            format!("filter err={encoding} misses=0\nordered err={encoding} candidates=0\n")
+        );
+    }
+
+    /// The liveness recording stops too, and a trapped initial state carries the code the host
+    /// refuses
+    #[test]
+    fn msl_liveness_recording_stops_at_a_state_without_a_key() {
+        let out = trapped_key_kernels(
+            "msl-key-live",
+            true,
+            &["bfs.metal", "live.metal"],
+            "
+int main() {
+    const uint k = 18u;
+    std::vector<atomic_uint> table(2ul << k), ctl(14);
+    std::vector<uint> ids(1ul << k), src(8), dst(8), act(1), init_err(6);
+    std::vector<ulong> states{0ul, 1ul, 0ul, 0ul}, sbits(4 * LIVE_SW), ebits(8 * LIVE_EW);
+    RecArgs a{0u, 1u, k, 4u, 4u, 0u, 0u};
+    ctl[R_STATES].v = 1u;
+    lv_seed(table.data(), ids.data(), states.data(), sbits.data(), src.data(), dst.data(), ebits.data(), ctl.data(), a, act.data(), init_err.data(), 0u);
+    printf(\"seed err=%u\\n\", ctl[R_ERR].v);
+    lv_expand(table.data(), ids.data(), states.data(), sbits.data(), src.data(), dst.data(), ebits.data(), ctl.data(), a, act.data(), 0u);
+    printf(\"expand err=%u states=%u edges=%u\\n\", ctl[R_ERR].v, ctl[R_STATES].v, ctl[R_EDGES].v);
+    ctl[R_ERR].v = 0u;
+    a.n = 2u;
+    lv_seed(table.data(), ids.data(), states.data(), sbits.data(), src.data(), dst.data(), ebits.data(), ctl.data(), a, act.data(), init_err.data(), 1u);
+    printf(\"init err=%u code=%u\\n\", ctl[R_ERR].v, init_err[5]);
+    return 0;
+}
+",
+        );
+        let encoding = warpspec_abi::ERR_ENCODING;
+        let refused = warpspec_abi::INV_OVERFLOW;
+        assert_eq!(
+            out,
+            format!(
+                "seed err=0\nexpand err={encoding} states=1 edges=0\ninit err={encoding} code={refused}\n"
+            )
+        );
+    }
+
+    /// The counterexample kernels give the state the code the host refuses before it looks the
+    /// key up
+    #[test]
+    fn msl_traces_mark_a_state_without_a_key() {
+        let out = trapped_key_kernels(
+            "msl-key-trace",
+            false,
+            &["trace.metal"],
+            "
+int main() {
+    std::vector<ulong> cur{0ul}, first{0ul}, words(4), fp(4), site(4), cursor(4), pit(4), init{0ul, 1ul};
+    std::vector<uint> code(4), slot(4), copy(4), outcome(4), inv(4), pcode(4), pslot(4), pafter(4), eval(2);
+    TrArgs a{1ul};
+    ws_tr_emit(cur.data(), first.data(), words.data(), fp.data(), code.data(), slot.data(), first.data(), pcode.data(), pslot.data(), pafter.data(), pit.data(), a, 0u);
+    printf(\"emit word=%lu code=%u\\n\", words[0], code[0]);
+    ws_tr_ordered(cur.data(), first.data(), slot.data(), copy.data(), outcome.data(), code.data(), site.data(), cursor.data(), words.data(), fp.data(), inv.data(), a, 0u);
+    printf(\"ordered kept=%d code=%u\\n\", outcome[0] == TRACED_KEPT, inv[0]);
+    TrArgs both{2ul};
+    for (uint tid = 0; tid < 2; tid++) {
+        ws_tr_eval(init.data(), fp.data(), eval.data(), both, tid);
+    }
+    printf(\"eval codes=%u,%u\\n\", eval[0], eval[1]);
+    return 0;
+}
+",
+        );
+        let refused = warpspec_abi::INV_OVERFLOW;
+        assert_eq!(
+            out,
+            format!(
+                "emit word=1 code={refused}\nordered kept=1 code={refused}\neval codes=0,{refused}\n"
+            )
+        );
     }
 
     /// A trace walk that traps gives the count the host refuses to lay out

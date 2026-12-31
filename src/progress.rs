@@ -75,8 +75,7 @@ struct Meter {
     /// When the search gave its first count
     started: Option<Instant>,
     latest: Option<Snapshot>,
-    /// Distinct and generated initial states, once a breadth-first search started level 1 or
-    /// a simulation its first behavior
+    /// Distinct and generated initial states, once a breadth-first search started level 1
     init: Option<(u64, u64)>,
     /// Every level a depth-first search started
     deepened: Vec<Deepening>,
@@ -133,14 +132,6 @@ impl Meter {
                 self.init.get_or_insert(totals);
             }
             (*init, *init_generated) = self.init.unzip();
-        }
-        // a compiled walk first counts Init's states, every one of which it can walk from
-        if let Snapshot::Simulate {
-            generated,
-            traces: 0,
-        } = s
-        {
-            self.init.get_or_insert((generated, generated));
         }
         if let Snapshot::Dfid {
             depth,
@@ -313,8 +304,6 @@ pub(crate) struct Tick {
     pub since: Duration,
     /// States generated and distinct states found at the previous report, 0 before the first
     pub previous: (u64, u64),
-    /// Distinct and generated initial states, once the search counted them
-    pub init: Option<(u64, u64)>,
 }
 
 impl Tick {
@@ -417,14 +406,13 @@ struct Shown {
 impl Shown {
     /// Shows the meter's counts if a report is due
     fn poll(&mut self, render: &mut dyn Render, cadence: Cadence) {
-        let (attempt, search, started, latest, init, paused) = {
+        let (attempt, search, started, latest, paused) = {
             let m = meter();
             (
                 m.attempt,
                 m.search.clone(),
                 m.started,
                 m.latest,
-                m.init,
                 m.paused.is_some(),
             )
         };
@@ -460,7 +448,6 @@ impl Shown {
             elapsed: now - started,
             since: now - since,
             previous,
-            init,
         };
         render.render(&search, &counts, &tick);
         self.last = Some((now, totals(&counts)));
@@ -620,7 +607,9 @@ fn human_line(counts: &Snapshot, tick: &Tick) -> String {
             grouped(generated),
             grouped(distinct),
         ),
-        Snapshot::Simulate { generated, traces } => format!(
+        Snapshot::Simulate {
+            generated, traces, ..
+        } => format!(
             "progress: {} behaviors, {} states generated ({rate} states/s, {elapsed})",
             grouped(traces),
             grouped(generated),
@@ -694,10 +683,13 @@ mod tests {
             })
         ));
         meter.start(search("Cranelift JIT", None));
-        for (generated, traces) in [(3, 0), (11, 2)] {
-            meter.record(Snapshot::Simulate { generated, traces });
-        }
-        assert_eq!(meter.init, Some((3, 3)));
+        let walking = Snapshot::Simulate {
+            generated: 11,
+            traces: 2,
+            init: Some(3),
+        };
+        meter.record(walking);
+        assert_eq!((meter.latest, meter.init), (Some(walking), None));
         let why = "the encoding overflowed".to_owned();
         meter.start(search("interpreter", Some(why)));
         assert_eq!((meter.attempt, meter.latest, meter.init), (3, None, None));
@@ -732,7 +724,6 @@ mod tests {
             elapsed: Duration::from_secs(75),
             since: Duration::from_secs(2),
             previous: (1000, 0),
-            init: None,
         };
         assert_eq!(
             human_line(&bfs(7, 5000), &tick),

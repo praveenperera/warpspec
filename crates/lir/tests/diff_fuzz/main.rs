@@ -427,8 +427,12 @@ fn every_model_compiles_as_host_cpp() {
                         let m=model(name);
                         // MSL refuses a model that needs 128-bit integers
                         let code = emit(&GpuModule::try_from(m.clone()).ok()?, d).ok()?;
+                        let key = match d {
+                            Dialect::Msl => "ulong key; fingerprint(s, key)",
+                            Dialect::Cuda => "auto key = fingerprint(s)",
+                        };
                         let tu = format!(
-                            "{}{code}\ntemplate <typename T> struct ws_probe_sink {{ void generated() {{}} void overflow() {{}} void emit(const T&) {{}} }};\nint main() {{ State s{{}}; ws_probe_sink<State> k; return (int)(successors(s, k) + invariants_hold(s) + fingerprint(s) + CHECK_DEADLOCK); }}\n",
+                            "{}{code}\ntemplate <typename T> struct ws_probe_sink {{ void generated() {{}} void overflow() {{}} void emit(const T&) {{}} }};\nint main() {{ State s{{}}; ws_probe_sink<State> k; {key}; return (int)(successors(s, k) + invariants_hold(s) + key + CHECK_DEADLOCK); }}\n",
                             c_head(d, m.meta.words)
                         );
                         let src = dir.join(format!("{name}-{d:?}.cpp"));

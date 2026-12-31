@@ -75,6 +75,8 @@ fn ordered_record() {
     };
     let mut r = OrderedRecords::zeroed(1, 1, 2);
     (r.outcome[0], r.code[0], r.site[0]) = outcome.operands();
+    let inv: u32 = kani::any();
+    r.inv[0] = inv;
     r.cursor[1] = site;
     let row = r.row(0..1, 1, 2).unwrap();
     assert!(row.len() == 1 && row[0].cursor[1] == site);
@@ -90,8 +92,11 @@ fn ordered_record() {
             assert!(kind == Kind::Constrained && count == 1 && c == code);
         }
         Candidate::Intermediate => assert!(kind == Kind::Intermediate && count == 1),
-        Candidate::Kept { .. } => {
-            assert!(kind == Kind::Built && count == 1);
+        Candidate::Kept { code: c, .. } => {
+            assert!(kind == Kind::Built && count == 1 && c == inv && inv != abi::INV_OVERFLOW);
+        }
+        Candidate::Trapped(_) => {
+            assert!(kind == Kind::Built && count == 1 && inv == abi::INV_OVERFLOW);
         }
         _ => unreachable!(),
     }

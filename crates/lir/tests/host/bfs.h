@@ -20,6 +20,21 @@ static const unsigned ws_init_pruned[] = {0};
 // the lowest of two invariant codes, 0 being none
 static unsigned first_failure(unsigned a, unsigned b) { return a == 0 ? b : (b == 0 ? a : (a < b ? a : b)); }
 
+// The state's key, or false when evaluating it trapped, which only MSL's entry point reports
+#ifdef WS_MSL
+static bool key_of(const State& s, unsigned long long& key) {
+    ulong k = 0;
+    bool keyed = fingerprint(s, k);
+    key = k;
+    return keyed;
+}
+#else
+static bool key_of(const State& s, unsigned long long& key) {
+    key = (unsigned long long)fingerprint(s);
+    return true;
+}
+#endif
+
 struct HostSink {
     std::vector<State>* out;
     unsigned long long gen = 0;
@@ -51,7 +66,12 @@ int main() {
         for (unsigned w = 0; w < WS_W; w++) {
             s[w] = ws_init_words[i * WS_W + w];
         }
-        if (!seen.insert((unsigned long long)fingerprint(s)).second) {
+        unsigned long long key;
+        if (!key_of(s, key)) {
+            finish(seen.size(), gen, 1, "encoding", 0);
+            return 0;
+        }
+        if (!seen.insert(key).second) {
             continue;
         }
         unsigned long long c = invariants_hold(s);
@@ -96,7 +116,12 @@ int main() {
                 return 0;
             }
             for (auto& t : succ) {
-                if (!seen.insert((unsigned long long)fingerprint(t)).second) {
+                unsigned long long key;
+                if (!key_of(t, key)) {
+                    finish(seen.size(), gen, depth, "encoding", 0);
+                    return 0;
+                }
+                if (!seen.insert(key).second) {
                     continue;
                 }
                 unsigned long long c = invariants_hold(t);

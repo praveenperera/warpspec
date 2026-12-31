@@ -1,5 +1,5 @@
 //! The report `docs/schema/check-v1.json` describes
-use super::{Finished, NUMBER_TOO_BIG, Render, lines};
+use super::{Finished, Render, UNREAD, Unread, lines};
 use crate::report::answer::{Answer, AnswerKind, CheckTrace, Publication, resolution};
 use crate::report::totals::{self, Search};
 use crate::report::transcript::StopTranscript;
@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use warpspec_abi::finalization::CheckKind;
 use warpspec_abi::trace_recovery::{RecoveryFailureKind, RecoveryPhase, TraceRecoveryOutcome};
 use warpspec_interp::{
-    AliasedTrace, DisplayKind, InitReported, NumeralSite, PostconditionHeld, Postconditions,
-    PrintPhase, PropertyKind, Trace, Verdict,
+    AliasedTrace, DisplayKind, InitReported, PostconditionHeld, Postconditions, PrintPhase,
+    PropertyKind, Trace, Verdict,
 };
 use warpspec_value::TlcError;
 
@@ -27,23 +27,9 @@ impl Render for Json<'_> {
         ExitCode::from(stop.stop.tag.kind().exit_code())
     }
 
-    fn number_too_big(
-        &self,
-        site: NumeralSite,
-        numeral: &str,
-        message: &str,
-        startup: &[Vec<String>],
-    ) -> ExitCode {
-        let site = match site {
-            NumeralSite::Spec => "spec",
-            NumeralSite::Cfg => "cfg",
-        };
-        let met = (site, numeral, message);
-        println!(
-            "{}",
-            draft::number_too_big(self.0, NUMBER_TOO_BIG, startup, met)
-        );
-        ExitCode::from(NUMBER_TOO_BIG)
+    fn unread(&self, what: Unread<'_>, message: &str, startup: &[Vec<String>]) -> ExitCode {
+        println!("{}", draft::unread(self.0, UNREAD, startup, what, message));
+        ExitCode::from(UNREAD)
     }
 }
 

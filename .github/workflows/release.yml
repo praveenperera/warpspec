@@ -319,10 +319,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(sha256sum archive.tar.gz)" = "$(cat archive.sha256)"
-          asset="warpspec-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz"
+          base="warpspec-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu"
+          asset="$base.tar.gz"
           mv archive.tar.gz "$asset"
-          sha256sum "$asset" > "$asset.sha256"
-          gh release upload "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          sha256sum "$asset" > "$base.sha256"
+          gh release upload "$GITHUB_REF_NAME" "$asset" "$base.sha256" --repo "$GITHUB_REPOSITORY" --clobber
 
   manual-linux-build:
     needs: [check-versions, choose-runner]

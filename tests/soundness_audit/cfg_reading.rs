@@ -5,9 +5,10 @@
 
 use serde_json::json;
 
+use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::AUTO_COLD;
 use crate::support::{
-    Expect, Tlc, assert_every_run, assert_report, check, check_every_run, write_spec,
+    Expect, Tlc, assert_every_run, assert_report, check, check_every_run, tlc, write_spec,
 };
 
 #[test]
@@ -176,5 +177,93 @@ fn a_module_scoped_replacement_reaches_every_body_sharing_it() {
             v,
             &Tlc::Violated("Inv", &init),
         );
+    }
+}
+
+/// TLC counts a set's entries as it reads the cfg, before SANY reads the spec, so a set past
+/// `-maxSetSize` comes before a later cfg error and every error of the spec, and only an earlier
+/// cfg error before it (TLC 2026.12.27)
+#[test]
+fn an_oversized_cfg_set_comes_before_every_later_error() {
+    const TEN: &str = "{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}";
+    const ELEVEN: &str = "{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}";
+    let module = |init: &str| {
+        format!(
+            "---- MODULE M ----\nCONSTANT S\nVARIABLE x\nInit == x = {init}\nNext == x' = x\n====\n"
+        )
+    };
+    let entry = "INIT Init\nNEXT Next\n";
+    let good = module("0");
+    let syntax = module("");
+    let unknown = module("Undefined");
+    let set = |entries: &str| format!("{entry}CONSTANT S = {entries}\n");
+    let (oversized, admitted) = (set(ELEVEN), set(TEN));
+
+    let raised: [(&str, Option<&str>, String); 8] = [
+        ("an accepted spec", Some(&good), oversized.clone()),
+        ("a syntax error", Some(&syntax), oversized.clone()),
+        ("an undefined name", Some(&unknown), oversized.clone()),
+        ("a missing spec", None, oversized.clone()),
+        (
+            "a later cfg error",
+            Some(&good),
+            format!("{oversized}CONSTANT = =\n"),
+        ),
+        (
+            "a later oversized numeral",
+            Some(&good),
+            format!("{oversized}CONSTANT T = 99999999999\n"),
+        ),
+        (
+            "an unfinished set around it",
+            Some(&good),
+            format!("{entry}CONSTANT S = {{{ELEVEN},\n"),
+        ),
+        (
+            "a missing INIT",
+            Some(&good),
+            format!("NEXT Next\nCONSTANT S = {ELEVEN}\n"),
+        ),
+    ];
+    let args = ["-tool", "-maxSetSize", "10", "M"];
+    let run = |tla: Option<&str>, cfg: &str, backend: &str| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        if let Some(tla) = tla {
+            std::fs::write(dir.path().join("M.tla"), tla).unwrap();
+        }
+        std::fs::write(dir.path().join("M.cfg"), cfg).unwrap();
+        tlc(dir.path(), backend, &args)
+    };
+    for backend in EVERY_BACKEND {
+        for (name, tla, cfg) in &raised {
+            let (code, text) = run(*tla, cfg, backend);
+            assert_eq!(code, Some(255), "{name} on {backend}: {text}");
+            assert!(
+                text.contains(
+                    "@!@!@STARTMSG 1000:1 @!@!@\n\
+                     Attempted to construct a set with too many elements (>10)."
+                ),
+                "{name} on {backend}: {text}"
+            );
+            assert!(
+                !text.contains("Starting SANY"),
+                "{name} on {backend}: {text}"
+            );
+        }
+        let twice = format!("INIT Init\n{oversized}");
+        for (name, tla, cfg, exit, message) in [
+            ("a full set", &good, &admitted, 0, 2193),
+            ("a full set, syntax error", &syntax, &admitted, 150, 3002),
+            ("an earlier cfg error", &syntax, &twice, 151, 5004),
+        ] {
+            let (code, text) = run(Some(tla), cfg, backend);
+            assert_eq!(code, Some(exit), "{name} on {backend}: {text}");
+            let start = format!("@!@!@STARTMSG {message}:");
+            assert!(text.contains(&start), "{name} on {backend}: {text}");
+            assert!(
+                !text.contains("too many elements"),
+                "{name} on {backend}: {text}"
+            );
+        }
     }
 }

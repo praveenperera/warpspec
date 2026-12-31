@@ -2,14 +2,14 @@
 //!
 //! A report starts with no part of an answer. Only [`close_stop`] makes a `"stopped"` one, and it
 //! takes a [`StopTranscript`], so whatever a check had found when it stopped cannot reach it
-use super::render::lines;
+use super::render::{Unread, lines};
 use super::stop::{OverflowCause, StopCause, StopExtras};
 use super::transcript::StopTranscript;
 use super::{Answerer, Halt, Output, Started, TraceDisplay, answer::AnswerKind, totals};
 use crate::dispatch::{Engine, Path};
 use serde_json::{Value, json};
 use warpspec_gen::pipeline::types::EncodingLimit;
-use warpspec_interp::PrintPhase;
+use warpspec_interp::{NumeralSite, PrintPhase};
 
 /// A report that will hold an answer
 pub(super) fn answered<'a>(
@@ -35,15 +35,24 @@ pub(super) fn built(output: &Output) -> Value {
     out
 }
 
-/// A numeral TLC could not read, which it reports as the spec's error
-pub(super) fn number_too_big(
+/// What TLC could not read of the spec or cfg, which it reports as the spec's error
+pub(super) fn unread(
     output: &Output,
     code: u8,
     startup: &[Vec<String>],
-    (site, numeral, message): (&str, &str, &str),
+    what: Unread<'_>,
+    message: &str,
 ) -> Value {
     let mut out = envelope(output, "error", code, startup);
-    out["error"] = json!({"kind":"number_too_big","invariant":null,"message":message,"hint":null,"numeral":numeral,"site":site});
+    out["error"] = json!({"kind":"spec_evaluation","invariant":null,"message":message,"hint":null});
+    if let Unread::Numeral { site, numeral } = what {
+        out["error"]["kind"] = json!("number_too_big");
+        out["error"]["numeral"] = json!(numeral);
+        out["error"]["site"] = json!(match site {
+            NumeralSite::Spec => "spec",
+            NumeralSite::Cfg => "cfg",
+        });
+    }
     out
 }
 

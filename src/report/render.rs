@@ -26,18 +26,21 @@ pub(super) trait Render {
 
     fn stop(&self, stop: &StopTranscript<'_>) -> ExitCode;
 
-    /// A numeral in the spec or cfg that TLC's integers cannot hold
-    fn number_too_big(
-        &self,
-        site: NumeralSite,
-        numeral: &str,
-        message: &str,
-        startup: &[Vec<String>],
-    ) -> ExitCode;
+    /// A part of the spec or cfg past one of TLC's bounds on what it reads
+    fn unread(&self, what: Unread<'_>, message: &str, startup: &[Vec<String>]) -> ExitCode;
 }
 
-/// TLC's exit code for a numeral it cannot read
-const NUMBER_TOO_BIG: u8 = 255;
+/// What TLC cannot read of the spec or cfg, past a bound of its own
+#[derive(Clone, Copy)]
+pub(super) enum Unread<'a> {
+    /// A numeral its integers cannot hold
+    Numeral { site: NumeralSite, numeral: &'a str },
+    /// A set in the cfg with more entries than `-maxSetSize` admits
+    CfgSet,
+}
+
+/// TLC's exit code for what it cannot read
+const UNREAD: u8 = 255;
 
 /// Each line the spec printed
 pub(super) fn lines<'a>(prints: impl IntoIterator<Item = &'a Vec<String>>) -> Vec<String> {

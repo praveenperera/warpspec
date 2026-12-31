@@ -102,7 +102,8 @@ fn failing(b: &Build) -> Option<u64> {
         Candidate::Intermediate
         | Candidate::Kept { .. }
         | Candidate::Pruned { .. }
-        | Candidate::Incomplete(_) => None,
+        | Candidate::Incomplete(_)
+        | Candidate::Trapped(_) => None,
     }
 }
 
@@ -139,7 +140,9 @@ impl TraceDevice for Device {
                     .iter()
                     .map(|r| {
                         r.iter()
-                            .filter(|b| matches!(b.result, Candidate::Kept { .. }))
+                            .filter(|b| {
+                                matches!(b.result, Candidate::Kept { .. } | Candidate::Trapped(_))
+                            })
                             .count() as u32
                     })
                     .collect(),
@@ -396,7 +399,8 @@ fn level_search(meta: &ModelMeta, dev: &Device, table: Option<usize>) -> PlainOu
                     Candidate::BeforeInsertion { .. }
                     | Candidate::Fault { .. }
                     | Candidate::Overflow { .. }
-                    | Candidate::Incomplete(_) => err |= ERR_ENCODING,
+                    | Candidate::Incomplete(_)
+                    | Candidate::Trapped(_) => err |= ERR_ENCODING,
                 }
             }
         }
@@ -704,6 +708,41 @@ fn a_kept_successor_failure_keeps_equal_children_and_pruned_siblings() {
             diameter: 3,
         })
     );
+}
+
+#[test]
+fn a_trapped_successor_stops_the_run_only_where_no_failure_comes_first() {
+    fn trapped(slot: u32) -> Build {
+        build(slot, 0, Candidate::Trapped(vec![2]))
+    }
+    let settled = |next| {
+        let dev = Device {
+            stream: None,
+            next,
+            inv: no_inv,
+        };
+        run(&meta(vec![0], true), dev, None)
+    };
+    let exit = settled(|_| vec![kept(0, 1, 1), trapped(1)]).unwrap();
+    assert_eq!(
+        exit.claim().outcome(),
+        &SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+            history: History {
+                roots: vec![new(0)],
+                rows: vec![row(0, vec![at(0, 0, 1, Admission::New)])],
+            },
+            failure: ExpansionFault::Check(violated(Fate::Kept)),
+            step: None,
+        }))
+    );
+    for next in [(|_| vec![kept(0, 1, 0), trapped(1)]) as Next, |_| {
+        vec![trapped(0), kept(1, 1, 1)]
+    }] {
+        assert!(matches!(
+            settled(next),
+            Err(DeviceStop::Evidence(Evidence::Trapped))
+        ));
+    }
 }
 
 #[test]

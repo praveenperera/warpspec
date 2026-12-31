@@ -971,7 +971,10 @@ uint successors(thread const State& st, thread S& sink) {
 
 uint invariants_hold(thread const State& st) { return 0; }
 
-ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7c15ul; }
+bool fingerprint(thread const State& st, thread ulong& key) {
+    key = (st[0] + 1) * 0x9e3779b97f4a7c15ul;
+    return true;
+}
 ";
 
     fn stepper() -> Model {
@@ -1240,6 +1243,59 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
         }
     }
 
+    /// A successor whose fingerprint traps has no key to look up, so every Metal pass that
+    /// fingerprints stops at it and none takes it for a repeat of Init's state
+    #[test]
+    fn metal_stops_at_a_successor_whose_fingerprint_traps() {
+        use warpspec_gpu::live::Verdict;
+        use warpspec_trace::{Candidate, OrderedEnd, Target, reconstruct, reconstruct_ordered};
+
+        let model = crate::test_support::trapped_key(false);
+        let group = crate::DEFAULT_GROUP;
+        let exact = run(&model, &Options::fixed(MIN_SLOTS_LOG2, 64)).expect("the exact search");
+        let compact = crate::compact::Options {
+            buckets: 1000,
+            level_slots_log2: MIN_SLOTS_LOG2,
+            chunk: 1,
+            cands: 64,
+            group,
+            levels: false,
+            spill: None,
+        };
+        let compact = crate::compact::run(&model, &compact).expect("the compact search");
+        for (search, stop) in [("exact", exact.stop), ("compact", compact.stop)] {
+            let stop = stop.unwrap_or_else(|| panic!("the {search} search passed"));
+            assert_eq!(stop.err, warpspec_abi::ERR_ENCODING, "{search}");
+        }
+        assert_eq!(exact.totals.distinct, 1);
+        // a stopped compact search reports no totals
+        assert_eq!(compact.totals, Totals::default());
+
+        let live = crate::live::Options {
+            slots_log2: MIN_SLOTS_LOG2,
+            states: 2,
+            edges: 1,
+            group,
+        };
+        let live = crate::live::run(&crate::test_support::trapped_key(true), &live)
+            .expect("the liveness pass");
+        let Verdict::Stopped(stop) = live.verdict else {
+            panic!("the liveness pass answered {:?}", live.verdict);
+        };
+        assert_eq!(stop.err, warpspec_abi::ERR_ENCODING);
+
+        let mut tracer = crate::trace::Tracer::new(&model).expect("the trace kernels");
+        let shown = reconstruct(&mut tracer, Target::Invariant(1), 100);
+        assert!(matches!(
+            shown,
+            Err(warpspec_trace::search::Error::Evidence(_))
+        ));
+        let path = reconstruct_ordered(&mut tracer, 100).expect("the ordered replay");
+        assert_eq!(path.end, OrderedEnd::Successor);
+        let results: Vec<_> = path.edges().map(|e| e.result.clone()).collect();
+        assert_eq!(results, [Candidate::Trapped(vec![1])]);
+    }
+
     #[test]
     fn a_full_metal_table_still_reports_a_deadlock() {
         let gpu = Gpu::new().expect("a Metal device");
@@ -1272,7 +1328,10 @@ uint successors(thread const State& st, thread S& sink) {
 
 uint invariants_hold(thread const State& st) { return 0; }
 
-ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7c15ul; }
+bool fingerprint(thread const State& st, thread ulong& key) {
+    key = (st[0] + 1) * 0x9e3779b97f4a7c15ul;
+    return true;
+}
 ";
 
     fn ring16() -> Model {

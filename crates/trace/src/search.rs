@@ -70,6 +70,15 @@ pub enum Candidate<K = u128> {
     },
     /// A generated state with unassigned words
     Incomplete(Vec<Option<u64>>),
+    /// A state the constraints keep whose fingerprint or invariants trapped. It has no key: any
+    /// it came with may be another state's, so no search looks it up or goes past it
+    Trapped(Vec<u64>),
+}
+
+/// Whether an invariant `code` names no invariant, which marks a state whose fingerprint or
+/// invariants trapped ([`Candidate::Trapped`])
+pub const fn trapped(code: u32) -> bool {
+    code == warpspec_abi::INV_OVERFLOW
 }
 
 /// The result of looking up a kept key in discovery order
@@ -222,7 +231,8 @@ pub struct States {
     /// Each state's key: its 64-bit fingerprint, or its 128-bit one where the model keys on
     /// 128 bits, never cut to 64
     pub fingerprints: Vec<u128>,
-    /// Each state's invariant code: 0, or the code of the first invariant that fails
+    /// Each state's invariant code: 0, or the code of the first invariant that fails. A state
+    /// whose code is [`trapped`] has no key, whatever `fingerprints` holds for it
     pub codes: Vec<u32>,
 }
 
@@ -282,6 +292,13 @@ pub struct Expansion {
     pub slots: Vec<u32>,
 }
 
+/// Whether a trapped successor of slot `trap` comes before its parent's overflow at slot
+/// `over`. Next runs the slots in order, but nothing orders the builds of one slot, so there the
+/// trapped one counts as first
+fn trap_precedes_overflow(trap: u32, over: u32) -> bool {
+    trap <= over
+}
+
 /// Bounds from the count pass over every expansion used to find a trace
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryCounts {
@@ -333,8 +350,8 @@ pub trait Expand {
 
     /// `expand` for a display search, which holds the keys `seen` already: the backend may
     /// leave out a successor whose key `seen` holds, counting only the successors it returns
-    /// in a pruned successor's `after_kids`, and may give such a successor any invariant code,
-    /// as the search never checks it again
+    /// in a pruned successor's `after_kids`, and may give such a successor any invariant code
+    /// that is not [`trapped`], as the search never checks it again
     fn expand_unseen(
         &mut self,
         states: &[u64],
@@ -462,6 +479,14 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 
 impl<E: fmt::Debug + fmt::Display> std::error::Error for Error<E> {}
 
+const TRAPPED_STEP: &str =
+    "the trace reached a state whose fingerprint or invariants trapped before its next step";
+
+/// The first successor of an expansion that trapped, by index into `kids`
+fn first_trapped(kids: &States) -> Option<usize> {
+    kids.codes.iter().position(|&code| trapped(code))
+}
+
 /// The path through `states` (`words` words each, from an initial state), each a successor
 /// the CONSTRAINT keeps of the one before, as a random walk reached them, to where `target`
 /// says the walk failed. Each step's slot is the first that builds the next state, as the CPU
@@ -469,7 +494,8 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for Error<E> {}
 /// to the first successor of its last state that fails with it, as the walk checked every
 /// successor of the state it failed at, or failing none, to the first pruned successor that
 /// does; at an overflow it names the slot that overflowed from its last state; at a deadlock
-/// it ends at its last state
+/// it ends at its last state. Nothing past a trapped successor of a state is read, so a step
+/// or failure that is not met before it is refused
 pub fn label<X: Expand>(
     x: &mut X,
     mut states: Vec<Vec<u64>>,
@@ -497,8 +523,18 @@ pub fn label<X: Expand>(
             "a backend expanded {} of {len} states",
             out.done
         );
+        let mut trapped_parent = None;
         for k in 0..out.kids.len() {
             let i = start + out.parents[k] as usize;
+            if trapped(out.kids.codes[k]) {
+                trapped_parent = Some(i);
+            }
+            if trapped_parent == Some(i) {
+                if slots.len() == i {
+                    return Err(Error::Evidence(TRAPPED_STEP));
+                }
+                continue;
+            }
             // the kids come grouped by parent, so the first match is the first slot's
             if slots.len() == i && out.kids.words[k * w..(k + 1) * w] == *states[i + 1] {
                 slots.push(out.slots[k]);
@@ -513,16 +549,25 @@ pub fn label<X: Expand>(
         Target::Deadlock => End::Last,
         Target::Overflow => {
             let out = x.expand(&flat[(n - 1) * w..]).map_err(Error::Expand)?;
-            match out.over {
-                Some((0, k, site)) => End::Overflow(k, site),
+            let trap = first_trapped(&out.kids);
+            match (out.over, trap) {
+                (Some((0, slot, _)), Some(k)) if trap_precedes_overflow(out.slots[k], slot) => {
+                    return Err(Error::Evidence(TRAPPED_STEP));
+                }
+                (Some((0, slot, site)), _) => End::Overflow(slot, site),
                 _ => return Err(Error::Broken(n - 1)),
             }
         }
         Target::Invariant(code) => {
             let out = x.expand(&flat[(n - 1) * w..]).map_err(Error::Expand)?;
             // pick whichever failing successor (kept or pruned) Next emitted first
-            let kept = (0..out.kids.len()).find(|&k| out.kids.codes[k] == code);
-            let pruned = out.pruned.into_iter().find(|p| p.code == code);
+            let trap = first_trapped(&out.kids);
+            let read = trap.unwrap_or(out.kids.len());
+            let kept = (0..read).find(|&k| out.kids.codes[k] == code);
+            let pruned = out
+                .pruned
+                .into_iter()
+                .find(|p| p.code == code && p.after_kids as usize <= read);
             match (kept, pruned) {
                 (Some(k), Some(p)) if (p.after_kids as usize) <= k => {
                     End::Pruned(PrunedEnd::Successor {
@@ -539,6 +584,7 @@ pub fn label<X: Expand>(
                     slot: p.slot,
                     it: p.it,
                 }),
+                (None, None) if trap.is_some() => return Err(Error::Evidence(TRAPPED_STEP)),
                 (None, None) => return Err(Error::Broken(n - 1)),
             }
         }
@@ -744,6 +790,7 @@ pub fn reconstruct_goals<X: Expand>(
         found: vec![None; goals.len()],
         done: vec![None; goals.len()],
         keep,
+        trapped: false,
     };
     match walk(x, limit, &mut visit) {
         Ok(()) => {}
@@ -1090,6 +1137,8 @@ struct DisplaySearch<'a, 'g> {
     found: Vec<Option<Hit>>,
     done: Vec<Option<Result<Reached, Missed>>>,
     keep: Keep,
+    /// Whether the search ended at a trapped successor, past which nothing is read
+    trapped: bool,
 }
 
 impl DisplaySearch<'_, '_> {
@@ -1292,33 +1341,30 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
             end,
             code,
         };
-        if let Some(i) = out.dead {
-            self.meet(
-                |g| matches!(g, Goal::Deadlock),
-                || parent_hit(i, End::Last, None),
-            );
-        }
-        if let Some((i, k, site)) = out.over {
-            self.meet(
-                |g| matches!(g, Goal::Overflow),
-                || parent_hit(i, End::Overflow(k, site), None),
-            );
-        }
-        // past the limit a search that keeps its paths buffers no more of the level
+        // past the limit a search that keeps its paths buffers no more of the level, but goes on
+        // reading it for the parent a scan ends at
         let truncates = matches!(self.keep, Keep::Paths(_));
         let mut pruned = out.pruned.into_iter().peekable();
         let mut k = 0;
         for i in 0..out.done {
             let first = k;
+            if out.dead == Some(i) {
+                self.meet(
+                    |g| matches!(g, Goal::Deadlock),
+                    || parent_hit(i, End::Last, None),
+                );
+            }
+            let over = out.over.filter(|&(parent, ..)| parent == i);
             loop {
-                if truncates && q.held > q.limit {
-                    return Ok(out.done);
-                }
+                let full = truncates && q.held > q.limit;
                 if pruned
                     .peek()
                     .is_some_and(|p| p.parent as usize == i && p.after_kids as usize == k - first)
                 {
                     let p = pruned.next().expect("peeked");
+                    if full {
+                        continue;
+                    }
                     let end = End::Pruned(PrunedEnd::Successor {
                         slot: p.slot,
                         it: p.it,
@@ -1328,6 +1374,14 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
                         || parent_hit(i, end.clone(), Some(p.code)),
                     );
                 } else if out.parents.get(k).is_some_and(|&p| p as usize == i) {
+                    if trapped(out.kids.codes[k]) {
+                        self.trapped = true;
+                        break;
+                    }
+                    if full {
+                        k += 1;
+                        continue;
+                    }
                     let id = q.history.count;
                     if q.discover(
                         out.kids.fingerprints[k],
@@ -1353,6 +1407,17 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
                     break;
                 }
             }
+            if let Some((_, slot, site)) = over
+                && !(self.trapped && trap_precedes_overflow(out.slots[k], slot))
+            {
+                self.meet(
+                    |g| matches!(g, Goal::Overflow),
+                    || parent_hit(i, End::Overflow(slot, site), None),
+                );
+            }
+            if self.trapped {
+                return Ok(i + 1);
+            }
         }
         if pruned.next().is_some() {
             return Err(Error::Evidence("invalid pruned position"));
@@ -1374,7 +1439,14 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
             if self.done[g].is_some() {
                 continue;
             }
-            match (self.judge(g, q, level_done), self.keep) {
+            // a goal met before a trapped successor ends there, as nothing later is read, while
+            // the rest of the level could still have met any other
+            let settled = if self.trapped {
+                self.found[g].is_some()
+            } else {
+                level_done
+            };
+            match (self.judge(g, q, settled), self.keep) {
                 (Judged::Wait, _) => {}
                 (Judged::Resolve, _) => {
                     let hit = self.found[g].take().expect("a resolved goal was met");
@@ -1390,6 +1462,11 @@ impl<X: Expand> Visit<X> for DisplaySearch<'_, '_> {
                     }
                 }
             }
+        }
+        if self.trapped && self.done.iter().any(Option::is_none) {
+            return Err(Error::Evidence(
+                "the trace search reached a state whose fingerprint or invariants trapped",
+            ));
         }
         let open_scan =
             (0..self.goals.len()).any(|g| self.done[g].is_none() && self.goals[g].scans());
@@ -1458,7 +1535,8 @@ impl Candidate {
             Self::Intermediate => return Err(Error::Evidence("intermediate in Init")),
             Self::Kept { state, .. }
             | Self::Pruned { state, .. }
-            | Self::BeforeInsertion { state, .. } => state.len(),
+            | Self::BeforeInsertion { state, .. }
+            | Self::Trapped(state) => state.len(),
             Self::Fault { state, .. } | Self::Overflow { state, .. } | Self::Incomplete(state) => {
                 state.len()
             }
@@ -1517,6 +1595,7 @@ impl Candidate {
             },
             Self::Intermediate => unreachable!(),
             Self::Incomplete(state) => Candidate::Incomplete(state),
+            Self::Trapped(state) => Candidate::Trapped(state),
         })
     }
 }
@@ -1536,7 +1615,8 @@ impl Candidate<Admission> {
             Self::Pruned { .. }
             | Self::BeforeInsertion { .. }
             | Self::Fault { .. }
-            | Self::Overflow { .. } => Some(VisitEnd::Settled),
+            | Self::Overflow { .. }
+            | Self::Trapped(_) => Some(VisitEnd::Settled),
         }
     }
 
@@ -1547,7 +1627,8 @@ impl Candidate<Admission> {
             Self::Intermediate
             | Self::Kept { .. }
             | Self::Pruned { .. }
-            | Self::BeforeInsertion { .. } => InitEnd::Check,
+            | Self::BeforeInsertion { .. }
+            | Self::Trapped(_) => InitEnd::Check,
         }
     }
 }
@@ -1746,6 +1827,10 @@ mod tests {
         prune: Option<(u64, Option<u32>)>,
         /// The state whose slot 1 overflows
         over: Option<u64>,
+        /// The successor that trapped, which comes with state 0's fingerprint
+        trap: Option<u64>,
+        /// The state whose expansion fails
+        raises: Option<u64>,
         init_pruned: Vec<u32>,
         init_at: Vec<u32>,
     }
@@ -1783,6 +1868,9 @@ mod tests {
                 ..Expansion::default()
             };
             for (i, &x) in states.iter().enumerate() {
+                if self.raises == Some(x) {
+                    return Err(format!("expanded {x}"));
+                }
                 if x >= self.top {
                     e.dead.get_or_insert(i);
                     continue;
@@ -1811,8 +1899,13 @@ mod tests {
                     }
                     kept_of_parent += 1;
                     e.kids.words.push(t);
-                    e.kids.fingerprints.push(t.into());
-                    e.kids.codes.push(u32::from(t == self.bad));
+                    let trap = self.trap == Some(t);
+                    e.kids.fingerprints.push(if trap { 0 } else { t.into() });
+                    e.kids.codes.push(if trap {
+                        warpspec_abi::INV_OVERFLOW
+                    } else {
+                        u32::from(t == self.bad)
+                    });
                     e.parents.push(i as u32);
                     e.slots.push(slot);
                 }
@@ -1843,8 +1936,251 @@ mod tests {
             copies: 1,
             prune: None,
             over: None,
+            trap: None,
+            raises: None,
             init_pruned: Vec::new(),
             init_at: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_search_stops_at_a_trapped_successor_unless_its_goal_came_first() {
+        let find = |trap, bad, target| {
+            let mut c = Counter {
+                trap: Some(trap),
+                ..counter(&[0], 9, bad, 2)
+            };
+            reconstruct(&mut c, target, 100)
+        };
+        // 0 steps to 1, then to 2
+        let before = find(2, 1, Target::Invariant(1)).unwrap();
+        assert_eq!(
+            (before.states, before.end),
+            (vec![vec![0], vec![1]], End::Last)
+        );
+        for (trap, bad, target) in [
+            (1, 2, Target::Invariant(1)),
+            (2, 3, Target::Invariant(1)),
+            (2, 99, Target::Deadlock),
+        ] {
+            assert!(
+                matches!(find(trap, bad, target), Err(Error::Evidence(_))),
+                "{trap} {bad}"
+            );
+        }
+    }
+
+    /// Whether the trap and what follows it come in one batch or two
+    #[test]
+    fn a_search_reads_no_deadlock_or_overflow_past_a_trapped_successor() {
+        // 0 steps to 1, which traps, and 9 deadlocks
+        for run in [1, 2] {
+            let dead = |init: &[u64], limit| {
+                let mut c = Counter {
+                    trap: Some(1),
+                    copies: 2,
+                    ..counter(init, 9, 99, run)
+                };
+                reconstruct(&mut c, Target::Deadlock, limit)
+            };
+            let after = dead(&[0, 9], 100);
+            assert!(matches!(after, Err(Error::Evidence(_))), "{run} {after:?}");
+            assert_eq!(dead(&[9, 0], 100).unwrap().states, [[9]], "{run}");
+            // past the limit the level's successors are no longer kept, yet still end it: 4
+            // emits four over a limit of 3
+            let past = dead(&[4, 0, 9], 3);
+            assert!(matches!(past, Err(Error::Evidence(_))), "{run} {past:?}");
+            assert_eq!(dead(&[4, 9, 0], 3).unwrap().states, [[9]], "{run}");
+
+            // slot 0 builds x + 1 and slot 1 x + 2, which overflows from `over`
+            let over = |init: &[u64], trap, over| {
+                let mut c = Counter {
+                    trap: Some(trap),
+                    over: Some(over),
+                    ..counter(init, 9, 99, run)
+                };
+                reconstruct(&mut c, Target::Overflow, 100)
+            };
+            for init in [&[0][..], &[0, 4]] {
+                let same = over(init, 1, 0);
+                assert!(matches!(same, Err(Error::Evidence(_))), "{run} {same:?}");
+            }
+            let later = over(&[0, 4], 1, 4);
+            assert!(matches!(later, Err(Error::Evidence(_))), "{run} {later:?}");
+            let first = over(&[4, 0], 1, 4).unwrap();
+            assert_eq!(
+                (first.states, first.end),
+                (vec![vec![4]], End::Overflow(1, Some(7))),
+                "{run}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_overflow_precedes_a_trapped_successor_of_a_later_slot_only() {
+        for (slot, met) in [(0, false), (1, false), (2, true)] {
+            let mut x = Script(Expansion {
+                done: 1,
+                over: Some((0, 1, Some(7))),
+                kids: kids(&[(5, warpspec_abi::INV_OVERFLOW)]),
+                parents: vec![0],
+                slots: vec![slot],
+                ..Expansion::default()
+            });
+            for found in [
+                reconstruct(&mut x, Target::Overflow, 100),
+                label(&mut x, vec![vec![0]], Target::Overflow),
+            ] {
+                match found {
+                    Ok(path) => assert!(met && path.end == End::Overflow(1, Some(7)), "{slot}"),
+                    Err(e) => assert!(!met && matches!(e, Error::Evidence(_)), "{slot} {e}"),
+                }
+            }
+        }
+    }
+
+    /// 4 steps to 5, which fails, and 0 to 1, which traps. The level's later batches would
+    /// raise if they were read
+    #[test]
+    fn a_goal_met_before_a_trap_resolves_at_the_trapped_prefix() {
+        let want = |code| code == 1;
+        let invariant = Goal::Invariant {
+            kept: Some(&want),
+            pruned: None,
+        };
+        for run in [1, 2] {
+            for keep in [Keep::Paths(100), Keep::Settle(100), Keep::Frontier] {
+                let search = |goals: &[Goal<'_>]| {
+                    let mut c = Counter {
+                        trap: Some(1),
+                        raises: Some(7),
+                        ..counter(&[4, 0, 7, 8], 9, 5, run)
+                    };
+                    reconstruct_goals(&mut c, goals, keep)
+                };
+                let met = search(&[invariant]).unwrap().pop().unwrap().unwrap();
+                assert_eq!(met.last.unwrap().state, [5], "{run} {keep:?}");
+                assert_eq!(
+                    met.path.map(|p| p.states),
+                    (keep != Keep::Frontier).then(|| vec![vec![4], vec![5]]),
+                    "{run} {keep:?}"
+                );
+                let open = search(&[invariant, Goal::Deadlock]);
+                assert!(matches!(open, Err(Error::Evidence(_))), "{run} {open:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_is_not_labeled_past_a_trapped_successor() {
+        const TRAPPED: u32 = warpspec_abi::INV_OVERFLOW;
+        let states = |xs: &[u64]| xs.iter().map(|&x| vec![x]).collect::<Vec<_>>();
+        let script = |of: &[(u64, u32)], pruned_after: Option<u32>| {
+            Script(Expansion {
+                done: 1,
+                kids: kids(of),
+                parents: vec![0; of.len()],
+                slots: (0..of.len() as u32).collect(),
+                pruned: pruned_after
+                    .into_iter()
+                    .map(|after_kids| PrunedKid {
+                        parent: 0,
+                        slot: 9,
+                        code: 1,
+                        after_kids,
+                        it: vec![0],
+                    })
+                    .collect(),
+                ..Expansion::default()
+            })
+        };
+        // the failure the walk reported comes only after the trap
+        for (of, pruned) in [
+            (&[(5, TRAPPED), (6, 1)][..], None),
+            (&[(5, TRAPPED)], Some(1)),
+        ] {
+            let e = label(&mut script(of, pruned), states(&[0]), Target::Invariant(1));
+            assert!(matches!(e, Err(Error::Evidence(_))), "{e:?}");
+        }
+        let kept = label(
+            &mut script(&[(6, 1), (5, TRAPPED)], None),
+            states(&[0]),
+            Target::Invariant(1),
+        )
+        .unwrap();
+        assert_eq!((kept.states, kept.end), (states(&[0, 6]), End::Last));
+        let pruned = label(
+            &mut script(&[(5, TRAPPED)], Some(0)),
+            states(&[0]),
+            Target::Invariant(1),
+        )
+        .unwrap();
+        assert!(matches!(pruned.end, End::Pruned(_)));
+
+        // a step to the trapped state's own words, then one to a state built after it
+        for to in [5, 6] {
+            let e = label(
+                &mut script(&[(4, 0), (5, TRAPPED), (6, 0)], None),
+                states(&[0, to]),
+                Target::Deadlock,
+            );
+            assert!(matches!(e, Err(Error::Evidence(_))), "{to} {e:?}");
+        }
+        let before = label(
+            &mut script(&[(4, 0), (5, TRAPPED), (6, 0)], None),
+            states(&[0, 4]),
+            Target::Deadlock,
+        )
+        .unwrap();
+        assert_eq!(before.slots, [0]);
+        // only the parent that trapped is cut: 1 steps to the trapped 2 before 3, while 3, 4
+        // and 6 meet no trap
+        let mut c = Counter {
+            trap: Some(2),
+            ..counter(&[0], 9, 99, 2)
+        };
+        let next = label(&mut c, states(&[0, 1, 3]), Target::Deadlock);
+        assert!(matches!(next, Err(Error::Evidence(_))), "{next:?}");
+        let next = label(&mut c, states(&[3, 4, 6]), Target::Deadlock).unwrap();
+        assert_eq!(next.slots, [0, 1]);
+    }
+
+    /// Init's state 0, whose expansion is the one given
+    struct Script(Expansion);
+
+    impl Expand for Script {
+        type Error = String;
+
+        fn check_deadlock(&self) -> bool {
+            true
+        }
+
+        fn words(&self) -> usize {
+            1
+        }
+
+        fn init(&mut self) -> Result<States, String> {
+            Ok(kids(&[(0, 0)]))
+        }
+
+        fn expand(&mut self, _: &[u64]) -> Result<Expansion, String> {
+            Ok(self.0.clone())
+        }
+
+        fn max_run(&self) -> usize {
+            1
+        }
+
+        fn init_pruned(&self) -> &[u32] {
+            &[]
+        }
+    }
+
+    fn kids(of: &[(u64, u32)]) -> States {
+        States {
+            words: of.iter().map(|&(x, _)| x).collect(),
+            fingerprints: of.iter().map(|&(x, _)| x.into()).collect(),
+            codes: of.iter().map(|&(_, code)| code).collect(),
         }
     }
 

@@ -487,7 +487,8 @@ impl Tried {
             Candidate::BeforeInsertion { .. }
             | Candidate::Fault { .. }
             | Candidate::Overflow { .. }
-            | Candidate::Incomplete(_) => true,
+            | Candidate::Incomplete(_)
+            | Candidate::Trapped(_) => true,
         }
     }
 }
@@ -552,6 +553,7 @@ fn take_step(
                     });
                     return Ok(Taken::Ends { attempts, end });
                 }
+                Candidate::Trapped(_) => return Err(Evidence::Trapped.into()),
                 Candidate::BeforeInsertion { .. } | Candidate::Incomplete(_) => {
                     let end = End::Lost(WalkDecline::Fault);
                     return Ok(Taken::Ends { attempts, end });

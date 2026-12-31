@@ -1,4 +1,5 @@
 // Just enough of MSL for a host C++ compiler to build a lowered model with metal/msl/prelude.metal
+#define WS_MSL
 #include <cstddef>
 #include <cstring>
 // the drivers' headers, before the address-space macros below: libc++ spells

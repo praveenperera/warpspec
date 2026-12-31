@@ -73,6 +73,9 @@ pub enum Stop {
     Spec(SpecError),
     /// TLC rejects an oversized numeral before startup
     NumberTooBig { site: NumeralSite, numeral: String },
+    /// The cfg writes a set of more entries than `-maxSetSize` admits, which TLC raises as it
+    /// reads the cfg, before SANY (TLC exit 255)
+    OversizedCfgSet(String),
     /// The cfg does not parse, or names what the spec does not define
     Config(ConfigError),
     /// Reading or parsing the configuration failed before SANY
@@ -105,6 +108,7 @@ impl Stop {
             | Stop::Unsupported(m)
             | Stop::ConstantCheck { message: m, .. }
             | Stop::ConfigFile(_, m)
+            | Stop::OversizedCfgSet(m)
             | Stop::Memory(m) => m.as_str().into(),
             Stop::Spec(SpecError::Written(m) | SpecError::Generated(m)) => m.as_str().into(),
             Stop::Config(e) => e.message.as_str().into(),
@@ -137,6 +141,7 @@ impl Stop {
             | Stop::Tautology
             | Stop::Spec(_)
             | Stop::NumberTooBig { .. }
+            | Stop::OversizedCfgSet(_)
             | Stop::Config(_)
             | Stop::ConfigFile(..)
             | Stop::MissingNext

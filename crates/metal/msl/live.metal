@@ -182,8 +182,13 @@ struct LiveSink {
         if ((err & (ERR_TABLE_FULL | LV_ERR_STATES_FULL | LV_ERR_EDGES_FULL)) != 0) {
             return;
         }
+        ulong fp;
+        if (!fingerprint(t, fp)) {
+            err |= ERR_ENCODING;
+            return;
+        }
         ulong slot;
-        uint r = ws_insert_at(table, k, fingerprint(t), slot, ctl + R_ERR);
+        uint r = ws_insert_at(table, k, fp, slot, ctl + R_ERR);
         if (r == 2) {
             err |= ERR_TABLE_FULL;
             // published now rather than at the flush, so every other SIMD group stops probing
@@ -288,7 +293,8 @@ inline void lv_flush(device atomic_uint* ctl, thread const LiveSink& s) {
 /// duplicates dropped: its table slot, invariants and atoms. Its temporal atom error code,
 /// full state atom error code, and invariant code go to `init_err[3 * i .. 3 * i + 2]`, so
 /// the host evaluates temporal atoms before invariants and initial-state properties in Init's
-/// order, as TLC does
+/// order, as TLC does. A state whose fingerprint trapped has no slot, and the invariant code
+/// WS_INV_TRAPPED, which the host refuses
 kernel void lv_seed(
     LV_REC_PARAMS,
     device uint* init_err [[buffer(10)]],
@@ -297,19 +303,27 @@ kernel void lv_seed(
     LiveSink sink = lv_sink(table, ids, states, sbits, src, dst, ebits, ctl, a, act);
     if (tid < a.n) {
         State s = ws_load(states + ulong(tid) * WS_W);
-        ulong slot;
-        uint r = ws_insert_at(table, a.k, fingerprint(s), slot);
-        if (r == 2) {
-            sink.err |= ERR_TABLE_FULL;
-        } else if (r == 0) {
-            sink.err |= LV_ERR_INIT;
+        ulong at = 3ul * ulong(tid);
+        ulong fp;
+        if (!fingerprint(s, fp)) {
+            sink.err |= ERR_ENCODING;
+            init_err[at] = 0;
+            init_err[at + 1ul] = 0;
+            init_err[at + 2ul] = WS_INV_TRAPPED;
         } else {
-            ids[slot] = tid;
-            uint inv = sink.check(s);
-            ulong at = 3ul * ulong(tid);
-            init_err[at] = sink.atoms(s, tid, false);
-            init_err[at + 1ul] = sink.atoms(s, tid, true);
-            init_err[at + 2ul] = inv;
+            ulong slot;
+            uint r = ws_insert_at(table, a.k, fp, slot);
+            if (r == 2) {
+                sink.err |= ERR_TABLE_FULL;
+            } else if (r == 0) {
+                sink.err |= LV_ERR_INIT;
+            } else {
+                ids[slot] = tid;
+                uint inv = sink.check(s);
+                init_err[at] = sink.atoms(s, tid, false);
+                init_err[at + 1ul] = sink.atoms(s, tid, true);
+                init_err[at + 2ul] = inv;
+            }
         }
     }
     lv_flush(ctl, sink);

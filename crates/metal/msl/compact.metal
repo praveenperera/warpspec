@@ -191,7 +191,8 @@ kernel void ws_cgrid(
     grid[2] = 1;
 }
 
-/// Appends to `miss` the candidates the set lacks, with their fingerprints in `miss_fp`
+/// Appends to `miss` the candidates the set lacks, with their fingerprints in `miss_fp`, and
+/// records in `stats` a candidate whose fingerprint trapped
 kernel void ws_cfilter(
     device const ulong* cand [[buffer(0)]],
     device const uint* cand_len [[buffer(1)]],
@@ -200,13 +201,18 @@ kernel void ws_cfilter(
     device atomic_uint* miss_len [[buffer(4)]],
     device const ulong* set [[buffer(5)]],
     constant CGeo& g [[buffer(6)]],
+    device atomic_uint* stats [[buffer(7)]],
     uint tid [[thread_position_in_grid]])
 {
     if (tid >= cand_len[0]) {
         return;
     }
     State s = ws_load(cand + ulong(tid) * WS_W);
-    ulong fp = fingerprint(s);
+    ulong fp;
+    if (!fingerprint(s, fp)) {
+        atomic_fetch_or_explicit(stats + ST_ERR, ERR_ENCODING, memory_order_relaxed);
+        return;
+    }
     if (!cs_has(set, g, fp)) {
         // at most one miss a candidate, so the miss buffer, as large as the candidate
         // buffer, has room
@@ -304,7 +310,11 @@ struct CSymSink {
 
     void emit(thread const State& s) {
         gen_in += 1;
-        ulong fp = fingerprint(s);
+        ulong fp;
+        if (!fingerprint(s, fp)) {
+            err |= ERR_ENCODING;
+            return;
+        }
         if (cs_has(set, *g, fp)) {
             return;
         }

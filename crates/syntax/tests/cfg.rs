@@ -529,6 +529,39 @@ fn malformed_configs_fail_where_they_go_wrong() {
 }
 
 #[test]
+fn a_set_is_bounded_as_each_entry_is_read() {
+    let limits = cfg::Limits {
+        integers: -9..=9,
+        set: &|n| match n > 2 {
+            true => Err(format!("{n} entries")),
+            false => Ok(()),
+        },
+    };
+    let parse = |src: &str| {
+        cfg::parse_within("M.cfg", src, limits.clone()).map_err(|e| (e.kind, e.diagnostic.message))
+    };
+    let oversized = || Err((cfg::ErrorKind::OversizedSet, "3 entries".to_owned()));
+    for src in [
+        "CONSTANT S = {1, 1, 1}\n",
+        "CONSTANT S = {1, {1, 2, 3}}\n",
+        "CONSTANT F({1, 2, 3}) = 1\n",
+        "CONSTANT S = {1, 2, 3 INIT\n",
+        "CONSTANT S = {1, 2, 3}\nCONSTANT T = 10\n",
+    ] {
+        assert_eq!(parse(src), oversized(), "{src:?}");
+    }
+    let kind = |src: &str| parse(src).unwrap_err().0;
+    assert_eq!(kind("CONSTANT S = {1, 2, 10}\n"), cfg::ErrorKind::General);
+    assert_eq!(
+        kind("INIT A INIT B CONSTANT S = {1, 2, 3}\n"),
+        cfg::ErrorKind::Twice
+    );
+    for src in ["CONSTANT S = {{1, 2}, {3}}\n", "CONSTANT S = <<1, 2, 3>>\n"] {
+        assert_eq!(parse(src).unwrap().constants.len(), 1, "{src:?}");
+    }
+}
+
+#[test]
 fn unreadable_file() {
     let err = cfg::parse_file(Path::new("/nonexistent/Missing.cfg"))
         .unwrap_err()

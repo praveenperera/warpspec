@@ -2,7 +2,11 @@
 //
 //   template <typename S> uint successors(thread const State& s, thread S& sink);
 //   uint invariants_hold(thread const State& s);   // 0, or the code of the first that fails
-//   ulong fingerprint(thread const State& s);
+//   bool fingerprint(thread const State& s, thread ulong& key);
+//
+// `fingerprint` returns false when evaluating the key trapped. The state then has no key, so a
+// kernel records the error before any lookup: whatever key stood in for it could be another
+// state's, which would drop the state unchecked
 //
 // and `successors` calls sink.generated(), sink.emit(t) and sink.overflow(), the Sink of the
 // Rust models, and sink.pruned(code) for a successor CONSTRAINT or ACTION_CONSTRAINT pruned
@@ -179,7 +183,7 @@ inline void ws_add64_u64(device atomic_uint* p, ulong v) {
 }
 
 /// The single emit site: insert the fingerprint, and on a new state check the invariants and
-/// append it to the next frontier
+/// append it to the next frontier. A state whose fingerprint trapped stops the search
 struct DevSink {
     device atomic_uint* table;
     device ulong* next;
@@ -223,12 +227,20 @@ struct DevSink {
         if ((err & ERR_TABLE_FULL) != 0) {
             return;
         }
+        uint r;
 #if WS_W == 1
-        uint r = dense != 0 ? ws_dense_insert(table, k, s[0])
-                            : ws_insert(table, k, fingerprint(s), stats + ST_ERR);
-#else
-        uint r = ws_insert(table, k, fingerprint(s), stats + ST_ERR);
+        if (dense != 0) {
+            r = ws_dense_insert(table, k, s[0]);
+        } else
 #endif
+        {
+            ulong fp;
+            if (!fingerprint(s, fp)) {
+                err |= ERR_ENCODING;
+                return;
+            }
+            r = ws_insert(table, k, fp, stats + ST_ERR);
+        }
         if (r == 2) {
             err |= ERR_TABLE_FULL;
             // published now rather than at the flush, so every other SIMD group stops probing
@@ -499,7 +511,8 @@ kernel void ws_zero(
 }
 
 /// Evaluates `fingerprint` and `invariants_hold` on each state of `cur`, so the host can
-/// resolve a depth-0 failure to the first failing initial state in Init's order
+/// resolve a depth-0 failure to the first failing initial state in Init's order. A trapped
+/// fingerprint gives WS_INV_TRAPPED, which the host refuses before it reads any key
 kernel void ws_init_eval(
     device const ulong* cur [[buffer(0)]],
     device ulong* fp [[buffer(1)]],
@@ -509,8 +522,10 @@ kernel void ws_init_eval(
 {
     if (ulong(tid) < n) {
         State s = ws_load(cur + ulong(tid) * WS_W);
-        fp[tid] = fingerprint(s);
-        code[tid] = invariants_hold(s);
+        ulong key;
+        bool keyed = fingerprint(s, key);
+        fp[tid] = key;
+        code[tid] = keyed ? invariants_hold(s) : WS_INV_TRAPPED;
     }
 }
 
@@ -558,7 +573,11 @@ struct SymSink {
 
     void emit(thread const State& s) {
         gen_in += 1;
-        ulong fp = fingerprint(s);
+        ulong fp;
+        if (!fingerprint(s, fp)) {
+            err |= ERR_ENCODING;
+            return;
+        }
         if (ws_contains(table, k, fp)) {
             return;
         }

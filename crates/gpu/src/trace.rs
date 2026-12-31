@@ -17,7 +17,7 @@ use warpspec_trace::search::RecoveryCounts;
 use warpspec_trace::twopass::{
     Counted, Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets, SATURATED,
 };
-use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States};
+use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States, trapped};
 
 /// Maximum states one trace expansion takes.
 pub const MAX_RUN: usize = 1 << 18;
@@ -49,7 +49,7 @@ impl TraceCounts {
         }
         let kept = row
             .iter()
-            .filter(|b| matches!(b.result, Candidate::Kept { .. }))
+            .filter(|b| matches!(b.result, Candidate::Kept { .. } | Candidate::Trapped(_)))
             .count();
         // the full walk reports a failed pruned build once, where the ordered walk writes
         // each of its copies
@@ -80,15 +80,26 @@ impl TraceCounts {
             Candidate::Intermediate
             | Candidate::Kept { .. }
             | Candidate::Pruned { .. }
-            | Candidate::Incomplete(_) => None,
+            | Candidate::Incomplete(_)
+            | Candidate::Trapped(_) => None,
         });
+        // the count pass names a failure past the trapped successor the row was cut at
+        let unread = failure.is_none()
+            && cut
+            && matches!(
+                row.last(),
+                Some(Build {
+                    result: Candidate::Trapped(_),
+                    ..
+                })
+            );
         // one fork can hide a kept copy or a failed prune, never both, and a cut row leaves
         // out whatever follows its failure
         let hidden = (self.kids[i] as usize)
             .checked_sub(kept)
             .and_then(|k| k.checked_add((self.npruned[i] as usize).checked_sub(failed_prunes)?));
         hidden.is_some_and(|n| cut || n <= forks)
-            && failure.unwrap_or((NO_SLOT, NO_SITE)) == (self.over[i], self.site[i])
+            && (unread || failure.unwrap_or((NO_SLOT, NO_SITE)) == (self.over[i], self.site[i]))
     }
 }
 
@@ -98,7 +109,8 @@ fn ends_the_search(b: &Build) -> bool {
     match b.result {
         Candidate::Overflow { .. }
         | Candidate::Fault { .. }
-        | Candidate::BeforeInsertion { .. } => true,
+        | Candidate::BeforeInsertion { .. }
+        | Candidate::Trapped(_) => true,
         Candidate::Intermediate
         | Candidate::Kept { .. }
         | Candidate::Pruned { .. }
@@ -380,6 +392,7 @@ impl OrderedRecords {
                 .ok_or(OrderedRecordError::Outcome { at })?;
             let result = match outcome {
                 Outcome::Intermediate => Candidate::Intermediate,
+                Outcome::Kept if trapped(self.inv[at]) => Candidate::Trapped(state),
                 Outcome::Kept => Candidate::Kept {
                     state,
                     key: self.key[at].into(),
@@ -1247,7 +1260,8 @@ mod tests {
 
     use warpspec_abi::TracedBuild;
 
-    /// One build a [`Kernel`] makes of a parent: its slot, copies, outcome and code
+    /// One build a [`Kernel`] makes of a parent: its slot, copies, outcome and code, the
+    /// invariants' for a kept build
     type Script = fn(u64) -> Vec<(u32, u32, TracedBuild, u32)>;
 
     /// A device that lays its records out as `ws_tr_ordered` does: every record carries the
@@ -1320,7 +1334,14 @@ mod tests {
                         r.slot[at] = slot;
                         r.copy[at] = copy;
                         r.outcome[at] = outcome.as_wire();
-                        r.code[at] = code;
+                        let column = match outcome {
+                            TracedBuild::Kept => &mut r.inv,
+                            TracedBuild::Pruned
+                            | TracedBuild::Failed
+                            | TracedBuild::Fork
+                            | TracedBuild::Intermediate => &mut r.code,
+                        };
+                        column[at] = code;
                         r.site[at] = NO_SITE;
                         // the kernel's stride is its own cursor width, not the host's
                         for i in 0..self.fam {
@@ -1366,6 +1387,121 @@ mod tests {
                 (1, vec![410, 411, 412]),
             ]
         );
+    }
+
+    const TRAPPED: u32 = warpspec_abi::INV_OVERFLOW;
+
+    fn replay(init: Vec<u64>, script: Script) -> warpspec_trace::OrderedPath {
+        let mut meta = base_meta(init, vec!["Inv"]);
+        meta.tlc_action_ids = vec![0];
+        let mut tracer = Tracer::new(Kernel { fam: 1, script }, &meta, 8).unwrap();
+        reconstruct_ordered(&mut tracer, 100).unwrap()
+    }
+
+    #[test]
+    fn a_trapped_successor_does_not_hide_the_violation_before_it() {
+        let path = replay(vec![0], |_| {
+            vec![
+                (0, 1, TracedBuild::Kept, 1),
+                (0, 1, TracedBuild::Kept, TRAPPED),
+            ]
+        });
+        assert_eq!(
+            (path.end, path.steps()),
+            (OrderedEnd::Successor, &[(0, 0)][..])
+        );
+        assert_eq!(
+            path.edges().last().unwrap().result,
+            Candidate::Kept {
+                state: vec![1],
+                key: Admission::New,
+                code: 1
+            }
+        );
+        assert_eq!((path.counts.generated, path.counts.distinct), (2, 2));
+    }
+
+    /// The trapped build comes with the key of the state before it, which a lookup would take
+    /// for a repeat and pass
+    #[test]
+    fn a_replay_stops_at_a_trapped_successor_without_looking_its_key_up() {
+        let script: Script = |s| match s {
+            0 => vec![
+                (0, 1, TracedBuild::Kept, 0),
+                (0, 1, TracedBuild::Kept, TRAPPED),
+                (0, 1, TracedBuild::Kept, 1),
+            ],
+            _ => vec![],
+        };
+        for (init, first) in [(vec![0], Admission::New), (vec![0, 1], Admission::Seen(1))] {
+            let path = replay(init, script);
+            assert_eq!(
+                (path.end, path.steps()),
+                (OrderedEnd::Successor, &[(0, 1)][..])
+            );
+            let results: Vec<_> = path.rows()[0].iter().map(|e| e.result.clone()).collect();
+            assert_eq!(
+                results,
+                [
+                    Candidate::Kept {
+                        state: vec![1],
+                        key: first,
+                        code: 0
+                    },
+                    Candidate::Trapped(vec![1]),
+                ]
+            );
+            assert_eq!(path.counts.distinct, 2);
+        }
+    }
+
+    #[test]
+    fn a_row_cut_at_a_trapped_successor_agrees_with_what_the_count_pass_met_after_it() {
+        let flags = PrunedCodes::CANONICAL;
+        let mut r = records();
+        r.inv[..2].fill(TRAPPED);
+        let row = r.row(0..5, 2, 1).unwrap();
+        assert_eq!(
+            row.iter().map(|b| b.result.clone()).collect::<Vec<_>>(),
+            [Candidate::Trapped(vec![0, 10])]
+        );
+        let counts = |generated, kids, over, site| TraceCounts {
+            kids: vec![kids],
+            generated: vec![generated],
+            npruned: vec![0],
+            over: vec![over],
+            site: vec![site],
+        };
+        assert!(counts(5, 2, 2, 5).agrees(0, &row, flags));
+        assert!(counts(5, 2, NO_SLOT, NO_SITE).agrees(0, &row, flags));
+        assert!(!counts(5, 0, 2, 5).agrees(0, &row, flags));
+        // nothing follows it, so nothing after it failed
+        assert!(counts(1, 1, NO_SLOT, NO_SITE).agrees(0, &row, flags));
+        assert!(!counts(1, 1, 2, 5).agrees(0, &row, flags));
+        // the overflow of a named invariant is that invariant's, whose state has a key
+        const NAMED: u32 = TRAPPED | 1;
+        r.inv[..2].fill(NAMED);
+        assert!(matches!(
+            r.row(0..2, 2, 1).unwrap()[..],
+            [
+                Build {
+                    result: Candidate::Kept {
+                        key: 77,
+                        code: NAMED,
+                        ..
+                    },
+                    ..
+                },
+                Build {
+                    result: Candidate::Kept {
+                        key: 77,
+                        code: NAMED,
+                        ..
+                    },
+                    ..
+                },
+            ]
+        ));
     }
 
     /// State 5 deadlocks, and state 6, later in the level, raises in a constraint its

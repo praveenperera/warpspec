@@ -84,6 +84,12 @@ struct TrCount {
     }
 };
 
+/// A state's fingerprint and invariant code. A trapped fingerprint gives WS_INV_TRAPPED, which
+/// the host refuses before it reads the key, so the walk never drops the state as a repeat
+inline uint ws_tr_check(thread const State& s, thread ulong& key) {
+    return fingerprint(s, key) ? invariants_hold(s) : WS_INV_TRAPPED;
+}
+
 /// Writes a state's successors from `at` on, each with its fingerprint, invariant code and
 /// slot, and its failed pruned ones from `pat` on, each with its code, slot, kept-before
 /// count and cursor
@@ -101,8 +107,8 @@ struct TrEmit {
     ulong pat;
 
     bool trace_kept(uint k, uint j, thread const State& t) {
-        ulong h = fingerprint(t);
-        uint c = invariants_hold(t);
+        ulong h;
+        uint c = ws_tr_check(t, h);
         for (uint i = 0; i < j; i++) {
             ws_store(out + at * WS_W, t);
             fp[at] = h;
@@ -157,8 +163,7 @@ struct TrOrdered {
         ulong h = 0;
         uint v = 0;
         if (o == TRACED_KEPT) {
-            h = fingerprint(t);
-            v = invariants_hold(t);
+            v = ws_tr_check(t, h);
         }
         for (uint i = 0; i < j; i++) {
             slot[at] = k;
@@ -258,8 +263,9 @@ kernel void ws_tr_eval(
         return;
     }
     State s = ws_load(cur + ulong(tid) * WS_W);
-    fp[tid] = fingerprint(s);
-    code[tid] = invariants_hold(s);
+    ulong key;
+    code[tid] = ws_tr_check(s, key);
+    fp[tid] = key;
 }
 
 /// Writes the ordered records of each state of `cur` from `first[tid]` on, the offsets the

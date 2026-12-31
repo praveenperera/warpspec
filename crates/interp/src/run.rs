@@ -94,7 +94,7 @@ use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
@@ -102,6 +102,7 @@ use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
 use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
+use warpspec_syntax::ReadPolicy;
 use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
@@ -115,7 +116,7 @@ use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
 
-use crate::load::{LoadMode, Program, load};
+use crate::load::{LoadMode, Options, Program, SourceDeps, load, load_under};
 use crate::par::{expr_reaches_pred, ops_reaching_pred};
 use crate::snapshot::{
     CompileDecline, CompilerInput, StartupOutput, StartupRegister, StartupSnapshot,
@@ -380,7 +381,34 @@ where
     C: RunGrant + Send,
     T: Send,
 {
-    startup_in(LoadMode::Finalized, None, spec, cfg, config, run)
+    startup_in(
+        |options| load(spec, cfg, options, LoadMode::Finalized),
+        None,
+        config,
+        run,
+    )
+}
+
+/// [`startup`] for a probe that runs beside the check's own run: it opens only files both can
+/// read, and `loaded` gets the sources it loaded
+pub(crate) fn startup_beside<C, T>(
+    spec: &Path,
+    cfg: &Path,
+    config: RunConfig<C>,
+    loaded: &OnceLock<Arc<SourceDeps>>,
+    run: impl for<'run> FnOnce(StartupOutcome<'run, C>) -> Result<T, Stop> + Send,
+) -> Result<T, Stop>
+where
+    C: RunGrant + Send,
+    T: Send,
+{
+    let load = |options: &Options| {
+        let policy = ReadPolicy::RereadableOnly;
+        let prog = load_under(spec, cfg, options, LoadMode::Finalized, policy)?;
+        loaded.get_or_init(|| Arc::clone(&prog.source_deps));
+        Ok(prog)
+    };
+    startup_in(load, None, config, run)
 }
 
 /// Start a simulator with its own Init and temporal semantics on the run's machine
@@ -391,23 +419,20 @@ pub fn startup_walk<C: RunGrant + Send, T: Send>(
     plan: crate::WalkPlan,
     run: impl for<'run> FnOnce(StartupOutcome<'run, C>) -> Result<T, Stop> + Send,
 ) -> Result<T, Stop> {
+    let mode = LoadMode::Simulate {
+        seed: Some(plan.options.startup_seed),
+    };
     startup_in(
-        LoadMode::Simulate {
-            seed: Some(plan.options.startup_seed),
-        },
+        |options| load(spec, cfg, options, mode),
         Some(plan),
-        spec,
-        cfg,
         config,
         run,
     )
 }
 
 fn startup_in<C, T>(
-    mode: LoadMode,
+    load: impl FnOnce(&Options) -> Result<Program, Stop> + Send,
     walk: Option<crate::WalkPlan>,
-    spec: &Path,
-    cfg: &Path,
     config: RunConfig<C>,
     run: impl for<'run> FnOnce(StartupOutcome<'run, C>) -> Result<T, Stop> + Send,
 ) -> Result<T, Stop>
@@ -424,7 +449,7 @@ where
     stack.run(
         "warpspec-interp-run",
         move |stack| {
-            let prog = load(spec, cfg, &options, mode)?;
+            let prog = load(&options)?;
             let host = host_of(grant);
             let out = begin(&prog, &host, limits, stack, walk, run)?;
             prog.interner.check_order().map_err(Stop::Unsupported)?;
@@ -680,7 +705,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
 
     /// The exact filesystem dependencies (loaded files and absent-shadow candidates) recorded
     /// by the loader for this run
-    pub fn source_deps(&self) -> &crate::SourceDeps {
+    pub fn source_deps(&self) -> &Arc<SourceDeps> {
         &self.prog.source_deps
     }
 

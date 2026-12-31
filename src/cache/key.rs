@@ -1,4 +1,4 @@
-use color_eyre::eyre::{Result, eyre};
+use color_eyre::eyre::Result;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, CompiledPackage};
@@ -69,26 +69,6 @@ impl Sources {
         }
         feed_source_options(&mut hash, opts);
         Self(hash)
-    }
-
-    /// Reads what a startup of `spec` and `cfg` would, for a caller that reads apart from that
-    /// startup. It opens only regular files, so it never drains a pipe or advances
-    /// `/dev/stdin` before startup reads it, and fails where startup needs any other
-    pub(crate) fn read_rereadable(spec: &Path, cfg: &Path, opts: &Options) -> Result<Self> {
-        let deps =
-            SourceDeps::read(spec, cfg, opts, ReadPolicy::RereadableOnly).map_err(|stop| {
-                eyre!(
-                    "cannot read the sources of {}: {}",
-                    spec.display(),
-                    stop.message()
-                )
-            })?;
-        Ok(Self::of(spec, &deps, opts))
-    }
-
-    /// The digest of every source read, which two reads of the same input share
-    pub(crate) fn digest(&self) -> [u8; 32] {
-        self.0.clone().finalize().into()
     }
 
     /// Pre-compile cache key computed from sources, startup inputs, options and compiler build
@@ -180,7 +160,19 @@ mod tests {
     use super::*;
     use std::fs;
     use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{EffectGrant, RunConfig, StartupOutcome, Stop, startup};
+
+    /// The sources a startup of `spec` and `cfg` loads
+    fn sources(spec: &Path, cfg: &Path) -> Result<Sources, Stop> {
+        let options = Options::default();
+        let config = RunConfig::recorded(options.clone(), Default::default());
+        startup(spec, cfg, config, |outcome| {
+            let StartupOutcome::Ready(ready) = outcome else {
+                panic!("expected search");
+            };
+            Ok(Sources::of(spec, ready.source_deps(), &options))
+        })
+    }
 
     #[test]
     fn same_inputs_require_the_same_compiler() {
@@ -207,17 +199,16 @@ mod tests {
         )
         .unwrap();
         fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
-        let read = || Sources::read_rereadable(&spec, &cfg, &Options::default());
-        assert!(read().is_err());
-        let digest = |n| {
+        assert!(sources(&spec, &cfg).is_err());
+        let key = |n| {
             fs::write(
                 &local,
                 format!("---- MODULE PJ ----\nEXTENDS Functions, FiniteSetsExt\nR == {n}\n====\n"),
             )
             .unwrap();
-            read().unwrap().digest()
+            finish(sources(&spec, &cfg).unwrap().0, CODE_BUILD).to_string()
         };
-        assert_ne!(digest(0), digest(1));
+        assert_ne!(key(0), key(1));
     }
 
     #[test]
@@ -293,23 +284,11 @@ mod tests {
         .unwrap();
         fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
 
-        assert!(Sources::read_rereadable(&tla, &cfg, &Options::default()).is_ok());
-        assert!(
-            Sources::read_rereadable(&tla, Path::new("/dev/stdin"), &Options::default()).is_err()
-        );
-        // /dev/null is a character device, which startup itself reads
-        assert!(
-            SourceDeps::read(
-                &tla,
-                Path::new("/dev/null"),
-                &Options::default(),
-                ReadPolicy::Any,
-            )
-            .is_ok()
-        );
-        assert!(
-            Sources::read_rereadable(&tla, Path::new("/dev/null"), &Options::default()).is_err()
-        );
+        let key =
+            |cfg: &Path| pre_startup_key(&tla, cfg, &Options::default(), CompileOptions::default());
+        assert!(key(&cfg).is_ok());
+        assert!(key(Path::new("/dev/stdin")).is_err());
+        assert!(key(Path::new("/dev/null")).is_err());
     }
 
     #[test]
@@ -321,7 +300,7 @@ mod tests {
             fs::write(&tla, body).unwrap();
             fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
             // hold the source digest fixed so it cannot hide a missing compiler field
-            let sources = Sources::read_rereadable(&tla, &cfg, &Options::default()).unwrap();
+            let sources = sources(&tla, &cfg).unwrap();
             requests
                 .iter()
                 .map(|&(workers, continue_search)| {

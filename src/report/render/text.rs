@@ -1,5 +1,5 @@
 //! `warpspec check` for people
-use super::{Finished, NUMBER_TOO_BIG, Render, deepest, false_check, json, print, tlc, totals};
+use super::{Finished, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals};
 use crate::dispatch::Path;
 use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
 use crate::report::continued;
@@ -10,8 +10,8 @@ use crate::report::{Output, TraceDisplay};
 use std::process::ExitCode;
 use warpspec_abi::check_order::ContinueExitPolicy;
 use warpspec_interp::{
-    ContinueFailure, ContinueKind, NumeralSite, PostconditionHeld, PostconditionOutcome, Pruner,
-    Simulation, Stats, Verdict,
+    ContinueFailure, ContinueKind, PostconditionHeld, PostconditionOutcome, Pruner, Simulation,
+    Stats, Verdict,
 };
 
 pub(in crate::report) struct Text<'o>(pub(in crate::report) &'o Output);
@@ -66,15 +66,9 @@ impl Render for Text<'_> {
         code
     }
 
-    fn number_too_big(
-        &self,
-        _site: NumeralSite,
-        _numeral: &str,
-        message: &str,
-        _startup: &[Vec<String>],
-    ) -> ExitCode {
+    fn unread(&self, _what: Unread<'_>, message: &str, _startup: &[Vec<String>]) -> ExitCode {
         eprintln!("Error: {message}");
-        ExitCode::from(NUMBER_TOO_BIG)
+        ExitCode::from(UNREAD)
     }
 }
 

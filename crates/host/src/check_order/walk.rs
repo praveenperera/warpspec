@@ -834,7 +834,7 @@ pub(crate) fn search<P: Spec>(
         (w.workers.get() as usize).min(std::thread::available_parallelism().map_or(1, usize::from))
     };
     let actions = if mode == CheckMode::Generate { 0 } else { w.actions as usize };
-    crate::progress::simulated(initial, 0);
+    crate::progress::walks_start(initial);
     if workers == 1 {
         let mut scratch = WorkerScratch::<P::St>::new(actions);
         let mut since_progress = 0u64;
