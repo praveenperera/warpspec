@@ -53,40 +53,19 @@ impl StopKind {
         }
     }
 
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Usage => "usage",
-            Self::Spec => "spec",
-            Self::Config => "config",
-            Self::InvariantLevel => "invariant_level",
-            Self::Tautology => "tautology",
-            Self::Generation => "generation",
-            Self::Build => "build",
-            Self::GpuUnavailable => "gpu_unavailable",
-            Self::Capacity => "capacity",
-            Self::RecountLimit => "recount_limit",
-            Self::EncodingOverflow => "encoding_overflow",
-            Self::Runner => "runner",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "usage" => Some(Self::Usage),
-            "spec" => Some(Self::Spec),
-            "config" => Some(Self::Config),
-            "invariant_level" => Some(Self::InvariantLevel),
-            "tautology" => Some(Self::Tautology),
-            "generation" => Some(Self::Generation),
-            "build" => Some(Self::Build),
-            "gpu_unavailable" => Some(Self::GpuUnavailable),
-            "capacity" => Some(Self::Capacity),
-            "recount_limit" => Some(Self::RecountLimit),
-            "encoding_overflow" => Some(Self::EncodingOverflow),
-            "runner" => Some(Self::Runner),
-            _ => None,
-        }
+    wire_tags! {
+        Usage => "usage",
+        Spec => "spec",
+        Config => "config",
+        InvariantLevel => "invariant_level",
+        Tautology => "tautology",
+        Generation => "generation",
+        Build => "build",
+        GpuUnavailable => "gpu_unavailable",
+        Capacity => "capacity",
+        RecountLimit => "recount_limit",
+        EncodingOverflow => "encoding_overflow",
+        Runner => "runner",
     }
 }
 
@@ -116,26 +95,12 @@ pub enum CapacityKind {
 }
 
 impl CapacityKind {
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::TableFull => "table_full",
-            Self::FrontierFull => "frontier_full",
-            Self::CompactSetFull => "compact_set_full",
-            Self::FrontierOverflow => "frontier_overflow",
-            Self::CandidateOverflow => "candidate_overflow",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "table_full" => Some(Self::TableFull),
-            "frontier_full" => Some(Self::FrontierFull),
-            "compact_set_full" => Some(Self::CompactSetFull),
-            "frontier_overflow" => Some(Self::FrontierOverflow),
-            "candidate_overflow" => Some(Self::CandidateOverflow),
-            _ => None,
-        }
+    wire_tags! {
+        TableFull => "table_full",
+        FrontierFull => "frontier_full",
+        CompactSetFull => "compact_set_full",
+        FrontierOverflow => "frontier_overflow",
+        CandidateOverflow => "candidate_overflow",
     }
 }
 
@@ -150,24 +115,11 @@ pub enum RaisedOn {
 }
 
 impl RaisedOn {
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Unknown => "unknown",
-            Self::Kept => "kept",
-            Self::Initial => "initial",
-            Self::Pruned => "pruned",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "unknown" => Some(Self::Unknown),
-            "kept" => Some(Self::Kept),
-            "initial" => Some(Self::Initial),
-            "pruned" => Some(Self::Pruned),
-            _ => None,
-        }
+    wire_tags! {
+        Unknown => "unknown",
+        Kept => "kept",
+        Initial => "initial",
+        Pruned => "pruned",
     }
 }
 
@@ -180,22 +132,10 @@ pub enum CheckerCauseKind {
 }
 
 impl CheckerCauseKind {
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Deadlock => "deadlock",
-            Self::EncodingOverflow => "encoding_overflow",
-            Self::Invariant => "invariant",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "deadlock" => Some(Self::Deadlock),
-            "encoding_overflow" => Some(Self::EncodingOverflow),
-            "invariant" => Some(Self::Invariant),
-            _ => None,
-        }
+    wire_tags! {
+        Deadlock => "deadlock",
+        EncodingOverflow => "encoding_overflow",
+        Invariant => "invariant",
     }
 }
 
@@ -237,52 +177,25 @@ pub enum StopReason {
 }
 
 impl StopReason {
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::CheckerStop => "checker_stop",
-            Self::CheckerBits => "checker_bits",
-            Self::InitViewError => "init_view_error",
-            Self::InitEvalError => "init_eval_error",
-            Self::LivenessAtomError => "liveness_atom_error",
-            Self::LivenessAtomOverflow => "liveness_atom_overflow",
-            Self::RecountLimit => "recount_limit",
-            Self::Capacity(CapacityKind::TableFull) => "capacity_table_full",
-            Self::Capacity(CapacityKind::FrontierFull) => "capacity_frontier_full",
-            Self::Capacity(CapacityKind::CompactSetFull) => "capacity_compact_set_full",
-            Self::Capacity(CapacityKind::FrontierOverflow) => "capacity_frontier_overflow",
-            Self::Capacity(CapacityKind::CandidateOverflow) => "capacity_candidate_overflow",
-            Self::Usage => "usage",
-            Self::NeedSkipLiveness => "need_skip_liveness",
-            Self::Unsettled => "unsettled",
-            Self::TraceRecovery => "trace_recovery",
-            Self::Unsupported => "unsupported",
-            Self::RunnerError => "runner_error",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "checker_stop" => Some(Self::CheckerStop),
-            "checker_bits" => Some(Self::CheckerBits),
-            "init_view_error" => Some(Self::InitViewError),
-            "init_eval_error" => Some(Self::InitEvalError),
-            "liveness_atom_error" => Some(Self::LivenessAtomError),
-            "liveness_atom_overflow" => Some(Self::LivenessAtomOverflow),
-            "recount_limit" => Some(Self::RecountLimit),
-            "capacity_table_full" => Some(Self::Capacity(CapacityKind::TableFull)),
-            "capacity_frontier_full" => Some(Self::Capacity(CapacityKind::FrontierFull)),
-            "capacity_compact_set_full" => Some(Self::Capacity(CapacityKind::CompactSetFull)),
-            "capacity_frontier_overflow" => Some(Self::Capacity(CapacityKind::FrontierOverflow)),
-            "capacity_candidate_overflow" => Some(Self::Capacity(CapacityKind::CandidateOverflow)),
-            "usage" => Some(Self::Usage),
-            "need_skip_liveness" => Some(Self::NeedSkipLiveness),
-            "unsettled" => Some(Self::Unsettled),
-            "trace_recovery" => Some(Self::TraceRecovery),
-            "unsupported" => Some(Self::Unsupported),
-            "runner_error" => Some(Self::RunnerError),
-            _ => None,
-        }
+    wire_tags! {
+        CheckerStop => "checker_stop",
+        CheckerBits => "checker_bits",
+        InitViewError => "init_view_error",
+        InitEvalError => "init_eval_error",
+        LivenessAtomError => "liveness_atom_error",
+        LivenessAtomOverflow => "liveness_atom_overflow",
+        RecountLimit => "recount_limit",
+        Capacity(CapacityKind::TableFull) => "capacity_table_full",
+        Capacity(CapacityKind::FrontierFull) => "capacity_frontier_full",
+        Capacity(CapacityKind::CompactSetFull) => "capacity_compact_set_full",
+        Capacity(CapacityKind::FrontierOverflow) => "capacity_frontier_overflow",
+        Capacity(CapacityKind::CandidateOverflow) => "capacity_candidate_overflow",
+        Usage => "usage",
+        NeedSkipLiveness => "need_skip_liveness",
+        Unsettled => "unsettled",
+        TraceRecovery => "trace_recovery",
+        Unsupported => "unsupported",
+        RunnerError => "runner_error",
     }
 }
 
@@ -297,20 +210,9 @@ pub enum GenHintKind {
 }
 
 impl GenHintKind {
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::MissingModule => "missing_module",
-            Self::SkipLiveness => "skip_liveness",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "missing_module" => Some(Self::MissingModule),
-            "skip_liveness" => Some(Self::SkipLiveness),
-            _ => None,
-        }
+    wire_tags! {
+        MissingModule => "missing_module",
+        SkipLiveness => "skip_liveness",
     }
 }
 
@@ -326,27 +228,12 @@ pub enum TemporalFailureKind {
 }
 
 impl TemporalFailureKind {
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::NotBoolean => "not_boolean",
-            Self::ActionForm => "action_form",
-            Self::DivisionByZero => "division_by_zero",
-            Self::StackOverflow => "stack_overflow",
-            Self::CannotHandleFormula => "cannot_handle_formula",
-            Self::Eval => "eval",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "not_boolean" => Some(Self::NotBoolean),
-            "action_form" => Some(Self::ActionForm),
-            "division_by_zero" => Some(Self::DivisionByZero),
-            "stack_overflow" => Some(Self::StackOverflow),
-            "cannot_handle_formula" => Some(Self::CannotHandleFormula),
-            "eval" => Some(Self::Eval),
-            _ => None,
-        }
+    wire_tags! {
+        NotBoolean => "not_boolean",
+        ActionForm => "action_form",
+        DivisionByZero => "division_by_zero",
+        StackOverflow => "stack_overflow",
+        CannotHandleFormula => "cannot_handle_formula",
+        Eval => "eval",
     }
 }

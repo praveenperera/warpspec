@@ -3777,14 +3777,18 @@ pub mod claim {
 
         fn visit(&mut self, visit: VisitInput<'a>, order: &mut Order) -> ResultOf<ExpansionDelta> {
             let VisitInput {
-                intermediates,
+                expansion,
                 source,
                 from,
-                row,
-                emissions,
-                unchecked,
+                mut evidence,
                 end,
             } = visit;
+            let emissions = &expansion.emissions;
+            let intermediates = expansion.intermediates;
+            let (row, unchecked) = match evidence {
+                VisitEvidence::History { row, unchecked } => (row, unchecked),
+                VisitEvidence::Path(_) => (0, 0),
+            };
             let before = self.graph.found;
             let mut builds = Builds::default();
             for (i, e) in emissions.iter().enumerate() {
@@ -3796,13 +3800,22 @@ pub mod claim {
                         || (i + 1 == emissions.len()
                             && matches!(end, Some(ExpansionFault::Check(_)))),
                 )?;
-                self.graph.insert(c)?;
-                if c.admission == Admission::New {
-                    let origin = Discovery::Successor {
-                        row: usize::try_from(row).map_err(|_| ClaimError::Evidence)?,
-                        emission: i,
-                    };
-                    self.index.origins.push((self.graph.found - 1, origin));
+                match &mut evidence {
+                    VisitEvidence::History { .. } => {
+                        self.graph.insert(c)?;
+                        if c.admission == Admission::New {
+                            let origin = Discovery::Successor {
+                                row: usize::try_from(row).map_err(|_| ClaimError::Evidence)?,
+                                emission: i,
+                            };
+                            self.index.origins.push((self.graph.found - 1, origin));
+                        }
+                    }
+                    VisitEvidence::Path(seen) => match c.admission {
+                        Admission::New => require(seen.insert(c.state.as_slice()))?,
+                        Admission::Seen { .. } => return Err(ClaimError::Evidence),
+                        Admission::Visited | Admission::Pruned | Admission::BeforeInsertion => {}
+                    },
                 }
                 // DFID re-evaluates Next at each depth and needs no temporal graph
                 if self.mode != CheckMode::Dfid && c.admission.kept() {
@@ -3852,7 +3865,16 @@ pub mod claim {
                         require(later.is_empty() || last.admission == Admission::New)?;
                         for l in later {
                             self.state(&l.state)?;
-                            self.graph.later(l)?;
+                            match &evidence {
+                                VisitEvidence::History { .. } => self.graph.later(l)?,
+                                VisitEvidence::Path(seen) => match &l.standing {
+                                    Standing::Pruned {} | Standing::Visited {} => {}
+                                    Standing::New {} => {
+                                        require(!seen.contains(l.state.as_slice()))?
+                                    }
+                                    Standing::Repeats { .. } => return Err(ClaimError::Evidence),
+                                },
+                            }
                         }
                     }
                     if last.admission == Admission::New {
@@ -3874,7 +3896,12 @@ pub mod claim {
                     .checked_add(intermediates)
                     .ok_or(ClaimError::Counts)?,
                 unchecked,
-                self.graph.found - before,
+                match evidence {
+                    VisitEvidence::History { .. } => self.graph.found - before,
+                    VisitEvidence::Path(seen) => {
+                        u64::try_from(seen.len()).map_err(|_| ClaimError::Counts)?
+                    }
+                },
                 placement,
             )
             .ok_or(ClaimError::Counts)
@@ -3944,12 +3971,13 @@ pub mod claim {
                 let stop = if i + 1 == h.rows.len() { end } else { None };
                 let delta = self.visit(
                     VisitInput {
-                        intermediates: row.intermediates,
+                        expansion: row,
                         source: parent,
                         from: source(row.parent, init.inserted),
-                        row: i as u64,
-                        emissions: &row.emissions,
-                        unchecked,
+                        evidence: VisitEvidence::History {
+                            row: i as u64,
+                            unchecked,
+                        },
                         end: stop,
                     },
                     &mut order,
@@ -4069,102 +4097,16 @@ pub mod claim {
             self.index.initial = before.roots;
             self.index.widest = before.widest;
 
-            let parent_state = stop.end_state();
-            let from = source(stop.last.parent, before.roots);
-            let intermediates = stop.last.intermediates;
-            let emissions = &stop.last.emissions;
-            let mut builds = Builds::default();
-            let mut seen_new: HashSet<&'a [u64]> = HashSet::new();
-            let mut inserted = 0u64;
-            for (i, e) in emissions.iter().enumerate() {
-                let c = &e.candidate;
-                self.state(&c.state)?;
-                builds.emit(&mut self.index, &e.occurrence, &c.state)?;
-                require(
-                    c.admission != Admission::BeforeInsertion
-                        || (i + 1 == emissions.len()
-                            && matches!(end, Some(ExpansionFault::Check(_)))),
-                )?;
-                match c.admission {
-                    Admission::New => {
-                        require(seen_new.insert(c.state.as_slice()))?;
-                        inserted = inserted.checked_add(1).ok_or(ClaimError::Counts)?;
-                    }
-                    Admission::Visited => {}
-                    Admission::Seen { .. } => return Err(ClaimError::Evidence),
-                    Admission::Pruned | Admission::BeforeInsertion => {}
-                }
-                if c.admission.kept() {
-                    let target = self
-                        .graph
-                        .transitions
-                        .entry((parent_state, &e.occurrence))
-                        .or_insert(&c.state);
-                    require(*target == c.state)?;
-                }
-            }
-            let deadlocked = self.request.deadlock && emissions.is_empty() && intermediates == 0;
-            require(!deadlocked || end.is_some())?;
-            let mut order = Order::default();
-            let placement = match end {
-                None => VisitEnd::Settled,
-                Some(ExpansionFault::Next { occurrence, fault }) => {
-                    builds.incomplete(&mut self.index, occurrence)?;
-                    fault.admit(FaultContext::Next)?;
-                    VisitEnd::Settled
-                }
-                Some(ExpansionFault::SuccessorUnassigned { occurrence, state }) => {
-                    builds.incomplete(&mut self.index, occurrence)?;
-                    self.partial(state)?;
-                    VisitEnd::Incomplete
-                }
-                Some(ExpansionFault::Constraint {
-                    occurrence,
-                    constraint,
-                    fault,
-                }) => {
-                    builds.incomplete(&mut self.index, occurrence)?;
-                    fault.admit(constraint.context())?;
-                    require(self.mode.succ_order().contains(&constraint.step()))?;
-                    VisitEnd::Incomplete
-                }
-                Some(ExpansionFault::Deadlock) => {
-                    require(deadlocked)?;
-                    VisitEnd::Settled
-                }
-                Some(ExpansionFault::Check(f)) => {
-                    let last = &emissions.last().ok_or(ClaimError::Evidence)?.candidate;
-                    order.succ(0, size(emissions) - 1, f)?;
-                    require(self.successor(last, f, from)? == SearchContinuation::Ending)?;
-                    if let SuccessorCheck::Unclassified { later, .. } = f {
-                        require(later.is_empty() || last.admission == Admission::New)?;
-                        for l in later {
-                            self.state(&l.state)?;
-                            match &l.standing {
-                                Standing::Pruned {} | Standing::Visited {} => {}
-                                Standing::New {} => {
-                                    require(!seen_new.contains(l.state.as_slice()))?;
-                                }
-                                Standing::Repeats { .. } => return Err(ClaimError::Evidence),
-                            }
-                        }
-                    }
-                    if last.admission == Admission::New {
-                        VisitEnd::Inserted
-                    } else {
-                        VisitEnd::Settled
-                    }
-                }
-            };
-            let delta = ExpansionDelta::from_visit(
-                size(emissions)
-                    .checked_add(intermediates)
-                    .ok_or(ClaimError::Counts)?,
-                0,
-                inserted,
-                placement,
-            )
-            .ok_or(ClaimError::Counts)?;
+            let delta = self.visit(
+                VisitInput {
+                    expansion: &stop.last,
+                    source: stop.end_state(),
+                    from: source(stop.last.parent, before.roots),
+                    evidence: VisitEvidence::Path(HashSet::new()),
+                    end,
+                },
+                &mut Order::default(),
+            )?;
             let counts = bfs.expand(delta).ok_or(ClaimError::Counts)?;
             self.index.widest = self.index.widest.max(bfs.width());
             Ok(ClosingTotals::Bfs(counts))
@@ -4719,13 +4661,18 @@ pub mod claim {
         }
     }
 
+    // A stop path only proves uniqueness among this expansion's new states.
+    // A history additionally binds discovery IDs across rows.
+    enum VisitEvidence<'a> {
+        History { row: u64, unchecked: u64 },
+        Path(HashSet<&'a [u64]>),
+    }
+
     struct VisitInput<'a> {
-        intermediates: u64,
+        expansion: &'a Expansion,
         source: &'a [u64],
         from: ExpandedState,
-        row: u64,
-        emissions: &'a [Emission],
-        unchecked: u64,
+        evidence: VisitEvidence<'a>,
         end: Option<&'a ExpansionFault>,
     }
     fn root_count(roots: &[Candidate]) -> u64 {

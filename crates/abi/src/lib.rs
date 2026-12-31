@@ -11,10 +11,32 @@
 //!
 //! Optional ABI proofs with Kani 0.68.0: `cargo kani -p warpspec-abi --no-default-features`
 
+#![warn(clippy::fn_params_excessive_bools)]
 #![no_std]
 
 #[cfg(any(test, feature = "wire"))]
 extern crate std;
+
+// Each tag is both an exhaustive pattern and the value returned when parsing it.
+macro_rules! wire_tags {
+    ($($variant:ident $(($payload:path))? => $tag:literal),+ $(,)?) => {
+        /// Stable name in the runner protocol.
+        #[inline]
+        pub const fn as_wire(self) -> &'static str {
+            match self {
+                $(Self::$variant $(($payload))? => $tag,)+
+            }
+        }
+
+        /// Parse a tag emitted by [`Self::as_wire`].
+        pub fn from_wire(s: &str) -> Option<Self> {
+            match s {
+                $($tag => Some(Self::$variant $(($payload))?),)+
+                _ => None,
+            }
+        }
+    };
+}
 
 pub mod check_order;
 #[cfg(feature = "wire")]
@@ -162,6 +184,25 @@ mod tests {
         // Saturating counter addition never wraps to deadlock's 0
         assert_eq!(saturating_copies_add(u32::MAX - 2, 5), u32::MAX);
         assert_eq!(saturating_copies_add(10, 20), 30);
+    }
+
+    #[test]
+    fn trap_numbers_and_names_are_stable() {
+        use TrapReason::*;
+        for (reason, code, name) in [
+            (Unsupported, 1, "unsupported"),
+            (SetOrder, 2, "set_order"),
+            (SetCharge, 3, "set_charge"),
+            (MixedKinds, 4, "mixed_kinds"),
+            (OutsideUniverse, 5, "outside_universe"),
+            (Capacity, 6, "capacity"),
+            (IntervalRoom, 7, "interval_room"),
+            (RecursionDepth, 8, "recursion_depth"),
+            (UnsupportedBuiltin, 9, "unsupported_builtin"),
+        ] {
+            assert_eq!(reason.to_code(), code);
+            assert_eq!(reason.as_wire(), name);
+        }
     }
 
     #[test]
