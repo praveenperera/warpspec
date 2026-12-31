@@ -1,3 +1,10 @@
+#![warn(
+    clippy::fn_params_excessive_bools,
+    clippy::match_wildcard_for_single_variants,
+    clippy::wildcard_in_or_patterns,
+    clippy::unneeded_field_pattern
+)]
+
 //! Shared TLA+ semantic core for `warpspec`:
 //!
 //! - [`order`]: TLC `UniqueString` interning order (`NameRanks`, `TlcNameOrder`,
