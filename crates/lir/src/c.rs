@@ -199,6 +199,29 @@ impl Cxx {
         }
     }
 
+    /// Whether `t` is an integer of 64-bit words, whose equality MSL takes by [`word_equality`]
+    fn by_halves(self, t: &Ty) -> bool {
+        self == Cxx::Msl && t.int().is_some_and(|i| i.bits() >= 64)
+    }
+
+    /// The test that `a` and `b`, scalars of type `t`, are equal
+    fn equal(self, t: &Ty, a: &str, b: &str) -> String {
+        if self.by_halves(t) {
+            format!("ws_eq({a}, {b})")
+        } else {
+            format!("({a} == {b})")
+        }
+    }
+
+    /// The test that `a` and `b`, scalars of type `t`, differ
+    fn unequal(self, t: &Ty, a: &str, b: &str) -> String {
+        if self.by_halves(t) {
+            format!("(!ws_eq({a}, {b}))")
+        } else {
+            format!("({a} != {b})")
+        }
+    }
+
     fn min_max(self, max: bool) -> &'static str {
         match (self, max) {
             (Cxx::Msl, false) => "min",
@@ -375,6 +398,9 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
     }
     out.push_str(&consts);
     out.push('\n');
+    if d == Cxx::Msl {
+        out.push_str(&word_equality());
+    }
     if d == Cxx::Cuda && !e.trapping.is_empty() {
         // __trap stops the kernel as PTX's `trap` does, and the driver call that waits for it
         // fails
@@ -489,6 +515,41 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
 
 /// The key's function, as the kernels name it
 const FINGERPRINT_FN: &str = EntryPoint::Fingerprint.name();
+
+/// MSL's equality of 64- and 128-bit integers, and of arrays of them, by 32-bit halves
+///
+/// LLVM turns a branch on one 64-bit value equal to any of three constants into a `switch`, and
+/// narrows the switch to the value's known bits. For a masked field such as
+/// `s[0] & 0x3fffe000000000` that leaves a 54-bit `and`, which Apple's GPU backend splits into 32
+/// bits and a 22-bit rest it cannot legalize, so `MTLCompilerService` aborts. A half never
+/// needs splitting. The constants may appear only once LLVM has inlined and unrolled, so every
+/// equality takes this form, not only one with a literal
+fn word_equality() -> String {
+    let mut out = String::new();
+    for t in ["ulong", "long"] {
+        writeln!(
+            out,
+            "inline bool ws_eq({t} a, {t} b) {{ return all(as_type<uint2>(a) == as_type<uint2>(b)); }}"
+        )
+        .unwrap();
+    }
+    for t in ["ws_u128", "ws_i128"] {
+        writeln!(
+            out,
+            "inline bool ws_eq({t} a, {t} b) {{ return ws_eq(a.lo, b.lo) && ws_eq(a.hi, b.hi); }}"
+        )
+        .unwrap();
+    }
+    // more specialized than the prelude's `ws_eq` of arrays, which compares elements by `!=`
+    for t in ["ulong", "long", "ws_u128", "ws_i128"] {
+        writeln!(
+            out,
+            "template <size_t N> inline bool ws_eq(thread const array<{t}, N>& a, thread const array<{t}, N>& b) {{\n    for (size_t i = 0; i < N; i++) {{\n        if (!ws_eq(a[i], b[i])) {{\n            return false;\n        }}\n    }}\n    return true;\n}}"
+        )
+        .unwrap();
+    }
+    out
+}
 
 /// A key for a state whose fingerprint trapped, mixed from its words so that it is new to the
 /// visited set and the kernel goes on to call `invariants_hold`
@@ -680,10 +741,12 @@ impl Guard {
             }
             Self::Divide(op, i) => {
                 let t = d.int(i)?;
-                let mut bad = format!("b == {}", d.lit(i, 0)?);
+                let ty = Ty::Int(i);
+                let mut bad = d.equal(&ty, "b", &d.lit(i, 0)?);
                 if i.signed() {
-                    let (min, m1) = (d.lit(i, i.min())?, d.lit(i, -1)?);
-                    bad = format!("{bad} || (b == {m1} && a == {min})");
+                    let minus_one = d.equal(&ty, "b", &d.lit(i, -1)?);
+                    let min = d.equal(&ty, "a", &d.lit(i, i.min())?);
+                    bad = format!("{bad} || ({minus_one} && {min})");
                 }
                 let value = match op {
                     Division::Div => "a / b",
@@ -901,8 +964,8 @@ fn stmt_has_nested_exit(target: Label, s: &Stmt, d: Cxx, in_break_scope: bool) -
         Stmt::While { body, .. } | Stmt::Loop { body } => has_nested_exit(target, body, d, true),
         Stmt::Block(b) => has_nested_exit(target, b, d, in_break_scope),
         Stmt::Switch { scrutinee, arms } => {
-            let is_wide = d == Cxx::Msl && scrutinee.ty.int().is_some_and(|i| i.bits() == 128);
-            let inner = in_break_scope || !is_wide;
+            // MSL's if chain in place of a switch captures no `break`
+            let inner = in_break_scope || !d.by_halves(&scrutinee.ty);
             arms.iter()
                 .any(|a| has_nested_exit(target, &a.body, d, inner))
         }
@@ -1372,8 +1435,8 @@ impl<'a> FnEmitter<'a> {
             Stmt::Switch { scrutinee, arms } => {
                 let it = scrutinee.ty.int().ok_or("switch on a non-integer")?;
                 let c = self.expr(scrutinee)?;
-                if self.d == Cxx::Msl && it.bits() == 128 {
-                    return self.wide_switch(it, c, arms);
+                if self.d.by_halves(&scrutinee.ty) {
+                    return self.word_switch(it, c, arms);
                 }
                 let exits = self
                     .labels
@@ -1415,9 +1478,10 @@ impl<'a> FnEmitter<'a> {
         Ok(())
     }
 
-    /// A switch on `c`, an MSL 128-bit struct, which C++ cannot switch on: an if chain over
-    /// the value read once, the same since no arm falls through, with the default arm last
-    fn wide_switch(&mut self, it: Int, c: String, arms: &[Arm]) -> R<()> {
+    /// A switch on `c`, an integer MSL compares by halves: C++ cannot switch on the 128-bit
+    /// struct, and Apple's compiler can abort on a 64-bit switch ([`word_equality`]). An if chain
+    /// over the value read once is the same since no arm falls through, with the default arm last
+    fn word_switch(&mut self, it: Int, c: String, arms: &[Arm]) -> R<()> {
         let t = self.d.int(it)?;
         let v = format!("ws_sw{}", self.ind);
         self.line("{");
@@ -1428,7 +1492,7 @@ impl<'a> FnEmitter<'a> {
             let tests = arm
                 .cases
                 .iter()
-                .map(|k| Ok(format!("{v} == {}", self.d.lit(it, *k)?)))
+                .map(|k| Ok(self.d.equal(&Ty::Int(it), &v, &self.d.lit(it, *k)?)))
                 .collect::<R<Vec<_>>>()?;
             if tests.is_empty() {
                 continue;
@@ -1799,8 +1863,9 @@ impl<'a> FnEmitter<'a> {
                 self.line("}");
             }
             Ty::Bool | Ty::Int(_) => {
+                let differ = self.d.unequal(ty, a, b);
                 self.line(&format!(
-                    "if ({cmp} == 0 && {a} != {b}) {{ {cmp} = {a} < {b} ? -1 : 1; }}"
+                    "if ({cmp} == 0 && {differ}) {{ {cmp} = {a} < {b} ? -1 : 1; }}"
                 ));
             }
         }
@@ -1869,6 +1934,11 @@ impl<'a> FnEmitter<'a> {
             };
             return Ok(self.guarded(Guard::Divide(op, i), &[&lc, &rc]));
         }
+        match op {
+            BinOp::Eq => return Ok(self.d.equal(&l.ty, &lc, &rc)),
+            BinOp::Ne => return Ok(self.d.unequal(&l.ty, &lc, &rc)),
+            _ => {}
+        }
         let signed = int.is_some_and(Int::signed);
         let sym = match op {
             BinOp::Add => "+",
@@ -1879,15 +1949,13 @@ impl<'a> FnEmitter<'a> {
             BinOp::BitAnd => "&",
             BinOp::BitOr => "|",
             BinOp::BitXor => "^",
-            BinOp::Eq => "==",
-            BinOp::Ne => "!=",
             BinOp::Lt => "<",
             BinOp::Le => "<=",
             BinOp::Gt => ">",
             BinOp::Ge => ">=",
             BinOp::And => "&&",
             BinOp::Or => "||",
-            BinOp::Shl | BinOp::Shr => unreachable!("handled above"),
+            BinOp::Eq | BinOp::Ne | BinOp::Shl | BinOp::Shr => unreachable!("handled above"),
         };
         Ok(match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul if signed => {

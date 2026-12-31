@@ -25,6 +25,14 @@ template <typename To, typename From> inline To as_type(From f) {
     memcpy(&t, &f, sizeof t);
     return t;
 }
+struct uint2 {
+    uint x, y;
+};
+struct bool2 {
+    bool x, y;
+};
+inline bool2 operator==(uint2 a, uint2 b) { return {a.x == b.x, a.y == b.y}; }
+inline bool all(bool2 v) { return v.x && v.y; }
 inline uint popcount(uint x) { return (uint)__builtin_popcount(x); }
 inline ulong popcount(ulong x) { return (ulong)__builtin_popcountl(x); }
 inline uint ctz(uint x) { return x ? (uint)__builtin_ctz(x) : 32u; }
