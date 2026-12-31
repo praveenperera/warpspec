@@ -25,6 +25,12 @@
 //! models `warpspec-gen` generates call for state variables holding interned values, and
 //! [`compiled::CompiledArena`] the arena every compiled backend's arena calls reach
 
+#![warn(
+    clippy::fn_params_excessive_bools,
+    clippy::struct_excessive_bools,
+    clippy::match_bool
+)]
+
 mod arena;
 mod canon;
 pub mod compiled;

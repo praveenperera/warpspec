@@ -76,43 +76,29 @@ pub fn encode_seed(ops: &[(SeedOp, u32)]) -> (Vec<u32>, Vec<String>) {
             u32::try_from(strs.len() - 1).expect("seed string index fits a word")
         })
     };
+    let len = |n| u32::try_from(n).expect("seed length fits a word");
     for (op, raw) in ops {
-        let (tag, args): (u32, Vec<u32>) = match op {
-            SeedOp::Bool(b) => (0, vec![u32::from(*b)]),
-            SeedOp::Int(i) => (1, vec![*i as u32]),
-            SeedOp::Str(s) => (2, vec![str_ix(s)]),
-            SeedOp::Model(m) => (3, vec![str_ix(m)]),
-            SeedOp::Field(s) => (4, vec![str_ix(s)]),
-            SeedOp::Set(xs) => (
-                5,
-                [u32::try_from(xs.len()).expect("seed length fits a word")]
-                    .into_iter()
-                    .chain(xs.iter().copied())
-                    .collect(),
-            ),
-            SeedOp::Seq(xs) => (
-                6,
-                [u32::try_from(xs.len()).expect("seed length fits a word")]
-                    .into_iter()
-                    .chain(xs.iter().copied())
-                    .collect(),
-            ),
-            SeedOp::Rec(kv) => (7, flat_pairs(kv)),
-            SeedOp::Func(kv) => (8, flat_pairs(kv)),
-        };
-        out.push(tag);
-        out.push(*raw);
-        out.extend(args);
+        match op {
+            SeedOp::Bool(b) => out.extend([0, *raw, u32::from(*b)]),
+            SeedOp::Int(i) => out.extend([1, *raw, *i as u32]),
+            SeedOp::Str(s) => out.extend([2, *raw, str_ix(s)]),
+            SeedOp::Model(m) => out.extend([3, *raw, str_ix(m)]),
+            SeedOp::Field(s) => out.extend([4, *raw, str_ix(s)]),
+            SeedOp::Set(xs) | SeedOp::Seq(xs) => {
+                let tag = if matches!(op, SeedOp::Set(_)) { 5 } else { 6 };
+                out.extend([tag, *raw, len(xs.len())]);
+                out.extend_from_slice(xs);
+            }
+            SeedOp::Rec(kv) | SeedOp::Func(kv) => {
+                let tag = if matches!(op, SeedOp::Rec(_)) { 7 } else { 8 };
+                out.extend([tag, *raw, len(kv.len())]);
+                for &(k, v) in kv {
+                    out.extend([k, v]);
+                }
+            }
+        }
     }
     (out, strs)
-}
-
-fn flat_pairs(kv: &[(u32, u32)]) -> Vec<u32> {
-    let mut v = vec![u32::try_from(kv.len()).expect("seed length fits a word")];
-    for &(k, x) in kv {
-        v.extend([k, x]);
-    }
-    v
 }
 
 /// Replays a seed `encode_seed` wrote, checking each step returns the id the generator saw
@@ -590,12 +576,8 @@ impl Lazy {
         match self {
             Lazy::Fin(s) => a.rt_mem(x, h(*s)),
             Lazy::Any => Ok(true),
-            Lazy::Int => match value {
-                ArenaVal::Int(_) => Ok(true),
-                _ => other_kind(OpErrorClass::Module, "an integer"),
-            },
-            Lazy::Nat => match value {
-                ArenaVal::Int(i) => Ok(*i >= 0),
+            Lazy::Int | Lazy::Nat => match value {
+                ArenaVal::Int(i) => Ok(matches!(self, Lazy::Int) || *i >= 0),
                 _ => other_kind(OpErrorClass::Module, "an integer"),
             },
             Lazy::Str => match value {
@@ -707,10 +689,7 @@ impl Lazy {
     /// This set's members interned as a set, when it is finite with at most `cap` of them
     fn list(&self, a: &InternArena, cap: usize) -> Rt<Listed> {
         Ok(match self {
-            Lazy::Fin(s) => match a.set_members(h(*s), "a function set")?.len() > cap {
-                true => Listed::Over,
-                false => Listed::Set(h(*s)),
-            },
+            Lazy::Fin(s) => Listed::bounded(a, h(*s), cap, "a function set")?,
             Lazy::Int | Lazy::Nat | Lazy::Str | Lazy::Any | Lazy::Seq(_) => Listed::Unlisted,
             Lazy::FuncSet(d, r) => func_set(a, cap, d, r)?,
             // `2^n` subsets of `n` members, so at most `log2(cap)` members are listed
@@ -721,11 +700,7 @@ impl Lazy {
             // a union holds each side, so a side past `cap` puts it past too
             Lazy::Cup(l, r) => match (l.list(a, cap)?, r.list(a, cap)?) {
                 (Listed::Set(x), Listed::Set(y)) => {
-                    let u = a.rt_union(x, y)?;
-                    match a.set_members(u, "\\cup")?.len() > cap {
-                        true => Listed::Over,
-                        false => Listed::Set(u),
-                    }
+                    Listed::bounded(a, a.rt_union(x, y)?, cap, "\\cup")?
                 }
                 (Listed::Unlisted, _) | (_, Listed::Unlisted) => Listed::Unlisted,
                 _ => Listed::Over,
@@ -804,6 +779,16 @@ enum Listed {
     Over,
     /// Infinite, or of a kind no listing covers
     Unlisted,
+}
+
+impl Listed {
+    fn bounded(a: &InternArena, set: Handle, cap: usize, op: &'static str) -> Rt<Self> {
+        Ok(if a.set_members(set, op)?.len() > cap {
+            Self::Over
+        } else {
+            Self::Set(set)
+        })
+    }
 }
 
 /// The tuples or records `make` builds of one member of each of `parts`, when there are at
@@ -1069,6 +1054,13 @@ mod tests {
         let rec = step(SeedOp::Rec(vec![(f, seq)]));
         let fun = step(SeedOp::Func(vec![(neg, t), (p, rec)]));
         let (stream, strs) = encode_seed(&ops);
+        assert_eq!(strs, ["a\"b", "p1", "k"]);
+        assert_eq!(
+            stream[..15],
+            [0, t, 1, 1, neg, (-3i32) as u32, 2, s, 0, 3, p, 1, 4, f, 2]
+        );
+        assert_eq!(stream[15..26], [5, set, 3, neg, p, neg, 6, seq, 2, set, s]);
+        assert_eq!(stream[26..], [7, rec, 1, f, seq, 8, fun, 2, neg, t, p, rec]);
 
         // a fresh arena replaying the stream returns the same ids and the same values
         let a = InternArena::new();

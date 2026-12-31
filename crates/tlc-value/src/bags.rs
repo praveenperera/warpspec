@@ -40,11 +40,6 @@ fn operands(
     ))
 }
 
-/// The count of a bag entry
-fn integer(v: &Value) -> R<i64> {
-    v.as_int()
-}
-
 /// Subtract bag counts with the selected module semantics
 fn subtract(x: i64, y: i64, b: Budget<'_>) -> R<i64> {
     match b.integers {
@@ -55,7 +50,7 @@ fn subtract(x: i64, y: i64, b: Budget<'_>) -> R<i64> {
 
 fn cast_count(method: Method, v: &Value) -> R<i64> {
     match v {
-        Value::Int(_) => integer(v),
+        Value::Int(n) => Ok(*n),
         _ => Err(method.cast(v)),
     }
 }
@@ -115,10 +110,9 @@ pub fn bag_cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
     let mut total = 0i64;
     for (_, count) in graph("BagCardinality", v, b)? {
         b.tick()?;
-        if !matches!(count, Value::Int(n) if n > 0) {
+        let Value::Int(n @ 1..) = count else {
             return Err(module_argument("BagCardinality", "a bag", v, b));
-        }
-        let n = integer(&count)?;
+        };
         total = b.integers.add(total, n)?;
     }
     Ok(Value::Int(total))
@@ -132,10 +126,10 @@ fn lookup(method: Method, op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<
     for (k, count) in entries {
         b.tick()?;
         if eq(key, &k, b)? {
-            if !matches!(count, Value::Int(_)) {
-                return Err(argument(Position::Second, op, "bag", v, b));
-            }
-            return integer(&count);
+            return match count {
+                Value::Int(n) => Ok(n),
+                _ => Err(argument(Position::Second, op, "bag", v, b)),
+            };
         }
     }
     Ok(0)
@@ -195,7 +189,7 @@ pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
         for (key, count) in &mut out.entries_mut()[..len] {
             b.tick()?;
             if eq(&k, key, b)? {
-                *count = Value::Int(b.integers.add(integer(count)?, integer(&v)?)?);
+                *count = Value::Int(b.integers.add(count.as_int()?, v.as_int()?)?);
                 continue 'right;
             }
         }

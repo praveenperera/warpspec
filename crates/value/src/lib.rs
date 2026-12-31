@@ -20,6 +20,8 @@
 //!   (`SetRep`), and canonical enumeration limits
 //! - [`text`]: record field names and string literals as TLC prints them
 
+#![warn(clippy::fn_params_excessive_bools, clippy::struct_excessive_bools)]
+
 mod bmp;
 pub mod canon;
 pub mod entries;
