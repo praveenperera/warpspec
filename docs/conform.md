@@ -2,7 +2,9 @@
 
 `warpspec conform Spec.tla Spec.cfg log.jsonl` checks that a log of a real system's execution is a behavior of the spec. Each observation can include all or part of a state and the action that led to it. The command answers with an exit code and, when the log does not conform, the first line no behavior of the spec explains, the spec states matched just before it and the spec states nearest to what the log says.
 
-The command reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. By default, it tries the Cranelift JIT. If the compiler cannot represent the model or refuses a layout that exceeds the room allowed by `--no-auto-widen`, the interpreter checks the log from the first observation with the same startup values. It also restarts from the recorded startup if a compiled check cannot finish, a value exceeds the encoding, or a successor walk is incomplete. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 in these cases and gives no partial result. Use `--cpu-backend interp` to select the interpreter directly.
+To compare WarpSpec with TLC on a suite of models, use [`cargo xtask verify-conformance --suite tlc-test-model`](../xtask/README.md#conformance-suites). It compares checker results, including traces and printed output. Use `--backend` for that command and `--cpu-backend` for log matching.
+
+`warpspec conform` reads the log and evaluates the spec configuration and assumptions once. It walks the log on one CPU thread. With `--cpu-backend auto`, it tries the Cranelift JIT. If the compiler cannot represent the model or refuses a layout that exceeds the room allowed by `--no-auto-widen`, the interpreter checks the log from the first observation with the same startup values. It also restarts from the recorded startup if a compiled check cannot finish, a value exceeds the encoding, or a successor walk is incomplete. An explicit `--cpu-backend jit` or `--cpu-backend rustc` stops with exit 1 in these cases and gives no partial result. Use `--cpu-backend interp` to select the interpreter directly.
 
 If compilation exceeds a limit you set with `--max-temps` or `--max-code-mb`, the command stops with exit 1 even under `auto`. These limits do not apply to `interp`.
 
@@ -16,11 +18,11 @@ warpspec conform DynamicSpec.tla DynamicSpec.cfg trace.json --cpu-backend interp
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--hidden N` | `0` | Allow up to `N` unobserved `Next` steps before each logged observation |
+| `--hidden N` | `0` | Allow up to `N` unobserved `Next` steps before each observation after the first. The first must match `Init` |
 | `--no-stutter` | off | Require each observation after the first to advance by a step of `Next` (disallow stuttering) |
 | `--no-invariants` | off | Skip invariants and initial-state / `[][A]_v` properties along the log |
 | `--behavior` | off | Print a full-state matching spec behavior when the log conforms (also populated in JSON `behavior`) |
-| `--max-frontier N` | `1048576` (`2^20`) | Maximum spec states one observation or hidden step may match before stopping with exit 1 |
+| `--max-frontier N` | `1048576` (`2^20`) | Maximum distinct states per observation or hidden step (minimum 1). Exceeding it stops the check with exit 1 |
 | `--nearest N` | `3` | Number of matched states and nearest candidate states shown on a mismatch |
 | `--skip-liveness` | off | Skip liveness, initial-state and `[][A]_v` properties. State predicates written as `[]P` still run as invariants |
 | `--int-bits N` | `5` | Set room for open integer bounds (1 to 32). Conflicts with `--tlc-ints` |
@@ -30,19 +32,19 @@ warpspec conform DynamicSpec.tla DynamicSpec.cfg trace.json --cpu-backend interp
 | `--set-cap N` | `16` | Set member capacity for unbounded sparse sets (1 to 64) |
 | `--no-auto-widen` | off | Refuse a compiled layout that needs more integer, sequence or sparse-set room than the layout budgets allow |
 | `--max-temps N` | `4000000` | Stop with exit 1 if compiling the model needs more than `N` temporaries. Without this flag, `auto` uses the interpreter above the default. `0` removes the limit. Ignored by `interp` |
-| `--max-code-mb MB` | none | Stop with exit 1 if the generated model exceeds `MB` MiB. `0` removes the limit. Ignored by `interp` |
-| `--cpu-backend <auto\|jit\|rustc\|interp>` | `auto` | Execution engine (`auto` compiles via Cranelift and falls back to `interp` if codegen refuses) |
+| `--max-code-mb MB` | none | Stop with exit 1 if the generated Rust exceeds `MB` MiB. `0` removes the limit. Ignored by `interp` |
+| `--cpu-backend <auto\|jit\|rustc\|interp>` | `WARPSPEC_CPU_BACKEND` or `auto` | Select the CPU engine. An explicit flag overrides the environment |
 | `--lib DIR` | none | Add a module search directory. Repeat for more directories |
-| `--cache-dir DIR` | as for `check` | Set the compiled model cache directory |
-| `--cache-max SIZE` | as for `check` | Limit the cache size |
+| `--cache-dir DIR` | `WARPSPEC_CACHE_DIR` or the OS cache directory | Set the compiled model cache directory |
+| `--cache-max SIZE` | `WARPSPEC_CACHE_MAX` or `128M` | Limit the managed cache size, e.g. `2G`, `0` or `unlimited` |
 | `--no-cache` | off | Build without reading or writing the model cache |
 | `--json` | off | Print a single structured JSON object on stdout |
 
 ## The log
 
-The log is either **JSON Lines** (one JSON object per non-blank line; blank lines are skipped while preserving file line numbers) or a single **JSON array** of JSON objects (`[{...}, {...}]`, numbered from `1`). Each observation takes one of two forms:
+Supply at least one observation. The log is either **JSON Lines** (one JSON object per non-blank line; blank lines are skipped while preserving file line numbers) or a single **JSON array** of JSON objects (`[{...}, {...}]`, numbered from `1`). Each observation takes one of two forms:
 
-```json
+```jsonl
 {"x": 1, "msgs": [], "action": "Send"}
 {"state": {"x": 1, "msgs": []}, "action": "Send", "timestamp": 1700000001}
 ```
@@ -51,7 +53,7 @@ In the flat form, every key is a variable of the spec, except `action`, which na
 
 A variable a line leaves out matches any value, so a log may observe only part of the state: `{"token": {"pos": 0, "q": 0, "color": "black"}}` matches every state with that token. A line with no variables matches any state.
 
-A key that names no variable, or an action the spec does not have, stops the command with exit code 1 and the line that names it, listing the spec's variables or actions. Malformed JSON, or a line that is not an object, stops it before the model is generated.
+An unknown variable in a flat observation or inside `state` stops the command with exit 1. An unknown action also stops it, even on the first line. The error identifies the line and lists the spec’s variables or actions. Malformed JSON or a non-object observation stops the command before model generation.
 
 ### Values
 
@@ -79,7 +81,7 @@ The command applies TLC’s fingerprint rules before it compares a state with th
 
 An action is named as TLC names the actions of `Next` and as counterexamples print them. `Send` matches every step `Send` takes, and the call `Send(p1, 0)` only the step with those arguments, where TLC splits `Next` into one action per constant argument. TLC splits `Next` no further than an `\E` over a set known only at run time: in KeyValueStore, `\E t \in tx : CloseTx(t)` is part of the action `Next`, not an action `CloseTx`, while `\E t \in TxId : OpenTx(t)` gives `OpenTx(t1)`, `OpenTx(t2)` and `OpenTx(t3)`. The error for an unknown action lists the names the spec has.
 
-For example, `{"x": 1, "action": "Step(1)"}` selects the call with argument 1. The matching behavior shows `"action": "Step"` and `"call": "Step(1)"`. The first line is matched against `Init`, so an action it names is not checked, with a note saying so.
+For example, `{"x": 1, "action": "Step(1)"}` selects the call with argument 1. The matching behavior shows `"action": "Step"` and `"call": "Step(1)"`. On the first line, the action name must resolve, but it does not filter `Init`. The report includes a note when this happens.
 
 ## Matching
 
@@ -122,23 +124,25 @@ A mismatch requires a complete search for matching states. If automatic selectio
 
 ## JSON output
 
-`--json` prints one object on stdout:
+`--json` prints one object on stdout. Command-line errors return only `tool`, `command`, `verdict`, `exit_code` and `error`. Once the command starts, the report also identifies the WarpSpec `version` and the input files.
 
 | Field | Meaning |
 |---|---|
 | `verdict` | `conforms`, `init_mismatch`, `transition_mismatch`, `violation` or `error` |
 | `exit_code` | The exit code above |
-| `spec`, `cfg`, `log`, `cpu_backend` | What was checked, and what compiled the model |
-| `observations`, `matched` | Lines in the log, and lines matched (the failing one included for a violation) |
-| `hidden`, `stutter` | The matching's settings |
+| `spec`, `cfg`, `log`, `cpu_backend` | Input paths and the selected engine (`jit`, `rustc` or `interp`). The engine can be `null` on an early error |
+| `observations`, `matched` | Observations in the log and observations matched (the failing one included for a violation) |
+| `hidden`, `stutter` | Hidden step limit and whether stuttering is allowed |
 | `explored` | Generated successor copies, including pruned copies, counted once |
 | `frontier_max`, `frontier` | The most spec states one line matched, and those the last line matched when the log conforms |
 | `checked` | The `invariants` and `properties` checked along the log |
 | `unchecked_properties` | Temporal properties not checked |
-| `mismatch` | For exit 20 and 21: `line`, `expected` (`vars`, `action`), `nearest` (each with `distance`, `action`, `call`, `action_matches`, `steps`, `state`, `diff` and `from_line`), `init_states` or `last_matched` (`line`, `total`, `states`), `trace` and `notes` |
+| `mismatch` | Exits 20 and 21 include `line`, `expected` (`vars`, `action`), `nearest` and either `init_states` or `last_matched` (`line`, `total`, `states`). The report omits absent `trace` and empty `notes` |
 | `violation` | For exit 22: `line`, `hidden` (whether the failing state was a hidden step before `line`), `kind` (`invariant`, `action property` or `initial-state property`), `name` and `trace` |
 | `behavior` | For exit 0 with `--behavior`: one full-state matching spec behavior (array of trace steps) |
-| `error` | For exit 1: `kind`, `message` and `hint` |
-| `notes`, `cache`, `timings` | Model and engine notes, a null cache report, and elapsed times in seconds |
+| `error` | `null` on a completed check. Exit 1 gives `kind`, `message` and `hint`, plus `reason` for runner faults |
+| `notes`, `cache`, `timings` | Model and engine notes, a `null` cache report, and `generate_s`, `build_s`, `run_s` and `total_s` in seconds. Completed checks also report `seconds` for the log walk |
+
+Each `nearest` entry includes `distance`, `action`, `action_matches`, `steps`, `state` and `diff`. It includes `call` for an action with arguments and `from_line` for a transition.
 
 Each state in `trace`, `nearest` and `last_matched` has `vars` (JSON values, as the log writes them) and `tla` (TLA+ text). Each trace step also has `state` (its number from 1), `line` (the log line it matched, `null` for a hidden step) and `action`, with `call` for an action with arguments.
