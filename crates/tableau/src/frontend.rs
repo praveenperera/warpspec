@@ -731,22 +731,16 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             (LiveLevel::Temporal, _) => {}
         }
         let d = depth + 1;
-        Ok(match self.host.shape(e, env) {
+        let shape = self.host.shape(e, env);
+        let mut translate = |xs: &'p [H::Node]| {
+            xs.iter()
+                .map(|x| self.tr(name, x, env, d))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(match shape {
             Shape::Label(x) => self.tr(name, x, env, d)?,
-            Shape::And(xs) => {
-                let mut ys = Vec::with_capacity(xs.len());
-                for x in xs {
-                    ys.push(self.tr(name, x, env, d)?);
-                }
-                Tf::And(ys)
-            }
-            Shape::Or(xs) => {
-                let mut ys = Vec::with_capacity(xs.len());
-                for x in xs {
-                    ys.push(self.tr(name, x, env, d)?);
-                }
-                Tf::Or(ys)
-            }
+            Shape::And(xs) => Tf::And(translate(xs)?),
+            Shape::Or(xs) => Tf::Or(translate(xs)?),
             Shape::Not(x) => self.tr(name, x, env, d)?.ordered_neg(),
             Shape::Implies(p, q) => {
                 let p = self.tr(name, p, env, d)?;
