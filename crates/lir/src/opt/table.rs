@@ -18,9 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::analysis::index_in_bounds;
-use crate::ir::{
-    Arg, BinOp, Block, Expr, ExprKind, Func, Int, Local, Module, Pass, Place, Stmt, Ty, UnOp,
-};
+use crate::ir::{BinOp, Block, Expr, ExprKind, Func, Int, Local, Module, Pass, Stmt, Ty, UnOp};
+use crate::walk::{Node, Walk};
 
 /// Index bits up to which a truth table is built, so a table fits one u64 immediate; a wider
 /// one gained no search time on the models and doubled the compile time of the largest
@@ -105,14 +104,22 @@ struct Scratch {
 impl<'a> FnCx<'a> {
     fn new(f: &'a Func) -> Self {
         let mut written = HashSet::new();
-        let mut lets: HashMap<u32, Vec<&'a Expr>> = HashMap::new();
-        collect_block(&f.body, &mut written, &mut lets);
         let mut defs = HashMap::new();
-        for (l, inits) in lets {
-            if inits.len() == 1 && !written.contains(&l) {
-                defs.insert(l, inits[0]);
+        Node::Block(&f.body).visit(Walk::All, |node| match node {
+            Node::Stmt(Stmt::Let { local, init }) => {
+                if defs.insert(local.0, init).is_some() {
+                    written.insert(local.0);
+                }
             }
-        }
+            Node::Stmt(Stmt::LetRef { local, .. }) => {
+                written.insert(local.0);
+            }
+            Node::Place(place, _) => {
+                written.insert(place.root().0);
+            }
+            Node::Stmt(_) | Node::Block(_) | Node::Expr(_) => {}
+        });
+        defs.retain(|l, _| !written.contains(l));
         let stable_params = f
             .params
             .iter()
@@ -147,83 +154,63 @@ impl<'a> FnCx<'a> {
     }
 
     fn uses_stmt(&mut self, s: &Stmt) {
-        let escape = |cx: &mut Self, e: &Expr| {
-            let mut read = Vec::new();
-            reads(e, &mut read);
-            cx.escapes.extend(read);
+        let user = match s {
+            Stmt::Let { local, .. } if self.defs.contains_key(&local.0) => Some(local.0),
+            _ => None,
         };
-        match s {
-            Stmt::Let { local, init } if self.defs.contains_key(&local.0) => {
-                let mut read = Vec::new();
-                reads(init, &mut read);
-                for r in read {
-                    self.users.entry(r).or_default().push(local.0);
-                }
+        let Ok(()) = Node::Stmt(s).children(Walk::All, |child| {
+            if let Node::Block(b) = child {
+                self.uses_block(b);
+            } else {
+                child.visit(Walk::All, |node| {
+                    let read = match node {
+                        Node::Expr(Expr {
+                            kind: ExprKind::Local(l),
+                            ..
+                        }) => l.0,
+                        Node::Place(p, _) => p.root().0,
+                        Node::Expr(_) | Node::Stmt(_) | Node::Block(_) => return,
+                    };
+                    if let Some(l) = user {
+                        self.users.entry(read).or_default().push(l);
+                    } else {
+                        self.escapes.insert(read);
+                    }
+                });
             }
-            Stmt::If { cond, then, els } => {
-                escape(self, cond);
-                self.uses_block(then);
-                if let Some(e) = els {
-                    self.uses_block(e);
-                }
-            }
-            Stmt::While { cond, body } => {
-                escape(self, cond);
-                self.uses_block(body);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                self.uses_block(body)
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                escape(self, scrutinee);
-                for a in arms {
-                    self.uses_block(&a.body);
-                }
-            }
-            other => {
-                let mut read = Vec::new();
-                stmt_reads(other, &mut read);
-                self.escapes.extend(read);
-            }
-        }
+            Ok::<_, std::convert::Infallible>(())
+        });
     }
 
     /// Whether reading `e` where a dependent value is used gives what it gave where that
     /// value was computed
     fn stable(&self, e: &Expr) -> bool {
-        let mut ok = true;
-        walk(e, &mut |x| {
-            match &x.kind {
-                ExprKind::Local(l) => {
-                    ok &= self.defs.contains_key(&l.0) || self.stable_params.contains(&l.0)
-                }
-                // an index out of range must keep its panic, which no table reproduces
-                ExprKind::Index(a, i) => ok &= index_in_bounds(a, i),
-                ExprKind::Int(_)
-                | ExprKind::Bool(_)
-                | ExprKind::Const(_)
-                | ExprKind::Field(..)
-                | ExprKind::Unary(..)
-                | ExprKind::Cast(_)
-                | ExprKind::Select(..)
-                | ExprKind::Array(_)
-                | ExprKind::Tuple(_)
-                | ExprKind::Fill(_) => {}
-                ExprKind::Binary(op, _, r) => {
-                    if matches!(op, BinOp::Div | BinOp::Rem) {
-                        ok &= matches!(r.kind, ExprKind::Int(v) if v != 0 && v != -1);
-                    }
-                }
-                ExprKind::Intrinsic(..)
-                | ExprKind::Call { .. }
-                | ExprKind::Host(..)
-                | ExprKind::Arena(..)
-                | ExprKind::Sink(_)
-                | ExprKind::Block { .. } => ok = false,
+        !e.any(&|x| match &x.kind {
+            ExprKind::Local(l) => {
+                !self.defs.contains_key(&l.0) && !self.stable_params.contains(&l.0)
             }
-            ok
-        });
-        ok
+            ExprKind::Index(a, i) => !index_in_bounds(a, i),
+            ExprKind::Binary(BinOp::Div | BinOp::Rem, _, r) => {
+                !matches!(r.kind, ExprKind::Int(v) if v != 0 && v != -1)
+            }
+            ExprKind::Int(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Const(_)
+            | ExprKind::Field(..)
+            | ExprKind::Unary(..)
+            | ExprKind::Cast(_)
+            | ExprKind::Select(..)
+            | ExprKind::Array(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::Fill(_)
+            | ExprKind::Binary(..) => false,
+            ExprKind::Intrinsic(..)
+            | ExprKind::Call { .. }
+            | ExprKind::Host(..)
+            | ExprKind::Arena(..)
+            | ExprKind::Sink(_)
+            | ExprKind::Block { .. } => true,
+        })
     }
 
     /// `b` such that `e` is always in `[0, 2^b)`, if known
@@ -767,252 +754,4 @@ impl Eval<'_, '_> {
 /// about two operations an atom, the lookup four
 fn worth(s: &Support) -> bool {
     s.ops > 2 * s.atoms.len() as u32 + 4
-}
-
-/// Walks `e` and its subexpressions, outside nested blocks' statements, while `f` says to go on
-fn walk(e: &Expr, f: &mut impl FnMut(&Expr) -> bool) {
-    if !f(e) {
-        return;
-    }
-    match &e.kind {
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Fill(x) | ExprKind::Field(x, _) => {
-            walk(x, f)
-        }
-        ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
-            walk(l, f);
-            walk(r, f);
-        }
-        ExprKind::Select(c, a, b) => {
-            walk(c, f);
-            walk(a, f);
-            walk(b, f);
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| walk(x, f)),
-        ExprKind::Call { args, .. } => {
-            for a in args {
-                match a {
-                    Arg::Value(x) => walk(x, f),
-                    Arg::Place(p) => walk_place(p, f),
-                }
-            }
-        }
-        ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| walk(x, f)),
-        _ => {}
-    }
-}
-
-fn walk_place(p: &Place, f: &mut impl FnMut(&Expr) -> bool) {
-    match p {
-        Place::Local(_) => {}
-        Place::Index(b, i) => {
-            walk_place(b, f);
-            walk(i, f);
-        }
-        Place::Field(b, _) => walk_place(b, f),
-    }
-}
-
-fn place_root(p: &Place) -> u32 {
-    match p {
-        Place::Local(l) => l.0,
-        Place::Index(b, _) | Place::Field(b, _) => place_root(b),
-    }
-}
-
-/// The locals `e` reads directly, nested blocks included
-fn reads(e: &Expr, out: &mut Vec<u32>) {
-    walk(e, &mut |x| {
-        match &x.kind {
-            ExprKind::Local(l) => out.push(l.0),
-            ExprKind::Call { args, .. } => {
-                for a in args {
-                    if let Arg::Place(p) = a {
-                        out.push(place_root(p));
-                    }
-                }
-            }
-            ExprKind::Block { body, .. } => block_reads(body, out),
-            _ => {}
-        }
-        true
-    });
-}
-
-fn block_reads(b: &Block, out: &mut Vec<u32>) {
-    for s in &b.stmts {
-        stmt_reads(s, out);
-    }
-}
-
-fn stmt_reads(s: &Stmt, out: &mut Vec<u32>) {
-    match s {
-        Stmt::Let { init, .. } => reads(init, out),
-        Stmt::LetRef { place, .. } => {
-            out.push(place_root(place));
-            let mut f = |x: &Expr| {
-                reads(x, out);
-                false
-            };
-            walk_place(place, &mut f);
-        }
-        Stmt::Assign { place, value } => {
-            reads(value, out);
-            out.push(place_root(place));
-            let mut f = |x: &Expr| {
-                reads(x, out);
-                false
-            };
-            walk_place(place, &mut f);
-        }
-        Stmt::Expr(e) => reads(e, out),
-        Stmt::If { cond, then, els } => {
-            reads(cond, out);
-            block_reads(then, out);
-            if let Some(e) = els {
-                block_reads(e, out);
-            }
-        }
-        Stmt::While { cond, body } => {
-            reads(cond, out);
-            block_reads(body, out);
-        }
-        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            block_reads(body, out)
-        }
-        Stmt::Return(v) | Stmt::Exit { value: v, .. } => {
-            if let Some(v) = v {
-                reads(v, out);
-            }
-        }
-        Stmt::Switch { scrutinee, arms } => {
-            reads(scrutinee, out);
-            arms.iter().for_each(|a| block_reads(&a.body, out));
-        }
-        Stmt::Break | Stmt::Continue => {}
-    }
-}
-
-/// Every local written (assigned, referenced mutably or passed by place) and every `let`
-fn collect_block<'a>(
-    b: &'a Block,
-    written: &mut HashSet<u32>,
-    lets: &mut HashMap<u32, Vec<&'a Expr>>,
-) {
-    for s in &b.stmts {
-        collect_stmt(s, written, lets);
-    }
-}
-
-fn collect_expr<'a>(
-    e: &'a Expr,
-    written: &mut HashSet<u32>,
-    lets: &mut HashMap<u32, Vec<&'a Expr>>,
-) {
-    match &e.kind {
-        // nested blocks hold statements too
-        ExprKind::Block { body, .. } => collect_block(body, written, lets),
-        ExprKind::Call { args, .. } => {
-            for a in args {
-                match a {
-                    Arg::Place(p) => collect_place(p, written, lets),
-                    Arg::Value(x) => collect_expr(x, written, lets),
-                }
-            }
-        }
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Fill(x) | ExprKind::Field(x, _) => {
-            collect_expr(x, written, lets)
-        }
-        ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
-            collect_expr(l, written, lets);
-            collect_expr(r, written, lets);
-        }
-        ExprKind::Select(c, a, b) => {
-            collect_expr(c, written, lets);
-            collect_expr(a, written, lets);
-            collect_expr(b, written, lets);
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| collect_expr(x, written, lets)),
-        ExprKind::Sink(s) => s
-            .operands()
-            .into_iter()
-            .for_each(|x| collect_expr(x, written, lets)),
-        _ => {}
-    }
-}
-
-/// A place written or borrowed: its root, and whatever its index expressions write, as in
-/// `t[bump(&mut i)] = 5`
-fn collect_place<'a>(
-    p: &'a Place,
-    written: &mut HashSet<u32>,
-    lets: &mut HashMap<u32, Vec<&'a Expr>>,
-) {
-    written.insert(place_root(p));
-    let mut q = p;
-    loop {
-        match q {
-            Place::Local(_) => break,
-            Place::Index(b, i) => {
-                collect_expr(i, written, lets);
-                q = b;
-            }
-            Place::Field(b, _) => q = b,
-        }
-    }
-}
-
-fn collect_stmt<'a>(
-    s: &'a Stmt,
-    written: &mut HashSet<u32>,
-    lets: &mut HashMap<u32, Vec<&'a Expr>>,
-) {
-    match s {
-        Stmt::Let { local, init } => {
-            lets.entry(local.0).or_default().push(init);
-            collect_expr(init, written, lets);
-        }
-        Stmt::LetRef { local, place, .. } => {
-            // a reference names a place that may change; the place may change through it
-            written.insert(local.0);
-            collect_place(place, written, lets);
-        }
-        Stmt::Assign { place, value } => {
-            collect_place(place, written, lets);
-            collect_expr(value, written, lets);
-        }
-        Stmt::Expr(e) => collect_expr(e, written, lets),
-        Stmt::If { cond, then, els } => {
-            collect_expr(cond, written, lets);
-            collect_block(then, written, lets);
-            if let Some(e) = els {
-                collect_block(e, written, lets);
-            }
-        }
-        Stmt::While { cond, body } => {
-            collect_expr(cond, written, lets);
-            collect_block(body, written, lets);
-        }
-        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            collect_block(body, written, lets)
-        }
-        Stmt::Return(v) | Stmt::Exit { value: v, .. } => {
-            if let Some(v) = v {
-                collect_expr(v, written, lets);
-            }
-        }
-        Stmt::Switch { scrutinee, arms } => {
-            collect_expr(scrutinee, written, lets);
-            arms.iter()
-                .for_each(|a| collect_block(&a.body, written, lets));
-        }
-        Stmt::Break | Stmt::Continue => {}
-    }
 }

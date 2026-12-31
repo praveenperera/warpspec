@@ -17,7 +17,9 @@ use warpspec_cranelift::{
     CompiledModel, FirstFailure, Hosts, LiveModel, StateBuf, TracedModel, bfs,
 };
 use warpspec_gen::pipeline::{CompileOptions, CompiledPackage};
-use warpspec_lir::rust_emit::{RunnerSource, RustOptions, emit_runner, emit_rust_with};
+use warpspec_lir::rust_emit::{
+    PrunedTraceMode, RunnerSource, RustOptions, emit_runner, emit_rust_with,
+};
 use warpspec_lir::{VerifiedModule, verify_probe};
 
 /// Walks the JIT's own graph. `want` is the reference's walk: a flipped state it gives no row
@@ -142,7 +144,7 @@ fn agree(name: &str, package: &CompiledPackage, reach: Reach) -> Walked {
             )
         } else {
             let options = RustOptions {
-                emit_pruned_trace: false,
+                pruned_trace: PrunedTraceMode::Omit,
                 ..Default::default()
             };
             (

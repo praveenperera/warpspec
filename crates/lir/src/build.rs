@@ -60,6 +60,7 @@ use crate::ir::{
     PrunedTrace, SinkCall, Stmt, Table, Ty, UnOp,
 };
 use crate::meta::{self, ModelMeta};
+use crate::walk::{Node, Walk};
 
 pub mod state;
 pub mod words;
@@ -2958,132 +2959,57 @@ impl<'m> FnState<'m> {
     fn check_expr(&self, expr: &Expr, owner: ValOwner) -> BuildResult<()> {
         self.check_owner(owner, "<expr>")?;
         let mut bound = HashSet::new();
-        self.check_expr_scopes(expr, &mut bound)
+        self.check_scopes(Node::Expr(expr), &mut bound)
     }
 
-    fn check_expr_scopes(&self, expr: &Expr, bound: &mut HashSet<u32>) -> BuildResult<()> {
-        match &expr.kind {
-            ExprKind::Local(l) => {
-                if !bound.contains(&l.0) {
-                    self.check_local_in_scope(*l)?;
+    fn check_scopes(&self, node: Node<'_>, bound: &mut HashSet<u32>) -> BuildResult<()> {
+        match node {
+            Node::Block(block) => {
+                let mut added = Vec::new();
+                for s in &block.stmts {
+                    self.check_scopes(Node::Stmt(s), bound)?;
+                    if let Stmt::Let { local, .. } | Stmt::LetRef { local, .. } = s
+                        && bound.insert(local.0)
+                    {
+                        added.push(local.0);
+                    }
                 }
-                Ok(())
-            }
-            ExprKind::Const(name) => {
-                let Some(expected_ty) = self.const_tys.get(name) else {
-                    return Err(BuildError::UnknownConst(name.clone()));
-                };
-                if expected_ty != &expr.ty {
-                    return Err(BuildError::TypeMismatch {
-                        context: "constant reference",
-                        expected: format!("{expected_ty:?}"),
-                        found: expr.ty.clone(),
-                    });
+                for id in added {
+                    bound.remove(&id);
                 }
-                Ok(())
+                return Ok(());
             }
-            ExprKind::Int(_) | ExprKind::Bool(_) => Ok(()),
-            ExprKind::Sink(s) => s
-                .operands()
-                .into_iter()
-                .try_for_each(|x| self.check_expr_scopes(x, bound)),
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => self.check_expr_scopes(x, bound),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                self.check_expr_scopes(a, bound)?;
-                self.check_expr_scopes(b, bound)
+            Node::Place(place, _) => return self.check_place_scopes(place, bound),
+            Node::Expr(expr) => {
+                if let ExprKind::Local(l) = expr.kind
+                    && !bound.contains(&l.0)
+                {
+                    return self.check_local_in_scope(l);
+                }
+                if let ExprKind::Const(name) = &expr.kind {
+                    let Some(expected_ty) = self.const_tys.get(name) else {
+                        return Err(BuildError::UnknownConst(name.clone()));
+                    };
+                    if expected_ty != &expr.ty {
+                        return Err(BuildError::TypeMismatch {
+                            context: "constant reference",
+                            expected: format!("{expected_ty:?}"),
+                            found: expr.ty.clone(),
+                        });
+                    }
+                }
             }
-            ExprKind::Select(c, a, b) => {
-                self.check_expr_scopes(c, bound)?;
-                self.check_expr_scopes(a, bound)?;
-                self.check_expr_scopes(b, bound)
-            }
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => {
-                xs.iter().try_for_each(|x| self.check_expr_scopes(x, bound))
-            }
-            ExprKind::Call { args, .. } => args.iter().try_for_each(|a| match a {
-                Arg::Value(x) => self.check_expr_scopes(x, bound),
-                Arg::Place(p) => self.check_place_scopes(p, bound),
-            }),
-            ExprKind::Block { body, .. } => self.check_block_scopes(body, bound),
+            Node::Stmt(_) => {}
         }
+        node.children(Walk::All, |child| self.check_scopes(child, bound))
     }
 
     fn check_place_scopes(&self, place: &Place, bound: &mut HashSet<u32>) -> BuildResult<()> {
-        match place {
-            Place::Local(l) => {
-                if !bound.contains(&l.0) {
-                    self.check_local_in_scope(*l)?;
-                }
-                Ok(())
-            }
-            Place::Index(b, i) => {
-                self.check_place_scopes(b, bound)?;
-                self.check_expr_scopes(i, bound)
-            }
-            Place::Field(b, _) => self.check_place_scopes(b, bound),
+        let local = place.root();
+        if !bound.contains(&local.0) {
+            self.check_local_in_scope(local)?;
         }
-    }
-
-    fn check_block_scopes(&self, block: &Block, bound: &mut HashSet<u32>) -> BuildResult<()> {
-        let mut added = Vec::new();
-        for s in &block.stmts {
-            match s {
-                Stmt::Let { local, init } => {
-                    self.check_expr_scopes(init, bound)?;
-                    if bound.insert(local.0) {
-                        added.push(local.0);
-                    }
-                }
-                Stmt::LetRef { local, place, .. } => {
-                    self.check_place_scopes(place, bound)?;
-                    if bound.insert(local.0) {
-                        added.push(local.0);
-                    }
-                }
-                Stmt::Assign { place, value } => {
-                    self.check_place_scopes(place, bound)?;
-                    self.check_expr_scopes(value, bound)?;
-                }
-                Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::Exit { value: Some(e), .. } => {
-                    self.check_expr_scopes(e, bound)?;
-                }
-                Stmt::If { cond, then, els } => {
-                    self.check_expr_scopes(cond, bound)?;
-                    self.check_block_scopes(then, bound)?;
-                    if let Some(e) = els {
-                        self.check_block_scopes(e, bound)?;
-                    }
-                }
-                Stmt::While { cond, body } => {
-                    self.check_expr_scopes(cond, bound)?;
-                    self.check_block_scopes(body, bound)?;
-                }
-                Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                    self.check_block_scopes(body, bound)?;
-                }
-                Stmt::Switch { scrutinee, arms } => {
-                    self.check_expr_scopes(scrutinee, bound)?;
-                    for a in arms {
-                        self.check_block_scopes(&a.body, bound)?;
-                    }
-                }
-                Stmt::Break
-                | Stmt::Continue
-                | Stmt::Return(None)
-                | Stmt::Exit { value: None, .. } => {}
-            }
-        }
-        for id in added {
-            bound.remove(&id);
-        }
-        Ok(())
+        place.indices(&mut |i| self.check_scopes(Node::Expr(i), bound))
     }
 
     fn check_place(&self, place: &StagedPlace) -> BuildResult<()> {
@@ -4693,136 +4619,31 @@ fn is_pure_path(e: &Expr) -> bool {
 
 /// Whether `e` references any function-local slot (used by [`StagedVal::from_expr`]).
 fn expr_has_local(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Local(_) => true,
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Const(_) => false,
-        ExprKind::Sink(s) => s.operands().into_iter().any(expr_has_local),
-        ExprKind::Block { body, .. } => block_has_local(body),
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            expr_has_local(x)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => expr_has_local(a) || expr_has_local(b),
-        ExprKind::Select(c, a, b) => expr_has_local(c) || expr_has_local(a) || expr_has_local(b),
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter().any(expr_has_local),
-        ExprKind::Call { args, .. } => args.iter().any(|a| match a {
-            Arg::Value(x) => expr_has_local(x),
-            Arg::Place(_) => true,
-        }),
-    }
-}
-
-fn block_has_local(b: &Block) -> bool {
-    b.stmts.iter().any(|s| match s {
-        Stmt::Let { .. } | Stmt::LetRef { .. } | Stmt::Assign { .. } => true,
-        Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::Exit { value: Some(e), .. } => {
-            expr_has_local(e)
-        }
-        Stmt::If { cond, then, els } => {
-            expr_has_local(cond)
-                || block_has_local(then)
-                || els.as_ref().is_some_and(block_has_local)
-        }
-        Stmt::While { cond, body } => expr_has_local(cond) || block_has_local(body),
-        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            block_has_local(body)
-        }
-        Stmt::Switch { scrutinee, arms } => {
-            expr_has_local(scrutinee) || arms.iter().any(|a| block_has_local(&a.body))
-        }
-        Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => false,
+    Node::Expr(e).any(Walk::All, |n| match n {
+        Node::Place(..) => true,
+        Node::Expr(x) => matches!(x.kind, ExprKind::Local(_)),
+        Node::Stmt(s) => matches!(
+            s,
+            Stmt::Let { .. } | Stmt::LetRef { .. } | Stmt::Assign { .. }
+        ),
+        Node::Block(_) => false,
     })
 }
 
-/// Validates that every `SinkCall::Emit` in `b` passes a `[u64; words]` state array.
 fn validate_sink_emit_width(b: &Block, words: u64) -> BuildResult<()> {
-    fn in_expr(e: &Expr, words: u64) -> BuildResult<()> {
-        match &e.kind {
-            ExprKind::Sink(SinkCall::Emit(s)) => {
-                if !matches!(s.ty.array(), Some((Ty::Int(Int::U64), n)) if n == words) {
-                    return Err(BuildError::TypeMismatch {
-                        context: "sink.emit",
-                        expected: format!("[u64; {words}]"),
-                        found: s.ty.clone(),
-                    });
-                }
-                in_expr(s, words)
-            }
-            ExprKind::Block { body, .. } => validate_sink_emit_width(body, words),
-            ExprKind::Sink(s) => s.operands().into_iter().try_for_each(|x| in_expr(x, words)),
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => in_expr(x, words),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                in_expr(a, words)?;
-                in_expr(b, words)
-            }
-            ExprKind::Select(c, a, b) => {
-                in_expr(c, words)?;
-                in_expr(a, words)?;
-                in_expr(b, words)
-            }
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().try_for_each(|x| in_expr(x, words)),
-            ExprKind::Call { args, .. } => args.iter().try_for_each(|a| match a {
-                Arg::Value(x) => in_expr(x, words),
-                Arg::Place(p) => in_place(p, words),
-            }),
-            _ => Ok(()),
+    Node::Block(b).try_visit(Walk::All, &mut |node| {
+        if let Node::Expr(e) = node
+            && let ExprKind::Sink(SinkCall::Emit(s)) = &e.kind
+            && !matches!(s.ty.array(), Some((Ty::Int(Int::U64), n)) if n == words)
+        {
+            return Err(BuildError::TypeMismatch {
+                context: "sink.emit",
+                expected: format!("[u64; {words}]"),
+                found: s.ty.clone(),
+            });
         }
-    }
-    fn in_place(p: &Place, words: u64) -> BuildResult<()> {
-        match p {
-            Place::Local(_) => Ok(()),
-            Place::Index(b, i) => {
-                in_place(b, words)?;
-                in_expr(i, words)
-            }
-            Place::Field(b, _) => in_place(b, words),
-        }
-    }
-    for s in &b.stmts {
-        match s {
-            Stmt::Let { init: e, .. }
-            | Stmt::Expr(e)
-            | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => in_expr(e, words)?,
-            Stmt::Assign { place, value } => {
-                in_place(place, words)?;
-                in_expr(value, words)?;
-            }
-            Stmt::LetRef { place, .. } => in_place(place, words)?,
-            Stmt::If { cond, then, els } => {
-                in_expr(cond, words)?;
-                validate_sink_emit_width(then, words)?;
-                if let Some(els) = els {
-                    validate_sink_emit_width(els, words)?;
-                }
-            }
-            Stmt::While { cond, body } => {
-                in_expr(cond, words)?;
-                validate_sink_emit_width(body, words)?;
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                validate_sink_emit_width(body, words)?;
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                in_expr(scrutinee, words)?;
-                for a in arms {
-                    validate_sink_emit_width(&a.body, words)?;
-                }
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The statements through the first one that cannot fall through
@@ -4833,92 +4654,8 @@ pub(crate) fn reachable_stmts(b: &Block) -> &[Stmt] {
     }
 }
 
-/// Visit expressions in reachable statements, including those in place indices
-pub(crate) fn visit_reachable<'a>(b: &'a Block, visit: &mut impl FnMut(&'a Expr)) {
-    fn in_expr<'a>(e: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
-        visit(e);
-        match &e.kind {
-            ExprKind::Block { body, .. } => visit_reachable(body, visit),
-            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| in_expr(x, visit)),
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => in_expr(x, visit),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                in_expr(a, visit);
-                in_expr(b, visit);
-            }
-            ExprKind::Select(c, a, b) => {
-                in_expr(c, visit);
-                in_expr(a, visit);
-                in_expr(b, visit);
-            }
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| in_expr(x, visit)),
-            ExprKind::Call { args, .. } => args.iter().for_each(|a| match a {
-                Arg::Value(x) => in_expr(x, visit),
-                Arg::Place(p) => in_place(p, visit),
-            }),
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
-        }
-    }
-
-    fn in_place<'a>(p: &'a Place, visit: &mut impl FnMut(&'a Expr)) {
-        match p {
-            Place::Local(_) => {}
-            Place::Index(b, i) => {
-                in_place(b, visit);
-                in_expr(i, visit);
-            }
-            Place::Field(b, _) => in_place(b, visit),
-        }
-    }
-    for s in reachable_stmts(b) {
-        match s {
-            Stmt::Let { init: e, .. }
-            | Stmt::Expr(e)
-            | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => in_expr(e, visit),
-            Stmt::Assign { place, value } => {
-                in_place(place, visit);
-                in_expr(value, visit);
-            }
-            Stmt::LetRef { place, .. } => in_place(place, visit),
-            Stmt::If { cond, then, els } => {
-                in_expr(cond, visit);
-                visit_reachable(then, visit);
-                if let Some(els) = els {
-                    visit_reachable(els, visit);
-                }
-            }
-            Stmt::While { cond, body } => {
-                in_expr(cond, visit);
-                visit_reachable(body, visit);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                visit_reachable(body, visit);
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                in_expr(scrutinee, visit);
-                for a in arms {
-                    visit_reachable(&a.body, visit);
-                }
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
-        }
-    }
-}
-
-/// Whether a reachable call reports a pruned successor
 pub(crate) fn func_has_sink_pruned(f: &Func) -> bool {
-    let mut found = false;
-    visit_reachable(&f.body, &mut |e| {
-        found |= matches!(e.kind, ExprKind::Sink(SinkCall::Pruned(_)));
-    });
-    found
+    Node::Block(&f.body).any(Walk::Reachable, |node| matches!(node, Node::Expr(e) if matches!(e.kind, ExprKind::Sink(SinkCall::Pruned(_)))))
 }
 
 pub(crate) fn block_diverges(b: &Block) -> bool {

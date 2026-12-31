@@ -28,12 +28,14 @@
 //! `fingerprint` has no code to return, so it gives a key of its own and `invariants_hold`,
 //! which the kernels call on every state with a new key, reports its trap
 
+#![deny(clippy::struct_excessive_bools)]
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::ModelMeta;
 use crate::analysis::{index_below, safe_divisor};
-use crate::build::{block_diverges, reachable_stmts, visit_reachable};
+use crate::build::{block_diverges, reachable_stmts};
 use crate::gpu::{self, Blocker, Capabilities, EntryPoint, IntegerLimit, PrunedCoverage, Reducer};
 use crate::ir::{
     Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Label, Liveness,
@@ -41,6 +43,7 @@ use crate::ir::{
 };
 use crate::meta::{LIVE_TRAPPED, Pruned};
 use crate::verify::{CPU_ONLY_FNS, GpuModule, Purpose};
+use crate::walk::Walk;
 
 type R<T> = Result<T, String>;
 
@@ -75,60 +78,53 @@ impl Dialect {
     }
 }
 
-/// The C++ dialects, which share this emitter
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cxx {
-    Msl,
-    Cuda,
-}
-
-impl Cxx {
+impl Dialect {
     fn int(self, i: Int) -> R<&'static str> {
         Ok(match (self, i) {
-            (Cxx::Msl, Int::I8) => "char",
-            (Cxx::Msl, Int::I16) => "short",
-            (Cxx::Msl, Int::I32) => "int",
-            (Cxx::Msl, Int::I64) => "long",
-            (Cxx::Msl, Int::U8) => "uchar",
-            (Cxx::Msl, Int::U16) => "ushort",
-            (Cxx::Msl, Int::U32) => "uint",
-            (Cxx::Msl, Int::U64) => "ulong",
-            (Cxx::Msl, Int::I128) => "ws_i128",
-            (Cxx::Msl, Int::U128) => "ws_u128",
-            (Cxx::Cuda, Int::I8) => "ws_i8",
-            (Cxx::Cuda, Int::I16) => "ws_i16",
-            (Cxx::Cuda, Int::I32) => "ws_i32",
-            (Cxx::Cuda, Int::I64) => "ws_i64",
-            (Cxx::Cuda, Int::I128) => "ws_i128",
-            (Cxx::Cuda, Int::U8) => "ws_u8",
-            (Cxx::Cuda, Int::U16) => "ws_u16",
-            (Cxx::Cuda, Int::U32) => "ws_u32",
-            (Cxx::Cuda, Int::U64) => "ws_u64",
-            (Cxx::Cuda, Int::U128) => "ws_u128",
+            (Dialect::Msl, Int::I8) => "char",
+            (Dialect::Msl, Int::I16) => "short",
+            (Dialect::Msl, Int::I32) => "int",
+            (Dialect::Msl, Int::I64) => "long",
+            (Dialect::Msl, Int::U8) => "uchar",
+            (Dialect::Msl, Int::U16) => "ushort",
+            (Dialect::Msl, Int::U32) => "uint",
+            (Dialect::Msl, Int::U64) => "ulong",
+            (Dialect::Msl, Int::I128) => "ws_i128",
+            (Dialect::Msl, Int::U128) => "ws_u128",
+            (Dialect::Cuda, Int::I8) => "ws_i8",
+            (Dialect::Cuda, Int::I16) => "ws_i16",
+            (Dialect::Cuda, Int::I32) => "ws_i32",
+            (Dialect::Cuda, Int::I64) => "ws_i64",
+            (Dialect::Cuda, Int::I128) => "ws_i128",
+            (Dialect::Cuda, Int::U8) => "ws_u8",
+            (Dialect::Cuda, Int::U16) => "ws_u16",
+            (Dialect::Cuda, Int::U32) => "ws_u32",
+            (Dialect::Cuda, Int::U64) => "ws_u64",
+            (Dialect::Cuda, Int::U128) => "ws_u128",
         })
     }
 
     /// The qualifier of a reference to a function's own memory
     fn thread(self) -> &'static str {
         match self {
-            Cxx::Msl => "thread ",
-            Cxx::Cuda => "",
+            Dialect::Msl => "thread ",
+            Dialect::Cuda => "",
         }
     }
 
     /// How a function is declared
     fn func(self) -> &'static str {
         match self {
-            Cxx::Msl => "inline",
-            Cxx::Cuda => "WS_FN",
+            Dialect::Msl => "inline",
+            Dialect::Cuda => "WS_FN",
         }
     }
 
     /// How a program-scope constant is declared
     fn constant(self) -> &'static str {
         match self {
-            Cxx::Msl => "constant",
-            Cxx::Cuda => "WS_CONST",
+            Dialect::Msl => "constant",
+            Dialect::Cuda => "WS_CONST",
         }
     }
 
@@ -136,24 +132,24 @@ impl Cxx {
         // a zero-length C array cannot bind a reference, even for a comparison
         let n = n.max(1);
         match self {
-            Cxx::Msl => format!("array<{elem}, {n}>"),
-            Cxx::Cuda => format!("ws_array<{elem}, {n}>"),
+            Dialect::Msl => format!("array<{elem}, {n}>"),
+            Dialect::Cuda => format!("ws_array<{elem}, {n}>"),
         }
     }
 
     /// An array value from its elements
     fn array_lit(self, ty: &str, parts: &[String]) -> String {
         match self {
-            Cxx::Msl => format!("{ty}{{{}}}", parts.join(", ")),
+            Dialect::Msl => format!("{ty}{{{}}}", parts.join(", ")),
             // ws_array is a struct around a C array
-            Cxx::Cuda => format!("{ty}{{{{{}}}}}", parts.join(", ")),
+            Dialect::Cuda => format!("{ty}{{{{{}}}}}", parts.join(", ")),
         }
     }
 
     fn cast(self, ty: &str, code: &str) -> String {
         match self {
-            Cxx::Msl => format!("{ty}({code})"),
-            Cxx::Cuda => format!("(({ty})({code}))"),
+            Dialect::Msl => format!("{ty}({code})"),
+            Dialect::Cuda => format!("(({ty})({code}))"),
         }
     }
 
@@ -162,7 +158,7 @@ impl Cxx {
     /// sign-extends, and narrows by its low half, which C++'s own conversion truncates
     fn int_cast(self, from: Int, to: Int, c: &str) -> R<String> {
         let name = self.int(to)?;
-        if self == Cxx::Cuda || (from.bits() < 128 && to.bits() < 128) {
+        if self == Dialect::Cuda || (from.bits() < 128 && to.bits() < 128) {
             return Ok(self.cast(name, c));
         }
         Ok(if to.bits() < 128 {
@@ -178,30 +174,30 @@ impl Cxx {
     /// The parameter by which every function takes the trap flag, in MSL alone
     fn trap_param(self) -> Option<String> {
         match self {
-            Cxx::Msl => Some(format!("thread uint& {TRAP}")),
-            Cxx::Cuda => None,
+            Dialect::Msl => Some(format!("thread uint& {TRAP}")),
+            Dialect::Cuda => None,
         }
     }
 
     /// The argument that passes the trap flag on
     fn trap_arg(self) -> Option<String> {
         match self {
-            Cxx::Msl => Some(TRAP.into()),
-            Cxx::Cuda => None,
+            Dialect::Msl => Some(TRAP.into()),
+            Dialect::Cuda => None,
         }
     }
 
     /// The statement that traps. MSL's only marks the trap, so a return follows it
     fn trap(self) -> String {
         match self {
-            Cxx::Msl => format!("{TRAP} = 1u;"),
-            Cxx::Cuda => format!("{TRAP}();"),
+            Dialect::Msl => format!("{TRAP} = 1u;"),
+            Dialect::Cuda => format!("{TRAP}();"),
         }
     }
 
     /// Whether `t` is an integer of 64-bit words, whose equality MSL takes by [`word_equality`]
     fn by_halves(self, t: &Ty) -> bool {
-        self == Cxx::Msl && t.int().is_some_and(|i| i.bits() >= 64)
+        self == Dialect::Msl && t.int().is_some_and(|i| i.bits() >= 64)
     }
 
     /// The test that `a` and `b`, scalars of type `t`, are equal
@@ -224,10 +220,10 @@ impl Cxx {
 
     fn min_max(self, max: bool) -> &'static str {
         match (self, max) {
-            (Cxx::Msl, false) => "min",
-            (Cxx::Msl, true) => "max",
-            (Cxx::Cuda, false) => "ws_min",
-            (Cxx::Cuda, true) => "ws_max",
+            (Dialect::Msl, false) => "min",
+            (Dialect::Msl, true) => "max",
+            (Dialect::Cuda, false) => "ws_min",
+            (Dialect::Cuda, true) => "ws_max",
         }
     }
 
@@ -238,8 +234,8 @@ impl Cxx {
             return Err(format!("literal {v} is out of range for {i:?}"));
         }
         let (l, ul) = match self {
-            Cxx::Msl => ("l", "ul"),
-            Cxx::Cuda => ("ll", "ull"),
+            Dialect::Msl => ("l", "ul"),
+            Dialect::Cuda => ("ll", "ull"),
         };
         Ok(match i {
             Int::U64 => format!("{v}{ul}"),
@@ -252,7 +248,7 @@ impl Cxx {
             Int::I32 => format!("{v}"),
             Int::I8 | Int::I16 => self.cast(name, &v.to_string()),
             // MSL's 128-bit integers are the prelude's structs, built from their halves
-            Int::U128 | Int::I128 if self == Cxx::Msl => {
+            Int::U128 | Int::I128 if self == Dialect::Msl => {
                 let bits = v as u128;
                 format!("{name}({}ul, {}ul)", bits as u64, (bits >> 64) as u64)
             }
@@ -287,10 +283,6 @@ pub(crate) fn emit_model<P: Purpose>(
     requested: IntegerLimit,
 ) -> Result<(String, ModelMeta, Capabilities), Blocker> {
     let meta = gpu::metadata(m, name, d)?;
-    let cxx = match d {
-        Dialect::Msl => Cxx::Msl,
-        Dialect::Cuda => Cxx::Cuda,
-    };
     let limit = d.integer_limit().min(requested);
     if P::VERDICT {
         gpu::check_search_limits(&meta, limit)?;
@@ -299,7 +291,7 @@ pub(crate) fn emit_model<P: Purpose>(
     }
     let entries = entry_points(m).map_err(|why| Blocker::construct(d.backend(), why))?;
     let (code, emits_pruned) =
-        emit_text(m, cxx, &entries).map_err(|why| Blocker::construct(d.backend(), why))?;
+        emit_text(m, d, &entries).map_err(|why| Blocker::construct(d.backend(), why))?;
     let pruned = match (
         &meta.pruned,
         m.shape().is_some_and(|s| s.pruned),
@@ -324,7 +316,7 @@ pub(crate) fn emit_model<P: Purpose>(
 
 const FINGERPRINT: Int = Int::U64;
 
-fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, bool)> {
+fn emit_text(m: &Module, d: Dialect, entries: &BTreeSet<EntryPoint>) -> R<(String, bool)> {
     let mut e = Emitter {
         d,
         tuples: Vec::new(),
@@ -355,7 +347,7 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
             if root.name == EntryPoint::Successors.name() {
                 search.insert(cur.name.as_str());
             }
-            visit_reachable(&cur.body, &mut |expr| {
+            Walk::Reachable.expressions(&cur.body, |expr| {
                 if let ExprKind::Call { func, .. } = &expr.kind
                     && let Some(&target) = by_name.get(func.as_str())
                     && reachable.insert(target.name.as_str())
@@ -398,10 +390,10 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
     }
     out.push_str(&consts);
     out.push('\n');
-    if d == Cxx::Msl {
+    if d == Dialect::Msl {
         out.push_str(&word_equality());
     }
-    if d == Cxx::Cuda && !e.trapping.is_empty() {
+    if d == Dialect::Cuda && !e.trapping.is_empty() {
         // __trap stops the kernel as PTX's `trap` does, and the driver call that waits for it
         // fails
         writeln!(
@@ -438,8 +430,8 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
     .unwrap();
     let trapping = std::mem::take(&mut e.trapping);
     // MSL reports a trap in the key along with the invariants, which run on each new key
-    let key_traps = d == Cxx::Msl && reaches(&by_name, FINGERPRINT_FN, &trapping);
-    if d == Cxx::Msl {
+    let key_traps = d == Dialect::Msl && reaches(&by_name, FINGERPRINT_FN, &trapping);
+    if d == Dialect::Msl {
         out.push_str(TRAP_KEY);
     }
     let live_trapped = format!("return {LIVE_TRAPPED:#x}u;");
@@ -447,11 +439,11 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
         let name = entry.name();
         // MSL's wrappers own the trap flag and turn it into the entry point's own refusal
         let wrap = |out: &mut String, ret: &str, params: &str, args: &str, trapped: &str| match d {
-            Cxx::Cuda => writeln!(
+            Dialect::Cuda => writeln!(
                 out,
                 "{f} {ret} {name}({params}) {{ return m_{name}({args}); }}"
             ),
-            Cxx::Msl => {
+            Dialect::Msl => {
                 let key = if entry == EntryPoint::Invariants && key_traps {
                     format!("    m_{FINGERPRINT_FN}(s, {TRAP});\n")
                 } else {
@@ -575,7 +567,7 @@ fn reaches(by_name: &HashMap<&str, &Func>, root: &str, targets: &HashSet<String>
         let Some(f) = by_name.get(name).filter(|_| seen.insert(name)) else {
             continue;
         };
-        visit_reachable(&f.body, &mut |e| {
+        Walk::Reachable.expressions(&f.body, |e| {
             if let ExprKind::Call { func, .. } = &e.kind {
                 stack.push(func);
             }
@@ -661,7 +653,7 @@ fn entry_points<P: Purpose>(m: &GpuModule<P>) -> R<BTreeSet<EntryPoint>> {
 }
 
 struct Emitter {
-    d: Cxx,
+    d: Dialect,
     emits_pruned: bool,
     /// The tuple types met so far, each one's own fields before it
     tuples: Vec<Vec<Ty>>,
@@ -707,13 +699,13 @@ impl Guard {
         }
     }
 
-    fn call(self, d: Cxx, args: &[&str]) -> String {
+    fn call(self, d: Dialect, args: &[&str]) -> String {
         let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         args.extend(d.trap_arg());
         format!("{}({})", self.name(), args.join(", "))
     }
 
-    fn define(self, d: Cxx) -> R<String> {
+    fn define(self, d: Dialect) -> R<String> {
         let u64_ = d.int(Int::U64)?;
         let (ret, params, bad, value) = match self {
             Self::Index(i) => {
@@ -905,11 +897,23 @@ struct LabelFrame {
     /// Exit flag (`ws_ex<n>`) when an `Exit` targeting `label` occurs inside a nested loop
     /// or native C++ `switch` within this block.
     exit_flag: Option<String>,
-    /// Enclosing C++ `break`-capturing constructs (`while`, `loop`, native `switch`) inside
-    /// this labeled block.
-    break_depth: usize,
-    /// Enclosing loops (`while`, `loop`) inside this labeled block.
-    loop_depth: usize,
+    scope: BreakScope,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BreakScope {
+    Label,
+    Switch,
+    Loop,
+}
+
+impl BreakScope {
+    fn switch(self) -> Self {
+        match self {
+            Self::Loop => Self::Loop,
+            Self::Label | Self::Switch => Self::Switch,
+        }
+    }
 }
 
 /// A comparison whose operands must be visited field by field
@@ -944,32 +948,26 @@ fn is_trivial(e: &Expr) -> bool {
         || matches!(e.kind, ExprKind::Const(_)) && e.ty.array().is_none()
 }
 
-/// Whether `b` contains a `Stmt::Exit` targeting `target` inside a nested loop or native C++
-/// `switch` (not descending into inner labeled/expression blocks, which cannot be crossed).
-fn has_nested_exit(target: Label, b: &Block, d: Cxx, in_break_scope: bool) -> bool {
-    reachable_stmts(b)
-        .iter()
-        .any(|s| stmt_has_nested_exit(target, s, d, in_break_scope))
-}
-
-fn stmt_has_nested_exit(target: Label, s: &Stmt, d: Cxx, in_break_scope: bool) -> bool {
-    match s {
-        Stmt::Exit { label, .. } => *label == target && in_break_scope,
-        Stmt::If { then, els, .. } => {
-            has_nested_exit(target, then, d, in_break_scope)
-                || els
-                    .as_ref()
-                    .is_some_and(|e| has_nested_exit(target, e, d, in_break_scope))
+/// Only native switches and loops intercept a break intended for the label.
+/// An MSL switch lowered to an if chain leaves the enclosing scope unchanged.
+fn needs_exit_flag(target: Label, b: &Block, d: Dialect, scope: BreakScope) -> bool {
+    let exits = |body| needs_exit_flag(target, body, d, scope);
+    reachable_stmts(b).iter().any(|s| match s {
+        Stmt::Exit { label, .. } => *label == target && scope != BreakScope::Label,
+        Stmt::If { then, els, .. } => exits(then) || els.as_ref().is_some_and(exits),
+        Stmt::While { body, .. } | Stmt::Loop { body } => {
+            needs_exit_flag(target, body, d, BreakScope::Loop)
         }
-        Stmt::While { body, .. } | Stmt::Loop { body } => has_nested_exit(target, body, d, true),
-        Stmt::Block(b) => has_nested_exit(target, b, d, in_break_scope),
+        Stmt::Block(b) => exits(b),
         Stmt::Switch { scrutinee, arms } => {
-            // MSL's if chain in place of a switch captures no `break`
-            let inner = in_break_scope || !d.by_halves(&scrutinee.ty);
+            let inner = if d.by_halves(&scrutinee.ty) {
+                scope
+            } else {
+                scope.switch()
+            };
             arms.iter()
-                .any(|a| has_nested_exit(target, &a.body, d, inner))
+                .any(|a| needs_exit_flag(target, &a.body, d, inner))
         }
-        // Inner labeled/expression blocks own their own exits and cannot be crossed.
         Stmt::Labeled { .. }
         | Stmt::Let { .. }
         | Stmt::LetRef { .. }
@@ -978,36 +976,7 @@ fn stmt_has_nested_exit(target: Label, s: &Stmt, d: Cxx, in_break_scope: bool) -
         | Stmt::Break
         | Stmt::Continue
         | Stmt::Return(_) => false,
-    }
-}
-
-/// Whether `b` directly contains any `Stmt::Exit` targeting `target` (outside inner labeled blocks).
-fn block_exits_label(target: Label, b: &Block) -> bool {
-    reachable_stmts(b)
-        .iter()
-        .any(|s| stmt_exits_label(target, s))
-}
-
-fn stmt_exits_label(target: Label, s: &Stmt) -> bool {
-    match s {
-        Stmt::Exit { label, .. } => *label == target,
-        Stmt::If { then, els, .. } => {
-            block_exits_label(target, then)
-                || els.as_ref().is_some_and(|e| block_exits_label(target, e))
-        }
-        Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::Block(body) => {
-            block_exits_label(target, body)
-        }
-        Stmt::Switch { arms, .. } => arms.iter().any(|a| block_exits_label(target, &a.body)),
-        Stmt::Labeled { .. }
-        | Stmt::Let { .. }
-        | Stmt::LetRef { .. }
-        | Stmt::Assign { .. }
-        | Stmt::Expr(_)
-        | Stmt::Break
-        | Stmt::Continue
-        | Stmt::Return(_) => false,
-    }
+    })
 }
 
 /// Emits one function's body
@@ -1015,7 +984,7 @@ struct FnEmitter<'a> {
     e: &'a mut Emitter,
     m: &'a Module,
     f: &'a Func,
-    d: Cxx,
+    d: Dialect,
     out: String,
     ind: usize,
     /// Active labeled blocks, innermost last.
@@ -1108,9 +1077,9 @@ impl<'a> FnEmitter<'a> {
     /// tests can be trusted to end it
     fn turn(&self, c: Option<&str>) -> String {
         match (self.d, c) {
-            (Cxx::Msl, None) => format!("{TRAP} == 0u"),
-            (Cxx::Msl, Some(c)) => format!("{TRAP} == 0u && ({c})"),
-            (Cxx::Cuda, c) => c.unwrap_or("true").into(),
+            (Dialect::Msl, None) => format!("{TRAP} == 0u"),
+            (Dialect::Msl, Some(c)) => format!("{TRAP} == 0u && ({c})"),
+            (Dialect::Cuda, c) => c.unwrap_or("true").into(),
         }
     }
 
@@ -1119,7 +1088,7 @@ impl<'a> FnEmitter<'a> {
         let arg = match s {
             SinkCall::Emit(x) | SinkCall::Pruned(x) => {
                 let local = matches!(x.kind, ExprKind::Local(_));
-                Some(self.expr_maybe_temp(x, self.d == Cxx::Msl && !local)?)
+                Some(self.expr_maybe_temp(x, self.d == Dialect::Msl && !local)?)
             }
             _ => None,
         };
@@ -1137,8 +1106,8 @@ impl<'a> FnEmitter<'a> {
         };
         let call = format!("{SINK}.{method}({})", arg.unwrap_or_default());
         self.line(&match self.d {
-            Cxx::Msl => format!("if ({TRAP} == 0u) {{ {call}; }}"),
-            Cxx::Cuda => format!("{call};"),
+            Dialect::Msl => format!("if ({TRAP} == 0u) {{ {call}; }}"),
+            Dialect::Cuda => format!("{call};"),
         });
         Ok(())
     }
@@ -1184,22 +1153,20 @@ impl<'a> FnEmitter<'a> {
     /// control flow, introducing a `bool` exit flag when an exit originates inside a nested loop
     /// or native `switch`.
     fn labeled_block(&mut self, label: Label, result: BlockResult, body: &Block) -> R<()> {
-        let exit_flag = if has_nested_exit(label, body, self.d, false) {
+        let exit_flag = if needs_exit_flag(label, body, self.d, BreakScope::Label) {
             let flag = self.fresh("ws_ex");
             self.line(&format!("bool {flag} = false;"));
             Some(flag)
         } else {
             None
         };
+        let owes_value = matches!(result, BlockResult::Value(_));
         self.labels.push(LabelFrame {
             label,
             result,
             exit_flag,
-            break_depth: 0,
-            loop_depth: 0,
+            scope: BreakScope::Label,
         });
-        let owes_value =
-            matches!(self.labels.last(), Some(f) if matches!(f.result, BlockResult::Value(_)));
         self.line("do {");
         self.ind += 1;
         self.block(body)?;
@@ -1304,80 +1271,59 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
             }
-            Stmt::While { cond, body } => {
-                let exits = self
-                    .labels
-                    .last()
-                    .is_some_and(|f| block_exits_label(f.label, body));
-                if staged(cond) {
-                    self.line(&format!("while ({}) {{", self.turn(None)));
-                    self.ind += 1;
-                    let c = self.expr(cond)?;
-                    self.line(&format!("if (!({c})) {{ break; }}"));
-                    if let Some(f) = self.labels.last_mut() {
-                        f.break_depth += 1;
-                        f.loop_depth += 1;
-                    }
-                    let res = self.block(body);
-                    if let Some(f) = self.labels.last_mut() {
-                        f.break_depth -= 1;
-                        f.loop_depth -= 1;
-                    }
-                    res?;
-                    self.ind -= 1;
-                    self.line("}");
+            Stmt::While { body, .. } | Stmt::Loop { body } => {
+                let cond = if let Stmt::While { cond, .. } = s {
+                    Some(cond)
                 } else {
-                    let c = self.expr(cond)?;
-                    if let Some(f) = self.labels.last_mut() {
-                        f.break_depth += 1;
-                        f.loop_depth += 1;
+                    None
+                };
+                let (turn, guard) = match cond {
+                    Some(c) if staged(c) => (self.turn(None), Some(c)),
+                    Some(c) => {
+                        let code = self.expr(c)?;
+                        (self.turn(Some(&code)), None)
                     }
-                    let turn = self.turn(Some(&c));
-                    let res = self.nested(&format!("while ({turn}) {{"), body, "}");
-                    if let Some(f) = self.labels.last_mut() {
-                        f.break_depth -= 1;
-                        f.loop_depth -= 1;
-                    }
-                    res?;
+                    None => (self.turn(None), None),
+                };
+                self.line(&format!("while ({turn}) {{"));
+                self.ind += 1;
+                if let Some(c) = guard {
+                    let code = self.expr(c)?;
+                    self.line(&format!("if (!({code})) {{ break; }}"));
                 }
-                self.maybe_propagate_exit(exits);
-            }
-            Stmt::Loop { body } => {
-                let exits = self
+                let outer = self
                     .labels
-                    .last()
-                    .is_some_and(|f| block_exits_label(f.label, body));
-                if let Some(f) = self.labels.last_mut() {
-                    f.break_depth += 1;
-                    f.loop_depth += 1;
-                }
-                let res = self.nested(&format!("while ({}) {{", self.turn(None)), body, "}");
-                if let Some(f) = self.labels.last_mut() {
-                    f.break_depth -= 1;
-                    f.loop_depth -= 1;
-                }
-                res?;
-                if self.d == Cxx::Msl {
-                    // what follows may count on the loop having no other way out
+                    .last_mut()
+                    .map(|f| std::mem::replace(&mut f.scope, BreakScope::Loop));
+                self.block(body)?;
+                self.ind -= 1;
+                self.line("}");
+                if cond.is_none() && self.d == Dialect::Msl {
                     self.line(&format!("if ({TRAP} != 0u) {{"));
                     self.ind += 1;
                     self.return_nothing()?;
                     self.ind -= 1;
                     self.line("}");
                 }
-                self.maybe_propagate_exit(exits);
+                if let (Some(frame), Some(scope)) = (self.labels.last_mut(), outer) {
+                    frame.scope = scope;
+                    let exits = needs_exit_flag(frame.label, body, self.d, BreakScope::Loop);
+                    self.maybe_propagate_exit(exits);
+                }
             }
-            Stmt::Break => {
-                if self.labels.last().is_some_and(|f| f.loop_depth == 0) {
+            Stmt::Break | Stmt::Continue => {
+                if self
+                    .labels
+                    .last()
+                    .is_some_and(|f| f.scope != BreakScope::Loop)
+                {
                     return Err("a break or continue crosses a labeled block".into());
                 }
-                self.line("break;");
-            }
-            Stmt::Continue => {
-                if self.labels.last().is_some_and(|f| f.loop_depth == 0) {
-                    return Err("a break or continue crosses a labeled block".into());
-                }
-                self.line("continue;");
+                self.line(if matches!(s, Stmt::Break) {
+                    "break;"
+                } else {
+                    "continue;"
+                });
             }
             Stmt::Return(v) => {
                 if !self.labels.is_empty() {
@@ -1399,9 +1345,9 @@ impl<'a> FnEmitter<'a> {
                 self.labeled_block(*label, BlockResult::Stmt, body)?;
             }
             Stmt::Exit { label, value } => {
-                let (result, exit_flag, break_depth) = match self.labels.last() {
+                let (result, exit_flag, scope) = match self.labels.last() {
                     Some(f) if f.label == *label => {
-                        (f.result.clone(), f.exit_flag.clone(), f.break_depth)
+                        (f.result.clone(), f.exit_flag.clone(), f.scope)
                     }
                     _ => return Err("an exit past the innermost labeled block".into()),
                 };
@@ -1425,7 +1371,7 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
                 if let Some(flag) = exit_flag
-                    && break_depth > 0
+                    && scope != BreakScope::Label
                 {
                     self.line(&format!("{flag} = true;"));
                 }
@@ -1438,41 +1384,38 @@ impl<'a> FnEmitter<'a> {
                 if self.d.by_halves(&scrutinee.ty) {
                     return self.word_switch(it, c, arms);
                 }
-                let exits = self
-                    .labels
-                    .last()
-                    .is_some_and(|f| arms.iter().any(|a| block_exits_label(f.label, &a.body)));
-                if let Some(f) = self.labels.last_mut() {
-                    f.break_depth += 1;
-                }
-                let res = (|| -> R<()> {
-                    self.line(&format!("switch ({c}) {{"));
-                    for arm in arms {
-                        for v in &arm.cases {
-                            let l = self.d.lit(it, *v)?;
-                            self.line(&format!("case {l}:"));
-                        }
-                        if arm.default {
-                            self.line("default:");
-                        }
-                        self.ind += 1;
-                        self.nested("{", &arm.body, "}")?;
-                        self.ind -= 1;
+                let outer = self.labels.last_mut().map(|f| {
+                    let scope = f.scope;
+                    f.scope = scope.switch();
+                    scope
+                });
+                self.line(&format!("switch ({c}) {{"));
+                for arm in arms {
+                    for v in &arm.cases {
+                        let l = self.d.lit(it, *v)?;
+                        self.line(&format!("case {l}:"));
                     }
-                    if !arms.iter().any(|a| a.default) {
+                    if arm.default {
                         self.line("default:");
-                        self.ind += 1;
-                        self.trap()?;
-                        self.ind -= 1;
                     }
-                    self.line("}");
-                    Ok(())
-                })();
-                if let Some(f) = self.labels.last_mut() {
-                    f.break_depth -= 1;
+                    self.ind += 1;
+                    self.nested("{", &arm.body, "}")?;
+                    self.ind -= 1;
                 }
-                res?;
-                self.maybe_propagate_exit(exits);
+                if !arms.iter().any(|a| a.default) {
+                    self.line("default:");
+                    self.ind += 1;
+                    self.trap()?;
+                    self.ind -= 1;
+                }
+                self.line("}");
+                if let (Some(frame), Some(scope)) = (self.labels.last_mut(), outer) {
+                    frame.scope = scope;
+                    let exits = arms
+                        .iter()
+                        .any(|a| needs_exit_flag(frame.label, &a.body, self.d, BreakScope::Switch));
+                    self.maybe_propagate_exit(exits);
+                }
             }
         }
         Ok(())
@@ -1592,7 +1535,7 @@ impl<'a> FnEmitter<'a> {
         let nc = self.expr(n)?;
         let mut amount = if n.ty == Ty::Int(Int::U32) {
             nc
-        } else if self.d == Cxx::Msl && wide(&n.ty) {
+        } else if self.d == Dialect::Msl && wide(&n.ty) {
             self.wide_cast(&n.ty, &Ty::Int(Int::U32), nc)?
         } else {
             self.d.cast(u32_, &nc)
@@ -1628,7 +1571,7 @@ impl<'a> FnEmitter<'a> {
                         if !i.signed() {
                             let zero = self.d.lit(i, 0)?;
                             self.narrow(int, format!("({zero} - {c})"))?
-                        } else if self.d == Cxx::Msl && i.bits() < 64 {
+                        } else if self.d == Dialect::Msl && i.bits() < 64 {
                             // MSL's prelude negates longs only
                             let long = self.d.cast("long", &c);
                             self.d.cast(self.d.int(i)?, &format!("ws_wneg({long})"))
@@ -1646,7 +1589,7 @@ impl<'a> FnEmitter<'a> {
                 let c = self.expr(x)?;
                 if x.ty == e.ty {
                     c
-                } else if self.d == Cxx::Msl && (wide(&x.ty) || wide(&e.ty)) {
+                } else if self.d == Dialect::Msl && (wide(&x.ty) || wide(&e.ty)) {
                     self.wide_cast(&x.ty, &e.ty, c)?
                 } else {
                     let t = self.e.ty(&e.ty)?;
@@ -1736,8 +1679,8 @@ impl<'a> FnEmitter<'a> {
                             .collect::<R<Vec<_>>>()?;
                         let call = format!("{SINK}.{}({})", ev.name(), xs.join(", "));
                         match self.d {
-                            Cxx::Msl => format!("({TRAP} == 0u && {call})"),
-                            Cxx::Cuda => call,
+                            Dialect::Msl => format!("({TRAP} == 0u && {call})"),
+                            Dialect::Cuda => call,
                         }
                     }
                 }

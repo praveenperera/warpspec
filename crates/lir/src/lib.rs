@@ -14,6 +14,7 @@ pub mod pruned;
 pub mod rust_emit;
 pub mod traced;
 pub mod verify;
+mod walk;
 pub mod wire;
 
 pub use c::{Dialect, emit};
@@ -21,7 +22,8 @@ pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;
 pub use meta::ModelMeta;
 pub use rust_emit::{
-    EmittedFeatures, EmittedRust, PrunedDecoders, RustOptions, emit_rust, emit_rust_with,
+    EmittedFeatures, EmittedRust, PrunedDecoders, PrunedTraceMode, RustOptions, emit_rust,
+    emit_rust_with,
 };
 #[cfg(feature = "runner")]
 pub use rust_emit::{RunnerSource, emit_runner};

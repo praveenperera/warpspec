@@ -15,8 +15,8 @@ use std::fmt::Write as _;
 use warpspec_trace::Layout;
 
 use super::{
-    EmittedRust, PrunedDecoders, R, RunnerMeta, RustOptions, emit_meta_consts, emit_module, fmt_ty,
-    rust_str_lit,
+    EmittedRust, PrunedDecoders, PrunedTraceMode, R, RunnerMeta, RustOptions, emit_meta_consts,
+    emit_module, fmt_ty, rust_str_lit,
 };
 use crate::gpu::Blocker;
 use crate::ir::{ArenaFn, Func, Intern, LayoutId, LazySet, Live, Liveness, Module, Pass, Ty};
@@ -92,8 +92,10 @@ fn runner(m: &Module, shape: &SlotShape, src: &RunnerSource<'_>) -> R<EmittedRus
         emit_meta_consts: false,
         emit_sink_trait: true,
         emit_live_module: true,
-        emit_pruned_trace: matches!(m.pruned_trace, Some(Ok(_))),
-        detach_pruned_trace: true,
+        pruned_trace: match m.pruned_trace {
+            Some(Ok(_)) => PrunedTraceMode::Detached,
+            None | Some(Err(_)) => PrunedTraceMode::Omit,
+        },
         allow_omitted_intern: true,
         emit_abi_helpers: true,
         host_module: "rt".into(),
