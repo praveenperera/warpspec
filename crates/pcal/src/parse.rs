@@ -121,28 +121,12 @@ fn expr_end(e: &TLAExpr) -> PResult<PCalLocation> {
     Ok(non_null(e.origin)?.end)
 }
 
-/// The class name Java's `getClass().toString()` prints for a statement
-fn java_class(stmt: &Stmt) -> &'static str {
-    match stmt {
-        Stmt::LabeledStmt(_) => "class pcal.AST$LabeledStmt",
-        Stmt::While(_) => "class pcal.AST$While",
-        Stmt::Assign(_) => "class pcal.AST$Assign",
-        Stmt::If(_) => "class pcal.AST$If",
-        Stmt::Either(_) => "class pcal.AST$Either",
-        Stmt::With(_) => "class pcal.AST$With",
-        Stmt::When(_) => "class pcal.AST$When",
-        Stmt::PrintS(_) => "class pcal.AST$PrintS",
-        Stmt::Assert(_) => "class pcal.AST$Assert",
-        Stmt::Skip(_) => "class pcal.AST$Skip",
-        Stmt::LabelIf(_) => "class pcal.AST$LabelIf",
-        Stmt::LabelEither(_) => "class pcal.AST$LabelEither",
-        Stmt::Call(_) => "class pcal.AST$Call",
-        Stmt::Return(_) => "class pcal.AST$Return",
-        Stmt::CallReturn(_) => "class pcal.AST$CallReturn",
-        Stmt::CallGoto(_) => "class pcal.AST$CallGoto",
-        Stmt::Goto(_) => "class pcal.AST$Goto",
-        Stmt::MacroCall(_) => "class pcal.AST$MacroCall",
-    }
+/// The strongest control-flow requirement of a statement sequence.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Flow {
+    FallThrough,
+    Transfer,
+    Labeled,
 }
 
 /// `PcalParams.FairnessOption` as the string pcal.trans keeps it in
@@ -168,6 +152,21 @@ fn meta_at(line: i32, col: i32) -> Meta {
 /// How many token slots `ParseAlgorithm.LAT` has
 const LAT_LEN: usize = 10;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+    Pascal,
+    C,
+}
+
+impl Syntax {
+    fn ends_sequence(self, token: &str) -> bool {
+        match self {
+            Self::Pascal => matches!(token, "end" | "else" | "elsif" | "or"),
+            Self::C => token == "}",
+        }
+    }
+}
+
 /// `ParseAlgorithm`'s statics for one translation
 struct Parser<'a> {
     reader: PcalCharReader,
@@ -191,8 +190,7 @@ struct Parser<'a> {
     added_labels_pos: Vec<(i32, i32)>,
     /// `procedures`, which is also the algorithm's `prcds`
     procedures: Vec<Procedure>,
-    p_syntax: bool,
-    c_syntax: bool,
+    syntax: Syntax,
     in_get_macro: bool,
     /// `getLabelLocation`, which Java never clears, so a statement with no label reads the
     /// last label's location
@@ -236,8 +234,7 @@ impl<'a> Parser<'a> {
             added_labels_locs: Vec::new(),
             added_labels_pos: Vec::new(),
             procedures: Vec::new(),
-            p_syntax: false,
-            c_syntax: false,
+            syntax: Syntax::Pascal,
             in_get_macro: false,
             get_label_location: None,
             lat: Default::default(),
@@ -265,10 +262,8 @@ impl<'a> Parser<'a> {
         }
         let name = self.get_alg_token()?;
         if self.peek_at_alg_token(1)? == "{" {
-            self.c_syntax = true;
+            self.syntax = Syntax::C;
             self.must_gobble_this("{")?;
-        } else {
-            self.p_syntax = true;
         }
         let mut vdecls = Vec::new();
         if self.peek_at_alg_token(1)? == "variable" || self.peek_at_alg_token(1)? == "variables" {
@@ -277,16 +272,11 @@ impl<'a> Parser<'a> {
         let mut defs = TLAExpr::new();
         if self.peek_at_alg_token(1)? == "define" {
             self.must_gobble_this("define")?;
-            if self.c_syntax {
+            if self.syntax == Syntax::C {
                 self.gobble_this("{")?;
             }
-            defs = self.get_define_expr()?;
-            if self.p_syntax {
-                self.gobble_this("end")?;
-                self.gobble_this("define")?;
-            } else {
-                self.gobble_this("}")?;
-            }
+            defs = self.read_expr(Tokenizer::tokenize_define_block)?;
+            self.gobble_end_or_right_brace("define")?;
             self.gobble_this(";")?;
         }
         let mut macros: Vec<Macro> = Vec::new();
@@ -338,7 +328,7 @@ impl<'a> Parser<'a> {
             proc.fairness = fairness;
             procs.push(proc);
         }
-        if self.p_syntax {
+        if self.syntax == Syntax::Pascal {
             self.gobble_this("end")?;
             self.gobble_this("algorithm")?;
         } else {
@@ -422,7 +412,7 @@ impl<'a> Parser<'a> {
         check_for_duplicate_macros(&macros)?;
         expand_macros_in_stmt_seq(&mut body, &macros)?;
         self.label_procedures(&macros)?;
-        if self.c_syntax {
+        if self.syntax == Syntax::C {
             self.gobble_this("}")?;
             self.gobble_this("}")?;
         } else {
@@ -627,7 +617,7 @@ impl<'a> Parser<'a> {
         let begin_loc = self.last_location_start();
         result.meta.col = self.last_tok_col;
         result.meta.line = self.last_tok_line;
-        if self.c_syntax {
+        if self.syntax == Syntax::C {
             self.gobble_this("(")?;
         }
         result.name = self.get_alg_token()?;
@@ -636,7 +626,7 @@ impl<'a> Parser<'a> {
         self.plus_labels = Vec::new();
         self.minus_labels = Vec::new();
         self.procedures_called = Vec::new();
-        if self.c_syntax {
+        if self.syntax == Syntax::C {
             self.gobble_this(")")?;
         }
         if result.id.tokens.is_empty() {
@@ -753,26 +743,18 @@ impl<'a> Parser<'a> {
 
     /// `ParseAlgorithm.GetExpr`
     fn get_expr(&mut self) -> PResult<TLAExpr> {
-        self.get_expr_internal(false)
+        self.read_expr(Tokenizer::tokenize_expr)
     }
 
-    /// `ParseAlgorithm.GetDefineExpr`
-    fn get_define_expr(&mut self) -> PResult<TLAExpr> {
-        self.get_expr_internal(true)
-    }
-
-    /// `ParseAlgorithm.getExprInternal`: the expression up to its delimiter, which becomes
-    /// the next lookahead token
-    fn get_expr_internal(&mut self, define_block: bool) -> PResult<TLAExpr> {
+    /// The expression's delimiter becomes the next lookahead token.
+    fn read_expr(
+        &mut self,
+        read: fn(&mut Tokenizer, &mut PcalCharReader) -> PcalResult<TLAExpr>,
+    ) -> PResult<TLAExpr> {
         if self.lat_size != 0 {
             return Err(PcalError::bug("ParseAlgorithm: GetExpr called after lookahead").into());
         }
-        let mut result = if define_block {
-            self.tokenizer.tokenize_define_block(&mut self.reader)
-        } else {
-            self.tokenizer.tokenize_expr(&mut self.reader)
-        }
-        .map_err(rewrap)?;
+        let mut result = read(&mut self.tokenizer, &mut self.reader).map_err(rewrap)?;
         self.lat[self.lat_size] = self.tokenizer.delimiter.clone();
         self.cur_tok_col[self.lat_size] = self.tokenizer.delimiter_col;
         self.cur_tok_line[self.lat_size] = self.tokenizer.delimiter_line;
@@ -792,6 +774,20 @@ impl<'a> Parser<'a> {
         Ok(result)
     }
 
+    fn condition(&mut self, keyword: &str) -> PResult<TLAExpr> {
+        if self.syntax == Syntax::C {
+            self.gobble_this("(")?;
+        }
+        let test = self.get_expr()?;
+        if self.syntax == Syntax::C {
+            self.gobble_this(")")?;
+        }
+        if test.tokens.is_empty() {
+            return self.parsing_error(&format!("Empty {keyword} test at "));
+        }
+        Ok(test)
+    }
+
     /// `ParseAlgorithm.GetWhile`
     fn get_while(&mut self) -> PResult<While> {
         self.must_gobble_this("while")?;
@@ -800,17 +796,8 @@ impl<'a> Parser<'a> {
             meta: meta_at(self.last_tok_line, self.last_tok_col),
             ..While::default()
         };
-        if self.c_syntax {
-            self.gobble_this("(")?;
-        }
-        result.test = self.get_expr()?;
-        if self.c_syntax {
-            self.gobble_this(")")?;
-        }
-        if result.test.tokens.is_empty() {
-            return self.parsing_error("Empty while test at ");
-        }
-        if self.p_syntax {
+        result.test = self.condition("while")?;
+        if self.syntax == Syntax::Pascal {
             self.gobble_this("do")?;
             result.unlab_do = self.get_stmt_seq()?;
             self.gobble_this("end")?;
@@ -867,12 +854,10 @@ impl<'a> Parser<'a> {
     fn get_stmt_seq(&mut self) -> PResult<Vec<Stmt>> {
         let mut result = Vec::new();
         let mut tok = self.peek_at_alg_token(1)?;
-        while !((self.p_syntax && matches!(tok.as_str(), "end" | "else" | "elsif" | "or"))
-            || (self.c_syntax && tok == "}"))
-        {
+        while !self.syntax.ends_sequence(&tok) {
             let next_label = self.get_label()?;
             let label_loc = self.get_label_location;
-            if self.c_syntax && self.peek_at_alg_token(1)? == "{" {
+            if self.syntax == Syntax::C && self.peek_at_alg_token(1)? == "{" {
                 let seq = self.get_c_stmt_seq(&next_label)?;
                 result.extend(seq);
             } else {
@@ -884,7 +869,7 @@ impl<'a> Parser<'a> {
             }
             tok = self.peek_at_alg_token(1)?;
         }
-        if self.c_syntax && result.is_empty() {
+        if self.syntax == Syntax::C && result.is_empty() {
             return self.parsing_error("Empty statement list");
         }
         Ok(result)
@@ -893,25 +878,32 @@ impl<'a> Parser<'a> {
     /// `ParseAlgorithm.GetStmt`
     fn get_stmt(&mut self) -> PResult<Stmt> {
         let next_tok = self.peek_at_alg_token(1)?;
-        match next_tok.as_str() {
-            "if" => return Ok(Stmt::LabelIf(self.get_if(0)?)),
-            "either" => return Ok(Stmt::LabelEither(self.get_either()?)),
-            "with" => return Ok(Stmt::With(self.get_with(0)?)),
-            "when" => return Ok(Stmt::When(self.get_when(true)?)),
-            "await" => return Ok(Stmt::When(self.get_when(false)?)),
-            "print" => return Ok(Stmt::PrintS(self.get_print_s()?)),
-            "assert" => return Ok(Stmt::Assert(self.get_assert()?)),
-            "skip" => return Ok(Stmt::Skip(self.get_skip()?)),
+        Ok(match next_tok.as_str() {
+            "if" => Stmt::LabelIf(self.get_if(0)?),
+            "either" => Stmt::LabelEither(self.get_either()?),
+            "with" => Stmt::With(self.get_with(0)?),
+            "when" | "await" => {
+                let (meta, exp) = self.expression_stmt(&next_tok)?;
+                Stmt::When(When { meta, exp })
+            }
+            "print" => {
+                let (meta, exp) = self.expression_stmt("print")?;
+                Stmt::PrintS(PrintS { meta, exp })
+            }
+            "assert" => {
+                let (meta, exp) = self.expression_stmt("assert")?;
+                Stmt::Assert(Assert { meta, exp })
+            }
+            "skip" => Stmt::Skip(self.get_skip()?),
             "call" => return self.get_call_or_call_return_or_call_goto(),
-            "return" => return Ok(Stmt::Return(self.get_return()?)),
-            "goto" => return Ok(Stmt::Goto(self.get_goto()?)),
-            "while" => return Ok(Stmt::While(self.get_while()?)),
-            _ => {}
-        }
-        if self.peek_past_alg_token(1)?.starts_with('(') {
-            return Ok(Stmt::MacroCall(self.get_macro_call()?));
-        }
-        Ok(Stmt::Assign(self.get_assign()?))
+            "return" => Stmt::Return(self.get_return()?),
+            "goto" => Stmt::Goto(self.get_goto()?),
+            "while" => Stmt::While(self.get_while()?),
+            _ if self.peek_past_alg_token(1)?.starts_with('(') => {
+                Stmt::MacroCall(self.get_macro_call()?)
+            }
+            _ => Stmt::Assign(self.get_assign()?),
+        })
     }
 
     /// `ParseAlgorithm.GetCStmtSeq`: a braced statement sequence, its first statement given
@@ -989,24 +981,15 @@ impl<'a> Parser<'a> {
             meta: meta_at(self.last_tok_line, self.last_tok_col),
             ..LabelIf::default()
         };
-        if self.c_syntax {
-            self.gobble_this("(")?;
-        }
-        result.test = self.get_expr()?;
-        if self.c_syntax {
-            self.gobble_this(")")?;
-        }
-        if result.test.tokens.is_empty() {
-            return self.parsing_error("Empty if test at ");
-        }
-        if self.p_syntax {
+        result.test = self.condition("if")?;
+        if self.syntax == Syntax::Pascal {
             self.gobble_this("then")?;
             result.unlab_then = self.get_stmt_seq()?;
         } else {
             result.unlab_then = self.get_c_stmt()?;
         }
         let next_tok = self.peek_at_alg_token(1)?;
-        if self.p_syntax {
+        if self.syntax == Syntax::Pascal {
             if next_tok == "else" {
                 self.must_gobble_this("else")?;
                 result.unlab_else = self.get_stmt_seq()?;
@@ -1057,7 +1040,7 @@ impl<'a> Parser<'a> {
                 lab_or: Vec::new(),
                 ..Clause::default()
             };
-            if self.p_syntax {
+            if self.syntax == Syntax::Pascal {
                 next_clause.unlab_or = self.get_stmt_seq()?;
             } else {
                 next_clause.unlab_or = self.get_c_stmt()?;
@@ -1083,7 +1066,7 @@ impl<'a> Parser<'a> {
                 done = true;
             }
         }
-        if self.p_syntax {
+        if self.syntax == Syntax::Pascal {
             self.must_gobble_this("end")?;
             self.gobble_this("either")?;
             self.gobble_this(";")?;
@@ -1108,7 +1091,7 @@ impl<'a> Parser<'a> {
         if depth == 0 {
             self.gobble_this("with")?;
             beg_loc = Some(self.last_location_start());
-            if self.c_syntax {
+            if self.syntax == Syntax::C {
                 self.gobble_this("(")?;
             }
         }
@@ -1119,19 +1102,19 @@ impl<'a> Parser<'a> {
         result.var = self.get_alg_token()?;
         result.is_eq = self.gobble_equal_or_if()?;
         result.exp = self.get_expr()?;
-        if self.p_syntax || self.peek_at_alg_token(1)? != ")" {
+        if self.syntax == Syntax::Pascal || self.peek_at_alg_token(1)? != ")" {
             self.gobble_comma_or_semicolon()?;
         }
         if result.exp.tokens.is_empty() {
             return self.parsing_error("Empty with expression at ");
         }
-        if self.p_syntax && self.peek_at_alg_token(1)? == "do" {
+        if self.syntax == Syntax::Pascal && self.peek_at_alg_token(1)? == "do" {
             self.gobble_this("do")?;
             result.do_ = self.get_stmt_seq()?;
             self.gobble_this("end")?;
             self.gobble_this("with")?;
             self.gobble_this(";")?;
-        } else if self.c_syntax && self.peek_at_alg_token(1)? == ")" {
+        } else if self.syntax == Syntax::C && self.peek_at_alg_token(1)? == ")" {
             self.must_gobble_this(")")?;
             result.do_ = self.get_c_stmt()?;
         } else {
@@ -1208,38 +1191,21 @@ impl<'a> Parser<'a> {
         Ok(result)
     }
 
-    /// `ParseAlgorithm.GetPrintS`
-    fn get_print_s(&mut self) -> PResult<PrintS> {
-        self.must_gobble_this("print")?;
-        let begin_loc = self.last_location_start();
-        let mut result = PrintS {
-            meta: meta_at(self.last_tok_line, self.last_tok_col),
-            ..PrintS::default()
-        };
-        result.exp = self.get_expr()?;
-        if result.exp.tokens.is_empty() {
-            return self.parsing_error("Empty expression in print statement at ");
+    fn expression_stmt(&mut self, keyword: &str) -> PResult<(Meta, TLAExpr)> {
+        self.must_gobble_this(keyword)?;
+        let begin = self.last_location_start();
+        let mut meta = meta_at(self.last_tok_line, self.last_tok_col);
+        let exp = self.get_expr()?;
+        if exp.tokens.is_empty() {
+            // Java reads the missing origin first for both forms of WHEN.
+            if matches!(keyword, "when" | "await") {
+                return Err(PErr::Runtime);
+            }
+            return self.parsing_error(&format!("Empty expression in {keyword} statement at "));
         }
-        result.meta.origin = Some(Region::new(begin_loc, expr_end(&result.exp)?));
+        meta.origin = Some(Region::new(begin, expr_end(&exp)?));
         self.gobble_this(";")?;
-        Ok(result)
-    }
-
-    /// `ParseAlgorithm.GetAssert`
-    fn get_assert(&mut self) -> PResult<Assert> {
-        self.must_gobble_this("assert")?;
-        let mut result = Assert {
-            meta: meta_at(self.last_tok_line, self.last_tok_col),
-            ..Assert::default()
-        };
-        result.exp = self.get_expr()?;
-        if result.exp.tokens.is_empty() {
-            return self.parsing_error("Empty expression in assert statement at ");
-        }
-        self.gobble_this(";")?;
-        let begin = PCalLocation::new(result.meta.line - 1, result.meta.col - 1);
-        result.meta.origin = Some(Region::new(begin, expr_end(&result.exp)?));
-        Ok(result)
+        Ok((meta, exp))
     }
 
     /// `ParseAlgorithm.GetSkip`
@@ -1257,63 +1223,45 @@ impl<'a> Parser<'a> {
         Ok(result)
     }
 
-    /// `ParseAlgorithm.GetWhen`: `when` or `await`
-    fn get_when(&mut self, is_when: bool) -> PResult<When> {
-        if is_when {
-            self.must_gobble_this("when")?;
-        } else {
-            self.must_gobble_this("await")?;
+    /// Procedure and macro calls share the argument grammar after the opening parenthesis.
+    fn call_args(&mut self) -> PResult<Vec<TLAExpr>> {
+        let mut args = Vec::new();
+        if !self.peek_past_alg_token(0)?.starts_with(')') {
+            loop {
+                let arg = self.get_expr()?;
+                if arg.tokens.is_empty() {
+                    return self.parsing_error("Empty argument in call statement at ");
+                }
+                args.push(arg);
+                if self.peek_at_alg_token(1)? == ")" {
+                    break;
+                }
+                self.gobble_this(",")?;
+            }
         }
-        let mut result = When {
-            meta: meta_at(self.last_tok_line, self.last_tok_col),
-            ..When::default()
-        };
-        result.exp = self.get_expr()?;
-        // Java reads the origin before checking for an empty expression, so an empty one is
-        // a null pointer
-        let begin = PCalLocation::new(result.meta.line - 1, result.meta.col - 1);
-        result.meta.origin = Some(Region::new(begin, expr_end(&result.exp)?));
-        if result.exp.tokens.is_empty() {
-            return self.parsing_error("Empty expression in when statement at ");
-        }
-        self.gobble_this(";")?;
-        Ok(result)
+        self.gobble_this(")")?;
+        Ok(args)
     }
 
     /// `ParseAlgorithm.GetCall`
     fn get_call(&mut self) -> PResult<Call> {
         self.must_gobble_this("call")?;
-        let mut result = Call {
-            meta: meta_at(self.last_tok_line, self.last_tok_col),
-            ..Call::default()
-        };
-        result.to = self.get_alg_token()?;
+        let mut meta = meta_at(self.last_tok_line, self.last_tok_col);
+        let begin = self.last_location_start();
+        let to = self.get_alg_token()?;
         self.gobble_this("(")?;
-        result.args = Vec::new();
-        let mut more_args = !self.peek_past_alg_token(0)?.starts_with(')');
-        while more_args {
-            let arg = self.get_expr()?;
-            let empty = arg.tokens.is_empty();
-            result.args.push(arg);
-            if empty {
-                return self.parsing_error("Empty argument in call statement at ");
-            }
-            if self.peek_at_alg_token(1)? != ")" {
-                self.gobble_this(",")?;
-            } else {
-                more_args = false;
-            }
-        }
-        self.gobble_this(")")?;
-        result.meta.origin = Some(Region::new(
-            PCalLocation::new(result.meta.line - 1, result.meta.col - 1),
-            PCalLocation::new(self.last_tok_line - 1, self.last_tok_col),
-        ));
+        let args = self.call_args()?;
+        meta.origin = Some(Region::new(begin, self.last_location_end()));
         self.gobble_this(";")?;
-        if !self.procedures_called.contains(&result.to) {
-            self.procedures_called.push(result.to.clone());
+        if !self.procedures_called.contains(&to) {
+            self.procedures_called.push(to.clone());
         }
-        Ok(result)
+        Ok(Call {
+            meta,
+            to,
+            args,
+            ..Call::default()
+        })
     }
 
     /// `ParseAlgorithm.GetReturn`
@@ -1438,30 +1386,12 @@ impl<'a> Parser<'a> {
     fn get_macro_call(&mut self) -> PResult<MacroCall> {
         let name = self.get_alg_token()?;
         let begin_loc = self.last_location_start();
-        let mut result = MacroCall {
-            meta: meta_at(self.last_tok_line, self.last_tok_col),
-            name,
-            args: Vec::new(),
-        };
+        let mut meta = meta_at(self.last_tok_line, self.last_tok_col);
         self.must_gobble_this("(")?;
-        let mut more_args = !self.peek_past_alg_token(0)?.starts_with(')');
-        while more_args {
-            let arg = self.get_expr()?;
-            let empty = arg.tokens.is_empty();
-            result.args.push(arg);
-            if empty {
-                return self.parsing_error("Empty argument in call statement at ");
-            }
-            if self.peek_at_alg_token(1)? != ")" {
-                self.gobble_this(",")?;
-            } else {
-                more_args = false;
-            }
-        }
-        self.gobble_this(")")?;
-        result.meta.origin = Some(Region::new(begin_loc, self.last_location_end()));
+        let args = self.call_args()?;
+        meta.origin = Some(Region::new(begin_loc, self.last_location_end()));
         self.gobble_this(";")?;
-        Ok(result)
+        Ok(MacroCall { meta, name, args })
     }
 
     /// `ParseAlgorithm.AddLabelsToStmtSeq`: labels every statement that must be labeled
@@ -1701,21 +1631,17 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// `ParseAlgorithm.ClassifyStmtSeq`: 0 if the sequence has no call, return or goto and
-    /// no labeled statement, 1 if it ends in a call, return or goto, 2 if it contains a
-    /// labeled statement. A `LabelIf` or `LabelEither` with no label inside becomes an `If`
-    /// or `Either`
-    fn classify_stmt_seq(&mut self, stmtseq: &mut [Stmt]) -> PResult<i32> {
-        let mut result = 0;
-        let n = stmtseq.len();
-        for i in 0..n {
-            let mut replacement = None;
-            let next_is_return = i + 1 < n && matches!(stmtseq[i + 1], Stmt::Return(_));
-            match &mut stmtseq[i] {
+    /// Collapse label-free conditionals and require a label after any transfer.
+    fn classify_stmt_seq(&mut self, stmtseq: &mut [Stmt]) -> PResult<Flow> {
+        let mut stmts = stmtseq.iter_mut().enumerate().peekable();
+        while let Some((i, stmt)) = stmts.next() {
+            let flow = match stmt {
                 Stmt::LabelIf(if_node) => {
-                    result = self.classify_if(if_node)?;
-                    if result < 2 {
-                        replacement = Some(Stmt::If(If {
+                    let flow = self
+                        .branch(&mut if_node.unlab_then, &mut if_node.lab_then)?
+                        .max(self.branch(&mut if_node.unlab_else, &mut if_node.lab_else)?);
+                    if flow != Flow::Labeled {
+                        *stmt = Stmt::If(If {
                             meta: Meta {
                                 origin: if_node.meta.origin,
                                 ..Meta::default()
@@ -1724,13 +1650,17 @@ impl<'a> Parser<'a> {
                             then: std::mem::take(&mut if_node.unlab_then),
                             else_: std::mem::take(&mut if_node.unlab_else),
                             source: 0,
-                        }));
+                        });
                     }
+                    flow
                 }
                 Stmt::LabelEither(either_node) => {
-                    result = self.classify_either(either_node)?;
-                    if result < 2 {
-                        replacement = Some(Stmt::Either(Either {
+                    let mut flow = Flow::FallThrough;
+                    for clause in &mut either_node.clauses {
+                        flow = flow.max(self.branch(&mut clause.unlab_or, &mut clause.lab_or)?);
+                    }
+                    if flow != Flow::Labeled {
+                        *stmt = Stmt::Either(Either {
                             meta: Meta {
                                 origin: either_node.meta.origin,
                                 ..Meta::default()
@@ -1740,12 +1670,13 @@ impl<'a> Parser<'a> {
                                 .iter_mut()
                                 .map(|c| std::mem::take(&mut c.unlab_or))
                                 .collect(),
-                        }));
+                        });
                     }
+                    flow
                 }
                 Stmt::With(node) => {
-                    result = self.classify_stmt_seq(&mut node.do_)?;
-                    if result == 2 {
+                    let flow = self.classify_stmt_seq(&mut node.do_)?;
+                    if flow == Flow::Labeled {
                         return Err(naming(
                             format!(
                                 "with statement at {} contains a labeled statement",
@@ -1754,6 +1685,7 @@ impl<'a> Parser<'a> {
                             &node.meta,
                         ));
                     }
+                    flow
                 }
                 Stmt::While(node) => {
                     if i != 0 {
@@ -1764,50 +1696,41 @@ impl<'a> Parser<'a> {
                     }
                     self.classify_stmt_seq(&mut node.unlab_do)?;
                     self.check_labeled_stmt_seq(&mut node.lab_do)?;
+                    Flow::FallThrough
                 }
-                Stmt::Call(_) => {
-                    if !next_is_return {
-                        result = 1;
-                    }
+                Stmt::Call(_) if matches!(stmts.peek(), Some((_, Stmt::Return(_)))) => {
+                    Flow::FallThrough
                 }
-                Stmt::Return(node) => {
-                    self.check_return_in_procedure(&node.meta)?;
-                    result = 1;
+                Stmt::Return(_) | Stmt::CallReturn(_) => {
+                    self.check_return_in_procedure(stmt.meta())?;
+                    Flow::Transfer
                 }
-                Stmt::CallReturn(node) => {
-                    self.check_return_in_procedure(&node.meta)?;
-                    result = 1;
-                }
-                Stmt::Goto(_) | Stmt::CallGoto(_) => result = 1,
+                Stmt::Call(_) | Stmt::Goto(_) | Stmt::CallGoto(_) => Flow::Transfer,
                 Stmt::Assign(_)
                 | Stmt::When(_)
                 | Stmt::PrintS(_)
                 | Stmt::Assert(_)
                 | Stmt::Skip(_)
-                | Stmt::MacroCall(_) => {}
-                other => {
+                | Stmt::MacroCall(_) => Flow::FallThrough,
+                Stmt::LabeledStmt(_) | Stmt::If(_) | Stmt::Either(_) => {
                     return Err(PcalError::bug(format!(
                         "ParseAlgorithm.ClassifyStmtSeq encountered the unexpected statement type {}",
-                        java_class(other)
+                        stmt.java_class()
                     ))
                     .into());
                 }
-            }
-            if let Some(r) = replacement {
-                stmtseq[i] = r;
-            }
-            if result > 0 {
-                if i == n - 1 {
-                    return Ok(result);
-                }
+            };
+            if flow != Flow::FallThrough {
+                let Some((_, next)) = stmts.peek() else {
+                    return Ok(flow);
+                };
                 return Err(PcalError::bug(format!(
                     "Translator discovered later than it should have  that\n  Statement at {} must have a label",
-                    stmtseq[i + 1].meta().location()
-                ))
-                .into());
+                    next.meta().location()
+                )).into());
             }
         }
-        Ok(result)
+        Ok(Flow::FallThrough)
     }
 
     fn check_return_in_procedure(&self, meta: &Meta) -> PResult<()> {
@@ -1820,42 +1743,13 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// `ParseAlgorithm.ClassifyIf`
-    fn classify_if(&mut self, node: &mut LabelIf) -> PResult<i32> {
-        let then_class = self.classify_stmt_seq(&mut node.unlab_then)?;
-        let mut is_labeled = false;
-        if !node.lab_then.is_empty() {
-            is_labeled = true;
-            self.check_labeled_stmt_seq(&mut node.lab_then)?;
+    fn branch(&mut self, prefix: &mut [Stmt], labels: &mut [Stmt]) -> PResult<Flow> {
+        let flow = self.classify_stmt_seq(prefix)?;
+        if labels.is_empty() {
+            return Ok(flow);
         }
-        let else_class = self.classify_stmt_seq(&mut node.unlab_else)?;
-        if !node.lab_else.is_empty() {
-            is_labeled = true;
-            self.check_labeled_stmt_seq(&mut node.lab_else)?;
-        }
-        if is_labeled || then_class == 2 || else_class == 2 {
-            return Ok(2);
-        }
-        if then_class + else_class > 0 {
-            return Ok(1);
-        }
-        Ok(0)
-    }
-
-    /// `ParseAlgorithm.ClassifyEither`
-    fn classify_either(&mut self, node: &mut LabelEither) -> PResult<i32> {
-        let mut the_class = 0;
-        for clause in &mut node.clauses {
-            let unlab_class = self.classify_stmt_seq(&mut clause.unlab_or)?;
-            if unlab_class > the_class {
-                the_class = unlab_class;
-            }
-            if !clause.lab_or.is_empty() {
-                the_class = 2;
-                self.check_labeled_stmt_seq(&mut clause.lab_or)?;
-            }
-        }
-        Ok(the_class)
+        self.check_labeled_stmt_seq(labels)?;
+        Ok(Flow::Labeled)
     }
 
     /// `ParseAlgorithm.ParsingError`: an error at the last token taken
@@ -1886,24 +1780,19 @@ impl<'a> Parser<'a> {
 
     /// `ParseAlgorithm.GobbleBeginOrLeftBrace`
     fn gobble_begin_or_left_brace(&mut self) -> PResult<()> {
-        if self.p_syntax {
-            self.gobble_this("begin")
-        } else if self.c_syntax {
-            self.gobble_this("{")
-        } else {
-            Err(PcalError::bug("Syntax not initialized.").into())
-        }
+        self.gobble_this(match self.syntax {
+            Syntax::Pascal => "begin",
+            Syntax::C => "{",
+        })
     }
 
-    /// `ParseAlgorithm.GobbleEndOrRightBrace`
-    fn gobble_end_or_right_brace(&mut self, s: &str) -> PResult<()> {
-        if self.p_syntax {
-            self.gobble_this("end")?;
-            self.gobble_this(s)
-        } else if self.c_syntax {
-            self.gobble_this("}")
-        } else {
-            Err(PcalError::bug("Bad call of GobbleEndRightBrace").into())
+    fn gobble_end_or_right_brace(&mut self, keyword: &str) -> PResult<()> {
+        match self.syntax {
+            Syntax::Pascal => {
+                self.gobble_this("end")?;
+                self.gobble_this(keyword)
+            }
+            Syntax::C => self.gobble_this("}"),
         }
     }
 
