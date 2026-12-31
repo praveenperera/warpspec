@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, transcript};
 use crate::harness::{json, run};
 use crate::support::{BACKENDS, arg, stop_totals, tlc, write_spec};
 
@@ -214,7 +214,9 @@ fn placing_the_stop_again_repeats_no_print() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
     for b in BACKENDS {
-        let (code, text) = tlc(d, b, &["MidLevelPrint"]);
+        let Some((code, text)) = transcript(d, b, &["MidLevelPrint"]) else {
+            continue;
+        };
         assert_eq!(code, Some(12), "{b}: {text}");
         let expands: Vec<&str> = text
             .lines()
@@ -242,17 +244,15 @@ fn a_register_writer_s_stop_is_placed() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(d, "MidLevelSet", (MID_LEVEL_SET, cfg), b, &[]);
-        let (tlc_code, text) = tlc(d, b, &["MidLevelSet"]);
+        let Some((tlc_code, text)) = transcript(d, b, &["MidLevelSet"]) else {
+            Decline::Effects.assert(b, code, &v);
+            continue;
+        };
         assert_eq!(tlc_code, Some(12), "{b}: {text}");
         assert!(
             text.contains("7 states generated, 5 distinct states found, 2 states left on queue."),
             "{b}: {text}"
         );
-
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-            continue;
-        }
         let answer = Answer::new(12, (5, 7, 3)).trace(&["x = 0", "x = 1", "x = 4"]);
         answer.assert(b, code, &v);
         assert_eq!(
@@ -418,7 +418,9 @@ P == [][Assert(x' # 1, \"action fault\")]_x
                 let got_xs: Vec<Value> = trace(&v).into_iter().map(|(x, _)| x).collect();
                 assert_eq!(got_xs, xs, "{at}: {v}");
             }
-            let (got, text) = tlc(d, b, &[name]);
+            let Some((got, text)) = transcript(d, b, &[name]) else {
+                continue;
+            };
             assert_eq!(got, Some(code), "{name} {b} tlc: {text}");
             assert!(
                 text.contains(counts_line) && text.contains(depth_line),

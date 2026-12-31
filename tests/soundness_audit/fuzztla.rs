@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::evaluation_order::{
     Answer, Decline as CompiledDecline, assert_answer, assert_verdict_declined, forces_compiled,
 };
+use crate::gen_error_class::transcript;
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, Verdict, arg, assert_verdict, check_modes, tlc, write_spec};
 
@@ -395,7 +396,9 @@ Inv == x = 0";
                 &Answer::violated("Inv", (2, 2, 2), &[json!({"x":"0"}), json!({"x":"1"})]),
             );
         }
-        let (code, text) = tlc(dir.path(), backend, &["TupleRegisterTrace"]);
+        let Some((code, text)) = transcript(dir.path(), backend, &["TupleRegisterTrace"]) else {
+            continue;
+        };
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
             text.contains("Error: Invariant Inv is violated.")
@@ -416,7 +419,10 @@ Inv == x = 0";
         );
     }
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        let (code, text) = tlc(dir.path(), backend, &["-tool", TUPLE_REGISTER.name]);
+        let Some((code, text)) = transcript(dir.path(), backend, &["-tool", TUPLE_REGISTER.name])
+        else {
+            continue;
+        };
         assert_eq!(code, Some(0), "{backend}: {text}");
         assert!(
             text.contains("2 states generated, 2 distinct states found"),

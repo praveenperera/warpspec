@@ -5,10 +5,7 @@
 //! definition that reads the state fails where computing it fails
 
 use crate::harness::counts;
-use crate::support::{
-    BACKENDS, Tlc, Verdict, assert_report, assert_verdict, assert_verdicts, check_every_run,
-    check_modes,
-};
+use crate::support::{BACKENDS, Verdict, assert_verdict, assert_verdicts, check_modes};
 
 /// The module `M` with `defs` and the PROPERTY `P`
 fn spec(defs: &str) -> String {
@@ -305,8 +302,7 @@ fn standard_operator_cfg_value_remains_java_method_for_cfg_checks() {
 /// one, a module loaded only by a named INSTANCE included, and only then applies `x <- y`. So
 /// a spec's own `Nat` beside `I == INSTANCE Naturals` is the Java method to the cfg's
 /// INVARIANT, CONSTRAINT and `<-` (exit 151), while `Inv == Nat` still means the spec's (exit
-/// 0). Every run refuses a definition of such a name, and reports TLC's error for a declared
-/// constant
+/// 0). Checked against TLC 2026.11.28
 #[test]
 fn a_named_instance_java_method_wins_the_cfg_table() {
     let base = |defs: &str| {
@@ -316,6 +312,10 @@ fn a_named_instance_java_method_wins_the_cfg_table() {
     };
     for (defs, cfg) in [
         ("I == INSTANCE Naturals\nNat == x = 0", "INVARIANT Nat\n"),
+        (
+            "I == INSTANCE Naturals\nCONSTANT Nat\nInv == Nat",
+            "CONSTANT Nat = TRUE\nINVARIANT Nat\n",
+        ),
         ("I == INSTANCE Sequences\nLen == x = 0", "INVARIANT Len\n"),
         (
             "I == INSTANCE Naturals\nNat == x = 0\nC == FALSE",
@@ -327,21 +327,13 @@ fn a_named_instance_java_method_wins_the_cfg_table() {
             "I == INSTANCE Naturals\nNat == x = 0\nC == FALSE\nInv == C",
             "CONSTANT C <- Nat\nINVARIANT Inv\n",
         ),
-        (
-            "I == INSTANCE Naturals\nNat == x = 0\nInv == Nat",
-            "INVARIANT Inv\n",
-        ),
     ] {
         let cfg = format!("INIT Init\nNEXT Next\n{cfg}");
-        for (run, code, v) in check_every_run(&base(defs), &cfg, &[], &[]) {
-            let at = format!("{defs} on {run:?}");
-            let v = assert_report(&at, code, v, &Tlc::Unsupported);
-            assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
-        }
+        assert_verdict(defs, &base(defs), &cfg, &[], Verdict::Error(151));
     }
-    let defs = "I == INSTANCE Naturals\nCONSTANT Nat\nInv == Nat";
-    let cfg = "INIT Init\nNEXT Next\nCONSTANT Nat = TRUE\nINVARIANT Nat\n";
-    assert_verdict(defs, &base(defs), cfg, &[], Verdict::Error(151));
+    let defs = "I == INSTANCE Naturals\nNat == x = 0\nInv == Nat";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    assert_verdict(defs, &base(defs), cfg, &[], Verdict::Ok(1, 2));
 }
 
 /// Proof modules (`TLAPS`, etc.) and `Reals` have no Java module overrides in TLC, so their

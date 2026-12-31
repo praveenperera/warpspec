@@ -203,7 +203,8 @@ Inv == /\ x = <<1, 1, 1, 1, 1>>
 
 #[test]
 fn random_wrapper_materializes_only_the_requested_entries() {
-    use crate::support::{BACKENDS, tlc, write_spec};
+    use crate::gen_error_class::transcript;
+    use crate::support::{BACKENDS, write_spec};
     let spec = r#"---- MODULE M ----
 EXTENDS Naturals, Randomization, TLC, Sequences
 VARIABLE x
@@ -217,7 +218,9 @@ Inv == x = <<5, 1>>
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         let dir = tempfile::tempdir().unwrap();
         write_spec(dir.path(), "M", spec, &cfg);
-        let (code, out) = tlc(dir.path(), backend, &["M"]);
+        let Some((code, out)) = transcript(dir.path(), backend, &["M"]) else {
+            continue;
+        };
         assert_eq!(code, Some(0), "{backend}: {out}");
         assert!(
             out.contains("2 states generated, 1 distinct"),
@@ -239,7 +242,8 @@ Inv == x = <<5, 1>>
 
 #[test]
 fn sequence_callback_and_source_body_each_evaluate_the_argument_once() {
-    use crate::support::{BACKENDS, tlc, write_spec};
+    use crate::gen_error_class::transcript;
+    use crate::support::{BACKENDS, write_spec};
     let spec = r#"---- MODULE M ----
 EXTENDS SequencesExt, TLC
 VARIABLE x
@@ -251,7 +255,9 @@ Inv == x = <<1>>
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         let dir = tempfile::tempdir().unwrap();
         write_spec(dir.path(), "M", spec, CFG);
-        let (code, out) = tlc(dir.path(), backend, &["M"]);
+        let Some((code, out)) = transcript(dir.path(), backend, &["M"]) else {
+            continue;
+        };
         assert_eq!(code, Some(0), "{backend}: {out}");
         assert!(
             out.contains("2 states generated, 1 distinct"),

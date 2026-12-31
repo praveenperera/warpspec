@@ -1289,13 +1289,8 @@ VARIABLE x
 Init == ((x' = 1) \cdot (x = 1)) /\ x = 0
 Next == UNCHANGED x
 ====";
-    check_init_modes(
-        compose,
-        cfg,
-        Pass(&[]),
-        "unsupported feature: no state the search generates gives variable x a value",
-        INTERPRETED_WALK,
-    );
+    let decline = "unsupported feature: no state the search generates gives variable x a value";
+    check_init_modes(compose, cfg, Pass(&[]), decline, decline);
 }
 
 /// A value read under ENABLED keeps Enabled when primed. The witness

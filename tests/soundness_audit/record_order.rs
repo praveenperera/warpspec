@@ -169,26 +169,29 @@ fn a_record_product_subset_walks_tlcs_listing() {
 /// A VIEW once kept the state unsettled, so a set literal's record printed as written
 #[test]
 fn a_view_keeps_a_record_in_a_set_literal_normalized() {
-    follows_tlc(&Case {
-        name: "ViewPlainRec",
-        tla: &format!(
-            "EXTENDS TLC\n{ORD}\nVARIABLE x, y\n\
+    follows_tlc_or_declines(
+        &Case {
+            name: "ViewPlainRec",
+            tla: &format!(
+                "EXTENDS TLC\n{ORD}\nVARIABLE x, y\n\
              Init == x = [b |-> 1, a |-> 2] /\\ y = {{[d |-> 1, c |-> 2]}}\n\
              Next == UNCHANGED <<x, y>>\n\
              V == PrintT(<<\"view\", ToString(x), ToString(y)>>)\n\
              Inv == PrintT(<<\"inv\", ToString(x), ToString(y)>>)"
-        ),
-        cfg: "INIT Init\nNEXT Next\nVIEW V\nINVARIANT Inv\n",
-        args: &[],
-        exit: 0,
-        prints: &[
-            r#"<<"view", "[a |-> 2, b |-> 1]", "{[c |-> 2, d |-> 1]}">>"#,
-            r#"<<"inv", "[a |-> 2, b |-> 1]", "{[c |-> 2, d |-> 1]}">>"#,
-            r#"<<"view", "[a |-> 2, b |-> 1]", "{[c |-> 2, d |-> 1]}">>"#,
-        ],
-        totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
-        trace: None,
-    });
+            ),
+            cfg: "INIT Init\nNEXT Next\nVIEW V\nINVARIANT Inv\n",
+            args: &[],
+            exit: 0,
+            prints: &[
+                r#"<<"view", "[a |-> 2, b |-> 1]", "{[c |-> 2, d |-> 1]}">>"#,
+                r#"<<"inv", "[a |-> 2, b |-> 1]", "{[c |-> 2, d |-> 1]}">>"#,
+                r#"<<"view", "[a |-> 2, b |-> 1]", "{[c |-> 2, d |-> 1]}">>"#,
+            ],
+            totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
+            trace: None,
+        },
+        Some((Decline::Transcript, 1)),
+    );
 }
 
 /// A record inside a lazily held union, under a VIEW and without one
@@ -210,65 +213,76 @@ fn a_kept_lazy_set_holds_its_record_normalized() {
             &[r#"<<"inv", "{[a |-> 2, b |-> 1]}">>"#][..],
         ),
     ] {
-        follows_tlc(&Case {
-            name,
-            tla: &format!(
-                "EXTENDS TLC\n{ORD}\nVARIABLE x\n\
+        follows_tlc_or_declines(
+            &Case {
+                name,
+                tla: &format!(
+                    "EXTENDS TLC\n{ORD}\nVARIABLE x\n\
                  Init == x = {{[b |-> 1, a |-> 2]}} \\cup {{}}\nNext == UNCHANGED x\n\
                  V == PrintT(<<\"view\", ToString(x)>>)\nInv == PrintT(<<\"inv\", ToString(x)>>)"
-            ),
-            cfg,
-            args: &[],
-            exit: 0,
-            prints,
-            totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
-            trace: None,
-        });
+                ),
+                cfg,
+                args: &[],
+                exit: 0,
+                prints,
+                totals: Some(
+                    "2 states generated, 1 distinct states found, 0 states left on queue.",
+                ),
+                trace: None,
+            },
+            Some((Decline::Transcript, 1)),
+        );
     }
 }
 
 /// A function over a lazy domain whose images are records, under a VIEW
 #[test]
 fn a_view_keeps_a_lazy_functions_records_normalized() {
-    follows_tlc(&Case {
-        name: "ViewLazyFcn",
-        tla: &format!(
-            "EXTENDS TLC\n{ORD}\nVARIABLE x\n\
+    follows_tlc_or_declines(
+        &Case {
+            name: "ViewLazyFcn",
+            tla: &format!(
+                "EXTENDS TLC\n{ORD}\nVARIABLE x\n\
              Init == x = [s \\in {{\"a\"}} \\cup {{\"b\"}} |-> [q |-> 1, p |-> 2]]\n\
              Next == UNCHANGED x\n\
              V == PrintT(<<\"view\", ToString(x)>>)\nInv == PrintT(<<\"inv\", ToString(x)>>)"
-        ),
-        cfg: "INIT Init\nNEXT Next\nVIEW V\nINVARIANT Inv\n",
-        args: &[],
-        exit: 0,
-        prints: &[
-            r#"<<"view", "[a |-> [p |-> 2, q |-> 1], b |-> [p |-> 2, q |-> 1]]">>"#,
-            r#"<<"inv", "[a |-> [p |-> 2, q |-> 1], b |-> [p |-> 2, q |-> 1]]">>"#,
-            r#"<<"view", "[a |-> [p |-> 2, q |-> 1], b |-> [p |-> 2, q |-> 1]]">>"#,
-        ],
-        totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
-        trace: None,
-    });
+            ),
+            cfg: "INIT Init\nNEXT Next\nVIEW V\nINVARIANT Inv\n",
+            args: &[],
+            exit: 0,
+            prints: &[
+                r#"<<"view", "[a |-> [p |-> 2, q |-> 1], b |-> [p |-> 2, q |-> 1]]">>"#,
+                r#"<<"inv", "[a |-> [p |-> 2, q |-> 1], b |-> [p |-> 2, q |-> 1]]">>"#,
+                r#"<<"view", "[a |-> [p |-> 2, q |-> 1], b |-> [p |-> 2, q |-> 1]]">>"#,
+            ],
+            totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
+            trace: None,
+        },
+        Some((Decline::Transcript, 1)),
+    );
 }
 
 /// Without a VIEW, a written record and a set literal's record in the kept state
 #[test]
 fn a_kept_state_holds_its_records_normalized() {
-    follows_tlc(&Case {
-        name: "NoViewPlainRec",
-        tla: &format!(
-            "EXTENDS TLC\n{ORD}\nVARIABLE x, y\n\
+    follows_tlc_or_declines(
+        &Case {
+            name: "NoViewPlainRec",
+            tla: &format!(
+                "EXTENDS TLC\n{ORD}\nVARIABLE x, y\n\
              Init == x = [b |-> 1, a |-> 2] /\\ y = {{[d |-> 1, c |-> 2]}}\n\
              Next == UNCHANGED <<x, y>>\n\
              Inv == PrintT(<<\"inv\", ToString(x), ToString(y)>>)"
-        ),
-        cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-        args: &[],
-        exit: 0,
-        prints: &[r#"<<"inv", "[a |-> 2, b |-> 1]", "{[c |-> 2, d |-> 1]}">>"#],
-        totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
-        trace: None,
-    });
+            ),
+            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            args: &[],
+            exit: 0,
+            prints: &[r#"<<"inv", "[a |-> 2, b |-> 1]", "{[c |-> 2, d |-> 1]}">>"#],
+            totals: Some("2 states generated, 1 distinct states found, 0 states left on queue."),
+            trace: None,
+        },
+        Some((Decline::Transcript, 1)),
+    );
 }
 
 /// States that cross the parallel workers' wire keep their records normalized
@@ -353,28 +367,31 @@ fn a_state_memo_serves_no_result_printed_in_another_order() {
     };
     let totals = Some("3 states generated, 2 distinct states found, 0 states left on queue.");
     let cfg = "INIT Init\nNEXT Next\n";
-    follows_tlc(&Case {
-        name: "MemoNorm",
-        tla: &memo(
-            "EXTENDS TLC",
-            "{s \\in {ToString(x)} : TRUE}",
-            "           /\\ x' = [b |-> 2, a |-> 1]\n           /\\ y' = 1\n\
+    follows_tlc_or_declines(
+        &Case {
+            name: "MemoNorm",
+            tla: &memo(
+                "EXTENDS TLC",
+                "{s \\in {ToString(x)} : TRUE}",
+                "           /\\ x' = [b |-> 2, a |-> 1]\n           /\\ y' = 1\n\
              \x20          /\\ PrintT(<<\"first\", F'>>)\n\
              \x20          /\\ \"[b |-> 2, a |-> 1]\" \\in F'\n\
              \x20          /\\ x' = [a |-> 1, b |-> 2]\n\
              \x20          /\\ PrintT(<<\"second\", F'>>)\n\
              \x20          /\\ \"[a |-> 1, b |-> 2]\" \\in F'",
-        ),
-        cfg,
-        args: &[],
-        exit: 0,
-        prints: &[
-            r#"<<"first", {"[b |-> 2, a |-> 1]"}>>"#,
-            r#"<<"second", {"[a |-> 1, b |-> 2]"}>>"#,
-        ],
-        totals,
-        trace: None,
-    });
+            ),
+            cfg,
+            args: &[],
+            exit: 0,
+            prints: &[
+                r#"<<"first", {"[b |-> 2, a |-> 1]"}>>"#,
+                r#"<<"second", {"[a |-> 1, b |-> 2]"}>>"#,
+            ],
+            totals,
+            trace: None,
+        },
+        Some((Decline::Transcript, 2)),
+    );
     for (name, f, last, first, second) in [
         (
             "MemoKey",
@@ -391,25 +408,28 @@ fn a_state_memo_serves_no_result_printed_in_another_order() {
             r#"<<"second", "{[a |-> 3, b |-> 2]}">>"#,
         ),
     ] {
-        follows_tlc(&Case {
-            name,
-            tla: &memo(
-                "EXTENDS TLC, Naturals\nOrd == [a |-> 0, b |-> 0]",
-                f,
-                &format!(
-                    "           /\\ y' = 1\n           /\\ x' = [b |-> 2, a |-> 1]\n\
+        follows_tlc_or_declines(
+            &Case {
+                name,
+                tla: &memo(
+                    "EXTENDS TLC, Naturals\nOrd == [a |-> 0, b |-> 0]",
+                    f,
+                    &format!(
+                        "           /\\ y' = 1\n           /\\ x' = [b |-> 2, a |-> 1]\n\
                      \x20          /\\ PrintT(<<\"first\", ToString(F')>>)\n\
                      \x20          /\\ x' = [a |-> 1, b |-> 2]\n\
                      \x20          /\\ PrintT(<<\"second\", ToString(F')>>){last}"
+                    ),
                 ),
-            ),
-            cfg,
-            args: &[],
-            exit: 0,
-            prints: &[first, second],
-            totals,
-            trace: None,
-        });
+                cfg,
+                args: &[],
+                exit: 0,
+                prints: &[first, second],
+                totals,
+                trace: None,
+            },
+            Some((Decline::Transcript, 2)),
+        );
     }
 }
 
@@ -417,9 +437,10 @@ fn a_state_memo_serves_no_result_printed_in_another_order() {
 /// same set object, so both prints show the order the comparison left
 #[test]
 fn a_state_memo_result_keeps_the_order_a_comparison_left() {
-    follows_tlc(&Case {
-        name: "MemoResult",
-        tla: "EXTENDS TLC, Naturals\nOrd == [a |-> 0, b |-> 0]\nVARIABLES x, y\n\
+    follows_tlc_or_declines(
+        &Case {
+            name: "MemoResult",
+            tla: "EXTENDS TLC, Naturals\nOrd == [a |-> 0, b |-> 0]\nVARIABLES x, y\n\
               F == {r \\in {[b |-> x, a |-> 0]} : TRUE}\nInit == x = 0 /\\ y = 0\n\
               Next == \\/ /\\ y = 0\n           /\\ y' = 1\n           /\\ x' = 0\n\
               \x20          /\\ PrintT(<<\"first\", ToString(F')>>)\n\
@@ -427,16 +448,18 @@ fn a_state_memo_result_keeps_the_order_a_comparison_left() {
               \x20          /\\ PrintT(<<\"second\", ToString(F')>>)\n\
               \x20          /\\ ToString(F') = \"{[b |-> 0, a |-> 0]}\"\n\
               \x20       \\/ y = 1 /\\ UNCHANGED <<x, y>>",
-        cfg: "INIT Init\nNEXT Next\n",
-        args: &[],
-        exit: 0,
-        prints: &[
-            r#"<<"first", "{[b |-> 0, a |-> 0]}">>"#,
-            r#"<<"second", "{[b |-> 0, a |-> 0]}">>"#,
-        ],
-        totals: Some("3 states generated, 2 distinct states found, 0 states left on queue."),
-        trace: None,
-    });
+            cfg: "INIT Init\nNEXT Next\n",
+            args: &[],
+            exit: 0,
+            prints: &[
+                r#"<<"first", "{[b |-> 0, a |-> 0]}">>"#,
+                r#"<<"second", "{[b |-> 0, a |-> 0]}">>"#,
+            ],
+            totals: Some("3 states generated, 2 distinct states found, 0 states left on queue."),
+            trace: None,
+        },
+        Some((Decline::Transcript, 2)),
+    );
 }
 
 /// Reading a written record's domain, range and fields iterates TLC's order of the names,

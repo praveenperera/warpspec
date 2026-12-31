@@ -155,13 +155,9 @@ Next == [i \in {1} |-> y' = i][1] /\ UNCHANGED x
         &[],
         Compilation::Required,
     );
-    for (other, outcome, compilation) in [
-        (
-            "CASE FALSE -> TRUE",
-            Outcome::InitError,
-            Compilation::Refused,
-        ),
-        ("TRUE", Outcome::Pass(2, 1), Compilation::Required),
+    for (other, outcome) in [
+        ("CASE FALSE -> TRUE", Outcome::InitError),
+        ("TRUE", Outcome::Pass(2, 1)),
     ] {
         let source = format!(
             r"---- MODULE M ----
@@ -171,7 +167,7 @@ Init == [i \in {{1,2}} |-> IF i = 1 THEN TRUE ELSE {other}][1] /\ y = 1
 Next == UNCHANGED y
 ===="
         );
-        check(&source, outcome, &[], compilation);
+        check(&source, outcome, &[], Compilation::Required);
     }
 }
 

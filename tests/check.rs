@@ -1454,7 +1454,7 @@ fn a_spill_directory_named_like_a_flag_is_a_directory() {
 /// runner child: the signal the write raises must not kill `warpspec` before it prints
 #[cfg(unix)]
 #[test]
-fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_isolated() {
+fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner() {
     use std::os::unix::process::CommandExt;
 
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -1473,19 +1473,14 @@ fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_isolated()
     .expect("write the cfg");
     let dump = dir.path().join("states.dump");
     let (spec, dump_arg) = (spec.to_str().expect("utf-8"), dump.to_str().expect("utf-8"));
-    // the model and its code are cached first, so the limited runs write only the dump
-    let warm = run(&["check", spec, "--cpu", "--json", "--build-only"]);
-    assert_eq!(warm.status.code(), Some(0), "{}", stdout(&warm));
-    let args = ["check", spec, "--cpu", "--json", "--dump-states", dump_arg];
     let mut got = Vec::new();
-    for isolate in [false, true] {
+    for backend in ["jit", "rustc"] {
+        let check = ["check", spec, "--cpu", "--cpu-backend", backend, "--json"];
+        // the model and its code are cached first, so the limited run writes only the dump
+        let warm = run(&[&check[..], &["--build-only"]].concat());
+        assert_eq!(warm.status.code(), Some(0), "{}", stdout(&warm));
         let _ = std::fs::remove_file(&dump);
-        let mut cmd = warpspec(&args);
-        if isolate {
-            cmd.env("WARPSPEC_ISOLATE_RUNNER", "1");
-        } else {
-            cmd.env_remove("WARPSPEC_ISOLATE_RUNNER");
-        }
+        let mut cmd = warpspec(&[&check[..], &["--dump-states", dump_arg]].concat());
         // SAFETY: setrlimit is a plain system call, safe between fork and exec
         unsafe {
             cmd.pre_exec(|| {
@@ -1499,8 +1494,8 @@ fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_isolated()
         }
         let out = cmd.output().expect("run warpspec");
         let v = json(&out);
-        assert_eq!(v["result"], "stopped", "isolate {isolate}: {v}");
-        assert_eq!(v["error"]["kind"], "runner", "isolate {isolate}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
         got.push((out.status.code(), v["result"].clone()));
     }
     assert_eq!(got[0], got[1]);
@@ -1517,7 +1512,6 @@ fn a_violation_in_process_costs_no_backtrace_under_rust_backtrace() {
     assert_eq!(warm.status.code(), Some(0), "{}", stdout(&warm));
     let run_s = |backtrace: &str| {
         let out = warpspec(&["check", spec, "--cpu", "--json"])
-            .env_remove("WARPSPEC_ISOLATE_RUNNER")
             .env_remove("RUST_LIB_BACKTRACE")
             .env("RUST_BACKTRACE", backtrace)
             .output()
@@ -12316,19 +12310,19 @@ fn error_in_next_prints_its_trace_and_names_the_action() {
     }
 }
 
-/// The pid of `parent`'s child whose command line holds `arg`, once it has one, or why it
-/// has none
+/// The pid of `parent`'s child whose executable is named `program`, once it has one, or why
+/// it has none
 #[cfg(target_os = "linux")]
-fn child_with_arg(
+fn child_running(
     parent: &mut std::process::Child,
-    arg: &str,
+    program: &str,
     within: std::time::Duration,
 ) -> Result<i32, String> {
     let start = Instant::now();
     while start.elapsed() < within {
         if let Some(status) = parent.try_wait().map_err(|e| e.to_string())? {
             return Err(format!(
-                "warpspec exited with {status} before starting {arg}"
+                "warpspec exited with {status} before starting {program}"
             ));
         }
         for entry in std::fs::read_dir("/proc")
@@ -12348,15 +12342,15 @@ fn child_with_arg(
                 .rsplit_once(") ")
                 .and_then(|(_, rest)| rest.split(' ').nth(1))
                 .and_then(|p| p.parse::<u32>().ok());
-            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            if ppid == Some(parent.id()) && cmdline.split(|&b| b == 0).any(|a| a == arg.as_bytes())
-            {
+            let runs = std::fs::read_link(format!("/proc/{pid}/exe"))
+                .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == program));
+            if ppid == Some(parent.id()) && runs {
                 return Ok(pid);
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    Err(format!("no {arg} within {within:?}"))
+    Err(format!("no {program} within {within:?}"))
 }
 
 /// The state letter `/proc/<pid>/stat` gives, or none once `pid` is reaped
@@ -12500,7 +12494,6 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
             "--spill-ram",
             "0",
         ]);
-        cmd.env_remove("WARPSPEC_ISOLATE_RUNNER");
         default_signals(&mut cmd);
         let mut child = cmd
             .stdout(Stdio::null())
@@ -12546,12 +12539,19 @@ fn killing_warpspec_kills_its_runner() {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
 
-    // SIGKILL runs no handler in warpspec: the runner's parent-death signal ends it. A check
-    // runs in warpspec's own process unless asked to isolate it
+    // SIGKILL runs no handler in warpspec: the runner's parent-death signal ends it. Only the
+    // rustc backend runs a check outside warpspec's own process
     let log = target().join("killing_warpspec.log");
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGQUIT, libc::SIGKILL] {
-        let mut cmd = warpspec(&["check", "tests/specs/Slow.tla", "--cpu", "--threads", "2"]);
-        cmd.env("WARPSPEC_ISOLATE_RUNNER", "1");
+        let mut cmd = warpspec(&[
+            "check",
+            "tests/specs/Slow.tla",
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--threads",
+            "2",
+        ]);
         default_signals(&mut cmd);
         let mut child = cmd
             .stdout(Stdio::null())
@@ -12560,12 +12560,10 @@ fn killing_warpspec_kills_its_runner() {
             .expect("spawn warpspec");
         let mut guard = KillOnPanic(Some(child.id() as i32));
         // the first run compiles the runner
-        let runner = child_with_arg(
-            &mut child,
-            "gen-cpu-bfs",
-            std::time::Duration::from_secs(900),
-        )
-        .unwrap_or_else(|e| panic!("{e}: {}", std::fs::read_to_string(&log).unwrap_or_default()));
+        let runner = child_running(&mut child, "runner", std::time::Duration::from_secs(900))
+            .unwrap_or_else(|e| {
+                panic!("{e}: {}", std::fs::read_to_string(&log).unwrap_or_default())
+            });
         let pid = child.id() as i32;
         if sig == libc::SIGTERM {
             // Ctrl-Z stops the runner with warpspec, and continuing warpspec continues it

@@ -676,6 +676,7 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                         | Template::StatementCache
                         | Template::ContinuedDeadlock
                         | Template::HostileText
+                        | Template::ModelOrSet
                         | Template::Override
                         | Template::RuntimeSetTuple
                         | Template::Symmetry,
