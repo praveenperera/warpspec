@@ -194,7 +194,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 
 | Template | What it draws |
 |---|---|
-| `override` | functions built with `@@` and `:>` over integer, string or (one spec in 16) mixed integer and string keys, updated by `EXCEPT`, dropped keys and swaps, and compared with tuples, records and each other through `DOMAIN`; bag counts and bare instances of nested and top-level `Bags` modules |
+| `override` | Two of every three cases exercise function updates with integer or string keys, including `@@`, `:>`, `EXCEPT`, key removal, swaps and comparisons with tuples and records. Every third case draws from the full family, including mixed keys, evaluation order, bag counts and nested and top-level `Bags` modules. |
 | `module-overrides` | Scoped function values, Java callbacks that fall back to configured TLA+ helpers, and operator arguments to a parameterized instance. Replay checks the global value or definition selected by the config and follows scoped overrides on calls inside it. |
 | `symmetry` | `SYMMETRY Permutations(Procs)` over two or three model values, with asymmetric invariants and either a nested queue with mixed values or a hand-off action with an optional CONSTRAINT. Half the specs list the model values out of their text order (`zb, ya`), so the orbit member TLC keeps depends on TLC's own order of them; those specs carry the `unordered_names` feature. The `dfid` check is skipped: TLC's `-dfid` takes successors in a random order, so which orbit member it keeps, and an asymmetric invariant's verdict, changes between TLC's own runs |
 | `hostile-text` | variables, operators, parameters and record fields named after Rust, CUDA and MSL keywords or generated helpers (`fn`, `self`, `match`, `kernel`, `sp_build_9_9`), and strings and comments holding quotes, backslashes, comment and raw-string syntax, `\t` and `\n` escapes and non-ASCII text, all of which reach generated code through `gen/src/text.rs` |
@@ -250,6 +250,8 @@ Native checks pass `--tlc-ints` for TLC's signed 32-bit arithmetic, including co
 
 TLC's `-dfid` can omit the final state of an invariant violation. The comparison accepts one missing successor only when the printed states are an exact prefix of WarpSpec's trace, replay succeeds and breadth-first TLC reports the same invariant with the complete, identical trace.
 
+When a continued search stops on an evaluation error, the native comparison checks the fatal trace and the invariants reported before the error, even when that list is empty. TLC can print additional violations while replaying the error. The `continue-tlc` check also compares those diagnostics.
+
 Deterministic breadth-first checks compare every variable in every state, from the initial state to the failure. TLC also replays native invariant and deadlock traces. For a liveness failure, TLC checks the reported stem, cycle, closing step, fairness and property violation. Different fair cycles can prove the same violation. If replay cannot run, the comparison still reports any difference in verdicts, states or counts. Otherwise it counts as unanswered.
 
 Replay runs TLC on the original module and config. TLC resolves overrides, substitutions and property clauses. The driver reads events rather than the text of diagnostics. An exact search witness is sufficient. For a different path, TLC must generate each reported step, check the reported failure in order and, for a lasso, check the loop and fairness. A different failure in the search does not confirm the reported one. A tied invariant needs independent evidence from a continued search at the same depth.
@@ -260,7 +262,9 @@ Completed breadth-first searches, including liveness checks and searches with a 
 
 TLC selects initial states and successors at random in depth-first search, even with a fixed seed. A different finite failure path is acceptable only if the verdict kind and trace length match and TLC successfully replays the WarpSpec trace. For an action property, TLC must report the same failing clause and the exact sequence of states, including the final step. If the invariant name differs, TLC `-continue` must find that invariant at the same shortest depth.
 
-If the only difference is an evaluation error code and the traces take different paths, the check runs TLC again up to 12 times without the cache. Agreement requires a TLC run with the same state sequence and exit code as warpspec. A missing trace, a shorter prefix, or different codes on the same path leave the mismatch in place. If every run takes a different path from warpspec, the check counts as unanswered.
+Expanding different parents at the same depth can produce different verdicts in one DFID iteration. A deadlock trace ends at the parent. An invariant or action failure includes the failing successor. If the verdict alone differs, the check requires a successful replay and distinct paths to the parents before sampling TLC again.
+
+For these competing verdicts and for different evaluation error codes on divergent paths, the check runs TLC up to 12 more times without the cache. It compares the first run with the same state sequence as WarpSpec. A missing trace, a shorter prefix, or different codes on the same path leave the mismatch in place. If every run takes a different path, the check counts as unanswered.
 
 When the checker cannot determine which error TLC encounters first, it stops with exit 1 and sets `error.reason` to `unsettled` in the JSON report. This stop and a refused postcondition count as refusals. Neither counts as agreement.
 

@@ -1186,6 +1186,7 @@ pub struct SkipReason {
 
 const TEMPORAL_STRATUM: u64 = 3 << 62;
 const WIDE_KEY: u64 = 1 << 63;
+const FUNCTION_ONLY: u64 = 1 << 63;
 
 impl Template {
     /// The adversarial families, without the random generator
@@ -1383,6 +1384,8 @@ impl Template {
             // cycle the high two bits so every fourth case exercises a wide safety search
             Self::Temporal => (seed & !TEMPORAL_STRATUM) | (index << 62),
             Self::StoredFunction => (seed & !15) | (index & 15),
+            Self::Override if index % 3 == 2 => seed & !FUNCTION_ONLY,
+            Self::Override => seed | FUNCTION_ONLY,
             // reserve one in eight cases for a wide search on all three backends
             Self::InitOrder | Self::Multiplicity | Self::BagQueries => (seed & !7) | (index & 7),
             Self::TlcgetKey if index.is_multiple_of(4) => seed | WIDE_KEY,
@@ -1418,6 +1421,9 @@ impl Template {
             Template::StatementCache => statement_cache(&mut rng),
             Template::MixedFailures => mixed_failures(&mut rng),
             Template::SimulationOrder => simulation_order(&mut rng),
+            Template::Override if seed & FUNCTION_ONLY != 0 => {
+                override_function(&mut rng, OverrideCase::FunctionOnly)
+            }
             Template::Override => override_spec(&mut rng),
             Template::ModuleOverrides => module_overrides_spec(&mut rng),
             Template::Symmetry => symmetry_spec(&mut rng),
@@ -2554,7 +2560,6 @@ Inv == DOMAIN v = {{"a"}} /\ v.a[{key}] = {expected}
             features: BTreeSet::from(["override", feature]),
         };
     }
-    let mut features = BTreeSet::from(["override"]);
     if rng.chance(1, 12) {
         let (feature, init_n, inv) = match rng.below(6) {
             0 => (
@@ -2576,20 +2581,35 @@ Inv == DOMAIN v = {{"a"}} /\ v.a[{key}] = {expected}
                 r"LET g == ([a |-> 1] :> 1) @@ (<<>> :> 2) IN IF n = 0 THEN DOMAIN g /= {} ELSE g[[i \in 1..0 |-> 0]] = 2",
             ),
         };
-        features.insert(feature);
         let body = format!(
             "VARIABLE n\nPrior == [z1 |-> 0, a1 |-> 0]\nf == ([a |-> 1] :> n) @@ (<<1, 2>> :> 1)\nInit == {init_n}\nNext == n' = n\nInv == {inv}\n"
         );
         return TextSpec {
             module: wrap("", &body),
             cfg: cfg(&[], &["Inv".into()], "", false),
-            features,
+            features: BTreeSet::from(["override", feature]),
         };
     }
-    let class = match rng.below(16) {
-        0 => KeyClass::Mixed,
-        1..=7 => KeyClass::Str,
-        _ => KeyClass::Int,
+    override_function(rng, OverrideCase::Extended)
+}
+
+enum OverrideCase {
+    FunctionOnly,
+    Extended,
+}
+
+fn override_function(rng: &mut Rng, case: OverrideCase) -> TextSpec {
+    let mut features = BTreeSet::from(["override"]);
+    let class = match case {
+        OverrideCase::FunctionOnly => {
+            features.insert("function_only");
+            *rng.pick(&[KeyClass::Int, KeyClass::Str])
+        }
+        OverrideCase::Extended => match rng.below(16) {
+            0 => KeyClass::Mixed,
+            1..=7 => KeyClass::Str,
+            _ => KeyClass::Int,
+        },
     };
     let keys: Vec<String> = match class {
         KeyClass::Int => (1..=rng.range(2, 3)).map(|k| k.to_string()).collect(),
@@ -2733,6 +2753,7 @@ Inv == DOMAIN v = {{"a"}} /\ v.a[{key}] = {expected}
         cfg_invs.push("Length".into());
     }
     let extra_check = match rng.below(16) {
+        _ if matches!(case, OverrideCase::FunctionOnly) => None,
         0 => Some((
             "nested_bags",
             "---- MODULE Bags ----\nIsABag(B) == FALSE\n====\nINSTANCE Bags",
@@ -6405,6 +6426,27 @@ mod tests {
                 })
                 .collect();
             assert_eq!(widths, (2..=12).collect(), "{template:?}");
+        }
+    }
+
+    #[test]
+    fn override_campaigns_keep_function_updates_and_extended_cases() {
+        let template = Template::Override;
+        for campaign in [0, 501, 7919, u64::MAX] {
+            let mut functions = 0;
+            for index in 0..25 {
+                let seed = template.case_seed(campaign, index);
+                let case = template.generate(seed).unwrap();
+                if case.features.contains("function_only") {
+                    functions += 1;
+                    assert!(
+                        case.features.contains("int_keys") || case.features.contains("string_keys")
+                    );
+                    assert!(case.module.contains("DOMAIN f"));
+                    assert!(!case.module.contains("INSTANCE Bags"));
+                }
+            }
+            assert_eq!(functions, 17);
         }
     }
 

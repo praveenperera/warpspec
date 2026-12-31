@@ -490,7 +490,7 @@ impl<'a> Session<'a> {
     /// Runs one check
     pub fn check(&mut self, check: Check) -> Result<CheckResult> {
         let rules = Rules::for_check(check);
-        let reference = match check.mode().reference {
+        let mut reference = match check.mode().reference {
             Reference::TlcBfs => self.tlc(TlcMode::Bfs)?,
             Reference::TlcContinue => self.tlc(TlcMode::Continue)?,
             Reference::TlcContinueDeadlock => self.tlc(TlcMode::ContinueDeadlock)?,
@@ -516,19 +516,17 @@ impl<'a> Session<'a> {
         }
         if check == Check::Dfid
             && let CheckResult::Mismatch { mismatches } = &result
-            && matches!(mismatches.as_slice(), [m] if m.field == Field::ExitCode)
-            && matches!(reference.outcome, Outcome::EvalError(Some(_)))
-            && reference.evidence.diverges_from(&ws.evidence)
+            && matches!(mismatches.as_slice(), [m] if retry_dfid(m.field, &reference, &ws))
         {
             use crate::tlc_cache::{CacheSettings, TlcCache};
             let mut live = self.oracles.tlc.clone();
             live.cache = TlcCache::new(CacheSettings::LiveOnly);
             let mode = TlcMode::Dfid(self.dfid);
-            let sample = dfid_reference(&reference, &ws, || {
+            reference = dfid_reference(&reference, &ws, || {
                 self.isolated(|dir| live.check(dir, &self.module, mode))
             })?;
-            result = compare(check, &rules, &sample, &ws);
-            self.tlc.insert(mode, sample);
+            result = compare(check, &rules, &reference, &ws);
+            self.tlc.insert(mode, reference.clone());
         }
         // TLC and warpspec may meet different invariants violated at the same depth first;
         // the name stands if TLC's -continue finds that one violated at that depth too
@@ -665,18 +663,72 @@ fn confirm_tied_invariant(
     Ok(result)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DfidPath {
+    Evaluation,
+    Expansion(usize),
+}
+
+impl DfidPath {
+    fn of(run: &Run) -> Option<Self> {
+        if run.outcome.eval_code().is_some() {
+            return Some(Self::Evaluation);
+        }
+        let length = run.evidence.trace_len();
+        if !run.finite_trace || run.trace != Some(length as u64) {
+            return None;
+        }
+        // Deadlock ends at the expanded parent. A failed successor check adds one state.
+        match run.outcome {
+            Outcome::Deadlock if length > 0 => Some(Self::Expansion(length)),
+            Outcome::Invariant(_) | Outcome::Temporal(_) if length > 1 => {
+                Some(Self::Expansion(length - 1))
+            }
+            _ => None,
+        }
+    }
+
+    fn diverges(self, sample: &Run, ws: &Run) -> bool {
+        match self {
+            Self::Evaluation => sample.evidence.diverges_from(&ws.evidence),
+            Self::Expansion(depth) => sample.evidence.diverges_within(&ws.evidence, depth),
+        }
+    }
+}
+
+fn retry_dfid(field: Field, reference: &Run, ws: &Run) -> bool {
+    DfidPath::of(reference).is_some_and(|path| {
+        DfidPath::of(ws) == Some(path)
+            && path.diverges(reference, ws)
+            && match (field, path) {
+                (Field::ExitCode, DfidPath::Evaluation) => true,
+                (Field::Verdict, DfidPath::Expansion(_)) => {
+                    ws.replay_failure.is_none()
+                        && matches!(
+                            ws.trace_check,
+                            Some(TraceCheck::Safety | TraceCheck::PropertyPrefix)
+                        )
+                }
+                _ => false,
+            }
+    })
+}
+
 /// DFIDWorker picks roots and successors at random, independently of TLC's seed.
 /// Keep the first comparable path, even if its error contradicts warpspec
 fn dfid_reference(original: &Run, ws: &Run, mut live: impl FnMut() -> Result<Run>) -> Result<Run> {
+    let Some(path) = DfidPath::of(original) else {
+        return Ok(original.clone());
+    };
     for _ in 0..12 {
         let sample = live()?;
-        if sample.outcome.eval_code().is_none() {
+        if DfidPath::of(&sample) != Some(path) {
             return Ok(original.clone());
         }
         if sample.evidence.trace_difference(&ws.evidence).is_none() {
             return Ok(sample);
         }
-        if !sample.evidence.diverges_from(&ws.evidence) {
+        if !path.diverges(&sample, ws) {
             return Ok(original.clone());
         }
     }
@@ -2640,6 +2692,50 @@ mod tests {
     }
 
     #[test]
+    fn dfid_compares_competing_failures_at_the_expanded_parent_depth() {
+        use crate::fuzz::oracle::parse_tlc;
+
+        let failure = |error: &str, code, states: &[u32]| {
+            let mut output = format!("Error: {error}\nError: The behavior up to this point is:\n");
+            for (i, x) in states.iter().enumerate() {
+                output.push_str(&format!("State {}:\nx = {x}\n\n", i + 1));
+            }
+            let mut run = parse_tlc(&output, Some(code), TlcMode::Dfid(4));
+            run.trace_check = Some(TraceCheck::Safety);
+            run
+        };
+        let deadlock = |states: &[u32]| failure("Deadlock reached.", 11, states);
+        let invariant = |states: &[u32]| failure("Invariant Inv is violated.", 12, states);
+        for (left, right) in [
+            (deadlock(&[2]), invariant(&[0, 3])),
+            (invariant(&[0, 1, 3]), deadlock(&[0, 2])),
+        ] {
+            assert!(retry_dfid(Field::Verdict, &left, &right));
+            let mut samples = [left.clone(), right.clone()].into_iter();
+            let sample = dfid_reference(&left, &right, || Ok(samples.next().unwrap())).unwrap();
+            assert_eq!(sample, right);
+            let mut broken = right.clone();
+            broken.replay_failure = Some(Failure::Refuted("invalid step".into()));
+            assert!(!retry_dfid(Field::Verdict, &left, &broken));
+            assert!(!retry_dfid(Field::Effects, &left, &right));
+            assert_eq!(
+                dfid_reference(&left, &right, || Ok(deadlock(&[]))).unwrap(),
+                left
+            );
+        }
+        assert!(!retry_dfid(
+            Field::Verdict,
+            &deadlock(&[0]),
+            &invariant(&[0, 1])
+        ));
+        assert!(!retry_dfid(
+            Field::Verdict,
+            &deadlock(&[2]),
+            &invariant(&[0, 1, 3])
+        ));
+    }
+
+    #[test]
     fn dfid_distinguishes_alternate_roots_from_a_missing_suffix() {
         use crate::fuzz::oracle::parse_tlc;
         let run = |text, code| {
@@ -2684,6 +2780,46 @@ mod tests {
             confirm(&run("", 76)),
             CheckResult::Mismatch { .. }
         ));
+    }
+
+    #[test]
+    fn first_continued_error_has_a_finite_trace_even_without_prior_violations() {
+        use crate::fuzz::oracle::{parse_tlc, parse_warpspec};
+
+        let fatal = "Error: Evaluating invariant Inv failed.\nError: The behavior up to this point is:\n\
+                     State 1: <Init>\nx = 0\n\nState 2: <Next>\nx = 1\n\n";
+        let replay = "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\n\
+                      State 1: <Init>\nx = 0\n\nState 2: <Next>\nx = 2\n";
+        let native = |x| {
+            let report = json!({
+                "result":"error","exit_code":255,"cpu_backend":"rustc",
+                "error":{"kind":"evaluation","invariant":"Inv"},
+                "compiled_bfs":{"generated":2,"distinct":3,"depth":2},
+                "invariants_before_stop":[],
+                "violations":[{"kind":"evaluation","name":"Inv","depth":2}],
+                "trace":[{"tla":{"x":"0"}},{"tla":{"x":x}}]
+            });
+            parse_warpspec(&report.to_string(), Some(255), CpuBackend::Rustc)
+        };
+        let ws = native("1");
+        assert_eq!(ws.violations, Some(BTreeMap::new()));
+        for suffix in ["", replay] {
+            let reference = parse_tlc(&format!("{fatal}{suffix}"), Some(255), TlcMode::Continue);
+            assert_eq!(reference.before_stop, Some(vec![]));
+            let check = |ws| {
+                compare(
+                    Check::Continue,
+                    &Rules::for_check(Check::Continue),
+                    &reference,
+                    ws,
+                )
+            };
+            assert_eq!(check(&ws), CheckResult::Agree);
+            let CheckResult::Mismatch { mismatches } = check(&native("2")) else {
+                panic!("accepted the replay state as the fatal state");
+            };
+            assert_eq!(mismatches[0].field, Field::Trace);
+        }
     }
 
     #[test]

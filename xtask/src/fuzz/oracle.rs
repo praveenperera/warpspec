@@ -840,7 +840,8 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
     }
     if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) {
         // a tied finite property needs its own TLC prefix, not the first failure's
-        let fatal = matches!(run.outcome, Outcome::EvalError(_)) && !errors.is_empty();
+        let fatal = matches!(run.outcome, Outcome::EvalError(_))
+            && (!errors.is_empty() || run.evidence.trace_len() > 0);
         starts.push(out.len());
         for ((name, _, _), range) in errors.iter().zip(starts.windows(2)) {
             run.continued_traces
@@ -864,7 +865,9 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
             // replay can report another violation after the fatal trace
             let stop = stop.unwrap_or(out.len());
             run.before_stop = Some(before_stop(stop));
-            run.evidence = Evidence::tlc(&out[stop..], code);
+            if !errors.is_empty() {
+                run.evidence = Evidence::tlc(&out[stop..], code);
+            }
             run.trace = Some(run.evidence.trace_len() as u64).filter(|&n| n > 0);
             run.finite_trace = run.trace.is_some();
         } else if run.outcome == Outcome::Deadlock {
@@ -1461,12 +1464,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
             "multi-worker search omitted workers_ran and parallel_batches",
         );
     }
-    if matches!(run.outcome, Outcome::EvalError(_))
-        && run
-            .before_stop
-            .as_ref()
-            .is_some_and(|names| !names.is_empty())
-    {
+    if matches!(run.outcome, Outcome::EvalError(_)) && run.before_stop.is_some() {
         run.finite_trace = run.trace.is_some();
     }
     if matches!(
